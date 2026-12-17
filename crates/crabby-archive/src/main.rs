@@ -6,8 +6,11 @@
 //! a drag-and-drop queue (the Format button cycles all four).
 //! Password-protected entries are detected and flagged; ZIP
 //! password decryption (traditional ZipCrypto and WinZip AES)
-//! is supported in the model, strong/7z/RAR encryption is
-//! refused with the reason and never faked.
+//! and 7z AES-256 decryption are supported in the model, ZIP
+//! strong/RAR encryption is refused with the reason and never
+//! faked. There is no password prompt in this window yet, so
+//! encrypted entries list and refuse here; the model APIs take
+//! the password.
 //!
 //! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
 //! Drop an archive on the window to open it; drop other files to
@@ -408,7 +411,7 @@ impl App {
                 lines.push("Multi-disk archive: other volumes are required.".into());
             }
             if let Some(n) = z.encrypted_entries {
-                lines.push(format!("Encrypted entries: {n} (traditional ZIP password and WinZip AES supported; strong/7z/RAR not)"));
+                lines.push(format!("Encrypted entries: {n} (traditional ZIP password, WinZip AES and 7z AES-256 supported; ZIP strong/RAR not)"));
             }
         }
         if let Some(t) = &probe.tar {
@@ -1285,7 +1288,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
                     format!(" · {}", entry.detail)
                 },
                 if entry.encryption.is_encrypted() {
-                    " — password-protected (traditional ZIP password / WinZip AES supported)"
+                    " — password-protected (ZIP password / WinZip AES / 7z AES-256 supported)"
                 } else {
                     ""
                 }

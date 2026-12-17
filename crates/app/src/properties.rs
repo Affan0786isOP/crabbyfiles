@@ -9,11 +9,19 @@
 //!   /etc/group), rwx checkboxes for owner/group/others plus
 //!   setuid/setgid/sticky, an editable octal mode field kept in sync
 //!   with the checkboxes, symbolic mode, effective-access summary via
-//!   `access(2)`. Apply goes through the core permissions API
-//!   (validated, read back, undoable); bits the kernel drops are
-//!   reported, never silently claimed. On Windows: file-attribute
-//!   checkboxes applied with `SetFileAttributesW` (ACL editing is
-//!   not built yet). Other platforms say so honestly.
+//!   `access(2)`. Multi-selections show the aggregate state per bit
+//!   (all/some/none, indeterminate rendering for "some"); toggling a
+//!   bit forces it for every readable item while untouched bits keep
+//!   each item's own value, and an octal entry applies one mode to
+//!   all items (labelled as such). Apply goes through the core
+//!   permissions API (validated, per-item read back, one undo step
+//!   for the whole batch); partial failures and bits the kernel
+//!   drops are reported per count, never silently claimed, and
+//!   unreadable items are skipped and counted. On Windows:
+//!   file-attribute checkboxes applied with `SetFileAttributesW`
+//!   for single items (multi-selections show the aggregate
+//!   attributes disabled; ACL editing is not built yet). Other
+//!   platforms say so honestly.
 //! - Hashes: SHA-256 (core) and MD5 (streaming implementation below)
 //!   computed on a background thread with progress + cancel, copy
 //!   buttons, and a verify field that checks a pasted digest.
@@ -384,6 +392,24 @@ pub(crate) struct PropertiesDlg {
     /// not be read; the checkboxes are disabled then, not fake-live.
     pub mode: Option<u32>,
     pub orig_mode: Option<u32>,
+    /// Multi-selection modes aligned with `paths` (`None` =
+    /// unreadable item, skipped on Apply and counted in the UI).
+    /// Empty for single items, which use `mode`/`orig_mode`.
+    pub multi_orig_modes: Vec<Option<u32>>,
+    /// Pending tri-state edits: bits forced on/off for every
+    /// readable item. Untouched bits keep each item's own value.
+    pub multi_set_bits: u32,
+    pub multi_clear_bits: u32,
+    /// Pending octal entry: one mode to apply to all readable
+    /// items, replacing the tri-state edits.
+    pub multi_octal_override: Option<u32>,
+    /// Every selected item is a folder (Search vs Execute label).
+    pub multi_all_dirs: bool,
+    /// Owners/groups differ across the selection.
+    pub multi_owners_vary: bool,
+    pub multi_groups_vary: bool,
+    /// At least one selected item is owned by someone else.
+    pub multi_not_owner: bool,
     /// Editable octal rendering of `mode`, synced both ways.
     pub mode_field: TextField,
     pub mode_field_focused: bool,
@@ -394,9 +420,14 @@ pub(crate) struct PropertiesDlg {
     pub can_read: bool,
     pub can_write: bool,
     pub can_execute: bool,
-    /// Pending Windows attributes (FILE_ATTRIBUTE_* bits).
+    /// Pending Windows attributes (FILE_ATTRIBUTE_* bits). For a
+    /// multi-selection this is the AND across items and
+    /// `win_attrs_any` the OR, so the tab can render the aggregate
+    /// (disabled) instead of the first item's attributes.
     pub win_attrs: u32,
     pub orig_win_attrs: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win_attrs_any: u32,
     pub hash_state: HashState,
     pub hash_done_bytes: u64,
     pub sha256: String,
@@ -419,7 +450,37 @@ impl PropertiesDlg {
         self.single() && self.name_field.text().trim() != self.orig_name
     }
     pub fn mode_dirty(&self) -> bool {
-        self.mode != self.orig_mode
+        if self.single() {
+            self.mode != self.orig_mode
+        } else {
+            self.multi_pending_modes() != self.multi_orig_modes
+        }
+    }
+    /// Pending per-item modes for a multi-selection, aligned with
+    /// `paths`. Unreadable items stay `None` (skipped on Apply).
+    pub fn multi_pending_modes(&self) -> Vec<Option<u32>> {
+        self.multi_orig_modes
+            .iter()
+            .map(|orig| {
+                orig.map(|mode| match self.multi_octal_override {
+                    Some(uniform) => uniform,
+                    None => crabby_core::apply_bit_masks(
+                        mode,
+                        self.multi_set_bits,
+                        self.multi_clear_bits,
+                    ),
+                })
+            })
+            .collect()
+    }
+    /// Aggregate of the original (on-disk) multi-selection modes.
+    pub fn multi_orig_aggregate(&self) -> crabby_core::ModeAggregate {
+        crabby_core::aggregate_modes(&self.multi_orig_modes)
+    }
+    /// Aggregate of the pending multi-selection modes (what the
+    /// tri-state checkboxes render).
+    pub fn multi_pending_aggregate(&self) -> crabby_core::ModeAggregate {
+        crabby_core::aggregate_modes(&self.multi_pending_modes())
     }
     pub fn attrs_dirty(&self) -> bool {
         self.win_attrs != self.orig_win_attrs
@@ -440,43 +501,135 @@ impl PropertiesDlg {
             name.starts_with('.') && name.len() > 1
         }
     }
-    /// Whether permission editing is actually available for this
-    /// item (a mode was read on a Unix platform).
+    /// Whether permission editing is actually available (a mode
+    /// was read on a Unix platform; for a multi-selection, at
+    /// least one item was readable).
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn mode_editable(&self) -> bool {
-        cfg!(unix) && self.mode.is_some()
+        cfg!(unix)
+            && if self.single() {
+                self.mode.is_some()
+            } else {
+                self.multi_orig_modes.iter().any(|m| m.is_some())
+            }
     }
-    /// Rewrite the octal field from the pending mode.
+    /// Rewrite the octal field from the pending mode. A mixed
+    /// multi-selection has no one octal mode, so the field is
+    /// emptied and its placeholder says "mixed"; typing a mode
+    /// there applies it to all items (the label says so).
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn sync_mode_field(&mut self) {
-        let text = self.mode.map(|m| format!("{m:04o}")).unwrap_or_default();
+        let text = if self.single() {
+            self.mode.map(|m| format!("{m:04o}")).unwrap_or_default()
+        } else {
+            match self.multi_pending_aggregate().uniform {
+                Some(mode) => format!("{mode:04o}"),
+                None => String::new(),
+            }
+        };
         if self.mode_field.text() != text {
             self.mode_field.set_text(text);
         }
     }
     /// Toggle one permission bit (checkbox / read-only) and keep
     /// the octal field in sync. No-op when no mode was read.
+    ///
+    /// Multi-selection cycle per bit: mixed -> set for all ->
+    /// clear for all -> back to the original mix; a uniform bit
+    /// simply flips for all items. With an octal override pending
+    /// the bit flips inside that uniform mode.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn toggle_mode_bit(&mut self, bit: u32) {
-        if let Some(mode) = &mut self.mode {
-            *mode ^= bit & crabby_core::MODE_MASK;
-            self.sync_mode_field();
+        let bit = bit & crabby_core::MODE_MASK;
+        if bit == 0 {
+            return;
         }
+        if self.single() {
+            if let Some(mode) = &mut self.mode {
+                *mode ^= bit;
+                self.sync_mode_field();
+            }
+            return;
+        }
+        if !self.mode_editable() {
+            return;
+        }
+        if let Some(uniform) = self.multi_octal_override {
+            self.multi_octal_override = Some(uniform ^ bit);
+            self.sync_mode_field();
+            return;
+        }
+        use crabby_core::BitState;
+        let orig = self.multi_orig_aggregate().bit_state(bit);
+        let pending = self.multi_pending_aggregate().bit_state(bit);
+        match (orig, pending) {
+            // Mixed -> set for all.
+            (_, BitState::Some) => {
+                self.multi_set_bits |= bit;
+                self.multi_clear_bits &= !bit;
+            }
+            // Forced on over a mix -> clear for all; uniform on
+            // (original or restored) -> clear for all.
+            (BitState::Some, BitState::All) | (BitState::All, BitState::All) => {
+                self.multi_set_bits &= !bit;
+                self.multi_clear_bits |= bit;
+            }
+            // Forced on over uniform off -> back to original.
+            (BitState::None, BitState::All) => {
+                self.multi_set_bits &= !bit;
+            }
+            // Forced off over a mix -> restore the mix; forced
+            // off over uniform on -> back to original.
+            (BitState::Some, BitState::None) | (BitState::All, BitState::None) => {
+                self.multi_clear_bits &= !bit;
+            }
+            // Uniform off -> set for all.
+            (BitState::None, BitState::None) => {
+                self.multi_set_bits |= bit;
+                self.multi_clear_bits &= !bit;
+            }
+        }
+        self.sync_mode_field();
     }
     /// The octal field holds text that is not a valid mode. The
     /// pending mode keeps its last valid value; Apply is blocked
     /// until the field is fixed so a half-typed mode is never
-    /// silently applied as something else.
+    /// silently applied as something else. An empty field is an
+    /// error for a single item (it had a mode) but not for a
+    /// mixed multi-selection, where empty means "no uniform mode
+    /// entered".
     pub fn octal_error(&self) -> bool {
-        self.mode.is_some() && crabby_core::parse_octal_mode(self.mode_field.text()).is_err()
+        if self.single() {
+            self.mode.is_some() && crabby_core::parse_octal_mode(self.mode_field.text()).is_err()
+        } else {
+            self.mode_editable()
+                && !self.mode_field.text().trim().is_empty()
+                && crabby_core::parse_octal_mode(self.mode_field.text()).is_err()
+        }
     }
     /// Fold the octal field text into the pending mode after an
     /// edit. Invalid intermediate text leaves the mode untouched.
+    /// For a multi-selection a valid entry becomes the
+    /// apply-to-all override (replacing tri-state edits); clearing
+    /// the field drops the override back to the checkbox state.
     pub fn apply_mode_field_text(&mut self) {
-        if self.mode.is_some() {
-            if let Ok(mode) = crabby_core::parse_octal_mode(self.mode_field.text()) {
-                self.mode = Some(mode);
+        if self.single() {
+            if self.mode.is_some() {
+                if let Ok(mode) = crabby_core::parse_octal_mode(self.mode_field.text()) {
+                    self.mode = Some(mode);
+                }
             }
+            return;
+        }
+        if !self.mode_editable() {
+            return;
+        }
+        if self.mode_field.text().trim().is_empty() {
+            self.multi_octal_override = None;
+        } else if let Ok(mode) = crabby_core::parse_octal_mode(self.mode_field.text()) {
+            self.multi_octal_override = Some(mode);
+            self.multi_set_bits = 0;
+            self.multi_clear_bits = 0;
         }
     }
     pub fn read_only(&self) -> bool {
@@ -603,50 +756,122 @@ impl App {
             (None, Some(rx))
         };
 
+        // Owner/group per item (target metadata for symlinks, like
+        // chmod). A multi-selection shows the common owner/group,
+        // or "Various" when they differ.
         #[cfg(unix)]
-        let (uid, gid) = {
+        let (uid, gid, multi_owners_vary, multi_groups_vary, multi_not_owner) = {
             use std::os::unix::fs::MetadataExt;
-            match perm_meta {
-                Some(m) => (Some(m.uid()), Some(m.gid())),
-                None => (None, None),
+            let mut uids: Vec<u32> = Vec::new();
+            let mut gids: Vec<u32> = Vec::new();
+            for p in &paths {
+                let m = std::fs::metadata(p)
+                    .or_else(|_| std::fs::symlink_metadata(p))
+                    .ok();
+                if let Some(m) = m {
+                    uids.push(m.uid());
+                    gids.push(m.gid());
+                }
             }
+            let common = |ids: &[u32]| -> Option<u32> {
+                match ids.first() {
+                    Some(first) if ids.iter().all(|id| id == first) => Some(*first),
+                    _ => None,
+                }
+            };
+            let me = current_uid().unwrap_or(u32::MAX);
+            (
+                if single {
+                    perm_meta.map(|m| m.uid())
+                } else {
+                    common(&uids)
+                },
+                if single {
+                    perm_meta.map(|m| m.gid())
+                } else {
+                    common(&gids)
+                },
+                !single && common(&uids).is_none() && !uids.is_empty(),
+                !single && common(&gids).is_none() && !gids.is_empty(),
+                !single && me != 0 && uids.iter().any(|u| *u != me),
+            )
         };
         #[cfg(not(unix))]
-        let (uid, gid): (Option<u32>, Option<u32>) = (None, None);
-        // Mode via the core API (follows symlinks, like chmod).
-        // Single items only: a multi-selection has no one mode, and
-        // an unreadable mode stays `None` so the tab can disable
-        // editing instead of showing a fake 0000.
-        let mode = if single {
-            crabby_core::unix_mode(&path).ok().flatten()
+        let (uid, gid, multi_owners_vary, multi_groups_vary, multi_not_owner): (
+            Option<u32>,
+            Option<u32>,
+            bool,
+            bool,
+            bool,
+        ) = (None, None, false, false, false);
+        // Modes via the core API (follows symlinks, like chmod).
+        // An unreadable mode stays `None` per item so the tab can
+        // disable/skip it instead of showing a fake 0000.
+        let all_modes: Vec<Option<u32>> = paths
+            .iter()
+            .map(|p| crabby_core::unix_mode(p).ok().flatten())
+            .collect();
+        let mode = if single { all_modes[0] } else { None };
+        let multi_orig_modes: Vec<Option<u32>> = if single {
+            Vec::new()
         } else {
-            None
+            all_modes.clone()
         };
-        let mut mode_field = TextField::new(ui::WidgetId(42), "0755");
+        let multi_all_dirs = !single && paths.iter().all(|p| p.is_dir());
+        let mut mode_field = TextField::new(
+            ui::WidgetId(42),
+            if single {
+                "0755".to_string()
+            } else {
+                i18n::t("prop.octal_mixed_ph")
+            },
+        );
         if let Some(m) = mode {
             mode_field.set_text(format!("{m:04o}"));
+        } else if !single {
+            // Uniform multi-selection starts with its octal mode.
+            if let Some(m) = crabby_core::aggregate_modes(&multi_orig_modes).uniform {
+                mode_field.set_text(format!("{m:04o}"));
+            }
         }
 
+        // Windows attributes: single item as-is; multi-selection
+        // aggregates AND/OR for the disabled aggregate rendering.
         #[cfg(windows)]
-        let win_attrs = {
+        let (win_attrs, win_attrs_any) = {
             use std::os::windows::fs::MetadataExt;
-            meta.as_ref().map(|m| m.file_attributes()).unwrap_or(0)
+            let mut all = u32::MAX;
+            let mut any = 0u32;
+            for p in &paths {
+                let attrs = std::fs::symlink_metadata(p)
+                    .map(|m| m.file_attributes())
+                    .unwrap_or(0);
+                all &= attrs;
+                any |= attrs;
+            }
+            if single {
+                (any, any)
+            } else {
+                (all, any)
+            }
         };
         #[cfg(not(windows))]
-        let win_attrs = 0u32;
+        let (win_attrs, win_attrs_any) = (0u32, 0u32);
 
-        let (owner_name, group_name) = match (uid, gid) {
-            (Some(u), Some(g)) => {
-                let users = std::fs::read_to_string("/etc/passwd")
-                    .map(|t| parse_id_names(&t))
-                    .unwrap_or_default();
-                let groups = std::fs::read_to_string("/etc/group")
-                    .map(|t| parse_id_names(&t))
-                    .unwrap_or_default();
-                (users.get(&u).cloned(), groups.get(&g).cloned())
-            }
-            _ => (None, None),
-        };
+        let owner_name = uid.and_then(|u| {
+            std::fs::read_to_string("/etc/passwd")
+                .map(|t| parse_id_names(&t))
+                .unwrap_or_default()
+                .get(&u)
+                .cloned()
+        });
+        let group_name = gid.and_then(|g| {
+            std::fs::read_to_string("/etc/group")
+                .map(|t| parse_id_names(&t))
+                .unwrap_or_default()
+                .get(&g)
+                .cloned()
+        });
 
         let (can_read, can_write, can_execute) = effective_access(&path);
         let details_meta = if single && !is_dir {
@@ -695,6 +920,14 @@ impl App {
             stats_rx,
             mode,
             orig_mode: mode,
+            multi_orig_modes,
+            multi_set_bits: 0,
+            multi_clear_bits: 0,
+            multi_octal_override: None,
+            multi_all_dirs,
+            multi_owners_vary,
+            multi_groups_vary,
+            multi_not_owner,
             mode_field,
             mode_field_focused: false,
             uid,
@@ -706,6 +939,7 @@ impl App {
             can_execute,
             win_attrs,
             orig_win_attrs: win_attrs,
+            win_attrs_any,
             hash_state: HashState::Idle,
             hash_done_bytes: 0,
             sha256: String::new(),
@@ -856,7 +1090,64 @@ impl App {
                 return;
             };
             #[cfg(unix)]
-            if dlg.mode_dirty() {
+            if !dlg.single() && dlg.mode_dirty() {
+                // Batch chmod: readable items only, each to its
+                // pending mode. Unreadable items are skipped and
+                // counted; per-item read-back decides what the
+                // status line may claim.
+                let pending = dlg.multi_pending_modes();
+                let unreadable = pending.iter().filter(|m| m.is_none()).count();
+                let mut requests: Vec<(PathBuf, u32)> = Vec::new();
+                let mut request_index: Vec<usize> = Vec::new();
+                for (i, (path, mode)) in dlg.paths.iter().zip(pending.iter()).enumerate() {
+                    if let Some(mode) = mode {
+                        requests.push((path.clone(), *mode));
+                        request_index.push(i);
+                    }
+                }
+                match crabby_core::apply_mode_batch(&requests) {
+                    Ok(report) => {
+                        // Refresh originals from read-back actuals;
+                        // failed items keep their prior mode.
+                        for (item, &i) in report.items.iter().zip(request_index.iter()) {
+                            if let Some(actual) = item.actual {
+                                dlg.multi_orig_modes[i] = Some(actual);
+                            }
+                        }
+                        dlg.multi_set_bits = 0;
+                        dlg.multi_clear_bits = 0;
+                        dlg.multi_octal_override = None;
+                        dlg.sync_mode_field();
+                        let changes = report.undo_changes();
+                        if !changes.is_empty() {
+                            chmod_undo = Some(ops::UndoAction::ChmodBatch { changes });
+                        }
+                        let failed = report.failed() + unreadable;
+                        let total = dlg.paths.len();
+                        notes.push(if failed == 0 && report.dropped() == 0 {
+                            i18n::tf(
+                                "prop.permissions_set_multi",
+                                &[("count", &i18n::fmt_int(report.succeeded() as i64))],
+                            )
+                        } else {
+                            i18n::tf(
+                                "prop.permissions_partial_multi",
+                                &[
+                                    ("done", &i18n::fmt_int(report.succeeded() as i64)),
+                                    ("total", &i18n::fmt_int(total as i64)),
+                                    ("failed", &i18n::fmt_int(failed as i64)),
+                                    ("dropped", &i18n::fmt_int(report.dropped() as i64)),
+                                ],
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        // Validation failure: nothing was touched.
+                        dlg.status = i18n::tf("prop.chmod_failed", &[("error", &e.to_string())]);
+                        return;
+                    }
+                }
+            } else if dlg.mode_dirty() {
                 if let (Some(requested), Some(previous)) = (dlg.mode, dlg.orig_mode) {
                     match crabby_core::set_unix_mode(&dlg.path, requested) {
                         Ok(actual) => {
@@ -1113,6 +1404,33 @@ impl App {
         checked: bool,
         enabled: bool,
     ) {
+        self.prop_checkbox_tri(
+            p,
+            text,
+            rect,
+            label,
+            if checked {
+                crabby_core::BitState::All
+            } else {
+                crabby_core::BitState::None
+            },
+            enabled,
+        );
+    }
+
+    /// Tri-state checkbox for multi-selection aggregates: check =
+    /// set on all items, dash (indeterminate) = set on some,
+    /// empty = set on none.
+    fn prop_checkbox_tri(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        label: &str,
+        state: crabby_core::BitState,
+        enabled: bool,
+    ) {
+        use crabby_core::BitState;
         let t = &self.theme;
         let box_r = Rect::new(
             rect.left(),
@@ -1120,40 +1438,45 @@ impl App {
             20.0,
             20.0,
         );
+        let filled = state != BitState::None && enabled;
         p.rounded_rect(
             box_r,
             5.0,
-            if checked && enabled {
-                t.accent
-            } else {
-                t.control
+            match state {
+                BitState::All if enabled => t.accent,
+                // Indeterminate: softer accent fill so the dash
+                // reads as "some", not a full check.
+                BitState::Some if enabled => t.accent.with_alpha(165),
+                _ => t.control,
             },
         );
-        p.border(
-            box_r,
-            5.0,
-            1.0,
-            if checked && enabled {
-                t.accent
-            } else {
-                t.border
-            },
-        );
-        if checked {
-            let c = box_r.center();
-            let ink = if enabled { t.accent_text } else { t.text_muted };
-            p.line(
-                Point::new(c.x - 5.0, c.y + 0.5),
-                Point::new(c.x - 1.5, c.y + 4.0),
-                2.0,
-                ink,
-            );
-            p.line(
-                Point::new(c.x - 1.5, c.y + 4.0),
-                Point::new(c.x + 5.5, c.y - 4.5),
-                2.0,
-                ink,
-            );
+        p.border(box_r, 5.0, 1.0, if filled { t.accent } else { t.border });
+        let c = box_r.center();
+        let ink = if enabled { t.accent_text } else { t.text_muted };
+        match state {
+            BitState::All => {
+                p.line(
+                    Point::new(c.x - 5.0, c.y + 0.5),
+                    Point::new(c.x - 1.5, c.y + 4.0),
+                    2.0,
+                    ink,
+                );
+                p.line(
+                    Point::new(c.x - 1.5, c.y + 4.0),
+                    Point::new(c.x + 5.5, c.y - 4.5),
+                    2.0,
+                    ink,
+                );
+            }
+            BitState::Some => {
+                p.line(
+                    Point::new(c.x - 5.0, c.y),
+                    Point::new(c.x + 5.0, c.y),
+                    2.5,
+                    ink,
+                );
+            }
+            BitState::None => {}
         }
         text.draw(
             p,
@@ -1535,59 +1858,82 @@ impl App {
     ) {
         let t = &self.theme;
         let top = prop_content_top(r);
-        if !dlg.single() {
-            text.draw(
-                p,
-                &text.fit(&i18n::t("prop.perm_single"), 13.5, r.width() - 48.0),
-                r.left() + 24.0,
-                top + 24.0,
-                13.5,
-                t.text_muted,
-            );
-            return;
-        }
         #[cfg(unix)]
         {
-            let owner = match (&dlg.owner_name, dlg.uid) {
-                (Some(name), Some(uid)) => format!("{name} ({uid})"),
-                (None, Some(uid)) => format!("uid {uid}"),
-                _ => "—".to_string(),
+            let owner = if dlg.multi_owners_vary {
+                i18n::t("prop.perm_various")
+            } else {
+                match (&dlg.owner_name, dlg.uid) {
+                    (Some(name), Some(uid)) => format!("{name} ({uid})"),
+                    (None, Some(uid)) => format!("uid {uid}"),
+                    _ => "—".to_string(),
+                }
             };
-            let group = match (&dlg.group_name, dlg.gid) {
-                (Some(name), Some(gid)) => format!("{name} ({gid})"),
-                (None, Some(gid)) => format!("gid {gid}"),
-                _ => "—".to_string(),
+            let group = if dlg.multi_groups_vary {
+                i18n::t("prop.perm_various")
+            } else {
+                match (&dlg.group_name, dlg.gid) {
+                    (Some(name), Some(gid)) => format!("{name} ({gid})"),
+                    (None, Some(gid)) => format!("gid {gid}"),
+                    _ => "—".to_string(),
+                }
             };
             self.prop_kv(p, text, r, top, &i18n::t("prop.owner"), &owner);
             self.prop_kv(p, text, r, top + 30.0, &i18n::t("prop.group"), &group);
-            let mut access: Vec<String> = Vec::new();
-            if dlg.can_read {
-                access.push(i18n::t("prop.access_read"));
-            }
-            if dlg.can_write {
-                access.push(i18n::t("prop.access_write"));
-            }
-            if dlg.can_execute {
-                access.push(i18n::t(if dlg.is_dir {
-                    "prop.access_search"
+            if dlg.single() {
+                let mut access: Vec<String> = Vec::new();
+                if dlg.can_read {
+                    access.push(i18n::t("prop.access_read"));
+                }
+                if dlg.can_write {
+                    access.push(i18n::t("prop.access_write"));
+                }
+                if dlg.can_execute {
+                    access.push(i18n::t(if dlg.is_dir {
+                        "prop.access_search"
+                    } else {
+                        "prop.access_execute"
+                    }));
+                }
+                let access_v = if access.is_empty() {
+                    i18n::t("prop.no_access")
                 } else {
-                    "prop.access_execute"
-                }));
-            }
-            let access_v = if access.is_empty() {
-                i18n::t("prop.no_access")
+                    access.join(", ")
+                };
+                self.prop_kv(p, text, r, top + 60.0, &i18n::t("prop.you_can"), &access_v);
             } else {
-                access.join(", ")
-            };
-            self.prop_kv(p, text, r, top + 60.0, &i18n::t("prop.you_can"), &access_v);
+                // Selection summary in place of effective access,
+                // which is a per-item fact.
+                self.prop_kv(
+                    p,
+                    text,
+                    r,
+                    top + 60.0,
+                    &i18n::t("prop.selection"),
+                    &dlg.kind_label,
+                );
+            }
 
-            if dlg.mode.is_none() {
-                // No readable mode (missing target, dangling link,
-                // denied parent): say so instead of rendering a
-                // fake 0000 grid that cannot be applied.
+            let aggregate = if dlg.single() {
+                crabby_core::aggregate_modes(&[dlg.mode])
+            } else {
+                dlg.multi_pending_aggregate()
+            };
+            if aggregate.readable == 0 {
+                // No readable mode (missing targets, dangling
+                // links, denied parents): say so instead of
+                // rendering a fake 0000 grid that cannot apply.
                 text.draw(
                     p,
-                    &text.fit(&i18n::t("prop.mode_unavailable"), 13.5, r.width() - 48.0),
+                    &text.fit(
+                        &i18n::t(if dlg.single() {
+                            "prop.mode_unavailable"
+                        } else {
+                            "prop.mode_unavailable_multi"
+                        }),
+                        13.5,
+                        r.width() - 48.0,
+                    ),
                     r.left() + 24.0,
                     top + 124.0,
                     13.5,
@@ -1595,11 +1941,15 @@ impl App {
                 );
                 return;
             }
-            let mode = dlg.mode.unwrap_or(0);
+            let all_dirs = if dlg.single() {
+                dlg.is_dir
+            } else {
+                dlg.multi_all_dirs
+            };
             for (col, label) in [
                 i18n::t("prop.read"),
                 i18n::t("prop.write"),
-                i18n::t(if dlg.is_dir {
+                i18n::t(if all_dirs {
                     "prop.search_perm"
                 } else {
                     "prop.execute"
@@ -1635,12 +1985,12 @@ impl App {
                 );
                 for col in 0..3 {
                     let bit = 0o400 >> (row * 3 + col);
-                    self.prop_checkbox(
+                    self.prop_checkbox_tri(
                         p,
                         text,
                         prop_perm_rect(r, row, col),
                         "",
-                        mode & bit != 0,
+                        aggregate.bit_state(bit),
                         dlg.mode_editable(),
                     );
                 }
@@ -1653,18 +2003,22 @@ impl App {
             .iter()
             .enumerate()
             {
-                self.prop_checkbox(
+                self.prop_checkbox_tri(
                     p,
                     text,
                     prop_special_rect(r, i),
                     label,
-                    mode & bit != 0,
+                    aggregate.bit_state(*bit),
                     dlg.mode_editable(),
                 );
             }
             text.draw(
                 p,
-                &i18n::t("prop.octal_mode"),
+                &i18n::t(if dlg.single() {
+                    "prop.octal_mode"
+                } else {
+                    "prop.octal_mode_all"
+                }),
                 r.left() + 24.0,
                 top + 313.0,
                 13.5,
@@ -1677,7 +2031,10 @@ impl App {
                 &dlg.mode_field,
                 dlg.mode_field_focused,
             );
-            let mut mode_line = crabby_core::symbolic_mode(mode, dlg.is_dir);
+            let mut mode_line = match aggregate.uniform {
+                Some(mode) => crabby_core::symbolic_mode(mode, all_dirs),
+                None => i18n::t("prop.mode_mixed"),
+            };
             if dlg.mode_dirty() {
                 mode_line.push_str(&i18n::t("prop.mode_pending"));
             }
@@ -1694,21 +2051,32 @@ impl App {
                 13.5,
                 mode_color,
             );
-            let mut note = String::new();
-            if dlg.is_symlink {
-                note.push_str(&i18n::t("prop.link_perms_note"));
+            // Notes, most important first, at most two lines.
+            let mut notes: Vec<String> = Vec::new();
+            if !dlg.single() && aggregate.is_mixed() {
+                notes.push(i18n::t("prop.perm_mixed_note"));
             }
-            if let (Some(uid), Some(me)) = (dlg.uid, current_uid()) {
-                if uid != me && me != 0 {
-                    note.push_str(&i18n::t("prop.not_owner_note"));
-                }
+            if aggregate.unreadable > 0 {
+                notes.push(i18n::tf(
+                    "prop.perm_unreadable_multi",
+                    &[("count", &i18n::fmt_int(aggregate.unreadable as i64))],
+                ));
             }
-            if !note.is_empty() {
+            if dlg.is_symlink && dlg.single() {
+                notes.push(i18n::t("prop.link_perms_note"));
+            }
+            if dlg.multi_not_owner
+                || (dlg.single()
+                    && matches!((dlg.uid, current_uid()), (Some(uid), Some(me)) if uid != me && me != 0))
+            {
+                notes.push(i18n::t("prop.not_owner_note"));
+            }
+            for (i, note) in notes.iter().take(2).enumerate() {
                 text.draw(
                     p,
-                    &text.fit(&note, 12.0, r.width() - 48.0),
+                    &text.fit(note, 12.0, r.width() - 48.0),
                     r.left() + 24.0,
-                    top + 338.0,
+                    top + 338.0 + i as f32 * 18.0,
                     12.0,
                     t.text_muted,
                 );
@@ -1733,13 +2101,23 @@ impl App {
             .iter()
             .enumerate()
             {
-                self.prop_checkbox(
+                // Single items edit attributes; a multi-selection
+                // shows the aggregate (all/some/none) disabled
+                // rather than pretending one item speaks for all.
+                let state = if dlg.win_attrs & bit == *bit {
+                    crabby_core::BitState::All
+                } else if dlg.win_attrs_any & bit == *bit {
+                    crabby_core::BitState::Some
+                } else {
+                    crabby_core::BitState::None
+                };
+                self.prop_checkbox_tri(
                     p,
                     text,
                     prop_win_attr_rect(r, i),
                     label,
-                    dlg.win_attrs & bit != 0,
-                    true,
+                    state,
+                    dlg.single(),
                 );
             }
             text.draw(
@@ -2045,11 +2423,11 @@ impl App {
                 }
             }
             1 => {
-                if dlg.single() {
+                {
                     #[cfg(unix)]
                     {
                         dlg.mode_field_focused =
-                            dlg.mode.is_some() && prop_octal_rect(r).contains(pt);
+                            dlg.mode_editable() && prop_octal_rect(r).contains(pt);
                         if !dlg.mode_field_focused {
                             for row in 0..3 {
                                 for col in 0..3 {
@@ -2067,9 +2445,14 @@ impl App {
                     }
                     #[cfg(windows)]
                     {
-                        for (i, bit) in [0x2u32, 0x1, 0x4, 0x20].iter().enumerate() {
-                            if prop_win_attr_rect(r, i).contains(pt) {
-                                dlg.win_attrs ^= bit;
+                        // Multi-selection attributes are aggregate
+                        // and disabled; only single items edit.
+                        if dlg.single() {
+                            for (i, bit) in [0x2u32, 0x1, 0x4, 0x20].iter().enumerate() {
+                                if prop_win_attr_rect(r, i).contains(pt) {
+                                    dlg.win_attrs ^= bit;
+                                    dlg.win_attrs_any = dlg.win_attrs;
+                                }
                             }
                         }
                     }
@@ -2256,6 +2639,14 @@ mod tests {
             stats_rx: None,
             mode,
             orig_mode: mode,
+            multi_orig_modes: Vec::new(),
+            multi_set_bits: 0,
+            multi_clear_bits: 0,
+            multi_octal_override: None,
+            multi_all_dirs: false,
+            multi_owners_vary: false,
+            multi_groups_vary: false,
+            multi_not_owner: false,
             mode_field,
             mode_field_focused: true,
             uid: None,
@@ -2267,6 +2658,7 @@ mod tests {
             can_execute: false,
             win_attrs: 0,
             orig_win_attrs: 0,
+            win_attrs_any: 0,
             hash_state: HashState::Idle,
             hash_done_bytes: 0,
             sha256: String::new(),
@@ -2334,6 +2726,133 @@ mod tests {
         assert!(!dlg.mode_dirty());
         assert!(!dlg.octal_error());
         assert!(!dlg.read_only());
+    }
+
+    fn dlg_with_multi_modes(modes: Vec<Option<u32>>) -> PropertiesDlg {
+        let mut dlg = dlg_with_mode(None);
+        dlg.paths = (0..modes.len())
+            .map(|i| PathBuf::from(format!("/tmp/item{i}")))
+            .collect();
+        dlg.path = dlg.paths[0].clone();
+        dlg.multi_orig_modes = modes;
+        dlg.mode_field = TextField::new(ui::WidgetId(42), "mixed");
+        dlg.sync_mode_field();
+        dlg
+    }
+
+    #[test]
+    fn multi_aggregate_and_toggle_cycle() {
+        use crabby_core::BitState;
+        // Owner read on all, owner execute on some, group write
+        // on none, sticky on some.
+        let mut dlg = dlg_with_multi_modes(vec![Some(0o644), Some(0o755), Some(0o1755)]);
+        let agg = dlg.multi_pending_aggregate();
+        assert_eq!(agg.bit_state(0o400), BitState::All);
+        assert_eq!(agg.bit_state(0o100), BitState::Some);
+        assert_eq!(agg.bit_state(0o020), BitState::None);
+        assert_eq!(agg.bit_state(0o1000), BitState::Some);
+        assert!(!dlg.mode_dirty());
+        assert_eq!(dlg.mode_field.text(), "", "mixed has no octal mode");
+        assert!(!dlg.octal_error(), "empty mixed field is not an error");
+
+        // Mixed -> set for all (untouched bits keep per-item values).
+        dlg.toggle_mode_bit(0o100);
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o744), Some(0o755), Some(0o1755)]
+        );
+        assert!(dlg.mode_dirty());
+        // -> clear for all.
+        dlg.toggle_mode_bit(0o100);
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o644), Some(0o655), Some(0o1655)]
+        );
+        // -> restore the original mix, no longer dirty.
+        dlg.toggle_mode_bit(0o100);
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o644), Some(0o755), Some(0o1755)]
+        );
+        assert!(!dlg.mode_dirty());
+
+        // Uniform bit flips for all and back.
+        dlg.toggle_mode_bit(0o400);
+        assert_eq!(
+            dlg.multi_pending_aggregate().bit_state(0o400),
+            BitState::None
+        );
+        dlg.toggle_mode_bit(0o400);
+        assert!(!dlg.mode_dirty());
+        // Uniform-off bit sets for all and back.
+        dlg.toggle_mode_bit(0o020);
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o664), Some(0o775), Some(0o1775)]
+        );
+        dlg.toggle_mode_bit(0o020);
+        assert!(!dlg.mode_dirty());
+    }
+
+    #[test]
+    fn multi_octal_override_applies_to_all() {
+        let mut dlg = dlg_with_multi_modes(vec![Some(0o644), Some(0o600), None]);
+        assert!(dlg.mode_editable() == cfg!(unix));
+        // Invalid text blocks without touching pending modes.
+        dlg.mode_field.set_text("888");
+        dlg.apply_mode_field_text();
+        assert!(dlg.octal_error());
+        assert!(!dlg.mode_dirty());
+        // Valid octal applies to all readable items; the
+        // unreadable one stays skipped.
+        dlg.mode_field.set_text("640");
+        dlg.apply_mode_field_text();
+        assert!(!dlg.octal_error());
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o640), Some(0o640), None]
+        );
+        assert!(dlg.mode_dirty());
+        // Toggling a checkbox flips inside the uniform override.
+        dlg.toggle_mode_bit(0o100);
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o740), Some(0o740), None]
+        );
+        assert_eq!(dlg.mode_field.text(), "0740");
+        // Clearing the field drops the override.
+        dlg.mode_field.set_text("");
+        dlg.apply_mode_field_text();
+        assert_eq!(
+            dlg.multi_pending_modes(),
+            vec![Some(0o644), Some(0o600), None]
+        );
+        assert!(!dlg.mode_dirty());
+        assert!(!dlg.octal_error());
+    }
+
+    #[test]
+    fn multi_uniform_and_unreadable_states() {
+        // Uniform selection shows its octal mode and is not dirty.
+        let mut dlg = dlg_with_multi_modes(vec![Some(0o640), Some(0o640)]);
+        assert_eq!(dlg.mode_field.text(), "0640");
+        assert!(!dlg.mode_dirty());
+        dlg.toggle_mode_bit(0o004);
+        assert_eq!(dlg.mode_field.text(), "0644");
+        assert!(dlg.mode_dirty());
+
+        // Nothing readable: not editable, toggles are no-ops, no
+        // fake uniform mode.
+        let mut dlg = dlg_with_multi_modes(vec![None, None]);
+        assert!(!dlg.mode_editable());
+        dlg.toggle_mode_bit(0o400);
+        assert_eq!(dlg.multi_pending_modes(), vec![None, None]);
+        assert!(!dlg.mode_dirty());
+        assert_eq!(dlg.mode_field.text(), "");
+        assert!(!dlg.octal_error());
+        dlg.mode_field.set_text("644");
+        dlg.apply_mode_field_text();
+        assert_eq!(dlg.multi_octal_override, None);
     }
 
     #[test]

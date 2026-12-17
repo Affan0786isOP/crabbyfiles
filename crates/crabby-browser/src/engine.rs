@@ -2779,6 +2779,12 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
 pub enum Display {
     Block,
     Inline,
+    /// Atomic inline-level block container: width/height and
+    /// `overflow` apply (unlike a plain non-replaced inline
+    /// box, where CSS makes all three inapplicable). Laid out
+    /// as a block box, then placed in the line like a replaced
+    /// element; see `collect_inline_element`.
+    InlineBlock,
     Flex,
     Grid,
     None,
@@ -2903,21 +2909,125 @@ impl Overflow {
     }
 }
 
-/// Effective per-axis overflow: a `visible` axis paired with a
-/// scrollable one computes to `auto`; `clip` + `visible` stays
-/// one-axis clipping.
+/// Effective per-axis overflow (CSS Overflow 3 section 3):
+/// when one axis is scrollable (`hidden|auto|scroll`), a
+/// `visible` partner computes to `auto` and a `clip` partner
+/// computes to `hidden`. `clip` + `visible` is the one
+/// allowed mixed pair and stays one-axis clipping.
 pub fn effective_overflow(x: Overflow, y: Overflow) -> (Overflow, Overflow) {
-    let ex = if x == Overflow::Visible && y.is_scrollable() {
-        Overflow::Auto
-    } else {
-        x
+    let couple = |axis: Overflow, other: Overflow| {
+        if other.is_scrollable() {
+            match axis {
+                Overflow::Visible => Overflow::Auto,
+                Overflow::Clip => Overflow::Hidden,
+                kept => kept,
+            }
+        } else {
+            axis
+        }
     };
-    let ey = if y == Overflow::Visible && x.is_scrollable() {
-        Overflow::Auto
-    } else {
-        y
+    (couple(x, y), couple(y, x))
+}
+
+/// Which element's `overflow` propagated to the viewport
+/// (CSS Overflow 3 section 3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewportOverflowSource {
+    /// No root/body element to propagate from (or the root is
+    /// `display: none`): the viewport defaults to `auto`.
+    #[default]
+    None,
+    /// The root (`html`, or the document element of a
+    /// fragment) supplied the viewport values.
+    Root,
+    /// `html` was `visible` in both axes, so the first `body`
+    /// child's values supplied the viewport instead.
+    Body,
+}
+
+/// Result of root overflow propagation: the viewport's used
+/// per-axis values plus each element's used values (the
+/// element propagated from computes to `visible` in both
+/// axes; the other keeps its own values and clips/scrolls as
+/// an ordinary box).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootOverflow {
+    pub viewport_x: Overflow,
+    pub viewport_y: Overflow,
+    pub source: ViewportOverflowSource,
+    pub root_used: (Overflow, Overflow),
+    pub body_used: (Overflow, Overflow),
+}
+
+/// CSS Overflow 3 section 3.3 viewport propagation, as a pure
+/// function over the root and body computed values. `None`
+/// means the element is absent or `display: none` (a
+/// `display: none` body never propagates; the caller passes
+/// `root: None` for a `display: none` root and must then not
+/// propagate the body either -- see `layout_document_*`).
+/// Rules: the root's values apply to the viewport, except
+/// that an `html` root `visible` in both axes defers to its
+/// `body` child. On the viewport `visible` is interpreted as
+/// `auto` and `clip` as `hidden`, then the axis-coupling
+/// rule in [`effective_overflow`] applies. `contain` on
+/// html/body would disable body propagation in the spec;
+/// this engine does not parse `contain` yet, so there is
+/// nothing to disable (labeled limit).
+pub fn propagate_root_overflow(
+    root: Option<(Overflow, Overflow)>,
+    body: Option<(Overflow, Overflow)>,
+) -> RootOverflow {
+    let visible = (Overflow::Visible, Overflow::Visible);
+    let to_viewport = |(x, y): (Overflow, Overflow)| {
+        let map = |axis: Overflow| match axis {
+            Overflow::Visible => Overflow::Auto,
+            Overflow::Clip => Overflow::Hidden,
+            kept => kept,
+        };
+        effective_overflow(map(x), map(y))
     };
-    (ex, ey)
+    match (root, body) {
+        (Some(root_values), Some(body_values)) if root_values == visible => {
+            let (viewport_x, viewport_y) = to_viewport(body_values);
+            RootOverflow {
+                viewport_x,
+                viewport_y,
+                source: ViewportOverflowSource::Body,
+                root_used: root_values,
+                body_used: visible,
+            }
+        }
+        (Some(root_values), body_values) => {
+            let (viewport_x, viewport_y) = to_viewport(root_values);
+            RootOverflow {
+                viewport_x,
+                viewport_y,
+                source: ViewportOverflowSource::Root,
+                root_used: visible,
+                body_used: body_values.unwrap_or(visible),
+            }
+        }
+        (None, Some(body_values)) => {
+            // Fragment whose document element is the body
+            // itself: it is the root element, so it propagates
+            // as the root.
+            let (viewport_x, viewport_y) = to_viewport(body_values);
+            RootOverflow {
+                viewport_x,
+                viewport_y,
+                source: ViewportOverflowSource::Root,
+                root_used: visible,
+                body_used: visible,
+            }
+        }
+        (None, None) => RootOverflow {
+            viewport_x: Overflow::Auto,
+            viewport_y: Overflow::Auto,
+            source: ViewportOverflowSource::None,
+            root_used: visible,
+            body_used: visible,
+        },
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3340,7 +3450,8 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
                     "none" => Display::None,
-                    "inline" | "inline-block" => Display::Inline,
+                    "inline" => Display::Inline,
+                    "inline-block" => Display::InlineBlock,
                     // inline-flex/grid are block-level here (the
                     // container still lays out as flex/grid).
                     "flex" | "inline-flex" => Display::Flex,
@@ -4578,6 +4689,35 @@ impl Paint {
     }
 }
 
+/// Painted bounds of one display item in zoomed document
+/// px. Text width uses the approximate measure; block
+/// backgrounds/borders (the usual extent) are exact.
+fn paint_bounds(item: &Paint) -> ClipRect {
+    match item {
+        Paint::Fill { x, y, w, h, .. }
+        | Paint::Image { x, y, w, h, .. }
+        | Paint::Control { x, y, w, h, .. } => ClipRect {
+            x: *x,
+            y: *y,
+            w: *w,
+            h: *h,
+        },
+        Paint::Text {
+            x,
+            y,
+            text,
+            size,
+            bold,
+            ..
+        } => ClipRect {
+            x: *x,
+            y: y - size,
+            w: approx_measure(text, *size, *bold, None),
+            h: size * 1.35,
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkHit {
     pub x: f32,
@@ -4602,7 +4742,28 @@ pub struct Layout {
     /// `overflow:auto/scroll` boxes with scrollbar geometry,
     /// sorted by stacking key like paint.
     pub scroll_boxes: Vec<ScrollBox>,
+    /// Scrollable content height in zoomed document px (the
+    /// full extent, even when the viewport axis is `hidden`
+    /// and the shell must not scroll to it).
     pub height: f32,
+    /// Scrollable content width in zoomed document px: the
+    /// rightmost painted edge (ancestor-clipped paint counts
+    /// only where it paints), at least the viewport width.
+    /// Wide content past the viewport is reachable by
+    /// horizontal page scroll when the viewport x axis is
+    /// user-scrollable.
+    pub width: f32,
+    /// Used viewport overflow per axis after root/body
+    /// propagation (see [`propagate_root_overflow`]): never
+    /// `visible`/`clip` -- those interpret as `auto`/`hidden`
+    /// on the viewport. `hidden` locks that axis (no bar, no
+    /// wheel/keyboard scroll, paint clipped to the viewport
+    /// in the display list); `scroll` always shows its bar;
+    /// `auto` shows it only when content overflows.
+    pub viewport_overflow_x: Overflow,
+    pub viewport_overflow_y: Overflow,
+    /// Which element supplied the viewport overflow.
+    pub viewport_overflow_source: ViewportOverflowSource,
     /// Body background if the page set one.
     pub background: Option<CssColor>,
     /// Fragment targets: element `id` (and `<a name>`) to its
@@ -4612,6 +4773,37 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// How far the page may scroll horizontally in a viewport
+    /// of `viewport_w` zoomed px: zero unless the viewport x
+    /// axis is user-scrollable (`auto|scroll` after
+    /// propagation), so `html/body { overflow-x: hidden }`
+    /// (or `clip`, interpreted as `hidden`) really locks it.
+    pub fn max_scroll_x(&self, viewport_w: f32) -> f32 {
+        if self.viewport_overflow_x.is_user_scrollable() {
+            (self.width - viewport_w).max(0.0)
+        } else {
+            0.0
+        }
+    }
+    /// Vertical twin of [`Layout::max_scroll_x`].
+    pub fn max_scroll_y(&self, viewport_h: f32) -> f32 {
+        if self.viewport_overflow_y.is_user_scrollable() {
+            (self.height - viewport_h).max(0.0)
+        } else {
+            0.0
+        }
+    }
+    /// Viewport vertical bar: `scroll` always, `auto` only
+    /// when the content overflows, `hidden` never.
+    pub fn shows_viewport_vbar(&self, viewport_h: f32) -> bool {
+        self.viewport_overflow_y == Overflow::Scroll
+            || (self.viewport_overflow_y == Overflow::Auto && self.height > viewport_h)
+    }
+    /// Viewport horizontal bar, same rule as the vertical.
+    pub fn shows_viewport_hbar(&self, viewport_w: f32) -> bool {
+        self.viewport_overflow_x == Overflow::Scroll
+            || (self.viewport_overflow_x == Overflow::Auto && self.width > viewport_w)
+    }
     pub fn control_at(&self, x: f32, y: f32) -> Option<&ControlHit> {
         self.controls.iter().rev().find(|c| c.contains(x, y))
     }
@@ -4701,6 +4893,22 @@ struct InlineWord {
     style: ComputedStyle,
     link: Option<String>,
     atomic: Option<Atomic>,
+    /// `display: inline-block` box, pre-laid-out at the
+    /// origin during collection (its size must be known for
+    /// line breaking) and shifted into place by
+    /// `layout_inline`. The slice marks bracket everything it
+    /// emitted -- paint, links, controls, nested scroll
+    /// boxes -- and the anchor range its subtree recorded.
+    inline_block: Option<InlineBlockBox>,
+}
+
+struct InlineBlockBox {
+    /// Margin-box size in unzoomed px.
+    w: f32,
+    h: f32,
+    marks: (usize, usize, usize, usize),
+    end: (usize, usize, usize, usize),
+    anchors: (usize, usize),
 }
 
 /// A placed float's margin box, in unzoomed document coords.
@@ -4772,6 +4980,16 @@ struct Ctx<'a> {
     viewport_h: f32,
     /// Fragment anchors (unzoomed y), first occurrence wins.
     anchors: Vec<(String, f32)>,
+    /// Used-overflow overrides by element pointer: the
+    /// element whose overflow propagated to the viewport
+    /// computes to `visible` itself, whatever the cascade
+    /// said, so it neither clips nor records a scroll box.
+    overflow_override: HashMap<usize, (Overflow, Overflow)>,
+    /// Border-box size of the block most recently finished by
+    /// `layout_block_inner` (set after its children, so the
+    /// caller that just laid a box out reads its own size).
+    /// Inline-block collection uses it for the atomic width.
+    last_block_box: (f32, f32),
 }
 
 /// Lay the document out at `viewport_width` CSS px. Coordinates in
@@ -5074,6 +5292,8 @@ pub fn layout_document_viewport_with_scroll(
         viewport_w: width,
         viewport_h: height_vp,
         anchors: Vec::new(),
+        overflow_override: HashMap::new(),
+        last_block_box: (0.0, 0.0),
     };
     let body = doc.body();
     let root_style = ComputedStyle::default();
@@ -5089,6 +5309,53 @@ pub fn layout_document_viewport_with_scroll(
     };
     let body_style = computed_style(doc, &path, &parent_style);
     let background = body_style.background.or(parent_style.background);
+    // Root overflow propagation (CSS Overflow 3 section
+    // 3.3): html's values go to the viewport, unless html is
+    // visible in both axes and a body child exists, in which
+    // case body's do. The element propagated from then uses
+    // `visible` itself (override below), so e.g.
+    // `body { overflow: hidden }` locks page scroll instead
+    // of clipping the body box to its own content height,
+    // and `html { overflow: hidden } body { overflow: auto }`
+    // leaves body scrolling as an ordinary box inside a
+    // locked viewport. A display:none root propagates
+    // nothing; a display:none body never propagates.
+    let root_overflow = {
+        let html_el = html.filter(|html| !std::ptr::eq(*html, body));
+        let root_values = match html_el {
+            Some(_) if parent_style.display == Display::None => None,
+            Some(_) => Some((parent_style.overflow_x, parent_style.overflow_y)),
+            // No html element: the body (or fragment root) is
+            // the document element and propagates as root.
+            None => Some((body_style.overflow_x, body_style.overflow_y)),
+        };
+        let body_values = if html_el.is_some() && body_style.display != Display::None {
+            Some((body_style.overflow_x, body_style.overflow_y))
+        } else {
+            None
+        };
+        if html_el.is_some() && parent_style.display == Display::None {
+            propagate_root_overflow(None, None)
+        } else if html_el.is_none() {
+            propagate_root_overflow(root_values, None)
+        } else {
+            propagate_root_overflow(root_values, body_values)
+        }
+    };
+    match root_overflow.source {
+        ViewportOverflowSource::Body => {
+            ctx.overflow_override
+                .insert(body as *const Element as usize, root_overflow.body_used);
+        }
+        ViewportOverflowSource::Root => {
+            let target = html
+                .filter(|html| !std::ptr::eq(*html, body))
+                .unwrap_or(body);
+            ctx.overflow_override
+                .insert(target as *const Element as usize, root_overflow.root_used);
+        }
+        ViewportOverflowSource::None => {}
+    }
     let height = ctx.layout_block(body, &path, &parent_style, 0.0, 0.0, width, None);
     // Root abspos/fixed boxes deferred to the initial
     // containing block, whose height is the viewport height.
@@ -5114,6 +5381,96 @@ pub fn layout_document_viewport_with_scroll(
         })
         .fold(0.0f32, f32::max);
     let height = height.max(paint_bottom);
+    // Scrollable width, same rule as the height: rightmost
+    // painted edge, ancestor-clipped paint counting only
+    // where it paints. At least the viewport width, so a
+    // fitting page reports no horizontal overflow.
+    let paint_right = ctx
+        .items
+        .iter()
+        .map(|item| {
+            let bounds = paint_bounds(item);
+            let right = match item.clip() {
+                Some(clip) => bounds.right().min(clip.right()),
+                None => bounds.right(),
+            };
+            right / zoom
+        })
+        .fold(0.0f32, f32::max);
+    let content_width = width.max(paint_right);
+    // A `hidden` viewport axis (including propagated `clip`,
+    // interpreted as `hidden`) clips paint to the viewport
+    // in the display list itself: the shell cannot scroll
+    // that axis, so nothing may paint or hit-test past the
+    // viewport edge. User-scrollable axes keep their full
+    // extent for the shell's page scroll. Extents above were
+    // measured first, so `Layout::width/height` still report
+    // the full scrollable size.
+    if root_overflow.viewport_x == Overflow::Hidden || root_overflow.viewport_y == Overflow::Hidden
+    {
+        const SPAN: f32 = 1_000_000.0;
+        let rect = ClipRect {
+            x: if root_overflow.viewport_x == Overflow::Hidden {
+                0.0
+            } else {
+                -SPAN
+            },
+            y: if root_overflow.viewport_y == Overflow::Hidden {
+                0.0
+            } else {
+                -SPAN
+            },
+            w: if root_overflow.viewport_x == Overflow::Hidden {
+                width * zoom
+            } else {
+                SPAN * 2.0
+            },
+            h: if root_overflow.viewport_y == Overflow::Hidden {
+                height_vp * zoom
+            } else {
+                SPAN * 2.0
+            },
+        };
+        for item in &mut ctx.items {
+            let clip = item.clip_mut();
+            *clip = Some(match *clip {
+                Some(existing) => existing.intersect(rect),
+                None => rect,
+            });
+        }
+        for link in &mut ctx.links {
+            let hit = ClipRect {
+                x: link.x,
+                y: link.y,
+                w: link.w,
+                h: link.h,
+            }
+            .intersect(rect);
+            link.x = hit.x;
+            link.y = hit.y;
+            link.w = hit.w;
+            link.h = hit.h;
+        }
+        for control in &mut ctx.controls {
+            let hit = ClipRect {
+                x: control.x,
+                y: control.y,
+                w: control.w,
+                h: control.h,
+            }
+            .intersect(rect);
+            control.x = hit.x;
+            control.y = hit.y;
+            control.w = hit.w;
+            control.h = hit.h;
+        }
+        for b in &mut ctx.scroll_boxes {
+            b.clip = Some(match b.clip {
+                Some(existing) => existing.intersect(rect),
+                None => rect,
+            });
+        }
+    }
     // Painting order: stable sort by stacking key. Links and
     // controls sort the same way so hit tests (reverse scan)
     // find the topmost box first.
@@ -5127,6 +5484,10 @@ pub fn layout_document_viewport_with_scroll(
         controls: ctx.controls,
         scroll_boxes: ctx.scroll_boxes,
         height: height * zoom,
+        width: content_width * zoom,
+        viewport_overflow_x: root_overflow.viewport_x,
+        viewport_overflow_y: root_overflow.viewport_y,
+        viewport_overflow_source: root_overflow.source,
         background,
         anchors: ctx
             .anchors
@@ -5469,7 +5830,19 @@ impl Ctx<'_> {
         forced_h: Option<f32>,
         forced_w: Option<f32>,
     ) -> f32 {
-        let style = computed_style(self.doc, path, parent);
+        let mut style = computed_style(self.doc, path, parent);
+        if let Some((ox, oy)) = self
+            .overflow_override
+            .get(&(el as *const Element as usize))
+            .copied()
+        {
+            // Propagated to the viewport: used value here is
+            // `visible`, so no clip, no scroll box, no BFC
+            // from overflow.
+            style.overflow_x = ox;
+            style.overflow_y = oy;
+            style.overflow_bfc = ox.is_scrollable() || oy.is_scrollable();
+        }
         if style.display == Display::None {
             return 0.0;
         }
@@ -5510,17 +5883,24 @@ impl Ctx<'_> {
             - style.padding[1]
             - style.padding[3]
             - style.border_width * 2.0;
+        // An explicit width wider than the containing block
+        // overflows it (CSS 2.1 section 10.3.3: the used
+        // margin-right absorbs the difference in LTR); it is
+        // not clamped to fit. That overflow is what ancestor
+        // overflow clips cut and what scrollable-overflow /
+        // root horizontal scroll ranges measure. Flex/grid/
+        // float/abspos sizing still imposes `forced_w` below.
         if let Some(w) = style.width {
-            content_w = content_w.min(w);
+            content_w = w;
         }
         if let Some(pct) = style.width_pct {
-            content_w = content_w.min(avail_w * pct / 100.0);
+            content_w = avail_w * pct / 100.0;
         }
         if let Some(max) = style.max_width {
             content_w = content_w.min(max);
         }
         if let Some(min_w) = style.min_width {
-            content_w = content_w.max(min_w.min(avail_w.max(20.0)));
+            content_w = content_w.max(min_w);
         }
         if let Some(forced) = forced_w {
             content_w = forced;
@@ -5662,6 +6042,7 @@ impl Ctx<'_> {
         // flex/grid containers. Other blocks let floats
         // overflow into following content, per CSS.
         let is_bfc = style.overflow_bfc
+            || style.display == Display::InlineBlock
             || style.float != FloatSide::None
             || matches!(style.position, Position::Absolute | Position::Fixed)
             || matches!(style.display, Display::Flex | Display::Grid);
@@ -5785,6 +6166,7 @@ impl Ctx<'_> {
                 self.fill(fx, fy, fw, fh, color);
             }
         }
+        self.last_block_box = (box_w, box_h);
         if el.tag == "blockquote" {
             self.fill(
                 box_x - 12.0,
@@ -6155,30 +6537,7 @@ impl Ctx<'_> {
             }
         };
         for item in &self.items[start.0..] {
-            let bounds = match item {
-                Paint::Fill { x, y, w, h, .. }
-                | Paint::Image { x, y, w, h, .. }
-                | Paint::Control { x, y, w, h, .. } => ClipRect {
-                    x: *x,
-                    y: *y,
-                    w: *w,
-                    h: *h,
-                },
-                Paint::Text {
-                    x,
-                    y,
-                    text,
-                    size,
-                    bold,
-                    ..
-                } => ClipRect {
-                    x: *x,
-                    y: y - size,
-                    w: approx_measure(text, *size, *bold, None),
-                    h: size * 1.35,
-                },
-            };
-            grow(bounds, item.clip());
+            grow(paint_bounds(item), item.clip());
         }
         for link in &self.links[start.1..] {
             grow(
@@ -6237,8 +6596,9 @@ impl Ctx<'_> {
         box_w: f32,
         box_h: f32,
     ) {
-        let clip_x = style.overflow_x != Overflow::Visible || style.overflow_y.is_scrollable();
-        let clip_y = style.overflow_y != Overflow::Visible || style.overflow_x.is_scrollable();
+        let (eff_x, eff_y) = effective_overflow(style.overflow_x, style.overflow_y);
+        let clip_x = eff_x != Overflow::Visible;
+        let clip_y = eff_y != Overflow::Visible;
         if !clip_x && !clip_y {
             return;
         }
@@ -7926,6 +8286,7 @@ impl Ctx<'_> {
                 style: style.clone(),
                 link: link.map(|l| l.to_string()),
                 atomic: None,
+                inline_block: None,
             });
         }
     }
@@ -7950,12 +8311,74 @@ impl Ctx<'_> {
             self.defer(el, path, parent, &style, static_pos.0, static_pos.1, 0.0);
             return;
         }
+        // Atomic inline-level block container: width/height
+        // and overflow apply, so lay the box out now (at the
+        // origin; `layout_inline` shifts the emitted slice
+        // into its line position, clips and nested scroll
+        // boxes included). Replaced/control tags keep their
+        // atomic paths below -- their box is the widget/image
+        // rect itself, so overflow has nothing to clip.
+        // A plain non-replaced inline box is the opposite:
+        // CSS Overflow applies to block containers and
+        // inline-blocks, not to `display: inline`, where
+        // width/height/overflow are inapplicable and the
+        // content simply flows and wraps with the line (the
+        // `_` arm below). No clip is invented for it.
+        if style.display == Display::InlineBlock
+            && el.tag != "img"
+            && el.tag != "picture"
+            && !Self::is_control_tag(&el.tag)
+        {
+            let padding_lr = style.padding[1] + style.padding[3];
+            let border_lr = style.border_width * 2.0;
+            let margin_lr = style.margin[1] + style.margin[3];
+            let (avail_w, forced_w) = if let Some(w) = style.width {
+                (w + padding_lr + border_lr + margin_lr, None)
+            } else if let Some(pct) = style.width_pct {
+                // Percentage against the containing block;
+                // collection does not know it yet, so the
+                // viewport stands in (labeled approximation,
+                // exact for top-level inline-blocks).
+                let content = (self.viewport_w * pct / 100.0).max(20.0);
+                (content + padding_lr + border_lr + margin_lr, Some(content))
+            } else {
+                // Shrink-to-fit, estimated like flex/grid items.
+                let est = (self.intrinsic_width(el, path, parent, self.viewport_w) - padding_lr)
+                    .clamp(20.0, self.viewport_w.max(20.0));
+                (self.viewport_w, Some(est))
+            };
+            let marks = self.marks();
+            let anchors_start = self.anchors.len();
+            let h =
+                self.layout_block_forced(el, path, parent, 0.0, 0.0, avail_w, None, None, forced_w);
+            let w = self.last_block_box.0 + margin_lr;
+            if style.position == Position::Relative {
+                let (dx, dy) = Self::relative_offset(&style, self.viewport_w);
+                let end = self.marks();
+                self.shift_slices(marks, end, dx, dy);
+            }
+            out.push(InlineWord {
+                text: String::new(),
+                style,
+                link: link.map(|l| l.to_string()),
+                atomic: None,
+                inline_block: Some(InlineBlockBox {
+                    w,
+                    h,
+                    marks,
+                    end: self.marks(),
+                    anchors: (anchors_start, self.anchors.len()),
+                }),
+            });
+            return;
+        }
         match el.tag.as_str() {
             "br" => out.push(InlineWord {
                 text: "\n".into(),
                 style,
                 link: None,
                 atomic: None,
+                inline_block: None,
             }),
             "img" => {
                 let atomic = self.image_atomic(el, &style);
@@ -7970,6 +8393,7 @@ impl Ctx<'_> {
                     style,
                     link: link.map(|l| l.to_string()),
                     atomic: Some(atomic),
+                    inline_block: None,
                 });
             }
             "picture" => {
@@ -8000,6 +8424,7 @@ impl Ctx<'_> {
                         style,
                         link: None,
                         atomic: Some(atomic),
+                        inline_block: None,
                     });
                 }
             }
@@ -8090,9 +8515,18 @@ impl Ctx<'_> {
             let mut line_w = 0.0f32;
             while i < words.len() && words[i].text != "\n" {
                 let word = &words[i];
-                let width = match &word.atomic {
-                    Some(atomic) => atomic.w.min(avail.max(24.0)),
-                    None => self.measure_str(&word.text, &word.style),
+                let width = if let Some(block) = &word.inline_block {
+                    // Atomic: the box keeps its width even when
+                    // wider than the line (it then sits alone
+                    // and overflows the line box visibly, as a
+                    // long word does; its own overflow clip
+                    // still bounds its descendants).
+                    block.w
+                } else {
+                    match &word.atomic {
+                        Some(atomic) => atomic.w.min(avail.max(24.0)),
+                        None => self.measure_str(&word.text, &word.style),
+                    }
                 };
                 let gap = if line.is_empty() {
                     0.0
@@ -8131,7 +8565,13 @@ impl Ctx<'_> {
                     })
                 })
                 .fold(0.0f32, f32::max);
-            let line_h = text_line_h.max(atomic_h + 4.0);
+            let block_h = line
+                .iter()
+                .filter_map(|p| words[p.idx].inline_block.as_ref().map(|b| b.h))
+                .fold(0.0f32, f32::max);
+            let line_h = text_line_h
+                .max(if atomic_h > 0.0 { atomic_h + 4.0 } else { 0.0 })
+                .max(block_h);
             let total_w = line.last().map(|p| p.dx + p.width).unwrap_or(0.0);
             let align_dx = match block_style.align {
                 Align::Left => 0.0,
@@ -8142,7 +8582,21 @@ impl Ctx<'_> {
                 let word = &words[placed.idx];
                 let wx = x + li + align_dx + placed.dx;
                 let baseline = cursor + max_size;
-                if let Some(atomic) = &word.atomic {
+                if let Some(block) = &word.inline_block {
+                    // Bottom-aligned in the line box. For a
+                    // non-visible overflow that is also the
+                    // spec baseline (bottom margin edge); for
+                    // visible overflow the true last-line
+                    // baseline is approximated by the bottom
+                    // edge (labeled limit). The pre-laid slice
+                    // -- paint, hit boxes, nested scroll boxes
+                    // and their clips -- shifts as one.
+                    let ay = cursor + (line_h - block.h).max(0.0);
+                    self.shift_slices(block.marks, block.end, wx, ay);
+                    for (_, anchor_y) in &mut self.anchors[block.anchors.0..block.anchors.1] {
+                        *anchor_y += ay;
+                    }
+                } else if let Some(atomic) = &word.atomic {
                     let ah = if atomic.w > 0.0 && placed.width < atomic.w {
                         atomic.h * placed.width / atomic.w
                     } else {
@@ -10774,9 +11228,11 @@ mod tests {
             <div class=\"clip\"><div class=\"kid\"></div></div></body></html>";
         let (_doc, layout) = laid_out(html, "https://example.com/");
         let (kx, ky, kw, kh, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
-        // In-flow width clamps to the 200px content box; the
-        // relative shift pushes the right edge past the clip.
-        assert_eq!((kx, ky, kw, kh), (75.0, 15.0, 200.0, 300.0));
+        // The 400px kid overflows the 200px content box (an
+        // explicit width is not clamped to fit) and the
+        // relative shift pushes it further right; the clip
+        // below is what bounds its paint.
+        assert_eq!((kx, ky, kw, kh), (75.0, 15.0, 400.0, 300.0));
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
             Some(ClipRect {
@@ -11237,7 +11693,9 @@ mod tests {
     fn visible_axis_paired_with_scrollable_computes_to_auto() {
         // overflow-y:auto alone: x computes to auto too, so a
         // wide kid gets a horizontal bar; overflow-x:clip with
-        // overflow-y:auto clips x with no bar but scrolls y.
+        // overflow-y:auto computes x to hidden (axis coupling:
+        // clip beside a scrollable axis), so it clips x with
+        // no bar and no offset but still scrolls y.
         let html = "<html><head><style>body{margin:0}\
             .a{width:200px;height:100px;overflow-y:auto}\
             .b{width:200px;height:100px;overflow-x:clip;overflow-y:auto}\
@@ -11250,13 +11708,509 @@ mod tests {
         assert_eq!(layout.scroll_boxes.len(), 2);
         assert_eq!(layout.scroll_boxes[0].overflow_x, Overflow::Auto);
         assert!(layout.scroll_boxes[0].shows_hbar());
-        assert_eq!(layout.scroll_boxes[1].overflow_x, Overflow::Clip);
+        assert_eq!(layout.scroll_boxes[1].overflow_x, Overflow::Hidden);
         assert!(!layout.scroll_boxes[1].shows_hbar());
         assert!(layout.scroll_boxes[1].shows_vbar());
         assert_eq!(layout.scroll_boxes[1].max_x(), 150.0, "extent known");
         assert_eq!(
             layout.scroll_boxes[1].scroll_x, 0.0,
-            "clip axis never offsets"
+            "hidden axis never offsets"
+        );
+    }
+
+    fn laid_out_vp(html: &str, w: f32, h: f32, state: &ScrollState) -> Layout {
+        let doc = parse_html(html, "https://example.com/");
+        layout_document_viewport_with_scroll(
+            &doc,
+            w,
+            h,
+            1.0,
+            &approx_measure,
+            &FormState::default(),
+            state,
+        )
+    }
+
+    #[test]
+    fn root_overflow_propagation_matrix() {
+        use Overflow::{Auto, Clip, Hidden, Scroll, Visible};
+        use ViewportOverflowSource::{Body, None as NoSource, Root};
+        // (root, body) -> (viewport, source, root_used, body_used)
+        let cases: &[(
+            Option<(Overflow, Overflow)>,
+            Option<(Overflow, Overflow)>,
+            (Overflow, Overflow),
+            ViewportOverflowSource,
+            (Overflow, Overflow),
+            (Overflow, Overflow),
+        )] = &[
+            // Default page: html visible defers to body, whose
+            // visible interprets as auto on the viewport.
+            (
+                Some((Visible, Visible)),
+                Some((Visible, Visible)),
+                (Auto, Auto),
+                Body,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // body overflow hidden locks the viewport.
+            (
+                Some((Visible, Visible)),
+                Some((Hidden, Hidden)),
+                (Hidden, Hidden),
+                Body,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // One body axis only: the visible partner is auto.
+            (
+                Some((Visible, Visible)),
+                Some((Visible, Scroll)),
+                (Auto, Scroll),
+                Body,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // body clip interprets as hidden on the viewport.
+            (
+                Some((Visible, Visible)),
+                Some((Clip, Visible)),
+                (Hidden, Auto),
+                Body,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // html non-visible in either axis wins; body keeps
+            // its own values as an ordinary box.
+            (
+                Some((Hidden, Visible)),
+                Some((Auto, Auto)),
+                (Hidden, Auto),
+                Root,
+                (Visible, Visible),
+                (Auto, Auto),
+            ),
+            (
+                Some((Visible, Clip)),
+                Some((Hidden, Hidden)),
+                (Auto, Hidden),
+                Root,
+                (Visible, Visible),
+                (Hidden, Hidden),
+            ),
+            (
+                Some((Clip, Clip)),
+                Some((Scroll, Scroll)),
+                (Hidden, Hidden),
+                Root,
+                (Visible, Visible),
+                (Scroll, Scroll),
+            ),
+            (
+                Some((Scroll, Visible)),
+                Some((Hidden, Hidden)),
+                (Scroll, Auto),
+                Root,
+                (Visible, Visible),
+                (Hidden, Hidden),
+            ),
+            // Axis coupling on the viewport pair itself.
+            (
+                Some((Clip, Auto)),
+                Some((Visible, Visible)),
+                (Hidden, Auto),
+                Root,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // No body (display:none/absent): root propagates.
+            (
+                Some((Visible, Visible)),
+                None,
+                (Auto, Auto),
+                Root,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // Fragment body is the root element.
+            (
+                None,
+                Some((Hidden, Visible)),
+                (Hidden, Auto),
+                Root,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+            // Nothing to propagate from.
+            (
+                None,
+                None,
+                (Auto, Auto),
+                NoSource,
+                (Visible, Visible),
+                (Visible, Visible),
+            ),
+        ];
+        for (root, body, viewport, source, root_used, body_used) in cases {
+            let got = propagate_root_overflow(*root, *body);
+            assert_eq!(
+                (got.viewport_x, got.viewport_y),
+                *viewport,
+                "viewport for root={root:?} body={body:?}"
+            );
+            assert_eq!(got.source, *source, "source for {root:?}/{body:?}");
+            assert_eq!(got.root_used, *root_used, "root used {root:?}/{body:?}");
+            assert_eq!(got.body_used, *body_used, "body used {root:?}/{body:?}");
+        }
+        // Axis coupling in isolation.
+        assert_eq!(effective_overflow(Clip, Auto), (Hidden, Auto));
+        assert_eq!(effective_overflow(Auto, Clip), (Auto, Hidden));
+        assert_eq!(effective_overflow(Clip, Visible), (Clip, Visible));
+        assert_eq!(effective_overflow(Visible, Clip), (Visible, Clip));
+        assert_eq!(effective_overflow(Visible, Hidden), (Auto, Hidden));
+    }
+
+    #[test]
+    fn body_overflow_hidden_locks_viewport() {
+        // The modal-lock pattern: body overflow hidden must
+        // lock page scroll and clip paint at the viewport,
+        // not clip the body box to its own content height.
+        let html = "<html><head><style>body{margin:0;overflow:hidden}\
+            .kid{width:200px;height:2000px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            layout.viewport_overflow_source,
+            ViewportOverflowSource::Body
+        );
+        assert_eq!(
+            (layout.viewport_overflow_x, layout.viewport_overflow_y),
+            (Overflow::Hidden, Overflow::Hidden)
+        );
+        assert!(layout.scroll_boxes.is_empty(), "body used value is visible");
+        assert_eq!(layout.height, 2000.0, "full extent still reported");
+        assert_eq!(layout.max_scroll_y(800.0), 0.0, "axis locked");
+        assert!(!layout.shows_viewport_vbar(800.0));
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("viewport clip");
+        assert!(clip.bottom() <= 800.0 && clip.right() <= 900.0, "{clip:?}");
+    }
+
+    #[test]
+    fn html_overflow_wins_body_scrolls_as_box() {
+        // html hidden propagates; body's own overflow:auto
+        // (fixed height) remains a real scroll box inside the
+        // locked viewport, with working offsets.
+        let html = "<html><head><style>html{overflow:hidden}\
+            body{margin:0;height:300px;overflow:auto}\
+            .kid{width:200px;height:900px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            layout.viewport_overflow_source,
+            ViewportOverflowSource::Root
+        );
+        assert_eq!(layout.viewport_overflow_y, Overflow::Hidden);
+        assert_eq!(layout.max_scroll_y(800.0), 0.0);
+        assert_eq!(layout.scroll_boxes.len(), 1, "body is its own scroller");
+        let b = &layout.scroll_boxes[0];
+        assert_eq!((b.h, b.max_y()), (300.0, 600.0));
+        assert!(b.shows_vbar());
+        let mut state = ScrollState::new();
+        state.set(&b.key, 0.0, 120.0);
+        let layout = laid_out_vp(html, 900.0, 800.0, &state);
+        assert_eq!(layout.scroll_boxes[0].scroll_y, 120.0);
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -120.0);
+    }
+
+    #[test]
+    fn root_scroll_and_clip_viewport_bars() {
+        // body overflow-y:scroll: bar shows even though the
+        // content fits; x visible interprets as auto.
+        let html = "<html><head><style>body{margin:0;overflow-y:scroll}\
+            </style></head><body><p>Short</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            (layout.viewport_overflow_x, layout.viewport_overflow_y),
+            (Overflow::Auto, Overflow::Scroll)
+        );
+        assert!(layout.shows_viewport_vbar(800.0), "scroll always bars");
+        assert!(!layout.shows_viewport_hbar(900.0));
+        assert_eq!(layout.max_scroll_y(800.0), 0.0, "fits, nothing to scroll");
+
+        // body overflow-x:clip locks horizontal scroll (clip
+        // interprets as hidden on the viewport) and clips the
+        // wide kid at the viewport edge; y stays auto.
+        let html = "<html><head><style>body{margin:0;overflow-x:clip}\
+            .kid{width:2000px;height:50px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            (layout.viewport_overflow_x, layout.viewport_overflow_y),
+            (Overflow::Hidden, Overflow::Auto)
+        );
+        assert_eq!(layout.width, 2000.0, "extent known");
+        assert_eq!(layout.max_scroll_x(900.0), 0.0, "x locked");
+        assert!(!layout.shows_viewport_hbar(900.0));
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("x clip");
+        assert!(clip.right() <= 900.0, "{clip:?}");
+        assert!(clip.h > 800.0, "y axis unclipped: {clip:?}");
+    }
+
+    #[test]
+    fn default_root_auto_scrolls_both_axes() {
+        // No overflow anywhere: viewport auto/auto, wide and
+        // tall content both reachable, bars only on overflow.
+        let html = "<html><head><style>body{margin:0}\
+            .kid{width:2000px;height:2000px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            (layout.viewport_overflow_x, layout.viewport_overflow_y),
+            (Overflow::Auto, Overflow::Auto)
+        );
+        assert_eq!((layout.width, layout.height), (2000.0, 2000.0));
+        assert_eq!(layout.max_scroll_x(900.0), 1100.0);
+        assert_eq!(layout.max_scroll_y(800.0), 1200.0);
+        assert!(layout.shows_viewport_hbar(900.0) && layout.shows_viewport_vbar(800.0));
+        assert_eq!(fill_clip(&layout, CssColor::rgb(255, 0, 0)), None);
+
+        // body overflow:auto propagates instead of making the
+        // body a second scroller over the page scroll.
+        let html = "<html><head><style>body{margin:0;overflow:auto}\
+            .kid{width:200px;height:2000px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert!(layout.scroll_boxes.is_empty(), "no double scroller");
+        assert_eq!(layout.max_scroll_y(800.0), 1200.0);
+
+        // display:none body never propagates its hidden.
+        let html = "<html><head><style>body{display:none;overflow:hidden}\
+            </style></head><body><p>Gone</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            layout.viewport_overflow_source,
+            ViewportOverflowSource::Root
+        );
+        assert_eq!(layout.viewport_overflow_y, Overflow::Auto);
+    }
+
+    #[test]
+    fn inline_block_overflow_hidden_clips_in_line() {
+        // The chip sits in the line between two words; its
+        // oversized kid clips to the chip padding box and
+        // nothing paints past it; the next line clears it.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .ib{display:inline-block;width:120px;height:40px;overflow:hidden;\
+            background:yellow}\
+            .kid{width:300px;height:200px;background:red}\
+            </style></head><body><p>Before <span class=\"ib\"><div class=\"kid\"></div></span> After</p>\
+            <p>NextLine</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let (yx, yy, yw, yh, _) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert_eq!((yw, yh), (120.0, 40.0), "chip keeps its size");
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: yx,
+                y: yy,
+                w: 120.0,
+                h: 40.0
+            }),
+            "kid clipped to the chip, no paint escape"
+        );
+        assert!(layout.scroll_boxes.is_empty());
+        let (bx, by) = text_pos(&layout, "Before");
+        let (ax, ay) = text_pos(&layout, "After");
+        assert!(
+            bx < yx && ax >= yx + 120.0,
+            "words flank the chip {bx} {yx} {ax}"
+        );
+        assert!((by - ay).abs() < 0.6, "same line");
+        let (_, ny) = text_pos(&layout, "NextLine");
+        assert!(
+            ny >= yy + 40.0,
+            "next line below chip: {ny} vs {}",
+            yy + 40.0
+        );
+        // Clipped kid does not extend the page.
+        assert!(layout.height < 120.0, "height {}", layout.height);
+    }
+
+    #[test]
+    fn inline_block_overflow_auto_scrolls() {
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .ib{display:inline-block;width:120px;height:40px;overflow:auto;\
+            background:yellow}\
+            .kid{width:300px;height:200px;background:red}\
+            </style></head><body><p>Lead <span class=\"ib\"><div class=\"kid\"></div></span> Tail</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1);
+        let b = layout.scroll_boxes[0].clone();
+        assert_eq!((b.w, b.h), (120.0, 40.0));
+        assert_eq!((b.content_w, b.content_h), (300.0, 200.0));
+        assert_eq!((b.max_x(), b.max_y()), (180.0, 160.0));
+        assert!(b.shows_vbar() && b.shows_hbar());
+        let (kx, ky, _, _, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        assert_eq!((kx, ky), (b.x, b.y), "kid starts at chip origin");
+        // Offset translates the kid under the unmoved clip.
+        let mut state = ScrollState::new();
+        state.set(&b.key, 60.0, 50.0);
+        let layout = laid_out_vp(html, 900.0, 800.0, &state);
+        let b2 = &layout.scroll_boxes[0];
+        assert_eq!((b2.scroll_x, b2.scroll_y), (60.0, 50.0));
+        assert_eq!((b2.x, b2.y), (b.x, b.y), "chip itself does not move");
+        let (kx, ky, _, _, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        assert_eq!((kx, ky), (b.x - 60.0, b.y - 50.0));
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: b.x,
+                y: b.y,
+                w: 120.0,
+                h: 40.0
+            })
+        );
+        // Wheel routing finds the chip.
+        assert!(layout.scroll_box_at(b.x + 10.0, b.y + 10.0).is_some());
+    }
+
+    #[test]
+    fn inline_block_scroll_clip_and_shrink_to_fit() {
+        // scroll: bars even when content fits. clip: clips,
+        // no box. Shrink-to-fit visible chip hugs its text.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .sc{display:inline-block;width:120px;height:40px;overflow:scroll;background:yellow}\
+            .cl{display:inline-block;width:120px;height:40px;overflow:clip;background:blue}\
+            .fit{display:inline-block;padding:4px 10px;background:green}\
+            .kid{width:300px;height:200px;background:red}\
+            .small{width:50px;height:20px;background:red}\
+            </style></head><body><p><span class=\"sc\"><div class=\"small\"></div></span>\
+            <span class=\"cl\"><div class=\"kid\"></div></span>\
+            <span class=\"fit\">Chip</span> End</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1, "only the scroll chip");
+        let b = &layout.scroll_boxes[0];
+        assert!(b.shows_vbar() && b.shows_hbar(), "scroll always bars");
+        assert_eq!(b.max_y(), 0.0);
+        // Clip chip's kid (second red fill) is clipped to it.
+        let (bx, by, bw, bh, _) = fill_paint(&layout, CssColor::rgb(0, 0, 255));
+        let red_clips: Vec<Option<ClipRect>> = layout
+            .items
+            .iter()
+            .filter_map(|p| match p {
+                Paint::Fill { color, clip, .. } if *color == CssColor::rgb(255, 0, 0) => {
+                    Some(*clip)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            red_clips.contains(&Some(ClipRect {
+                x: bx,
+                y: by,
+                w: bw,
+                h: bh
+            })),
+            "clip chip clips its kid: {red_clips:?}"
+        );
+        // Shrink-to-fit: green chip is text + padding, and
+        // the following word sits beside it on the line.
+        let (gx, _, gw, _, _) = fill_paint(&layout, CssColor::rgb(0, 128, 0));
+        assert!(gw > 40.0 && gw < 110.0, "shrink width {gw}");
+        let (ex, _) = text_pos(&layout, "End");
+        assert!(ex >= gx + gw, "End beside chip {ex} vs {}", gx + gw);
+    }
+
+    #[test]
+    fn plain_inline_overflow_is_inapplicable() {
+        // CSS Overflow does not apply to a non-replaced
+        // inline box: width/height/overflow are ignored, the
+        // words flow and wrap inside the container, no clip
+        // or scroll box is invented, and nothing paints past
+        // the container edge.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .box{width:300px}\
+            .in{overflow:hidden;width:40px;height:10px}\
+            </style></head><body><div class=\"box\"><p><span class=\"in\">\
+            alpha bravo charlie delta echo foxtrot golf hotel india juliet</span></p></div>\
+            <p>AfterBox</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert!(layout.scroll_boxes.is_empty());
+        for word in ["alpha", "charlie", "foxtrot", "juliet"] {
+            let (x, _) = text_pos(&layout, word);
+            assert!(x < 300.0, "{word} inside container x={x}");
+            assert_eq!(text_clip(&layout, word), None, "no invented clip");
+        }
+        // Wrapped over several lines, not clipped to 10px.
+        let (_, ay) = text_pos(&layout, "alpha");
+        let (_, jy) = text_pos(&layout, "juliet");
+        assert!(jy > ay + 20.0, "wrapped: {ay} -> {jy}");
+        let (_, after_y) = text_pos(&layout, "AfterBox");
+        assert!(after_y > jy, "following content below the wrap");
+    }
+
+    #[test]
+    fn inline_block_inside_scroller_moves_with_it() {
+        // An auto chip inside an auto page scroller: the
+        // outer offset moves the chip and its bar geometry;
+        // the chip's own offset still applies inside.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .outer{width:400px;height:100px;overflow:auto}\
+            .spacer{height:60px}\
+            .ib{display:inline-block;width:120px;height:40px;overflow:auto}\
+            .kid{width:300px;height:200px;background:red}\
+            .tail{height:200px}\
+            </style></head><body><div class=\"outer\"><div class=\"spacer\"></div>\
+            <p><span class=\"ib\"><div class=\"kid\"></div></span></p>\
+            <div class=\"tail\"></div></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 2);
+        let chip = layout
+            .scroll_boxes
+            .iter()
+            .find(|b| b.w == 120.0)
+            .expect("chip box")
+            .clone();
+        let outer = layout
+            .scroll_boxes
+            .iter()
+            .find(|b| b.w == 400.0)
+            .expect("outer box")
+            .clone();
+        assert_eq!(chip.y, 60.0);
+        assert_eq!(
+            chip.clip,
+            Some(ClipRect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 100.0
+            }),
+            "chip clipped by outer scroller"
+        );
+        let mut state = ScrollState::new();
+        state.set(&outer.key, 0.0, 50.0);
+        state.set(&chip.key, 0.0, 30.0);
+        let layout = laid_out_vp(html, 900.0, 800.0, &state);
+        let chip2 = layout
+            .scroll_boxes
+            .iter()
+            .find(|b| b.w == 120.0)
+            .expect("chip box");
+        assert_eq!(chip2.y, 10.0, "chip moved up by outer offset");
+        assert_eq!(chip2.scroll_y, 30.0);
+        // Kid: natural 60 - outer 50 - chip 30 = -20, clipped
+        // to the moved chip (10..50) inside the outer clip.
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -20.0);
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: 0.0,
+                y: 10.0,
+                w: 120.0,
+                h: 40.0
+            })
         );
     }
 

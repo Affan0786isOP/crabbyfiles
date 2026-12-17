@@ -25,12 +25,25 @@
 //!   including compressed chunks and encoded headers, so archives
 //!   created at default settings list and extract), Deflate (via
 //!   [`crate::archive::inflate`]), BZip2 (via [`crate::bzip2`]),
-//!   Delta filter
+//!   Delta filter, and AES-256 encryption (coder `06F10701`:
+//!   SHA-256 key derivation over the UTF-16LE password, AES-256-CBC
+//!   via the audited pure-Rust `aes`/`sha2` crates behind
+//!   `foundation`; CBC itself is our construction over that block
+//!   cipher, like CMAC/CCM). Encrypted folders chain with the
+//!   coders above in the usual order (e.g. Deflate/LZMA then AES
+//!   when writing, AES first when reading), and an AES-coded
+//!   encoded header (7-Zip's "encrypt file names") lists/reads
+//!   through the `*_with_password` entry points. Without a
+//!   password, encrypted data is refused as password-required;
+//!   7z has no password verifier or MAC, so a wrong password is
+//!   detected by the downstream coder/CRC failing and reported
+//!   as "wrong password or corrupt", never as garbage output.
+//!   No encrypted-7z writer is offered.
 //! - Per-file and per-folder CRC-32 verification when digests are present
 //!
 //! Not supported, reported as [`ArchiveError::Unsupported`] rather than
 //! guessed at: PPMD, BCJ/BCJ2 and other branch filters,
-//! AES-256 encryption, external (out-of-band) folder/name data, and
+//! external (out-of-band) folder/name data, and
 //! non-linear coder graphs such as BCJ2.
 //!
 //! Extraction is zip-slip safe via [`crate::archive::safe_join`]; anti
@@ -75,6 +88,14 @@ const K_MTIME: u8 = 0x14;
 const K_WIN_ATTRIB: u8 = 0x15;
 const K_ENCODED_HEADER: u8 = 0x17;
 
+/// AES-256 coder id (`06F10701`).
+const AES_CODER_ID: [u8; 4] = [0x06, 0xF1, 0x07, 0x01];
+/// Largest NumCyclesPower 7-Zip itself will derive (2^24 rounds);
+/// larger values in a hostile header are refused before any
+/// hashing, as 7-Zip/py7zr do. `0x3F` is the spec's separate
+/// no-hashing mode, not a cycle count.
+const MAX_NUM_CYCLES_POWER: u8 = 24;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SevenZipEntry {
     /// Name with `\` normalized to `/`.
@@ -102,8 +123,8 @@ pub struct SevenZipEntry {
     pub folder_packed_size: Option<u64>,
     /// Folder holds more than one file (solid archive).
     pub solid: bool,
-    /// Folder's coder chain includes AES-256: the entry lists,
-    /// but reading it needs a password (unsupported today).
+    /// Folder's coder chain includes AES-256: the entry lists
+    /// (plain header), but reading it needs the password.
     pub encrypted: bool,
     folder_index: Option<usize>,
     offset_in_folder: u64,
@@ -217,6 +238,9 @@ impl Folder {
     }
     fn total_out(&self) -> u64 {
         self.coders.iter().map(|c| c.num_out).sum()
+    }
+    fn has_aes(&self) -> bool {
+        self.coders.iter().any(|c| c.id == AES_CODER_ID)
     }
     /// Size of the folder's final (unbound) output stream.
     fn unpack_size(&self) -> u64 {
@@ -458,7 +482,6 @@ fn coder_name(id: &[u8]) -> &'static str {
         [0x04, 0x01, 0x09] => "Deflate64 compression in 7z",
         [0x03, 0x03, 0x01, 0x03] => "BCJ filter in 7z",
         [0x03, 0x03, 0x01, 0x1B] => "BCJ2 filter in 7z",
-        [0x06, 0xF1, 0x07, 0x01] => "AES-256 encrypted 7z",
         _ => "7z coder",
     }
 }
@@ -484,7 +507,158 @@ fn coder_label(id: &[u8]) -> String {
     }
 }
 
-fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8>> {
+// ---------- AES-256 coder (06F10701) ----------
+
+struct AesProps {
+    salt: Vec<u8>,
+    /// IV zero-padded to a full block, as the format specifies
+    /// for IVs shorter than 16 bytes.
+    iv: [u8; 16],
+    num_cycles_power: u8,
+}
+
+/// Property bytes: first byte is NumCyclesPower in the low six
+/// bits plus salt/IV-present high bits; when either is present a
+/// second byte carries the remaining salt/IV length bits
+/// (salt = high-bit + high nibble, IV = next bit + low nibble),
+/// followed by the salt then the IV. A lone first byte with both
+/// high bits clear means no salt and an all-zero IV.
+fn parse_aes_props(props: &[u8]) -> Result<AesProps> {
+    let &first = props
+        .first()
+        .ok_or(ArchiveError::Invalid("7z AES coder properties missing"))?;
+    let num_cycles_power = first & 0x3F;
+    if first & 0xC0 == 0 {
+        if props.len() != 1 {
+            return Err(ArchiveError::Invalid(
+                "7z AES coder properties size mismatch",
+            ));
+        }
+        return Ok(AesProps {
+            salt: Vec::new(),
+            iv: [0u8; 16],
+            num_cycles_power,
+        });
+    }
+    let &second = props
+        .get(1)
+        .ok_or(ArchiveError::Invalid("7z AES coder properties truncated"))?;
+    let salt_size = ((first >> 7) & 1) as usize + (second >> 4) as usize;
+    let iv_size = ((first >> 6) & 1) as usize + (second & 0x0F) as usize;
+    if props.len() != 2 + salt_size + iv_size {
+        return Err(ArchiveError::Invalid(
+            "7z AES coder properties size mismatch",
+        ));
+    }
+    let salt = props[2..2 + salt_size].to_vec();
+    let mut iv = [0u8; 16];
+    iv[..iv_size].copy_from_slice(&props[2 + salt_size..2 + salt_size + iv_size]);
+    Ok(AesProps {
+        salt,
+        iv,
+        num_cycles_power,
+    })
+}
+
+/// 7z key derivation: one SHA-256 fed `2^NumCyclesPower`
+/// repetitions of `salt || password(UTF-16LE) || counter(u64 LE)`.
+/// `NumCyclesPower == 0x3F` is the spec's direct mode: the key is
+/// `salt || password(UTF-16LE)` truncated/zero-padded to 32 bytes.
+fn derive_7z_aes_key(
+    password_utf16le: &[u8],
+    salt: &[u8],
+    num_cycles_power: u8,
+) -> Result<[u8; 32]> {
+    if num_cycles_power == 0x3F {
+        let mut key = [0u8; 32];
+        let salt_len = salt.len().min(32);
+        key[..salt_len].copy_from_slice(&salt[..salt_len]);
+        let pw_len = password_utf16le.len().min(32 - salt_len);
+        key[salt_len..salt_len + pw_len].copy_from_slice(&password_utf16le[..pw_len]);
+        return Ok(key);
+    }
+    if num_cycles_power > MAX_NUM_CYCLES_POWER {
+        return Err(ArchiveError::Unsupported(
+            "7z AES NumCyclesPower above the supported maximum of 24",
+        ));
+    }
+    // One template buffer per round (only the counter tail
+    // changes) instead of three hasher updates: at the default
+    // 2^19 rounds the call overhead is measurable.
+    let mut round = Vec::with_capacity(salt.len() + password_utf16le.len() + 8);
+    round.extend_from_slice(salt);
+    round.extend_from_slice(password_utf16le);
+    round.extend_from_slice(&[0u8; 8]);
+    let counter_at = round.len() - 8;
+    let mut hasher = foundation::crypto::Sha256::new();
+    for i in 0..(1u64 << num_cycles_power) {
+        round[counter_at..].copy_from_slice(&i.to_le_bytes());
+        hasher.update(&round);
+    }
+    round.fill(0);
+    Ok(hasher.finalize())
+}
+
+/// Passwords arrive as UTF-8 bytes (the app password APIs' raw
+/// byte contract); 7z hashes the Unicode password as UTF-16LE,
+/// so non-UTF-8 bytes cannot be a 7z password and are refused
+/// rather than hashed as something the user did not type.
+fn password_utf16le(password: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(password).map_err(|_| {
+        ArchiveError::Invalid("7z password is not valid UTF-8 (7z passwords are Unicode)")
+    })?;
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// AES-256-CBC decrypt one folder stream. The packed data is the
+/// plaintext zero-padded to a whole number of blocks; the
+/// coder's declared unpack size is the true plaintext length, so
+/// the padding is truncated away here (this is what lets the
+/// next coder see exactly its own stream).
+fn aes_cbc_decrypt(
+    props: &AesProps,
+    password: &[u8],
+    input: &[u8],
+    expected_size: u64,
+) -> Result<Vec<u8>> {
+    if input.len() % 16 != 0 {
+        return Err(ArchiveError::Invalid(
+            "7z AES packed data is not a whole number of blocks (truncated or corrupt)",
+        ));
+    }
+    if expected_size > input.len() as u64 || input.len() as u64 > expected_size.saturating_add(15) {
+        return Err(ArchiveError::Invalid(
+            "7z AES packed size does not match the declared unpack size",
+        ));
+    }
+    let mut password_utf16le = password_utf16le(password)?;
+    let mut key = derive_7z_aes_key(&password_utf16le, &props.salt, props.num_cycles_power)?;
+    password_utf16le.fill(0);
+    let cipher =
+        foundation::aes::Aes::new(&key).ok_or(ArchiveError::Invalid("7z AES key length"))?;
+    key.fill(0);
+    let mut out = Vec::with_capacity(input.len());
+    let mut prev = props.iv;
+    for chunk in input.chunks_exact(16) {
+        let block: [u8; 16] = chunk.try_into().unwrap();
+        let decrypted = cipher.decrypt_block(&block);
+        out.extend(decrypted.iter().zip(&prev).map(|(a, b)| a ^ b));
+        prev = block;
+    }
+    out.truncate(expected_size as usize);
+    Ok(out)
+}
+
+fn apply_coder(
+    coder: &Coder,
+    input: &[u8],
+    expected_size: u64,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     // Declared folder output is budget-checked before any coder runs
     // (bzip2/LZMA decoders are then bounded by their own expected-size
     // checks or, for bzip2, by this cap on the retained result).
@@ -510,6 +684,13 @@ fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8
         // coder properties carry the block-size level, which the
         // stream header already states).
         [0x04, 0x02, 0x02] => crate::bzip2::decode_bzip2(input)?,
+        id if id == AES_CODER_ID => {
+            let password = password.ok_or(ArchiveError::Unsupported(
+                "password-protected 7z data (password required)",
+            ))?;
+            let props = parse_aes_props(&coder.props)?;
+            aes_cbc_decrypt(&props, password, input, expected_size)?
+        }
         [0x03] => {
             // Delta filter; props byte is delta-1.
             let delta = coder.props.first().copied().unwrap_or(0) as usize + 1;
@@ -529,7 +710,34 @@ fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8
 }
 
 /// Decode one folder's packed data through its coder chain.
-fn decode_folder(folder: &Folder, packed: &[u8]) -> Result<Vec<u8>> {
+/// `wrong_password_msg` labels Invalid/CRC failures when a
+/// password was supplied for an AES folder: 7z carries no MAC or
+/// password verifier, so those failures mean exactly "wrong
+/// password or corrupt data" and are reported as such (the ZIP
+/// decryption precedent). Unsupported/limit errors pass through
+/// untouched so their real reason is never masked.
+fn decode_folder(
+    folder: &Folder,
+    packed: &[u8],
+    password: Option<&[u8]>,
+    wrong_password_msg: &'static str,
+) -> Result<Vec<u8>> {
+    decode_folder_inner(folder, packed, password).map_err(|e| {
+        if folder.has_aes()
+            && password.is_some()
+            && matches!(
+                e,
+                ArchiveError::Invalid(_) | ArchiveError::CrcMismatch { .. }
+            )
+        {
+            ArchiveError::Invalid(wrong_password_msg)
+        } else {
+            e
+        }
+    })
+}
+
+fn decode_folder_inner(folder: &Folder, packed: &[u8], password: Option<&[u8]>) -> Result<Vec<u8>> {
     if folder.packed_in.len() != 1 {
         return Err(ArchiveError::Unsupported(
             "7z folder with multiple packed streams",
@@ -560,7 +768,7 @@ fn decode_folder(folder: &Folder, packed: &[u8]) -> Result<Vec<u8>> {
             .get(idx)
             .copied()
             .ok_or(ArchiveError::Invalid("7z missing unpack size"))?;
-        data = apply_coder(coder, &data, expected)?;
+        data = apply_coder(coder, &data, expected, password)?;
         visited += 1;
         match folder.bind_pairs.iter().find(|&&(_, o)| o == current_in) {
             Some(&(next_in, _)) => {
@@ -750,6 +958,7 @@ fn parse_header_bytes(
     archive: &[u8],
     header: &[u8],
     depth: usize,
+    password: Option<&[u8]>,
 ) -> Result<(Option<StreamsInfo>, FilesInfo)> {
     if depth > 4 {
         return Err(ArchiveError::Invalid("7z header nesting too deep"));
@@ -782,10 +991,14 @@ fn parse_header_bytes(
                 let mut decoded = Vec::new();
                 for i in 0..info.folders.len() {
                     let (start, end) = folder_packed_range(&info, i, archive.len())?;
-                    decoded
-                        .extend_from_slice(&decode_folder(&info.folders[i], &archive[start..end])?);
+                    decoded.extend_from_slice(&decode_folder(
+                        &info.folders[i],
+                        &archive[start..end],
+                        password,
+                        "wrong password or corrupt encrypted 7z header",
+                    )?);
                 }
-                return parse_header_bytes(archive, &decoded, depth + 1);
+                return parse_header_bytes(archive, &decoded, depth + 1, password);
             }
             _ => return Err(ArchiveError::Invalid("7z header id")),
         }
@@ -793,7 +1006,7 @@ fn parse_header_bytes(
     Ok((streams, files))
 }
 
-fn parse_archive(data: &[u8]) -> Result<Parsed> {
+fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
     if !is_7z(data) {
         return Err(ArchiveError::Invalid("not a 7z archive"));
     }
@@ -823,7 +1036,7 @@ fn parse_archive(data: &[u8]) -> Result<Parsed> {
         });
     }
 
-    let (streams, files) = parse_header_bytes(data, header, 0)?;
+    let (streams, files) = parse_header_bytes(data, header, 0, password)?;
 
     // Assign substreams to files that have streams, in order.
     let mut assignments: Vec<Option<(usize, u64, u64, Option<u32>)>> =
@@ -912,10 +1125,7 @@ fn parse_archive(data: &[u8]) -> Result<Parsed> {
                         if solid { None } else { folder_packed_size },
                         folder_packed_size,
                         solid,
-                        folder
-                            .coders
-                            .iter()
-                            .any(|c| c.id == [0x06, 0xF1, 0x07, 0x01]),
+                        folder.has_aes(),
                     )
                 }
                 _ => ("Stored (empty)".into(), Some(0), None, false, false),
@@ -942,10 +1152,24 @@ fn parse_archive(data: &[u8]) -> Result<Parsed> {
 }
 
 pub fn list_7z(data: &[u8]) -> Result<Vec<SevenZipEntry>> {
-    Ok(parse_archive(data)?.entries)
+    list_7z_with_password(data, None)
 }
 
-fn read_entry_from(parsed: &Parsed, data: &[u8], entry: &SevenZipEntry) -> Result<Vec<u8>> {
+/// [`list_7z`] with an optional password (UTF-8 bytes). Only
+/// needed when the header itself is AES-encrypted ("encrypt file
+/// names"); a plain-header archive lists its encrypted entries
+/// without one. A header-encrypted archive without a password is
+/// refused as password-required, never listed as empty.
+pub fn list_7z_with_password(data: &[u8], password: Option<&[u8]>) -> Result<Vec<SevenZipEntry>> {
+    Ok(parse_archive(data, password)?.entries)
+}
+
+fn read_entry_from(
+    parsed: &Parsed,
+    data: &[u8],
+    entry: &SevenZipEntry,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     ExtractionBudget::default().check_single(entry.size, None)?;
     if entry.is_dir || entry.is_anti {
         return Err(ArchiveError::Invalid("7z entry is not a regular file"));
@@ -961,7 +1185,12 @@ fn read_entry_from(parsed: &Parsed, data: &[u8], entry: &SevenZipEntry) -> Resul
         .folder_index
         .ok_or(ArchiveError::Invalid("7z entry has no folder"))?;
     let (start, end) = folder_packed_range(info, folder_idx, data.len())?;
-    let folder_data = decode_folder(&info.folders[folder_idx], &data[start..end])?;
+    let folder_data = decode_folder(
+        &info.folders[folder_idx],
+        &data[start..end],
+        password,
+        "wrong password or corrupt encrypted 7z entry",
+    )?;
     let from = entry.offset_in_folder as usize;
     let to = from
         .checked_add(entry.size as usize)
@@ -971,6 +1200,14 @@ fn read_entry_from(parsed: &Parsed, data: &[u8], entry: &SevenZipEntry) -> Resul
     if let Some(expected) = entry.crc32 {
         let actual = crc32(&out);
         if actual != expected {
+            // No folder digest caught this first; with a password
+            // supplied for an encrypted entry the honest reading
+            // is the same wrong-password-or-corrupt.
+            if entry.encrypted && password.is_some() {
+                return Err(ArchiveError::Invalid(
+                    "wrong password or corrupt encrypted 7z entry",
+                ));
+            }
             return Err(ArchiveError::CrcMismatch { expected, actual });
         }
     }
@@ -978,20 +1215,68 @@ fn read_entry_from(parsed: &Parsed, data: &[u8], entry: &SevenZipEntry) -> Resul
 }
 
 pub fn read_7z_entry(data: &[u8], entry: &SevenZipEntry) -> Result<Vec<u8>> {
-    let parsed = parse_archive(data)?;
+    read_7z_entry_with_password(data, entry, None)
+}
+
+/// [`read_7z_entry`] with an optional password (UTF-8 bytes) for
+/// AES-256 folders and AES-encrypted headers.
+pub fn read_7z_entry_with_password(
+    data: &[u8],
+    entry: &SevenZipEntry,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let parsed = parse_archive(data, password)?;
     // Re-find by name+size in case the caller passes a stale entry.
     let entry = parsed
         .entries
         .iter()
         .find(|e| e.name == entry.name && e.size == entry.size && e.has_stream == entry.has_stream)
         .unwrap_or(entry);
-    read_entry_from(&parsed, data, entry)
+    read_entry_from(&parsed, data, entry, password)
+}
+
+/// Read the entry at `index` (as returned by [`list_7z`]) with an
+/// optional password. Index-addressed, so duplicate names/sizes
+/// cannot select the wrong entry the way the name-based re-find
+/// in [`read_7z_entry`] could.
+pub fn read_7z_entry_index_with_password(
+    data: &[u8],
+    index: usize,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let parsed = parse_archive(data, password)?;
+    let entry = parsed
+        .entries
+        .get(index)
+        .ok_or(ArchiveError::Invalid("7z entry index"))?;
+    read_entry_from(&parsed, data, entry, password)
 }
 
 /// Extract files and directories under `dest`; anti items are skipped.
 /// Returns the paths of files written.
 pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
-    let parsed = parse_archive(data)?;
+    extract_7z_with_password(data, dest, None)
+}
+
+/// [`extract_7z`] with an optional password (UTF-8 bytes) for
+/// AES-256 folders and AES-encrypted headers. Encrypted entries
+/// without a password abort before `dest` is created.
+pub fn extract_7z_with_password(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<Vec<PathBuf>> {
+    let parsed = parse_archive(data, password)?;
+    if password.is_none()
+        && parsed
+            .entries
+            .iter()
+            .any(|e| e.encrypted && !e.is_dir && !e.is_anti)
+    {
+        return Err(ArchiveError::Unsupported(
+            "password-protected 7z entry (password required)",
+        ));
+    }
     // Pre-pass: unsafe names + bomb budget before decoding/writing.
     // Solid folders have no per-entry compressed size, so the ratio
     // check is whole-archive.
@@ -1024,8 +1309,12 @@ pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
             let folder_idx = entry.folder_index.unwrap();
             if folder_cache[folder_idx].is_none() {
                 let (start, end) = folder_packed_range(info, folder_idx, data.len())?;
-                folder_cache[folder_idx] =
-                    Some(decode_folder(&info.folders[folder_idx], &data[start..end])?);
+                folder_cache[folder_idx] = Some(decode_folder(
+                    &info.folders[folder_idx],
+                    &data[start..end],
+                    password,
+                    "wrong password or corrupt encrypted 7z entry",
+                )?);
             }
             let folder_data = folder_cache[folder_idx].as_ref().unwrap();
             let from = entry.offset_in_folder as usize;
@@ -1040,6 +1329,11 @@ pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
         if let Some(expected) = entry.crc32 {
             let actual = crc32(&bytes);
             if actual != expected {
+                if entry.encrypted && password.is_some() {
+                    return Err(ArchiveError::Invalid(
+                        "wrong password or corrupt encrypted 7z entry",
+                    ));
+                }
                 return Err(ArchiveError::CrcMismatch { expected, actual });
             }
         }
@@ -1712,5 +2006,213 @@ mod tests {
             read_7z_entry(&bad, &entries[0]),
             Err(ArchiveError::CrcMismatch { .. })
         ));
+    }
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        fixture(hex)
+    }
+
+    #[test]
+    fn aes_kdf_vectors_and_props_parsing() {
+        // Vectors computed independently with Python hashlib
+        // (salt || UTF-16LE password || u64-LE counter, repeated
+        // 2^cycles into one SHA-256); no py7zr/7z binary exists
+        // on the build VM to cross-check against a real writer.
+        let cases: &[(&str, &str, u8, &str)] = &[
+            (
+                "password",
+                "",
+                0,
+                "140053b53e9dd0b594a283c08f6205891b2b7717e32a04e78eaf237208e9d484",
+            ),
+            (
+                "password",
+                "0102030405060708",
+                1,
+                "db310c258ca820101c02677bcfb09dd597c6c253db9055d92a5032a3b61eb4bf",
+            ),
+            (
+                "pässwörd-7z",
+                "0102030405060708",
+                19,
+                "20b5666446a0dcf7f44812726cb576a3475a237aee1465ce395ad4e03097d9b4",
+            ),
+            (
+                "",
+                "",
+                2,
+                "a1e03200f1f82ad2c1cec8795c271aaecf98f5aa2d151d2229ec5fa0c177cf77",
+            ),
+            // 0x3F direct mode: salt || UTF-16LE password, zero-padded.
+            (
+                "abc",
+                "aabbcc",
+                0x3F,
+                "aabbcc6100620063000000000000000000000000000000000000000000000000",
+            ),
+        ];
+        for (password, salt, cycles, expected) in cases {
+            let key = derive_7z_aes_key(
+                &password_utf16le(password.as_bytes()).unwrap(),
+                &hex_bytes(salt),
+                *cycles,
+            )
+            .unwrap();
+            assert_eq!(key.to_vec(), hex_bytes(expected), "cycles {cycles}");
+        }
+        // Hostile cycle counts are refused before hashing.
+        assert!(matches!(
+            derive_7z_aes_key(b"p\x00", b"", 25),
+            Err(ArchiveError::Unsupported(_))
+        ));
+        assert!(matches!(
+            derive_7z_aes_key(b"p\x00", b"", 62),
+            Err(ArchiveError::Unsupported(_))
+        ));
+        // Non-UTF-8 password bytes cannot be a Unicode 7z password.
+        assert!(password_utf16le(&[0xFF, 0xFE]).is_err());
+
+        // Props: salt 8 + IV 16 at cycles 19 (7-Zip defaults shape).
+        let mut props = vec![0xC0 | 19, 0x7F];
+        props.extend(1..=8u8);
+        props.extend(0x10..0x20u8);
+        let parsed = parse_aes_props(&props).unwrap();
+        assert_eq!(parsed.num_cycles_power, 19);
+        assert_eq!(parsed.salt, (1..=8u8).collect::<Vec<_>>());
+        assert_eq!(parsed.iv, (0x10..0x20u8).collect::<Vec<_>>().as_slice());
+        // Short IV zero-pads; no salt/IV is a lone first byte.
+        let parsed = parse_aes_props(&[0x40 | 5, 0x07, 9, 9, 9, 9, 9, 9, 9, 9]).unwrap();
+        assert!(parsed.salt.is_empty());
+        assert_eq!(&parsed.iv[..8], &[9; 8]);
+        assert_eq!(&parsed.iv[8..], &[0; 8]);
+        let parsed = parse_aes_props(&[7]).unwrap();
+        assert_eq!(parsed.num_cycles_power, 7);
+        assert!(parsed.salt.is_empty() && parsed.iv == [0u8; 16]);
+        // Truncated / size-mismatched props are corrupt, not guessed.
+        assert!(parse_aes_props(&[]).is_err());
+        assert!(parse_aes_props(&[0xC0 | 19]).is_err());
+        assert!(parse_aes_props(&[0xC0 | 19, 0x7F, 1, 2, 3]).is_err());
+        assert!(parse_aes_props(&[7, 0]).is_err());
+    }
+
+    #[test]
+    fn aes_cbc_truncated_and_size_mismatch_refused() {
+        let props = AesProps {
+            salt: Vec::new(),
+            iv: [0u8; 16],
+            num_cycles_power: 0,
+        };
+        // Not a whole number of blocks: truncated/corrupt.
+        assert!(aes_cbc_decrypt(&props, b"pw", &[0u8; 15], 15).is_err());
+        // Declared unpack size beyond the packed data, and packed
+        // data more than one partial block beyond it.
+        assert!(aes_cbc_decrypt(&props, b"pw", &[0u8; 16], 17).is_err());
+        assert!(aes_cbc_decrypt(&props, b"pw", &[0u8; 32], 15).is_err());
+        assert_eq!(
+            aes_cbc_decrypt(&props, b"pw", &[0u8; 16], 16)
+                .unwrap()
+                .len(),
+            16
+        );
+    }
+
+    #[test]
+    fn aes_deflate_solid_fixture() {
+        // Spec-built fixture (Python hashlib KDF + OpenSSL
+        // AES-256-CBC + zlib deflate; see docs/CORE_SUITE_GAPS.md
+        // for provenance/limits): solid Deflate+AES folder, two
+        // files, cycles=19, salt 8, IV 16, non-ASCII password
+        // proving the UTF-16LE conversion.
+        let data = fixture(include_str!("sevenzip_fixture_aes_deflate.hex"));
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.encrypted && e.solid));
+        assert_eq!(entries[0].method, "Deflate+AES-256");
+        // No password: refused as password-required, not garbage.
+        let err = read_7z_entry(&data, &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        // Wrong password: honest wrong-password-or-corrupt.
+        let err = read_7z_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        let password = "pässwörd-7z".as_bytes();
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 0, Some(password)).unwrap(),
+            b"AES-256 encrypted deflate content in 7z! ".repeat(12)
+        );
+        let expect: Vec<u8> = (0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(2);
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 1, Some(password)).unwrap(),
+            expect
+        );
+        // Extract without a password aborts before creating dest;
+        // with a wrong one it writes nothing either.
+        let dir = tempdir("aes-deflate");
+        let dest = dir.join("out");
+        assert!(extract_7z(&data, &dest).is_err());
+        assert!(!dest.exists());
+        assert!(extract_7z_with_password(&data, &dest, Some(b"wrong")).is_err());
+        let written = extract_7z_with_password(&data, &dest, Some(password)).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(fs::read(dest.join("dir/second.bin")).unwrap(), expect);
+        let _ = fs::remove_dir_all(&dir);
+        // Truncated archive: refused, never partially read.
+        assert!(list_7z_with_password(&data[..data.len() / 2], Some(password)).is_err());
+    }
+
+    #[test]
+    fn aes_lzma_fixture() {
+        // Spec-built (hashlib + OpenSSL + liblzma raw LZMA1):
+        // LZMA+AES, cycles=3, no salt, IV 16 — the usual 7-Zip
+        // chain shape.
+        let data = fixture(include_str!("sevenzip_fixture_aes_lzma.hex"));
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].encrypted);
+        assert_eq!(entries[0].method, "LZMA+AES-256");
+        assert!(read_7z_entry(&data, &entries[0]).is_err());
+        assert!(read_7z_entry_with_password(&data, &entries[0], Some(b"nope")).is_err());
+        assert_eq!(
+            read_7z_entry_with_password(&data, &entries[0], Some(b"lzma-secret")).unwrap(),
+            b"LZMA then AES-256: the usual 7-Zip chain. ".repeat(20)
+        );
+    }
+
+    #[test]
+    fn aes_encrypted_header_fixture() {
+        // Spec-built (hashlib + OpenSSL): Copy+AES main folder
+        // (salt 4, short 8-byte IV) plus an AES-encrypted header
+        // ("encrypt file names"), same password.
+        let data = fixture(include_str!("sevenzip_fixture_aes_header.hex"));
+        // Without a password the archive cannot even list, and
+        // says so instead of listing empty.
+        let err = list_7z(&data).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = list_7z_with_password(&data, Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        let entries = list_7z_with_password(&data, Some(b"header-pw")).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["secret.txt", "empty.txt"]);
+        assert!(entries[0].encrypted);
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 0, Some(b"header-pw")).unwrap(),
+            b"header-encrypted secret file contents\n".repeat(4)
+        );
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 1, Some(b"header-pw")).unwrap(),
+            b""
+        );
+        let dir = tempdir("aes-header");
+        let written = extract_7z_with_password(&data, &dir, Some(b"header-pw")).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(
+            fs::read(dir.join("secret.txt")).unwrap(),
+            b"header-encrypted secret file contents\n".repeat(4)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

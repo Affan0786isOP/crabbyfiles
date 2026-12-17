@@ -129,8 +129,9 @@ pub use ops::{
     UndoStack,
 };
 pub use permissions::{
-    parse_octal_mode, set_unix_mode, symbolic_mode, unix_mode, validate_mode, PermissionsError,
-    PermissionsResult, MODE_MASK,
+    aggregate_modes, apply_bit_masks, apply_mode_batch, apply_uniform_mode, parse_octal_mode,
+    set_unix_mode, symbolic_mode, unix_mode, validate_mode, BatchChmodItem, BatchChmodReport,
+    BitState, ChmodChange, ModeAggregate, PermissionsError, PermissionsResult, MODE_MASK,
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{extract_rar, is_rar4, is_rar5, list_rar, read_rar_entry, RarEntry};
@@ -142,7 +143,10 @@ pub use search::{
     make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
     SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
 };
-pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry, SevenZipWriter};
+pub use sevenzip::{
+    extract_7z, extract_7z_with_password, is_7z, list_7z, list_7z_with_password, read_7z_entry,
+    read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipEntry, SevenZipWriter,
+};
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
     fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,

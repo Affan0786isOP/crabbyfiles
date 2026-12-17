@@ -23,15 +23,25 @@
 //!   the UI contract is stable when core grows level support.
 //! - Passwords: ZIP password decryption (traditional ZipCrypto
 //!   and WinZip AES AE-1/AE-2, AES-128/192/256, stored/deflate)
-//!   is implemented in [`zipcrypto`] and exposed through the
-//!   `*_with_password` methods; without a password, encrypted
+//!   is implemented in [`zipcrypto`], and 7z AES-256 decryption
+//!   (coder `06F10701`, chained with Copy/Deflate/LZMA/LZMA2/
+//!   bzip2/Delta folders, including AES-encrypted headers) in
+//!   core's `sevenzip`; both are exposed through the same
+//!   `*_with_password` methods. Without a password, encrypted
 //!   entries are flagged and refused for extract/test exactly
-//!   as before, and a wrong password fails honestly (check
-//!   byte / password-verification + HMAC + size + CRC), never
-//!   returning garbage. ZIP strong encryption and encrypted
-//!   7z/RAR entries are still detection-only and refused with
-//!   the reason. No encrypted-ZIP writer is offered:
-//!   decryption is compatibility for existing archives only.
+//!   as before, and a wrong password fails honestly (ZIP check
+//!   byte / password-verification + HMAC + size + CRC; 7z has no
+//!   verifier, so downstream coder/CRC failure reported as
+//!   wrong-password-or-corrupt), never returning garbage. A
+//!   header-encrypted 7z cannot even list without the password:
+//!   [`ArchiveDoc::open_bytes`] refuses it as password-required
+//!   and [`ArchiveDoc::open_bytes_with_password`] opens it (the
+//!   password is not retained in the doc; the read/test/extract
+//!   methods take it again). ZIP strong encryption and
+//!   encrypted RAR entries are still detection-only and refused
+//!   with the reason. No encrypted writer is offered for any
+//!   format: decryption is compatibility for existing archives
+//!   only.
 //!   ZIP detection reads the central
 //!   directory general-purpose flag bit 0 (core's `ZipEntry` drops
 //!   flags and timestamps, so this crate parses those central-
@@ -297,6 +307,12 @@ pub struct ArchiveDoc {
 
 impl ArchiveDoc {
     pub fn open_path(path: &Path) -> Result<Self> {
+        Self::open_path_with_password(path, None)
+    }
+
+    /// [`ArchiveDoc::open_path`] with an optional password, for
+    /// header-encrypted 7z archives that cannot list without one.
+    pub fn open_path_with_password(path: &Path, password: Option<&[u8]>) -> Result<Self> {
         // Bounded read (metadata first, then a `take` cap so a
         // growing file or device node cannot exhaust memory).
         use std::io::Read as _;
@@ -321,12 +337,23 @@ impl ArchiveDoc {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let mut doc = Self::open_bytes(name, data)?;
+        let mut doc = Self::open_bytes_with_password(name, data, password)?;
         doc.path = Some(path.to_path_buf());
         Ok(doc)
     }
 
     pub fn open_bytes(display_name: String, data: Vec<u8>) -> Result<Self> {
+        Self::open_bytes_with_password(display_name, data, None)
+    }
+
+    /// [`ArchiveDoc::open_bytes`] with an optional password
+    /// (UTF-8 bytes). Only a header-encrypted 7z needs it at open
+    /// time; it is used to list and then dropped, never stored.
+    pub fn open_bytes_with_password(
+        display_name: String,
+        data: Vec<u8>,
+        password: Option<&[u8]>,
+    ) -> Result<Self> {
         if data.len() as u64 > MAX_ARCHIVE_BYTES {
             return Err(ArchiveError::LimitExceeded(format!(
                 "archive exceeds the {} in-memory limit",
@@ -335,7 +362,7 @@ impl ArchiveDoc {
         }
         let format =
             detect_format(&data).ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
-        let entries = build_entries(format, &data)?;
+        let entries = build_entries(format, &data, password)?;
         if entries.len() > MAX_LISTED_ENTRIES {
             return Err(ArchiveError::LimitExceeded(format!(
                 "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
@@ -449,14 +476,16 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::read_entry`] with an optional password
-    /// (raw bytes; for a typed password, its UTF-8 encoding).
-    /// Traditional-ZipCrypto and WinZip AES ZIP entries
-    /// decrypt with the correct password and fail honestly
-    /// with a wrong one; strong-encryption / encrypted
-    /// 7z/RAR entries are refused with the specific reason
-    /// whether or not a password is supplied. Unencrypted
-    /// entries ignore the password, so one password can be
-    /// offered for a mixed archive.
+    /// (raw bytes; for a typed password, its UTF-8 encoding —
+    /// 7z passwords are Unicode and are hashed as UTF-16LE, so
+    /// non-UTF-8 bytes are refused for 7z). Traditional-
+    /// ZipCrypto, WinZip AES, and 7z AES-256 entries decrypt
+    /// with the correct password and fail honestly with a wrong
+    /// one; ZIP strong-encryption and encrypted RAR entries are
+    /// refused with the specific reason whether or not a
+    /// password is supplied. Unencrypted entries ignore the
+    /// password, so one password can be offered for a mixed
+    /// archive.
     pub fn read_entry_with_password(
         &self,
         index: usize,
@@ -476,7 +505,19 @@ impl ArchiveDoc {
         // any bytes are decrypted or inflated into memory.
         // (Core's decoders additionally cap while inflating.)
         ExtractionBudget::default().check_single(entry.size, entry.packed_size)?;
-        let bytes = if entry.encryption.is_encrypted() {
+        let bytes = if self.format == ArchiveFormat::SevenZip {
+            // Always the password-aware core reader: an
+            // AES-encrypted header must decrypt even to reach an
+            // unencrypted folder, and encrypted folders need the
+            // password here. Without one, core refuses encrypted
+            // data as password-required.
+            if entry.encryption.is_encrypted() && password.is_none() {
+                return Err(ArchiveError::Unsupported(
+                    "password-protected entry (password required)",
+                ));
+            }
+            crabby_core::sevenzip::read_7z_entry_index_with_password(&self.data, index, password)?
+        } else if entry.encryption.is_encrypted() {
             if self.format != ArchiveFormat::Zip {
                 return Err(ArchiveError::Unsupported(
                     "password-protected entry (decryption not supported for this format)",
@@ -527,7 +568,7 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::preview_entry`] with an optional password
-    /// for traditional-ZipCrypto / WinZip AES ZIP entries.
+    /// for ZipCrypto / WinZip AES ZIP and AES-256 7z entries.
     pub fn preview_entry_with_password(
         &self,
         index: usize,
@@ -585,20 +626,21 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::test_integrity`] with an optional password:
-    /// traditional-ZipCrypto / WinZip AES ZIP entries are
+    /// ZipCrypto / WinZip AES ZIP and AES-256 7z entries are
     /// decrypted and verified (a wrong password reports
     /// FAILED, never OK); encrypted entries that cannot be
-    /// decrypted (no password, strong, 7z/RAR) stay
+    /// decrypted (no password, ZIP strong, RAR) stay
     /// `EncryptedSkipped`.
     pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
                 && password.is_some()
-                && self.format == ArchiveFormat::Zip
-                && matches!(
-                    zip_entry_encryption(&self.data, entry.index),
-                    Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
-                )
+                && (self.format == ArchiveFormat::SevenZip
+                    || (self.format == ArchiveFormat::Zip
+                        && matches!(
+                            zip_entry_encryption(&self.data, entry.index),
+                            Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+                        )))
         };
         // Whole-archive bomb budget first: testing must never
         // inflate more than extraction would be allowed to
@@ -664,10 +706,10 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::extract`] with an optional password for
-    /// traditional-ZipCrypto / WinZip AES ZIP entries. The
+    /// ZipCrypto / WinZip AES ZIP and AES-256 7z entries. The
     /// preflight contract is unchanged and stronger for
     /// passwords: an encrypted entry that cannot be decrypted
-    /// (no password, strong, 7z/RAR) aborts before `dest` is
+    /// (no password, ZIP strong, RAR) aborts before `dest` is
     /// created, and the verify pass decrypts + CRC-checks
     /// every entry before anything is written, so a wrong
     /// password leaves the destination unwritten.
@@ -699,26 +741,33 @@ impl ArchiveDoc {
                 )));
             }
             if entry.encryption.is_encrypted() {
-                if self.format != ArchiveFormat::Zip {
-                    return Err(ArchiveError::Unsupported(
-                        "password-protected entry (decryption not supported for this format)",
-                    ));
-                }
-                match zip_entry_encryption(&self.data, entry.index) {
-                    Ok(kind) => {
-                        if let Some(refusal) = kind.refusal() {
-                            return Err(refusal);
-                        }
-                    }
-                    Err(_) => {
+                if self.format == ArchiveFormat::SevenZip {
+                    if password.is_none() {
                         return Err(ArchiveError::Unsupported(
                             "password-protected entry (password required)",
                         ));
                     }
-                }
-                if password.is_none() {
+                } else if self.format == ArchiveFormat::Zip {
+                    match zip_entry_encryption(&self.data, entry.index) {
+                        Ok(kind) => {
+                            if let Some(refusal) = kind.refusal() {
+                                return Err(refusal);
+                            }
+                        }
+                        Err(_) => {
+                            return Err(ArchiveError::Unsupported(
+                                "password-protected entry (password required)",
+                            ));
+                        }
+                    }
+                    if password.is_none() {
+                        return Err(ArchiveError::Unsupported(
+                            "password-protected entry (password required)",
+                        ));
+                    }
+                } else {
                     return Err(ArchiveError::Unsupported(
-                        "password-protected entry (password required)",
+                        "password-protected entry (decryption not supported for this format)",
                     ));
                 }
             }
@@ -916,7 +965,11 @@ pub enum EntryPreview {
     },
 }
 
-fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
+fn build_entries(
+    format: ArchiveFormat,
+    data: &[u8],
+    password: Option<&[u8]>,
+) -> Result<Vec<EntryView>> {
     match format {
         ArchiveFormat::Zip => {
             let meta = zip_entry_meta(data);
@@ -1009,56 +1062,58 @@ fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
                 }
             })
             .collect()),
-        ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z(data)?
-            .into_iter()
-            .enumerate()
-            .map(|(index, e)| {
-                let mut detail = String::new();
-                if e.solid {
-                    detail.push_str("solid folder");
-                    if let Some(folder_packed) = e.folder_packed_size {
-                        detail.push_str(&format!(
-                            ", {} packed total (per-entry size not stored)",
-                            format_size(folder_packed)
-                        ));
-                    }
+        ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z_with_password(
+            data, password,
+        )?
+        .into_iter()
+        .enumerate()
+        .map(|(index, e)| {
+            let mut detail = String::new();
+            if e.solid {
+                detail.push_str("solid folder");
+                if let Some(folder_packed) = e.folder_packed_size {
+                    detail.push_str(&format!(
+                        ", {} packed total (per-entry size not stored)",
+                        format_size(folder_packed)
+                    ));
                 }
-                if e.is_anti {
-                    if !detail.is_empty() {
-                        detail.push_str(", ");
-                    }
-                    detail.push_str("anti item (deletion marker)");
+            }
+            if e.is_anti {
+                if !detail.is_empty() {
+                    detail.push_str(", ");
                 }
-                if let Some(crc) = e.crc32 {
-                    if !detail.is_empty() {
-                        detail.push_str(", ");
-                    }
-                    detail.push_str(&format!("CRC-32 {crc:08x}"));
+                detail.push_str("anti item (deletion marker)");
+            }
+            if let Some(crc) = e.crc32 {
+                if !detail.is_empty() {
+                    detail.push_str(", ");
                 }
-                EntryView {
-                    index,
-                    name: e.name.clone(),
-                    size: e.size,
-                    packed_size: e.packed_size,
-                    is_dir: e.is_dir,
-                    modified_unix: e.mtime_unix,
-                    method: e.method.clone(),
-                    encryption: if e.encrypted {
-                        Encryption::Yes
-                    } else {
-                        Encryption::No
-                    },
-                    is_link: e
-                        .attrib
-                        .map(|a| (a >> 16) & 0o170000 == 0o120000)
-                        .unwrap_or(false),
-                    crc32: e.crc32,
-                    solid: e.solid,
-                    split: false,
-                    detail,
-                }
-            })
-            .collect()),
+                detail.push_str(&format!("CRC-32 {crc:08x}"));
+            }
+            EntryView {
+                index,
+                name: e.name.clone(),
+                size: e.size,
+                packed_size: e.packed_size,
+                is_dir: e.is_dir,
+                modified_unix: e.mtime_unix,
+                method: e.method.clone(),
+                encryption: if e.encrypted {
+                    Encryption::Yes
+                } else {
+                    Encryption::No
+                },
+                is_link: e
+                    .attrib
+                    .map(|a| (a >> 16) & 0o170000 == 0o120000)
+                    .unwrap_or(false),
+                crc32: e.crc32,
+                solid: e.solid,
+                split: false,
+                detail,
+            }
+        })
+        .collect()),
         // TAR and the single-file wrappers have no password feature.
         _ => Ok(list_archive(data)?
             .into_iter()
@@ -1967,6 +2022,144 @@ mod tests {
             .unwrap();
         assert_eq!(report.written.len(), 1);
         assert_eq!(fs::read(dest.join("docs/secret.txt")).unwrap(), secret);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn hex_fixture(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        digits
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn sevenzip_aes_password_read_preview_test_extract() {
+        // Core's spec-built LZMA+AES fixture (hashlib KDF +
+        // OpenSSL AES + liblzma; provenance in
+        // docs/CORE_SUITE_GAPS.md). Low cycle count keeps the
+        // debug-build KDF cheap; the cycles=19 Deflate+AES
+        // solid fixture is covered in core and spot-checked
+        // through the app below.
+        let bytes = hex_fixture(include_str!("../../core/src/sevenzip_fixture_aes_lzma.hex"));
+        let doc = ArchiveDoc::open_bytes("aes.7z".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::SevenZip);
+        assert!(doc.has_encrypted());
+        assert_eq!(doc.encrypted_count(), 1);
+        assert_eq!(doc.entries[0].method, "LZMA+AES-256");
+        let password = b"lzma-secret";
+        let secret = b"LZMA then AES-256: the usual 7-Zip chain. ".repeat(20);
+        // No password / wrong password: honest refusal.
+        let err = doc.read_entry(0).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(0, Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        // Correct password: read + preview.
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(password)).unwrap(),
+            secret
+        );
+        match doc
+            .preview_entry_with_password(0, 64, Some(password))
+            .unwrap()
+        {
+            EntryPreview::Text { text, .. } => {
+                assert!(text.starts_with("LZMA then AES-256"), "{text}")
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+        assert!(doc.preview_entry(0, 64).is_err());
+        // Integrity: skipped without, OK with, FAILED with wrong.
+        let report = doc.test_integrity();
+        assert_eq!(report.results[0].1, EntryStatus::EncryptedSkipped);
+        let report = doc.test_integrity_with_password(Some(password));
+        assert!(report.is_clean(), "{:?}", report.results);
+        assert_eq!(report.ok_count(), 1);
+        let report = doc.test_integrity_with_password(Some(b"wrong"));
+        assert_eq!(report.failed().len(), 1);
+        // Extract: no/wrong password writes nothing, correct
+        // password extracts.
+        let dir = tempdir("7z-aes");
+        let dest = dir.join("out");
+        let err = doc.extract_all(&dest, Overwrite::Replace).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert!(!dest.exists());
+        let err = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"wrong"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        assert!(!dest.join("lzma-aes.txt").exists());
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(password))
+            .unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(fs::read(dest.join("lzma-aes.txt")).unwrap(), secret);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Solid Deflate+AES at the default cycles=19, non-ASCII
+        // password, through the app listing/read path.
+        let bytes = hex_fixture(include_str!(
+            "../../core/src/sevenzip_fixture_aes_deflate.hex"
+        ));
+        let doc = ArchiveDoc::open_bytes("solid-aes.7z".into(), bytes).unwrap();
+        assert_eq!(doc.encrypted_count(), 2);
+        assert_eq!(doc.entries[0].method, "Deflate+AES-256");
+        assert_eq!(
+            doc.read_entry_with_password(0, Some("pässwörd-7z".as_bytes()))
+                .unwrap(),
+            b"AES-256 encrypted deflate content in 7z! ".repeat(12)
+        );
+    }
+
+    #[test]
+    fn sevenzip_aes_encrypted_header_open_with_password() {
+        // Header-encrypted fixture: cannot list without the
+        // password, opens with it, and the password is not
+        // retained (reads still take it explicitly).
+        let bytes = hex_fixture(include_str!(
+            "../../core/src/sevenzip_fixture_aes_header.hex"
+        ));
+        let err = ArchiveDoc::open_bytes("hdr.7z".into(), bytes.clone()).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err =
+            ArchiveDoc::open_bytes_with_password("hdr.7z".into(), bytes.clone(), Some(b"wrong"))
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        let doc = ArchiveDoc::open_bytes_with_password("hdr.7z".into(), bytes, Some(b"header-pw"))
+            .unwrap();
+        assert_eq!(doc.entries.len(), 2);
+        assert_eq!(doc.entries[0].name, "secret.txt");
+        assert!(doc.entries[0].encryption.is_encrypted());
+        assert!(doc.read_entry(0).is_err());
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"header-pw")).unwrap(),
+            b"header-encrypted secret file contents\n".repeat(4)
+        );
+        assert_eq!(
+            doc.read_entry_with_password(1, Some(b"header-pw")).unwrap(),
+            b""
+        );
+        let report = doc.test_integrity_with_password(Some(b"header-pw"));
+        assert!(report.is_clean(), "{:?}", report.results);
+        let dir = tempdir("7z-aes-header");
+        let dest = dir.join("out");
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"header-pw"))
+            .unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(
+            fs::read(dest.join("secret.txt")).unwrap(),
+            b"header-encrypted secret file contents\n".repeat(4)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -15,16 +15,18 @@
 //!
 //! Honest scope, refused loudly rather than guessed:
 //! - encrypted PDFs (`/Encrypt` in trailer),
-//! - PDFs whose page objects live in object streams (scan cannot
-//!   see them; same limit as outline/search),
 //! - page dicts whose existing `/Annots` is neither an array of
 //!   refs nor a single ref,
-//! - xref-stream-only files are accepted for *appending* (the new
-//!   trailer's `/Prev` may point at an xref stream), but `/Size`
-//!   and `/Root` must be recoverable from a trailer dict or the
-//!   xref stream dict text.
+//! - `/Size` and `/Root` must be recoverable from a trailer
+//!   dict or the xref stream dict text.
 //!
-//! Reading (`import_pdf_annotations`) parses uncompressed
+//! Page/catalog dictionaries inside object streams are fine:
+//! they resolve through [`crate::scan`]'s object map, and the
+//! incremental update appends a plain replacement dictionary
+//! that shadows the compressed copy (the new trailer's `/Prev`
+//! may point at an xref stream).
+//!
+//! Reading (`import_pdf_annotations`) parses
 //! Highlight/Underline/StrikeOut/FreeText/Text annotation objects
 //! into the sidecar model so
 //! annotations made by other tools can be edited here; baking
@@ -35,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::annotations::{AnnotationKind, AnnotationStore, HighlightColor, PageRect};
-use crate::scan::{decode_pdf_string, scan};
+use crate::scan::{decode_pdf_string, object_set, scan};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BakeError(pub String);
@@ -60,47 +62,12 @@ pub enum BakeMode {
 
 // ------------------------------------------------------------ parsing
 
-/// Indirect objects with uncompressed dict text: num -> dict/body
-/// text (stream bodies excluded). Later revisions win.
+/// Indirect object dictionaries, resolved through the scan
+/// layer so object-stream-contained dictionaries are included
+/// (newest revision wins): num -> dict/body text, stream
+/// bodies excluded.
 pub(crate) fn parse_objects(data: &[u8]) -> BTreeMap<u32, String> {
-    let text = String::from_utf8_lossy(data);
-    let mut objects = BTreeMap::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < text.len() {
-        // Find "<num> <gen> obj" at a line-ish boundary.
-        let Some(rel) = text[i..].find(" obj") else {
-            break;
-        };
-        let obj_at = i + rel;
-        // Walk back over "<gen> " then "<num>".
-        let head = &text[..obj_at];
-        let mut parts = head.rsplitn(3, |c: char| c.is_whitespace());
-        let gen = parts.next().unwrap_or("");
-        let num = parts.next().unwrap_or("");
-        let (Ok(num), Ok(_gen)) = (num.parse::<u32>(), gen.parse::<u32>()) else {
-            i = obj_at + 4;
-            continue;
-        };
-        // Object must start right after the num token.
-        let body_start = obj_at + 4;
-        let Some(end_rel) = text[body_start..].find("endobj") else {
-            break;
-        };
-        let body = &text[body_start..body_start + end_rel];
-        let dict = match body.find("stream") {
-            // Only treat as stream keyword if it follows a dict.
-            Some(s) if body[..s].contains(">>") => &body[..s],
-            _ => body,
-        };
-        // Guard against "obj" appearing inside a content stream:
-        // the num token must be preceded by start/whitespace and
-        // the body should look like a dict or a plain value.
-        let _ = bytes;
-        objects.insert(num, dict.trim().to_string());
-        i = body_start + end_rel + 6;
-    }
-    objects
+    object_set(data).dicts
 }
 
 pub(crate) fn trailer_value(data: &[u8], key: &str) -> Option<String> {
@@ -347,7 +314,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
     let objects = parse_objects(data);
     let scanned = scan(data);
     if scanned.page_objects.is_empty() {
-        return err("no visible page objects (object streams?) — cannot import annotations");
+        return err("no page objects found — cannot import annotations");
     }
     let mut store = AnnotationStore::new();
     for (page_idx, page_obj) in scanned.page_objects.iter().enumerate() {
@@ -495,7 +462,7 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
     let objects = parse_objects(data);
     let scanned = scan(data);
     if scanned.page_objects.is_empty() {
-        return err("no visible page objects (object streams?) — cannot bake annotations");
+        return err("no page objects found — cannot bake annotations");
     }
     let size: u32 = trailer_value(data, "Size")
         .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
@@ -788,6 +755,27 @@ mod tests {
             "note deleted, other annotations kept once"
         );
         assert!(reimported.for_page(1).is_empty());
+    }
+
+    #[test]
+    fn bake_onto_object_stream_pdf() {
+        // Page dicts live in the ObjStm; the incremental update
+        // appends a plain replacement page dict shadowing it.
+        let pdf = crate::sample::compressed_sample_pdf();
+        let mut store = AnnotationStore::new();
+        store.add_note(0, (100.0, 100.0), "Compressed note".into(), 0);
+        let baked = bake_annotations(&pdf, &store, BakeMode::Append).unwrap();
+        assert!(baked.starts_with(&pdf));
+        let scanned = scan(&baked);
+        assert_eq!(scanned.error, None);
+        assert_eq!(scanned.page_objects, vec![3, 4]);
+        assert!(scanned.page_texts[0].contains("quokka"));
+        let imported = import_pdf_annotations(&baked).unwrap();
+        assert_eq!(imported.items.len(), 1);
+        assert_eq!(imported.items[0].label(), "Compressed note");
+        // The form field that shared the page's /Annots survives.
+        let form = crate::forms::parse_form(&baked).unwrap();
+        assert!(form.field("full_name").is_some());
     }
 
     #[test]

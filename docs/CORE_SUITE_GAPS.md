@@ -31,6 +31,30 @@ nothing here claims real-Windows/Mac proof.
 - Browser: paint-time `overflow:hidden/auto/scroll/clip`
   clipping to the padding box, then scrollable overflow proper
   (auto/scroll offsets, overlay scrollbars, wheel/drag/track).
+- Browser: root overflow propagation (CSS Overflow 3 section
+  3.3) and inline-box overflow. `html` values propagate to
+  the viewport unless html is `visible` in both axes, when
+  body's do; the element propagated from uses `visible`
+  itself, viewport `visible` reads as `auto` and `clip` as
+  `hidden`, and axis coupling now also computes `clip`
+  beside a scrollable axis to `hidden`. A propagated
+  `hidden` axis locks page scroll (wheel/keys, no bar, paint
+  clipped at the viewport in the display list), `scroll`
+  always bars, `auto` bars only on overflow, and wide
+  content is reachable by horizontal page scroll (explicit
+  widths wider than the containing block now overflow
+  instead of clamping to fit). `display:inline-block` is a
+  real atomic inline-level block container (shrink-to-fit,
+  width/height, overflow hidden/clip/auto/scroll with
+  offsets and bars, nested inside scrollers); plain
+  non-replaced inline boxes keep the spec behavior
+  (width/height/overflow inapplicable, words flow and wrap,
+  no invented clip). Limits: inline-block baseline is
+  approximated by the bottom margin edge, percentage widths
+  resolve against the viewport at collection time, `contain`
+  is not parsed so it cannot disable body propagation, and
+  programmatic scrolling of a `hidden` viewport axis is not
+  offered (no JS scroll API yet).
 - Media: Matroska/WebM EBML probe demux (container, tracks,
   chapters, duration) and embedded text subtitle cue extraction
   from Clusters. Enclosed-codec decoding still unclaimed.
@@ -44,7 +68,7 @@ nothing here claims real-Windows/Mac proof.
   persistence (v1 still readable). No IME composition;
   brush/adjustments do not affect text objects.
 - Archive: traditional ZipCrypto decryption (stored/deflate)
-  with password APIs in the app; strong / 7z / RAR encryption
+  with password APIs in the app; strong / RAR encryption
   still detection-only (see remaining #2).
 - Archive: WinZip AES decryption end to end (AE-1/AE-2,
   AES-128/192/256, stored/deflate) through the same app
@@ -57,7 +81,62 @@ nothing here claims real-Windows/Mac proof.
   readable by pyzipper before pinning. No 7-Zip/WinZip binary
   exists on the build VM, so those readers are not yet
   directly tested. No encrypted-ZIP writer is offered.
+- Archive: AES-256 7z encrypted-entry decryption end to end.
+  Core implements the AES coder (`06F10701`): salt/IV property
+  parsing (incl. short zero-padded IV and the no-salt/no-IV
+  lone-byte form), SHA-256 key derivation over the UTF-16LE
+  password (`salt || password || counter-LE64` repeated
+  2^NumCyclesPower into one hash; `0x3F` direct mode; cycles
+  above 24 refused before hashing, as 7-Zip does), AES-256-CBC
+  over the existing audited pure-Rust `aes`/`sha2` crates in
+  `foundation` (no new dependency; CBC is our construction over
+  the block cipher, like CMAC/CCM; `foundation::aes` gained a
+  legacy-only `decrypt_block`). Chained with Copy/Deflate/LZMA
+  (and by construction LZMA2/bzip2/Delta) folders, solid
+  folders, and AES-encrypted headers ("encrypt file names"):
+  header-encrypted archives refuse to list without a password
+  and open via `ArchiveDoc::open_bytes_with_password` /
+  `open_path_with_password` (password not retained). Wired
+  through the same app password APIs as WinZip AES
+  (read/preview/integrity/extract); 7z has no password
+  verifier, so a wrong password reports
+  wrong-password-or-corrupt via downstream coder/CRC failure,
+  and truncated/non-block-aligned ciphertext is refused.
+  Fixture provenance: no py7zr/7z/libarchive binary exists on
+  the build VM, so the three pinned fixtures
+  (`sevenzip_fixture_aes_{deflate,lzma,header}.hex`) are
+  spec-built and cross-verified with an independent Python
+  implementation (hashlib KDF vectors, OpenSSL AES-256-CBC,
+  zlib deflate, liblzma raw LZMA1): solid Deflate+AES at
+  cycles=19 with a non-ASCII password, LZMA+AES with no salt,
+  and Copy+AES with an encrypted header and short IV.
+  Third-party-reader interop (a real 7-Zip/py7zr-written
+  encrypted archive) is therefore NOT yet proven and stays in
+  remaining #2. No encrypted-7z writer is offered, and the GUI
+  still has no password prompt (model APIs only, same as ZIP).
+  Per-entry reads re-derive the key (stateless core API), so
+  integrity/extract over many entries in one solid encrypted
+  folder repeats the KDF per entry.
 - PDF: signature creation + verification (Ed25519 detached CMS).
+- PDF: compressed object streams + xref streams in the scan
+  layer (previously render-only): `/W` widths, entry types
+  0/1/2, `/Index`, `/Prev` chains, hybrid `/XRefStm`,
+  FlateDecode object streams with PNG/TIFF predictors,
+  newest-revision-wins over incremental updates. Catalog,
+  pages, outline, Info, fonts/ToUnicode and AcroForm fields
+  inside object streams are now visible to outline, search,
+  forms, annotation bake/import and signing (plain replacement
+  dictionaries appended on write). Encrypted or corrupt
+  xref/object streams report an honest scan error instead of
+  a fake empty outline/form. The synthetic fixture
+  (`sample::compressed_sample_pdf`, predictor-encoded xref
+  stream) is validated by poppler (`pdfinfo`/`pdftotext`:
+  title, AcroForm, text) and Ghostscript rendering on the VM;
+  no third-party producer binary (qpdf/pikepdf) exists here to
+  generate an independent compressed file, so producer-side
+  interop beyond that is still open under remaining #3.
+  Light/Dark/Glass shots in `screenshots/apps/pdf/pdf-objstm-*`
+  (gallery 937 PNGs).
 - Archive: 7z writing end to end. Core `SevenZipWriter` emits
   one solid folder (Copy, or Deflate when that shrinks it —
   there is no LZMA encoder in the tree, so output is never
@@ -84,10 +163,34 @@ nothing here claims real-Windows/Mac proof.
   disabled, explained state when the mode cannot be read instead
   of a fake 0000 grid. Windows keeps attribute checkboxes with an
   honest no-ACL note; other platforms say permissions editing is
-  unsupported. Multi-select still shows permissions for single
-  items only. Light/Dark/Glass screenshots in
+  unsupported. Light/Dark/Glass screenshots in
   screenshots/file-explorer/properties/ (headless render scene
   `properties-permissions`; Linux VM only).
+- Explorer: multi-select Unix permissions editing end to end.
+  Properties on a multi-selection shows the aggregate
+  rwx/setuid/setgid/sticky state per bit (all/some/none with
+  indeterminate dash rendering in the own UI engine; mixed ->
+  set for all -> clear for all -> restore the mix), common or
+  "Various" owner/group, and an octal field that shows the mode
+  only when uniform and otherwise a "mixed" placeholder under an
+  "Octal mode (all items)" label (typing applies one mode to
+  all readable items). Core gained `aggregate_modes` /
+  `apply_bit_masks` / `apply_mode_batch` / `apply_uniform_mode`:
+  all requested modes validated before anything is touched,
+  per-item read-back, partial-failure and kernel-dropped-bit
+  counts reported in the status line (never claimed as applied),
+  unreadable items skipped and counted instead of folded in as
+  0000. The whole batch is one undo/redo step
+  (`UndoAction::ChmodBatch`, per-item prior modes, so a mixed
+  selection restores exactly; a partial undo failure keeps its
+  record for retry). Windows multi-selections show aggregate
+  attributes disabled with the honest no-ACL note; other
+  platforms say permissions editing is unsupported.
+  Light/Dark/Glass screenshots in
+  screenshots/file-explorer/properties/ (headless render scene
+  `properties-permissions-multi` over real temp files at
+  0644/0755/0600/2775; Linux VM only, no real-Windows proof for
+  the aggregate attribute rendering).
 - Agent: fixed a pre-existing compile break on main
   (`restore_queue` gained a `&Library` parameter in the media
   merge; the agent undo call site was not updated), which was
@@ -98,27 +201,31 @@ nothing here claims real-Windows/Mac proof.
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
    video frame decoding, WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite.
-2. Archive: AES-256 7z encrypted-entry decryption (ZIP
-   ZipCrypto and WinZip AES now decrypt), compressed RAR
-   extraction, an LZMA encoder
+2. Archive: compressed RAR extraction, an LZMA encoder
    so 7z output can use the format's native coder, third-party
-   7z interop verification, and create-model timestamps.
-   RAR writing stays unoffered (proprietary format).
-3. PDF: real-document fidelity checks beyond synthetic
-   fixtures.
-4. Browser: overflow on inline boxes, root overflow
-   propagation, border-radius clip shaping, zlib preset
+   7z interop verification (including a real 7-Zip/py7zr-written
+   AES-encrypted archive and header-encrypted archive, and a
+   third-party reader opening Crabby-written 7z), a GUI password
+   prompt for the model password APIs, and create-model
+   timestamps. RAR writing stays unoffered (proprietary format).
+3. PDF: real-document fidelity beyond synthetic fixtures
+   (object-stream/xref-stream support landed and its fixture
+   is poppler/Ghostscript-validated; a corpus of
+   producer-generated compressed/encrypted/linearized files
+   and third-party-reader checks of Crabby-written updates
+   are still owed).
+4. Browser: border-radius clip shaping, zlib preset
    dictionaries.
 5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
-   editing and multi-select permissions editing.
+   editing.
 6. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
 7. Paint: IME composition.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 16, Paint 18,
-   Explorer properties 7 after this round; gallery 934 PNGs,
+   coverage as those apps deepen. (Archive 19, Paint 18,
+   Explorer properties 10 after this round; gallery 946 PNGs,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and

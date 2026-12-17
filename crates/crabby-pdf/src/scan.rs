@@ -2,13 +2,29 @@
 //! crate's `PdfDocument` does not expose: outline/bookmarks,
 //! Info metadata and extractable page text for search.
 //!
-//! Honest scope: this scans *uncompressed* indirect objects
-//! (`N G obj ... endobj`). Page rendering itself is delegated
-//! to `render::PdfDocument`, which handles xref streams, object
-//! streams, filters and fonts properly. Consequences:
-//! - PDFs that hide catalog/outline/page objects inside object
-//!   streams still render, but may show no outline and no
-//!   searchable text here (reported via `Scan::complete`).
+//! File structure (ISO 32000 §7.5): cross-reference tables
+//! *and* cross-reference streams (`/W` field widths, entry
+//! types 0 free / 1 uncompressed / 2 compressed, `/Index`
+//! subsections, `/Prev` chains and hybrid `/XRefStm`), plus
+//! FlateDecode object streams (`/ObjStm`, `/N` + `/First`
+//! header) whose contained objects are exposed to outline,
+//! search, forms and the other scan consumers exactly like
+//! uncompressed indirect objects. Newest revision wins: an
+//! object redefined by a later incremental update (plain or
+//! compressed) shadows the older copy, and a type-0 entry
+//! deletes it. A scan-for-objects fallback fills in numbers
+//! the xref does not claim, so broken-xref files keep working
+//! the way they did before xref parsing existed here.
+//!
+//! Honest scope:
+//! - Encrypted PDFs (`/Encrypt` in any trailer) and corrupt
+//!   xref/object streams are reported via `Scan::error` with
+//!   `complete == false`; the scan never fakes an empty
+//!   outline/form for a document it could not actually read.
+//!   Only FlateDecode (with PNG/TIFF predictors) is decoded
+//!   for xref/object streams; another filter there is an
+//!   honest error, not a silent skip. Page rendering itself
+//!   is delegated to `render::PdfDocument`.
 //! - Text extraction reads literal/hex strings in content
 //!   streams (FlateDecode via the render crate's own inflate)
 //!   and applies each font's `/ToUnicode` CMap (see
@@ -19,7 +35,7 @@
 //!   page-tree parents). Text drawn inside Form XObjects
 //!   (`Do`) is not extracted yet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutlineItem {
@@ -46,12 +62,21 @@ pub struct Scan {
     pub author: Option<String>,
     pub outline: Vec<OutlineItem>,
     /// Extracted text per page, in page order (may be shorter
-    /// than the rendered page count when objects are compressed).
+    /// than the rendered page count when the scan hit a
+    /// structural error; see `error`).
     pub page_texts: Vec<String>,
     /// Page object numbers in display order.
     pub page_objects: Vec<u32>,
-    /// True when the scan found a catalog and a page tree.
+    /// True when the scan found a catalog and a page tree and
+    /// hit no structural error on the way.
     pub complete: bool,
+    /// Objects recovered from object streams (0 for plain
+    /// uncompressed-object PDFs).
+    pub compressed_objects: usize,
+    /// Structural problem that limited the scan (encrypted
+    /// document, corrupt xref stream / object stream, ...).
+    /// `None` means everything the xref claimed was readable.
+    pub error: Option<String>,
 }
 
 struct Object {
@@ -60,18 +85,23 @@ struct Object {
 }
 
 pub fn scan(data: &[u8]) -> Scan {
-    let objects = parse_objects(data);
-    let mut out = Scan::default();
+    let parsed = parse_document(data);
+    let objects = &parsed.objects;
+    let mut out = Scan {
+        compressed_objects: parsed.compressed_objects,
+        error: parsed.error.clone(),
+        ..Scan::default()
+    };
 
-    // Info metadata from the trailer (last trailer wins).
-    if let Some(info_ref) = trailer_ref(data, "Info") {
+    // Info metadata from the trailer (newest trailer wins).
+    if let Some(info_ref) = trailer_ref(&parsed.trailers, "Info") {
         if let Some(obj) = objects.get(&info_ref) {
             out.title = dict_string(&obj.dict, "Title");
             out.author = dict_string(&obj.dict, "Author");
         }
     }
 
-    let catalog = trailer_ref(data, "Root")
+    let catalog = trailer_ref(&parsed.trailers, "Root")
         .and_then(|r| objects.get(&r).map(|o| (r, o)))
         .or_else(|| {
             objects
@@ -89,9 +119,9 @@ pub fn scan(data: &[u8]) -> Scan {
 
     if let Some(pages_ref) = dict_ref(&catalog.dict, "Pages") {
         let mut visited = HashSet::new();
-        collect_pages(pages_ref, &objects, &mut visited, &mut out.page_objects, 0);
+        collect_pages(pages_ref, objects, &mut visited, &mut out.page_objects, 0);
     }
-    out.complete = !out.page_objects.is_empty();
+    out.complete = !out.page_objects.is_empty() && out.error.is_none();
 
     let page_index: HashMap<u32, usize> = out
         .page_objects
@@ -104,7 +134,7 @@ pub fn scan(data: &[u8]) -> Scan {
         if let Some(root) = objects.get(&outlines_ref) {
             if let Some(first) = dict_ref(&root.dict, "First") {
                 let mut visited = HashSet::new();
-                out.outline = walk_outline(first, 0, &objects, &page_index, &mut visited);
+                out.outline = walk_outline(first, 0, objects, &page_index, &mut visited);
             }
         }
     }
@@ -112,7 +142,7 @@ pub fn scan(data: &[u8]) -> Scan {
     for page_obj in &out.page_objects {
         let text = objects
             .get(page_obj)
-            .map(|o| page_text(*page_obj, o, &objects))
+            .map(|o| page_text(*page_obj, o, objects))
             .unwrap_or_default();
         out.page_texts.push(text);
     }
@@ -201,7 +231,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_objects(data: &[u8]) -> HashMap<u32, Object> {
+/// Scan-for-objects fallback: every uncompressed
+/// `N G obj ... endobj` in file order (later revisions win).
+fn parse_objects_plain(data: &[u8]) -> HashMap<u32, Object> {
     let mut objects = HashMap::new();
     let mut i = 0;
     while i < data.len() {
@@ -277,6 +309,730 @@ fn split_stream(raw: &[u8]) -> Object {
             stream: None,
         }
     }
+}
+
+// ---------------------------------------------------------- file structure
+
+/// Cap on one decoded xref/object stream. Real object streams
+/// hold at most a few hundred small dictionaries; 64 MiB is far
+/// beyond that and bounds a hostile FlateDecode expansion at
+/// the point we can check it (the render crate's inflate has
+/// no streaming cap, so this is a post-decode refusal).
+const MAX_DECODED_STREAM: usize = 64 * 1024 * 1024;
+/// Cap on xref entries honoured from one chain, so a corrupt
+/// `/Size`/`/Index` cannot make the scan allocate unboundedly.
+const MAX_XREF_ENTRIES: usize = 4_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum XrefEntry {
+    /// Type 0: free/deleted in this revision.
+    Free,
+    /// Type 1: uncompressed, byte offset of `N G obj`.
+    Normal(usize),
+    /// Type 2: compressed in object stream `stm` at `index`.
+    Compressed(u32, u32),
+}
+
+/// Everything the scan layer needs from the file structure:
+/// resolved objects (uncompressed + object-stream-contained),
+/// trailer dictionaries newest-first, and an honest structural
+/// error when part of the file could not be read.
+struct Parsed {
+    objects: HashMap<u32, Object>,
+    trailers: Vec<String>,
+    compressed_objects: usize,
+    error: Option<String>,
+}
+
+/// Object dictionaries for the sibling modules (forms, bake,
+/// sign): same resolution as [`scan`], so a catalog/page/field
+/// dictionary inside an object stream is visible there too.
+/// Stream bodies are excluded; values are dict/body text.
+pub(crate) struct ObjectSet {
+    pub dicts: BTreeMap<u32, String>,
+    /// Trailer `/Root`, when the trailer chain names one.
+    pub root: Option<u32>,
+    pub error: Option<String>,
+}
+
+pub(crate) fn object_set(data: &[u8]) -> ObjectSet {
+    let parsed = parse_document(data);
+    ObjectSet {
+        root: trailer_ref(&parsed.trailers, "Root"),
+        dicts: parsed
+            .objects
+            .iter()
+            .map(|(n, o)| (*n, o.dict.trim().to_string()))
+            .collect(),
+        error: parsed.error,
+    }
+}
+
+fn parse_document(data: &[u8]) -> Parsed {
+    let mut errors: Vec<String> = Vec::new();
+    let mut entries: BTreeMap<u32, XrefEntry> = BTreeMap::new();
+    let mut trailers: Vec<String> = Vec::new();
+
+    // Follow the xref chain from the newest startxref that
+    // actually parses. Candidates are tried newest-first so a
+    // stray "startxref" inside a content stream cannot shadow
+    // the real one at the end of the file.
+    for offset in startxref_candidates(data) {
+        let mut visited = HashSet::new();
+        match read_xref_chain(data, offset, &mut entries, &mut trailers, &mut visited) {
+            Ok(()) if !entries.is_empty() || !trailers.is_empty() => {
+                // A working chain supersedes errors from stray
+                // startxref candidates tried before it.
+                errors.clear();
+                break;
+            }
+            Ok(()) => {}
+            Err(e) => {
+                errors.push(e);
+                if !entries.is_empty() || !trailers.is_empty() {
+                    // Partial chain (e.g. corrupt /Prev): keep
+                    // what the newer sections gave us.
+                    break;
+                }
+                // Nothing recovered; try an older startxref.
+            }
+        }
+    }
+
+    // Encrypted: object strings/streams are ciphertext. Report
+    // it instead of exposing garbage as an empty document.
+    if trailers.iter().any(|t| find_key(t, "/Encrypt").is_some()) {
+        return Parsed {
+            objects: HashMap::new(),
+            trailers,
+            compressed_objects: 0,
+            error: Some(
+                "encrypted PDF: outline, search and form fields are unavailable \
+                 without decryption"
+                    .into(),
+            ),
+        };
+    }
+
+    let mut objects: HashMap<u32, Object> = HashMap::new();
+    // Numbers the xref claims (any type): the plain-scan
+    // fallback must not resurrect a stale copy of one of these.
+    let claimed: HashSet<u32> = entries.keys().copied().collect();
+    let mut compressed_wanted: Vec<(u32, u32, u32)> = Vec::new(); // (num, stm, index)
+    let mut failed_offsets: Vec<u32> = Vec::new();
+    for (num, entry) in &entries {
+        match *entry {
+            XrefEntry::Free => {}
+            XrefEntry::Normal(offset) => match parse_indirect_at(data, offset) {
+                Some((found, obj)) if found == *num => {
+                    objects.insert(*num, obj);
+                }
+                _ => failed_offsets.push(*num),
+            },
+            XrefEntry::Compressed(stm, index) => compressed_wanted.push((*num, stm, index)),
+        }
+    }
+
+    // Plain-scan fallback: fills numbers the xref does not
+    // claim (broken/absent xref, hybrid files whose table only
+    // lists the plain objects) and retries claimed numbers
+    // whose xref offset did not parse (a common producer bug).
+    // Later plain revisions win within the fallback itself.
+    let plain = parse_objects_plain(data);
+    for (num, obj) in plain {
+        if !claimed.contains(&num) || failed_offsets.contains(&num) {
+            objects.entry(num).or_insert(obj);
+        }
+    }
+    for num in &failed_offsets {
+        if !objects.contains_key(num) {
+            errors.push(format!(
+                "object {num}: xref offset does not point at a readable object"
+            ));
+        }
+    }
+    // No usable trailer (broken xref): recover trailer dicts
+    // from the raw text the way the pre-xref scan did, so
+    // /Root and /Info still resolve.
+    if trailers.is_empty() {
+        trailers = recover_trailers(data);
+    }
+
+    // Expand object streams. Every /ObjStm object we can see is
+    // expanded (hybrid files may not mark contained objects in
+    // a table xref at all); contained objects only fill numbers
+    // not already resolved by a newer revision.
+    let mut compressed_objects = 0usize;
+    let objstm_nums: Vec<u32> = {
+        let mut nums: Vec<u32> = objects
+            .iter()
+            .filter(|(_, o)| o.stream.is_some() && has_type(&o.dict, "ObjStm"))
+            .map(|(n, _)| *n)
+            .collect();
+        for (_, stm, _) in &compressed_wanted {
+            if !nums.contains(stm) {
+                nums.push(*stm);
+            }
+        }
+        nums.sort_unstable();
+        nums
+    };
+    for stm in objstm_nums {
+        let Some(obj) = objects.get(&stm) else {
+            errors.push(format!(
+                "object stream {stm} is referenced by the xref but missing"
+            ));
+            continue;
+        };
+        let Some(stream) = &obj.stream else {
+            errors.push(format!("object stream {stm} has no stream body"));
+            continue;
+        };
+        let decoded = match decode_stream_strict(&obj.dict, stream) {
+            Ok(d) => d,
+            Err(e) => {
+                errors.push(format!("object stream {stm}: {e}"));
+                continue;
+            }
+        };
+        match parse_object_stream(&obj.dict, &decoded) {
+            Ok(contained) => {
+                // Cross-check the xref's type-2 claims against
+                // the stream header: a mismatch means the file
+                // is corrupt, and the header identity wins.
+                for (num, want_stm, index) in &compressed_wanted {
+                    if *want_stm == stm {
+                        match contained.get(*index as usize) {
+                            Some((header_num, _)) if header_num == num => {}
+                            Some((header_num, _)) => errors.push(format!(
+                                "object {num}: xref says object stream {stm} index \
+                                 {index}, but that slot holds object {header_num}"
+                            )),
+                            None => errors.push(format!(
+                                "object {num}: object stream {stm} has no index {index}"
+                            )),
+                        }
+                    }
+                }
+                for (num, body) in contained {
+                    if !objects.contains_key(&num)
+                        && !matches!(entries.get(&num), Some(XrefEntry::Free))
+                    {
+                        objects.insert(num, split_stream(&body));
+                        compressed_objects += 1;
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("object stream {stm}: {e}")),
+        }
+    }
+    // Type-2 objects whose stream was never expanded above
+    // (missing stream object already reported per stream).
+    for (num, stm, _) in &compressed_wanted {
+        if !objects.contains_key(num)
+            && !errors.iter().any(|e| e.contains(&format!("stream {stm}")))
+            && !errors
+                .iter()
+                .any(|e| e.starts_with(&format!("object {num}:")))
+        {
+            errors.push(format!(
+                "object {num}: compressed in object stream {stm} but not recovered"
+            ));
+        }
+    }
+
+    Parsed {
+        objects,
+        trailers,
+        compressed_objects,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+    }
+}
+
+/// `startxref` offsets, last occurrence in the file first.
+fn startxref_candidates(data: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&data[from..], b"startxref") {
+        let at = from + rel + "startxref".len();
+        let text = latin1(&data[at..data.len().min(at + 32)]);
+        if let Some(tok) = text.split_whitespace().next() {
+            if let Ok(offset) = tok.parse::<usize>() {
+                if offset < data.len() {
+                    out.push(offset);
+                }
+            }
+        }
+        from = at;
+    }
+    out.reverse();
+    out.dedup();
+    out.truncate(8);
+    out
+}
+
+/// Read one xref section (table or stream) plus its `/XRefStm`
+/// hybrid companion and `/Prev` chain. Entries already present
+/// (from a newer section) win; trailers accumulate newest
+/// first.
+fn read_xref_chain(
+    data: &[u8],
+    offset: usize,
+    entries: &mut BTreeMap<u32, XrefEntry>,
+    trailers: &mut Vec<String>,
+    visited: &mut HashSet<usize>,
+) -> Result<(), String> {
+    if !visited.insert(offset) || visited.len() > 64 {
+        return Ok(());
+    }
+    let mut pos = offset;
+    while pos < data.len() && data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let trailer = if data[pos..].starts_with(b"xref") {
+        read_xref_table(data, pos + 4, entries)?
+    } else {
+        read_xref_stream(data, pos, entries)?
+    };
+    // Hybrid companion and previous revision are older than
+    // this section, so they are read after it (first wins).
+    let xref_stm = dict_number(&trailer, "XRefStm");
+    let prev = dict_number(&trailer, "Prev");
+    trailers.push(trailer);
+    let mut first_error = None;
+    if let Some(at) = xref_stm {
+        if let Err(e) = read_xref_chain(data, at, entries, trailers, visited) {
+            first_error = Some(e);
+        }
+    }
+    if let Some(at) = prev {
+        if let Err(e) = read_xref_chain(data, at, entries, trailers, visited) {
+            first_error.get_or_insert(e);
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn read_xref_table(
+    data: &[u8],
+    mut pos: usize,
+    entries: &mut BTreeMap<u32, XrefEntry>,
+) -> Result<String, String> {
+    loop {
+        let (tok, next) = next_token(data, pos).ok_or("xref table truncated")?;
+        pos = next;
+        if tok == "trailer" {
+            let text = latin1(&data[pos..]);
+            let dict_at = text.find("<<").ok_or("xref trailer dictionary missing")?;
+            let (dict, _) = extract_balanced_dict(&text[dict_at..])
+                .ok_or("xref trailer dictionary unterminated")?;
+            return Ok(dict.to_string());
+        }
+        let first: u32 = tok
+            .parse()
+            .map_err(|_| format!("bad xref section start {tok:?}"))?;
+        let (count_tok, next) = next_token(data, pos).ok_or("xref table truncated")?;
+        pos = next;
+        let count: u32 = count_tok
+            .parse()
+            .map_err(|_| format!("bad xref section count {count_tok:?}"))?;
+        if entries.len() + count as usize > MAX_XREF_ENTRIES {
+            return Err("xref table claims too many entries".into());
+        }
+        for i in 0..count {
+            let (off_tok, n1) = next_token(data, pos).ok_or("xref entry truncated")?;
+            let (_gen_tok, n2) = next_token(data, n1).ok_or("xref entry truncated")?;
+            let (kind_tok, n3) = next_token(data, n2).ok_or("xref entry truncated")?;
+            pos = n3;
+            let entry = match kind_tok.as_str() {
+                "n" => off_tok
+                    .parse::<usize>()
+                    .map(XrefEntry::Normal)
+                    .map_err(|_| format!("bad xref offset {off_tok:?}"))?,
+                "f" => XrefEntry::Free,
+                other => return Err(format!("bad xref entry kind {other:?}")),
+            };
+            entries.entry(first + i).or_insert(entry);
+        }
+    }
+}
+
+fn read_xref_stream(
+    data: &[u8],
+    pos: usize,
+    entries: &mut BTreeMap<u32, XrefEntry>,
+) -> Result<String, String> {
+    let (_num, obj) = parse_indirect_at(data, pos)
+        .ok_or_else(|| "startxref does not point at an xref table or stream".to_string())?;
+    let stream = obj
+        .stream
+        .as_ref()
+        .ok_or("xref stream object has no stream body")?;
+    if !has_type(&obj.dict, "XRef") && find_key(&obj.dict, "/W").is_none() {
+        return Err("startxref object is not a cross-reference stream".into());
+    }
+    let w = dict_int_list(&obj.dict, "W").ok_or("xref stream missing /W")?;
+    if w.len() != 3 || w.iter().any(|&width| width > 8) {
+        return Err(format!("xref stream has invalid /W {w:?}"));
+    }
+    let entry_len: usize = w.iter().sum();
+    if entry_len == 0 {
+        return Err("xref stream has zero-width entries".into());
+    }
+    let size = dict_number(&obj.dict, "Size").unwrap_or(0);
+    let index = match dict_int_list(&obj.dict, "Index") {
+        Some(list) if list.len() % 2 == 0 && !list.is_empty() => list
+            .chunks_exact(2)
+            .map(|p| (p[0], p[1]))
+            .collect::<Vec<_>>(),
+        Some(_) => return Err("xref stream has invalid /Index".into()),
+        None => vec![(0, size)],
+    };
+    let total: usize = index.iter().map(|(_, count)| *count).sum();
+    if total > MAX_XREF_ENTRIES {
+        return Err("xref stream claims too many entries".into());
+    }
+    let decoded =
+        decode_stream_strict(&obj.dict, stream).map_err(|e| format!("xref stream: {e}"))?;
+    if decoded.len() < total * entry_len {
+        return Err(format!(
+            "xref stream truncated: {} entries of {entry_len} bytes claimed, \
+             {} bytes decoded",
+            total,
+            decoded.len()
+        ));
+    }
+    let field = |bytes: &[u8], width: usize, default: u64| -> u64 {
+        if width == 0 {
+            return default;
+        }
+        bytes[..width]
+            .iter()
+            .fold(0u64, |v, &b| (v << 8) | b as u64)
+    };
+    let mut at = 0usize;
+    for (first, count) in index {
+        for i in 0..count {
+            let e = &decoded[at..at + entry_len];
+            at += entry_len;
+            // A zero-width type field defaults to type 1.
+            let kind = field(e, w[0], 1);
+            let f2 = field(&e[w[0]..], w[1], 0);
+            let f3 = field(&e[w[0] + w[1]..], w[2], 0);
+            let entry = match kind {
+                0 => XrefEntry::Free,
+                1 => XrefEntry::Normal(f2 as usize),
+                2 => XrefEntry::Compressed(f2 as u32, f3 as u32),
+                other => {
+                    return Err(format!(
+                        "xref stream entry for object {} has unknown type {other}",
+                        first + i
+                    ))
+                }
+            };
+            entries.entry((first + i) as u32).or_insert(entry);
+        }
+    }
+    Ok(obj.dict.clone())
+}
+
+/// Parse `N G obj ... endobj` at an exact byte offset (the
+/// xref type-1 / xref-stream case, where the header need not
+/// sit at a line boundary the plain scan would recognise).
+fn parse_indirect_at(data: &[u8], offset: usize) -> Option<(u32, Object)> {
+    let (num, body_start) = parse_obj_header(&data[offset..])?;
+    let body = &data[offset + body_start..];
+    let end = find_bytes(body, b"endobj")?;
+    Some((num, split_stream(&body[..end])))
+}
+
+/// Contained objects of a decoded object stream: `/N` header
+/// pairs `(num, offset)` in the first `/First` bytes, bodies
+/// after that (ISO 32000 §7.5.7). Bodies never contain streams.
+fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let count = dict_number(dict, "N").ok_or("missing /N")?;
+    let first = dict_number(dict, "First").ok_or("missing /First")?;
+    if first > decoded.len() {
+        return Err(format!(
+            "/First {first} is past the {} decoded bytes",
+            decoded.len()
+        ));
+    }
+    if count > MAX_XREF_ENTRIES {
+        return Err(format!("/N {count} is implausibly large"));
+    }
+    let header = latin1(&decoded[..first]);
+    let tokens: Vec<&str> = header.split_whitespace().collect();
+    if tokens.len() < count * 2 {
+        return Err(format!(
+            "header holds {} numbers, /N {count} needs {}",
+            tokens.len(),
+            count * 2
+        ));
+    }
+    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let num: u32 = tokens[i * 2]
+            .parse()
+            .map_err(|_| format!("bad object number {:?} in header", tokens[i * 2]))?;
+        let off: usize = tokens[i * 2 + 1]
+            .parse()
+            .map_err(|_| format!("bad offset {:?} in header", tokens[i * 2 + 1]))?;
+        if first + off > decoded.len() {
+            return Err(format!(
+                "object {num} offset {off} is past the {} decoded bytes",
+                decoded.len()
+            ));
+        }
+        pairs.push((num, off));
+    }
+    let mut out = Vec::with_capacity(count);
+    for (i, (num, off)) in pairs.iter().enumerate() {
+        let start = first + off;
+        let end = pairs
+            .get(i + 1)
+            .map(|(_, next_off)| first + next_off)
+            .unwrap_or(decoded.len());
+        if end < start {
+            return Err(format!("object {num} has a backwards offset range"));
+        }
+        out.push((*num, decoded[start..end].to_vec()));
+    }
+    Ok(out)
+}
+
+/// Trailer dictionaries recovered from raw text (broken-xref
+/// fallback): every `trailer << ... >>`, newest (last in file)
+/// first.
+fn recover_trailers(data: &[u8]) -> Vec<String> {
+    let text = latin1(data);
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("trailer") {
+        let start = from + rel + "trailer".len();
+        if let Some(dict_at) = text[start..].find("<<") {
+            if let Some((dict, _)) = extract_balanced_dict(&text[start + dict_at..]) {
+                out.push(dict.to_string());
+            }
+        }
+        from = start;
+    }
+    out.reverse();
+    out
+}
+
+/// Whitespace-delimited token at/after `pos` (PDF comments
+/// skipped). Returns the token and the offset just past it.
+fn next_token(data: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    loop {
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < data.len() && data[pos] == b'%' {
+            while pos < data.len() && data[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if pos >= data.len() {
+        return None;
+    }
+    let start = pos;
+    while pos < data.len() && !data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    Some((latin1(&data[start..pos]), pos))
+}
+
+/// Integers in `/Key [a b c]` (the `/W` and `/Index` arrays).
+fn dict_int_list(dict: &str, key: &str) -> Option<Vec<usize>> {
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    let arr = rest.strip_prefix('[')?;
+    let end = arr.find(']')?;
+    arr[..end]
+        .split_whitespace()
+        .map(|t| t.parse::<usize>().ok())
+        .collect()
+}
+
+/// Strict stream decode for xref/object streams: FlateDecode
+/// (render crate inflate) with PNG/TIFF predictors, or no
+/// filter. Anything else — or corrupt data — is an error the
+/// caller reports, never a raw pass-through pretending to be
+/// decoded. (Content streams keep the lenient path in
+/// [`decode_stream`].)
+fn decode_stream_strict(dict: &str, stream: &[u8]) -> Result<Vec<u8>, String> {
+    let filters = filter_names(dict);
+    let parms = decode_parms(dict);
+    let mut data = stream.to_vec();
+    if filters.is_empty() {
+        if let Some(parm) = &parms {
+            data = apply_predictor(data, parm)?;
+        }
+        return Ok(data);
+    }
+    for filter in &filters {
+        match filter.as_str() {
+            "FlateDecode" | "Fl" => {
+                data = render::image::inflate_zlib(&data)
+                    .or_else(|_| {
+                        // Some producers emit raw DEFLATE without
+                        // the zlib wrapper; the render crate
+                        // accepts that too.
+                        render::image::inflate_zlib(&[&[0x78, 0x9c], &data[..]].concat())
+                    })
+                    .map_err(|e| format!("FlateDecode failed ({e:?})"))?;
+                if data.len() > MAX_DECODED_STREAM {
+                    return Err(format!(
+                        "decoded stream exceeds the {} MiB cap",
+                        MAX_DECODED_STREAM / (1024 * 1024)
+                    ));
+                }
+                if let Some(parm) = &parms {
+                    data = apply_predictor(data, parm)?;
+                }
+            }
+            other => return Err(format!("unsupported stream filter /{other}")),
+        }
+    }
+    Ok(data)
+}
+
+/// `/Filter /Name` or `/Filter [/A /B]` names, in order.
+fn filter_names(dict: &str) -> Vec<String> {
+    let Some(pos) = find_key(dict, "/Filter") else {
+        return Vec::new();
+    };
+    let rest = dict[pos + "/Filter".len()..].trim_start();
+    if let Some(arr) = rest.strip_prefix('[') {
+        let end = arr.find(']').unwrap_or(arr.len());
+        return arr[..end]
+            .split_whitespace()
+            .filter_map(|t| t.strip_prefix('/'))
+            .map(|n| n.trim_matches(['<', '>']).to_string())
+            .collect();
+    }
+    match rest.strip_prefix('/') {
+        Some(name) => vec![name
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']'))
+            .next()
+            .unwrap_or("")
+            .to_string()],
+        None => Vec::new(),
+    }
+}
+
+/// `/DecodeParms << ... >>` (or `/DP`), first dict when an
+/// array of per-filter dicts is given — xref/object streams
+/// carry a single FlateDecode, so one dict is the whole story.
+fn decode_parms(dict: &str) -> Option<String> {
+    for key in ["DecodeParms", "DP"] {
+        if let Some(pos) = find_key(dict, &format!("/{key}")) {
+            let rest = dict[pos + key.len() + 1..].trim_start();
+            let rest = rest.strip_prefix('[').map(str::trim_start).unwrap_or(rest);
+            if rest.starts_with("<<") {
+                if let Some((text, _)) = extract_balanced_dict(rest) {
+                    return Some(text.to_string());
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// PNG/TIFF predictors (ISO 32000 §7.4.4.3): xref streams from
+/// real producers commonly use predictor 12 with `/Columns`
+/// equal to the entry length.
+fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
+    let predictor = dict_number(parms, "Predictor").unwrap_or(1);
+    if predictor <= 1 {
+        return Ok(data);
+    }
+    let columns = dict_number(parms, "Columns").unwrap_or(1).max(1);
+    let colors = dict_number(parms, "Colors").unwrap_or(1).max(1);
+    let bpc = dict_number(parms, "BitsPerComponent").unwrap_or(8).max(1);
+    let row_bytes = (columns * colors * bpc).div_ceil(8);
+    let bpp = (colors * bpc).div_ceil(8).max(1);
+    if predictor == 2 {
+        // TIFF horizontal differencing.
+        if bpc != 8 {
+            return Err(format!("TIFF predictor with {bpc} bits per component"));
+        }
+        let mut out = data;
+        for row in out.chunks_mut(row_bytes) {
+            for i in bpp..row.len() {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
+            }
+        }
+        return Ok(out);
+    }
+    if !(10..=15).contains(&predictor) {
+        return Err(format!("unknown predictor {predictor}"));
+    }
+    // PNG: each row is prefixed with a filter-type byte.
+    if !data.len().is_multiple_of(row_bytes + 1) {
+        return Err(format!(
+            "predictor rows of {row_bytes} bytes do not divide {} decoded bytes",
+            data.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = vec![0u8; row_bytes];
+    for chunk in data.chunks_exact(row_bytes + 1) {
+        let (filter, row) = chunk.split_first().unwrap();
+        let mut row = row.to_vec();
+        match filter {
+            0 => {}
+            1 => {
+                for i in bpp..row_bytes {
+                    row[i] = row[i].wrapping_add(row[i - bpp]);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    row[i] = row[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { row[i - bpp] as u16 } else { 0 };
+                    row[i] = row[i].wrapping_add(((left + prev[i] as u16) / 2) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { row[i - bpp] as i32 } else { 0 };
+                    let b = prev[i] as i32;
+                    let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                    let p = a + b - c;
+                    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                    let pred = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    row[i] = row[i].wrapping_add(pred as u8);
+                }
+            }
+            other => return Err(format!("unknown PNG row filter {other}")),
+        }
+        out.extend_from_slice(&row);
+        prev = row;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------- dict access
@@ -374,24 +1130,11 @@ fn dict_string(dict: &str, key: &str) -> Option<String> {
     }
 }
 
-fn trailer_ref(data: &[u8], key: &str) -> Option<u32> {
-    let text = latin1(data);
-    // Search from the last "trailer" backwards-friendly: simply
-    // take the last occurrence of /Key N G R after a trailer.
-    let mut found = None;
-    let mut from = 0;
-    while let Some(rel) = text[from..].find("trailer") {
-        let start = from + rel;
-        let window: String = text[start..].chars().take(2048).collect();
-        if let Some(r) = dict_ref(&window, key) {
-            found = Some(r);
-        }
-        from = start + "trailer".len();
-    }
-    // Xref-stream PDFs put Root/Info in the xref stream dict;
-    // a whole-file fallback keeps those working when the objects
-    // themselves are uncompressed.
-    found.or_else(|| dict_ref(&text, key))
+/// `/Key N G R` from the trailer chain, newest trailer first
+/// (xref-stream dictionaries are trailers too, so /Root and
+/// /Info resolve for compressed files exactly like plain ones).
+fn trailer_ref(trailers: &[String], key: &str) -> Option<u32> {
+    trailers.iter().find_map(|t| dict_ref(t, key))
 }
 
 // ---------------------------------------------------------- strings
@@ -556,9 +1299,9 @@ fn decode_stream(obj: &Object, stream: &[u8]) -> Vec<u8> {
 /// closer to the page shadows the same name on an ancestor,
 /// even when the closer font has no CMap. `/Resources` and
 /// `/Font` may each be an indirect reference or an inline dict,
-/// and a font entry may itself be inline. Fonts hidden in
-/// object streams are invisible here (same honest scope as the
-/// rest of the scan) and simply get no map.
+/// and a font entry may itself be inline. Font dictionaries
+/// inside object streams resolve through the same object map
+/// as everything else.
 fn page_fonts(
     page_num: u32,
     page: &Object,
@@ -923,6 +1666,170 @@ mod tests {
         assert!(s.page_texts[0].contains("Welcome"));
         assert!(s.page_texts[1].contains("crabby"));
         assert!(s.page_texts[2].contains("Print setup"));
+    }
+
+    #[test]
+    fn xref_stream_and_object_stream_scan() {
+        // Catalog/pages/outline/Info/font are inside the ObjStm;
+        // the xref is a predictor-encoded stream with type
+        // 0/1/2 entries. Everything must be visible.
+        let s = scan(&crate::sample::compressed_sample_pdf());
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.compressed_objects, 12);
+        assert_eq!(s.title.as_deref(), Some("Compressed Crabby PDF"));
+        assert_eq!(s.author.as_deref(), Some("Crabby suite"));
+        assert_eq!(s.page_objects, vec![3, 4]);
+        let mut flat = Vec::new();
+        OutlineItem::flatten(&s.outline, &mut flat);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].title, "Compressed chapter");
+        assert_eq!(flat[0].page, Some(0));
+        assert_eq!(flat[1].title, "Form chapter");
+        assert_eq!(flat[1].page, Some(1));
+        assert_eq!(s.page_texts.len(), 2);
+        assert!(s.page_texts[0].contains("quokka"), "{:?}", s.page_texts[0]);
+        assert!(s.page_texts[1].contains("crabby"), "{:?}", s.page_texts[1]);
+        // Search over the extracted text finds ObjStm-page text.
+        let hits = crate::search::find_all(
+            &s.page_texts,
+            "quokka",
+            crate::search::SearchOptions::default(),
+        );
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.page == 0));
+    }
+
+    #[test]
+    fn plain_xref_regression() {
+        // The pre-existing plain-table sample still scans with
+        // no compressed objects and no error.
+        let s = scan(&sample_pdf());
+        assert!(s.complete);
+        assert_eq!(s.error, None);
+        assert_eq!(s.compressed_objects, 0);
+        assert_eq!(s.page_objects.len(), 3);
+    }
+
+    #[test]
+    fn incremental_update_shadows_object_stream_copy() {
+        // Append a plain revision of outline item 9 plus a
+        // plain xref section whose /Prev points at the original
+        // xref stream: newest wins for 9, the rest of the
+        // object stream stays visible.
+        let mut pdf = crate::sample::compressed_sample_pdf();
+        let text = latin1(&pdf);
+        let prev: usize = text
+            .rfind("startxref")
+            .and_then(|at| {
+                text[at + 9..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+            })
+            .unwrap();
+        let obj_at = pdf.len();
+        pdf.extend_from_slice(
+            b"9 0 obj\n<< /Title (Renamed chapter) /Parent 8 0 R /Next 10 0 R \
+              /Dest [3 0 R /XYZ 0 792 0] >>\nendobj\n",
+        );
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n9 1\n{obj_at:010} 00000 n \n\
+                 trailer\n<< /Size 17 /Root 1 0 R /Info 14 0 R /Prev {prev} >>\n\
+                 startxref\n{xref_at}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let s = scan(&pdf);
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.outline[0].title, "Renamed chapter");
+        assert_eq!(s.outline[1].title, "Form chapter");
+        assert_eq!(s.page_objects, vec![3, 4]);
+    }
+
+    #[test]
+    fn object_stream_behind_plain_xref_table() {
+        // Hybrid shape: replace the xref stream with a plain
+        // table listing only the plain objects (5, 6, 15). The
+        // contained catalog/pages must still be recovered by
+        // expanding the object stream.
+        let pdf = crate::sample::compressed_sample_pdf();
+        let text = latin1(&pdf);
+        let cut = text.find("\n16 0 obj").unwrap() + 1;
+        let mut out = pdf[..cut].to_vec();
+        let offset_of = |num: u32| text.find(&format!("\n{num} 0 obj")).unwrap() + 1;
+        let xref_at = out.len();
+        out.extend_from_slice(b"xref\n5 2\n");
+        for num in [5, 6] {
+            out.extend_from_slice(format!("{:010} 00000 n \n", offset_of(num)).as_bytes());
+        }
+        out.extend_from_slice(b"15 1\n");
+        out.extend_from_slice(format!("{:010} 00000 n \n", offset_of(15)).as_bytes());
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 17 /Root 1 0 R /Info 14 0 R >>\n\
+                 startxref\n{xref_at}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let s = scan(&out);
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.title.as_deref(), Some("Compressed Crabby PDF"));
+        assert_eq!(s.page_objects, vec![3, 4]);
+        assert!(s.page_texts[0].contains("quokka"));
+    }
+
+    #[test]
+    fn corrupt_object_stream_is_an_honest_error() {
+        // Flip bytes inside the ObjStm FlateDecode payload: the
+        // scan must report the failure, not a fake empty doc.
+        let mut pdf = crate::sample::compressed_sample_pdf();
+        let text = latin1(&pdf);
+        let dict_at = text.find("/Type /ObjStm").unwrap();
+        let stream_at = text[dict_at..].find("stream\n").unwrap() + dict_at + 7;
+        for i in 0..16 {
+            pdf[stream_at + 4 + i] ^= 0xff;
+        }
+        let s = scan(&pdf);
+        assert!(!s.complete);
+        let error = s.error.expect("corrupt ObjStm must be reported");
+        assert!(error.contains("object stream 15"), "{error}");
+        assert!(s.page_objects.is_empty());
+    }
+
+    #[test]
+    fn corrupt_xref_stream_is_an_honest_error() {
+        // /W with two fields instead of three.
+        let pdf = crate::sample::compressed_sample_pdf();
+        let text = latin1(&pdf);
+        let at = text.find("/W [1 4 2]").unwrap();
+        let mut out = pdf[..at].to_vec();
+        out.extend_from_slice(b"/W [1 4]");
+        out.extend_from_slice(&pdf[at + "/W [1 4 2]".len()..]);
+        let s = scan(&out);
+        assert!(!s.complete);
+        let error = s.error.expect("corrupt xref stream must be reported");
+        assert!(error.contains("/W"), "{error}");
+    }
+
+    #[test]
+    fn encrypted_pdf_is_an_honest_error() {
+        // /Encrypt in the xref stream dictionary.
+        let pdf = crate::sample::compressed_sample_pdf();
+        let text = latin1(&pdf);
+        let at = text.find("/Root 1 0 R").unwrap();
+        let mut out = pdf[..at].to_vec();
+        out.extend_from_slice(b"/Encrypt 99 0 R ");
+        out.extend_from_slice(&pdf[at..]);
+        let s = scan(&out);
+        assert!(!s.complete);
+        let error = s.error.expect("encryption must be reported");
+        assert!(error.contains("encrypted"), "{error}");
+        assert!(s.outline.is_empty() && s.page_texts.is_empty());
     }
 
     #[test]

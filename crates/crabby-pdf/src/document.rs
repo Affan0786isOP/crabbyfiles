@@ -158,8 +158,8 @@ impl Document {
         !self.scan.outline.is_empty()
     }
 
-    /// Extracted text for a page (empty when the scan could not
-    /// reach the content stream, e.g. object-stream PDFs).
+    /// Extracted text for a page (empty when the page has no
+    /// extractable text or the scan hit a structural error).
     pub fn page_text(&self, index: usize) -> &str {
         self.scan
             .page_texts
@@ -172,11 +172,23 @@ impl Document {
         &self.scan.page_texts
     }
 
-    /// True when outline/text scanning reached the page tree.
-    /// Rendering works either way; the UI uses this to explain
-    /// an empty outline/search honestly instead of faking it.
+    /// True when outline/text scanning reached the page tree
+    /// without a structural error. Rendering works either way;
+    /// the UI uses this (with [`Document::scan_error`]) to
+    /// explain an empty outline/search honestly.
     pub fn scan_complete(&self) -> bool {
         self.scan.complete
+    }
+
+    /// Structural scan problem (encrypted/corrupt xref or
+    /// object stream), when one limited outline/search/forms.
+    pub fn scan_error(&self) -> Option<&str> {
+        self.scan.error.as_deref()
+    }
+
+    /// Objects recovered from object streams (0 for plain PDFs).
+    pub fn compressed_objects(&self) -> usize {
+        self.scan.compressed_objects
     }
 
     pub fn searchable_pages(&self) -> usize {
@@ -192,9 +204,9 @@ impl Document {
     }
 
     /// Plain-text export of the extracted page text, with page
-    /// markers. Pages the scan could not reach (object-stream
-    /// PDFs) are marked as such instead of silently blank, so
-    /// the export never pretends to be complete when it is not.
+    /// markers. Pages with no extractable text are marked as
+    /// such instead of silently blank, so the export never
+    /// pretends to be complete when it is not.
     pub fn export_text(&self) -> String {
         let mut out = String::new();
         out.push_str(&self.title);
@@ -267,6 +279,31 @@ mod tests {
         let thumb = doc.render_page_fit(1, 120, 160).unwrap();
         assert!(thumb.width <= 120 && thumb.height <= 160);
         assert!(doc.summary().contains("3 pages"));
+    }
+
+    #[test]
+    fn opens_object_stream_document_end_to_end() {
+        // Catalog/pages/outline/form/Info inside an ObjStm
+        // behind an xref stream: render, outline, search text
+        // and form all see through the compression.
+        let doc = Document::open_bytes(&crate::sample::compressed_sample_pdf()).unwrap();
+        assert_eq!(doc.page_count(), 2);
+        assert_eq!(doc.title, "Compressed Crabby PDF");
+        assert_eq!(doc.author.as_deref(), Some("Crabby suite"));
+        assert!(doc.has_outline());
+        assert_eq!(doc.outline()[0].title, "Compressed chapter");
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        assert_eq!(doc.scan_error(), None);
+        assert_eq!(doc.compressed_objects(), 12);
+        assert_eq!(doc.searchable_pages(), 2);
+        assert!(doc.page_text(0).contains("quokka"));
+        assert!(doc.has_form());
+        assert!(doc.form.field("full_name").is_some());
+        let img = doc.render_page(0, 0.5).unwrap();
+        assert_eq!((img.width, img.height), (306, 396));
+        let px = img.pixel(10, 10);
+        assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
+        assert!(doc.export_text().contains("quokka"));
     }
 
     #[test]
