@@ -534,3 +534,83 @@ likewise unverified, Clock's bridge is AT-SPI-only (no UIA/
 NSAccessibility wiring in suite apps yet), and the remaining
 suite apps still need per-app `push_semantic` + key-routing
 adoption.
+
+## Update 2026-12-17 (Calendar adoption, issue #9)
+
+Calendar adopts `SuiteA11y` on the Clock/Notes pattern. It
+previously had no hit registry at all — manual click
+geometry per view/dialog — so this slice builds the
+semantic registry and routes pointer, keyboard and AT
+through one `activate(id)` path:
+
+- **Registry in Tab order**, rebuilt each draw: theme
+  radios, search entry, Today/previous/next, view radios,
+  New event, mini-calendar days, calendar visibility
+  checkboxes (checked state, event counts), upcoming
+  reminders (named, disabled), CalDAV sync card and
+  week-start toggle, recurrence/status labels, then the
+  visible view — month day cells and event chips, week/day
+  day headers, all-day/timed blocks and schedule rows,
+  agenda day headings and rows — plus search results and
+  the reminder banner when shown. Day/event names carry
+  full dates, today/selected state, event counts, times,
+  calendar, location and recurrence. Multi-day occurrences
+  get per-visible-day ids so chips never collide.
+- **Keyboard**: Tab/Shift+Tab traverse with a visible ring;
+  arrows move within roving groups (selection follows
+  focus for theme/view/day grids — day grids are spatial,
+  Left/Right a day and Up/Down a week — while calendar
+  checkboxes, event/search lists and dialog fields only
+  move focus, so arrowing never toggles or opens anything);
+  Home/End within groups; Enter/Space activates;
+  Alt+S/T/M/W/D/A/N jump to search/today/views/New event.
+  Legacy behaviour is preserved outside groups: plain
+  arrows move the selected day, PageUp/PageDown change
+  period, Home is today, type-to-search works before any
+  Tab and whenever search is focused, Down from search
+  enters its results, Ctrl+N opens New event, and dialog
+  text fields keep Enter-to-save. Typing only lands in
+  the focused text field once traversal has moved focus
+  onto a non-field.
+- **Dialogs are modal in the registry**: while the event
+  form, event detail or CalDAV dialog is open, background
+  controls are painted but not registered, so Tab/AT
+  cannot reach them. The event form exposes each row plus
+  its steppers/unit cyclers as separate named controls;
+  detail exposes a summary label and its actions; CalDAV
+  exposes server/username/password entries (the password
+  name carries only its character count — never the value),
+  local-calendar cycler, conflict-resolution buttons and
+  save/sync. Opening a dialog focuses its first field/
+  action; closing returns focus to the invoking control
+  or selected day. While a CalDAV sync runs, every control
+  except the theme switcher is disabled, matching the
+  previous click guard.
+- **AT-SPI**: audited tree published per redraw, Unix
+  server spawned (`CRABBY_A11Y_DISABLE=1` opts out);
+  Action/Focus/EditableText set-text (search, event-form
+  text rows, CalDAV fields)/Selection select-child
+  (Theme, View, day grids, Calendars, Events, Search
+  results, dialog field/action groups) route through
+  activation. Palette/theme resolve through accessibility
+  settings (high contrast, reduced transparency).
+- **Evidence**: unit tests cover Tab traversal with
+  redraws, modal containment and return focus, roving
+  arrows (views/days select, calendars do not toggle),
+  Alt mnemonics, search-results keyboard path, AT-SPI
+  role names/states, clean audit + unique named controls
+  across all four views, search/reminder overlays and all
+  three dialogs, password non-leak, and AT command
+  routing. Screenshots:
+  `screenshots/apps/calendar/calendar-a11y-focus-{light,dark,glass}.png`
+  (focus ring on New event after Tab traversal).
+
+Honest limits: **no real Orca/AT-SPI desktop verification**
+— roles/actions are unit-tested against the mapping,
+published tree, audit and command queue only, so issue #9
+stays open. Narrator/VoiceOver unverified; bridge is
+AT-SPI-only. Only visible days/events are in the tree
+(hidden calendars' events and off-screen agenda rows are
+absent, as painted); text fields expose names/values but
+no caret/selection interface; remaining suite apps still
+need per-app adoption.

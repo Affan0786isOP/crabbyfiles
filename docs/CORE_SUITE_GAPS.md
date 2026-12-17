@@ -903,6 +903,26 @@ nothing here claims real-Windows/Mac proof.
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
 
+## Closed 2026-12-17 (Calendar accessibility, issue #9)
+
+- Calendar: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y), closing the Calendar
+  a11y gap. Semantic hit registry in Tab order replacing
+  manual click geometry, name/role/selected/checked state
+  for theme/view radios, search, toolbar, mini/main day
+  grids, calendar checkboxes, visible events, search
+  results, reminder banner and all three dialogs (modal
+  in the registry, focus-on-open/return-on-close, CalDAV
+  password never in the tree), Tab/Shift+Tab traversal
+  with visible ring, roving-group arrows (spatial day
+  grids), Alt mnemonics, Enter/Space plus AT
+  Action/EditableText/Selection commands through the same
+  activate path as pointer clicks, tree published to the
+  AT-SPI bridge on Unix, high-contrast palette honoured.
+  Not verified with a real screen reader; only visible
+  days/events are in the tree. Light/Dark/Glass
+  `apps/calendar/calendar-a11y-focus-*.png`.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
@@ -945,13 +965,14 @@ nothing here claims real-Windows/Mac proof.
    both landed, compile-checked windows-gnu, parsers
    unit-tested with synthetic buffers), and a macOS I/O
    counter source (still honestly unsupported).
-6. Screenshot coverage: Notes 36 (incl. issue #11 display-
+6. Screenshot coverage: Calendar 39 (incl. a11y-focus
+   Light/Dark/Glass), Notes 36 (incl. issue #11 display-
    scale set: 100%/125%/150% x Light/Dark/Glass via
    tools/render-scale-screenshots.sh, visually inspected;
    fixed Notes markdown spacing/card/button clipping at
    scale), Clock 27, Clipboard 24, Terminal 27, Task
    Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
+   Clock a11y + Notes scales/a11y; gallery 1093 PNGs on this branch, index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
