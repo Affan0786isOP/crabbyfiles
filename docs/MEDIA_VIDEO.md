@@ -14,7 +14,8 @@ in the UI/probe output by name; nothing is faked.
 | Container | Demux/index | Notes |
 |---|---|---|
 | AVI (RIFF, OpenDML `AVIX`) | yes | `avih`/`strh`/`strf`, `movi` walk incl. nested `rec ` lists, frame index + timestamps from stream rate/scale |
-| MP4/MOV (ISO-BMFF) | yes | `moov/trak/mdia/minf/stbl`; `stts`/`stsz`/`stsc`/`stco`/`co64`/`stss` expanded to a sample index |
+| MP4/MOV (ISO-BMFF) | yes | `moov/trak/mdia/minf/stbl`; `stts`/`stsz`/`stsc`/`stco`/`co64`/`stss` expanded to a sample index; plus the `crate::mp4` probe (below) |
+| MP4/M4A probe | yes | `ftyp` brands, per-track `stsd` entries (`avc1`/`hvc1` dims+profile, `mp4a` with `esds` AAC object type/rate/channels, `alac`, `tx3g`/`stpp`/`wvtt` text tracks), `udta/meta/ilst` metadata + cover art, `chpl` chapters, QuickTime chapter-track detection, faststart-vs-moov-at-end layout, fragmented detection; seek-walking path probe so moov-at-end files probe past any head window; truncated/corrupt boxes refused with named errors |
 | Matroska/WebM | no | named `Unsupported`; EBML demux is the next container gap |
 | MPEG-TS/PS, FLV, ASF/WMV | no | not demuxed |
 
@@ -56,7 +57,10 @@ engine plays the sound while the UI shows frames:
   wrapper around the `strf` format + chunks), MPEG audio
   (chunks concatenated into the MP3 decoder).
 - MP4/MOV: MP3 sample entries (`.mp3`). AAC/ALAC/Opus/FLAC
-  in MP4 are named, not decoded.
+  in MP4 are named (with probed rate/channels), not decoded.
+  Audio-only M4A probes as indexed-only audio with its real
+  codec/rate/channels/duration; embedded MP4 text tracks are
+  listed in the subtitle menu with cues not extracted.
 
 ## Audio codec gaps closed in the same branch
 

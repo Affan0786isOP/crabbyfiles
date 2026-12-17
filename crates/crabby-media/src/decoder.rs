@@ -3,7 +3,9 @@
 //! Layers I/II/III (MP3) decode to
 //! interleaved f32 PCM; Ogg Opus is parsed/indexed (duration +
 //! tags + seek map) but not synthesized yet — that limit is
-//! reported, never faked.
+//! reported, never faked. MP4/M4A audio (AAC/ALAC) is
+//! likewise probed via [`crate::mp4`] and reported
+//! indexed-only with its real codec/rate/channels.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -156,8 +158,9 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         // MP4/MOV: an MP3 audio track decodes; AAC/ALAC and
         // friends are named, not faked. A file with no video
-        // track (M4A) fails the video open, which is also an
-        // honest AAC message below.
+        // track (M4A) fails the video open; the container
+        // probe then names the real audio codec/rate/channels
+        // in the honest unsupported message.
         if let Ok(video) = crate::video::open_video(path) {
             if let Some(dec) = video.audio_decoder() {
                 return Ok(dec);
@@ -171,9 +174,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
                 None => format!("MP4/MOV {} video has no audio track", video.info().codec),
             }));
         }
-        return Err(DecodeError::Unsupported(
-            "MP4/M4A audio (AAC/ALAC) decoding is not implemented yet".into(),
-        ));
+        return Err(DecodeError::Unsupported(mp4_audio_unsupported(path)));
     }
     if head.starts_with(b"FORM") {
         let mut bytes = Vec::new();
@@ -185,6 +186,29 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis and MPEG Layers I/II/III decode; Ogg Opus and inter-frame video are indexed only)",
         path.display()
     )))
+}
+
+/// Static codec name for an MP4 audio track (AudioInfo
+/// carries `&'static str`); the full label lives on the
+/// probe track.
+fn mp4_audio_codec_name(track: &crate::mp4::Mp4Track) -> &'static str {
+    match track.sample_entry.as_str() {
+        "mp4a" => match track.esds.as_ref().and_then(|e| e.audio_object_type) {
+            Some(5) => "HE-AAC",
+            Some(29) => "HE-AAC v2",
+            Some(1) => "AAC Main",
+            Some(2) | None => "AAC LC",
+            _ => "AAC",
+        },
+        "alac" => "ALAC",
+        ".mp3" | "mp3 " => "MP3",
+        "Opus" => "Opus",
+        "fLaC" | "dfLa" => "FLAC",
+        "ac-3" => "AC-3",
+        "ec-3" => "E-AC-3",
+        "sowt" | "twos" | "in24" | "in32" | "fl32" | "fl64" => "PCM",
+        _ => "MP4 audio",
+    }
 }
 
 fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -211,8 +235,83 @@ pub struct AudioInfo {
     pub unsupported_reason: Option<String>,
 }
 
+/// Honest unsupported message for an audio-only MP4/M4A,
+/// naming the probed codec/rate/channels when the container
+/// probe succeeds.
+fn mp4_audio_unsupported(path: &Path) -> String {
+    if let Ok(info) = crate::mp4::probe_mp4_path(path) {
+        if let Some(track) = info.first_audio_track() {
+            let (rate, channels) = track
+                .audio
+                .as_ref()
+                .map(|a| (a.sample_rate, a.channels))
+                .unwrap_or((0, 0));
+            return format!(
+                "{} {} audio ({} Hz, {} ch) decoding is not implemented yet; \
+                 container and metadata are probed only",
+                info.container_label(),
+                track.codec_label,
+                rate,
+                channels
+            );
+        }
+        return format!("{} file has no audio track", info.container_label());
+    }
+    "MP4/M4A audio (AAC/ALAC) decoding is not implemented yet".to_string()
+}
+
 pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
-    let dec = open_decoder(path)?;
+    let dec = match open_decoder(path) {
+        Ok(dec) => dec,
+        Err(err @ DecodeError::Unsupported(_)) => {
+            // Only ISO-BMFF files get the indexed-audio
+            // treatment; anything else keeps its own error.
+            let head = std::fs::File::open(path).and_then(|mut f| {
+                let mut buf = vec![0u8; 16];
+                let n = f.read(&mut buf)?;
+                buf.truncate(n);
+                Ok(buf)
+            });
+            let is_mp4 = head
+                .as_ref()
+                .map(|h| crate::mp4::looks_like_isobmff(h))
+                .unwrap_or(false)
+                || crate::track::is_isobmff_path(path);
+            if !is_mp4 {
+                return Err(err);
+            }
+            // Indexed-only MP4/M4A audio: report the probed
+            // codec/rate/channels/duration with decodable
+            // false, like Ogg Opus, instead of an error.
+            if let Ok(info) = crate::mp4::probe_mp4_path(path) {
+                if let Some(track) = info.first_audio_track() {
+                    let (rate, channels) = track
+                        .audio
+                        .as_ref()
+                        .map(|a| (a.sample_rate, a.channels))
+                        .unwrap_or((0, 0));
+                    if rate > 0 && channels > 0 {
+                        return Ok(AudioInfo {
+                            codec: mp4_audio_codec_name(track),
+                            format: AudioFormat {
+                                sample_rate: rate,
+                                channels,
+                            },
+                            // Exact PCM frame count is not
+                            // claimed for a codec we do not
+                            // decode (priming/edit lists).
+                            total_frames: None,
+                            duration_secs: track.duration_secs.or(info.duration_secs),
+                            decodable: false,
+                            unsupported_reason: Some(mp4_audio_unsupported(path)),
+                        });
+                    }
+                }
+            }
+            return Err(DecodeError::Unsupported(mp4_audio_unsupported(path)));
+        }
+        Err(e) => return Err(e),
+    };
     Ok(AudioInfo {
         codec: dec.codec_name(),
         format: dec.format(),
@@ -1248,6 +1347,34 @@ mod tests {
     use super::test_fixtures::*;
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn m4a_probe_is_indexed_only_with_real_codec_facts() {
+        let dir = std::env::temp_dir().join(format!("crabby-decoder-mp4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.m4a");
+        std::fs::write(&path, crate::mp4::test_fixtures::sample_m4a()).unwrap();
+
+        let info = probe_audio(&path).unwrap();
+        assert_eq!(info.codec, "AAC LC");
+        assert_eq!(info.format.sample_rate, 44_100);
+        assert_eq!(info.format.channels, 2);
+        assert_eq!(info.duration_secs, Some(187.0));
+        assert_eq!(info.total_frames, None);
+        assert!(!info.decodable);
+        let reason = info.unsupported_reason.as_deref().unwrap();
+        assert!(reason.contains("AAC LC"), "{reason}");
+        assert!(reason.contains("not implemented yet"), "{reason}");
+
+        match open_decoder(&path) {
+            Err(DecodeError::Unsupported(m)) => {
+                assert!(m.contains("M4A AAC LC"), "{m}");
+                assert!(m.contains("44100 Hz"), "{m}");
+            }
+            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn decode_all(bytes: Vec<u8>) -> (AudioFormat, Vec<f32>) {
         let mut dec = WavDecoder::new(Cursor::new(bytes)).unwrap();

@@ -7,9 +7,11 @@
 //! own: ID3 `TLEN`, FLAC STREAMINFO (total samples / sample rate),
 //! WAV RIFF (`data` size / byte rate), Ogg final granule (via
 //! [`crate::ogg`], which also supplies Vorbis-comment/OpusTags
-//! tags), and MP4/MOV `mvhd`
-//! (duration / timescale). Truncated or hostile input yields `None`,
-//! never a panic.
+//! tags), and MP4/M4A via [`crate::mp4`] (`ilst` metadata,
+//! cover art, `mvhd`/track duration; the path probe
+//! seek-walks top-level boxes so moov-at-end files probe
+//! past the head window). Truncated or hostile input yields
+//! `None`, never a panic.
 
 use std::path::{Path, PathBuf};
 
@@ -32,8 +34,8 @@ impl MediaKind {
 
 /// Extensions Crabby Media treats as playable audio (lowercase, no dot).
 pub const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "aac", "wma", "aiff", "aif", "ape",
-    "wv", "mpc", "mid", "midi",
+    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wma", "aiff", "aif",
+    "ape", "wv", "mpc", "mid", "midi",
 ];
 
 /// Extensions Crabby Media treats as playable video (lowercase, no dot).
@@ -127,6 +129,17 @@ impl Track {
         let head = read_head(&track.path, 4 * 1024 * 1024).unwrap_or_default();
         track.apply_tags(&head);
         track.duration_secs = duration_from_bytes(&head, &track.path);
+        if is_isobmff_path(&track.path) || crate::mp4::looks_like_isobmff(&head) {
+            // Seek-walking probe: real metadata/duration even
+            // when moov sits at the end of a large file, past
+            // the head window. Codec decoding is not claimed.
+            if let Ok(info) = crate::mp4::probe_mp4_path(&track.path) {
+                track.apply_mp4_info(&info);
+                if info.duration_secs.is_some() {
+                    track.duration_secs = info.duration_secs;
+                }
+            }
+        }
         if track.duration_secs.is_none()
             && size_bytes > 0
             && size_bytes as usize <= head.len()
@@ -156,6 +169,15 @@ impl Track {
     pub fn apply_tags(&mut self, head: &[u8]) {
         if self.cover.is_none() {
             self.cover = extract_cover_art(head);
+        }
+        if crate::mp4::looks_like_isobmff(head) {
+            // Head-window probe; a moov past the window is
+            // picked up by the seek-walking path probe in
+            // `Track::probe`.
+            if let Ok(info) = crate::mp4::parse_mp4(head) {
+                self.apply_mp4_info(&info);
+            }
+            return;
         }
         if crate::matroska::looks_like_ebml(head) {
             if let Ok(info) = crate::matroska::parse_matroska(head) {
@@ -227,6 +249,40 @@ impl Track {
         }
     }
 
+    /// Overlay MP4/M4A `ilst` metadata onto filename-derived
+    /// defaults. Empty fields never clobber a filename value.
+    pub fn apply_mp4_info(&mut self, info: &crate::mp4::Mp4Info) {
+        let meta = &info.metadata;
+        if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
+            self.title = title.to_string();
+        }
+        if let Some(artist) = meta
+            .artist
+            .as_deref()
+            .or(meta.album_artist.as_deref())
+            .filter(|a| !a.is_empty())
+        {
+            self.artist = artist.to_string();
+        }
+        if let Some(album) = meta.album.as_deref().filter(|a| !a.is_empty()) {
+            self.album = album.to_string();
+        }
+        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.is_empty()) {
+            self.genre = genre.to_string();
+        }
+        if let Some(year) = meta.year() {
+            self.year = Some(year);
+        }
+        if let Some(track_no) = meta.track_number {
+            self.track_no = Some(track_no);
+        }
+        if self.cover.is_none() {
+            if let Some(cover) = &meta.cover {
+                self.cover = cover_from(&cover.mime, &cover.bytes);
+            }
+        }
+    }
+
     pub fn display_artist(&self) -> &str {
         if self.artist.is_empty() {
             "Unknown artist"
@@ -291,7 +347,8 @@ fn parse_flac_picture(data: &[u8]) -> Option<(u32, CoverArt)> {
 }
 
 /// Extract embedded cover art from a file head: ID3v2 APIC,
-/// FLAC PICTURE metadata block, or Ogg METADATA_BLOCK_PICTURE.
+/// FLAC PICTURE metadata block, Ogg METADATA_BLOCK_PICTURE,
+/// or MP4/M4A `covr`.
 /// Front cover (picture type 3) wins over other pictures.
 pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
     if head.starts_with(b"ID3") && head.len() >= 10 {
@@ -384,6 +441,13 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             }
         }
     }
+    if crate::mp4::looks_like_isobmff(head) {
+        if let Ok(info) = crate::mp4::parse_mp4(head) {
+            if let Some(cover) = &info.metadata.cover {
+                return cover_from(&cover.mime, &cover.bytes);
+            }
+        }
+    }
     None
 }
 
@@ -469,6 +533,17 @@ pub fn title_from_filename(path: &Path) -> (String, String, Option<u32>) {
     )
 }
 
+/// Extensions whose container is ISO-BMFF/QuickTime.
+pub fn is_isobmff_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("mp4" | "m4a" | "m4v" | "m4b" | "mov" | "3gp")
+    )
+}
+
 fn read_head(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
@@ -479,8 +554,9 @@ fn read_head(path: &Path, max: usize) -> Option<Vec<u8>> {
 }
 
 /// Best-effort duration from leading bytes, dispatched on magic.
-/// MP4 `mvhd` can sit past the head window in non-faststart files;
-/// that yields `None` in P1 rather than a full box walk of the file.
+/// MP4 `moov` can sit past the head window in non-faststart
+/// files; that yields `None` here, and `Track::probe` then
+/// seek-walks the file with [`crate::mp4::probe_mp4_path`].
 pub fn duration_from_bytes(data: &[u8], path: &Path) -> Option<f64> {
     if data.starts_with(b"fLaC") {
         return flac_duration(data);
@@ -507,8 +583,15 @@ pub fn duration_from_bytes(data: &[u8], path: &Path) -> Option<f64> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a") {
-        return mp4_duration(data);
+    if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a" | "m4b" | "3gp")
+        || crate::mp4::looks_like_isobmff(data)
+    {
+        // Full box-walk probe first; the mvhd scan remains a
+        // fallback for a head window that cuts moov short.
+        return crate::mp4::parse_mp4(data)
+            .ok()
+            .and_then(|info| info.duration_secs)
+            .or_else(|| mp4_duration(data));
     }
     if ext == "avi" {
         return avi_duration(data);
@@ -919,6 +1002,40 @@ mod tests {
         assert_eq!(track.artist, "Miles Davis");
         assert_eq!(track.track_no, Some(1));
     }
+    #[test]
+    fn m4a_tags_duration_and_cover_from_head() {
+        let data = crate::mp4::test_fixtures::sample_m4a();
+        let path = PathBuf::from("/music/unknown.m4a");
+        assert_eq!(duration_from_bytes(&data, &path), Some(187.0));
+        let mut track = Track::from_path(1, path, data.len() as u64).expect("audio");
+        track.apply_tags(&data);
+        assert_eq!(track.title, "Blue in Green");
+        assert_eq!(track.artist, "Miles Davis");
+        assert_eq!(track.album, "Kind of Blue");
+        assert_eq!(track.genre, "Jazz");
+        assert_eq!(track.year, Some(1959));
+        assert_eq!(track.track_no, Some(3));
+        let cover = track.cover.as_ref().expect("covr cover art");
+        assert_eq!(cover.mime, "image/jpeg");
+    }
+
+    #[test]
+    fn m4a_moov_at_end_probes_past_head_window() {
+        // 5 MiB of mdat before moov: the 4 MiB head window
+        // cannot see the metadata, the seek-walking path
+        // probe must.
+        let dir = std::env::temp_dir().join(format!("crabby-track-mp4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.m4a");
+        let data = crate::mp4::test_fixtures::sample_m4a_moov_at_end(5 * 1024 * 1024);
+        std::fs::write(&path, &data).unwrap();
+        let track = Track::probe(1, path, data.len() as u64).expect("audio track");
+        assert_eq!(track.title, "Blue in Green");
+        assert_eq!(track.artist, "Miles Davis");
+        assert_eq!(track.duration_secs, Some(187.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn matroska_duration_and_title_from_head() {
         let data = crate::matroska::test_fixtures::sample_mkv();
