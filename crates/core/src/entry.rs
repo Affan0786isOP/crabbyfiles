@@ -514,45 +514,6 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
-
-    #[test]
-    fn kind_modern_extensions_and_signed_mtime() {
-        assert_eq!(Kind::from_extension("HEIC"), Kind::Image);
-        assert_eq!(Kind::from_extension("docx"), Kind::Document);
-        assert_eq!(Kind::from_extension("xlsm"), Kind::Spreadsheet);
-        assert_eq!(Kind::from_extension("mjs"), Kind::Code);
-        assert_eq!(Kind::from_extension("opus"), Kind::Audio);
-        let dir = testutil::TempDir::new("entry-mtime");
-        let file = dir.write("old.txt", b"x");
-        let when = UNIX_EPOCH - std::time::Duration::from_secs(86_400 * 365);
-        fs::File::open(&file).unwrap().set_modified(when).unwrap();
-        let entry = Entry::from_path(&file).unwrap();
-        assert_eq!(entry.modified_unix, -86_400 * 365);
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn xdg_user_dir_expands_home_and_ignores_unset() {
-        let dir = testutil::TempDir::new("entry-xdg");
-        let home = dir.path();
-        std::fs::create_dir_all(home.join(".config")).unwrap();
-        std::fs::write(
-            home.join(".config/user-dirs.dirs"),
-            "# comment\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nXDG_MUSIC_DIR=\"$HOME/\"\n",
-        )
-        .unwrap();
-        // Env may carry XDG_* on the test machine; only assert
-        // when it does not override the file.
-        if std::env::var_os("XDG_DOCUMENTS_DIR").is_none() {
-            assert_eq!(
-                xdg_user_dir(home, "XDG_DOCUMENTS_DIR"),
-                Some(home.join("Dokumente"))
-            );
-        }
-        if std::env::var_os("XDG_MUSIC_DIR").is_none() {
-            assert_eq!(xdg_user_dir(home, "XDG_MUSIC_DIR"), None);
-        }
-    }
 }
 
 /// Format Unix seconds as UTC `YYYY-MM-DD` without a date crate.
@@ -762,6 +723,45 @@ mod tests {
         assert_eq!(format_date_utc(1_700_000_000), "2023-11-14");
         assert_eq!(Kind::from_extension("JPG"), Kind::Image);
         assert_eq!(Kind::from_extension("unknownext"), Kind::Other);
+    }
+
+    #[test]
+    fn kind_modern_extensions_and_signed_mtime() {
+        assert_eq!(Kind::from_extension("HEIC"), Kind::Image);
+        assert_eq!(Kind::from_extension("docx"), Kind::Document);
+        assert_eq!(Kind::from_extension("xlsm"), Kind::Spreadsheet);
+        assert_eq!(Kind::from_extension("mjs"), Kind::Code);
+        assert_eq!(Kind::from_extension("opus"), Kind::Audio);
+        let dir = testutil::TempDir::new("entry-mtime");
+        let file = dir.write("old.txt", b"x");
+        let when = UNIX_EPOCH - std::time::Duration::from_secs(86_400 * 365);
+        fs::File::open(&file).unwrap().set_modified(when).unwrap();
+        let entry = Entry::from_path(&file).unwrap();
+        assert_eq!(entry.modified_unix, -86_400 * 365);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xdg_user_dir_expands_home_and_ignores_unset() {
+        let dir = testutil::TempDir::new("entry-xdg");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::write(
+            home.join(".config/user-dirs.dirs"),
+            "# comment\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nXDG_MUSIC_DIR=\"$HOME/\"\n",
+        )
+        .unwrap();
+        // Env may carry XDG_* on the test machine; only assert
+        // when it does not override the file.
+        if std::env::var_os("XDG_DOCUMENTS_DIR").is_none() {
+            assert_eq!(
+                xdg_user_dir(home, "XDG_DOCUMENTS_DIR"),
+                Some(home.join("Dokumente"))
+            );
+        }
+        if std::env::var_os("XDG_MUSIC_DIR").is_none() {
+            assert_eq!(xdg_user_dir(home, "XDG_MUSIC_DIR"), None);
+        }
     }
 }
 
