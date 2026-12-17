@@ -7543,7 +7543,7 @@ mod gui_wiring_tests {
         // Space+drag pans, does not draw.
         app.space_held = true;
         app.pointer_down(Point::new(200.0, 200.0));
-        app.pointer_move(Point::new(150.0, 170.0));
+        app.pointer_move(Point::new(150.0, 170.0), Modifiers::NONE);
         assert_eq!(app.pan, (-50.0, -30.0));
         assert!(!app.drawing);
         app.pointer_up();
@@ -7552,7 +7552,7 @@ mod gui_wiring_tests {
         app.space_held = false;
         // Middle-drag pans from the viewport, clamps at edges.
         app.pan_pointer_down(Point::new(200.0, 200.0));
-        app.pointer_move(Point::new(2000.0, -2000.0));
+        app.pointer_move(Point::new(2000.0, -2000.0), Modifiers::NONE);
         assert_eq!(app.pan, (100.0, -200.0));
         app.pointer_up();
         // Outside the viewport middle-drag does nothing.
@@ -7563,7 +7563,7 @@ mod gui_wiring_tests {
         app.pointer_down(Point::new(478.0, 392.0));
         assert!(matches!(app.pan_drag, Some(PanDrag::HBar)));
         assert_eq!(app.pan.0, -300.0);
-        app.pointer_move(Point::new(110.0, 392.0));
+        app.pointer_move(Point::new(110.0, 392.0), Modifiers::NONE);
         assert_eq!(app.pan.0, 100.0);
         app.pointer_up();
         // Keyboard/AT adjustment on both scrollbar ids.
