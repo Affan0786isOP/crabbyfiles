@@ -114,16 +114,19 @@ impl PsHeader {
     /// IID parameter bands (20 when IID is disabled and
     /// no previous mode is known; the values are zero).
     pub fn nr_iid_par(&self) -> usize {
-        self.iid_mode.map_or(20, |m| NR_IIDICC_PAR[m as usize])
+        self.iid_mode
+            .map_or(20, |m| NR_IIDICC_PAR[m.min(5) as usize])
     }
     /// ICC parameter bands (20 when ICC is disabled).
     pub fn nr_icc_par(&self) -> usize {
-        self.icc_mode.map_or(20, |m| NR_IIDICC_PAR[m as usize])
+        self.icc_mode
+            .map_or(20, |m| NR_IIDICC_PAR[m.min(5) as usize])
     }
     /// IPD/OPD parameter bands, keyed to the IID mode
     /// (11 when IID is disabled).
     pub fn nr_ipdopd_par(&self) -> usize {
-        self.iid_mode.map_or(11, |m| NR_IPDOPD_PAR[m as usize])
+        self.iid_mode
+            .map_or(11, |m| NR_IPDOPD_PAR[m.min(5) as usize])
     }
     /// True for IID modes 3..=5 (fine IID quantization,
     /// indices -15..=15 instead of -7..=7).
@@ -205,7 +208,7 @@ struct Bits<'a> {
 
 impl<'a> Bits<'a> {
     fn get(&mut self, n: usize) -> DecodeResult<u32> {
-        if self.end - self.pos < n {
+        if self.pos > self.end || self.end - self.pos < n {
             return Err(DecodeError::Invalid("AAC PS data truncated".into()));
         }
         let mut value = 0u32;
@@ -448,9 +451,11 @@ fn param_centers(count: usize) -> Vec<f32> {
 /// centres, clamped outside).
 fn interpolate_bands(values: &[f32], centers: &[f32]) -> [f32; 64] {
     let mut out = [0.0f32; 64];
-    if values.is_empty() || centers.is_empty() {
+    let n = values.len().min(centers.len());
+    if n == 0 {
         return out;
     }
+    let (values, centers) = (&values[..n], &centers[..n]);
     let log_centers: Vec<f32> = centers.iter().map(|c| (c + 0.5).log2()).collect();
     for (k, slot) in out.iter_mut().enumerate() {
         let x = (k as f32 + 0.5).log2();
@@ -700,6 +705,8 @@ impl PsSynthesizer {
             || ps.icc.iter().any(|v| v.len() != ps.header.nr_icc_par())
             || ps.ipd.iter().any(|v| v.len() != ps.header.nr_ipdopd_par())
             || ps.opd.iter().any(|v| v.len() != ps.header.nr_ipdopd_par())
+            || ps.borders.iter().any(|b| !(-1..=31).contains(b))
+            || ps.borders.windows(2).any(|w| w[1] < w[0])
         {
             return Err(DecodeError::Invalid(
                 "AAC PS parameter shape mismatch".into(),
@@ -942,13 +949,14 @@ pub fn parse_ps_data(
     bit_len: usize,
     prev: Option<&PsPrevState>,
 ) -> DecodeResult<PsDecoded> {
-    if start_bit + bit_len > data.len() * 8 {
-        return Err(DecodeError::Invalid("AAC PS data out of bounds".into()));
-    }
+    let end_bit = start_bit
+        .checked_add(bit_len)
+        .filter(|end| data.len().checked_mul(8).is_some_and(|bits| *end <= bits))
+        .ok_or_else(|| DecodeError::Invalid("AAC PS data out of bounds".into()))?;
     let mut bits = Bits {
         data,
         pos: start_bit,
-        end: start_bit + bit_len,
+        end: end_bit,
     };
     let header_present = bits.flag()?;
     let header = if header_present {
@@ -1062,6 +1070,10 @@ pub fn parse_ps_data(
             ));
         }
         let ext_end = bits.pos + ext_bits;
+        // Extension elements must fit inside the declared
+        // extension area; never read into following data.
+        let saved_end = bits.end;
+        bits.end = ext_end;
         while ext_end - bits.pos > 7 {
             let id = bits.get(2)? as u8;
             extension_ids.push(id);
@@ -1114,6 +1126,7 @@ pub fn parse_ps_data(
                 break;
             }
         }
+        bits.end = saved_end;
         bits.pos = ext_end;
     }
 
@@ -2071,6 +2084,27 @@ mod tests {
         }
         // Out-of-bounds span.
         assert!(parse_ps_data(&data, 0, data.len() * 8 + 1, None).is_err());
+        assert!(parse_ps_data(&data, usize::MAX, usize::MAX, None).is_err());
+        // IPD/OPD data overrunning the declared PS
+        // extension area must not read into following
+        // bits: 1 extension byte cannot hold an IPD set.
+        let mut w = Writer::default();
+        w.header(Some(1), Some(1), true);
+        w.flag(false);
+        w.put(1, 2);
+        for _ in 0..2 {
+            w.flag(false);
+            for _ in 0..20 {
+                w.huff(&IID_DF_COARSE, 0);
+            }
+        }
+        w.put(1, 4); // 1 extension byte
+        w.put(0, 2); // IPD/OPD element
+        w.flag(true); // enable_ipdopd, then data overruns
+        for _ in 0..64 {
+            w.flag(false);
+        }
+        assert!(parse_ps_data(&w.bytes(), 0, w.bits.len(), None).is_err());
     }
 }
 
@@ -2261,6 +2295,25 @@ mod synth_tests {
         let mut bad_ps = make_ps(0, 0, None);
         bad_ps.iid = vec![vec![0; 10]];
         assert!(synth.process_frame(&slots, &bad_ps).is_err());
+        // Non-monotone borders would emit != 32 slots.
+        let mut bad_ps = make_ps(0, 0, None);
+        bad_ps.borders = vec![-1, 31, 0, 31];
+        bad_ps.iid = vec![vec![0; 20]; 3];
+        bad_ps.icc = vec![vec![0; 20]; 3];
+        bad_ps.ipd = vec![vec![0; 11]; 3];
+        bad_ps.opd = vec![vec![0; 11]; 3];
+        assert!(synth.process_frame(&slots, &bad_ps).is_err());
+        // Hand-built reserved modes must not panic.
+        let header = PsHeader {
+            enable_iid: true,
+            iid_mode: Some(7),
+            enable_icc: true,
+            icc_mode: Some(6),
+            enable_ext: false,
+        };
+        assert_eq!(header.nr_iid_par(), 34);
+        assert_eq!(header.nr_icc_par(), 34);
+        assert_eq!(header.nr_ipdopd_par(), 17);
         assert!(synth.process_dual_mono(&slots[..1]).is_err());
     }
 
