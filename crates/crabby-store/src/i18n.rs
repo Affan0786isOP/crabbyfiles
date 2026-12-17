@@ -120,6 +120,13 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Crabby-Suite",
     ),
     (
+        "group_suite_apps",
+        "Suite apps",
+        "Apps de la suite",
+        "Applications de la suite",
+        "Suite-Apps",
+    ),
+    (
         "status_unsigned",
         "Pre-release builds are unsigned · MIT · no telemetry",
         "Las versiones preliminares no están firmadas · MIT · sin telemetría",

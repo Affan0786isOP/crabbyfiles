@@ -1058,7 +1058,7 @@ impl App {
                     );
                 }
                 let group = match self.view {
-                    View::Home => self.t("cat_suite"),
+                    View::Home => self.t("group_suite_apps"),
                     View::Updates => self.t("updates_title"),
                     _ => self.t("library_title"),
                 };
