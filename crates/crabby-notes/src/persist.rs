@@ -812,8 +812,6 @@ pub fn export_all_markdown_with_attachments(
     std::fs::create_dir_all(dir)?;
     let mut report = ExportReport::default();
     let mut used: HashSet<String> = HashSet::new();
-    let mut written = Vec::new();
-    for note in notes {
     let mut copied: HashSet<PathBuf> = HashSet::new();
     for note in store.notes.iter().filter(|n| !n.trashed) {
         let base = slugify(note.display_title());
@@ -852,13 +850,6 @@ pub fn export_all_markdown_with_attachments(
         }
     }
     Ok(report)
-}
-
-/// Export every non-trashed note (archived included, flagged in
-/// front matter) to `<dir>/<slug>.md`, suffixing `-2`, `-3`, …
-/// on slug collisions. Returns the written paths.
-pub fn export_all_markdown(store: &Store, dir: &Path) -> Result<Vec<PathBuf>> {
-    export_notes_markdown(store, dir, store.notes.iter().filter(|n| !n.trashed))
 }
 
 /// Export every live note (neither archived nor trashed) to
