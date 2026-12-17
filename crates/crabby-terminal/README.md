@@ -83,10 +83,20 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   session restore. Shells without integration simply show none
   of this.
 - **Profile import** (`src/profile_import.rs`):
-  `crabby-terminal --import-profiles <file>` reads Windows
-  Terminal `settings.json` (JSONC), `alacritty.toml` or
-  `kitty.conf` and prints importable profiles plus what was
-  skipped and why (hidden/generated profiles, unset shell).
+  `crabby-terminal --import-profiles <file>` detects the format
+  from the file name/content — Windows Terminal `settings.json`
+  (JSONC, incl. `profiles.defaults.commandline` inheritance),
+  VS Code `settings.json` (`terminal.integrated.profiles.*`,
+  candidate-path arrays, source-only profiles reported skipped),
+  `alacritty.toml` (`[shell]` and newer `[terminal.shell]`,
+  multi-line args, trailing comments) or `kitty.conf`
+  (`include` lines are reported, not followed) — and prints
+  importable profiles plus what was skipped and why
+  (hidden/generated profiles, unset shell, unrecognised files
+  instead of a wrong-format guess). Reports are validated:
+  empty/control-character commands are rejected, empty cwd is
+  dropped, and duplicate names are renamed with a note, also
+  when merging several files.
 - **Session persistence** (`src/persistence.rs`): on by default
   in the per-OS config dir (`~/.config/crabby-terminal/` on
   Linux, `%APPDATA%\CrabbyTerminal\` on Windows,

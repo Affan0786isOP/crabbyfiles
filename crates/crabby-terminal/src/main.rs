@@ -2100,14 +2100,7 @@ fn import_profiles_cli(path: &str) -> i32 {
         eprintln!("cannot read {path}");
         return 1;
     };
-    let lower = path.to_ascii_lowercase();
-    let report = if lower.ends_with(".json") {
-        crabby_terminal::profile_import::import_windows_terminal(&content)
-    } else if lower.ends_with(".toml") {
-        crabby_terminal::profile_import::import_alacritty(&content)
-    } else {
-        crabby_terminal::profile_import::import_kitty(&content)
-    };
+    let report = crabby_terminal::profile_import::import_any(path, &content);
     for p in &report.profiles {
         println!(
             "{} [{}]: {}{}",
