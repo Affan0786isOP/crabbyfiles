@@ -9,7 +9,7 @@ slug = "viewer"
 tier = 2  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
 pitch = "A fast photo viewer with zoom, gallery and EXIF — pure Rust, no frameworks."
 category = "image-viewer"
-accent = "#00A6A6"  # proposal, pending owner/brand confirmation
+accent = "#00A6A6"  # confirmed by lane owner (Leap 1 finalization)
 icon_master = "assets/icons/suite/crabby-image-viewer.svg"
 
 [binary]
@@ -20,8 +20,8 @@ binary_name = "crabby-viewer"
 
 [associations]
 status = "proposed-owner-confirm"  # not yet registered with any OS
-extensions = ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
-mime_types = ["image/png", "image/jpeg"]
+extensions = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "qoi", "tga", "ppm", "pgm", "pbm"]
+mime_types = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/tiff", "image/svg+xml", "image/x-qoi", "image/x-tga"]
 default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
@@ -30,7 +30,8 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "A fast photo viewer with zoom, gallery and EXIF — pure Rust, no frameworks."
-long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+# Long description hand-written in crates/crabby-image-viewer/README.md (schema v1 has no long_description key).
+long_description_status = "hand-written"
 keywords = ["image viewer", "photo viewer", "exif"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
@@ -49,7 +50,7 @@ update_channel = "viewer-stable"
 tag_prefix = "viewer-v"
 
 [limits]
-honest_limits = ["Crate/package id is crabby-image-viewer today; crabby-viewer is the target id.", "Not yet released as a standalone download."]
+honest_limits = ["Crate/package id is crabby-image-viewer today; crabby-viewer is the target id.", "Not yet released as a standalone download.", "AVIF/HEIC are not decoded (no AV1/HEVC decoder); opening one is a named refusal, and the gallery never lists them.", "ICC mAB/mBA and non-RGB profiles are reported by name and left unconverted.", "Chrome i18n covers toolbar/empty-state labels (en/fr/de/es); status and panel prose is English."]
 
 [owner]
-todo = ["Confirm accent color (proposal).", "Confirm package-id rename crabby-image-viewer -> crabby-viewer, or keep crate id as package id."]
+todo = ["Confirm package-id rename crabby-image-viewer -> crabby-viewer, or keep crate id as package id (chief/brand decision)."]

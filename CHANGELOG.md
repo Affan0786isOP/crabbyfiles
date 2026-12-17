@@ -21,6 +21,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   refusals; catalog 379 to 381); install stays
   confirmation-gated and refuses without a host-pinned key —
   no production key or remote catalog exists yet.
+### Viewer Leap 1 finalization (2026-12-17)
+- **Image Viewer**: ICC A2B0 LUT profiles (lut8/lut16, XYZ/Lab
+  PCS) now convert to sRGB; chrome i18n en/fr/de/es
+  (`--locale`); AVIF/HEIC explicit open is a named refusal;
+  `apps/viewer/app.toml` finalized (associations, honest
+  limits, hand-written long description in crate README).
 
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column
