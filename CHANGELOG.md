@@ -7,6 +7,39 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 13b staging, 2026-12-17)
+- **Chief integration**: eight finished round-13 depth
+  branches merged onto main 58ac8453 (Terminal/Store
+  round 13 still running, excluded/pending). Calculator
+  graphing reports tangential-touch intersections
+  (same-sign local minima of the difference,
+  ternary-refined then derivative-bisected; near-misses
+  stay unreported); Clipboard GUI and agent host share
+  `load_history_for_session` (Fresh/Loaded incl. backup
+  recovery/Unreadable with saving off, so no host starts
+  empty over a store it never read); Clock writes a
+  last-good `PATH.bak` on every save and recovers a
+  missing/oversized/corrupt primary from it, leaving a
+  store where neither copy parses untouched; Text Editor
+  F2 LSP rename (prepareRename when offered, WorkspaceEdit
+  `changes`/`documentChanges` validated against every
+  affected file before any tab changes, touched tabs left
+  dirty, file create/rename/delete operations refused by
+  name, never writes to disk by itself); Media HE-AAC SBR
+  master/high/low band-table derivation (still flagged
+  unapplied; envelope/QMF reconstruction and PS not
+  implemented); Paint free-angle selection rotation
+  (15-degree panel steps, premultiplied-alpha bilinear,
+  multiples of 90 canonicalise to the exact paths); Task
+  Manager macOS LaunchAgents Startup backend (parser
+  unit-tested, never run on a Mac; Windows Startup still
+  honestly absent); Image Viewer multi-page TIFF paging
+  through every IFD plus Deflate compression (predictor
+  honoured; BigTIFF/JPEG/CCITT/YCbCr/Lab still refused).
+  Gallery 1369 to 1390 PNGs (seven new Light/Dark/Glass
+  trios; Media added no shots), index recounted against
+  disk, refs == disk. No new dependencies, no telemetry.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries

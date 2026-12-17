@@ -1624,19 +1624,21 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1369 PNGs after chief
-   integration round 12 (2026-12-17),
-   index counts recounted against disk, all 1369 PNGs
+6. Screenshot coverage: gallery 1390 PNGs after chief
+   integration round 13b staging (2026-12-17),
+   index counts recounted against disk, all 1390 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
-   duplicate). Per-app counts: Notes 57, Clock 48,
-   Clipboard 45, Terminal 51, Task Manager 42, Paint 42,
-   Text Editor 46, Calculator 18, Image Viewer 27,
-   Store 24, Browser 80, Calendar 51, Archive 40,
-   Backup 33, Office 51, Media 40. New Light/Dark/Glass
-   trios this round: Explorer archive-password/
-   archive-password-error, Terminal find-no-matches/
-   shell-exited/truecolor.
+   duplicate). Per-app counts (disk): Notes 60, Clock 54,
+   Clipboard 51, Terminal 54, Task Manager 48, Paint 48,
+   Text Editor 52, Calculator 24, Image Viewer 33,
+   Store 30, Browser 83, Calendar 51, Archive 43,
+   Backup 33, Office 54, Media 40. New Light/Dark/Glass
+   trios this round: Calculator graph-tangent, Clipboard
+   backup-recovered, Clock store-recovered, Text Editor
+   editor-rename, Paint paint-rotate, Task Manager
+   task-manager-startup-macos, Image Viewer
+   viewer-tiff-pages (Media SBR added no shots).
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
