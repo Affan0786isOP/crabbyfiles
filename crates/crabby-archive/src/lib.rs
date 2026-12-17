@@ -3111,10 +3111,14 @@ mod agent_audit_tests {
     fn rar_refusals_named_in_list_integrity_and_extract() {
         // Spec-built RAR5 archive (synthetic; no WinRAR/rar
         // fixture claimed): a stored entry, a solid compressed
-        // entry and an unknown-method entry. The refused
-        // feature must be named identically in the listing
-        // detail, the integrity report and the extract error,
-        // and extract must write nothing (not even good.txt).
+        // entry and an unknown-method entry. Solid RAR now
+        // decodes through the dictionary chain (PR #115), so
+        // the solid entry lists as readable — its payload here
+        // is garbage, so integrity/extract fail on decode, not
+        // on a "rar5 solid" refusal. The still-refused unknown
+        // method must be named identically in the listing
+        // detail and the integrity report, and extract must
+        // write nothing (not even good.txt).
         fn vint(out: &mut Vec<u8>, mut value: u64) {
             loop {
                 let mut byte = (value & 0x7f) as u8;
@@ -3168,8 +3172,10 @@ mod agent_audit_tests {
 
         let doc = ArchiveDoc::open_bytes("refuse.rar".into(), bytes).unwrap();
         assert_eq!(doc.entries.len(), 3);
+        assert!(doc.entries[1].solid);
         assert!(
-            doc.entries[1].detail.contains("lists only: rar5 solid"),
+            doc.entries[1].detail.contains(", solid")
+                && !doc.entries[1].detail.contains("lists only"),
             "{}",
             doc.entries[1].detail
         );
@@ -3184,19 +3190,25 @@ mod agent_audit_tests {
 
         let report = doc.test_integrity();
         assert_eq!(report.results[0].1, EntryStatus::Ok);
-        for (index, needle) in [(1, "rar5 solid"), (2, "unknown compression method")] {
-            match &report.results[index].1 {
-                EntryStatus::Failed(message) => {
-                    assert!(message.contains(needle), "{message}")
-                }
-                other => panic!("expected Failed naming {needle}, got {other:?}"),
+        // Solid entry: attempted decode of the garbage payload
+        // fails, but never with the old solid refusal.
+        match &report.results[1].1 {
+            EntryStatus::Failed(message) => {
+                assert!(!message.contains("rar5 solid"), "{message}")
             }
+            other => panic!("expected Failed decode for solid entry, got {other:?}"),
+        }
+        match &report.results[2].1 {
+            EntryStatus::Failed(message) => {
+                assert!(message.contains("unknown compression method"), "{message}")
+            }
+            other => panic!("expected Failed naming unknown method, got {other:?}"),
         }
 
         let dir = tempdir("rar-refuse");
         let dest = dir.join("out");
         let err = doc.extract_all(&dest, Overwrite::Fail).unwrap_err();
-        assert!(err.to_string().contains("rar5 solid"), "{err}");
+        assert!(!err.to_string().contains("rar5 solid"), "{err}");
         assert!(!dest.join("good.txt").exists());
         let _ = fs::remove_dir_all(&dir);
     }

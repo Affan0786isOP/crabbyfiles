@@ -9,14 +9,19 @@
 //! is a Start-menu window on the shared Crabby UI engine with
 //! switchable Windows-style, Linux-style and Crabby layouts.
 //!
-//! Honest limits: binary `.lnk` shortcut targets are not parsed
-//! yet (listed by name, not launchable), URL shortcuts open
-//! through the OS handler rather than a direct spawn, and the
-//! agent API is a library facade, not a network endpoint.
+//! Honest limits: binary `.lnk` shortcuts are parsed for their
+//! target, but only plain local programs are launchable here
+//! (documents, batch/installer and network targets, elevation
+//! requests and advertised MSI shortcuts are shown with the
+//! reason they are not spawned; malformed files are listed by
+//! name only), URL shortcuts open through the OS handler rather
+//! than a direct spawn, and the agent API is a library facade,
+//! not a network endpoint.
 
 pub mod agent;
 pub mod discover;
 pub mod launch;
+pub mod lnk;
 pub mod persist;
 pub mod ranking;
 pub use crabby_suite_ui::png;
@@ -25,13 +30,15 @@ pub mod registry;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use discover::{
     demo_discovered_fixtures, discover_desktop_apps, discover_desktop_in_dirs,
-    discover_start_menu_apps, discover_start_menu_in_dirs, exec_argv, parse_desktop_entry,
-    parse_shortcut_fixture, parse_url_shortcut,
+    discover_start_menu_apps, discover_start_menu_in_dirs, exec_argv, lnk_placeholder,
+    parse_desktop_entry, parse_lnk_shortcut, parse_shortcut_fixture, parse_url_shortcut,
+    split_windows_args,
 };
 pub use launch::{
     execute, live_process_names, plan_for, program_basename, running_ids_from_process_names,
     LaunchOutcome, LaunchPlan,
 };
+pub use lnk::{parse_lnk, LnkShortcut, MAX_LNK_BYTES};
 pub use persist::{load_prefs, save_prefs, LauncherPrefs, StartStyle};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use ranking::{

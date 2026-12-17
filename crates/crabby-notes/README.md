@@ -38,7 +38,10 @@ not an image or emoji.
   score on each card.
 - History / Links / Library chips (Ctrl+H/L/E) open inspector
   panels: revision history with restore / restore-as-copy /
-  pin / snapshot, outgoing + backlinks + related notes with
+  pin / snapshot (restoring a revision whose title differs
+  rewrites inbound `[[wiki links]]` to the restored title and
+  reports the count in the status line, exactly as a rename
+  does), outgoing + backlinks + related notes with
   broken-link and orphan health, and library totals with an
   attachment audit and export-all-markdown (never overwrites
   an earlier export folder).
@@ -111,6 +114,14 @@ not an image or emoji.
   GUI the rewrite runs once when title editing finishes (Enter,
   click/Tab away, selection change, Ctrl+S), never per keystroke;
   agent `update_note` renames the same way and audits the count.
+  Restoring a revision whose title differs from the current one
+  rewrites inbound links to the restored title through the same
+  shared path (`links::restore_revision_rewriting_links`) in
+  both the GUI History panel and agent `restore_revision`, with
+  the same ambiguity / empty / unsafe-title skips reported;
+  restoring a trashed note in the GUI restores its content but
+  leaves inbound links as written (its links do not resolve in
+  Trash; the agent refuses trashed notes outright).
 
 ## Agent API
 
@@ -128,9 +139,7 @@ exists.
 ## Not yet (honest stubs)
 
 - The agent history verbs live in the library facade; wiring
-  them into the suite agent bus (`crabby-agent`) is a follow-up,
-  as is GUI restore rewriting inbound wiki links the way agent
-  restore (and rename) already does.
+  them into the suite agent bus (`crabby-agent`) is a follow-up.
 
 ## Tests
 

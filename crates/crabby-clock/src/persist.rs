@@ -8,6 +8,17 @@
 //! defaults, and a pre-v4 focus phase restores Idle as it did
 //! when written).
 //!
+//! Recovery (Clipboard pattern): every save also writes the
+//! same serialised store to a last-good backup
+//! (`<store>.bak`, same atomic owner-only write), and a load
+//! whose primary file is missing, oversized, invalid UTF-8 or
+//! fatally corrupt falls back to that backup instead of
+//! starting empty and overwriting the evidence on the next
+//! save. A primary that parses always wins: it is newer. The
+//! corrupt primary is left exactly as found; the next save
+//! rewrites both files. Deleting a store to erase Clock
+//! state means deleting the `.bak` file too.
+//!
 //! Format (v1):
 //! ```text
 //! crabby-clock-alarms 1
@@ -15,7 +26,9 @@
 //! ```
 //! Labels may contain spaces but not newlines (sanitised on save).
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::Alarm;
 use crate::time::parse_hhmm;
@@ -45,7 +58,18 @@ pub fn serialize_alarms(alarms: &[Alarm]) -> String {
     out
 }
 
+const MAX_ALARMS: usize = 1_000;
+const MAX_TIMERS: usize = 1_000;
+const MAX_PINS: usize = 100;
+const MAX_LAPS: usize = 10_000;
+const MAX_LABEL_CHARS: usize = 256;
+const MAX_TIMER_MS: i64 = 30 * 86_400_000;
+const MAX_STOPWATCH_MS: i64 = 366 * 86_400_000;
+
 pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err("alarms file is too large".into());
+    }
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
@@ -84,6 +108,15 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
             _ => return Err(parse("enabled flag")),
         };
         let label = parts.next().unwrap_or("Alarm").to_string();
+        if label.chars().count() > MAX_LABEL_CHARS {
+            return Err(parse("label (too long)"));
+        }
+        if alarms.iter().any(|a: &Alarm| a.id == id) {
+            return Err(parse("duplicate alarm id"));
+        }
+        if alarms.len() >= MAX_ALARMS {
+            return Err(parse("too many alarms"));
+        }
         alarms.push(Alarm {
             id,
             label,
@@ -98,10 +131,7 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
 }
 
 pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize_alarms(alarms))
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    write_store_file(path, &serialize_alarms(alarms))
 }
 
 pub fn load_alarms(path: &Path) -> Result<Vec<Alarm>, String> {
@@ -176,6 +206,32 @@ pub struct Store {
     /// Idle in `focus`). `None` on a fresh/legacy store. Not
     /// serialised: it is a load-time report for the UI banner.
     pub focus_finished_while_closed: Option<FocusPhase>,
+    /// The primary store could not be read at all and this
+    /// state came from its last-good backup ([`backup_path`])
+    /// instead. The corrupt primary was left untouched; the
+    /// next save rewrites both files. Not serialised: a
+    /// load-time report for the UI status line.
+    pub recovered_from_backup: bool,
+    /// Why the primary store failed, when
+    /// `recovered_from_backup` is set. Path and failure kind
+    /// only, never store contents.
+    pub primary_error: Option<String>,
+}
+
+/// Refuse to read a store larger than this. Alarms, timers,
+/// laps and pins a person creates fit in kilobytes; anything
+/// bigger is not a store we wrote, and the backup is tried
+/// instead of exhausting memory on a hostile/runaway file.
+pub const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The last-good backup kept beside a store: the store's
+/// full file name with `.bak` appended, so `clock.crabby`
+/// backs up to `clock.crabby.bak` (never replacing an
+/// extension another file might own).
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
 }
 
 fn clean_label(label: &str) -> String {
@@ -306,6 +362,9 @@ pub fn serialize_store(
 /// closed. Unknown or malformed records are errors naming the
 /// line, never guesses.
 pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err("store file is too large".into());
+    }
     let mut lines = text.lines();
     let header = lines.next().map(str::trim).unwrap_or("");
     if header == HEADER {
@@ -327,6 +386,9 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             .join("\n")
     );
     store.alarms = deserialize_alarms(&alarm_text)?;
+    let mut seen_seen = false;
+    let mut seen_prefs = false;
+    let mut seen_focus = false;
     let mut sw_accumulated: Option<i64> = None;
     let mut sw_started: Option<i64> = None;
     let mut laps: Vec<Lap> = Vec::new();
@@ -349,6 +411,26 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 .map_err(|_| parse("timer remaining"))?;
             let ends: i64 = next("timer end")?.parse().map_err(|_| parse("timer end"))?;
             let label = parts.next().unwrap_or("Timer").to_string();
+            if !(1..=MAX_TIMER_MS).contains(&duration)
+                || !(0..=duration).contains(&remaining)
+                || ends < -1
+                || label.chars().count() > MAX_LABEL_CHARS
+                || store.timers.iter().any(|t| t.id == id)
+                || store.timers.len() >= MAX_TIMERS
+            {
+                return Err(parse("timer record (inconsistent or duplicate)"));
+            }
+            // State/remaining/end must agree, as the writer emits
+            // them; a corrupt combination is refused, not repaired.
+            let consistent = match state {
+                TimerState::Idle => remaining == duration && ends == -1,
+                TimerState::Running => ends >= 0,
+                TimerState::Paused => ends == -1,
+                TimerState::Finished => remaining == 0 && ends == -1,
+            };
+            if !consistent {
+                return Err(parse("timer state/remaining/end"));
+            }
             store.timers.push(CountdownTimer::restore(
                 id,
                 label,
@@ -359,12 +441,28 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 now_ms,
             ));
         } else if let Some(rest) = line.strip_prefix("seen ") {
-            store.last_seen_unix = rest.trim().parse().map_err(|_| parse("seen timestamp"))?;
+            if seen_seen {
+                return Err(parse("duplicate seen record"));
+            }
+            seen_seen = true;
+            store.last_seen_unix = rest
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| parse("seen timestamp"))?;
         } else if let Some(rest) = line.strip_prefix("prefs ") {
+            if seen_prefs {
+                return Err(parse("duplicate prefs record"));
+            }
+            seen_prefs = true;
             store.prefs = parse_prefs(rest).ok_or_else(|| parse("prefs record"))?;
         } else if let Some(rest) = line.strip_prefix("pin ") {
             let name = rest.trim().to_string();
-            if name.is_empty() {
+            if name.is_empty()
+                || name.chars().count() > MAX_LABEL_CHARS
+                || store.pinned_cities.len() >= MAX_PINS
+            {
                 return Err(parse("pin record"));
             }
             if !store.pinned_cities.contains(&name) {
@@ -383,8 +481,14 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if parts.next().is_some() {
                 return Err(parse("snooze record"));
             }
+            if until < 0 {
+                return Err(parse("snooze time"));
+            }
             match store.alarms.iter_mut().find(|a| a.id == id) {
-                Some(alarm) => alarm.snooze_until_unix = Some(until),
+                Some(alarm) if alarm.snooze_until_unix.is_none() => {
+                    alarm.snooze_until_unix = Some(until)
+                }
+                Some(_) => return Err(parse("duplicate snooze record")),
                 None => return Err(parse("snooze for unknown alarm")),
             }
         } else if let Some(rest) = line.strip_prefix("stopwatch ") {
@@ -392,12 +496,12 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let accumulated: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| *v >= 0)
+                .filter(|v| (0..=MAX_STOPWATCH_MS).contains(v))
                 .ok_or_else(|| parse("stopwatch accumulated"))?;
             let started: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| *v >= -1)
+                .filter(|v| *v >= -1 && *v <= now_ms.saturating_add(86_400_000))
                 .ok_or_else(|| parse("stopwatch start"))?;
             if parts.next().is_some() || sw_accumulated.is_some() {
                 return Err(parse("stopwatch record"));
@@ -423,7 +527,11 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             // Laps must be internally consistent: each total is
             // the previous total plus this lap, and positive.
             let prev_total = laps.last().map(|l: &Lap| l.total_ms).unwrap_or(0);
-            if lap_ms <= 0 || total_ms != prev_total + lap_ms {
+            if lap_ms <= 0
+                || total_ms > MAX_STOPWATCH_MS
+                || laps.len() >= MAX_LAPS
+                || prev_total.checked_add(lap_ms) != Some(total_ms)
+            {
                 return Err(parse("lap totals"));
             }
             laps.push(Lap {
@@ -432,6 +540,10 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 total_ms,
             });
         } else if let Some(rest) = line.strip_prefix("focus ") {
+            if seen_focus {
+                return Err(parse("duplicate focus record"));
+            }
+            seen_focus = true;
             let parts: Vec<&str> = rest.split_whitespace().collect();
             // v4 appends remaining-ms and ends-at-ms; the 9-field
             // v2/v3 record carries no run state and restores Idle,
@@ -446,21 +558,24 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let completed_in_set = num(5, "completed in set")?;
             let completed_total = num(6, "completed total")?;
             let focused_ms_total = num(7, "focused total")?;
-            if !(1..=12).contains(&cycles)
+            let focus_mins = num(0, "focus minutes")?;
+            let short_mins = num(1, "short break")?;
+            let long_mins = num(2, "long break")?;
+            if !(1..=240).contains(&focus_mins)
+                || !(1..=120).contains(&short_mins)
+                || !(1..=180).contains(&long_mins)
+                || !(1..=12).contains(&cycles)
                 || completed_in_set < 0
                 || completed_in_set >= cycles
                 || completed_total < 0
+                || completed_total > u32::MAX as i64
                 || focused_ms_total < 0
+                || focused_ms_total as i128 > completed_total as i128 * 240 * 60_000
             {
                 return Err(parse("focus totals"));
             }
             let state = state_from_key(parts[8]).ok_or_else(|| parse("focus state"))?;
-            let mut f = FocusSession::new(
-                num(0, "focus minutes")?,
-                num(1, "short break")?,
-                num(2, "long break")?,
-                cycles as u32,
-            );
+            let mut f = FocusSession::new(focus_mins, short_mins, long_mins, cycles as u32);
             f.phase = FocusPhase::from_key(parts[4]).ok_or_else(|| parse("focus phase"))?;
             f.completed_in_set = completed_in_set as u32;
             f.completed_total = completed_total as u32;
@@ -468,7 +583,14 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if parts.len() == 11 {
                 let remaining = num(9, "focus remaining")?;
                 let ends = num(10, "focus end")?;
-                if remaining < 0 || ends < -1 {
+                let phase_ms = f.phase_duration_ms();
+                let consistent = match state {
+                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
+                    TimerState::Paused => ends == -1 && remaining <= phase_ms,
+                    TimerState::Idle => ends == -1 && remaining == phase_ms,
+                    TimerState::Finished => ends == -1 && remaining == 0,
+                };
+                if remaining < 0 || ends < -1 || !consistent {
                     return Err(parse("focus remaining/end"));
                 }
                 store.focus_finished_while_closed =
@@ -494,13 +616,26 @@ fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
         Some((fields, selected)) => (fields, selected.trim()),
         None => (rest, ""),
     };
+    if selected.chars().count() > MAX_LABEL_CHARS {
+        return None;
+    }
     let mut prefs = ClockPrefs::default();
+    let mut seen_keys: Vec<&str> = Vec::new();
     for field in fields.split_whitespace() {
         let (key, value) = field.split_once('=')?;
+        if seen_keys.contains(&key) {
+            return None;
+        }
+        seen_keys.push(key);
         match key {
             "hour12" => prefs.hour12 = parse_flag(value)?,
             "sort" => prefs.sort_by_offset = parse_flag(value)?,
-            "custom" => prefs.custom_minutes = value.parse::<i64>().ok()?.clamp(1, 24 * 60),
+            "custom" => {
+                prefs.custom_minutes = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| (1..=24 * 60).contains(v))?
+            }
             _ => return None,
         }
     }
@@ -516,22 +651,83 @@ fn parse_flag(value: &str) -> Option<bool> {
     }
 }
 
+/// Durably save the full store: primary first (so it is
+/// never older than the backup), then the same serialised
+/// text to the last-good backup ([`backup_path`]). If the
+/// backup write fails the error says so explicitly: the
+/// primary did save, the recovery copy is stale, and the
+/// next save refreshes it.
 pub fn save_store_full(store: &Store, now_ms: i64, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let text = serialize_store_full(store, now_ms);
+    write_store_file(path, &text)?;
+    let backup = backup_path(path);
+    write_store_file(&backup, &text).map_err(|e| {
+        format!(
+            "primary store {} saved, but its backup {} could not be updated ({e}); \
+             the recovery copy is stale until the next save",
+            path.display(),
+            backup.display()
+        )
+    })
+}
+
+/// One durable atomic file write: unique temp file in the
+/// same directory (owner-only from creation on Unix, so the
+/// plain-text store is never briefly world-readable), write
+/// + fsync, rename over the target, fsync the directory so
+/// a crash cannot leave a torn or vanished store. A failed
+/// write removes the temp file and leaves the old target
+/// intact.
+fn write_store_file(path: &Path, text: &str) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => Path::new(".").to_path_buf(),
+    };
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clock".into());
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = |tmp: &Path| -> Result<(), String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options
+            .open(tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize_store_full(store, now_ms))
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    // Make the rename itself durable. Best-effort: some
+    // filesystems refuse directory fsync, and the store is
+    // already correctly in place either way.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if let Ok(dir) = std::fs::File::open(&parent) {
+            let _ = dir.sync_all();
+        }
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    Ok(())
 }
 
 pub fn save_store(
@@ -553,9 +749,47 @@ pub fn save_store(
     )
 }
 
+/// Load a store with last-good recovery. If the primary file
+/// cannot be read at all (missing, oversized, invalid
+/// UTF-8, bad header/record, I/O error), its backup
+/// ([`backup_path`]) is tried and the returned store is
+/// marked `recovered_from_backup` with `primary_error`
+/// naming the failure; the primary is left exactly as
+/// found. Only when the backup also fails is the primary's
+/// error returned, so callers can tell "no store yet" (both
+/// missing) from "store exists but is unreadable".
 pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
+    match load_one_store(path, now_ms) {
+        Ok(store) => Ok(store),
+        Err(primary_error) => match load_one_store(&backup_path(path), now_ms) {
+            Ok(mut store) => {
+                store.recovered_from_backup = true;
+                store.primary_error = Some(primary_error);
+                Ok(store)
+            }
+            Err(_) => Err(primary_error),
+        },
+    }
+}
+
+fn load_one_store(path: &Path, now_ms: i64) -> Result<Store, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if metadata.len() > MAX_STORE_BYTES {
+        return Err(format!(
+            "clock store {} is {} bytes; the limit is {MAX_STORE_BYTES}",
+            path.display(),
+            metadata.len()
+        ));
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "clock store {} grew past the {MAX_STORE_BYTES}-byte limit while reading",
+            path.display()
+        ));
+    }
     deserialize_store(&text, now_ms)
 }
 
@@ -726,5 +960,129 @@ mod store_tests {
         ] {
             assert!(deserialize_store(bad, 0).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn corrupt_records_are_refused_not_repaired() {
+        for bad in [
+            // duplicate ids / records
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nalarm 1 08:30 0000000 1 B\n",
+            "crabby-clock-store 4\ntimer 1 60000 idle 60000 -1 A\ntimer 1 60000 idle 60000 -1 B\n",
+            "crabby-clock-store 4\nseen 1\nseen 2\n",
+            "crabby-clock-store 4\nseen -1\n",
+            "crabby-clock-store 4\nprefs hour12=1 hour12=0 sort=0 custom=5 selected=\n",
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=0 selected=\n",
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=99999 selected=\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1\n",
+            // timer state/remaining/end inconsistencies + bounds
+            "crabby-clock-store 4\ntimer 1 60000 running 60000 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 60000 paused 60001 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 60000 finished 1 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 -5 idle 0 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 999999999999 idle 999999999999 -1 A\n",
+            // focus ranges/totals/consistency (no silent clamping)
+            "crabby-clock-store 4\nfocus 999 5 15 4 focus 0 0 0 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 999999999 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 9999999999 0 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 paused 9999999 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 running 1000 -1\n",
+            // snooze / stopwatch corruption
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nsnooze 1 -5\n",
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nsnooze 1 100\nsnooze 1 200\n",
+            "crabby-clock-store 4\nstopwatch 999999999999 -1\n",
+            "crabby-clock-store 4\nstopwatch 0 -1\nlap 9223372036854775807 9223372036854775807\n",
+        ] {
+            assert!(deserialize_store(bad, 1_000_000).is_err(), "{bad:?}");
+        }
+        assert!(deserialize_alarms(&"x".repeat(MAX_STORE_BYTES as usize + 1)).is_err());
+    }
+
+    #[test]
+    fn store_last_good_backup_and_recovery() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-clock-r13-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clock.crabby");
+        let backup = backup_path(&path);
+        assert_eq!(backup, dir.join("clock.crabby.bak"));
+        assert_eq!(backup_path(Path::new("history")), Path::new("history.bak"));
+
+        let mut alarm = Alarm::new(1, "Wake up", 7, 30);
+        alarm.days = [false, true, true, true, true, true, false];
+        let store = Store {
+            alarms: vec![alarm.clone()],
+            pinned_cities: vec!["Tokyo".into()],
+            ..Store::default()
+        };
+        save_store_full(&store, 100_000, &path).unwrap();
+        // Both files hold the same serialised store, and no
+        // temp file is left behind.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&backup).unwrap()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let back = load_store(&path, 100_000).unwrap();
+        assert!(!back.recovered_from_backup);
+        assert_eq!(back.primary_error, None);
+        assert_eq!(back.alarms, vec![alarm.clone()]);
+
+        // Corrupt primary (bad record): the backup supplies
+        // the state, the failure is named, and the corrupt
+        // primary is left exactly as found.
+        std::fs::write(&path, "crabby-clock-store 4\nbogus 1\n").unwrap();
+        let back = load_store(&path, 100_000).unwrap();
+        assert!(back.recovered_from_backup);
+        assert!(
+            back.primary_error
+                .as_deref()
+                .is_some_and(|e| e.contains("bad record")),
+            "{:?}",
+            back.primary_error
+        );
+        assert_eq!(back.alarms, vec![alarm.clone()]);
+        assert_eq!(back.pinned_cities, vec!["Tokyo"]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "crabby-clock-store 4\nbogus 1\n"
+        );
+
+        // The next save rewrites both files from recovered
+        // state, so recovery is not a one-shot.
+        save_store_full(&back, 200_000, &path).unwrap();
+        let back = load_store(&path, 200_000).unwrap();
+        assert!(!back.recovered_from_backup);
+        assert_eq!(back.alarms, vec![alarm.clone()]);
+
+        // Missing primary, invalid UTF-8 primary and an
+        // oversized primary all fall back the same way.
+        std::fs::remove_file(&path).unwrap();
+        assert!(load_store(&path, 200_000).unwrap().recovered_from_backup);
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(load_store(&path, 200_000).unwrap().recovered_from_backup);
+        std::fs::write(&path, vec![b'x'; MAX_STORE_BYTES as usize + 1]).unwrap();
+        let back = load_store(&path, 200_000).unwrap();
+        assert!(back.recovered_from_backup);
+        assert!(
+            back.primary_error
+                .as_deref()
+                .is_some_and(|e| e.contains("limit")),
+            "{:?}",
+            back.primary_error
+        );
+
+        // Both unreadable: the primary's error is returned
+        // (callers distinguish this from "no store yet" by
+        // the file existing), never a silent empty store.
+        std::fs::write(&path, "nope\n").unwrap();
+        std::fs::write(&backup, "also nope\n").unwrap();
+        let err = load_store(&path, 0).unwrap_err();
+        assert!(err.contains("bad header"), "{err}");
+        // Both missing: still an error, naming the primary.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&backup).unwrap();
+        assert!(load_store(&path, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

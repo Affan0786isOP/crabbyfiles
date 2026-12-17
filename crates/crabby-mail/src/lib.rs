@@ -43,11 +43,12 @@ pub use protocol::{
     send_message, send_message_auth, send_queued, send_queued_auth, sync_account,
     sync_account_auth, sync_with_client_auth, xtext_encode, AppendResult, AttachmentRefetch,
     AuthCredential, ChangedSinceVanished, ConditionalStoreResult, ConnectionState, DrainReport,
-    DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, IdleEvent, ImapClient, ImapSearch,
-    MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage, PendingMove,
-    QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder,
-    RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient, SmtpReceipt,
-    SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS, MAX_REFETCH_ATTACHMENT_BYTES,
+    DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, FolderStatus, IdleEvent, ImapClient,
+    ImapSearch, MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage,
+    PendingMove, QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef,
+    RemoteFolder, RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient,
+    SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
+    MAX_REFETCH_ATTACHMENT_BYTES,
 };
 
 pub mod keychain;
@@ -479,6 +480,15 @@ pub struct Folder {
     pub name: String,
     pub kind: FolderKind,
     pub parent_id: Option<FolderId>,
+    /// Last counts the IMAP server reported for this folder
+    /// (LIST-STATUS, RFC 5819), refreshed on every sync that
+    /// lists folders and persisted with the store. `None` when
+    /// the server never reported counts (no LIST-STATUS, or a
+    /// local-only/demo folder): the sidebar then falls back to
+    /// local counts and never presents a fabricated server
+    /// number. A sync whose listing carries no counts clears
+    /// this rather than leaving a stale badge behind.
+    pub remote_status: Option<FolderStatus>,
 }
 
 // ---------- messages ----------
@@ -1104,6 +1114,7 @@ impl MailStore {
                 name: kind.label().to_string(),
                 kind,
                 parent_id: None,
+                remote_status: None,
             });
         }
         id
@@ -1163,6 +1174,7 @@ impl MailStore {
             name: name.to_string(),
             kind: FolderKind::Custom,
             parent_id: parent_id.map(str::to_string),
+            remote_status: None,
         });
         Ok(id)
     }
@@ -3302,6 +3314,33 @@ fn attachments_from_json(j: Option<&Json>) -> Vec<Attachment> {
         .unwrap_or_default()
 }
 
+fn folder_status_json(status: FolderStatus) -> Json {
+    let num = |v: Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+    Json::Obj(vec![
+        ("messages".into(), num(status.messages)),
+        ("recent".into(), num(status.recent)),
+        ("unseen".into(), num(status.unseen)),
+        ("uid_next".into(), num(status.uid_next)),
+        ("uid_validity".into(), num(status.uid_validity)),
+        ("highest_modseq".into(), num(status.highest_modseq)),
+    ])
+}
+
+fn folder_status_from_json(j: &Json) -> Option<FolderStatus> {
+    // Null (never reported) and non-objects stay None; individual
+    // absent/non-numeric items stay None per field, never zero.
+    let get = |k: &str| j.get(k).and_then(Json::as_u64);
+    let status = FolderStatus {
+        messages: get("messages"),
+        recent: get("recent"),
+        unseen: get("unseen"),
+        uid_next: get("uid_next"),
+        uid_validity: get("uid_validity"),
+        highest_modseq: get("highest_modseq"),
+    };
+    (status != FolderStatus::default()).then_some(status)
+}
+
 fn flags_json(f: Flags) -> Json {
     Json::Obj(vec![
         ("read".into(), Json::Bool(f.read)),
@@ -3473,6 +3512,12 @@ impl MailStore {
                                 (
                                     "parent_id".into(),
                                     f.parent_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "remote_status".into(),
+                                    f.remote_status
+                                        .map(folder_status_json)
+                                        .unwrap_or(Json::Null),
                                 ),
                             ])
                         })
@@ -3790,6 +3835,8 @@ impl MailStore {
                     .get("parent_id")
                     .and_then(Json::as_str)
                     .map(str::to_string),
+                // Absent in older stores: no server counts known.
+                remote_status: f.get("remote_status").and_then(folder_status_from_json),
             });
         }
         for m in j.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -4132,6 +4179,9 @@ pub enum ViewChoice {
     /// that can be re-fetched from the server (render/demo
     /// surface for the fetch-on-click card).
     Attachment,
+    /// Sidebar badges from server-reported folder counts
+    /// (LIST-STATUS; render/demo surface, seeded counts only).
+    FolderCounts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4180,17 +4230,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--view" => {
                 let v = it
                     .next()
-                    .ok_or("--view needs inbox|compose|account|smart|attachment")?;
+                    .ok_or("--view needs inbox|compose|account|smart|attachment|foldercounts")?;
                 a.view = match v.as_str() {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
                     "account" => ViewChoice::Account,
                     "smart" => ViewChoice::Smart,
                     "attachment" => ViewChoice::Attachment,
+                    "foldercounts" => ViewChoice::FolderCounts,
                     _ => {
                         return Err(format!(
-                            "unknown view {v:?} (inbox|compose|account|smart|attachment)"
-                        ))
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts)"
+                    ))
                     }
                 };
             }
@@ -4209,10 +4260,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "account" => ViewChoice::Account,
                     "smart" => ViewChoice::Smart,
                     "attachment" => ViewChoice::Attachment,
+                    "foldercounts" => ViewChoice::FolderCounts,
                     _ => {
                         return Err(format!(
-                            "unknown view {v:?} (inbox|compose|account|smart|attachment)"
-                        ))
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts)"
+                    ))
                     }
                 };
             }
@@ -4226,7 +4278,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass]
-                   [--view inbox|compose|account|smart|attachment]
+                   [--view inbox|compose|account|smart|attachment|foldercounts]
                    [--render out.png] [--once]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

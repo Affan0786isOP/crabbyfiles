@@ -3,13 +3,15 @@
 //! (same pattern as crabby-terminal's session file).
 //!
 //! Format (v1), one record per line, tab-separated, with `\\`,
-//! `\t`, `\n`, `\r` escaping in string fields:
+//! `\t`, `\n`, `\r` and `\xNN` (other control characters, and
+//! non-UTF-8 path bytes on Unix) escaping in string fields:
 //! ```text
 //! crabby-text-editor-session 1
 //! theme\tlight|dark|glass
 //! font\t<points, one decimal>
 //! outline\t0|1
 //! active\t<index>
+//! find\t<open 0|1>\t<case 0|1>\t<whole-word 0|1>\t<match start byte or ->\t<escaped query>\t<escaped replace>
 //! tab\t<path or empty for untitled>\t<cursor byte>\t<scroll line>
 //! folds\t<tab index>\t<line:fingerprint-hex,...>  (collapsed folds)
 //! recovery\t<tab index>\t<escaped unsaved buffer text>
@@ -21,15 +23,34 @@
 //! quit does not lose work; it is not autosave — the file on disk
 //! is only written when the user saves. Collapsed folds are
 //! restored per tab and remembered per file path (capped) so
-//! reopening a file brings its folds back; undo history,
-//! multi-cursor sets and find state are not restored. The
-//! `folds`/`filefolds` records are additive within v1: older
-//! builds skip them as unknown lines. A file with
-//! a foreign header or newer version is refused whole (caller
-//! starts fresh) rather than half-applied; malformed individual
-//! lines are skipped.
+//! reopening a file brings its folds back; undo history and
+//! multi-cursor sets are not restored. The global find-bar
+//! state (open, query, replacement, case/whole-word options
+//! and the current match start when it is still valid) is
+//! restored: that puts the search query and replacement text
+//! on disk in this per-user session file, where they can
+//! outlive the tab they were searched in — the same file
+//! already holds unsaved buffer text and file paths, and
+//! `CRABBY_EDIT_SESSION=off` disables all persistence. The
+//! `folds`/`filefolds`/`find` records are additive within v1:
+//! older builds skip them as unknown lines. A file with
+//! a foreign header, an unsupported version, or a size over
+//! [`MAX_SESSION_BYTES`] is refused whole (caller starts
+//! fresh) rather than half-applied; malformed individual
+//! lines are skipped. Tabs, total recovery text, paths and
+//! fold entries are all capped (see the `MAX_*` constants)
+//! in both directions, so a crafted or runaway session file
+//! cannot make restore allocate or respawn without bound, and
+//! [`SessionState::serialize`] never emits a file [`parse`]
+//! would refuse for size. Singleton records (theme/font/
+//! outline/active) are first-valid-wins, so records appended
+//! by corruption cannot override the real ones; the find
+//! record keeps its documented last-valid-wins rule.
+//!
+//! [`parse`]: SessionState::parse
 
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 /// Per-tab cap on stored unsaved text. Larger dirty buffers are
 /// still listed as tabs; only their recovery copy is skipped (the
@@ -42,6 +63,28 @@ pub const MAX_FILE_FOLDS: usize = 64;
 /// Collapsed folds kept per file (a pathological file cannot
 /// bloat the session).
 pub const MAX_FOLDS_PER_FILE: usize = 4096;
+/// Per-field cap on persisted find query/replacement text.
+/// Oversize text is skipped whole, never truncated (a silently
+/// truncated query would search for the wrong text).
+pub const MAX_FIND_TEXT_BYTES: usize = 1024;
+/// Tabs restored (each can reopen a file on launch, so an
+/// unbounded list is a restore-time fork/file bomb).
+pub const MAX_TABS: usize = 128;
+/// Total unsaved recovery text across all tabs. The per-tab
+/// cap alone allowed `MAX_TABS * MAX_RECOVERY_BYTES`.
+pub const MAX_TOTAL_RECOVERY_BYTES: usize = 16 * 1024 * 1024;
+/// Whole session file cap. Escaping at most doubles recovery
+/// text, so a serialized session (16 MiB recovery + capped
+/// paths/folds) always fits comfortably under this.
+pub const MAX_SESSION_BYTES: usize = 40 * 1024 * 1024;
+/// Per-path cap (bytes). Longer paths are dropped (recent /
+/// file-folds) or degrade their tab to untitled, never
+/// truncated into a different file.
+pub const MAX_PATH_BYTES: usize = 8192;
+/// Total collapsed-fold entries across tab and per-file
+/// records (the per-file cap alone allowed ~64x4096 plus
+/// 128x4096 entries).
+pub const MAX_TOTAL_FOLDS: usize = 32_768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -81,6 +124,46 @@ pub struct TabState {
     pub folds: Vec<(usize, u64)>,
 }
 
+/// Global find-bar state (app-wide, not per tab, matching the
+/// GUI). `current_match_start` is a byte offset into the
+/// then-active document, not a match index: an index is
+/// meaningless if the file changed between sessions, and the
+/// offset is re-validated against fresh matches on restore
+/// (see [`validated_match_start`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindState {
+    pub open: bool,
+    pub query: String,
+    pub replace: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub current_match_start: Option<usize>,
+}
+
+impl FindState {
+    /// All-default state serializes as no record at all, so
+    /// sessions that never touched find stay byte-identical
+    /// to pre-find v1 files.
+    fn is_default(&self) -> bool {
+        *self == FindState::default()
+    }
+    fn within_caps(&self) -> bool {
+        self.query.len() <= MAX_FIND_TEXT_BYTES && self.replace.len() <= MAX_FIND_TEXT_BYTES
+    }
+}
+
+/// The saved match range, only if `saved` is still exactly a
+/// match start in the restored document. A stale offset (file
+/// changed between sessions) yields `None`: restore must not
+/// jump, scroll, or select text that is no longer a match.
+pub fn validated_match_start(
+    matches: &[(usize, usize)],
+    saved: Option<usize>,
+) -> Option<(usize, usize)> {
+    let start = saved?;
+    matches.iter().copied().find(|&(s, _)| s == start)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionState {
     pub theme: ThemeChoice,
@@ -93,6 +176,8 @@ pub struct SessionState {
     /// Collapsed folds remembered per file path, most recent
     /// first, so reopening a closed file restores its folds.
     pub file_folds: Vec<(PathBuf, Vec<(usize, u64)>)>,
+    /// Global find-bar state; default when absent (old files).
+    pub find: FindState,
 }
 
 impl Default for SessionState {
@@ -105,6 +190,7 @@ impl Default for SessionState {
             active: 0,
             recent: Vec::new(),
             file_folds: Vec::new(),
+            find: FindState::default(),
         }
     }
 }
@@ -112,125 +198,449 @@ impl Default for SessionState {
 impl SessionState {
     /// Note a file as most-recently used (deduped, capped).
     pub fn note_recent(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() || path_len(&path) > MAX_PATH_BYTES {
+            return;
+        }
         self.recent.retain(|p| p != &path);
+        // A hand-built list may hold other duplicates; the
+        // invariant is a deduped most-recent-first list.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        self.recent.retain(|p| {
+            if p.as_os_str().is_empty() || path_len(p) > MAX_PATH_BYTES || seen.contains(p) {
+                false
+            } else {
+                seen.push(p.clone());
+                true
+            }
+        });
         self.recent.insert(0, path);
         self.recent.truncate(MAX_RECENT);
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from("crabby-text-editor-session 1\n");
-        out.push_str(&format!("theme\t{}\n", self.theme.key()));
-        out.push_str(&format!("font\t{:.1}\n", self.font_size));
-        out.push_str(&format!("outline\t{}\n", u8::from(self.outline_open)));
-        out.push_str(&format!("active\t{}\n", self.active));
-        for tab in &self.tabs {
+        let tabs = &self.tabs[..self.tabs.len().min(MAX_TABS)];
+        let mut out = String::from(
+            "crabby-text-editor-session 1
+",
+        );
+        out.push_str(&format!(
+            "theme	{}
+",
+            self.theme.key()
+        ));
+        // A hand-built NaN/inf/out-of-range size must not write
+        // a record restore would clamp differently (or, for
+        // NaN, propagate into the GUI).
+        let font = if self.font_size.is_finite() {
+            self.font_size.clamp(10.0, 28.0)
+        } else {
+            14.0
+        };
+        out.push_str(&format!(
+            "font	{font:.1}
+"
+        ));
+        out.push_str(&format!(
+            "outline	{}
+",
+            u8::from(self.outline_open)
+        ));
+        let active = if tabs.is_empty() {
+            0
+        } else {
+            self.active.min(tabs.len() - 1)
+        };
+        out.push_str(&format!(
+            "active	{active}
+"
+        ));
+        if !self.find.is_default() && self.find.within_caps() {
             out.push_str(&format!(
-                "tab\t{}\t{}\t{}\n",
-                escape(
-                    &tab.path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ),
-                tab.cursor,
-                tab.scroll_line,
+                "find	{}	{}	{}	{}	{}	{}
+",
+                u8::from(self.find.open),
+                u8::from(self.find.case_sensitive),
+                u8::from(self.find.whole_word),
+                self.find
+                    .current_match_start
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                escape(&self.find.query),
+                escape(&self.find.replace),
             ));
         }
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if !tab.folds.is_empty() {
-                out.push_str(&format!("folds\t{i}\t{}\n", encode_folds(&tab.folds)));
-            }
+        for tab in tabs {
+            // An over-cap path degrades to untitled (keeping
+            // the tab, its index and any recovery copy)
+            // rather than truncating into a different file.
+            let path = match &tab.path {
+                Some(path) if path_len(path) <= MAX_PATH_BYTES => escape_path(path),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "tab	{}	{}	{}
+",
+                path, tab.cursor, tab.scroll_line,
+            ));
         }
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if let Some(text) = &tab.recovery {
-                if text.len() <= MAX_RECOVERY_BYTES {
-                    out.push_str(&format!("recovery\t{i}\t{}\n", escape(text)));
+        let mut fold_budget = MAX_TOTAL_FOLDS;
+        for (i, tab) in tabs.iter().enumerate() {
+            if !tab.folds.is_empty() && fold_budget > 0 {
+                let (encoded, used) = encode_folds(&tab.folds, fold_budget);
+                fold_budget -= used;
+                if used > 0 {
+                    out.push_str(&format!(
+                        "folds	{i}	{encoded}
+"
+                    ));
                 }
             }
         }
-        for (path, folds) in self.file_folds.iter().take(MAX_FILE_FOLDS) {
-            if !folds.is_empty() {
+        let mut recovery_budget = MAX_TOTAL_RECOVERY_BYTES;
+        for (i, tab) in tabs.iter().enumerate() {
+            if let Some(text) = &tab.recovery {
+                if text.len() <= MAX_RECOVERY_BYTES && text.len() <= recovery_budget {
+                    recovery_budget -= text.len();
+                    out.push_str(&format!(
+                        "recovery	{i}	{}
+",
+                        escape(text)
+                    ));
+                }
+            }
+        }
+        let mut seen_files: Vec<&PathBuf> = Vec::new();
+        let mut file_count = 0usize;
+        for (path, folds) in &self.file_folds {
+            if file_count >= MAX_FILE_FOLDS || fold_budget == 0 {
+                break;
+            }
+            if folds.is_empty()
+                || path.as_os_str().is_empty()
+                || path_len(path) > MAX_PATH_BYTES
+                || seen_files.contains(&path)
+            {
+                continue;
+            }
+            seen_files.push(path);
+            let (encoded, used) = encode_folds(folds, fold_budget);
+            fold_budget -= used;
+            if used > 0 {
+                file_count += 1;
                 out.push_str(&format!(
-                    "filefolds\t{}\t{}\n",
-                    escape(&path.to_string_lossy()),
-                    encode_folds(folds)
+                    "filefolds	{}	{}
+",
+                    escape_path(path),
+                    encoded
                 ));
             }
         }
+        let mut seen_recent: Vec<&PathBuf> = Vec::new();
         for path in &self.recent {
-            out.push_str(&format!("recent\t{}\n", escape(&path.to_string_lossy())));
+            if seen_recent.len() >= MAX_RECENT {
+                break;
+            }
+            if path.as_os_str().is_empty()
+                || path_len(path) > MAX_PATH_BYTES
+                || seen_recent.contains(&path)
+            {
+                continue;
+            }
+            seen_recent.push(path);
+            out.push_str(&format!(
+                "recent	{}
+",
+                escape_path(path)
+            ));
         }
+        debug_assert!(out.len() <= MAX_SESSION_BYTES);
         out
     }
 
-    pub fn parse(text: &str) -> Result<SessionState, String> {
-        let mut lines = text.lines();
-        let header = lines.next().unwrap_or("").trim();
-        let version: u32 = header
-            .strip_prefix("crabby-text-editor-session ")
-            .and_then(|v| v.trim().parse().ok())
-            .ok_or_else(|| "not a crabby-text-editor session file".to_string())?;
-        if version != 1 {
-            return Err(format!(
-                "session file version {version} is newer than supported (1)"
+    /// Atomically write the session to `path`, owner-only on
+    /// Unix (the file holds unsaved buffer text, find
+    /// query/replacement and file paths): a `create_new` temp
+    /// file in the same directory (never following a planted
+    /// symlink), synced, then renamed over the destination,
+    /// with a best-effort directory sync and temp cleanup on
+    /// failure. A failed save leaves the previous session
+    /// untouched. Note the rename replaces a symlinked
+    /// destination itself rather than writing through it.
+    /// The GUI currently writes via `serialize` + its own
+    /// tmp+rename; wiring it to this is the follow-up that
+    /// gets the 0600/capped-read guarantees end to end.
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty session path",
             ));
         }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            let existed = parent.exists();
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let dir = parent.unwrap_or_else(|| Path::new("."));
+        let text = self.serialize();
+        let mut last_err = None;
+        for attempt in 0..64u32 {
+            let tmp = dir.join(format!(
+                ".crabby-text-editor-session.tmp-{}-{attempt}",
+                std::process::id()
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = match opts.open(&tmp) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let result = (|| -> io::Result<()> {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&tmp, path)?;
+                #[cfg(unix)]
+                if let Ok(dir_file) = std::fs::File::open(dir) {
+                    let _ = dir_file.sync_all();
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return result;
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::AlreadyExists, "session temp file exists")
+        }))
+    }
+
+    /// Read and parse a session file, reading at most
+    /// [`MAX_SESSION_BYTES`]+1 bytes so a crafted/growing file
+    /// cannot exhaust memory before the size check.
+    pub fn load_from(path: &Path) -> io::Result<SessionState> {
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SESSION_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_SESSION_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("session file exceeds {MAX_SESSION_BYTES} bytes"),
+            ));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "session file is not UTF-8"))?;
+        SessionState::parse(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    pub fn parse(text: &str) -> Result<SessionState, String> {
+        if text.len() > MAX_SESSION_BYTES {
+            return Err(format!("session file exceeds {MAX_SESSION_BYTES} bytes"));
+        }
+        // Tolerate a UTF-8 BOM (an editor may have added one);
+        // it is not part of the header.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut lines = text.lines();
+        let header = lines.next().unwrap_or("").trim();
+        let version_str = header
+            .strip_prefix("crabby-text-editor-session ")
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| "not a crabby-text-editor session file".to_string())?;
+        // A huge digit string is a future version, not foreign.
+        let version: u64 = version_str.parse().unwrap_or(u64::MAX);
+        if version != 1 {
+            return Err(if version > 1 {
+                format!("session file version {version} is newer than supported (1)")
+            } else {
+                "unsupported session file version 0".to_string()
+            });
+        }
         let mut state = SessionState::default();
+        // Singleton records: first valid wins, so appended
+        // corruption cannot override the real settings. (The
+        // find record keeps last-valid-wins, per its tests.)
+        let mut seen_theme = false;
+        let mut seen_font = false;
+        let mut seen_outline = false;
+        let mut seen_active = false;
         let mut recoveries: Vec<(usize, String)> = Vec::new();
+        let mut recovery_total = 0usize;
         let mut tab_folds: Vec<(usize, Vec<(usize, u64)>)> = Vec::new();
+        let mut fold_total = 0usize;
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
                 ["theme", key] => {
-                    if let Some(theme) = ThemeChoice::parse(key) {
-                        state.theme = theme;
+                    if !seen_theme {
+                        if let Some(theme) = ThemeChoice::parse(key) {
+                            state.theme = theme;
+                            seen_theme = true;
+                        }
                     }
                 }
                 ["font", size] => {
-                    if let Ok(size) = size.parse::<f32>() {
-                        state.font_size = size.clamp(10.0, 28.0);
+                    if !seen_font {
+                        // NaN/inf parse as f32 but are not a
+                        // font size; keep the default rather
+                        // than clamping NaN into the GUI.
+                        if let Ok(size) = size.parse::<f32>() {
+                            if size.is_finite() {
+                                state.font_size = size.clamp(10.0, 28.0);
+                                seen_font = true;
+                            }
+                        }
                     }
                 }
-                ["outline", flag] => state.outline_open = *flag == "1",
-                ["active", idx] => state.active = idx.parse().unwrap_or(0),
+                ["outline", flag] => {
+                    if !seen_outline {
+                        match *flag {
+                            "0" => {
+                                state.outline_open = false;
+                                seen_outline = true;
+                            }
+                            "1" => {
+                                state.outline_open = true;
+                                seen_outline = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ["active", idx] => {
+                    if !seen_active {
+                        if let Ok(idx) = idx.parse::<usize>() {
+                            state.active = idx;
+                            seen_active = true;
+                        }
+                    }
+                }
                 ["tab", path, cursor, scroll] => {
-                    let path = unescape(path);
-                    state.tabs.push(TabState {
-                        path: if path.is_empty() {
-                            None
-                        } else {
-                            Some(PathBuf::from(path))
-                        },
-                        cursor: cursor.parse().unwrap_or(0),
-                        scroll_line: scroll.parse().unwrap_or(0),
-                        recovery: None,
-                        folds: Vec::new(),
-                    });
+                    // Every tab line pushes (garbage numbers
+                    // degrade to 0) so recovery/folds indices
+                    // keep referring to the same tab; only the
+                    // count is capped.
+                    if state.tabs.len() < MAX_TABS {
+                        let path = unescape_path(path);
+                        state.tabs.push(TabState {
+                            path: if path.as_os_str().is_empty() || path_len(&path) > MAX_PATH_BYTES
+                            {
+                                None
+                            } else {
+                                Some(path)
+                            },
+                            cursor: cursor.parse().unwrap_or(0),
+                            scroll_line: scroll.parse().unwrap_or(0),
+                            recovery: None,
+                            folds: Vec::new(),
+                        });
+                    }
                 }
                 ["recovery", idx, text] => {
                     if let Ok(idx) = idx.parse::<usize>() {
-                        let text = unescape(text);
-                        if text.len() <= MAX_RECOVERY_BYTES {
-                            recoveries.push((idx, text));
+                        if idx < MAX_TABS {
+                            let text = unescape(text);
+                            if text.len() <= MAX_RECOVERY_BYTES {
+                                // Duplicate index: last wins,
+                                // with the total budget adjusted
+                                // rather than double-counted.
+                                let old_len = recoveries
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .map(|(_, t)| t.len())
+                                    .unwrap_or(0);
+                                if recovery_total - old_len + text.len() <= MAX_TOTAL_RECOVERY_BYTES
+                                {
+                                    recovery_total = recovery_total - old_len + text.len();
+                                    recoveries.retain(|(i, _)| *i != idx);
+                                    recoveries.push((idx, text));
+                                }
+                            }
                         }
                     }
                 }
                 ["folds", idx, entries] => {
                     if let Ok(idx) = idx.parse::<usize>() {
-                        tab_folds.push((idx, decode_folds(entries)));
+                        if idx < MAX_TABS && fold_total < MAX_TOTAL_FOLDS {
+                            let folds = decode_folds(entries, MAX_TOTAL_FOLDS - fold_total);
+                            let old_len = tab_folds
+                                .iter()
+                                .find(|(i, _)| *i == idx)
+                                .map(|(_, f)| f.len())
+                                .unwrap_or(0);
+                            fold_total = fold_total - old_len + folds.len();
+                            tab_folds.retain(|(i, _)| *i != idx);
+                            tab_folds.push((idx, folds));
+                        }
                     }
                 }
                 ["filefolds", path, entries] => {
-                    let path = PathBuf::from(unescape(path));
-                    let folds = decode_folds(entries);
-                    if !folds.is_empty() && !state.file_folds.iter().any(|(p, _)| *p == path) {
-                        state.file_folds.push((path, folds));
+                    if state.file_folds.len() < MAX_FILE_FOLDS && fold_total < MAX_TOTAL_FOLDS {
+                        let path = unescape_path(path);
+                        if !path.as_os_str().is_empty()
+                            && path_len(&path) <= MAX_PATH_BYTES
+                            && !state.file_folds.iter().any(|(p, _)| *p == path)
+                        {
+                            let folds = decode_folds(entries, MAX_TOTAL_FOLDS - fold_total);
+                            if !folds.is_empty() {
+                                fold_total += folds.len();
+                                state.file_folds.push((path, folds));
+                            }
+                        }
+                    }
+                }
+                ["find", open, case, whole, start, query, replace] => {
+                    // Malformed flags or oversize text skip the
+                    // line (keeping any earlier valid record);
+                    // a garbage/`-` match start degrades to
+                    // None without dropping query/options.
+                    // Duplicate valid lines: last wins.
+                    let flag = |f: &str| match f {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => None,
+                    };
+                    if let (Some(open), Some(case), Some(whole)) =
+                        (flag(open), flag(case), flag(whole))
+                    {
+                        let find = FindState {
+                            open,
+                            query: unescape(query),
+                            replace: unescape(replace),
+                            case_sensitive: case,
+                            whole_word: whole,
+                            current_match_start: start.parse().ok(),
+                        };
+                        if find.within_caps() {
+                            state.find = find;
+                        }
                     }
                 }
                 ["recent", path] => {
-                    let path = PathBuf::from(unescape(path));
-                    if !state.recent.contains(&path) {
-                        state.recent.push(path);
+                    if state.recent.len() < MAX_RECENT {
+                        let path = unescape_path(path);
+                        if !path.as_os_str().is_empty()
+                            && path_len(&path) <= MAX_PATH_BYTES
+                            && !state.recent.contains(&path)
+                        {
+                            state.recent.push(path);
+                        }
                     }
                 }
                 _ => {} // skip malformed/unknown lines
@@ -246,8 +656,6 @@ impl SessionState {
                 tab.folds = folds;
             }
         }
-        state.file_folds.truncate(MAX_FILE_FOLDS);
-        state.recent.truncate(MAX_RECENT);
         if state.active >= state.tabs.len() {
             state.active = state.tabs.len().saturating_sub(1);
         }
@@ -259,55 +667,185 @@ impl SessionState {
 /// honours `CRABBY_EDIT_SESSION` over this, and
 /// `CRABBY_EDIT_SESSION=off` disables persistence entirely.
 pub fn default_session_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("crabby-text-editor/session.txt"));
-        }
+    // Only absolute roots are honoured: a relative
+    // XDG_CONFIG_HOME (the XDG spec says ignore it) or an
+    // empty/relative HOME/APPDATA would otherwise put the
+    // session — unsaved text included — relative to whatever
+    // directory the editor was launched from.
+    fn absolute(var: &str) -> Option<PathBuf> {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+    if let Some(xdg) = absolute("XDG_CONFIG_HOME") {
+        return Some(xdg.join("crabby-text-editor/session.txt"));
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyTextEditor/session.txt"))
+        absolute("APPDATA").map(|d| d.join("CrabbyTextEditor/session.txt"))
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h).join("Library/Application Support/CrabbyTextEditor/session.txt")
-        })
+        absolute("HOME").map(|h| h.join("Library/Application Support/CrabbyTextEditor/session.txt"))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".config/crabby-text-editor/session.txt"))
+        absolute("HOME").map(|h| h.join(".config/crabby-text-editor/session.txt"))
     }
 }
 
-fn encode_folds(folds: &[(usize, u64)]) -> String {
-    folds
-        .iter()
-        .take(MAX_FOLDS_PER_FILE)
-        .map(|(line, fp)| format!("{line}:{fp:x}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// Normalized (sorted by line, first fingerprint wins per
+/// line, per-file and total-budget capped) so serializing a
+/// hand-built state is idempotent under parse. Returns the
+/// encoding and how many entries it used.
+fn encode_folds(folds: &[(usize, u64)], budget: usize) -> (String, usize) {
+    let mut sorted: Vec<(usize, u64)> = folds.to_vec();
+    sorted.sort_by_key(|e| e.0);
+    sorted.dedup_by_key(|e| e.0);
+    sorted.truncate(MAX_FOLDS_PER_FILE.min(budget));
+    let used = sorted.len();
+    (
+        sorted
+            .iter()
+            .map(|(line, fp)| format!("{line}:{fp:x}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        used,
+    )
 }
 
-/// Malformed entries are skipped; result is sorted/deduped/capped.
-/// A bare `line` (no fingerprint) decodes with fingerprint 0.
-fn decode_folds(s: &str) -> Vec<(usize, u64)> {
-    let mut out: Vec<(usize, u64)> = s
-        .split(',')
-        .filter_map(|entry| {
-            let (line, fp) = match entry.split_once(':') {
-                Some((line, fp)) => (line, u64::from_str_radix(fp, 16).ok()?),
-                None => (entry, 0),
-            };
-            Some((line.parse::<usize>().ok()?, fp))
-        })
-        .collect();
+/// Malformed entries are skipped; result is sorted/deduped and
+/// capped per-file and by the caller's remaining total budget.
+/// Collection itself is bounded (a hostile line cannot make
+/// this allocate per entry without limit); past the collection
+/// bound, later entries are ignored. A bare `line` (no
+/// fingerprint) decodes with fingerprint 0.
+fn decode_folds(s: &str, budget: usize) -> Vec<(usize, u64)> {
+    let collect_cap = MAX_FOLDS_PER_FILE.saturating_mul(4);
+    let mut out: Vec<(usize, u64)> = Vec::new();
+    for entry in s.split(',') {
+        if out.len() >= collect_cap {
+            break;
+        }
+        let parsed = match entry.split_once(':') {
+            Some((line, fp)) => u64::from_str_radix(fp, 16)
+                .ok()
+                .and_then(|fp| line.parse::<usize>().ok().map(|line| (line, fp))),
+            None => entry.parse::<usize>().ok().map(|line| (line, 0)),
+        };
+        if let Some(entry) = parsed {
+            out.push(entry);
+        }
+    }
     // Stable by line only: for duplicate lines the first entry
     // in the file wins the dedup.
     out.sort_by_key(|e| e.0);
     out.dedup_by_key(|e| e.0);
-    out.truncate(MAX_FOLDS_PER_FILE);
+    out.truncate(MAX_FOLDS_PER_FILE.min(budget));
+    out
+}
+
+fn path_len(path: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().len()
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().to_string_lossy().len()
+    }
+}
+
+/// Escape a path losslessly: valid UTF-8 paths stay readable
+/// (with control characters `\xNN`-escaped); on Unix a
+/// non-UTF-8 path is byte-escaped instead of being mangled
+/// by `to_string_lossy` into a different file on restore.
+/// On other platforms unpaired-surrogate paths remain lossy
+/// (a text-format limit).
+fn escape_path(path: &Path) -> String {
+    if let Some(s) = path.to_str() {
+        return escape(s);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for &b in path.as_os_str().as_bytes() {
+            match b {
+                b'\\' => out.push_str("\\\\"),
+                b'\t' => out.push_str("\\t"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                0x20..=0x7e => out.push(b as char),
+                _ => out.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        escape(&path.to_string_lossy())
+    }
+}
+
+fn unescape_path(s: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(unescape_bytes(s)))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(unescape(s))
+    }
+}
+
+/// Byte-level inverse of `escape`/`escape_path`. Unknown
+/// escapes keep both characters (pre-`\xNN` files, and a
+/// literal `\x` in an old path was stored as `\\x`, so there
+/// is no collision).
+fn unescape_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'x' if i + 3 < bytes.len()
+                    && bytes[i + 2].is_ascii_hexdigit()
+                    && bytes[i + 3].is_ascii_hexdigit() =>
+                {
+                    let hex = std::str::from_utf8(&bytes[i + 2..i + 4]).unwrap_or("0");
+                    out.push(u8::from_str_radix(hex, 16).unwrap_or(b'x'));
+                    i += 4;
+                }
+                _ => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
     out
 }
 
@@ -319,6 +857,12 @@ fn escape(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            // Other C0 controls and DEL (ESC above all, from
+            // pasted terminal output) must not sit raw in a
+            // file people may cat or log.
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -326,26 +870,7 @@ fn escape(s: &str) -> String {
 }
 
 fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    String::from_utf8_lossy(&unescape_bytes(s)).into_owned()
 }
 
 #[cfg(test)]
@@ -379,6 +904,14 @@ mod tests {
                 PathBuf::from("/home/u/dev/lib.rs"),
                 vec![(0, 0x1234), (40, 0x5678)],
             )],
+            find: FindState {
+                open: true,
+                query: "a\tb\\c\nd\r".into(),
+                replace: "x\ty".into(),
+                case_sensitive: true,
+                whole_word: true,
+                current_match_start: Some(42),
+            },
         }
     }
 
@@ -444,10 +977,259 @@ mod tests {
     }
 
     #[test]
+    fn find_old_format_defaults_empty() {
+        let old = "crabby-text-editor-session 1\ntheme\tdark\ntab\t/a.rs\t1\t0\n";
+        let parsed = SessionState::parse(old).unwrap();
+        assert_eq!(parsed.find, FindState::default());
+        assert_eq!(parsed.tabs.len(), 1);
+    }
+
+    #[test]
+    fn find_empty_state_omitted_options_only_emits() {
+        let state = SessionState::default();
+        assert!(!state.serialize().contains("\nfind\t"));
+        assert_eq!(
+            SessionState::parse(&state.serialize()).unwrap().find,
+            FindState::default()
+        );
+        // Options alone are worth restoring.
+        let mut state = SessionState::default();
+        state.find.case_sensitive = true;
+        let parsed = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(parsed.find, state.find);
+    }
+
+    #[test]
+    fn find_malformed_lines_skipped_duplicate_last_wins() {
+        let text = "crabby-text-editor-session 1\n\
+                    find\t1\t0\t0\t7\tfirst\t\n\
+                    find\tx\t0\t0\t7\tbadflag\t\n\
+                    find\t0\t1\t0\tgarbage\tsecond\trepl\n\
+                    tab\t/a.rs\t1\t0\n";
+        let parsed = SessionState::parse(text).unwrap();
+        assert_eq!(parsed.find.query, "second");
+        assert_eq!(parsed.find.replace, "repl");
+        assert!(parsed.find.case_sensitive);
+        assert!(!parsed.find.open);
+        // Garbage match start degrades to None, rest survives.
+        assert_eq!(parsed.find.current_match_start, None);
+        assert_eq!(parsed.tabs.len(), 1);
+        // `-` start parses as None; an oversize later line is
+        // skipped whole, keeping the earlier valid record.
+        let big = "x".repeat(MAX_FIND_TEXT_BYTES + 1);
+        let text = format!(
+            "crabby-text-editor-session 1\nfind\t1\t0\t0\t-\tok\t\nfind\t1\t0\t0\t3\t{big}\t\n"
+        );
+        let parsed = SessionState::parse(&text).unwrap();
+        assert_eq!(parsed.find.query, "ok");
+        assert_eq!(parsed.find.current_match_start, None);
+    }
+
+    #[test]
+    fn find_oversize_not_serialized() {
+        let mut state = SessionState::default();
+        state.find.open = true;
+        state.find.query = "x".repeat(MAX_FIND_TEXT_BYTES + 1);
+        let parsed = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(parsed.find, FindState::default());
+        // At the cap it does persist.
+        state.find.query = "x".repeat(MAX_FIND_TEXT_BYTES);
+        let parsed = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(parsed.find.query.len(), MAX_FIND_TEXT_BYTES);
+    }
+
+    #[test]
+    fn validated_match_start_rejects_stale_offset() {
+        let matches = [(3, 7), (10, 14)];
+        assert_eq!(validated_match_start(&matches, Some(10)), Some((10, 14)));
+        assert_eq!(validated_match_start(&matches, Some(4)), None);
+        assert_eq!(validated_match_start(&matches, Some(999)), None);
+        assert_eq!(validated_match_start(&matches, None), None);
+        assert_eq!(validated_match_start(&[], Some(3)), None);
+    }
+
+    #[test]
     fn oversize_recovery_not_serialized() {
         let mut state = sample();
         state.tabs[1].recovery = Some("x".repeat(MAX_RECOVERY_BYTES + 1));
         let parsed = SessionState::parse(&state.serialize()).unwrap();
         assert_eq!(parsed.tabs[1].recovery, None);
+    }
+
+    #[test]
+    fn caps_tabs_total_recovery_and_file_size() {
+        // Serialize: tab count and total recovery are capped,
+        // later smaller recovery copies still fit the budget.
+        let mut state = SessionState::default();
+        for i in 0..(MAX_TABS + 10) {
+            state.tabs.push(TabState {
+                path: Some(PathBuf::from(format!("/f{i}.txt"))),
+                cursor: 0,
+                scroll_line: 0,
+                recovery: Some("x".repeat(MAX_RECOVERY_BYTES)),
+                folds: Vec::new(),
+            });
+        }
+        state.active = 999;
+        let text = state.serialize();
+        assert!(text.len() <= MAX_SESSION_BYTES);
+        let parsed = SessionState::parse(&text).unwrap();
+        assert_eq!(parsed.tabs.len(), MAX_TABS);
+        assert_eq!(parsed.active, MAX_TABS - 1);
+        let total: usize = parsed
+            .tabs
+            .iter()
+            .filter_map(|t| t.recovery.as_ref().map(|r| r.len()))
+            .sum();
+        assert_eq!(total, MAX_TOTAL_RECOVERY_BYTES);
+        // Parse: a crafted file over the size cap is refused
+        // whole; duplicate recovery indices share one budget.
+        let big = format!(
+            "crabby-text-editor-session 1\n{}",
+            "x".repeat(MAX_SESSION_BYTES)
+        );
+        assert!(SessionState::parse(&big).is_err());
+        let dup = format!(
+            "crabby-text-editor-session 1\ntab\t/a\t0\t0\nrecovery\t0\t{}\nrecovery\t0\tshort\n",
+            "y".repeat(MAX_RECOVERY_BYTES)
+        );
+        let parsed = SessionState::parse(&dup).unwrap();
+        assert_eq!(parsed.tabs[0].recovery.as_deref(), Some("short"));
+    }
+
+    #[test]
+    fn singleton_records_first_valid_wins_and_font_sanitized() {
+        let text = "crabby-text-editor-session 1\n\
+                    theme\tlight\ntheme\tglass\n\
+                    font\tNaN\nfont\t18\nfont\t99\n\
+                    outline\tjunk\noutline\t0\noutline\t1\n\
+                    active\tgarbage\nactive\t1\nactive\t0\n\
+                    tab\t/a\t0\t0\ntab\t/b\t0\t0\n";
+        let parsed = SessionState::parse(text).unwrap();
+        assert_eq!(parsed.theme, ThemeChoice::Light);
+        assert_eq!(parsed.font_size, 18.0);
+        assert!(!parsed.outline_open);
+        assert_eq!(parsed.active, 1);
+        // Hand-built non-finite font serializes as the default.
+        let mut state = SessionState::default();
+        state.font_size = f32::NAN;
+        assert_eq!(
+            SessionState::parse(&state.serialize()).unwrap().font_size,
+            14.0
+        );
+        state.font_size = f32::INFINITY;
+        assert_eq!(
+            SessionState::parse(&state.serialize()).unwrap().font_size,
+            14.0
+        );
+    }
+
+    #[test]
+    fn bom_tolerated_and_version_zero_not_newer() {
+        let parsed =
+            SessionState::parse("\u{feff}crabby-text-editor-session 1\ntab\t/a\t0\t0\n").unwrap();
+        assert_eq!(parsed.tabs.len(), 1);
+        let err = SessionState::parse("crabby-text-editor-session 0\n").unwrap_err();
+        assert!(err.contains("unsupported"), "{err}");
+        assert!(SessionState::parse("crabby-text-editor-session +1\n").is_err());
+        assert!(
+            SessionState::parse("crabby-text-editor-session 99999999999999999999\n")
+                .unwrap_err()
+                .contains("newer")
+        );
+    }
+
+    #[test]
+    fn control_chars_escaped_and_paths_round_trip() {
+        let mut state = sample();
+        state.tabs[0].path = Some(PathBuf::from("/tmp/esc\u{1b}[31m.txt"));
+        state.tabs[1].recovery = Some("a\u{1b}[31mb\u{0}c\u{7f}".into());
+        state.recent = vec![
+            PathBuf::from("/tmp/esc\u{1b}[31m.txt"),
+            PathBuf::from(""),
+            PathBuf::from("/tmp/esc\u{1b}[31m.txt"),
+        ];
+        let text = state.serialize();
+        assert!(!text.contains('\u{1b}'), "raw ESC in session file");
+        assert!(!text.contains('\u{0}'));
+        let parsed = SessionState::parse(&text).unwrap();
+        assert_eq!(parsed.tabs[0].path, state.tabs[0].path);
+        assert_eq!(parsed.tabs[1].recovery, state.tabs[1].recovery);
+        // Empty/duplicate recents are normalized away.
+        assert_eq!(parsed.recent, vec![state.tabs[0].path.clone().unwrap()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let weird = PathBuf::from(std::ffi::OsString::from_vec(
+                b"/tmp/bad-\xff\xfe-name.txt".to_vec(),
+            ));
+            let mut state = SessionState::default();
+            state.recent = vec![weird.clone()];
+            state.tabs.push(TabState {
+                path: Some(weird.clone()),
+                cursor: 0,
+                scroll_line: 0,
+                recovery: None,
+                folds: Vec::new(),
+            });
+            let parsed = SessionState::parse(&state.serialize()).unwrap();
+            assert_eq!(parsed.recent, vec![weird.clone()]);
+            assert_eq!(parsed.tabs[0].path, Some(weird));
+        }
+    }
+
+    #[test]
+    fn overlong_path_degrades_tab_and_folds_normalize() {
+        let mut state = SessionState::default();
+        state.tabs.push(TabState {
+            path: Some(PathBuf::from(format!("/{}", "a".repeat(MAX_PATH_BYTES)))),
+            cursor: 1,
+            scroll_line: 0,
+            recovery: Some("keep me".into()),
+            folds: vec![(9, 0xaa), (3, 0xbb), (9, 0xcc)],
+        });
+        let text = state.serialize();
+        let parsed = SessionState::parse(&text).unwrap();
+        assert_eq!(parsed.tabs[0].path, None);
+        assert_eq!(parsed.tabs[0].recovery.as_deref(), Some("keep me"));
+        assert_eq!(parsed.tabs[0].folds, vec![(3, 0xbb), (9, 0xaa)]);
+        // Serializing the parsed state is byte-identical.
+        assert_eq!(parsed.serialize(), text);
+    }
+
+    #[test]
+    fn save_to_load_from_atomic_private_and_capped() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-editor-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/session.txt");
+        let state = sample();
+        state.save_to(&path).unwrap();
+        assert_eq!(SessionState::load_from(&path).unwrap(), state);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // No temp file is left behind, and a second save
+        // replaces the first.
+        let mut changed = sample();
+        changed.active = 0;
+        changed.save_to(&path).unwrap();
+        assert_eq!(SessionState::load_from(&path).unwrap().active, 0);
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        // Oversize and non-UTF-8 files are refused on load.
+        std::fs::write(&path, vec![b'x'; MAX_SESSION_BYTES + 1]).unwrap();
+        assert!(SessionState::load_from(&path).is_err());
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(SessionState::load_from(&path).is_err());
+        assert!(state.save_to(Path::new("")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,8 +38,9 @@ pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
 pub use lsp::{
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
     FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,
-    LspClient, LspEvent, Position as LspPosition, Range as LspRange, Severity as LspSeverity,
-    TextEdit as LspTextEdit,
+    LspClient, LspEvent, Position as LspPosition, PrepareRename as LspPrepareRename,
+    Range as LspRange, Severity as LspSeverity, TextEdit as LspTextEdit,
+    WorkspaceEdit as LspWorkspaceEdit,
 };
 pub use multicursor::{MultiCursor, Selection};
 pub use outline::{MinimapKind, MinimapRow, OutlineItem, SymbolKind};

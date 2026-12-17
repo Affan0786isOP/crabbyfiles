@@ -10,15 +10,27 @@
 //! - JSON-RPC 2.0 over `Content-Length` framing (own bounded JSON
 //!   parser/serializer, no new dependencies), incremental decode.
 //! - `initialize`/`initialized` handshake advertising only what
-//!   this client actually does: full-document sync, `didSave`,
+//!   this client actually does: document sync (see below),
+//!   `didSave`,
 //!   publish-diagnostics, hover (plaintext/markdown), completion
 //!   (no snippet support claimed), definition with link support,
-//!   find-all-references, document + range formatting,
-//!   `workspace/configuration`
-//!   (answered with nulls: we have no settings to give), UTF-16
-//!   positions.
+//!   find-all-references, rename (with prepareRename), document
+//!   + range formatting, `workspace/configuration` (answered
+//!   with nulls: we have no settings to give), UTF-16 positions.
 //! - `textDocument/didOpen|didChange|didClose|didSave` with
 //!   per-document version tracking; unchanged text is not resent.
+//!   Sync follows the server's declared `textDocumentSync`
+//!   kind (static capability or a dynamic
+//!   `textDocument/didChange` registration's `syncKind`):
+//!   incremental (`change: 2`) sends one range edit computed by
+//!   common-prefix/suffix diff at char boundaries with UTF-16
+//!   positions, full (`change: 1`, or undeclared) sends the
+//!   whole document, and none (`change: 0`) sends no
+//!   `didChange` at all. A change with no common prefix or
+//!   suffix falls back to a full-text change event, which is
+//!   valid in incremental mode too. (Sync kind is declared by
+//!   the server, not advertised by the client; there is no
+//!   client `change` capability field to set.)
 //! - `textDocument/publishDiagnostics` stored per URI.
 //! - `textDocument/hover`, `textDocument/completion`,
 //!   `textDocument/definition` requests with a caller timeout
@@ -45,6 +57,31 @@
 //!   dynamic `client/registerCapability` registration (tracked,
 //!   and dropped on unregister) — the request is not sent to a
 //!   server that never offered it.
+//! - `textDocument/prepareRename` + `textDocument/rename`
+//!   (F2 in the binary): gated on the server offering rename
+//!   (static `renameProvider` or dynamic registration);
+//!   prepareRename is only asked when the server says it
+//!   supports it (`prepareProvider`), and its range/placeholder
+//!   seed the prompt. A null prepare result means "not
+//!   renameable here" and no prompt opens. The returned
+//!   `WorkspaceEdit` is parsed strictly by
+//!   [`parse_workspace_edit`]: both `changes` and
+//!   `documentChanges` text edits (annotated edits included;
+//!   annotations themselves are not honoured — the rename is
+//!   user-initiated and every edit is shown as a dirty tab),
+//!   merged per URI and capped; `documentChanges` document
+//!   versions are captured (conflicting or malformed versions
+//!   refuse the whole edit) so the binary can refuse an edit
+//!   computed against a stale document version. Resource
+//!   operations
+//!   (create/rename/delete file) are refused by name, never
+//!   half-applied: no `resourceOperations` are advertised, so
+//!   a server sending them is out of contract. The binary
+//!   validates the whole edit against every affected file
+//!   before mutating any tab (all-or-nothing), opens closed
+//!   files as tabs instead of writing them silently, and
+//!   leaves every touched tab dirty for the user to save —
+//!   rename never writes to disk by itself.
 //! - Server-to-client requests: `workspace/configuration`,
 //!   `window/workDoneProgress/create` and capability
 //!   register/unregister are acknowledged; `workspace/applyEdit`
@@ -53,11 +90,12 @@
 //! - UTF-16 code-unit position <-> byte offset conversion and
 //!   `file://` URI percent-encoding/decoding.
 //!
-//! Not implemented (not advertised): incremental sync, rename,
-//! code actions, semantic tokens, workspace edits
-//! (`workspace/applyEdit` is still refused; formatting edits are
-//! applied only for the document the user asked to format),
-//! watched-files, snippet completion items, on-type formatting.
+//! Not implemented (not advertised): code actions, semantic
+//! tokens, server-initiated workspace edits
+//! (`workspace/applyEdit` is still refused; only edits the user
+//! asked for — formatting, rename — are applied, in memory),
+//! resource operations in rename edits, watched-files, snippet
+//! completion items, on-type formatting.
 //! Requests are synchronous-with-timeout from the caller's point
 //! of view; diagnostics/notifications are drained non-blockingly
 //! via [`LspClient::poll`].
@@ -729,6 +767,11 @@ pub fn parse_text_edits(result: &Json) -> Result<Vec<TextEdit>, String> {
             items.len()
         ));
     }
+    parse_text_edit_items(items)
+}
+
+/// Strict `TextEdit[]` items (shared by formatting and rename).
+fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
     items
         .iter()
         .enumerate()
@@ -750,6 +793,207 @@ pub fn parse_text_edits(result: &Json) -> Result<Vec<TextEdit>, String> {
             })
         })
         .collect()
+}
+
+/// A parsed rename `WorkspaceEdit`: text edits grouped by
+/// document URI, sorted by URI, duplicates merged. Resource
+/// operations never appear here — they are refused at parse.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceEdit {
+    pub changes: Vec<(String, Vec<TextEdit>)>,
+    /// Document version each `documentChanges` entry was computed
+    /// against, per URI (sorted like `changes`). `None` is the
+    /// spec's "version unknown" (null or absent); URIs that only
+    /// appear in the unversioned `changes` map have no entry.
+    pub versions: Vec<(String, Option<i64>)>,
+}
+
+impl WorkspaceEdit {
+    pub fn edit_count(&self) -> usize {
+        self.changes.iter().map(|(_, edits)| edits.len()).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.edit_count() == 0
+    }
+    /// Version recorded for `uri`: outer `None` = the server gave
+    /// no version information for it at all, inner `None` = it
+    /// explicitly said the version is unknown.
+    pub fn version_for(&self, uri: &str) -> Option<Option<i64>> {
+        self.versions
+            .iter()
+            .find(|(u, _)| u == uri)
+            .map(|(_, version)| *version)
+    }
+}
+
+/// Most files one rename may touch; more is treated as a broken
+/// server, not obeyed (the binary would open that many tabs).
+pub const MAX_RENAME_FILES: usize = 512;
+
+/// Parse a rename result: `null` (server declined — an error the
+/// caller reports, not a silent no-op) or a `WorkspaceEdit` with
+/// `changes` and/or `documentChanges`. Strict like formatting:
+/// one malformed entry fails the whole edit, because applying a
+/// subset of a rename leaves the code broken. `documentChanges`
+/// resource operations (`kind: create|rename|delete`) are
+/// refused by name; annotated text edits are accepted with the
+/// annotation ignored (not advertised as honoured).
+pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
+    if result.is_null() {
+        return Err("server returned no rename edit".into());
+    }
+    if !matches!(result, Json::Object(_)) {
+        return Err("rename workspace edit is not an object".into());
+    }
+    let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
+    let mut versions: Vec<(String, Option<i64>)> = Vec::new();
+    let mut total = 0usize;
+    let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
+                   uri: &str,
+                   edits: Vec<TextEdit>|
+     -> Result<(), String> {
+        total += edits.len();
+        if total > MAX_TEXT_EDITS {
+            return Err(format!(
+                "rename returned over the {MAX_TEXT_EDITS} edit cap"
+            ));
+        }
+        match by_uri.iter_mut().find(|(u, _)| u == uri) {
+            Some((_, existing)) => existing.extend(edits),
+            None => {
+                if by_uri.len() >= MAX_RENAME_FILES {
+                    return Err(format!(
+                        "rename touches over {MAX_RENAME_FILES} files; refused"
+                    ));
+                }
+                by_uri.push((uri.to_string(), edits));
+            }
+        }
+        Ok(())
+    };
+    if let Some(changes) = result.get("changes") {
+        let Json::Object(entries) = changes else {
+            return Err("rename changes is not an object".into());
+        };
+        for (uri, edits) in entries {
+            if uri.is_empty() {
+                return Err("rename changes has an empty URI".into());
+            }
+            let items = edits
+                .as_array()
+                .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
+            add(&mut by_uri, uri, parse_text_edit_items(items)?)?;
+        }
+    }
+    if let Some(document_changes) = result.get("documentChanges") {
+        let items = document_changes
+            .as_array()
+            .ok_or("rename documentChanges is not an array")?;
+        for item in items {
+            if let Some(kind) = item.get("kind").and_then(Json::as_str) {
+                return Err(format!(
+                    "rename wants a file {kind} operation, which is not supported; nothing applied"
+                ));
+            }
+            let uri = item
+                .get("textDocument")
+                .and_then(|doc| doc.get("uri"))
+                .and_then(Json::as_str)
+                .filter(|uri| !uri.is_empty())
+                .ok_or("rename document change has no textDocument uri")?;
+            // VersionedTextDocumentIdentifier: null/absent means
+            // "unknown"; anything else must be a non-negative
+            // integer, and two entries for one URI must agree —
+            // a disagreement means the edit mixes snapshots.
+            let version = match item.get("textDocument").and_then(|doc| doc.get("version")) {
+                None | Some(Json::Null) => None,
+                Some(Json::Num(n))
+                    if n.is_finite() && n.fract() == 0.0 && (0.0..=1e15).contains(n) =>
+                {
+                    Some(*n as i64)
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "rename document change for {uri} has a malformed version"
+                    ))
+                }
+            };
+            match versions.iter_mut().find(|(u, _)| u == uri) {
+                Some((_, existing)) => match (*existing, version) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err(format!(
+                            "rename edits {uri} at two document versions ({a} and {b}); refused"
+                        ))
+                    }
+                    (None, Some(_)) => *existing = version,
+                    _ => {}
+                },
+                None => versions.push((uri.to_string(), version)),
+            }
+            let edits = item
+                .get("edits")
+                .and_then(Json::as_array)
+                .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
+            add(&mut by_uri, uri, parse_text_edit_items(edits)?)?;
+        }
+    }
+    by_uri.retain(|(_, edits)| !edits.is_empty());
+    by_uri.sort_by(|a, b| a.0.cmp(&b.0));
+    versions.retain(|(uri, _)| by_uri.iter().any(|(u, _)| u == uri));
+    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(WorkspaceEdit {
+        changes: by_uri,
+        versions,
+    })
+}
+
+/// `textDocument/prepareRename` result: the range that would be
+/// renamed and the placeholder name to seed the prompt with.
+/// `range: None` is the `{defaultBehavior: true}` form (server
+/// accepts the client's word-at-caret behaviour).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrepareRename {
+    pub range: Option<Range>,
+    pub placeholder: Option<String>,
+}
+
+/// Parse a prepareRename result: `null` = not renameable here
+/// (Ok(None)); a bare `Range`; `{range, placeholder}`; or
+/// `{defaultBehavior: true}`. Anything else is an error.
+pub fn parse_prepare_rename(result: &Json) -> Result<Option<PrepareRename>, String> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    if let Some(range) = Range::from_json(result) {
+        if range.end < range.start {
+            return Err("prepareRename range ends before it starts".into());
+        }
+        return Ok(Some(PrepareRename {
+            range: Some(range),
+            placeholder: None,
+        }));
+    }
+    if matches!(result.get("defaultBehavior"), Some(Json::Bool(true))) {
+        return Ok(Some(PrepareRename {
+            range: None,
+            placeholder: None,
+        }));
+    }
+    if let Some(range) = result.get("range").and_then(Range::from_json) {
+        if range.end < range.start {
+            return Err("prepareRename range ends before it starts".into());
+        }
+        let placeholder = match result.get("placeholder") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(text)) => Some(text.clone()),
+            Some(_) => return Err("prepareRename placeholder is not a string".into()),
+        };
+        return Ok(Some(PrepareRename {
+            range: Some(range),
+            placeholder,
+        }));
+    }
+    Err("prepareRename result is not a range or placeholder object".into())
 }
 
 /// Strict LSP position -> byte offset for edit application.
@@ -960,6 +1204,135 @@ pub fn position_to_offset(text: &str, position: Position) -> usize {
     line_end
 }
 
+// ------------------------------------------------------------ text sync
+
+/// How the server asked document changes to be synced
+/// (`TextDocumentSyncKind`, declared by the server in its
+/// `textDocumentSync` capability or a dynamic
+/// `textDocument/didChange` registration).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncKind {
+    /// `change: 0` — do not send `didChange`.
+    None,
+    /// `change: 1` — send the whole document each change.
+    Full,
+    /// `change: 2` — send range edits.
+    Incremental,
+}
+
+impl SyncKind {
+    fn from_i64(n: i64) -> Option<SyncKind> {
+        match n {
+            0 => Some(SyncKind::None),
+            1 => Some(SyncKind::Full),
+            2 => Some(SyncKind::Incremental),
+            _ => None,
+        }
+    }
+
+    /// From a server capabilities object. `textDocumentSync`
+    /// may be a bare kind number or an options object with a
+    /// `change` field. Undeclared or unrecognised means
+    /// [`SyncKind::Full`]: that is what this client sent before
+    /// incremental sync existed, and a full-text change event
+    /// is accepted in incremental mode as well.
+    fn from_capabilities(capabilities: &Json) -> SyncKind {
+        match capabilities.get("textDocumentSync") {
+            Some(Json::Num(_)) => capabilities
+                .get("textDocumentSync")
+                .and_then(Json::as_i64)
+                .and_then(SyncKind::from_i64)
+                .unwrap_or(SyncKind::Full),
+            Some(options @ Json::Object(_)) => options
+                .get("change")
+                .and_then(Json::as_i64)
+                .and_then(SyncKind::from_i64)
+                .unwrap_or(SyncKind::Full),
+            _ => SyncKind::Full,
+        }
+    }
+}
+
+/// One `contentChanges` entry: a range edit when `range` is
+/// set, otherwise a full-document replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentChange {
+    pub range: Option<Range>,
+    /// UTF-16 code-unit length of the replaced range, when a
+    /// range is set (the optional `rangeLength` field).
+    pub range_length: Option<u32>,
+    pub text: String,
+}
+
+impl ContentChange {
+    fn full(text: &str) -> ContentChange {
+        ContentChange {
+            range: None,
+            range_length: None,
+            text: text.to_string(),
+        }
+    }
+
+    fn to_json(&self) -> Json {
+        let mut fields = Vec::new();
+        if let Some(range) = self.range {
+            fields.push(("range", range.to_json()));
+        }
+        if let Some(range_length) = self.range_length {
+            fields.push(("rangeLength", Json::Num(range_length as f64)));
+        }
+        fields.push(("text", Json::Str(self.text.clone())));
+        Json::obj(fields)
+    }
+}
+
+/// The single range edit turning `old` into `new`, by common
+/// prefix/suffix diff. `None` when the texts are equal.
+/// Prefix and suffix are trimmed at char boundaries in both
+/// texts (a shared leading byte of two different multi-byte
+/// characters is not a shared prefix), and positions are
+/// UTF-16 code units via [`offset_to_position`], so the edit
+/// is exact for emoji and other astral characters. Applying
+/// the edit to `old` always yields `new`.
+pub fn compute_content_change(old: &str, new: &str) -> Option<ContentChange> {
+    if old == new {
+        return None;
+    }
+    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+    let mut prefix = old_bytes
+        .iter()
+        .zip(new_bytes.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while prefix > 0 && !(old.is_char_boundary(prefix) && new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let max_suffix = (old.len() - prefix).min(new.len() - prefix);
+    let mut suffix = (0..max_suffix)
+        .take_while(|&i| old_bytes[old.len() - 1 - i] == new_bytes[new.len() - 1 - i])
+        .count();
+    while suffix > 0
+        && !(old.is_char_boundary(old.len() - suffix) && new.is_char_boundary(new.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    Some(ContentChange {
+        range: Some(Range {
+            start: offset_to_position(old, prefix),
+            end: offset_to_position(old, old_end),
+        }),
+        range_length: Some(
+            old[prefix..old_end]
+                .chars()
+                .map(|ch| ch.len_utf16() as u32)
+                .sum(),
+        ),
+        text: new[prefix..new_end].to_string(),
+    })
+}
+
 // ------------------------------------------------------------------- URIs
 
 /// LSP `languageId` for a document language.
@@ -1070,6 +1443,14 @@ pub struct LspClient {
     /// Methods the server registered dynamically
     /// (`client/registerCapability`), by method name.
     registered: HashSet<String>,
+    /// Sync kind from the server's static `textDocumentSync`
+    /// capability; [`SyncKind::Full`] until `initialize`
+    /// completes.
+    sync_kind: SyncKind,
+    /// Sync kind from a dynamic `textDocument/didChange`
+    /// registration (`registerOptions.syncKind`); overrides
+    /// the static kind while registered.
+    dynamic_sync_kind: Option<SyncKind>,
     initialized: bool,
     dead: Option<String>,
     child: Option<Child>,
@@ -1095,6 +1476,8 @@ impl LspClient {
             server_version: None,
             capabilities: Json::Null,
             registered: HashSet::new(),
+            sync_kind: SyncKind::Full,
+            dynamic_sync_kind: None,
             initialized: false,
             dead: None,
             child: None,
@@ -1157,6 +1540,12 @@ impl LspClient {
     /// Raw server capabilities from the initialize result.
     pub fn capabilities(&self) -> &Json {
         &self.capabilities
+    }
+    /// The sync kind currently in force: a dynamic
+    /// `textDocument/didChange` registration wins over the
+    /// static `textDocumentSync` capability.
+    pub fn sync_kind(&self) -> SyncKind {
+        self.dynamic_sync_kind.unwrap_or(self.sync_kind)
     }
     pub fn diagnostics_for(&self, uri: &str) -> &[Diagnostic] {
         self.diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[])
@@ -1317,7 +1706,10 @@ impl LspClient {
                 // checks (formatting) see providers that were not
                 // in the static capabilities. Registration options
                 // (document selectors etc.) are not modelled: a
-                // registered method counts as offered.
+                // registered method counts as offered. The one
+                // option that changes client behaviour is
+                // `textDocument/didChange`'s `syncKind`, which
+                // overrides the static sync kind while registered.
                 let key = if method == "client/registerCapability" {
                     "registrations"
                 } else {
@@ -1328,8 +1720,21 @@ impl LspClient {
                         if let Some(name) = item.get("method").and_then(Json::as_str) {
                             if key == "registrations" {
                                 self.registered.insert(name.to_string());
+                                if name == "textDocument/didChange" {
+                                    if let Some(kind) = item
+                                        .get("registerOptions")
+                                        .and_then(|options| options.get("syncKind"))
+                                        .and_then(Json::as_i64)
+                                        .and_then(SyncKind::from_i64)
+                                    {
+                                        self.dynamic_sync_kind = Some(kind);
+                                    }
+                                }
                             } else {
                                 self.registered.remove(name);
+                                if name == "textDocument/didChange" {
+                                    self.dynamic_sync_kind = None;
+                                }
                             }
                         }
                     }
@@ -1451,7 +1856,10 @@ impl LspClient {
             (
                 "synchronization",
                 Json::obj(vec![
-                    ("dynamicRegistration", Json::Bool(false)),
+                    // Dynamic sync registration is handled: a
+                    // `textDocument/didChange` registration's
+                    // `syncKind` overrides the static kind.
+                    ("dynamicRegistration", Json::Bool(true)),
                     ("willSave", Json::Bool(false)),
                     ("willSaveWaitUntil", Json::Bool(false)),
                     ("didSave", Json::Bool(true)),
@@ -1494,6 +1902,17 @@ impl LspClient {
                 "rangeFormatting",
                 Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
             ),
+            (
+                "rename",
+                Json::obj(vec![
+                    ("dynamicRegistration", Json::Bool(true)),
+                    ("prepareSupport", Json::Bool(true)),
+                    // 1 = Identifier: on a prepareRename error we
+                    // still let the user type a name.
+                    ("prepareSupportDefaultBehavior", Json::Num(1.0)),
+                    ("honorsChangeAnnotations", Json::Bool(false)),
+                ]),
+            ),
         ]);
         let params = Json::obj(vec![
             ("processId", Json::Num(std::process::id() as f64)),
@@ -1507,7 +1926,20 @@ impl LspClient {
                     ("textDocument", text_document),
                     (
                         "workspace",
-                        Json::obj(vec![("configuration", Json::Bool(true))]),
+                        Json::obj(vec![
+                            ("configuration", Json::Bool(true)),
+                            (
+                                "workspaceEdit",
+                                Json::obj(vec![
+                                    ("documentChanges", Json::Bool(true)),
+                                    // No resourceOperations: file
+                                    // create/rename/delete in an
+                                    // edit is refused, not done.
+                                    ("failureHandling", Json::Str("abort".into())),
+                                    ("normalizesLineEndings", Json::Bool(true)),
+                                ]),
+                            ),
+                        ]),
                     ),
                     (
                         "general",
@@ -1528,6 +1960,7 @@ impl LspClient {
         ]);
         let result = self.call("initialize", params, timeout)?;
         self.capabilities = result.get("capabilities").cloned().unwrap_or(Json::Null);
+        self.sync_kind = SyncKind::from_capabilities(&self.capabilities);
         if let Some(info) = result.get("serverInfo") {
             self.server_name = info.get("name").and_then(Json::as_str).map(str::to_string);
             self.server_version = info
@@ -1585,18 +2018,46 @@ impl LspClient {
         Ok(())
     }
 
-    /// Full-sync change; returns false (sends nothing) when the
-    /// text is unchanged or the document was never opened.
+    /// Document change, synced the way the server declared
+    /// (see [`SyncKind`]): one range edit under incremental
+    /// sync, the whole document under full sync, and nothing
+    /// under none (the local copy and version still advance,
+    /// so a later dynamic registration diffs against current
+    /// text). A change sharing no prefix or suffix with the
+    /// previous text falls back to a full-text change event
+    /// even under incremental sync. Returns false (sends
+    /// nothing) when the text is unchanged, the document was
+    /// never opened, or the server declared sync none.
     pub fn did_change(&mut self, uri: &str, text: &str) -> Result<bool, String> {
+        let sync_kind = self.sync_kind();
         let Some(doc) = self.open.get_mut(uri) else {
             return Ok(false);
         };
         if doc.text == text {
             return Ok(false);
         }
+        let change = match sync_kind {
+            SyncKind::None => None,
+            SyncKind::Full => Some(ContentChange::full(text)),
+            SyncKind::Incremental => Some(match compute_content_change(&doc.text, text) {
+                // No common prefix or suffix (the edit text is
+                // the whole new document): send it as a
+                // full-text change instead of a range edit.
+                Some(edit) if !doc.text.is_empty() && edit.text == text => {
+                    ContentChange::full(text)
+                }
+                Some(edit) => edit,
+                // Unreachable (texts differ), but never send an
+                // empty change list.
+                None => ContentChange::full(text),
+            }),
+        };
         doc.version += 1;
         let version = doc.version;
         doc.text = text.to_string();
+        let Some(change) = change else {
+            return Ok(false);
+        };
         self.notify(
             "textDocument/didChange",
             Json::obj(vec![
@@ -1607,13 +2068,17 @@ impl LspClient {
                         ("version", Json::Num(version as f64)),
                     ]),
                 ),
-                (
-                    "contentChanges",
-                    Json::Array(vec![Json::obj(vec![("text", Json::Str(text.into()))])]),
-                ),
+                ("contentChanges", Json::Array(vec![change.to_json()])),
             ]),
         )?;
         Ok(true)
+    }
+
+    /// Version last sent to the server for an open document, if
+    /// it is open. Rename edits carrying a document version are
+    /// checked against this before anything is applied.
+    pub fn document_version(&self, uri: &str) -> Option<i64> {
+        self.open.get(uri).map(|doc| doc.version)
     }
 
     pub fn did_save(&mut self, uri: &str, text: Option<&str>) -> Result<(), String> {
@@ -1748,6 +2213,61 @@ impl LspClient {
         let truncated = locations.len() > MAX_REFERENCE_LOCATIONS;
         locations.truncate(MAX_REFERENCE_LOCATIONS);
         Ok((locations, truncated))
+    }
+
+    pub fn supports_rename(&self) -> bool {
+        self.server_offers("renameProvider", "textDocument/rename")
+    }
+
+    /// Does the server support `textDocument/prepareRename`?
+    /// Only when its rename options say `prepareProvider: true`
+    /// (or it dynamically registered prepareRename) — servers
+    /// without it must not be asked.
+    pub fn supports_prepare_rename(&self) -> bool {
+        if self.registered.contains("textDocument/prepareRename") {
+            return true;
+        }
+        matches!(
+            self.capabilities
+                .get("renameProvider")
+                .and_then(|provider| provider.get("prepareProvider")),
+            Some(Json::Bool(true))
+        )
+    }
+
+    /// `textDocument/prepareRename`: Ok(None) = the server says
+    /// this position cannot be renamed.
+    pub fn prepare_rename(
+        &mut self,
+        uri: &str,
+        position: Position,
+        timeout: Duration,
+    ) -> Result<Option<PrepareRename>, String> {
+        let result = self.call(
+            "textDocument/prepareRename",
+            Self::position_params(uri, position),
+            timeout,
+        )?;
+        parse_prepare_rename(&result)
+    }
+
+    /// `textDocument/rename`: the workspace edit for renaming
+    /// the symbol at `position` to `new_name`, strictly parsed
+    /// (resource operations refused). Applying it is the
+    /// caller's job; nothing is written to disk here.
+    pub fn rename(
+        &mut self,
+        uri: &str,
+        position: Position,
+        new_name: &str,
+        timeout: Duration,
+    ) -> Result<WorkspaceEdit, String> {
+        let mut params = Self::position_params(uri, position);
+        if let Json::Object(fields) = &mut params {
+            fields.push(("newName".into(), Json::Str(new_name.into())));
+        }
+        let result = self.call("textDocument/rename", params, timeout)?;
+        parse_workspace_edit(&result)
     }
 
     pub fn supports_formatting(&self) -> bool {
@@ -1919,6 +2439,113 @@ mod tests {
                 line: 1,
                 character: 0
             }
+        );
+    }
+
+    /// Apply a range edit the way a server would, via the
+    /// UTF-16 position mapping.
+    fn apply_change(old: &str, change: &ContentChange) -> String {
+        let Some(range) = change.range else {
+            return change.text.clone();
+        };
+        let start = position_to_offset(old, range.start);
+        let end = position_to_offset(old, range.end);
+        let mut out = String::with_capacity(old.len() + change.text.len());
+        out.push_str(&old[..start]);
+        out.push_str(&change.text);
+        out.push_str(&old[end..]);
+        out
+    }
+
+    #[test]
+    fn content_change_diff_cases() {
+        // (old, new, expected start, expected end, expected text)
+        let cases: &[(&str, &str, (u32, u32), (u32, u32), &str)] = &[
+            // Insert / delete / replace on one line.
+            ("hello", "hello world", (0, 5), (0, 5), " world"),
+            ("hello world", "hello", (0, 5), (0, 11), ""),
+            ("hello world", "hello crab", (0, 6), (0, 11), "crab"),
+            ("abc", "aXbc", (0, 1), (0, 1), "X"),
+            // Multiline insert and delete spanning lines.
+            ("one\ntwo\n", "one\nTWO\ntwo\n", (1, 0), (1, 0), "TWO\n"),
+            // "two"/"three" share the 't', so the diff starts
+            // one column in; applying it is still exact.
+            ("one\ntwo\nthree\n", "one\nthree\n", (1, 1), (2, 1), ""),
+            ("one\ntwo\n", "one\n2\n", (1, 0), (1, 3), "2"),
+            // Empty document and delete-everything.
+            ("", "fn main() {}", (0, 0), (0, 0), "fn main() {}"),
+            ("fn main() {}", "", (0, 0), (0, 12), ""),
+            // Full replacement: whole range, whole text.
+            ("abc", "xyz", (0, 0), (0, 3), "xyz"),
+            // Unicode: é is one UTF-16 unit, the crab is two.
+            ("café", "cafés", (0, 4), (0, 4), "s"),
+            ("a🦀b", "a🦀🦀b", (0, 3), (0, 3), "🦀"),
+            ("a🦀b", "ab", (0, 1), (0, 3), ""),
+            ("🦀\n🦀", "🦀\n🦀🦀", (1, 2), (1, 2), "🦀"),
+            // Shared leading byte, different character: é/è must
+            // not split at the common 0xC3 byte.
+            ("é", "è", (0, 0), (0, 1), "è"),
+            ("xéy", "xèy", (0, 1), (0, 2), "è"),
+            // Repeated text: prefix wins, suffix does not
+            // over-consume (inserting into "aaa").
+            ("aaa", "aaaa", (0, 3), (0, 3), "a"),
+            ("aaaa", "aaa", (0, 3), (0, 4), ""),
+        ];
+        for (old, new, start, end, text) in cases {
+            let change = compute_content_change(old, new)
+                .unwrap_or_else(|| panic!("no change for {old:?} -> {new:?}"));
+            assert_eq!(
+                change.range,
+                Some(Range {
+                    start: Position {
+                        line: start.0,
+                        character: start.1
+                    },
+                    end: Position {
+                        line: end.0,
+                        character: end.1
+                    },
+                }),
+                "{old:?} -> {new:?}"
+            );
+            assert_eq!(change.text, *text, "{old:?} -> {new:?}");
+            assert_eq!(apply_change(old, &change), *new, "{old:?} -> {new:?}");
+        }
+        // rangeLength counts UTF-16 units of the replaced text.
+        let change = compute_content_change("a🦀b", "ab").unwrap();
+        assert_eq!(change.range_length, Some(2));
+        let change = compute_content_change("hello", "hello!").unwrap();
+        assert_eq!(change.range_length, Some(0));
+        // Equal texts: no change.
+        assert_eq!(compute_content_change("same", "same"), None);
+        assert_eq!(compute_content_change("", ""), None);
+    }
+
+    #[test]
+    fn sync_kind_parsing() {
+        let parse = |s: &str| SyncKind::from_capabilities(&Json::parse(s).unwrap());
+        assert_eq!(parse(r#"{"textDocumentSync":2}"#), SyncKind::Incremental);
+        assert_eq!(parse(r#"{"textDocumentSync":1}"#), SyncKind::Full);
+        assert_eq!(parse(r#"{"textDocumentSync":0}"#), SyncKind::None);
+        assert_eq!(
+            parse(r#"{"textDocumentSync":{"openClose":true,"change":2}}"#),
+            SyncKind::Incremental
+        );
+        assert_eq!(
+            parse(r#"{"textDocumentSync":{"openClose":true,"change":0}}"#),
+            SyncKind::None
+        );
+        // Undeclared / options without change / bogus: full,
+        // the pre-incremental behaviour.
+        assert_eq!(parse(r#"{}"#), SyncKind::Full);
+        assert_eq!(
+            parse(r#"{"textDocumentSync":{"openClose":true}}"#),
+            SyncKind::Full
+        );
+        assert_eq!(parse(r#"{"textDocumentSync":7}"#), SyncKind::Full);
+        assert_eq!(
+            parse(r#"{"textDocumentSync":"incremental"}"#),
+            SyncKind::Full
         );
     }
 
@@ -2135,6 +2762,184 @@ mod tests {
                 .get("version"),
             Some(&Json::Num(2.0))
         );
+    }
+
+    fn did_change_params(seen: &Arc<Mutex<Vec<Json>>>) -> Vec<Json> {
+        std::thread::sleep(Duration::from_millis(30));
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.get("method").and_then(Json::as_str) == Some("textDocument/didChange"))
+            .map(|m| m.get("params").unwrap().clone())
+            .collect()
+    }
+
+    fn change_entry(params: &Json) -> Json {
+        params
+            .get("contentChanges")
+            .and_then(Json::as_array)
+            .unwrap()[0]
+            .clone()
+    }
+
+    #[test]
+    fn incremental_sync_sends_range_edits() {
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx, |method| {
+            match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2}},"serverInfo":{"name":"fake-incr"}}"#,
+            )
+            .unwrap(),
+            _ => Json::Null,
+        }
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.sync_kind(), SyncKind::Incremental);
+        let uri = "file:///home/u/main.rs";
+        client
+            .did_open(uri, Language::Rust, "fn main() {\n    let x = 1;\n}\n")
+            .unwrap();
+        // Small insert: one range edit, version 2.
+        assert!(client
+            .did_change(uri, "fn main() {\n    let x = 12;\n}\n")
+            .unwrap());
+        // Emoji insert at line start: UTF-16 range, version 3.
+        assert!(client
+            .did_change(uri, "🦀fn main() {\n    let x = 12;\n}\n")
+            .unwrap());
+        // No common prefix/suffix: full-text fallback, version 4.
+        assert!(client.did_change(uri, "completely different").unwrap());
+        // Unchanged: nothing sent.
+        assert!(!client.did_change(uri, "completely different").unwrap());
+
+        let changes = did_change_params(&seen);
+        assert_eq!(changes.len(), 3);
+        let versions: Vec<Option<&Json>> = changes
+            .iter()
+            .map(|p| p.get("textDocument").unwrap().get("version"))
+            .collect();
+        assert_eq!(
+            versions,
+            vec![
+                Some(&Json::Num(2.0)),
+                Some(&Json::Num(3.0)),
+                Some(&Json::Num(4.0))
+            ]
+        );
+        let first = change_entry(&changes[0]);
+        assert_eq!(
+            first.get("range"),
+            Some(
+                &Json::parse(
+                    r#"{"start":{"line":1,"character":13},"end":{"line":1,"character":13}}"#
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(first.get("rangeLength"), Some(&Json::Num(0.0)));
+        assert_eq!(first.get("text"), Some(&Json::Str("2".into())));
+        let second = change_entry(&changes[1]);
+        assert_eq!(
+            second.get("range"),
+            Some(
+                &Json::parse(
+                    r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}"#
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(second.get("text"), Some(&Json::Str("🦀".into())));
+        // Fallback carries no range at all.
+        let third = change_entry(&changes[2]);
+        assert_eq!(third.get("range"), None);
+        assert_eq!(third.get("rangeLength"), None);
+        assert_eq!(
+            third.get("text"),
+            Some(&Json::Str("completely different".into()))
+        );
+    }
+
+    #[test]
+    fn full_and_none_sync_kinds() {
+        // Full (bare number): whole document, no range.
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"textDocumentSync":1}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.sync_kind(), SyncKind::Full);
+        let uri = "file:///a.rs";
+        client.did_open(uri, Language::Rust, "abc").unwrap();
+        assert!(client.did_change(uri, "abcd").unwrap());
+        let changes = did_change_params(&seen);
+        assert_eq!(changes.len(), 1);
+        let entry = change_entry(&changes[0]);
+        assert_eq!(entry.get("range"), None);
+        assert_eq!(entry.get("text"), Some(&Json::Str("abcd".into())));
+
+        // None: no didChange is sent, but the local copy
+        // advances (a later edit diffs against current text,
+        // and unchanged text still sends nothing).
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"textDocumentSync":0}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.sync_kind(), SyncKind::None);
+        client.did_open(uri, Language::Rust, "abc").unwrap();
+        assert!(!client.did_change(uri, "abcd").unwrap());
+        assert!(!client.did_change(uri, "abcd").unwrap());
+        assert!(did_change_params(&seen).is_empty());
+    }
+
+    #[test]
+    fn dynamic_sync_registration_overrides_static() {
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"textDocumentSync":1}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        let uri = "file:///a.rs";
+        client.did_open(uri, Language::Rust, "abc").unwrap();
+        // Server dynamically registers incremental didChange.
+        tx.send(Ok(Json::parse(
+            r#"{"jsonrpc":"2.0","id":7,"method":"client/registerCapability","params":{"registrations":[{"id":"sync","method":"textDocument/didChange","registerOptions":{"syncKind":2}}]}}"#,
+        )
+        .unwrap()))
+        .unwrap();
+        client.poll();
+        assert_eq!(client.sync_kind(), SyncKind::Incremental);
+        assert!(client.did_change(uri, "abcd").unwrap());
+        // Unregistering restores the static full kind.
+        tx.send(Ok(Json::parse(
+            r#"{"jsonrpc":"2.0","id":8,"method":"client/unregisterCapability","params":{"unregistrations":[{"id":"sync","method":"textDocument/didChange"}]}}"#,
+        )
+        .unwrap()))
+        .unwrap();
+        client.poll();
+        assert_eq!(client.sync_kind(), SyncKind::Full);
+        assert!(client.did_change(uri, "abcde").unwrap());
+
+        let changes = did_change_params(&seen);
+        assert_eq!(changes.len(), 2);
+        let first = change_entry(&changes[0]);
+        assert_eq!(
+            first.get("range"),
+            Some(
+                &Json::parse(
+                    r#"{"start":{"line":0,"character":3},"end":{"line":0,"character":3}}"#
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(first.get("text"), Some(&Json::Str("d".into())));
+        let second = change_entry(&changes[1]);
+        assert_eq!(second.get("range"), None);
+        assert_eq!(second.get("text"), Some(&Json::Str("abcde".into())));
     }
 
     #[test]
@@ -2587,6 +3392,225 @@ mod tests {
             .unwrap();
         dyn_client.poll();
         assert!(!dyn_client.supports_references());
+    }
+
+    #[test]
+    fn workspace_edit_parsing_strict_and_merged() {
+        // changes + documentChanges (incl. annotated edit) merge
+        // per URI, sorted; empty file entries drop out.
+        let result = Json::parse(
+            r#"{"changes":{
+                 "file:///b.rs":[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"newText":"close"}],
+                 "file:///empty.rs":[]},
+               "documentChanges":[
+                 {"textDocument":{"uri":"file:///a.rs","version":2},
+                  "edits":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":4}},"newText":"close","annotationId":"x"}]},
+                 {"textDocument":{"uri":"file:///b.rs"},
+                  "edits":[{"range":{"start":{"line":5,"character":0},"end":{"line":5,"character":4}},"newText":"close"}]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&result).unwrap();
+        assert_eq!(edit.edit_count(), 3);
+        assert_eq!(edit.changes.len(), 2);
+        assert_eq!(edit.changes[0].0, "file:///a.rs");
+        assert_eq!(edit.changes[1].1.len(), 2, "b.rs merged from both forms");
+        assert!(!edit.is_empty());
+        // Versions captured: a.rs pinned at 2, b.rs unknown (its
+        // documentChanges entry carried none), empty.rs dropped.
+        assert_eq!(edit.version_for("file:///a.rs"), Some(Some(2)));
+        assert_eq!(edit.version_for("file:///b.rs"), Some(None));
+        assert_eq!(edit.version_for("file:///empty.rs"), None);
+        // Applied through the same atomic path as formatting.
+        assert_eq!(
+            apply_text_edits("fn open() {}\nopen();", &edit.changes[1].1[..1]).unwrap(),
+            "fn close() {}\nopen();"
+        );
+        // Null / malformed / resource ops refuse whole.
+        assert!(parse_workspace_edit(&Json::Null).is_err());
+        for bad in [
+            r#"{"changes":{"file:///a.rs":[{"newText":"x"}]}}"#,
+            r#"{"changes":[]}"#,
+            r#"{"documentChanges":[{"kind":"rename","oldUri":"file:///a.rs","newUri":"file:///b.rs"}]}"#,
+            r#"{"documentChanges":[{"kind":"create","uri":"file:///b.rs"}]}"#,
+            r#"{"documentChanges":[{"edits":[]}]}"#,
+            // Malformed / conflicting document versions refuse.
+            r#"{"documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":-1},"edits":[]}]}"#,
+            r#"{"documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":1.5},"edits":[]}]}"#,
+            r#"{"documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":"2"},"edits":[]}]}"#,
+            r#"{"documentChanges":[
+                 {"textDocument":{"uri":"file:///a.rs","version":2},
+                  "edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x"}]},
+                 {"textDocument":{"uri":"file:///a.rs","version":3},
+                  "edits":[{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"newText":"y"}]}]}"#,
+        ] {
+            let parsed = parse_workspace_edit(&Json::parse(bad).unwrap());
+            assert!(parsed.is_err(), "should refuse {bad}");
+        }
+        let err = parse_workspace_edit(
+            &Json::parse(r#"{"documentChanges":[{"kind":"delete","uri":"file:///a.rs"}]}"#)
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("delete"), "{err}");
+        // Empty edit object parses empty (caller reports no-op).
+        assert!(parse_workspace_edit(&Json::parse("{}").unwrap())
+            .unwrap()
+            .is_empty());
+        // Non-object results and empty URIs are refused, not
+        // treated as an empty edit (ported from the #104 library
+        // layer's stricter parser).
+        assert!(parse_workspace_edit(&Json::parse("[]").unwrap()).is_err());
+        assert!(parse_workspace_edit(&Json::parse(r#"{"changes":{"":[]}}"#).unwrap()).is_err());
+        assert!(parse_workspace_edit(
+            &Json::parse(r#"{"documentChanges":[{"textDocument":{"uri":""},"edits":[]}]}"#)
+                .unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prepare_rename_result_forms() {
+        assert_eq!(parse_prepare_rename(&Json::Null).unwrap(), None);
+        let bare = parse_prepare_rename(
+            &Json::parse(r#"{"start":{"line":1,"character":3},"end":{"line":1,"character":7}}"#)
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bare.range.unwrap().start.character, 3);
+        assert_eq!(bare.placeholder, None);
+        let named = parse_prepare_rename(
+            &Json::parse(
+                r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"placeholder":"open"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(named.placeholder.as_deref(), Some("open"));
+        let default = parse_prepare_rename(&Json::parse(r#"{"defaultBehavior":true}"#).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.range, None);
+        assert!(parse_prepare_rename(&Json::parse(r#"{"nope":1}"#).unwrap()).is_err());
+        // Reversed ranges and non-string placeholders are refused
+        // (ported from the #104 library layer's stricter parser).
+        assert!(parse_prepare_rename(
+            &Json::parse(r#"{"start":{"line":1,"character":7},"end":{"line":1,"character":3}}"#)
+                .unwrap()
+        )
+        .is_err());
+        assert!(parse_prepare_rename(
+            &Json::parse(
+                r#"{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":0}},"placeholder":"open"}"#
+            )
+            .unwrap()
+        )
+        .is_err());
+        assert!(parse_prepare_rename(
+            &Json::parse(
+                r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"placeholder":7}"#
+            )
+            .unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rename_prepare_flow_and_gating() {
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| {
+            match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"renameProvider":{"prepareProvider":true}},"serverInfo":{"name":"fake-rename"}}"#,
+            )
+            .unwrap(),
+            "textDocument/prepareRename" => Json::parse(
+                r#"{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"placeholder":"open"}"#,
+            )
+            .unwrap(),
+            "textDocument/rename" => Json::parse(
+                r#"{"changes":{"file:///a.rs":[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"newText":"close"}]}}"#,
+            )
+            .unwrap(),
+            _ => Json::Null,
+        }
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert!(client.supports_rename());
+        assert!(client.supports_prepare_rename());
+        // Client advertises rename + prepare, no resource ops.
+        let init = seen.lock().unwrap()[0].clone();
+        let caps = init
+            .get("params")
+            .unwrap()
+            .get("capabilities")
+            .unwrap()
+            .clone();
+        let td = caps.get("textDocument").unwrap();
+        assert_eq!(
+            td.get("rename").unwrap().get("prepareSupport"),
+            Some(&Json::Bool(true))
+        );
+        let we = caps.get("workspace").unwrap().get("workspaceEdit").unwrap();
+        assert_eq!(we.get("documentChanges"), Some(&Json::Bool(true)));
+        assert!(we.get("resourceOperations").is_none());
+
+        let pos = Position {
+            line: 0,
+            character: 4,
+        };
+        let prepared = client
+            .prepare_rename("file:///a.rs", pos, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.placeholder.as_deref(), Some("open"));
+        let edit = client
+            .rename("file:///a.rs", pos, "close", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(edit.edit_count(), 1);
+        std::thread::sleep(Duration::from_millis(30));
+        let sent = seen.lock().unwrap().clone();
+        let req = sent
+            .iter()
+            .find(|m| m.get("method").and_then(Json::as_str) == Some("textDocument/rename"))
+            .unwrap();
+        assert_eq!(
+            req.get("params").unwrap().get("newName"),
+            Some(&Json::Str("close".into()))
+        );
+
+        // Bool provider: rename offered, prepare not.
+        let (mut bool_client, bool_written, bool_tx) = test_client();
+        let _seen = fake_server(bool_written, bool_tx, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"renameProvider":true}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        bool_client
+            .initialize(None, Duration::from_secs(5))
+            .unwrap();
+        assert!(bool_client.supports_rename());
+        assert!(!bool_client.supports_prepare_rename());
+
+        // Dynamic registration offers rename, unregister withdraws.
+        let (mut dyn_client, _w, dyn_tx) = test_client();
+        assert!(!dyn_client.supports_rename());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":7,"method":"client/registerCapability","params":{"registrations":[{"id":"rn","method":"textDocument/rename"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(dyn_client.supports_rename());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":8,"method":"client/unregisterCapability","params":{"unregistrations":[{"id":"rn","method":"textDocument/rename"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(!dyn_client.supports_rename());
     }
 
     #[test]

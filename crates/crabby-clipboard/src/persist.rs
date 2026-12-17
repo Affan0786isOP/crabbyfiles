@@ -313,6 +313,17 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// withheld from both files.
 pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
     let (text, withheld) = serialize_history(history);
+    // Never write a store our own loader would refuse:
+    // pinned entries are exempt from the model's caps, so
+    // enough large pins can serialise past the load bound.
+    // Refuse before touching either file, leaving the
+    // previous (loadable) store and backup intact.
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "history serialises to {} bytes, over the {MAX_STORE_BYTES}-byte store limit              (pinned entries are exempt from the caps); nothing was written —              unpin or delete large entries and save again",
+            text.len()
+        ));
+    }
     write_store_file(path, &text)?;
     let backup = backup_path(path);
     write_store_file(&backup, &text).map_err(|e| {
@@ -405,6 +416,66 @@ pub fn load_history_with_report(path: &Path) -> Result<LoadReport, String> {
             }
             Err(_) => Err(primary_error),
         },
+    }
+}
+
+/// How a session (GUI window or agent host) should start
+/// from a store path: the one decision every loader must
+/// make identically, so no host can start empty with saving
+/// on over a store it never read.
+#[derive(Clone, Debug)]
+pub enum SessionLoad {
+    /// Neither the primary nor its backup exists yet:
+    /// empty history, saving on, first save creates both.
+    Fresh,
+    /// A history was read, from the primary or (marked in
+    /// the report) recovered from the last-good backup.
+    /// Saving stays on; the next save rewrites both files.
+    Loaded(LoadReport),
+    /// Something exists at the primary or backup path but
+    /// neither could be read. The files must be left
+    /// untouched and saving disabled for the session, or
+    /// the first mutation would overwrite the only copies
+    /// (including a corrupt backup whose primary is gone).
+    /// Carries the primary's error, contents-free.
+    Unreadable(String),
+}
+
+impl SessionLoad {
+    /// Whether this session may save back to the store.
+    pub fn saving_enabled(&self) -> bool {
+        !matches!(self, SessionLoad::Unreadable(_))
+    }
+}
+
+/// Load a store for a new session, classifying the outcome
+/// as [`SessionLoad`]. This is the loader both the GUI and
+/// the agent host use; calling
+/// [`load_history_with_report`] only when the primary
+/// exists would skip backup recovery for a missing primary
+/// and then let the first save clobber the backup.
+pub fn load_history_for_session(path: &Path) -> SessionLoad {
+    match load_history_with_report(path) {
+        Ok(report) => SessionLoad::Loaded(report),
+        Err(e) => {
+            // Fresh only when both files are provably
+            // absent. Any other metadata outcome (present,
+            // or an error that is not NotFound, e.g. a
+            // permission failure) means something may be
+            // there that we could not read: refuse to save
+            // over it.
+            let absent = |p: &Path| {
+                matches!(
+                    std::fs::symlink_metadata(p),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            };
+            if absent(path) && absent(&backup_path(path)) {
+                SessionLoad::Fresh
+            } else {
+                SessionLoad::Unreadable(e)
+            }
+        }
     }
 }
 
@@ -845,6 +916,108 @@ mod tests {
         let report = load_history_with_report(&path).unwrap();
         assert!(report.recovered_from_backup);
         assert!(report.history.entries.is_empty(), "clear emptied both");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn save_refuses_store_over_load_limit_and_writes_nothing() {
+        let path = temp_store("oversized-save");
+        std::fs::write(&path, "previous loadable store\n").unwrap();
+        // Pinned entries are exempt from model caps, so
+        // enough large pins serialise past MAX_STORE_BYTES;
+        // writing that would produce a store the loader
+        // refuses (and clobber the backup with it too).
+        let mut h = History::default();
+        let chunk = "x".repeat(crate::model::MAX_ENTRY_BYTES - 16);
+        for i in 0..260u64 {
+            h.insert_entry(Entry {
+                id: i + 1,
+                text: format!("{i:04}{chunk}"),
+                kind: crate::model::EntryKind::Text,
+                pinned: true,
+                created_unix: i as i64,
+                source: Source::Manual,
+                sensitive: false,
+                copy_count: 0,
+            });
+        }
+        let (text, _) = serialize_history(&h);
+        assert!(text.len() as u64 > MAX_STORE_BYTES);
+        let err = save_history(&h, &path).unwrap_err();
+        assert!(err.contains("nothing was written"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous loadable store\n",
+            "previous store untouched"
+        );
+        assert!(!backup_path(&path).exists(), "backup not clobbered");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn session_load_classifies_fresh_loaded_recovered_and_unreadable() {
+        let path = temp_store("session-load");
+
+        // Neither file exists: fresh, saving on.
+        let load = load_history_for_session(&path);
+        assert!(matches!(load, SessionLoad::Fresh), "{load:?}");
+        assert!(load.saving_enabled());
+
+        // Normal store: loaded from the primary.
+        let mut h = History::default();
+        h.add("session note", Source::Manual, 100);
+        save_history(&h, &path).unwrap();
+        match load_history_for_session(&path) {
+            SessionLoad::Loaded(report) => {
+                assert!(!report.recovered_from_backup);
+                assert_eq!(report.history.entries.len(), 1);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+
+        // Missing primary, good backup: recovered, saving on.
+        // (The agent host used to skip this case entirely
+        // and start empty with saving on.)
+        std::fs::remove_file(&path).unwrap();
+        let load = load_history_for_session(&path);
+        assert!(load.saving_enabled());
+        match load {
+            SessionLoad::Loaded(report) => {
+                assert!(report.recovered_from_backup);
+                assert_eq!(report.history.entries[0].text, "session note");
+            }
+            other => panic!("expected recovered Loaded, got {other:?}"),
+        }
+
+        // Missing primary, corrupt backup: unreadable,
+        // saving off, backup left untouched. Treating this
+        // as fresh would let the first save overwrite the
+        // only remaining copy.
+        std::fs::write(backup_path(&path), "backup junk\n").unwrap();
+        let load = load_history_for_session(&path);
+        assert!(!load.saving_enabled());
+        match load {
+            SessionLoad::Unreadable(e) => assert!(!e.is_empty()),
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            "backup junk\n"
+        );
+
+        // Corrupt primary, no backup: unreadable, saving off.
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        std::fs::write(&path, "primary junk\n").unwrap();
+        let load = load_history_for_session(&path);
+        assert!(matches!(load, SessionLoad::Unreadable(_)), "{load:?}");
+        assert!(!load.saving_enabled());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "primary junk\n");
+
+        // Both corrupt: unreadable, saving off.
+        std::fs::write(backup_path(&path), "backup junk\n").unwrap();
+        assert!(matches!(
+            load_history_for_session(&path),
+            SessionLoad::Unreadable(_)
+        ));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

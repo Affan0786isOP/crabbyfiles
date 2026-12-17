@@ -49,8 +49,8 @@ use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
     outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
-    rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
-    Store, View,
+    restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
+    Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -993,6 +993,34 @@ impl App {
                     self.panel = Some(Panel::Links);
                 }
             }
+            Some("restore-links") => {
+                // Real restore on the demo store: snapshot the
+                // groceries note, rename it (the Welcome link
+                // follows), then restore the snapshot through the
+                // History panel action — the title and the inbound
+                // link come back, and the status report is genuine.
+                let groceries = self
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.title == "Weekend groceries (demo)")
+                    .map(|n| n.id);
+                if let Some(id) = groceries {
+                    let now = now_unix();
+                    if let Some(rev) = self.store.snapshot_labeled(id, "Before rename", now) {
+                        let _ = rename_note(&mut self.store, id, "Weekend market list (demo)", now);
+                        self.selected = Some(id);
+                        self.buf_note = None;
+                        self.sync_buffers();
+                        self.panel = Some(Panel::History);
+                        self.panel_action(&format!("rev-restore:{rev}"));
+                        self.selected = Some(id);
+                        self.buf_note = None;
+                        self.sync_buffers();
+                        self.panel = Some(Panel::History);
+                    }
+                }
+            }
             Some("library") => {
                 self.panel = Some(Panel::Library);
                 self.status = "Library totals, attachment audit and markdown export.".into();
@@ -1072,6 +1100,38 @@ impl App {
                 self.selected = None;
                 self.sync_buffers();
                 self.status = "No notes match that search. Clear it to see every note.".into();
+            }
+            Some("tag-view") => {
+                // The sidebar tag slice (distinct from the "+ Tag"
+                // input state): every live demo note carries #demo,
+                // archived/trashed ones stay out.
+                self.view = View::Tag("demo".into());
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.status = "#demo tag: every live note carrying that tag.".into();
+            }
+            Some("unfiled") => {
+                // Real unfiled note on the demo store (the seeded
+                // unfiled note is trashed, so Unfiled starts empty):
+                // quick capture with no notebook and no tags.
+                let id = self.store.create_note(
+                    "Quick capture (demo)",
+                    "# Quick capture\n\nJotted down before filing:\n\n- [ ] File this under a notebook\n- [x] Captured without choosing one first\n",
+                    None,
+                    now_unix(),
+                );
+                self.view = View::Unfiled;
+                self.query.clear();
+                self.selected = Some(id);
+                self.after_change("Unfiled: notes not in any notebook yet.");
+                self.selected = Some(id);
+                self.sync_buffers();
+            }
+            Some("new-note") => {
+                // The real "+ Note" action: an Untitled note with
+                // the title field focused for typing.
+                self.new_note();
             }
             _ => {}
         }
@@ -1184,11 +1244,26 @@ impl App {
                         if let (Ok(rev_id), Some(note_id)) = (n.parse::<Id>(), self.selected) {
                             match action {
                                 "restore" => {
-                                    if self.store.restore_revision(note_id, rev_id, now) {
+                                    // Shared with the agent facade: a
+                                    // restored title rewrites inbound
+                                    // [[wiki links]] and the status
+                                    // line reports what happened.
+                                    if let Some(report) = restore_revision_rewriting_links(
+                                        &mut self.store,
+                                        note_id,
+                                        rev_id,
+                                        now,
+                                    ) {
+                                        // The restore already handled
+                                        // the title change; reset the
+                                        // rename baseline so the buffer
+                                        // sync does not re-run the
+                                        // rename rewrite or clobber the
+                                        // restore report.
+                                        self.title_baseline =
+                                            Some((note_id, report.links.new_title.clone()));
                                         self.buf_note = None;
-                                        self.after_change(
-                                            "Revision restored (pre-restore state snapshotted).",
-                                        );
+                                        self.after_change(report.summary());
                                         self.selected = Some(note_id);
                                         self.buf_note = None;
                                         self.sync_buffers();
@@ -3882,8 +3957,9 @@ markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
-Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|
-library|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
+Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
+library|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
+tag-view|unfiled|new-note
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
@@ -4312,6 +4388,78 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn history_panel_restore_rewrites_inbound_links() {
+        let mut app = demo_app();
+        let groceries = app
+            .store
+            .notes
+            .iter()
+            .find(|n| n.title == "Weekend groceries (demo)")
+            .map(|n| n.id)
+            .unwrap();
+        // Snapshot under the original title, then rename through
+        // the title-edit path so the Welcome link follows.
+        let rev = app
+            .store
+            .snapshot_labeled(groceries, "Before rename", now_unix())
+            .unwrap();
+        app.selected = Some(groceries);
+        app.sync_buffers();
+        app.focus = Focus::Title;
+        app.title_buf.reset("Weekend market list (demo)", false);
+        app.commit_buffers();
+        app.confirm_field();
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+
+        // Restoring the snapshot from the History panel brings
+        // the title back and rewrites the inbound link with it,
+        // reported in the status line (not clobbered by the
+        // rename-finish path during buffer sync).
+        app.panel_action("panel:history");
+        app.panel_action(&format!("rev-restore:{rev}"));
+        assert_eq!(
+            app.store.note(groceries).unwrap().title,
+            "Weekend groceries (demo)"
+        );
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        assert!(!app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+        assert!(
+            app.status
+                .contains("updated 1 link in 1 note to the restored title"),
+            "status: {}",
+            app.status
+        );
+        assert_eq!(app.title_buf.text(), "Weekend groceries (demo)");
+        // A later autosave tick does not re-run a rename rewrite
+        // or clobber the restore report.
+        app.autosave_tick();
+        assert!(
+            app.status
+                .contains("updated 1 link in 1 note to the restored title"),
+            "status: {}",
+            app.status
+        );
+        // The pre-restore (renamed) state is in History to undo.
+        assert!(app
+            .store
+            .revisions_for(groceries)
+            .iter()
+            .any(|r| r.title == "Weekend market list (demo)"));
+    }
+
+    #[test]
     fn links_panel_goto_and_search_snippets() {
         let mut app = demo_app();
         app.panel_action("panel:links");
@@ -4620,13 +4768,60 @@ mod gui_wiring_tests {
             "Welcome to Crabby Notes (demo)"
         );
 
+        // Tag view: the #demo slice holds the four live demo
+        // notes; the archived and trashed #demo notes stay out.
+        let mut app = demo_app();
+        app.apply_render_state(Some("tag-view"));
+        assert_eq!(app.view, View::Tag("demo".into()));
+        assert!(app.query.is_empty());
+        assert_eq!(app.visible_ids().len(), 4);
+        assert!(app.visible_ids().iter().all(|id| app
+            .store
+            .note(*id)
+            .unwrap()
+            .tags
+            .contains(&"demo".to_string())));
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Welcome to Crabby Notes (demo)"
+        );
+
+        // Unfiled: a real quick-capture note with no notebook is
+        // the only live unfiled note (the seeded one is trashed).
+        let mut app = demo_app();
+        assert_eq!(app.store.count(&View::Unfiled), 0);
+        app.apply_render_state(Some("unfiled"));
+        assert_eq!(app.view, View::Unfiled);
+        assert_eq!(app.visible_ids().len(), 1);
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert_eq!(selected.title, "Quick capture (demo)");
+        assert_eq!(selected.notebook_id, None);
+        assert!(selected.tags.is_empty());
+
+        // New note: the real "+ Note" action leaves an Untitled
+        // note selected with the title field focused.
+        let mut app = demo_app();
+        let notes_before = app.store.notes.len();
+        app.apply_render_state(Some("new-note"));
+        assert_eq!(app.store.notes.len(), notes_before + 1);
+        assert_eq!(app.focus, Focus::Title);
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Untitled note"
+        );
+        assert!(app.status.contains("New note created"));
+
         // Unknown / absent states change nothing.
         let mut app = demo_app();
         let before = app.selected;
+        let status_before = app.status.clone();
+        let notes_before = app.store.notes.len();
         app.apply_render_state(Some("bogus"));
         app.apply_render_state(None);
         assert_eq!(app.view, View::All);
         assert!(app.query.is_empty());
         assert_eq!(app.selected, before);
+        assert_eq!(app.status, status_before);
+        assert_eq!(app.store.notes.len(), notes_before);
     }
 }

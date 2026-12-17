@@ -33,7 +33,15 @@
 //! synthetic (no bold-face lookup), and glyphs come from the
 //! single chosen face (no per-glyph fallback, so composing a
 //! script the face lacks shows its missing-glyph boxes until
-//! a covering family is picked).
+//! a covering family is picked). Pasted text is normalised
+//! on the way in (CRLF/CR/line-separators become one line
+//! break, tabs become four spaces — there are no tab stops —
+//! and bidi/format controls are dropped, while ZWJ/ZWNJ,
+//! which real scripts and emoji need, are kept). Backspace
+//! deletes a whole grapheme cluster for the common cases
+//! (combining marks, variation selectors, skin tones,
+//! keycaps, flags, ZWJ sequences, Indic conjuncts, Hangul
+//! jamo); it is a documented subset, not full UAX #29.
 
 use crabby_text::Font;
 
@@ -64,15 +72,239 @@ fn snap_boundary(s: &str, pos: usize) -> usize {
     pos
 }
 
+/// Bidi/format controls that must never reach the entry or
+/// a project file: they reorder or hide text invisibly
+/// (trojan-source style) and no paint text needs them.
+/// ZWJ (U+200D) and ZWNJ (U+200C) are deliberately kept —
+/// Persian/Arabic shaping and emoji sequences need them.
+fn is_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 /// Drop control characters (including line breaks: a
 /// composition is one inline run at the entry caret) from
 /// IME-supplied text. Backends should not send them, but a
 /// stray control must not corrupt the entry or the project.
 fn sanitize_ime_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_format_control(*c))
         .take(max_chars)
         .collect()
+}
+
+/// Normalise committed/pasted text for the entry: CRLF, CR
+/// and the Unicode line/paragraph separators each become a
+/// single `\n` (a pasted Windows file must not gain blank
+/// lines), tabs become four spaces (the entry has no tab
+/// stops, and dropping them would eat indentation), other
+/// control and bidi/format characters are dropped. At most
+/// `max_chars` characters are produced, and scanning stops
+/// there, so a huge paste cannot make the entry churn.
+fn normalize_entry_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut chars = raw.chars().peekable();
+    while count < max_chars {
+        let Some(c) = chars.next() else { break };
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+                count += 1;
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                out.push('\n');
+                count += 1;
+            }
+            '\t' => {
+                let spaces = 4.min(max_chars - count);
+                out.extend(std::iter::repeat_n(' ', spaces));
+                count += spaces;
+            }
+            c if c.is_control() || is_format_control(c) => {}
+            c => {
+                out.push(c);
+                count += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Combining/extend characters that belong to the grapheme
+/// cluster before them: major combining blocks, Indic vowel
+/// signs and viramas, variation selectors, emoji skin-tone
+/// modifiers, the keycap mark and tag characters. A subset
+/// of UAX #29 Extend/SpacingMark, covering the clusters a
+/// paint entry realistically holds.
+fn is_grapheme_extend(c: char) -> bool {
+    // Sorted, non-overlapping ranges (see doc comment above).
+    #[rustfmt::skip]
+    const RANGES: &[(u32, u32)] = &[
+        (0x0300, 0x036f), (0x0483, 0x0489), (0x0591, 0x05bd), (0x05bf, 0x05bf),
+        (0x05c1, 0x05c2), (0x05c4, 0x05c7), (0x0610, 0x061a), (0x064b, 0x065f),
+        (0x0670, 0x0670), (0x06d6, 0x06dc), (0x06df, 0x06e4), (0x06e7, 0x06e8),
+        (0x06ea, 0x06ed), (0x0711, 0x0711), (0x0730, 0x074a), (0x07a6, 0x07b0),
+        (0x07eb, 0x07f3), (0x0816, 0x0819), (0x081b, 0x0823), (0x0825, 0x0827),
+        (0x0829, 0x082d), (0x0859, 0x085b), (0x08e3, 0x0902), (0x0903, 0x0903),
+        (0x093a, 0x093c), (0x093e, 0x094f), (0x0951, 0x0957), (0x0962, 0x0963),
+        (0x0981, 0x0983), (0x09bc, 0x09bc), (0x09be, 0x09c4), (0x09c7, 0x09c8),
+        (0x09cb, 0x09cd), (0x09d7, 0x09d7), (0x09e2, 0x09e3), (0x0a01, 0x0a03),
+        (0x0a3c, 0x0a3c), (0x0a3e, 0x0a42), (0x0a47, 0x0a48), (0x0a4b, 0x0a4d),
+        (0x0a51, 0x0a51), (0x0a70, 0x0a71), (0x0a75, 0x0a75), (0x0a81, 0x0a83),
+        (0x0abc, 0x0abc), (0x0abe, 0x0ac5), (0x0ac7, 0x0ac9), (0x0acb, 0x0acd),
+        (0x0ae2, 0x0ae3), (0x0b01, 0x0b03), (0x0b3c, 0x0b3c), (0x0b3e, 0x0b44),
+        (0x0b47, 0x0b48), (0x0b4b, 0x0b4d), (0x0b56, 0x0b57), (0x0b62, 0x0b63),
+        (0x0b82, 0x0b82), (0x0bbe, 0x0bc2), (0x0bc6, 0x0bc8), (0x0bca, 0x0bcd),
+        (0x0bd7, 0x0bd7), (0x0c00, 0x0c04), (0x0c3e, 0x0c44), (0x0c46, 0x0c48),
+        (0x0c4a, 0x0c4d), (0x0c55, 0x0c56), (0x0c62, 0x0c63), (0x0c81, 0x0c83),
+        (0x0cbc, 0x0cbc), (0x0cbe, 0x0cc4), (0x0cc6, 0x0cc8), (0x0cca, 0x0ccd),
+        (0x0cd5, 0x0cd6), (0x0ce2, 0x0ce3), (0x0d00, 0x0d03), (0x0d3b, 0x0d3c),
+        (0x0d3e, 0x0d44), (0x0d46, 0x0d48), (0x0d4a, 0x0d4d), (0x0d57, 0x0d57),
+        (0x0d62, 0x0d63), (0x0d81, 0x0d83), (0x0dca, 0x0dca), (0x0dcf, 0x0dd4),
+        (0x0dd6, 0x0dd6), (0x0dd8, 0x0ddf), (0x0df2, 0x0df3), (0x0e31, 0x0e31),
+        (0x0e34, 0x0e3a), (0x0e47, 0x0e4e), (0x0eb1, 0x0eb1), (0x0eb4, 0x0eb9),
+        (0x0ebb, 0x0ebc), (0x0ec8, 0x0ecd), (0x0f18, 0x0f19), (0x0f35, 0x0f35),
+        (0x0f37, 0x0f37), (0x0f39, 0x0f39), (0x0f3e, 0x0f3f), (0x0f71, 0x0f84),
+        (0x0f86, 0x0f87), (0x0f8d, 0x0f97), (0x0f99, 0x0fbc), (0x0fc6, 0x0fc6),
+        (0x102d, 0x1030), (0x1032, 0x1037), (0x1039, 0x103a), (0x103d, 0x103e),
+        (0x1058, 0x1059), (0x105e, 0x1060), (0x1071, 0x1074), (0x1082, 0x1082),
+        (0x1085, 0x1086), (0x108d, 0x108d), (0x109d, 0x109d), (0x1160, 0x11ff),
+        (0x135d, 0x135f), (0x1712, 0x1714), (0x1732, 0x1734), (0x1752, 0x1753),
+        (0x1772, 0x1773), (0x17b4, 0x17b5), (0x17b7, 0x17bd), (0x17c6, 0x17c6),
+        (0x17c9, 0x17d3), (0x17dd, 0x17dd), (0x180b, 0x180e), (0x18a9, 0x18a9),
+        (0x1920, 0x1922), (0x1927, 0x1928), (0x1932, 0x1932), (0x1939, 0x193b),
+        (0x1a17, 0x1a18), (0x1a1b, 0x1a1b), (0x1a56, 0x1a56), (0x1a58, 0x1a5e),
+        (0x1a60, 0x1a60), (0x1a62, 0x1a62), (0x1a65, 0x1a6c), (0x1a73, 0x1a7c),
+        (0x1a7f, 0x1a7f), (0x1ab0, 0x1abe), (0x1b00, 0x1b03), (0x1b34, 0x1b34),
+        (0x1b36, 0x1b3a), (0x1b3c, 0x1b3c), (0x1b42, 0x1b42), (0x1b6b, 0x1b73),
+        (0x1b80, 0x1b81), (0x1ba2, 0x1ba5), (0x1ba8, 0x1ba9), (0x1bab, 0x1bab),
+        (0x1be6, 0x1be6), (0x1be8, 0x1be9), (0x1bed, 0x1bed), (0x1bef, 0x1bf1),
+        (0x1c2c, 0x1c33), (0x1c36, 0x1c37), (0x1cd0, 0x1cd2), (0x1cd4, 0x1ce0),
+        (0x1ce2, 0x1ce8), (0x1ced, 0x1ced), (0x1cf4, 0x1cf4), (0x1cf8, 0x1cf9),
+        (0x1dc0, 0x1df5), (0x1dfc, 0x1dff), (0x200c, 0x200c), (0x20d0, 0x20f0),
+        (0x2cef, 0x2cf1), (0x2d7f, 0x2d7f), (0x2de0, 0x2dff), (0x302a, 0x302d),
+        (0x3099, 0x309a), (0xa66f, 0xa672), (0xa674, 0xa67d), (0xa69e, 0xa69f),
+        (0xa6f0, 0xa6f1), (0xa802, 0xa802), (0xa806, 0xa806), (0xa80b, 0xa80b),
+        (0xa825, 0xa826), (0xa8c4, 0xa8c4), (0xa8e0, 0xa8f1), (0xa926, 0xa92d),
+        (0xa947, 0xa951), (0xa980, 0xa982), (0xa9b3, 0xa9b3), (0xa9b6, 0xa9b9),
+        (0xa9bc, 0xa9bc), (0xa9e5, 0xa9e5), (0xaa29, 0xaa2e), (0xaa31, 0xaa32),
+        (0xaa35, 0xaa36), (0xaa43, 0xaa43), (0xaa4c, 0xaa4c), (0xaa7c, 0xaa7c),
+        (0xaab0, 0xaab0), (0xaab2, 0xaab4), (0xaab7, 0xaab8), (0xaabe, 0xaabf),
+        (0xaac1, 0xaac1), (0xaaec, 0xaaed), (0xaaf6, 0xaaf6), (0xabe5, 0xabe5),
+        (0xabe8, 0xabe8), (0xabed, 0xabed), (0xfb1e, 0xfb1e), (0xfe00, 0xfe0f),
+        (0xfe20, 0xfe2f), (0x101fd, 0x101fd), (0x102e0, 0x102e0), (0x10376, 0x1037a),
+        (0x10a01, 0x10a03), (0x10a05, 0x10a06), (0x10a0c, 0x10a0f), (0x10a38, 0x10a3a),
+        (0x10a3f, 0x10a3f), (0x10ae5, 0x10ae6), (0x11001, 0x11001), (0x11038, 0x11046),
+        (0x11070, 0x11070), (0x11073, 0x11073), (0x1107f, 0x11081), (0x110b3, 0x110b6),
+        (0x110b9, 0x110ba), (0x11100, 0x11102), (0x11127, 0x1112b), (0x1112d, 0x11134),
+        (0x11173, 0x11173), (0x11180, 0x11181), (0x111b6, 0x111be), (0x111ca, 0x111cc),
+        (0x1122f, 0x11231), (0x11234, 0x11234), (0x112df, 0x112df), (0x112e3, 0x112ea),
+        (0x11300, 0x11301), (0x1133c, 0x1133c), (0x11340, 0x11340), (0x11366, 0x1136c),
+        (0x11370, 0x11374), (0x11438, 0x1143f), (0x11442, 0x11444), (0x11446, 0x11446),
+        (0x114b3, 0x114b8), (0x114ba, 0x114ba), (0x114bf, 0x114c0), (0x114c2, 0x114c3),
+        (0x115b2, 0x115b5), (0x115bc, 0x115bd), (0x115bf, 0x115c0), (0x115dc, 0x115dd),
+        (0x11633, 0x1163a), (0x1163d, 0x1163d), (0x1163f, 0x11640), (0x116ab, 0x116ab),
+        (0x116ad, 0x116ad), (0x116b0, 0x116b5), (0x116b7, 0x116b7), (0x1171d, 0x1171f),
+        (0x11722, 0x11725), (0x11727, 0x1172b), (0x11c30, 0x11c36), (0x11c38, 0x11c3d),
+        (0x11c3f, 0x11c3f), (0x11c92, 0x11ca7), (0x11caa, 0x11cb0), (0x11cb2, 0x11cb3),
+        (0x11cb5, 0x11cb6), (0x16af0, 0x16af4), (0x16b30, 0x16b36), (0x16f8f, 0x16f92),
+        (0x1bc9d, 0x1bc9e), (0x1d167, 0x1d169), (0x1d173, 0x1d182), (0x1d185, 0x1d18b),
+        (0x1d1aa, 0x1d1ad), (0x1d242, 0x1d244), (0x1da00, 0x1da36), (0x1da3b, 0x1da6c),
+        (0x1da75, 0x1da75), (0x1da84, 0x1da84), (0x1da9b, 0x1da9f), (0x1daa1, 0x1daaf),
+        (0x1e8d0, 0x1e8d6), (0x1f3fb, 0x1f3ff), (0xe0020, 0xe007f), (0xe0100, 0xe01ef),
+    ];
+    let cp = c as u32;
+    let idx = RANGES.partition_point(|&(_, hi)| hi < cp);
+    idx < RANGES.len() && RANGES[idx].0 <= cp
+}
+
+/// Indic virama/linker signs: a consonant after one joins
+/// the cluster before it (conjuncts like क्ष).
+fn is_virama(c: char) -> bool {
+    matches!(
+        c,
+        '\u{094d}'
+            | '\u{09cd}'
+            | '\u{0a4d}'
+            | '\u{0acd}'
+            | '\u{0b4d}'
+            | '\u{0bcd}'
+            | '\u{0c4d}'
+            | '\u{0ccd}'
+            | '\u{0d4d}'
+            | '\u{0dca}'
+            | '\u{17d1}'
+            | '\u{17d3}'
+            | '\u{1b45}'
+            | '\u{a98b}'
+            | '\u{a9c0}'
+            | '\u{aaf6}'
+            | '\u{eb48}'
+            | '\u{eb49}'
+            | '\u{11046}'
+            | '\u{110b9}'
+            | '\u{11133}'
+            | '\u{111c0}'
+            | '\u{11241}'
+            | '\u{11722}'
+            | '\u{11c3f}'
+    )
+}
+
+/// Byte offset where the last grapheme cluster of `s`
+/// starts (see module docs for the covered subset).
+/// `s.len()` for an empty string.
+fn last_grapheme_start(s: &str) -> usize {
+    if s.ends_with("\r\n") {
+        return s.len() - 2;
+    }
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    if chars.is_empty() {
+        return s.len();
+    }
+    let mut i = chars.len() - 1;
+    let is_ri = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+    while i > 0 {
+        let prev = chars[i - 1].1;
+        let cur = chars[i].1;
+        let join = is_grapheme_extend(cur)
+            || cur == '\u{200d}'
+            || prev == '\u{200d}'
+            || is_virama(prev)
+            // Hangul jamo: L + V/LV, V/LV + T.
+            || (('\u{1100}'..='\u{115f}').contains(&prev)
+                && ('\u{1160}'..='\u{11ff}').contains(&cur))
+            || (('\u{1160}'..='\u{11a7}').contains(&prev)
+                && ('\u{11a8}'..='\u{11ff}').contains(&cur))
+            // Regional indicators pair up into flags: join
+            // when the RI run ending here is even-length.
+            || (is_ri(prev)
+                && is_ri(cur)
+                && chars[..=i]
+                    .iter()
+                    .rev()
+                    .take_while(|(_, c)| is_ri(*c))
+                    .count()
+                    % 2
+                    == 0);
+        if !join {
+            break;
+        }
+        i -= 1;
+    }
+    chars[i].0
 }
 
 /// One in-progress IME composition (preedit / marked text):
@@ -91,8 +323,9 @@ pub struct CompositionState {
 impl CompositionState {
     /// Sanitizing constructor: control characters dropped,
     /// text capped at `max_chars`, cursor/selection clamped
-    /// onto char boundaries (a reversed or empty selection
-    /// becomes `None`).
+    /// onto char boundaries (a reversed selection is
+    /// normalised to start..end — backends report the clause
+    /// in either order — and an empty one becomes `None`).
     pub fn new(
         raw: &str,
         cursor: usize,
@@ -103,6 +336,7 @@ impl CompositionState {
         let cursor = snap_boundary(&text, cursor);
         let selection = selection.and_then(|(a, b)| {
             let (a, b) = (snap_boundary(&text, a), snap_boundary(&text, b));
+            let (a, b) = (a.min(b), a.max(b));
             (b > a).then_some((a, b))
         });
         Self {
@@ -141,7 +375,11 @@ pub const CANDIDATE_MAX_CHARS: usize = 64;
 impl CandidateList {
     /// Sanitizing constructor: control characters dropped,
     /// empty/overlong items trimmed to the caps, indices
-    /// clamped into range.
+    /// clamped into range. The page always contains the
+    /// selection, so the highlighted candidate can never be
+    /// off-page (a stale `page_start` from before the
+    /// selection moved would otherwise hide it); a backend
+    /// window that already contains it is kept as supplied.
     pub fn new(items: Vec<String>, selected: usize, page_start: usize, page_size: usize) -> Self {
         let items: Vec<String> = items
             .iter()
@@ -150,7 +388,16 @@ impl CandidateList {
             .take(CANDIDATE_MAX_ITEMS)
             .collect();
         let selected = selected.min(items.len().saturating_sub(1));
-        let page_start = page_start.min(items.len().saturating_sub(1));
+        let page_start = if page_size == 0 || items.is_empty() {
+            0
+        } else {
+            let start = page_start.min(items.len() - 1);
+            if (start..start + page_size).contains(&selected) {
+                start
+            } else {
+                selected / page_size * page_size
+            }
+        };
         Self {
             items,
             selected,
@@ -220,27 +467,16 @@ impl TextEntry {
         }
     }
 
-    /// Insert committed text (platform `Text` events). Control
-    /// characters are dropped; `\n`/`\r` become line breaks.
+    /// Insert committed text (platform `Text` events),
+    /// normalised by [`normalize_entry_text`]: CRLF/CR and
+    /// Unicode line separators become one line break, tabs
+    /// become four spaces, control/bidi characters drop.
     /// Returns how many characters were inserted.
     pub fn insert(&mut self, s: &str) -> usize {
-        let mut added = 0;
-        for c in s.chars() {
-            if self.text.chars().count() >= TEXT_MAX_CHARS {
-                break;
-            }
-            match c {
-                '\n' | '\r' => {
-                    self.text.push('\n');
-                    added += 1;
-                }
-                c if c.is_control() => {}
-                c => {
-                    self.text.push(c);
-                    added += 1;
-                }
-            }
-        }
+        let room = TEXT_MAX_CHARS.saturating_sub(self.text.chars().count());
+        let normalized = normalize_entry_text(s, room);
+        let added = normalized.chars().count();
+        self.text.push_str(&normalized);
         added
     }
 
@@ -248,15 +484,19 @@ impl TextEntry {
         self.insert("\n");
     }
 
-    /// Delete the last character (a line break counts as one).
-    /// A no-op while composing: the IME owns Backspace then
-    /// (it edits the preedit), and deleting committed text
-    /// under it would desync the composition.
+    /// Delete the last grapheme cluster (a line break counts
+    /// as one; a flag, ZWJ emoji sequence or base+combining
+    /// marks go together rather than leaving a dangling
+    /// half). A no-op while composing: the IME owns
+    /// Backspace then (it edits the preedit), and deleting
+    /// committed text under it would desync the composition.
     pub fn backspace(&mut self) -> bool {
-        if self.is_composing() {
+        if self.is_composing() || self.text.is_empty() {
             return false;
         }
-        self.text.pop().is_some()
+        let start = last_grapheme_start(&self.text);
+        self.text.truncate(start);
+        true
     }
 
     /// True while an IME composition is in progress.
@@ -366,28 +606,53 @@ impl TextEntry {
         self.text.split('\n').count()
     }
 
-    /// Line height in canvas pixels.
+    /// Line height in canvas pixels, from the same effective
+    /// size the rasterizer uses, so a hand-built entry with
+    /// an out-of-range or non-finite size still measures and
+    /// paints consistently instead of spacing lines by NaN.
     pub fn line_height(&self) -> f32 {
-        self.size * 1.25
+        effective_size(self.size) * 1.25
     }
 }
 
+/// The size glyphs are actually rasterized at: the GUI range
+/// is 12..=96, but scaled/re-opened objects may legitimately
+/// sit outside it, so the rasterizer allows 4..=512 and
+/// falls back to 32 for a non-finite size. Measure, line
+/// height and rasterize all go through here so they agree.
+fn effective_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(4.0, 512.0)
+    } else {
+        32.0
+    }
+}
+
+/// Cap on a measured box dimension, matching the project
+/// file's text-geometry limit, so a measured object always
+/// reloads from its own project.
+const MAX_MEASURED_DIM: f32 = 1_000_000.0;
+
 /// Measured box `(width, height)` of an entry in canvas pixels:
 /// widest line by glyph advances (plus the bold offset), and
-/// one line height per line.
+/// one line height per line. Always finite and within the
+/// project geometry cap, even for a hand-built entry or a
+/// font whose advances come back non-finite.
 pub fn measure_entry(font: &Font, entry: &TextEntry) -> (f32, f32) {
-    let bold_dx = if entry.bold {
-        bold_offset(entry.size)
-    } else {
-        0.0
-    };
+    let size = effective_size(entry.size);
+    let bold_dx = if entry.bold { bold_offset(size) } else { 0.0 };
     let width = entry
         .text
         .split('\n')
-        .map(|line| font.measure(line, entry.size))
+        .map(|line| font.measure(line, size))
+        .filter(|w| w.is_finite())
         .fold(0.0f32, f32::max)
         + bold_dx;
-    (width, entry.line_count() as f32 * entry.line_height())
+    let height = entry.line_count() as f32 * entry.line_height();
+    (
+        width.clamp(0.0, MAX_MEASURED_DIM),
+        height.clamp(0.0, MAX_MEASURED_DIM),
+    )
 }
 
 /// Horizontal offset of the synthetic-bold second strike.
@@ -396,16 +661,28 @@ fn bold_offset(size: f32) -> f32 {
 }
 
 /// Rasterize an entry into a canvas, blending glyph coverage
-/// in the entry colour. Returns the number of canvas pixels
-/// touched (coverage > 0, in bounds). A blank entry touches
-/// nothing. Text running off the canvas edge is clipped.
+/// in the entry colour. Returns the number of distinct
+/// canvas pixels touched (coverage > 0, in bounds; the bold
+/// second strike does not double-count its overlap). A blank
+/// entry, a fully transparent colour, or a non-finite entry
+/// position touches nothing. Text running off the canvas
+/// edge is clipped — glyph bitmaps are intersected with the
+/// canvas before iterating, and lines/glyphs far outside it
+/// are skipped without rasterizing, so a hand-built entry
+/// at extreme coordinates cannot make this churn through
+/// billions of out-of-bounds pixels or paint at the origin
+/// through a saturating float cast.
 pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> usize {
-    if entry.is_blank() {
+    if entry.is_blank() || !entry.x.is_finite() || !entry.y.is_finite() {
         return 0;
     }
-    let size = entry.size.clamp(4.0, 512.0);
+    let size = effective_size(entry.size);
     let ascent = font.ascender() as f32 / font.units_per_em().max(1) as f32 * size;
-    let ascent = if ascent > 1.0 { ascent } else { size * 0.8 };
+    let ascent = if ascent.is_finite() && ascent > 1.0 {
+        ascent.min(size * 4.0)
+    } else {
+        size * 0.8
+    };
     let base_alpha = (entry.color >> 24) & 0xff;
     if base_alpha == 0 {
         return 0;
@@ -415,45 +692,69 @@ pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> u
     } else {
         &[0.0]
     };
-    let mut touched = 0usize;
+    // Glyph ink sits within roughly an em of the pen/baseline;
+    // anything further out than this margin cannot touch the
+    // canvas however the bearings fall.
+    let margin = size * 2.0 + 64.0;
+    let (cw, ch) = (canvas.width as f32, canvas.height as f32);
+    let mut touched: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     for (row, line) in entry.text.split('\n').enumerate() {
         let baseline = entry.y + ascent + row as f32 * entry.line_height();
+        if !baseline.is_finite() || baseline < -margin || baseline > ch + margin {
+            continue;
+        }
         let mut pen = entry.x;
         for ch in line.chars() {
+            // Advances are non-negative, so once the pen is
+            // past the right edge (plus bearing margin) the
+            // rest of the line is too.
+            if pen - margin > cw {
+                break;
+            }
             let gid = font.glyph_id(ch);
-            let bmp = font.rasterize(gid, size);
-            if !bmp.is_empty() {
-                for dx in strikes {
-                    let origin_x = (pen + *dx).round() as i32 + bmp.left;
-                    let origin_y = baseline.round() as i32 - bmp.top;
-                    for by in 0..bmp.height {
-                        for bx in 0..bmp.width {
-                            let coverage = bmp.at(bx, by) as u32;
-                            if coverage == 0 {
-                                continue;
+            if pen + margin >= 0.0 {
+                let bmp = font.rasterize(gid, size);
+                if !bmp.is_empty() {
+                    for dx in strikes {
+                        // i64 origins: a far-off pen saturates
+                        // the float cast instead of wrapping
+                        // back onto the canvas.
+                        let origin_x = (pen + *dx).round() as i64 + bmp.left as i64;
+                        let origin_y = baseline.round() as i64 - bmp.top as i64;
+                        let bx_lo = (-origin_x).clamp(0, bmp.width as i64);
+                        let bx_hi = (canvas.width as i64 - origin_x).clamp(0, bmp.width as i64);
+                        let by_lo = (-origin_y).clamp(0, bmp.height as i64);
+                        let by_hi = (canvas.height as i64 - origin_y).clamp(0, bmp.height as i64);
+                        for by in by_lo..by_hi {
+                            for bx in bx_lo..bx_hi {
+                                let coverage = bmp.at(bx as u32, by as u32) as u32;
+                                if coverage == 0 {
+                                    continue;
+                                }
+                                let a = coverage * base_alpha / 255;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let (px, py) = ((origin_x + bx) as i32, (origin_y + by) as i32);
+                                canvas.set(px, py, (entry.color & 0x00ff_ffff) | (a << 24));
+                                touched.insert((px, py));
                             }
-                            let a = coverage * base_alpha / 255;
-                            if a == 0 {
-                                continue;
-                            }
-                            let (px, py) = (origin_x + bx as i32, origin_y + by as i32);
-                            if px < 0
-                                || py < 0
-                                || px >= canvas.width as i32
-                                || py >= canvas.height as i32
-                            {
-                                continue;
-                            }
-                            canvas.set(px, py, (entry.color & 0x00ff_ffff) | (a << 24));
-                            touched += 1;
                         }
                     }
                 }
             }
-            pen += font.advance_px(gid, size);
+            let advance = font.advance_px(gid, size);
+            pen += if advance.is_finite() {
+                advance.max(0.0)
+            } else {
+                0.0
+            };
+            if !pen.is_finite() {
+                break;
+            }
         }
     }
-    touched
+    touched.len()
 }
 
 /// Render an entry into a retained [`TextObject`] for a
@@ -477,10 +778,19 @@ pub fn make_text_object(
     if !entry.x.is_finite() || !entry.y.is_finite() {
         return None;
     }
+    // Documents cap at 8192 per axis (Canvas::new clamps);
+    // a larger request would silently rasterize into a
+    // smaller canvas and misplace the raster, so refuse it
+    // instead of allocating a clamped 256 MiB stand-in.
+    if width > 8192 || height > 8192 {
+        return None;
+    }
     // Normalise to what the model/persistence guarantees:
-    // size in the GUI range, content within the entry cap,
-    // so a hand-built entry cannot create an object its own
-    // project file would refuse to load back.
+    // size in the GUI range, content normalised and within
+    // the entry cap, family within the project byte cap, so
+    // a hand-built entry cannot create an object its own
+    // project file would refuse to load back (or that would
+    // change content/family across a save/reload).
     let mut owned = entry.clone();
     // Preedit is display-only: it must never reach the
     // retained object, even if the entry is committed
@@ -488,8 +798,21 @@ pub fn make_text_object(
     owned.composition = None;
     owned.candidates = None;
     owned.size = clamp_text_size(owned.size);
-    if owned.text.chars().count() > TEXT_MAX_CHARS {
-        owned.text = owned.text.chars().take(TEXT_MAX_CHARS).collect();
+    owned.text = normalize_entry_text(&owned.text, TEXT_MAX_CHARS);
+    if owned.text.trim().is_empty() {
+        return None;
+    }
+    owned.family = owned
+        .family
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_control(*c))
+        .collect();
+    if owned.family.len() > 256 {
+        let mut end = 256;
+        while end > 0 && !owned.family.is_char_boundary(end) {
+            end -= 1;
+        }
+        owned.family.truncate(end);
     }
     let entry = &owned;
     let mut full = Canvas::new(width, height, 0x0000_0000);
@@ -531,9 +854,16 @@ pub fn make_text_object(
         color: entry.color,
         family: entry.family.clone(),
         // Hit bounds cover the measured box and any ink that
-        // overhangs it (italic-ish bearings, descenders).
-        width: mw.max((x1 as f32 + 1.0 - entry.x).max(0.0)),
-        height: mh.max((y1 as f32 + 1.0 - entry.y).max(0.0)),
+        // overhangs it (italic-ish bearings, descenders),
+        // capped at the project geometry limit so an entry
+        // far off-canvas whose ink just reaches in still
+        // reloads from its own project file.
+        width: mw
+            .max((x1 as f32 + 1.0 - entry.x).max(0.0))
+            .min(MAX_MEASURED_DIM),
+        height: mh
+            .max((y1 as f32 + 1.0 - entry.y).max(0.0))
+            .min(MAX_MEASURED_DIM),
         raster_origin_x: x0,
         raster_origin_y: y0,
         raster: Canvas::from_pixels(rw, rh, pixels)?,
@@ -548,16 +878,24 @@ pub fn make_text_object_ui_font(entry: &TextEntry, width: u32, height: u32) -> O
 }
 
 /// The editable entry for re-opening an object (double-click):
-/// every model field round-trips into the entry.
+/// every model field round-trips into the entry. A corrupt
+/// or hand-built object is sanitised on the way in (finite
+/// position, normalised/capped content, control-free family)
+/// so re-editing cannot poison the preview or re-store what
+/// the entry itself would never accept.
 pub fn entry_from_object(obj: &TextObject) -> TextEntry {
     TextEntry {
-        x: obj.x,
-        y: obj.y,
-        text: obj.text.clone(),
+        x: if obj.x.is_finite() { obj.x } else { 0.0 },
+        y: if obj.y.is_finite() { obj.y } else { 0.0 },
+        text: normalize_entry_text(&obj.text, TEXT_MAX_CHARS),
         size: clamp_text_size(obj.size),
         bold: obj.bold,
         color: obj.color,
-        family: obj.family.clone(),
+        family: obj
+            .family
+            .chars()
+            .filter(|c| !c.is_control() && !is_format_control(*c))
+            .collect(),
         composition: None,
         candidates: None,
     }
@@ -1048,11 +1386,11 @@ mod tests {
         let f = font();
         // Controls/newlines dropped, cursor and selection
         // snapped onto char boundaries, reversed selection
-        // discarded, cap honoured.
+        // normalised to start..end, cap honoured.
         let c = CompositionState::new("に\nほ\u{7}ん", 4, Some((9, 3)), 2);
         assert_eq!(c.text, "にほ");
         assert_eq!(c.cursor, 3, "cursor snapped to boundary");
-        assert_eq!(c.selection, None);
+        assert_eq!(c.selection, Some((3, 6)));
         // Committed + preedit share the entry cap.
         let mut e = TextEntry::new(20.0, 20.0, 40.0, false, INK);
         e.insert(&"x".repeat(TEXT_MAX_CHARS - 2));
@@ -1128,5 +1466,154 @@ mod tests {
         assert_eq!(e.delete_surrounding(10_000, 0), 6);
         assert_eq!(e.text, "");
         assert_eq!(e.delete_surrounding(5, 0), 0);
+    }
+
+    #[test]
+    fn insert_normalises_pasted_text() {
+        let mut e = TextEntry::new(0.0, 0.0, 32.0, false, INK);
+        // CRLF is one break, not two; CR and U+2028 likewise.
+        e.insert("a\r\nb\rc\u{2028}d\u{2029}e");
+        assert_eq!(e.text, "a\nb\nc\nd\ne");
+        assert_eq!(e.line_count(), 5);
+        // Tabs become spaces (indentation survives), bidi and
+        // format controls drop, ZWJ survives.
+        let mut e = TextEntry::new(0.0, 0.0, 32.0, false, INK);
+        e.insert("\tx\u{202e}y\u{feff}z\u{200d}w");
+        assert_eq!(e.text, "    xyz\u{200d}w");
+        // The cap counts normalised characters and a huge
+        // paste stops at it.
+        let mut e = TextEntry::new(0.0, 0.0, 32.0, false, INK);
+        assert_eq!(e.insert(&"\t".repeat(10_000)), TEXT_MAX_CHARS);
+        assert_eq!(e.text.chars().count(), TEXT_MAX_CHARS);
+    }
+
+    #[test]
+    fn backspace_deletes_whole_grapheme_clusters() {
+        let cases: &[(&str, &str)] = &[
+            ("cafe\u{301}", "caf"),       // combining accent
+            ("a\u{1f1fa}\u{1f1f8}", "a"), // one flag
+            ("\u{1f1fa}\u{1f1f8}\u{1f1e8}\u{1f1e6}", "\u{1f1fa}\u{1f1f8}"), // second flag only
+            ("x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "x"), // ZWJ family
+            ("x\u{1f44d}\u{1f3fd}", "x"), // skin tone
+            ("x1\u{fe0f}\u{20e3}", "x"),  // keycap
+            ("x\u{0915}\u{094d}\u{0937}", "x"), // Indic conjunct क्ष
+            ("x\u{1100}\u{1161}\u{11a8}", "x"), // Hangul jamo L+V+T
+            ("ab\r\n", "ab"),             // CRLF as one
+            ("ab\n", "ab"),
+            ("ab", "a"),
+        ];
+        for (before, after) in cases {
+            let mut e = TextEntry::new(0.0, 0.0, 32.0, false, INK);
+            e.text = before.to_string();
+            assert!(e.backspace(), "{before:?}");
+            assert_eq!(e.text, *after, "{before:?}");
+        }
+        let mut e = TextEntry::new(0.0, 0.0, 32.0, false, INK);
+        assert!(!e.backspace(), "empty entry");
+    }
+
+    #[test]
+    fn candidate_page_always_contains_selection() {
+        let items: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+        // Stale page_start hiding the selection: page moves.
+        let cands = CandidateList::new(items.clone(), 17, 0, 5);
+        assert_eq!(cands.page_start, 15);
+        assert!(cands.page().iter().any(|(_, _, sel)| *sel));
+        // A backend window already containing the selection
+        // is kept as supplied, aligned or not.
+        let cands = CandidateList::new(items.clone(), 3, 2, 5);
+        assert_eq!(cands.page_start, 2);
+        // No paging: everything on one page from 0.
+        let cands = CandidateList::new(items, 3, 2, 0);
+        assert_eq!(cands.page_start, 0);
+        assert_eq!(cands.page().len(), 20);
+    }
+
+    #[test]
+    fn hostile_geometry_never_paints_at_origin_or_hangs() {
+        let f = font();
+        // Non-finite position: nothing, canvas untouched.
+        for (x, y) in [
+            (f32::NAN, 20.0),
+            (20.0, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN),
+        ] {
+            let mut canvas = Canvas::new(160, 100, WHITE);
+            let mut e = entry("Crabby", 48.0, INK);
+            e.x = x;
+            e.y = y;
+            assert_eq!(rasterize_entry(&mut canvas, &f, &e), 0, "({x}, {y})");
+            assert!(canvas.pixels.iter().all(|p| *p == WHITE));
+        }
+        // Far off-canvas in every direction: clipped away.
+        for (x, y) in [
+            (1e9, 20.0),
+            (-1e9, 20.0),
+            (20.0, 1e9),
+            (20.0, -1e9),
+            (3e38, 3e38),
+        ] {
+            let mut canvas = Canvas::new(160, 100, WHITE);
+            let mut e = entry("Crabby Paint Crabby Paint", 96.0, INK);
+            e.x = x;
+            e.y = y;
+            assert_eq!(rasterize_entry(&mut canvas, &f, &e), 0, "({x}, {y})");
+            assert!(canvas.pixels.iter().all(|p| *p == WHITE));
+        }
+        // Non-finite / out-of-range size: measure and raster
+        // agree on the effective size and stay finite.
+        for size in [f32::NAN, f32::INFINITY, -50.0, 100_000.0] {
+            let mut e = entry("Crabby", 48.0, INK);
+            e.size = size;
+            let (w, h) = measure_entry(&f, &e);
+            assert!(
+                w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0,
+                "size {size}"
+            );
+            assert!(e.line_height().is_finite());
+            let mut canvas = Canvas::new(640, 400, WHITE);
+            assert!(rasterize_entry(&mut canvas, &f, &e) > 0, "size {size}");
+        }
+        // Bold touched count is distinct pixels, matching the
+        // pixels that actually changed.
+        let mut canvas = Canvas::new(320, 160, WHITE);
+        let before = canvas.clone();
+        let mut e = entry("Crabby", 48.0, INK);
+        e.bold = true;
+        let touched = rasterize_entry(&mut canvas, &f, &e);
+        assert_eq!(touched, changed_pixels(&before, &canvas).len());
+    }
+
+    #[test]
+    fn hand_built_entry_normalises_into_object_and_back() {
+        let f = font();
+        // Controls/CRLF/bidi in content and an overlong
+        // family cannot create an object that changes across
+        // save/reload.
+        let mut e = entry("Crabby", 48.0, INK);
+        e.text = "a\r\nb\u{202e}\tc".into();
+        e.family = format!("{}\u{7}", "é".repeat(200));
+        let obj = make_text_object(&e, &f, 320, 160).expect("object renders");
+        assert_eq!(obj.text, "a\nb    c");
+        assert!(obj.family.len() <= 256);
+        assert!(obj.family.is_char_boundary(obj.family.len()));
+        assert!(!obj.family.contains('\u{7}'));
+        // Oversized document request refuses instead of
+        // rasterizing into a clamped canvas.
+        assert!(make_text_object(&entry("Crabby", 48.0, INK), &f, 8193, 160).is_none());
+        assert!(make_text_object(&entry("Crabby", 48.0, INK), &f, 320, 65_536).is_none());
+        // Content that normalises to blank makes no object.
+        let mut e = entry("Crabby", 48.0, INK);
+        e.text = "\u{202e} \u{feff}".into();
+        assert!(make_text_object(&e, &f, 320, 160).is_none());
+        // Re-opening a corrupt object sanitises it.
+        let mut obj = make_text_object(&entry("Crabby", 48.0, INK), &f, 320, 160).unwrap();
+        obj.x = f32::NAN;
+        obj.text = "a\r\nb\u{202e}".into();
+        obj.family = "Fam\u{7}ily".into();
+        let reopened = entry_from_object(&obj);
+        assert_eq!(reopened.x, 0.0);
+        assert_eq!(reopened.text, "a\nb");
+        assert_eq!(reopened.family, "Family");
     }
 }

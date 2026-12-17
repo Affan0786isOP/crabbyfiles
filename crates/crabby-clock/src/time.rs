@@ -294,9 +294,13 @@ pub fn format_date_long(c: &Civil) -> String {
     }
     format!(
         "{}, {} {} {}",
-        WEEKDAYS[c.weekday as usize],
+        WEEKDAYS.get(c.weekday as usize).copied().unwrap_or("?"),
         c.day,
-        MONTHS[(c.month - 1) as usize],
+        c.month
+            .checked_sub(1)
+            .and_then(|m| MONTHS.get(m as usize))
+            .copied()
+            .unwrap_or("?"),
         format_year(c.year)
     )
 }
@@ -307,11 +311,20 @@ pub fn format_date_short(c: &Civil) -> String {
     if !is_valid_date(c.year, c.month, c.day) || c.weekday > 6 {
         return "Invalid date".into();
     }
+    let month = c
+        .month
+        .checked_sub(1)
+        .and_then(|m| MONTHS.get(m as usize))
+        .copied()
+        .unwrap_or("?");
     format!(
         "{} {} {} {}",
-        WEEKDAYS_SHORT[c.weekday as usize],
+        WEEKDAYS_SHORT
+            .get(c.weekday as usize)
+            .copied()
+            .unwrap_or("?"),
         c.day,
-        &MONTHS[(c.month - 1) as usize][..3],
+        &month[..month.len().min(3)],
         format_year(c.year)
     )
 }
@@ -379,7 +392,12 @@ fn parse_two_digits(s: &str) -> Option<u32> {
 /// two (`7:5`, `+7:30` and `007:30` are rejected).
 pub fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
     let (h, m) = s.trim().split_once(':')?;
-    if h.is_empty() || h.len() > 2 || !h.bytes().all(|b| b.is_ascii_digit()) {
+    if h.is_empty()
+        || h.len() > 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let h: u32 = h.parse().ok()?;
@@ -964,5 +982,33 @@ mod tests {
         ] {
             assert_eq!(parse_iso_datetime(bad), None, "{bad}");
         }
+    }
+    #[test]
+    fn extreme_and_malformed_inputs_do_not_panic_or_wrap() {
+        // From #110; format assertions adapted to this branch's
+        // stricter "Invalid date" instead of "?" placeholders.
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+1401"), None);
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("0530"), None);
+        assert_eq!(parse_hhmm("7:05"), Some((7, 5)));
+        assert_eq!(parse_hhmm("+7:05"), None);
+        assert_eq!(parse_hhmm("07:5"), None);
+        assert_eq!(parse_hhmm("07:60"), None);
+        assert!(format_offset(i32::MIN).starts_with("UTC-"));
+        let bad = Civil {
+            year: 2026,
+            month: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 99,
+        };
+        assert_eq!(format_date_long(&bad), "Invalid date");
+        assert_eq!(format_date_short(&bad), "Invalid date");
+        let _ = civil_from_unix(i64::MAX, 840);
+        let _ = unix_from_civil(&bad, i32::MIN);
     }
 }

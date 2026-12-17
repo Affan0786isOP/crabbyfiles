@@ -18,17 +18,23 @@
 //!   `\d \D \w \W \s \S` (ASCII `\d`/`\w`, JS `\s` set)
 //! - anchors `^` `$` (`m` flag = multiline), `\b` `\B`
 //! - groups `(…)`, `(?:…)`, named `(?<name>…)`, alternation `|`
-//! - quantifiers `* + ? {n} {n,} {n,m}`, each with lazy `?` form
+//! - quantifiers `* + ? {n} {n,} {n,m}`, each with lazy `?` form;
+//!   captures inside a repeated atom are cleared before each
+//!   iteration, as in JS (`(?:(a)|b)+` on `ab` leaves `$1` unset)
 //! - escapes `\n \r \t \f \v \0 \xHH \uHHHH \u{…} \cX`, escaped
 //!   punctuation as the literal character
-//! - flags `g` (global), `i` (case-insensitive), `m`, `s`
+//! - flags `g` (global), `i` (case-insensitive), `m`, `s`, plus
+//!   inline `(?i)` / `(?i:…)` / `(?-i:…)` directives for
+//!   `i`/`m`/`s` (TextMate style; a bare directive applies to the
+//!   rest of the enclosing group)
 //!
 //! Honest limits — these are errors, and the caller keeps the
 //! transform literal with a warning rather than mangling text:
 //! lookahead/lookbehind, backreferences (`\1`, `\k<name>`),
-//! inline flag groups `(?i:…)`, possessive quantifiers, octal
+//! inline `x`/`u`/`g` flags, possessive quantifiers, octal
 //! escapes, Unicode property escapes (`\p{…}`), patterns over
-//! [`MAX_PATTERN_CHARS`], inputs over [`MAX_INPUT_CHARS`], and
+//! [`MAX_PATTERN_CHARS`], inputs over [`MAX_INPUT_CHARS`],
+//! outputs over [`MAX_OUTPUT_BYTES`], and
 //! programs over [`MAX_PROGRAM`] instructions (huge `{n,m}`
 //! expansions). Case-insensitive matching uses JS RegExp
 //! canonicalization (single-char uppercase; no multi-char folds
@@ -45,6 +51,10 @@ pub const MAX_GROUPS: usize = 99;
 /// matches. Generous for placeholder-sized inputs; a transform
 /// that would exceed it errors instead of spinning.
 pub const MAX_STEPS: usize = 4_000_000;
+/// Cap on one transform's output. A format repeating a large
+/// capture (`$1` × 2000 over a 64k input) errors instead of
+/// allocating hundreds of megabytes.
+pub const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const MAX_NESTING: usize = 100;
 const MAX_REPEAT: u32 = 10_000;
 
@@ -114,10 +124,18 @@ impl Flags {
 #[derive(Clone, Debug)]
 enum Ast {
     Empty,
-    Char(char),
-    AnyChar,
-    Class(Class),
-    Assert(Assert),
+    /// A bare `(?i)`-style directive: matches empty, and a
+    /// quantifier after it is an error (unlike `(?:)`).
+    Directive,
+    /// Literal char + case-insensitive snapshot (inline flags
+    /// can change it mid-pattern).
+    Char(char, bool),
+    /// `.` + dot-all snapshot.
+    AnyChar(bool),
+    /// Class + case-insensitive snapshot.
+    Class(Class, bool),
+    /// Assertion + multiline snapshot (only `^`/`$` use it).
+    Assert(Assert, bool),
     /// Capture group index (1-based) around the inner node.
     Group(usize, Box<Ast>),
     Concat(Vec<Ast>),
@@ -247,6 +265,9 @@ struct Parser {
     groups: usize,
     names: Vec<Option<String>>,
     depth: usize,
+    /// Current `i`/`m`/`s` state; inline directives mutate it,
+    /// group entry/exit saves and restores it.
+    flags: Flags,
 }
 
 impl Parser {
@@ -301,7 +322,7 @@ impl Parser {
 
     fn parse_repeat(&mut self) -> Result<Ast> {
         let atom = self.parse_atom()?;
-        let quantifiable = !matches!(atom, Ast::Assert(_));
+        let quantifiable = !matches!(atom, Ast::Assert(..) | Ast::Directive);
         let (min, max) = match self.peek() {
             Some('*') => {
                 self.pos += 1;
@@ -414,13 +435,13 @@ impl Parser {
             .ok_or_else(|| RegexError::Invalid("unexpected end".into()))?;
         match c {
             '(' => self.parse_group(),
-            '[' => Ok(Ast::Class(self.parse_class()?)),
-            '.' => Ok(Ast::AnyChar),
-            '^' => Ok(Ast::Assert(Assert::StartText)),
-            '$' => Ok(Ast::Assert(Assert::EndText)),
+            '[' => Ok(Ast::Class(self.parse_class()?, self.flags.ignore_case)),
+            '.' => Ok(Ast::AnyChar(self.flags.dot_all)),
+            '^' => Ok(Ast::Assert(Assert::StartText, self.flags.multiline)),
+            '$' => Ok(Ast::Assert(Assert::EndText, self.flags.multiline)),
             '*' | '+' | '?' => invalid(format!("'{c}' has nothing to repeat")),
             '\\' => self.parse_escape(false),
-            other => Ok(Ast::Char(other)),
+            other => Ok(Ast::Char(other, self.flags.ignore_case)),
         }
     }
 
@@ -434,8 +455,83 @@ impl Parser {
         result
     }
 
+    /// Parse an inline-flag spec after `(?`: `[ims]*(-[ims]*)?`
+    /// ending at `)` (bare directive, applies to the rest of the
+    /// enclosing group) or `:` (scoped group). Returns
+    /// `(new_flags, scoped)`. The caller restores the old flags
+    /// at group exit either way.
+    fn parse_inline_flags(&mut self) -> Result<(Flags, bool)> {
+        let mut flags = self.flags;
+        let mut seen: Vec<char> = Vec::new();
+        let mut negating = false;
+        loop {
+            match self.peek() {
+                Some(c @ ('i' | 'm' | 's')) => {
+                    if seen.contains(&c) {
+                        return invalid(format!("duplicate inline flag '{c}'"));
+                    }
+                    seen.push(c);
+                    let slot = match c {
+                        'i' => &mut flags.ignore_case,
+                        'm' => &mut flags.multiline,
+                        _ => &mut flags.dot_all,
+                    };
+                    *slot = !negating;
+                    self.pos += 1;
+                }
+                Some('-') if !negating => {
+                    negating = true;
+                    self.pos += 1;
+                }
+                Some(')') => {
+                    if seen.is_empty() {
+                        return invalid("empty inline flag directive (?-)");
+                    }
+                    self.pos += 1;
+                    return Ok((flags, false));
+                }
+                Some(':') => {
+                    if seen.is_empty() {
+                        return invalid("empty inline flag group (?-:…)");
+                    }
+                    self.pos += 1;
+                    return Ok((flags, true));
+                }
+                Some(other) => {
+                    return unsupported(&format!("inline flag '{other}'"));
+                }
+                None => return invalid("unclosed group '('"),
+            }
+        }
+    }
+
     fn parse_group_inner(&mut self) -> Result<Ast> {
-        // '(' already consumed.
+        // '(' already consumed. A bare directive inside a group
+        // must not leak past its ')', so flags restore on exit.
+        let saved_flags = self.flags;
+        // Only a bare directive itself keeps its new flags; a
+        // scoped group whose body happens to be a directive
+        // still restores at its ')'. Detect the bare form
+        // syntactically: `(?` + flag spec + `)`.
+        let bare_directive = self.peek() == Some('?') && {
+            let mut j = self.pos + 1;
+            while self
+                .chars
+                .get(j)
+                .is_some_and(|c| matches!(c, 'i' | 'm' | 's' | '-'))
+            {
+                j += 1;
+            }
+            j > self.pos + 1 && self.chars.get(j) == Some(&')')
+        };
+        let result = self.parse_group_body();
+        if !bare_directive {
+            self.flags = saved_flags;
+        }
+        result
+    }
+
+    fn parse_group_body(&mut self) -> Result<Ast> {
         let mut capture: Option<Option<String>> = Some(None);
         if self.eat('?') {
             match self.peek() {
@@ -455,6 +551,14 @@ impl Parser {
                 }
                 Some('=') | Some('!') => return unsupported("lookahead (?= / (?!"),
                 Some('P') => return unsupported("(?P<name>…) group"),
+                Some(c) if c.is_ascii_alphabetic() || c == '-' => {
+                    let (flags, scoped) = self.parse_inline_flags()?;
+                    self.flags = flags;
+                    if !scoped {
+                        return Ok(Ast::Directive);
+                    }
+                    capture = None;
+                }
                 _ => return unsupported("(?…) group construct"),
             }
         }
@@ -492,12 +596,12 @@ impl Parser {
             if c == '>' {
                 break;
             }
-            if !(c.is_ascii_alphanumeric() || c == '_') {
+            if !(c.is_alphanumeric() || c == '_' || c == '$') {
                 return invalid("bad character in group name");
             }
             self.pos += 1;
         }
-        if self.pos == start || self.chars[start].is_ascii_digit() || !self.eat('>') {
+        if self.pos == start || self.chars[start].is_numeric() || !self.eat('>') {
             return invalid("malformed group name");
         }
         Ok(self.chars[start..self.pos - 1].iter().collect())
@@ -547,11 +651,11 @@ impl Parser {
         if self.peek() == Some('\\') {
             self.pos += 1;
             return match self.parse_escape(true)? {
-                Ast::Class(c) => {
+                Ast::Class(c, _) => {
                     // \d etc. arrive as a one-item class.
                     Ok(c.items.into_iter().next().unwrap())
                 }
-                Ast::Char(c) => Ok(ClassItem::Range(c, c)),
+                Ast::Char(c, _) => Ok(ClassItem::Range(c, c)),
                 _ => invalid("unsupported escape in character class"),
             };
         }
@@ -566,10 +670,13 @@ impl Parser {
             .bump()
             .ok_or_else(|| RegexError::Invalid("trailing '\\'".into()))?;
         let builtin = |b: Builtin, neg: bool| {
-            Ast::Class(Class {
-                negated: false,
-                items: vec![ClassItem::Builtin(b, neg)],
-            })
+            Ast::Class(
+                Class {
+                    negated: false,
+                    items: vec![ClassItem::Builtin(b, neg)],
+                },
+                self.flags.ignore_case,
+            )
         };
         Ok(match c {
             'd' => builtin(Builtin::Digit, false),
@@ -578,24 +685,24 @@ impl Parser {
             'W' => builtin(Builtin::Word, true),
             's' => builtin(Builtin::Space, false),
             'S' => builtin(Builtin::Space, true),
-            'b' if in_class => Ast::Char('\u{8}'),
-            'b' => Ast::Assert(Assert::WordBoundary),
-            'B' if !in_class => Ast::Assert(Assert::NotWordBoundary),
-            'n' => Ast::Char('\n'),
-            'r' => Ast::Char('\r'),
-            't' => Ast::Char('\t'),
-            'f' => Ast::Char('\u{c}'),
-            'v' => Ast::Char('\u{b}'),
+            'b' if in_class => Ast::Char('\u{8}', self.flags.ignore_case),
+            'b' => Ast::Assert(Assert::WordBoundary, self.flags.multiline),
+            'B' if !in_class => Ast::Assert(Assert::NotWordBoundary, self.flags.multiline),
+            'n' => Ast::Char('\n', self.flags.ignore_case),
+            'r' => Ast::Char('\r', self.flags.ignore_case),
+            't' => Ast::Char('\t', self.flags.ignore_case),
+            'f' => Ast::Char('\u{c}', self.flags.ignore_case),
+            'v' => Ast::Char('\u{b}', self.flags.ignore_case),
             '0' => {
                 if self.peek().is_some_and(|d| d.is_ascii_digit()) {
                     return unsupported("octal escape");
                 }
-                Ast::Char('\0')
+                Ast::Char('\0', self.flags.ignore_case)
             }
             '1'..='9' => return unsupported("backreference/octal escape"),
             'k' => return unsupported("named backreference \\k<…>"),
             'p' | 'P' => return unsupported("Unicode property escape \\p{…}"),
-            'x' => Ast::Char(self.parse_hex(2, "\\xHH")?),
+            'x' => Ast::Char(self.parse_hex(2, "\\xHH")?, self.flags.ignore_case),
             'u' => {
                 if self.eat('{') {
                     let mut n: u32 = 0;
@@ -612,22 +719,23 @@ impl Parser {
                         return invalid("malformed \\u{…}");
                     }
                     match char::from_u32(n) {
-                        Some(ch) => Ast::Char(ch),
+                        Some(ch) => Ast::Char(ch, self.flags.ignore_case),
                         None => return invalid("\\u{…} is not a character"),
                     }
                 } else {
-                    Ast::Char(self.parse_hex(4, "\\uHHHH")?)
+                    Ast::Char(self.parse_hex(4, "\\uHHHH")?, self.flags.ignore_case)
                 }
             }
             'c' => match self.bump() {
-                Some(letter) if letter.is_ascii_alphabetic() => {
-                    Ast::Char(char::from_u32((letter as u32) & 0x1f).unwrap())
-                }
+                Some(letter) if letter.is_ascii_alphabetic() => Ast::Char(
+                    char::from_u32((letter as u32) & 0x1f).unwrap(),
+                    self.flags.ignore_case,
+                ),
                 _ => return invalid("malformed \\cX escape"),
             },
             // Escaped punctuation (and anything else) is the
             // literal character: \/ \\ \. \$ \} \- …
-            other => Ast::Char(other),
+            other => Ast::Char(other, self.flags.ignore_case),
         })
     }
 
@@ -652,14 +760,33 @@ impl Parser {
 
 #[derive(Clone, Debug)]
 enum Inst {
-    Char(char),
-    AnyChar,
-    Class(usize),
+    Char(char, bool), // char, ignore_case
+    AnyChar(bool),    // dot_all
+    Class(usize, bool),
     Split(usize, usize), // prefer first
     Jmp(usize),
     Save(usize),
-    Assert(Assert),
+    /// Clear a capture slot (repeat-iteration capture reset).
+    Clear(usize),
+    Assert(Assert, bool), // assertion, multiline
     Match,
+}
+
+/// Capture group indices appearing anywhere inside `ast`.
+fn collect_groups(ast: &Ast, out: &mut Vec<usize>) {
+    match ast {
+        Ast::Group(index, inner) => {
+            out.push(*index);
+            collect_groups(inner, out);
+        }
+        Ast::Concat(nodes) | Ast::Alt(nodes) => {
+            for node in nodes {
+                collect_groups(node, out);
+            }
+        }
+        Ast::Repeat { node, .. } => collect_groups(node, out),
+        _ => {}
+    }
 }
 
 struct Compiler {
@@ -688,14 +815,14 @@ impl Compiler {
 
     fn compile(&mut self, ast: &Ast) -> Result<()> {
         match ast {
-            Ast::Empty => Ok(()),
-            Ast::Char(c) => self.emit(Inst::Char(*c)),
-            Ast::AnyChar => self.emit(Inst::AnyChar),
-            Ast::Class(class) => {
+            Ast::Empty | Ast::Directive => Ok(()),
+            Ast::Char(c, icase) => self.emit(Inst::Char(*c, *icase)),
+            Ast::AnyChar(dot_all) => self.emit(Inst::AnyChar(*dot_all)),
+            Ast::Class(class, icase) => {
                 self.classes.push(class.clone());
-                self.emit(Inst::Class(self.classes.len() - 1))
+                self.emit(Inst::Class(self.classes.len() - 1, *icase))
             }
-            Ast::Assert(a) => self.emit(Inst::Assert(*a)),
+            Ast::Assert(a, multiline) => self.emit(Inst::Assert(*a, *multiline)),
             Ast::Group(index, inner) => {
                 self.emit(Inst::Save(index * 2))?;
                 self.compile(inner)?;
@@ -741,8 +868,21 @@ impl Compiler {
         max: Option<u32>,
         greedy: bool,
     ) -> Result<()> {
+        // JS clears captures inside the repeated atom before
+        // each iteration, so a group set by an earlier iteration
+        // does not leak through a later one that took another
+        // branch. Skipping an optional copy bypasses its clears.
+        let mut groups = Vec::new();
+        collect_groups(node, &mut groups);
+        let iteration = |compiler: &mut Compiler| -> Result<()> {
+            for group in &groups {
+                compiler.emit(Inst::Clear(group * 2))?;
+                compiler.emit(Inst::Clear(group * 2 + 1))?;
+            }
+            compiler.compile(node)
+        };
         for _ in 0..min {
-            self.compile(node)?;
+            iteration(self)?;
         }
         match max {
             None => {
@@ -757,7 +897,7 @@ impl Compiler {
                     Inst::Split(end, body)
                 })?;
                 self.place(body);
-                self.compile(node)?;
+                iteration(self)?;
                 self.emit(Inst::Jmp(loop_head))?;
                 self.place(end);
                 Ok(())
@@ -779,7 +919,7 @@ impl Compiler {
                         Inst::Split(end, body)
                     })?;
                     self.place(body);
-                    self.compile(node)?;
+                    iteration(self)?;
                 }
                 self.place(end);
                 Ok(())
@@ -842,6 +982,7 @@ impl Regex {
             groups: 0,
             names: Vec::new(),
             depth: 0,
+            flags,
         };
         let ast = parser.parse_alt()?;
         if parser.pos != parser.chars.len() {
@@ -883,10 +1024,12 @@ impl Regex {
             .map(|i| i + 1)
     }
 
-    fn assert_holds(&self, assert: Assert, text: &[char], pos: usize) -> bool {
+    fn assert_holds(&self, assert: Assert, multiline: bool, text: &[char], pos: usize) -> bool {
         match assert {
-            Assert::StartText => pos == 0 || (self.flags.multiline && text[pos - 1] == '\n'),
-            Assert::EndText => pos == text.len() || (self.flags.multiline && text[pos] == '\n'),
+            // JS multiline anchors recognise every line
+            // terminator, not just '\n'.
+            Assert::StartText => pos == 0 || (multiline && is_line_terminator(text[pos - 1])),
+            Assert::EndText => pos == text.len() || (multiline && is_line_terminator(text[pos])),
             Assert::WordBoundary | Assert::NotWordBoundary => {
                 let before = pos > 0 && is_word(text[pos - 1]);
                 let after = pos < text.len() && is_word(text[pos]);
@@ -941,9 +1084,9 @@ impl Regex {
             for (pc, caps) in current {
                 *budget = budget.checked_sub(1).ok_or_else(step_budget_error)?;
                 let consumes = match &self.prog[pc] {
-                    Inst::Char(want) => chars_equal(*want, c, self.flags.ignore_case),
-                    Inst::AnyChar => self.flags.dot_all || !is_line_terminator(c),
-                    Inst::Class(i) => self.classes[*i].matches(c, self.flags.ignore_case),
+                    Inst::Char(want, icase) => chars_equal(*want, c, *icase),
+                    Inst::AnyChar(dot_all) => *dot_all || !is_line_terminator(c),
+                    Inst::Class(i, icase) => self.classes[*i].matches(c, *icase),
                     _ => false,
                 };
                 if consumes {
@@ -987,10 +1130,13 @@ impl Regex {
         }))
     }
 
-    /// Epsilon closure: follow Jmp/Split/Save/Assert from `pc`,
-    /// appending consuming/Match threads to `list` in priority
+    /// Epsilon closure: follow Jmp/Split/Save/Clear/Assert from
+    /// `pc`, appending consuming threads to `list` in priority
     /// order. Returns true when a match was recorded and all
-    /// lower-priority threads must be cut.
+    /// lower-priority threads must be cut. Iterative with an
+    /// explicit stack: a long optional/alternation chain
+    /// (`(?:a|){0,4000}`) is a program-length epsilon chain and
+    /// must not recurse on the call stack.
     #[allow(clippy::too_many_arguments)]
     fn add_thread(
         &self,
@@ -1004,75 +1150,47 @@ impl Regex {
         matched: &mut Option<Vec<Option<usize>>>,
         budget: &mut usize,
     ) -> Result<bool> {
-        *budget = budget.checked_sub(1).ok_or_else(step_budget_error)?;
-        if visited[pc] == generation {
-            return Ok(false);
-        }
-        visited[pc] = generation;
-        match &self.prog[pc] {
-            Inst::Jmp(target) => self.add_thread(
-                list, visited, generation, *target, text, pos, caps, matched, budget,
-            ),
-            Inst::Split(a, b) => {
-                let (a, b) = (*a, *b);
-                if self.add_thread(
-                    list,
-                    visited,
-                    generation,
-                    a,
-                    text,
-                    pos,
-                    caps.clone(),
-                    matched,
-                    budget,
-                )? {
+        // Depth-first in priority order: push the lower-priority
+        // branch first so the preferred branch pops first, which
+        // preserves the recursive version's visit order, visited
+        // marking, and match cut exactly.
+        let mut stack: Vec<(usize, Vec<Option<usize>>)> = vec![(pc, caps)];
+        while let Some((pc, mut caps)) = stack.pop() {
+            *budget = budget.checked_sub(1).ok_or_else(step_budget_error)?;
+            if visited[pc] == generation {
+                continue;
+            }
+            visited[pc] = generation;
+            match &self.prog[pc] {
+                Inst::Jmp(target) => stack.push((*target, caps)),
+                Inst::Split(a, b) => {
+                    let (a, b) = (*a, *b);
+                    stack.push((b, caps.clone()));
+                    stack.push((a, caps));
+                }
+                Inst::Save(slot) => {
+                    caps[*slot] = Some(pos);
+                    stack.push((pc + 1, caps));
+                }
+                Inst::Clear(slot) => {
+                    caps[*slot] = None;
+                    stack.push((pc + 1, caps));
+                }
+                Inst::Assert(assert, multiline) => {
+                    if self.assert_holds(*assert, *multiline, text, pos) {
+                        stack.push((pc + 1, caps));
+                    }
+                }
+                Inst::Match => {
+                    *matched = Some(caps);
                     return Ok(true);
                 }
-                self.add_thread(
-                    list, visited, generation, b, text, pos, caps, matched, budget,
-                )
-            }
-            Inst::Save(slot) => {
-                let mut caps = caps;
-                caps[*slot] = Some(pos);
-                self.add_thread(
-                    list,
-                    visited,
-                    generation,
-                    pc + 1,
-                    text,
-                    pos,
-                    caps,
-                    matched,
-                    budget,
-                )
-            }
-            Inst::Assert(assert) => {
-                if self.assert_holds(*assert, text, pos) {
-                    self.add_thread(
-                        list,
-                        visited,
-                        generation,
-                        pc + 1,
-                        text,
-                        pos,
-                        caps,
-                        matched,
-                        budget,
-                    )
-                } else {
-                    Ok(false)
+                Inst::Char(..) | Inst::AnyChar(_) | Inst::Class(..) => {
+                    list.push((pc, caps));
                 }
             }
-            Inst::Match => {
-                *matched = Some(caps);
-                Ok(true)
-            }
-            Inst::Char(_) | Inst::AnyChar | Inst::Class(_) => {
-                list.push((pc, caps));
-                Ok(false)
-            }
         }
+        Ok(false)
     }
 
     /// Apply the transform: replace the first match (or every
@@ -1091,8 +1209,15 @@ impl Regex {
         let mut last = 0usize; // char index copied up to
         let mut search_from = 0usize;
         while let Some(m) = self.find_from(&text, search_from, &mut budget)? {
-            out.extend(&text[last..m.start]);
-            out.push_str(&format.eval(self, &text, &m));
+            let copied: String = text[last..m.start].iter().collect();
+            if out.len() + copied.len() > MAX_OUTPUT_BYTES {
+                return Err(RegexError::TooComplex(format!(
+                    "transform output over {MAX_OUTPUT_BYTES} bytes"
+                )));
+            }
+            out.push_str(&copied);
+            let limit = MAX_OUTPUT_BYTES - out.len();
+            out.push_str(&format.eval(self, &text, &m, limit)?);
             last = m.end;
             if !self.flags.global {
                 break;
@@ -1113,7 +1238,13 @@ impl Regex {
                 break;
             }
         }
-        out.extend(&text[last..]);
+        let tail: String = text[last..].iter().collect();
+        if out.len() + tail.len() > MAX_OUTPUT_BYTES {
+            return Err(RegexError::TooComplex(format!(
+                "transform output over {MAX_OUTPUT_BYTES} bytes"
+            )));
+        }
+        out.push_str(&tail);
         Ok(out)
     }
 }
@@ -1319,11 +1450,11 @@ impl Format {
                             });
                             i = j;
                         }
-                        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                        Some(c) if c.is_alphabetic() || c == '_' || c == '$' => {
                             let mut j = i + 1;
                             while chars
                                 .get(j)
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
                             {
                                 j += 1;
                             }
@@ -1361,11 +1492,25 @@ impl Format {
         Ok(Format { parts })
     }
 
-    fn eval(&self, regex: &Regex, text: &[char], m: &Match) -> String {
+    /// Evaluate against one match. `limit` bounds the bytes
+    /// this replacement may add to the transform output;
+    /// exceeding it is an error, not a huge allocation. Capture
+    /// text is materialised only when it will actually be
+    /// emitted (a `${1:+if}` test needs only non-emptiness).
+    fn eval(&self, regex: &Regex, text: &[char], m: &Match, limit: usize) -> Result<String> {
+        fn push(out: &mut String, piece: &str, limit: usize) -> Result<()> {
+            if out.len() + piece.len() > limit {
+                return Err(RegexError::TooComplex(format!(
+                    "transform output over {MAX_OUTPUT_BYTES} bytes"
+                )));
+            }
+            out.push_str(piece);
+            Ok(())
+        }
         let mut out = String::new();
         for part in &self.parts {
             match part {
-                FormatPart::Text(t) => out.push_str(t),
+                FormatPart::Text(t) => push(&mut out, t, limit)?,
                 FormatPart::Ref {
                     group,
                     modifier,
@@ -1375,38 +1520,56 @@ impl Format {
                         GroupRef::Index(n) => Some(*n),
                         GroupRef::Name(name) => regex.group_index(name),
                     };
-                    let value: Option<String> = index
-                        .and_then(|n| m.groups.get(n).copied().flatten())
-                        .map(|(s, e)| text[s..e].iter().collect());
+                    let range = index.and_then(|n| m.groups.get(n).copied().flatten());
+                    let non_empty = range.is_some_and(|(s, e)| e > s);
+                    let value = |range: Option<(usize, usize)>| -> String {
+                        range
+                            .map(|(s, e)| text[s..e].iter().collect())
+                            .unwrap_or_default()
+                    };
                     match conditional {
                         Some(Conditional::If(if_text)) => {
-                            if value.as_deref().is_some_and(|v| !v.is_empty()) {
-                                out.push_str(if_text);
+                            if non_empty {
+                                push(&mut out, if_text, limit)?;
                             }
                         }
                         Some(Conditional::IfElse(if_text, else_text)) => {
-                            if value.as_deref().is_some_and(|v| !v.is_empty()) {
-                                out.push_str(if_text);
+                            push(&mut out, if non_empty { if_text } else { else_text }, limit)?;
+                        }
+                        Some(Conditional::Else(else_text)) => {
+                            if non_empty {
+                                // Byte length is at least the char
+                                // count; reject before collecting.
+                                let (s, e) = range.unwrap();
+                                if out.len() + (e - s) > limit {
+                                    return Err(RegexError::TooComplex(format!(
+                                        "transform output over {MAX_OUTPUT_BYTES} bytes"
+                                    )));
+                                }
+                                push(&mut out, &value(range), limit)?;
                             } else {
-                                out.push_str(else_text);
+                                push(&mut out, else_text, limit)?;
                             }
                         }
-                        Some(Conditional::Else(else_text)) => match value.as_deref() {
-                            Some(v) if !v.is_empty() => out.push_str(v),
-                            _ => out.push_str(else_text),
-                        },
                         None => {
-                            let v = value.unwrap_or_default();
+                            if let Some((s, e)) = range {
+                                if out.len() + (e - s) > limit {
+                                    return Err(RegexError::TooComplex(format!(
+                                        "transform output over {MAX_OUTPUT_BYTES} bytes"
+                                    )));
+                                }
+                            }
+                            let v = value(range);
                             match modifier {
-                                Some(m) => out.push_str(&m.apply(&v)),
-                                None => out.push_str(&v),
+                                Some(m) => push(&mut out, &m.apply(&v), limit)?,
+                                None => push(&mut out, &v, limit)?,
                             }
                         }
                     }
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1427,11 +1590,11 @@ fn parse_braced_ref(
         GroupRef::Index(n)
     } else if chars
         .first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+        .is_some_and(|c| c.is_alphabetic() || *c == '_' || *c == '$')
     {
         while chars
             .get(i)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
         {
             i += 1;
         }
@@ -1711,7 +1874,7 @@ mod tests {
             (r"(a)\1", "backreference"),
             (r"\p{L}+", "property"),
             ("a*+", "possessive"),
-            ("(?i)a", "inline flags"),
+            ("(?x)a b", "inline x flag"),
         ] {
             let e = apply_transform(pat, "$0", "", "ab").unwrap_err();
             assert!(matches!(e, RegexError::Unsupported(_)), "{why}: {e}");
@@ -1774,6 +1937,67 @@ mod tests {
     }
 
     #[test]
+    fn inline_flags_scoped_and_bare() {
+        assert_eq!(t("(?i)hello", "x", "", "HELLO"), "x");
+        assert_eq!(t("a(?i)b", "x", "", "aB"), "x");
+        assert_eq!(t("a(?i)b", "x", "", "AB"), "AB");
+        // Scoped: flag ends at the group close.
+        assert_eq!(t("(?i:a)b", "x", "", "Ab"), "x");
+        assert_eq!(t("(?i:a)b", "x", "", "AB"), "AB");
+        // Negation overrides the transform-level flag.
+        assert_eq!(t("(?-i:a)b", "x", "i", "aB"), "x");
+        assert_eq!(t("(?-i:a)b", "x", "i", "AB"), "AB");
+        // Bare directive inside a group does not leak past it.
+        assert_eq!(t("(a(?i)b)c", "x", "", "aBc"), "x");
+        assert_eq!(t("(a(?i)b)c", "x", "", "aBC"), "aBC");
+        // m and s inline, including scoped dot-all.
+        assert_eq!(t("(?m)^b", "x", "", "a\nb"), "a\nx");
+        assert_eq!(t("(?s:.)b", "x", "", "\nb"), "x");
+        assert_eq!(t("(?s:.)b", "x", "", "ab"), "x");
+        // Class snapshot honours the directive.
+        assert_eq!(t("(?i)[a-z]+", "x", "", "ABC"), "x");
+        for pat in ["(?i)*a", "(?ii)a", "(?i-i)a", "(?g)a", "(?-)a", "(?-:a)"] {
+            assert!(apply_transform(pat, "$0", "", "a").is_err(), "{pat}");
+        }
+    }
+
+    #[test]
+    fn repeat_iterations_clear_captures() {
+        // JS: captures inside a repeated atom reset each
+        // iteration, so a branch not taken last leaves $1 unset.
+        assert_eq!(t("(?:(a)|b)+", "[$1]", "", "ab"), "[]");
+        assert_eq!(t("(?:(a)|b)+", "[$1]", "", "ba"), "[a]");
+        assert_eq!(t("(?:(a)|b){2}", "[$1]", "", "ab"), "[]");
+        assert_eq!(t("((a)|b)+", "$1|$2", "", "ab"), "b|");
+        assert_eq!(t("(?:(a)(b)?)+", "$1|$2", "", "aba"), "a|");
+        // A group outside the repeat is not cleared.
+        assert_eq!(t("(x)(?:(a)|b)+", "$1|$2", "", "xab"), "x|");
+    }
+
+    #[test]
+    fn multiline_anchors_all_line_terminators() {
+        assert_eq!(t("^b", "x", "m", "a\rb"), "a\rx");
+        assert_eq!(t("a$", "x", "m", "a\rb"), "x\rb");
+        assert_eq!(t("^b", "x", "m", "a\u{2028}b"), "a\u{2028}x");
+        assert_eq!(t("a$", "x", "m", "a\u{2029}b"), "x\u{2029}b");
+        // Without m, only text start/end anchor.
+        assert_eq!(t("^b", "x", "", "a\rb"), "a\rb");
+    }
+
+    #[test]
+    fn unicode_named_groups() {
+        assert_eq!(
+            t(
+                "(?<caf\u{e9}>\\w+)",
+                "$caf\u{e9}/${caf\u{e9}:/upcase}",
+                "",
+                "abc"
+            ),
+            "abc/ABC"
+        );
+    }
+
+    #[test]
     fn deep_epsilon_chains_do_not_overflow() {
         // Long alternation / optional chains recurse in the Pike
         // VM epsilon closure; they must stay within stack limits
@@ -1782,6 +2006,10 @@ mod tests {
         assert_eq!(t(&alt, "X", "", "a"), "X");
         let opt = "a?".repeat(1000);
         assert_eq!(t(&opt, "X", "", ""), "X");
+        // Repeat expansion makes a program-length epsilon chain
+        // from a tiny pattern; the closure is iterative.
+        assert_eq!(t("(?:a|){0,4000}", "X", "", ""), "X");
+        assert_eq!(t("(?:a?b?){0,3000}", "X", "", "ab"), "X");
     }
 
     #[test]
@@ -1794,6 +2022,12 @@ mod tests {
         let big_input = "a".repeat(MAX_INPUT_CHARS + 1);
         assert!(matches!(
             apply_transform("a", "$0", "", &big_input),
+            Err(RegexError::TooComplex(_))
+        ));
+        // Format repeating a large capture hits the output cap.
+        let format = "$1".repeat(2000);
+        assert!(matches!(
+            apply_transform("(.*)", &format, "", &"a".repeat(10_000)),
             Err(RegexError::TooComplex(_))
         ));
         // Huge repeat expansion hits the program cap, not memory.

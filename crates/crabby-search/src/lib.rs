@@ -13,8 +13,10 @@
 //! by default or the persistent CrabbyFiles index with
 //! operator/content search when opted in (`file_search`,
 //! `--index`/`--index-cache`; synchronous at open, no watcher
-//! yet), clipboard is demo/injected until wired to the Crabby
-//! Clipboard store, there is no global hotkey yet, and the
+//! yet), clipboard reads the real Crabby Clipboard store
+//! when one is supplied (`--clipboard-store`, loaded once
+//! read-only, sensitive entries excluded) and is honestly
+//! not wired otherwise, there is no global hotkey yet, and the
 //! agent API is a library facade, not a network endpoint.
 
 pub mod agent;
@@ -34,7 +36,10 @@ pub use model::{
     ItemAction, ParsedQuery, Preview, Provider, ScoredItem, SearchItem, SourceStatus,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use providers::{demo_providers, live_providers, live_providers_indexed};
+pub use providers::{
+    demo_providers, live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
+    live_providers_with_clipboard, ClipboardProvider,
+};
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {
