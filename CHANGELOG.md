@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (PDF LibreOffice producer corpus, 2026-12-16)
+- **PDF**: pinned a real LibreOffice 24.2.7.2 Writer producer
+  fixture (tagged PDF 1.7, subset fonts with ToUnicode,
+  outline, link annotation, table, Unicode, 2 pages),
+  cross-checked against poppler `pdfinfo`/`pdftotext`, with
+  end-to-end tests for metadata, outline destinations,
+  per-page text and rendering. It exposed and fixed two
+  scan-layer bugs: indirect references with no whitespace
+  after the `R` keyword (`61 0 R/Last`, `/Contents 2 0 R>>`)
+  were read as no reference (empty outline, no searchable
+  text on producer files), and an indirect `/Length 3 0 R`
+  was treated as a 3-byte stream length. Acrobat/qpdf
+  corpus, AES-256 R6 producer file and hint-stream decoding
+  remain open. No UI change, so no screenshots; no new
+  dependencies.
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
