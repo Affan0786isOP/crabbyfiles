@@ -7,6 +7,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es labels,
+  agent `diskmgr.health`/`diskmgr.fstab` verbs (catalog 352 to 354).
+  Destructive actions remain disabled and never execute.
+
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
   (Content-Disposition/filename*, `download` attribute,
