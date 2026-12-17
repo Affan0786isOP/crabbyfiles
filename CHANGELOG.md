@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fixed (Keyboard shortcuts docs verified, 2026-12-16)
+- **Docs (issue #6)**: the `docs/USER_GUIDE.md` keyboard
+  shortcuts table was verified line by line against the
+  Explorer key handling (`on_key`, overlay/archive/network
+  handlers, command palette registry, context menus).
+  Documented bindings that were missing: Ctrl+Shift+T reopen
+  tab, Ctrl+Shift+V preview pane, Ctrl+Shift+Z redo,
+  Alt+Up/Alt+Left/Alt+Right navigation, PageUp/PageDown and
+  Home/End selection, type-ahead select, Tab/Shift+Tab focus
+  traversal, and the contextual archive (Ctrl+E /
+  Ctrl+Shift+E / Esc) and network (Esc disconnect) keys.
+  Corrected drift: Tab does not switch dual panes (F6 does,
+  enabling dual pane if it was off), and Esc's
+  clear/close/quit order is now stated accurately. Fixed
+  wrong shortcut hints in the UI itself: the palette no
+  longer advertises F6 for toggle-dual (F6 switches pane),
+  Properties now shows its real Alt+Enter hint, and the
+  context menu no longer shows Ctrl+Shift+D on Add to Shelf
+  (that key toggles the shelf). New unit tests assert every
+  palette shortcut hint is documented in the guide and no
+  hint is double-assigned (Esc is intentionally contextual),
+  so the table cannot silently drift again. No visual UI
+  change beyond the corrected hint text, so no screenshots;
+  no new dependencies.
+
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
