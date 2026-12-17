@@ -982,9 +982,9 @@ nothing here claims real-Windows/Mac proof.
    unit-tested with synthetic buffers), and a macOS I/O
    counter source (still honestly unsupported).
 6. Screenshot coverage: Notes 36 (incl. issue #11 display-
-   scale set), Clock 27, Clipboard 24, Terminal 27, Task
-   Manager 30 (end-confirm/search/resource-unreadable,
-   PR #29), Paint 30, Text Editor 28; gallery 1117 PNGs,
+   scale set), Clock 27, Clipboard 33 (pinned/watch/revealed
+   states, agent/clipboard-screenshots), Terminal 27, Task
+   Manager 30, Paint 30, Text Editor 28; gallery 1126 PNGs,
    index counts verified against disk, all PNGs referenced
    in the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.

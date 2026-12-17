@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Clipboard screenshot states, 2026-12-17)
+- **Clipboard**: three new QA render states
+  (`CRABBY_CLIPBOARD_RENDER_STATE=pinned|watch|revealed`)
+  through the real filter/watch/reveal paths, with
+  Light/Dark/Glass screenshots (Clipboard 24 to 33, gallery
+  1117 to 1126, visually inspected; PNGs rendered by
+  the integrator, the branch carried the render states
+  only).
+  No behaviour change beyond render-state plumbing.
+
 ### Added (SILK/Hybrid Opus stage-1 parsing, 2026-12-17)
 - **Media**: new `silk` module parses the Opus LP layer
   (RFC 6716 §4.2) through the first frame's LSF stage-1
