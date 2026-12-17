@@ -65,7 +65,18 @@ match); stopwatch laps show the gap to the fastest lap with
 spread and a projected 10-lap total; the alarm editor lists
 the next-up schedule and a ringing alarm snoozes 5, 10 or
 30 minutes. Space
-starts/pauses the stopwatch or focus phase, L records a lap.
+starts/pauses the stopwatch or focus phase, L records a lap
+(only while running). Alarms that come due while another is
+ringing queue and ring next after snooze/dismiss, including
+multiple alarms missed while closed. The GUI caps alarms and
+timers at 200 each (matching the agent facade), laps at
+1,000, and timer extension at 7 days, refusing with a status
+note instead of growing without bound; list panels name how
+many entries are not shown when they overflow. Stored labels
+are sanitised (controls/bidi/zero-width stripped, length
+capped) before they reach the status line, banners, cards or
+accessible names, and duplicate/invalid store ids are
+repaired on load and reported.
 
 Local offset discovery follows the Crabby Shell precedent:
 `--offset-min`, else `CRABBY_TZ_OFFSET_SECS`, else
