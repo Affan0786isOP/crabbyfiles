@@ -8,9 +8,13 @@
 //! in history where they could be persisted; masking is
 //! preserved by never producing the transformed secret at all.
 //!
-//! Honest limits: JSON pretty-printing is a structural
-//! re-indent that validates brackets/strings, not a full JSON
-//! parser (numbers/keywords are not validated). HTML stripping
+//! Honest limits: JSON minify validates with a strict
+//! recursive-descent parser (depth-capped) and copies string,
+//! number, and literal tokens verbatim; pretty-printing runs
+//! the same validation, then structurally re-indents. Hex
+//! decode accepts only an unseparated even-length hex string
+//! (outer whitespace trimmed); embedded whitespace, `0x`
+//! prefixes, and separators are refused as ambiguous. HTML stripping
 //! removes tags and decodes the common entities; it is not a
 //! sanitizer and must not be used as one.
 
@@ -34,8 +38,11 @@ pub enum Transform {
     ExtractEmails,
     ExtractNumbers,
     JsonPretty,
+    JsonMinify,
     Base64Encode,
     Base64Decode,
+    HexEncode,
+    HexDecode,
     UrlEncode,
     UrlDecode,
     QuoteLines,
@@ -43,7 +50,7 @@ pub enum Transform {
 }
 
 impl Transform {
-    pub const ALL: [Transform; 22] = [
+    pub const ALL: [Transform; 25] = [
         Transform::Trim,
         Transform::Uppercase,
         Transform::Lowercase,
@@ -60,8 +67,11 @@ impl Transform {
         Transform::ExtractEmails,
         Transform::ExtractNumbers,
         Transform::JsonPretty,
+        Transform::JsonMinify,
         Transform::Base64Encode,
         Transform::Base64Decode,
+        Transform::HexEncode,
+        Transform::HexDecode,
         Transform::UrlEncode,
         Transform::UrlDecode,
         Transform::QuoteLines,
@@ -85,8 +95,11 @@ impl Transform {
             Transform::ExtractEmails => "Extract emails",
             Transform::ExtractNumbers => "Extract numbers",
             Transform::JsonPretty => "Pretty-print JSON",
+            Transform::JsonMinify => "Minify JSON",
             Transform::Base64Encode => "Base64 encode",
             Transform::Base64Decode => "Base64 decode",
+            Transform::HexEncode => "Hex encode",
+            Transform::HexDecode => "Hex decode",
             Transform::UrlEncode => "URL encode",
             Transform::UrlDecode => "URL decode",
             Transform::QuoteLines => "Quote lines",
@@ -150,9 +163,15 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
         Transform::ExtractEmails => extract(text, is_email_token).join("\n"),
         Transform::ExtractNumbers => extract_numbers(text).join("\n"),
         Transform::JsonPretty => json_pretty(text)?,
+        Transform::JsonMinify => json_minify(text)?,
         Transform::Base64Encode => base64_encode(text.as_bytes()),
         Transform::Base64Decode => {
             let bytes = base64_decode(text.trim())?;
+            String::from_utf8(bytes).map_err(|_| "decoded bytes are not UTF-8 text".to_string())?
+        }
+        Transform::HexEncode => hex_encode(text.as_bytes()),
+        Transform::HexDecode => {
+            let bytes = hex_decode(text)?;
             String::from_utf8(bytes).map_err(|_| "decoded bytes are not UTF-8 text".to_string())?
         }
         Transform::UrlEncode => url_encode(text),
@@ -322,6 +341,9 @@ fn extract_numbers(text: &str) -> Vec<String> {
 /// balance and string termination; rejects trailing content
 /// after the top-level value. Not a full parser (see docs).
 pub fn json_pretty(text: &str) -> Result<String, String> {
+    // Strict validation first (numbers, keywords, bracket
+    // matching); the re-indent below is purely structural.
+    json_minify(text)?;
     let t = text.trim();
     if t.is_empty() {
         return Err("empty input".into());
@@ -398,6 +420,276 @@ pub fn json_pretty(text: &str) -> Result<String, String> {
     }
     if depth != 0 {
         return Err("unbalanced brackets".into());
+    }
+    Ok(out)
+}
+
+/// Maximum JSON nesting depth accepted by `json_minify`;
+/// deeper input is refused instead of recursing unboundedly.
+const JSON_MAX_DEPTH: usize = 128;
+
+/// Validate JSON strictly and return it minified: whitespace
+/// outside strings is removed, while string contents (including
+/// escapes), number spellings, and literals are copied verbatim.
+/// Invalid input is refused with the reason; nothing is
+/// partially emitted. Duplicate object keys are preserved.
+pub fn json_minify(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(text.len());
+    json_skip_ws(bytes, &mut pos);
+    if pos >= bytes.len() {
+        return Err("empty input".into());
+    }
+    json_value(bytes, &mut pos, 0, &mut out)?;
+    json_skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err("trailing content after JSON value".into());
+    }
+    Ok(out)
+}
+
+fn json_skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn json_peek(bytes: &[u8], pos: usize) -> Result<u8, String> {
+    bytes
+        .get(pos)
+        .copied()
+        .ok_or_else(|| "unexpected end of JSON input".to_string())
+}
+
+fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> Result<(), String> {
+    if depth > JSON_MAX_DEPTH {
+        return Err(format!("JSON nested deeper than {JSON_MAX_DEPTH} levels"));
+    }
+    match json_peek(bytes, *pos)? {
+        b'{' => {
+            *pos += 1;
+            out.push('{');
+            json_skip_ws(bytes, pos);
+            if json_peek(bytes, *pos)? == b'}' {
+                *pos += 1;
+                out.push('}');
+                return Ok(());
+            }
+            loop {
+                json_skip_ws(bytes, pos);
+                if json_peek(bytes, *pos)? != b'"' {
+                    return Err("object key must be a string".into());
+                }
+                json_string(bytes, pos, out)?;
+                json_skip_ws(bytes, pos);
+                if json_peek(bytes, *pos)? != b':' {
+                    return Err("expected ':' after object key".into());
+                }
+                *pos += 1;
+                out.push(':');
+                json_skip_ws(bytes, pos);
+                json_value(bytes, pos, depth + 1, out)?;
+                json_skip_ws(bytes, pos);
+                match json_peek(bytes, *pos)? {
+                    b',' => {
+                        *pos += 1;
+                        out.push(',');
+                    }
+                    b'}' => {
+                        *pos += 1;
+                        out.push('}');
+                        return Ok(());
+                    }
+                    _ => return Err("expected ',' or '}' in object".into()),
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            out.push('[');
+            json_skip_ws(bytes, pos);
+            if json_peek(bytes, *pos)? == b']' {
+                *pos += 1;
+                out.push(']');
+                return Ok(());
+            }
+            loop {
+                json_skip_ws(bytes, pos);
+                json_value(bytes, pos, depth + 1, out)?;
+                json_skip_ws(bytes, pos);
+                match json_peek(bytes, *pos)? {
+                    b',' => {
+                        *pos += 1;
+                        out.push(',');
+                    }
+                    b']' => {
+                        *pos += 1;
+                        out.push(']');
+                        return Ok(());
+                    }
+                    _ => return Err("expected ',' or ']' in array".into()),
+                }
+            }
+        }
+        b'"' => json_string(bytes, pos, out),
+        b't' => json_literal(bytes, pos, "true", out),
+        b'f' => json_literal(bytes, pos, "false", out),
+        b'n' => json_literal(bytes, pos, "null", out),
+        b'-' | b'0'..=b'9' => json_number(bytes, pos, out),
+        other => Err(format!("unexpected character {:?} in JSON", other as char)),
+    }
+}
+
+fn json_literal(
+    bytes: &[u8],
+    pos: &mut usize,
+    literal: &str,
+    out: &mut String,
+) -> Result<(), String> {
+    if bytes[*pos..].starts_with(literal.as_bytes()) {
+        *pos += literal.len();
+        out.push_str(literal);
+        Ok(())
+    } else {
+        Err(format!("invalid JSON literal, expected {literal}"))
+    }
+}
+
+/// Validate a string token and copy it verbatim, escapes and
+/// all, so minifying never changes string contents.
+fn json_string(bytes: &[u8], pos: &mut usize, out: &mut String) -> Result<(), String> {
+    let start = *pos;
+    *pos += 1; // opening quote, checked by caller
+    loop {
+        let b = json_peek(bytes, *pos).map_err(|_| "unterminated string".to_string())?;
+        match b {
+            b'"' => {
+                *pos += 1;
+                // The slice is a substring of a &str cut only at
+                // ASCII quote boundaries, so it is valid UTF-8.
+                out.push_str(std::str::from_utf8(&bytes[start..*pos]).unwrap_or_default());
+                return Ok(());
+            }
+            b'\\' => {
+                *pos += 1;
+                match json_peek(bytes, *pos).map_err(|_| "unterminated string".to_string())? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *pos += 1,
+                    b'u' => {
+                        *pos += 1;
+                        let unit = json_hex4(bytes, pos)?;
+                        if (0xD800..0xDC00).contains(&unit) {
+                            // High surrogate must pair with a low one.
+                            if bytes.get(*pos) == Some(&b'\\') && bytes.get(*pos + 1) == Some(&b'u')
+                            {
+                                *pos += 2;
+                                let low = json_hex4(bytes, pos)?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return Err("unpaired surrogate in \\u escape".into());
+                                }
+                            } else {
+                                return Err("unpaired surrogate in \\u escape".into());
+                            }
+                        } else if (0xDC00..0xE000).contains(&unit) {
+                            return Err("unpaired surrogate in \\u escape".into());
+                        }
+                    }
+                    _ => return Err("invalid escape in string".into()),
+                }
+            }
+            0x00..=0x1F => return Err("unescaped control character in string".into()),
+            _ => *pos += 1,
+        }
+    }
+}
+
+fn json_hex4(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let b = json_peek(bytes, *pos).map_err(|_| "truncated \\u escape".to_string())?;
+        let digit = (b as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit in \\u escape".to_string())?;
+        value = value * 16 + digit;
+        *pos += 1;
+    }
+    Ok(value)
+}
+
+fn json_number(bytes: &[u8], pos: &mut usize, out: &mut String) -> Result<(), String> {
+    let start = *pos;
+    if json_peek(bytes, *pos)? == b'-' {
+        *pos += 1;
+    }
+    match json_peek(bytes, *pos)? {
+        b'0' => *pos += 1,
+        b'1'..=b'9' => {
+            while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+                *pos += 1;
+            }
+        }
+        _ => return Err("invalid JSON number".into()),
+    }
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        if !matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            return Err("invalid JSON number: fraction needs a digit".into());
+        }
+        while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        if !matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            return Err("invalid JSON number: exponent needs a digit".into());
+        }
+        while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+    }
+    out.push_str(std::str::from_utf8(&bytes[start..*pos]).unwrap_or_default());
+    Ok(())
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+pub fn hex_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decode an unseparated hex string. Outer whitespace is
+/// trimmed; embedded whitespace, separators, and `0x` prefixes
+/// are refused as ambiguous rather than guessed at.
+pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("empty hex input".into());
+    }
+    if t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("hex input contains whitespace; remove separators first".into());
+    }
+    if t.len() % 2 != 0 {
+        return Err("hex length must be even".into());
+    }
+    let bytes = t.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex character {:?}", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex character {:?}", pair[1] as char))?;
+        out.push(((hi << 4) | lo) as u8);
     }
     Ok(out)
 }
@@ -592,6 +884,84 @@ mod tests {
         assert!(json_pretty("{").is_err());
         assert!(json_pretty(r#"{"a":"x}"#).is_err());
         assert!(json_pretty("{} extra").is_err());
+    }
+
+    #[test]
+    fn hex_roundtrip_and_refusals() {
+        assert_eq!(hex_encode(b"foo"), "666f6f");
+        assert_eq!(hex_encode(b""), "");
+        assert_eq!(
+            apply_text("héllo", Transform::HexEncode).unwrap(),
+            "68c3a96c6c6f"
+        );
+        assert_eq!(hex_decode("666F6f").unwrap(), b"foo");
+        assert_eq!(
+            apply_text(" 68656c6c6f\n", Transform::HexDecode).unwrap(),
+            "hello"
+        );
+        // Odd length, non-hex, embedded whitespace/separators,
+        // 0x prefix, and empty input are refused, never guessed.
+        for bad in [
+            "666", "66zz", "66 6f", "66\n6f", "66:6f", "0x666f", "", "  ",
+        ] {
+            assert!(hex_decode(bad).is_err(), "{bad:?} must be refused");
+        }
+        // Valid hex that is not UTF-8 text is refused as text.
+        assert!(apply_text("fffe", Transform::HexDecode).is_err());
+    }
+
+    #[test]
+    fn json_minify_preserves_tokens_and_refuses_invalid() {
+        assert_eq!(
+            json_minify(r#"{ "a" : [ 1 , 2.50e+3 , true , null ] , "b" : { } }"#).unwrap(),
+            r#"{"a":[1,2.50e+3,true,null],"b":{}}"#
+        );
+        // String contents are copied exactly: spaces, escapes,
+        // and \u sequences survive untouched.
+        assert_eq!(
+            json_minify(r#"{ "s" : "a b \"q\" \u0041\n" }"#).unwrap(),
+            r#"{"s":"a b \"q\" \u0041\n"}"#
+        );
+        assert_eq!(json_minify(" [ ] ").unwrap(), "[]");
+        assert_eq!(json_minify("-0.5E-2").unwrap(), "-0.5E-2");
+        assert_eq!(
+            apply_text(r#"{ "a" : 1 }"#, Transform::JsonMinify).unwrap(),
+            r#"{"a":1}"#
+        );
+        for bad in [
+            "",
+            "{",
+            r#"{"a":1,}"#,
+            "{'a':1}",
+            "{a:1}",
+            "[1,]",
+            "01",
+            "+1",
+            ".5",
+            "1.",
+            "1e",
+            "NaN",
+            "tru",
+            "{} extra",
+            "1 2",
+            "{[}]",
+            r#"{"a":"x}"#,
+            r#"{"a":"\x"}"#,
+            r#"{"a":"\ud800"}"#,
+            r#"{"a":"\udc00"}"#,
+            "[1 2]",
+            r#"{"a" 1}"#,
+        ] {
+            assert!(json_minify(bad).is_err(), "{bad:?} must be refused");
+        }
+        // Unescaped control character inside a string.
+        assert!(json_minify("{\"a\":\"x\ty\"}").is_err());
+        // Deep nesting is refused, not a stack overflow.
+        let deep = "[".repeat(JSON_MAX_DEPTH + 10);
+        assert!(json_minify(&deep).is_err());
+        // Pretty-printing shares the strict validation now.
+        assert!(json_pretty("{[}]").is_err());
+        assert!(json_pretty(r#"{"a":01}"#).is_err());
     }
 
     #[test]

@@ -40,7 +40,8 @@ use crabby_clipboard::model::{
 };
 use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
-    encode_png_argb, load_history_with_report, masked_preview, relative_time, save_history,
+    encode_png_argb, load_history_for_session, masked_preview, relative_time, save_history,
+    SessionLoad,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -128,8 +129,8 @@ impl App {
             app.status =
                 "Demo data: seeded entries, including a fake token to show masking.".into();
         } else if let Some(path) = app.store_path.clone() {
-            match load_history_with_report(&path) {
-                Ok(report) => {
+            match load_history_for_session(&path) {
+                SessionLoad::Loaded(report) => {
                     let dropped = report.dropped_anything();
                     let recovered_from_backup = report.recovered_from_backup;
                     let mut history = report.history;
@@ -174,20 +175,21 @@ impl App {
                         )
                     };
                 }
-                Err(e) if path.exists() => {
-                    // An existing store neither the primary
-                    // nor its backup could read (bad header,
-                    // oversized) must not be silently
-                    // overwritten by the next capture: leave
-                    // the files untouched and disable saving
-                    // for this session.
+                SessionLoad::Unreadable(e) => {
+                    // Something exists at the primary or
+                    // backup path but neither could be read
+                    // (bad header, oversized, corrupt backup
+                    // with the primary gone): it must not be
+                    // silently overwritten by the next
+                    // capture, so leave the files untouched
+                    // and disable saving for this session.
                     app.store_path = None;
                     app.status = format!(
                         "History store {} could not be read ({e}); it was left untouched and saving is off this session.",
                         path.display()
                     );
                 }
-                Err(_) => {
+                SessionLoad::Fresh => {
                     app.status = "No history store yet. Capture the clipboard to start.".into();
                 }
             }

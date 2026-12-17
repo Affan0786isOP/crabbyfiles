@@ -38,7 +38,9 @@
 //! program-config layouts stay indexed-only with the gap
 //! named; HE-AAC SBR/PS data is skipped, so implicit-SBR
 //! streams play their LC core without band replication.
-//! MP4/M4A AAC remains probe/indexed-only. ADTS CRC-16
+//! MP4/M4A AAC-LC mono/stereo plays through
+//! [`crate::mp4::Mp4AacDecoder`] over the same raw-data-
+//! block path. ADTS CRC-16
 //! values are
 //! verified by [`verify_adts_frame_crc`] over the spec's
 //! protected bits (header plus the first 192 bits of each

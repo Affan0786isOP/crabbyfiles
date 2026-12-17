@@ -8,9 +8,12 @@
 //! reported as ambiguous instead of silently picking one. Links
 //! inside fenced code blocks and inline code spans are not links.
 //! Renaming a note rewrites inbound `[[...]]` targets in live
-//! (including archived) notes via [`rename_note`]; the rewrite is
-//! skipped, and reported, when the old title is ambiguous or the
-//! new title cannot be written as a link target, and trashed
+//! (including archived) notes via [`rename_note`], and restoring
+//! a revision whose title differs from the current one does the
+//! same via [`restore_revision_rewriting_links`] (the GUI History
+//! panel and the agent facade share that one path); the rewrite
+//! is skipped, and reported, when the old title is ambiguous or
+//! the new title cannot be written as a link target, and trashed
 //! notes are left untouched (their links do not resolve).
 
 use crate::model::{Id, Note, Store};
@@ -373,6 +376,11 @@ pub enum RenameSkip {
     /// The new title contains `[`, `]`, `|`, `#` or a control
     /// character, so it cannot be written as a link target.
     UnsafeNewTitle,
+    /// The note itself is in Trash, where its links do not
+    /// resolve; a revision restore still restores its content,
+    /// but inbound links are left as written (agent restore
+    /// refuses trashed notes outright, so this is GUI-only).
+    TrashedNote,
 }
 
 impl RenameSkip {
@@ -384,6 +392,9 @@ impl RenameSkip {
             RenameSkip::EmptyNewTitle => "the new title is empty, so inbound links were left as written",
             RenameSkip::UnsafeNewTitle => {
                 "the new title cannot be written as a [[link]] target, so inbound links were left as written"
+            }
+            RenameSkip::TrashedNote => {
+                "the note is in Trash, so inbound links were left as written"
             }
         }
     }
@@ -569,6 +580,106 @@ pub fn rename_note(
     Some(report)
 }
 
+/// Outcome of [`restore_revision_rewriting_links`]: the content
+/// restore happened (pre-restore state snapshotted by the model),
+/// and `links` says what happened to inbound wiki links when the
+/// restored title differs from the pre-restore title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub links: RenameReport,
+}
+
+impl RestoreReport {
+    /// One-line status for the GUI History panel.
+    pub fn summary(&self) -> String {
+        let base = "Revision restored (pre-restore state snapshotted)";
+        if let Some(skip) = self.links.skipped {
+            return format!("{base}; {}.", skip.describe());
+        }
+        match (self.links.links_rewritten, self.links.notes_touched.len()) {
+            (0, _) => format!("{base}."),
+            (1, 1) => format!("{base} — updated 1 link in 1 note to the restored title."),
+            (links, 1) => {
+                format!("{base} — updated {links} links in 1 note to the restored title.")
+            }
+            (links, notes) => {
+                format!("{base} — updated {links} links in {notes} notes to the restored title.")
+            }
+        }
+    }
+
+    /// Audit-log clause for the agent facade (empty when nothing
+    /// was rewritten and nothing was skipped).
+    pub fn link_note(&self) -> String {
+        if self.links.links_rewritten > 0 {
+            format!(
+                "; {} inbound link(s) in {} note(s) rewritten to the restored title",
+                self.links.links_rewritten,
+                self.links.notes_touched.len()
+            )
+        } else if let Some(skip) = self.links.skipped {
+            format!("; inbound links not rewritten ({})", skip.describe())
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Restore a note's content from one of its revisions and, when
+/// the restored title differs from the current one, rewrite
+/// inbound `[[wiki links]]` to the restored title — the restore
+/// counterpart of [`rename_note`], shared by the GUI History
+/// panel and the agent facade so the two cannot drift. The
+/// model snapshots the pre-restore state first, so the restore
+/// is itself undoable, and each rewritten note is snapshotted
+/// too (see [`rewrite_inbound_links`]). A same-title restore
+/// rewrites nothing. Restoring a trashed note restores its
+/// content but skips the rewrite (reported as
+/// [`RenameSkip::TrashedNote`]), matching the GUI rename path;
+/// the agent facade refuses trashed notes before calling this.
+/// Returns `None` when the note or revision does not exist or
+/// the revision belongs to another note; nothing changes then.
+pub fn restore_revision_rewriting_links(
+    store: &mut Store,
+    note_id: Id,
+    revision_id: Id,
+    now: i64,
+) -> Option<RestoreReport> {
+    let note = store.note(note_id)?;
+    let (old_title, trashed) = (note.title.clone(), note.trashed);
+    let revision = store.revision(revision_id)?;
+    if revision.note_id != note_id {
+        return None;
+    }
+    let new_title = revision.title.clone();
+    if !store.restore_revision(note_id, revision_id, now) {
+        return None;
+    }
+    let links = if old_title.trim() == new_title.trim() {
+        RenameReport {
+            old_title: old_title.trim().to_string(),
+            new_title: new_title.trim().to_string(),
+            links_rewritten: 0,
+            notes_touched: Vec::new(),
+            skipped: None,
+        }
+    } else if trashed {
+        RenameReport {
+            old_title: old_title.trim().to_string(),
+            new_title: new_title.trim().to_string(),
+            links_rewritten: 0,
+            notes_touched: Vec::new(),
+            skipped: Some(RenameSkip::TrashedNote),
+        }
+    } else {
+        // The note already carries the restored title here, as in
+        // the agent path this replaces: ambiguity is judged on
+        // other live notes still carrying the old title.
+        rewrite_inbound_links(store, note_id, &old_title, &new_title, now)?
+    };
+    Some(RestoreReport { links })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +844,109 @@ mod tests {
         let report = rename_note(&mut s, beta, "Has [brackets]", 1_400).unwrap();
         assert_eq!(report.skipped, None);
         assert_eq!(report.links_rewritten, 0);
+    }
+
+    #[test]
+    fn restore_rewrites_inbound_links_to_restored_title() {
+        let (mut s, alpha, beta, _) = seeded();
+        // Beta gains a self-link, then is snapshotted under its
+        // original title and renamed (inbound links follow).
+        s.set_body(beta, "Self [[Beta]]; back to [[alpha#Details]].", 250);
+        let rev = s.snapshot_labeled(beta, "Original title", 260).unwrap();
+        let report = rename_note(&mut s, beta, "Beta Renamed", 1_000).unwrap();
+        assert_eq!(report.links_rewritten, 3, "alpha x2 + self");
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta Renamed]]"));
+
+        // Restoring the pre-rename revision brings the title back
+        // and rewrites inbound links back with it.
+        let report = restore_revision_rewriting_links(&mut s, beta, rev, 2_000).unwrap();
+        assert_eq!(report.links.skipped, None);
+        assert_eq!(report.links.old_title, "Beta Renamed");
+        assert_eq!(report.links.new_title, "Beta");
+        // Alpha's two links rewrite; beta's restored self-link
+        // already names the restored title, so it needs none.
+        assert_eq!(report.links.links_rewritten, 2, "alpha x2");
+        assert_eq!(report.links.notes_touched, vec![alpha]);
+        assert_eq!(s.note(beta).unwrap().title, "Beta");
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta]]"));
+        assert!(s
+            .note(alpha)
+            .unwrap()
+            .body
+            .contains("[[Beta|the beta note]]"));
+        assert!(s.note(beta).unwrap().body.contains("Self [[Beta]]"));
+        assert!(
+            report
+                .summary()
+                .contains("updated 2 links in 1 note to the restored title"),
+            "{}",
+            report.summary()
+        );
+        assert!(report
+            .link_note()
+            .contains("2 inbound link(s) in 1 note(s) rewritten"));
+        // Undoable both ways: the pre-restore (renamed) state was
+        // snapshotted, and alpha kept a pre-rewrite revision.
+        assert!(s
+            .revisions_for(beta)
+            .iter()
+            .any(|r| r.title == "Beta Renamed"));
+        assert!(s
+            .revisions_for(alpha)
+            .iter()
+            .any(|r| r.body.contains("[[Beta Renamed]]")));
+        assert_eq!(backlinks(&s, beta).len(), 1);
+
+        // Same-title restore rewrites nothing and says so plainly.
+        let rev2 = s.snapshot_labeled(beta, "Same title", 2_100).unwrap();
+        s.set_body(beta, "edited body", 2_200);
+        let report = restore_revision_rewriting_links(&mut s, beta, rev2, 2_300).unwrap();
+        assert_eq!(report.links.links_rewritten, 0);
+        assert_eq!(report.links.skipped, None);
+        assert_eq!(
+            report.summary(),
+            "Revision restored (pre-restore state snapshotted)."
+        );
+        assert_eq!(report.link_note(), "");
+
+        // Missing note / foreign revision: None, nothing changes.
+        assert!(restore_revision_rewriting_links(&mut s, 999_999, rev, 2_400).is_none());
+        let foreign = s.snapshot_labeled(alpha, "Alpha snap", 2_400).unwrap();
+        assert!(restore_revision_rewriting_links(&mut s, beta, foreign, 2_500).is_none());
+        assert_eq!(s.note(beta).unwrap().title, "Beta");
+    }
+
+    #[test]
+    fn restore_skips_rewrite_when_ambiguous_or_trashed() {
+        let (mut s, alpha, beta, _) = seeded();
+        let rev = s.snapshot_labeled(beta, "Original", 260).unwrap();
+        rename_note(&mut s, beta, "Beta Renamed", 1_000).unwrap();
+        // Another live note now carries the pre-restore title, so
+        // inbound [[Beta Renamed]] links cannot be attributed.
+        let dupe = s.create_note("Beta Renamed", "impostor", None, 1_100);
+        let report = restore_revision_rewriting_links(&mut s, beta, rev, 2_000).unwrap();
+        assert_eq!(report.links.skipped, Some(RenameSkip::AmbiguousOldTitle));
+        assert_eq!(report.links.links_rewritten, 0);
+        assert_eq!(s.note(beta).unwrap().title, "Beta", "restore still happens");
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta Renamed]]"));
+        assert!(report.summary().contains("left as written"));
+
+        // Trashed note: content restores, links are left as
+        // written and the skip is reported (GUI parity with the
+        // rename path; the agent refuses trashed notes outright).
+        s.trash(dupe, 2_100);
+        let rev2 = s.snapshot_labeled(beta, "Beta again", 2_200).unwrap();
+        // Point alpha at the current title again, then rename so
+        // its link carries the pre-restore title.
+        s.set_body(alpha, "See [[Beta]].", 2_250);
+        rename_note(&mut s, beta, "Beta Final", 2_300).unwrap();
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta Final]]"));
+        s.trash(beta, 2_400);
+        let report = restore_revision_rewriting_links(&mut s, beta, rev2, 2_500).unwrap();
+        assert_eq!(report.links.skipped, Some(RenameSkip::TrashedNote));
+        assert_eq!(s.note(beta).unwrap().title, "Beta");
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta Final]]"));
+        assert!(report.summary().contains("in Trash"));
     }
 
     #[test]
