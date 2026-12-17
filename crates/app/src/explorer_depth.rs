@@ -666,15 +666,18 @@ impl App {
             if text.width(&cand, 12.5) > card.width() - 56.0 && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 line = word.to_string();
-                if lines.len() >= 2 {
-                    break;
-                }
             } else {
                 line = cand;
             }
         }
-        if !line.is_empty() && lines.len() < 3 {
+        if !line.is_empty() {
             lines.push(line);
+        }
+        // Overflow beyond three lines folds into the last line,
+        // which the fit below truncates with an ellipsis.
+        if lines.len() > 3 {
+            let rest = lines.split_off(2).join(" ");
+            lines.push(rest);
         }
         for (i, l) in lines.iter().enumerate() {
             let fitted = text.fit(l, 12.5, card.width() - 48.0);
