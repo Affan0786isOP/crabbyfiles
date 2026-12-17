@@ -757,6 +757,63 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (SILK excitation decoding stage, 2026-12-17)
+- **Media**: `silk` now decodes the first SILK frame's
+  excitation (RFC 6716 §4.2.7.8) after the LCG seed:
+  rate level (Table 45), per-shell-block pulse counts
+  with the value-17 extra-LSB escape through special
+  rate levels 9/10 (Table 46), recursive shell pulse-
+  location splits for 16/8/4/2-sample partitions
+  (Tables 47-50), excitation LSBs (Table 51), sign
+  decoding by signal/offset type and pre-LSB pulse
+  count (Table 52), and the §4.2.7.8.6 reconstruction
+  (Table 53 quantization offset + LCG dither) yielding
+  `SilkExcitation` with raw and Q23 excitation vectors.
+  10 ms MB frames parse and discard the final 8 coded
+  samples of the last shell block as the RFC specifies.
+  Tables 44-53 transcribed from the RFC text, the same
+  normative-spec provenance as the earlier SILK/CELT
+  tables; no reference-implementation tables copied.
+  Verified on the libopus fixtures: for mono packets
+  with no LBRR frame the range decoder ends within
+  finalization remainder of the frame end, blocks
+  without LSBs sum to exactly their coded pulse count,
+  and voiced frames carry real pulse energy. That
+  end-of-frame sync check also exposed and fixed
+  pre-existing transcription errors in the LSF
+  stage-2 codebook-selection tables (15 NB/MB and
+  7 WB rows, RFC Tables 17-18) and prediction-weight
+  selection tables (12 NB/MB and 6 WB rows, Tables
+  21-22), rechecked against the RFC text. Honest
+  limits: first frame only (later regular/side frames
+  use state-dependent delta coding not yet tracked),
+  excitation only — LSF reconstruction/stabilization
+  (Tables 23-25) landed separately on main and is
+  unioned with this stage, but LPC/LTP synthesis,
+  stereo unmixing, and resampling are still missing,
+  so no PCM claim and Opus stays indexed-only. No UI change, no screenshots, no
+  new dependencies.
+
+### Added (SILK LSF interpolation stage, 2026-12-17)
+- **Media**: `silk::interpolate_lsf_q15` /
+  `silk::silk_lsf_halves` implement normalized-LSF
+  interpolation (RFC 6716 §4.2.7.5.5) on top of the
+  stage-1+2 LP-layer parsing: exact Q15 integer blending
+  `n1 = n0 + ((w_Q2 * (n2 - n0)) >> 2)` for the first half
+  of a 20 ms frame, current-frame LSFs for the second
+  half, factor ignored after reset / with no previous
+  frame, and no interpolation for 10 ms frames. Inputs
+  are validated (order 10/16, strictly increasing Q15 in
+  (0, 1), matching orders, factor 0..=4); the blend stays
+  componentwise between its inputs and preserves strict
+  ordering and minimum gap spacing. Honest limit:
+  interpolation needs the previous frame's LSFs, so
+  cross-frame state stays with the caller; it is proven
+  on synthetic decoded-shape vectors and, unioned with
+  main's LSF reconstruction/stabilization (Tables
+  23-25), on reconstructed fixture LSFs. No LPC
+  conversion or PCM claim, and Opus stays indexed-only.
+  No UI change, no screenshots, no new dependencies.
 
 ### Added (SILK/Hybrid Opus stage-1+2 parsing, 2026-12-17)
 - **Media**: new `silk` module parses the Opus LP layer
