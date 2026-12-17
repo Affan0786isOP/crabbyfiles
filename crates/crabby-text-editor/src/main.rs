@@ -25,6 +25,15 @@
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
 //!   CRABBY_EDIT_THEME=light|dark|glass  initial theme (default dark)
 //!   CRABBY_EDIT_RECOVERED=1  demo: recovered unsaved tab (QA)
+//!   CRABBY_EDIT_A11Y=1       demo: F6 chrome-focus ring (QA)
+//!
+//! Accessibility (issue #9): every chrome control registers a
+//! name/role/state via `push_semantic`; F6 enters chrome-focus
+//! mode (plain Tab still indents / expands snippets in the
+//! editor), Tab/arrows traverse, Enter/Space activates, and
+//! the audited tree is published to the AT-SPI bridge on Unix.
+//! The document text itself is not yet a screen-reader text
+//! object — the editor surface is named with file + caret.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,7 +41,8 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use crabby_text_editor::session::{
     default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
@@ -199,13 +209,22 @@ struct App {
     external_warned: HashMap<PathBuf, (SystemTime, u64)>,
     last_session_save: Instant,
     last_external_check: Instant,
+    /// Hit registry rebuilt every draw: single source for
+    /// pointer, keyboard focus and AT semantics (issue #9).
+    hits: Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    /// F6 chrome-focus mode: Tab/arrows traverse controls
+    /// instead of editing (plain Tab keeps indent/snippet).
+    chrome_focus: bool,
 }
 
 impl App {
     fn new(kind: ThemeKind) -> App {
+        let a11y = SuiteA11y::load();
         App {
             editor: Editor::new(),
-            theme: suite::theme_for(kind),
+            theme: a11y.theme(kind),
             dark: kind != ThemeKind::Light,
             focus: Focus::Editor,
             find_open: false,
@@ -236,6 +255,10 @@ impl App {
             external_warned: HashMap::new(),
             last_session_save: Instant::now(),
             last_external_check: Instant::now(),
+            hits: Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            chrome_focus: false,
         }
     }
 
@@ -373,7 +396,7 @@ impl App {
             ThemeChoice::Dark => ThemeKind::Dark,
             ThemeChoice::Glass => ThemeKind::Glass,
         };
-        self.theme = suite::theme_for(kind);
+        self.theme = self.a11y.theme(kind);
         self.dark = kind != ThemeKind::Light;
         self.font_size = state.font_size;
         self.outline_open = state.outline_open;
@@ -700,6 +723,228 @@ impl App {
         true
     }
 
+    /// Activate a control by its semantic id — the one path
+    /// keyboard (F6 mode), pointer and AT commands share.
+    fn activate(&mut self, id: &str) {
+        if let Some(n) = id.strip_prefix("tab:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < self.editor.tabs.len() {
+                    self.editor.active = i;
+                    self.focus = Focus::Editor;
+                    self.pending_close = None;
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("close:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.request_close(i);
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("outline:") {
+            if let Ok(i) = n.parse::<usize>() {
+                let items = self.editor.doc().outline();
+                if let Some(item) = items.get(i) {
+                    let (line, name) = (item.line, item.name.clone());
+                    let doc = self.editor.doc_mut();
+                    let indent = doc
+                        .line_text(line)
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count();
+                    let off = doc.offset_of(line, indent);
+                    doc.move_to(off, false);
+                    self.reveal_caret();
+                    self.editor.doc_mut().scroll_line = line.saturating_sub(3);
+                    self.focus = Focus::Editor;
+                    self.status = format!("{name} — line {}", line + 1);
+                }
+            }
+            return;
+        }
+        match id {
+            "new-tab" => self.run_action(Action::New),
+            "act:new" => self.run_action(Action::New),
+            "act:open" => self.run_action(Action::Open),
+            "act:save" => self.run_action(Action::Save),
+            "act:find" => self.run_action(Action::Find),
+            "act:replace" => self.run_action(Action::Replace),
+            "act:comment" => self.run_action(Action::Comment),
+            "act:duplicate" => self.run_action(Action::Duplicate),
+            "act:goto" => self.run_action(Action::Goto),
+            "act:outline" => self.run_action(Action::Outline),
+            "act:font-down" => self.run_action(Action::FontDown),
+            "act:font-up" => self.run_action(Action::FontUp),
+            "act:theme" => self.run_action(Action::Theme),
+            "act:find-prev" => self.run_action(Action::FindPrev),
+            "act:find-next" => self.run_action(Action::FindNext),
+            "act:replace-one" => self.run_action(Action::ReplaceOne),
+            "act:replace-all" => self.run_action(Action::ReplaceAll),
+            "act:toggle-case" => self.run_action(Action::ToggleCase),
+            "act:toggle-word" => self.run_action(Action::ToggleWord),
+            "act:close-find" => self.run_action(Action::CloseFind),
+            "editor-surface" | "minimap" => {
+                self.focus = Focus::Editor;
+                self.chrome_focus = false;
+            }
+            "find-field" => self.focus = Focus::Find,
+            "replace-field" => self.focus = Focus::Replace,
+            "path-field" => self.focus = Focus::Path,
+            "goto-field" => self.focus = Focus::Goto,
+            _ => {}
+        }
+    }
+
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            // Tab strip + outline follow focus (platform pattern).
+            if id.starts_with("tab:") || id.starts_with("outline:") {
+                self.activate(&id);
+            }
+        }
+    }
+
+    /// F6 chrome-focus key routing. Returns true when consumed.
+    /// Plain Tab/arrows keep editing when chrome mode is off.
+    fn chrome_key(&mut self, key: Key, m: Modifiers) -> bool {
+        if key == Key::F(6) {
+            self.chrome_focus = !self.chrome_focus;
+            self.status = if self.chrome_focus {
+                "Chrome focus — Tab/arrows move, Enter activates, F6/Esc back to editor".into()
+            } else {
+                "Editor focus".into()
+            };
+            if self.chrome_focus && self.a11y.focused_id().is_none() {
+                let outcome = self.a11y.handle_key(A11yKey::Tab);
+                self.after_focus_move(outcome);
+            }
+            return true;
+        }
+        if !self.chrome_focus {
+            return false;
+        }
+        // Typing into a focused text field stays field editing.
+        let field_focused = matches!(
+            self.a11y.focused_id(),
+            Some("find-field" | "replace-field" | "path-field" | "goto-field")
+        );
+        if field_focused && matches!(key, Key::Backspace) {
+            return false;
+        }
+        let akey = match key {
+            Key::Tab if m.shift => Some(A11yKey::ShiftTab),
+            Key::Tab => Some(A11yKey::Tab),
+            Key::Left => Some(A11yKey::Left),
+            Key::Right => Some(A11yKey::Right),
+            Key::Up => Some(A11yKey::Up),
+            Key::Down => Some(A11yKey::Down),
+            Key::Home => Some(A11yKey::Home),
+            Key::End => Some(A11yKey::End),
+            Key::PageUp => Some(A11yKey::PageUp),
+            Key::PageDown => Some(A11yKey::PageDown),
+            Key::Enter => Some(A11yKey::Enter),
+            Key::Space => Some(A11yKey::Space),
+            Key::Char(c) if m.alt => Some(A11yKey::AccessKey(c)),
+            Key::Escape => {
+                self.chrome_focus = false;
+                self.focus = Focus::Editor;
+                self.status = "Editor focus".into();
+                return true;
+            }
+            // Suppress document editing while traversing chrome
+            // (field text arrives via Event::Text, gated there).
+            Key::Char(_) | Key::Backspace | Key::Delete => return true,
+            _ => None,
+        };
+        match akey {
+            Some(k) => {
+                let outcome = self.a11y.handle_key(k);
+                if let A11yKeyOutcome::Activate(id) = outcome {
+                    self.activate(&id);
+                } else {
+                    self.after_focus_move(outcome);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drain AT commands (AT-SPI Action/Focus/EditableText/
+    /// Selection, issue #9) through the same activation paths.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id)
+                        && (action_id.starts_with("tab:") || action_id.starts_with("outline:"))
+                    {
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "find-field" => {
+                        self.find_open = true;
+                        self.find_query = text;
+                        self.focus = Focus::Find;
+                        self.do_find(true);
+                    }
+                    "replace-field" => {
+                        self.find_open = true;
+                        self.replace_text = text;
+                        self.focus = Focus::Replace;
+                    }
+                    "path-field" => {
+                        self.path_text = text;
+                        self.focus = Focus::Path;
+                    }
+                    "goto-field" => {
+                        self.goto_open = true;
+                        self.goto_text = text;
+                        self.focus = Focus::Goto;
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Text Editor", Rect::new(0.0, 0.0, 1280.0, 800.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                // No range/caret/multi-selection AT surface yet:
+                // honestly unhandled, not faked.
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
+    }
+
     fn run_action(&mut self, action: Action) {
         match action {
             Action::New => {
@@ -741,7 +986,7 @@ impl App {
                     ThemeKind::Dark => ThemeKind::Glass,
                     ThemeKind::Glass => ThemeKind::Light,
                 };
-                self.theme = suite::theme_for(next);
+                self.theme = self.a11y.theme(next);
                 self.dark = next != ThemeKind::Light;
                 self.status = match next {
                     ThemeKind::Light => "Light theme",
@@ -1047,8 +1292,87 @@ fn expand_tabs(line: &str) -> String {
 }
 
 // ---------------------------------------------------------------- draw
+
+/// Semantic id + accessible name for a toolbar/find action.
+fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
+    match action {
+        Action::New => (
+            "act:new",
+            HitMeta::button("New tab")
+                .shortcut("Ctrl+N")
+                .access_key('n'),
+        ),
+        Action::Open => (
+            "act:open",
+            HitMeta::button("Open file")
+                .shortcut("Ctrl+O")
+                .access_key('o'),
+        ),
+        Action::Save => (
+            "act:save",
+            HitMeta::button("Save").shortcut("Ctrl+S").access_key('s'),
+        ),
+        Action::Find => (
+            "act:find",
+            HitMeta::button("Find").shortcut("Ctrl+F").access_key('f'),
+        ),
+        Action::Replace => ("act:replace", HitMeta::button("Replace").shortcut("Ctrl+H")),
+        Action::Comment => (
+            "act:comment",
+            HitMeta::button("Toggle comment").shortcut("Ctrl+/"),
+        ),
+        Action::Duplicate => (
+            "act:duplicate",
+            HitMeta::button("Duplicate line").shortcut("Ctrl+D"),
+        ),
+        Action::Goto => ("act:goto", HitMeta::button("Go to line").shortcut("Ctrl+G")),
+        Action::Outline => (
+            "act:outline",
+            HitMeta::button("Outline")
+                .role(ui::Role::ToggleButton)
+                .checked(app.outline_open)
+                .shortcut("Ctrl+Shift+O"),
+        ),
+        Action::FontDown => (
+            "act:font-down",
+            HitMeta::button("Decrease font size").shortcut("Ctrl+-"),
+        ),
+        Action::FontUp => (
+            "act:font-up",
+            HitMeta::button("Increase font size").shortcut("Ctrl+="),
+        ),
+        Action::Theme => ("act:theme", HitMeta::button("Cycle theme")),
+        Action::FindPrev => (
+            "act:find-prev",
+            HitMeta::button("Previous match").shortcut("Shift+F3"),
+        ),
+        Action::FindNext => (
+            "act:find-next",
+            HitMeta::button("Next match").shortcut("F3"),
+        ),
+        Action::ReplaceOne => ("act:replace-one", HitMeta::button("Replace")),
+        Action::ReplaceAll => ("act:replace-all", HitMeta::button("Replace all")),
+        Action::ToggleCase => (
+            "act:toggle-case",
+            HitMeta::button("Match case")
+                .role(ui::Role::ToggleButton)
+                .checked(app.case_sensitive),
+        ),
+        Action::ToggleWord => (
+            "act:toggle-word",
+            HitMeta::button("Whole word")
+                .role(ui::Role::ToggleButton)
+                .checked(app.whole_word),
+        ),
+        Action::CloseFind => (
+            "act:close-find",
+            HitMeta::button("Close find").shortcut("Esc"),
+        ),
+    }
+}
+
 fn draw(
-    app: &App,
+    app: &mut App,
     ui_text: &Text,
     mono: &Text,
     fb: &mut Framebuffer,
@@ -1057,7 +1381,11 @@ fn draw(
     scale: f32,
     blink_on: bool,
 ) {
-    let t = &app.theme;
+    let t = app.theme;
+    app.hits.clear();
+    // Path/go-to cards are modal: only their field registers,
+    // so keyboard/AT cannot reach covered chrome.
+    let modal = app.path_mode.is_some() || app.goto_open;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.clear(t.background);
@@ -1066,8 +1394,8 @@ fn draw(
     suite::panel_gradient(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        app.a11y.palette(t.kind).chrome_top,
+        app.a11y.palette(t.kind).chrome_bottom,
         t.is_glass(),
     );
     let tabs = tab_rects(app, w);
@@ -1083,6 +1411,27 @@ fn draw(
             Color::WHITE.with_alpha(24)
         };
         p.rounded_rect(*rect, 8.0, fill);
+        if !modal {
+            app.hits.push_semantic(
+                *rect,
+                format!("tab:{i}"),
+                HitMeta::button(format!(
+                    "{}{}",
+                    doc.title(),
+                    if doc.dirty { ", unsaved changes" } else { "" }
+                ))
+                .role(ui::Role::Tab)
+                .selected(active)
+                .group("Editor tabs"),
+            );
+            if active {
+                app.hits.push_semantic(
+                    Rect::new(rect.right() - 30.0, rect.y(), 30.0, rect.height()),
+                    format!("close:{i}"),
+                    HitMeta::button(format!("Close tab {}", doc.title())).shortcut("Ctrl+W"),
+                );
+            }
+        }
         if active {
             p.fill_rect(
                 Rect::new(
@@ -1142,10 +1491,17 @@ fn draw(
         suite::list_row(
             &mut p,
             plus,
-            &suite::palette(t.kind),
+            &app.a11y.palette(t.kind),
             plus.contains(app.hover),
             false,
         );
+        if !modal {
+            app.hits.push_semantic(
+                plus,
+                "new-tab",
+                HitMeta::button("New tab").shortcut("Ctrl+N"),
+            );
+        }
         ui_text.draw(
             &mut p,
             "+",
@@ -1160,6 +1516,10 @@ fn draw(
     p.fill_rect(Rect::new(0.0, tab_h(), w, tool_h()), t.surface);
     p.fill_rect(Rect::new(0.0, tab_h() + tool_h() - 1.0, w, 1.0), t.border);
     for (rect, action, label) in toolbar_buttons(w) {
+        if !modal {
+            let (id, meta) = action_meta(action, app);
+            app.hits.push_semantic(rect, id, meta.group("Toolbar"));
+        }
         let hovered = rect.contains(app.hover);
         let toggled = action == Action::Outline && app.outline_open;
         suite::button_surface(
@@ -1170,7 +1530,7 @@ fn draw(
             } else {
                 suite::Btn::Normal
             },
-            &suite::palette(t.kind),
+            &app.a11y.palette(t.kind),
             suite::BtnState {
                 hover: hovered,
                 focused: toggled,
@@ -1191,6 +1551,20 @@ fn draw(
     // ---- editor area
     let area = editor_rect(app, w, h);
     p.fill_rect(area, t.content);
+    if !modal {
+        let (line, col) = app.editor.doc().line_col(app.editor.doc().cursor);
+        app.hits.push_semantic(
+            area,
+            "editor-surface",
+            HitMeta::button(format!(
+                "Editor, {}, line {}, column {}",
+                app.editor.doc().title(),
+                line + 1,
+                col + 1
+            ))
+            .role(ui::Role::TextField),
+        );
+    }
     let doc = app.editor.doc();
     let lh = app.line_height();
     let char_w = mono.width("M", app.font_size).max(1.0);
@@ -1351,7 +1725,7 @@ fn draw(
                 let sv = vcol_of_byte(span.start);
                 let ev = vcol_of_byte(span.end);
                 draw_run(&mut p, plain_from, sv, t.text);
-                draw_run(&mut p, sv, ev, token_color(span.kind, app.dark, t));
+                draw_run(&mut p, sv, ev, token_color(span.kind, app.dark, &t));
                 plain_from = ev;
             }
         }
@@ -1448,6 +1822,15 @@ fn draw(
                 app.focus == Focus::Replace,
             ),
         ] {
+            if !modal {
+                let (id, name) = if placeholder == "Find" {
+                    ("find-field", "Find")
+                } else {
+                    ("replace-field", "Replace with")
+                };
+                app.hits
+                    .push_semantic(field, id, HitMeta::button(name).role(ui::Role::TextField));
+            }
             p.rounded_rect(field, 6.0, t.content);
             p.border(
                 field,
@@ -1511,6 +1894,11 @@ fn draw(
             );
         }
         for (rect, action, label) in buttons {
+            if !modal {
+                let (id, meta) = action_meta(action, app);
+                app.hits
+                    .push_semantic(rect, id, meta.group("Find and replace"));
+            }
             let toggled = (action == Action::ToggleCase && app.case_sensitive)
                 || (action == Action::ToggleWord && app.whole_word);
             let hovered = rect.contains(app.hover);
@@ -1531,6 +1919,14 @@ fn draw(
                 rect.center().y + 4.5,
                 12.5,
                 t.text,
+            );
+        }
+        if !modal {
+            let (id, meta) = action_meta(Action::CloseFind, app);
+            app.hits.push_semantic(
+                Rect::new(card.right() - 28.0, card.y(), 24.0, 24.0),
+                id,
+                meta.group("Find and replace"),
             );
         }
         ui_text.draw(
@@ -1566,6 +1962,15 @@ fn draw(
             card.y() + 22.0,
             12.5,
             t.text_muted,
+        );
+        app.hits.push_semantic(
+            field,
+            "path-field",
+            HitMeta::button(match mode {
+                PathMode::Open => "Open file path",
+                PathMode::SaveAs => "Save as path",
+            })
+            .role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -1611,6 +2016,11 @@ fn draw(
             card.y() + 22.0,
             12.5,
             t.text_muted,
+        );
+        app.hits.push_semantic(
+            field,
+            "goto-field",
+            HitMeta::button("Go to line").role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -1723,6 +2133,21 @@ fn draw(
                 panel.width() - 16.0,
                 OUTLINE_ROW_H - 4.0,
             );
+            if !modal {
+                app.hits.push_semantic(
+                    row,
+                    format!("outline:{idx}"),
+                    HitMeta::button(format!(
+                        "{}, {}, line {}",
+                        item.name,
+                        item.kind.badge(),
+                        item.line + 1
+                    ))
+                    .role(ui::Role::ListItem)
+                    .selected(current == Some(idx))
+                    .group("Outline symbols"),
+                );
+            }
             let is_current = current == Some(idx);
             if is_current {
                 p.rounded_rect(row, 7.0, t.surface_selected);
@@ -1789,6 +2214,18 @@ fn draw(
 
     // ---- minimap strip (whole-file density, click/drag to scroll)
     if let Some(strip) = minimap_rect(app, w, h) {
+        if !modal {
+            app.hits.push_semantic(
+                strip,
+                "minimap",
+                HitMeta::button(format!(
+                    "Minimap, line {} of {}",
+                    cur_line + 1,
+                    doc.line_count()
+                ))
+                .role(ui::Role::Image),
+            );
+        }
         p.fill_rect(strip, t.surface);
         p.fill_rect(
             Rect::new(strip.x(), strip.y(), 1.0, strip.height()),
@@ -1843,11 +2280,11 @@ fn draw(
     suite::panel_gradient(
         &mut p,
         Rect::new(0.0, sy, w, status_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        app.a11y.palette(t.kind).chrome_top,
+        app.a11y.palette(t.kind).chrome_bottom,
         t.is_glass(),
     );
-    p.fill_rect(Rect::new(0.0, sy, w, 1.0), suite::palette(t.kind).accent);
+    p.fill_rect(Rect::new(0.0, sy, w, 1.0), app.a11y.palette(t.kind).accent);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
         "Ln {}, Col {}{}{}   ·   {}",
@@ -1895,6 +2332,27 @@ fn draw(
             Color::rgb(0xc9, 0xd6, 0xe6)
         },
     );
+    if !modal {
+        app.hits.push_semantic(
+            Rect::new(0.0, sy, w, status_h()),
+            "status-bar",
+            HitMeta::button(format!("{} — {}", left, right))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+    // One registry for pointer, keyboard and AT (issue #9).
+    app.a11y.sync_hits(&app.hits);
+    if app.chrome_focus {
+        let pal = app.a11y.palette(t.kind);
+        app.a11y.draw_focus_ring(&mut p, &pal);
+    }
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Text Editor", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
 /// Keep the caret on screen (vertical + horizontal).
@@ -2036,7 +2494,7 @@ Ctrl+=/- font size. Session (tabs, settings, unsaved-buffer
 recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ctrl+Shift+D add occurrence,
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
-Snippets: type a prefix (fn, impl, for, test...) then Tab.
+Snippets: type a prefix (fn, impl, for, test...) then Tab.\nAccessibility: F6 chrome-focus (Tab/arrows/Enter), AT-SPI on Unix.
 Outline + minimap: click to jump/scroll."
         );
         return;
@@ -2100,6 +2558,11 @@ Outline + minimap: click to jump/scroll."
         app.run_action(Action::Goto);
         app.goto_text = "12:5".into();
     }
+    if demo && std::env::var_os("CRABBY_EDIT_A11Y").is_some() {
+        app.chrome_focus = true;
+        app.status =
+            "Chrome focus — Tab/arrows move, Enter activates, F6/Esc back to editor".into();
+    }
     // Session persistence: settings + recent always restore;
     // tabs restore only when no files were named on the command
     // line. Demo mode never touches the real session file.
@@ -2154,8 +2617,14 @@ Outline + minimap: click to jump/scroll."
         ensure_visible(&mut app, w as f32, h as f32, &mono);
         let mut fb = Framebuffer::new(w, h);
         draw(
-            &app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
+            &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
         );
+        if app.chrome_focus {
+            app.a11y.focus("act:save");
+            draw(
+                &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
+            );
+        }
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -2182,10 +2651,22 @@ Outline + minimap: click to jump/scroll."
         }
     };
     let (mut w, mut h) = window.size();
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Text Editor"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let start = Instant::now();
     let mut last_blink = true;
     let mut dirty = true;
     loop {
+        if app.poll_a11y_commands() {
+            dirty = true;
+        }
         if app.last_external_check.elapsed() > Duration::from_secs(2)
             && app.check_external_changes()
         {
@@ -2276,12 +2757,23 @@ Outline + minimap: click to jump/scroll."
                 dirty = true;
             }
             Some(Event::PasteText(s)) => {
-                match app.focus {
-                    Focus::Editor => app.editor.doc_mut().multi_insert(&s.replace("\r\n", "\n")),
-                    Focus::Find => app.find_query.push_str(s.trim()),
-                    Focus::Replace => app.replace_text.push_str(s.trim()),
-                    Focus::Path => app.path_text.push_str(s.trim()),
-                    Focus::Goto => app.goto_text.push_str(s.trim()),
+                if app.chrome_focus
+                    && !matches!(
+                        app.a11y.focused_id(),
+                        Some("find-field" | "replace-field" | "path-field" | "goto-field")
+                    )
+                {
+                    // Chrome traversal: paste does not edit.
+                } else {
+                    match app.focus {
+                        Focus::Editor => {
+                            app.editor.doc_mut().multi_insert(&s.replace("\r\n", "\n"))
+                        }
+                        Focus::Find => app.find_query.push_str(s.trim()),
+                        Focus::Replace => app.replace_text.push_str(s.trim()),
+                        Focus::Path => app.path_text.push_str(s.trim()),
+                        Focus::Goto => app.goto_text.push_str(s.trim()),
+                    }
                 }
                 dirty = true;
             }
@@ -2297,7 +2789,14 @@ Outline + minimap: click to jump/scroll."
             }
             Some(Event::Text(s)) => {
                 let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
-                if !clean.is_empty() {
+                if app.chrome_focus
+                    && !matches!(
+                        app.a11y.focused_id(),
+                        Some("find-field" | "replace-field" | "path-field" | "goto-field")
+                    )
+                {
+                    // Chrome traversal: typing does not edit.
+                } else if !clean.is_empty() {
                     match app.focus {
                         Focus::Editor => app.editor.doc_mut().multi_insert(&clean),
                         Focus::Find => {
@@ -2344,7 +2843,7 @@ Outline + minimap: click to jump/scroll."
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(
-                &app, &ui_text, &mono, &mut fb, w as f32, h as f32, scale, blink_on,
+                &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, scale, blink_on,
             );
             window.present(fb.pixels(), pw, ph);
             dirty = false;
@@ -2363,6 +2862,12 @@ fn minimap_jump(app: &mut App, strip: Rect, y: f32) {
 }
 
 fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers: Modifiers) {
+    if let Some(id) = app.hits.hit(pt).map(str::to_string) {
+        app.a11y.pointer_focus(&id);
+        if id == "editor-surface" {
+            app.chrome_focus = false;
+        }
+    }
     // Tabs + new-tab button.
     let tabs = tab_rects(app, w);
     for (i, rect) in tabs.iter().enumerate() {
@@ -2550,6 +3055,9 @@ fn handle_key(
     window: &mut Box<dyn platform::Window>,
 ) -> bool {
     let primary = m.primary();
+    if app.chrome_key(key, m) {
+        return false;
+    }
     // Ctrl+K folding chord: the second key may carry Ctrl or not
     // (VS Code style). Anything unrecognised cancels the chord.
     if app.pending_chord {
@@ -2876,4 +3384,130 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    fn drawn() -> App {
+        let mut app = demo_app(ThemeKind::Dark);
+        redraw(&mut app);
+        app
+    }
+    fn redraw(app: &mut App) {
+        let ui_text = Text::ui();
+        let mono = Text::mono();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(app, &ui_text, &mono, &mut fb, 1280.0, 800.0, 1.0, true);
+    }
+
+    #[test]
+    fn f6_chrome_traversal_and_activation_parity() {
+        let mut app = drawn();
+        // Plain Tab is not consumed outside chrome mode (indent).
+        assert!(!app.chrome_key(Key::Tab, Modifiers::NONE));
+        assert!(app.chrome_key(Key::F(6), Modifiers::NONE));
+        assert!(app.chrome_focus);
+        assert!(app.a11y.focused_id().is_some());
+        // Traverse with redraws between keys, like the real loop.
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            assert!(app.chrome_key(Key::Tab, Modifiers::NONE));
+            redraw(&mut app);
+            seen.push(app.a11y.focused_id().unwrap_or("").to_string());
+        }
+        assert!(seen.iter().any(|id| id.starts_with("tab:")), "{seen:?}");
+        // Toolbar is one roving Tab stop; arrows reach Save.
+        app.a11y.focus("act:new");
+        assert!(app.chrome_key(Key::Right, Modifiers::NONE));
+        assert!(app.chrome_key(Key::Right, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("act:save"));
+        assert!(seen.iter().any(|id| id == "editor-surface"), "{seen:?}");
+        // Arrow onto a tab selects it.
+        app.a11y.focus("tab:0");
+        assert!(app.chrome_key(Key::Right, Modifiers::NONE));
+        redraw(&mut app);
+        assert_eq!(app.editor.active, 1);
+        // Enter on Outline toggles it through activate().
+        let was = app.outline_open;
+        app.a11y.focus("act:outline");
+        assert!(app.chrome_key(Key::Enter, Modifiers::NONE));
+        assert_eq!(app.outline_open, !was);
+        // Alt access key reaches Save; Esc exits to the editor.
+        assert!(app.chrome_key(
+            Key::Char('s'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("act:save"));
+        assert!(app.chrome_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.chrome_focus);
+    }
+
+    #[test]
+    fn published_tree_named_roles_and_clean_audit() {
+        let app = drawn();
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Text Editor", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(issues.is_empty(), "{issues:?}");
+        let node = node.expect("published tree");
+        let mut flat = Vec::new();
+        let mut stack = vec![&node];
+        while let Some(n) = stack.pop() {
+            flat.push(n);
+            stack.extend(n.children.iter());
+        }
+        // Unique ids, every control named.
+        let mut ids: Vec<&str> = flat.iter().filter_map(|n| n.action_id.as_deref()).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate ids");
+        assert!(flat.iter().all(|n| !n.name.trim().is_empty()));
+        let role_of = |id: &str| {
+            flat.iter()
+                .find(|n| n.action_id.as_deref() == Some(id))
+                .map(|n| ui::atspi::AtspiRole::from_role(n.role).name())
+        };
+        assert_eq!(role_of("tab:0"), Some("page tab"));
+        assert_eq!(role_of("act:save"), Some("push button"));
+        assert_eq!(role_of("find-field"), Some("entry"));
+        assert_eq!(role_of("editor-surface"), Some("entry"));
+        assert_eq!(role_of("status-bar"), Some("status bar"));
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = drawn();
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "find-field".into(),
+            text: "Mode".into(),
+        });
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Editor tabs".into(),
+            index: 2,
+            mode: ui::SelectMode::Replace,
+        });
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "act:toggle-case".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.find_query, "Mode");
+        assert_eq!(app.editor.active, 2);
+        assert!(app.case_sensitive);
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn modal_path_card_registers_only_its_field() {
+        let mut app = drawn();
+        app.run_action(Action::Open);
+        redraw(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert_eq!(ids, vec!["path-field"]);
+    }
 }
