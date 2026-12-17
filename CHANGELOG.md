@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Media AAC tools + playback)
+- **Media**: AAC TNS/PNS/intensity-stereo tools are now
+  applied (PNS noise at coded energy with cross-frame
+  generator state, intensity reconstruction, TNS AR
+  filtering from formula-dequantized reflection
+  coefficients) and AAC-LC mono/stereo ADTS streams play:
+  `AacDecoder` streams interleaved PCM and seeks with
+  overlap priming. Against ffmpeg's decode of the pinned
+  fixtures, stereo RMS error is 3.8e-4 (58 dB SNR; 43 dB
+  before tools), mono 3.3e-4 (59 dB). Honest limits:
+  HE-AAC SBR/PS not applied (LC core plays), multichannel
+  and Main/SSR/LTP AAC and MP4/M4A AAC remain
+  indexed-only with named reasons. No UI change, no new
+  dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
