@@ -33,10 +33,14 @@ pub use convert::{
 };
 pub use engine::{evaluate, evaluate_with_x, format_number, gamma, AngleMode, CalcError};
 pub use graph::{
-    analysis_summary, derivative, find_extrema, find_roots, integrate, sample_series, value_table,
-    Extremum, ExtremumKind, Sample,
+    analysis_summary, derivative, find_extrema, find_intersections, find_roots, integrate,
+    intersection_summary, sample_series, sample_visible, trace_selected, value_table, Extremum,
+    ExtremumKind, GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_FUNCTIONS,
 };
-pub use persist::{deserialize_into, load_into, save as save_store, serialize as serialize_store};
+pub use persist::{
+    deserialize_into, deserialize_with_graph_into, load_into, load_with_graph_into,
+    save as save_store, save_with_graph, serialize as serialize_store, serialize_with_graph,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 
 /// Wall-clock Unix seconds for audit entries.

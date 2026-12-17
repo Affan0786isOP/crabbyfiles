@@ -8,8 +8,9 @@
 //!                     [--store PATH]
 //!   crabby-calculator --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER / _STORE.
-//! With --store, the history tape, memory register and angle
-//! mode persist across runs (demo/render never write).
+//! With --store, the history tape, memory register, angle
+//! mode and graphing functions persist across runs
+//! (demo/render never write).
 //!
 //! Keyboard: digits and operators type into the expression,
 //! Enter evaluates, Backspace deletes a token, Esc clears,
@@ -27,9 +28,11 @@ use crabby_calculator::analysis::{
 };
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
-use crabby_calculator::engine::{evaluate_with_x, AngleMode};
-use crabby_calculator::graph::{analysis_summary, derivative, integrate};
-use crabby_calculator::persist::{load_into, save};
+use crabby_calculator::graph::{
+    analysis_summary, find_intersections, intersection_summary, sample_visible, trace_selected,
+    GraphFunction, GraphState, Intersection, MAX_GRAPH_FUNCTIONS,
+};
+use crabby_calculator::persist::{load_with_graph_into, save_with_graph};
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -67,9 +70,9 @@ struct App {
     prog_word: WordSize,
     prog_pending: Option<(u64, BitOp)>,
     prog_entry: String,
-    // Graphing tab
-    graph_expr: String,
-    graph_range: f64,
+    // Graphing tab: up to 4 functions, selected slot is edited
+    graph: GraphState,
+    graph_cache: Option<(String, Vec<Intersection>, String)>,
     // Date & Stats tab
     stats_text: String,
     focus_stats: bool,
@@ -82,6 +85,7 @@ struct App {
 }
 
 impl App {
+    #[cfg(test)]
     fn new(kind: ThemeKind, demo: bool) -> Self {
         Self::with_store(kind, demo, None)
     }
@@ -114,8 +118,12 @@ impl App {
             prog_word: WordSize::Bits32,
             prog_pending: None,
             prog_entry: String::new(),
-            graph_expr: "sin(x) + x/4".into(),
-            graph_range: 10.0,
+            graph: if demo {
+                GraphState::demo()
+            } else {
+                GraphState::new()
+            },
+            graph_cache: None,
             stats_text: "2, 4, 4, 4, 5, 5, 7, 9, 42".into(),
             focus_stats: false,
             date_a: Date::new(2026, 12, 15).unwrap(),
@@ -128,10 +136,10 @@ impl App {
         };
         if !demo {
             if let Some(path) = &app.store_path {
-                match load_into(&mut app.calc, path) {
+                match load_with_graph_into(&mut app.calc, &mut app.graph, path) {
                     Ok(()) => {
                         app.status = format!(
-                            "History and memory loaded from {}. Enter evaluates.",
+                            "History, memory and graph loaded from {}. Enter evaluates.",
                             path.display()
                         );
                     }
@@ -150,7 +158,7 @@ impl App {
             return;
         }
         if let Some(path) = &self.store_path {
-            if let Err(e) = save(&self.calc, path) {
+            if let Err(e) = save_with_graph(&self.calc, Some(&self.graph), path) {
                 self.status = format!("Could not save history: {e}");
             }
         }
@@ -179,7 +187,7 @@ impl App {
                     1 => "Scientific: function keys wrap the current expression.".into(),
                     2 => "Unit converter. No currency: live rates need a network service.".into(),
                     3 => "Programmer: bitwise ops, word sizes and a clickable bit grid.".into(),
-                    4 => "Graphing: type an expression in x (radians), or pick a preset.".into(),
+                    4 => "Graphing: up to 4 functions in x (radians). Click a legend chip to edit it, its swatch to show/hide.".into(),
                     _ => "Date difference, dataset statistics and loan maths.".into(),
                 };
             }
@@ -214,20 +222,75 @@ impl App {
         }
         // Graphing
         if let Some(expr) = id.strip_prefix("graph-preset:") {
-            self.graph_expr = expr.to_string();
-            self.status = format!("Graphing y = {expr} (radians).");
+            self.graph.set_selected_expr(expr);
+            self.status = format!(
+                "Graphing {} = {expr} (radians).",
+                GraphFunction::label(self.graph.selected)
+            );
+            self.persist();
+            return;
+        }
+        if let Some(n) = id.strip_prefix("graph-select:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self.graph.select(i) {
+                    self.status = format!(
+                        "Editing {} = {} (radians). Trace follows {}.",
+                        GraphFunction::label(i),
+                        self.graph.selected_expr(),
+                        GraphFunction::label(i)
+                    );
+                    self.persist();
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("graph-toggle:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(visible) = self.graph.toggle_visible(i) {
+                    self.status = format!(
+                        "{} {}.",
+                        GraphFunction::label(i),
+                        if visible { "shown" } else { "hidden" }
+                    );
+                    self.persist();
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("graph-remove:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self.graph.select(i) && self.graph.remove_selected() {
+                    self.status = format!("Removed {}.", GraphFunction::label(i));
+                    self.persist();
+                }
+            }
+            return;
+        }
+        if id == "graph-add" {
+            if self.graph.add_function("cos(x)") {
+                self.status = format!(
+                    "Added {}: type an expression in x.",
+                    GraphFunction::label(self.graph.selected)
+                );
+                self.persist();
+            } else {
+                self.status = format!("Graphing holds at most {MAX_GRAPH_FUNCTIONS} functions.");
+            }
             return;
         }
         if id == "graph-zoom-in" {
-            self.graph_range = (self.graph_range / 1.5).max(1.0);
+            self.graph.range = (self.graph.range / 1.5).max(1.0);
+            self.persist();
             return;
         }
         if id == "graph-zoom-out" {
-            self.graph_range = (self.graph_range * 1.5).min(1000.0);
+            self.graph.range = (self.graph.range * 1.5).min(1000.0);
+            self.persist();
             return;
         }
         if id == "graph-clear" {
-            self.graph_expr.clear();
+            self.graph.selected_expr_mut().clear();
+            self.persist();
             return;
         }
         // Date & Stats
@@ -625,7 +688,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let right = match app.tab {
         2 => "No currency conversion (needs live rates)",
         3 => "Click bits to toggle them",
-        4 => "Graphing uses radians",
+        4 => "Graphing: 4 functions, radians, intersections marked",
         5 => "Gregorian calendar dates",
         _ => "Ctrl+C copy result  ·  Ctrl+V paste expression",
     };
@@ -1309,6 +1372,23 @@ fn small_button(
     );
 }
 
+/// Theme-aware slot colours: deep crab / teal / green / amber
+/// on Light paper, bright equivalents on Dark/Glass paper.
+fn graph_color(app: &App, pal: &Pal, index: usize) -> Color {
+    match index % 4 {
+        0 => {
+            if app.kind == ThemeKind::Light {
+                pal.accent
+            } else {
+                CRAB
+            }
+        }
+        1 => pal.info,
+        2 => pal.good,
+        _ => pal.warn,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_graph_tab(
     app: &mut App,
@@ -1321,7 +1401,9 @@ fn draw_graph_tab(
     pal: &Pal,
     glass: bool,
 ) {
-    // Expression field: y = <expr in x>
+    let sel = app.graph.selected;
+    let sel_color = graph_color(app, pal, sel);
+    // Expression field for the selected slot: yN = <expr in x>
     let field = Rect::new(x, y, w - 196.0, 46.0);
     if glass {
         p.rounded_rect(field, 12.0, pal.paper);
@@ -1329,9 +1411,21 @@ fn draw_graph_tab(
     } else {
         chrome::card(p, field, pal, glass);
     }
-    text.draw(p, "y =", x + 18.0, y + 30.0, 18.0, pal.muted);
-    let shown = text.fit(&app.graph_expr.clone(), 18.0, field.width() - 90.0);
-    text.draw(p, &shown, x + 62.0, y + 30.0, 18.0, pal.ink);
+    p.border(field, 12.0, 1.6, sel_color.with_alpha(170));
+    text.draw(
+        p,
+        &format!("{} =", GraphFunction::label(sel)),
+        x + 18.0,
+        y + 30.0,
+        18.0,
+        sel_color,
+    );
+    let shown = text.fit(
+        &app.graph.selected_expr().to_string(),
+        18.0,
+        field.width() - 110.0,
+    );
+    text.draw(p, &shown, x + 74.0, y + 30.0, 18.0, pal.ink);
     text.draw_right(
         p,
         "radians",
@@ -1355,14 +1449,13 @@ fn draw_graph_tab(
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
         app.hits.push(r, *id);
     }
-    // Presets.
+    // Presets apply to the selected slot.
     let presets = [
         "sin(x) + x/4",
         "x^2 - 2",
         "cos(x)*x/3",
         "1/x",
         "sqrt(x)",
-        "exp(-x^2/8)",
         "tan(x)",
     ];
     let mut px = x;
@@ -1373,7 +1466,7 @@ fn draw_graph_tab(
             break;
         }
         let r = Rect::new(px, py, bw, 32.0);
-        let active = app.graph_expr == preset;
+        let active = app.graph.selected_expr() == preset;
         small_button(
             text,
             p,
@@ -1387,15 +1480,104 @@ fn draw_graph_tab(
         px += bw + 8.0;
     }
 
+    // Legend: one chip per slot (click chip to select/edit,
+    // click its colour swatch to show/hide, x removes it),
+    // plus an add chip while a slot is free.
+    let legend_y = y + 100.0;
+    let slots = app.graph.functions.len();
+    let chips = slots + usize::from(slots < MAX_GRAPH_FUNCTIONS);
+    let chip_w = (w - (chips - 1) as f32 * 8.0) / chips as f32;
+    for i in 0..chips {
+        let r = Rect::new(x + i as f32 * (chip_w + 8.0), legend_y, chip_w, 38.0);
+        if i == slots {
+            small_button(
+                text,
+                p,
+                r,
+                "+ Add function",
+                Btn::Ghost,
+                pal,
+                r.contains(app.hover),
+            );
+            app.hits.push(r, "graph-add");
+            continue;
+        }
+        let f = app.graph.functions[i].clone();
+        let color = graph_color(app, pal, i);
+        let selected = i == sel;
+        let fill = if selected {
+            pal.card_sel
+        } else if glass {
+            pal.paper
+        } else {
+            pal.card
+        };
+        p.rounded_rect(r, 9.0, fill);
+        p.border(
+            r,
+            9.0,
+            if selected { 1.8 } else { 1.0 },
+            if selected { color } else { pal.border },
+        );
+        app.hits.push(r, format!("graph-select:{i}"));
+        // Visibility swatch: filled = shown, hollow = hidden.
+        let sw = Rect::new(r.x() + 8.0, r.y() + 11.0, 16.0, 16.0);
+        if f.visible {
+            p.rounded_rect(sw, 4.0, color);
+        } else {
+            p.border(sw, 4.0, 1.6, color.with_alpha(150));
+            p.line(
+                Point::new(sw.x() + 2.0, sw.y() + 14.0),
+                Point::new(sw.x() + 14.0, sw.y() + 2.0),
+                1.6,
+                color.with_alpha(150),
+            );
+        }
+        app.hits.push(
+            Rect::new(r.x() + 2.0, r.y() + 4.0, 28.0, 30.0),
+            format!("graph-toggle:{i}"),
+        );
+        let ink = if f.visible { pal.ink } else { pal.faint };
+        let label = format!(
+            "{} = {}{}",
+            GraphFunction::label(i),
+            if f.expr.trim().is_empty() {
+                "(empty)"
+            } else {
+                f.expr.trim()
+            },
+            if f.visible { "" } else { "  hidden" }
+        );
+        let shown = text.fit(&label, 12.5, chip_w - 62.0);
+        text.draw(p, &shown, r.x() + 32.0, r.y() + 24.0, 12.5, ink);
+        if slots > 1 {
+            let xr = Rect::new(r.x() + chip_w - 28.0, r.y() + 5.0, 24.0, 28.0);
+            text.draw_center(
+                p,
+                "x",
+                xr.x() + 12.0,
+                xr.y() + 19.0,
+                13.0,
+                if xr.contains(app.hover) {
+                    pal.danger
+                } else {
+                    pal.faint
+                },
+                false,
+            );
+            app.hits.push(xr, format!("graph-remove:{i}"));
+        }
+    }
+
     // Plot card.
-    let plot = Rect::new(x, y + 102.0, w, h - 102.0);
+    let plot = Rect::new(x, y + 150.0, w, h - 150.0);
     if glass {
         p.rounded_rect(plot, 12.0, pal.paper);
         p.border(plot, 12.0, 1.0, pal.border);
     } else {
         chrome::card(p, plot, pal, glass);
     }
-    let range = app.graph_range;
+    let range = app.graph.range;
     let y_range = range * (plot.height() / plot.width()) as f64;
     let to_px = |vx: f64, vy: f64| -> Point {
         Point::new(
@@ -1477,35 +1659,70 @@ fn draw_graph_tab(
         pal.faint,
     );
 
-    // Sample the curve; break the line at errors/asymptotes.
-    let samples = 720;
-    let mut prev: Option<Point> = None;
-    let mut prev_y: Option<f64> = None;
+    p.push_clip(Rect::new(
+        plot.x() + 1.0,
+        plot.y() + 1.0,
+        plot.width() - 2.0,
+        plot.height() - 2.0,
+    ));
+    // Curves: every visible slot in its colour, selected
+    // thickest; sampling breaks at errors/asymptotes.
     let mut any = false;
-    for i in 0..=samples {
-        let vx = -range + 2.0 * range * i as f64 / samples as f64;
-        match evaluate_with_x(&app.graph_expr, AngleMode::Rad, vx) {
-            Ok(vy) if vy.is_finite() && vy.abs() <= y_range * 1.6 => {
-                let pt = to_px(vx, vy);
-                if let (Some(pp), Some(py)) = (prev, prev_y) {
-                    if (vy - py).abs() <= y_range * 1.2 {
-                        p.line(pp, pt, 2.6, CRAB);
+    for (i, samples) in sample_visible(&app.graph.functions, -range, range, 560, 0.3 * y_range) {
+        let color = graph_color(app, pal, i);
+        let width = if i == sel { 3.2 } else { 2.4 };
+        let mut prev: Option<Point> = None;
+        for s in samples {
+            match s.y {
+                Some(vy) if vy.abs() <= y_range * 1.6 => {
+                    let pt = to_px(s.x, vy);
+                    if let Some(pp) = prev {
+                        p.line(pp, pt, width, color);
                         any = true;
                     }
+                    prev = Some(pt);
                 }
-                prev = Some(pt);
-                prev_y = Some(vy);
-            }
-            _ => {
-                prev = None;
-                prev_y = None;
+                _ => prev = None,
             }
         }
     }
-    if app.graph_expr.trim().is_empty() {
+
+    // Intersections + selected analysis, cached on the exact
+    // function set so hover redraws stay cheap.
+    let cache_key = format!(
+        "{}|{}|{}",
+        range.to_bits(),
+        sel,
+        app.graph
+            .functions
+            .iter()
+            .map(|f| format!("{}:{}", f.visible as u8, f.expr))
+            .collect::<Vec<_>>()
+            .join(";")
+    );
+    if app.graph_cache.as_ref().map(|(k, _, _)| k) != Some(&cache_key) {
+        let points = find_intersections(&app.graph.functions, -range, range);
+        let summary = if app.graph.selected_expr().trim().is_empty() {
+            String::new()
+        } else {
+            analysis_summary(app.graph.selected_expr(), -range, range)
+        };
+        app.graph_cache = Some((cache_key, points, summary));
+    }
+    let (_, points, summary) = app.graph_cache.clone().unwrap();
+    for pt in &points {
+        if pt.y.abs() <= y_range {
+            let c = to_px(pt.x, pt.y);
+            p.circle(c, 5.5, pal.paper);
+            p.circle_border(c, 5.5, 2.0, pal.ink);
+            p.circle(c, 2.0, pal.ink);
+        }
+    }
+
+    if app.graph.visible_count() == 0 {
         text.draw_center(
             p,
-            "Type an expression in x, e.g. sin(x) + x/4",
+            "No visible function: show a legend slot or type an expression in x",
             plot.x() + plot.width() / 2.0,
             plot.y() + plot.height() / 2.0,
             15.0,
@@ -1515,7 +1732,7 @@ fn draw_graph_tab(
     } else if !any {
         text.draw_center(
             p,
-            "Nothing to plot in this range (check the expression)",
+            "Nothing to plot in this range (check the expressions)",
             plot.x() + plot.width() / 2.0,
             plot.y() + plot.height() / 2.0,
             15.0,
@@ -1523,55 +1740,76 @@ fn draw_graph_tab(
             false,
         );
     }
-    // Value readout at x = 0 / 1.
-    let readout = match (
-        evaluate_with_x(&app.graph_expr, AngleMode::Rad, 0.0),
-        evaluate_with_x(&app.graph_expr, AngleMode::Rad, 1.0),
-    ) {
-        (Ok(a), Ok(b)) => format!(
-            "f(0) = {}    f(1) = {}",
-            format_number((a * 1e6).round() / 1e6),
-            format_number((b * 1e6).round() / 1e6)
-        ),
-        (Ok(a), Err(_)) => format!("f(0) = {}", format_number((a * 1e6).round() / 1e6)),
-        _ => String::new(),
+
+    // Trace follows the selected function: hover x inside the
+    // plot, else x = 0. Marker only when the slot is visible.
+    let trace_x = if plot.contains(app.hover) {
+        -range + 2.0 * range * ((app.hover.x - plot.x()) / plot.width()) as f64
+    } else {
+        0.0
     };
-    if !readout.is_empty() {
-        text.draw_right(
-            p,
-            &readout,
-            plot.x() + plot.width() - 14.0,
-            plot.y() + 24.0,
-            13.0,
-            pal.muted,
-            false,
-        );
+    let trace = trace_selected(&app.graph, trace_x);
+    if let Some((_, ty, _)) = trace {
+        if app.graph.functions[sel].visible && ty.abs() <= y_range {
+            let c = to_px(trace_x, ty);
+            p.line(
+                Point::new(c.x, plot.y() + 64.0),
+                Point::new(c.x, plot.y() + plot.height() - 20.0),
+                1.0,
+                sel_color.with_alpha(110),
+            );
+            p.circle(c, 6.0, sel_color);
+            p.circle_border(c, 6.0, 1.8, pal.paper);
+        }
     }
-    // Numeric analysis (roots / extrema / integral) over the
-    // visible range; omitted parts are not computable there.
-    if any && !app.graph_expr.trim().is_empty() {
-        let summary = analysis_summary(&app.graph_expr, -range, range);
-        let shown = text.fit(&summary, 13.0, plot.width() - 28.0);
-        text.draw(p, &shown, plot.x() + 14.0, plot.y() + 24.0, 13.0, pal.muted);
-        // Derivative at 0 + definite integral over the visible
-        // range (numeric, engine graph module); honest n/a when
-        // the expression is not finite there.
-        let deriv = derivative(&app.graph_expr, 0.0)
-            .map(|v| format_number((v * 1e6).round() / 1e6))
-            .unwrap_or_else(|| "n/a".into());
-        let integral = integrate(&app.graph_expr, -range, range)
-            .map(|v| format_number((v * 1e6).round() / 1e6))
-            .unwrap_or_else(|| "n/a".into());
+    p.pop_clip();
+    let round = |v: f64| format_number((v * 1e6).round() / 1e6);
+    let trace_line = match trace {
+        Some((slot, ty, slope)) => format!(
+            "Trace {}: x = {}, y = {}{}",
+            GraphFunction::label(slot),
+            round(trace_x),
+            round(ty),
+            slope
+                .map(|s| format!(", slope = {}", round(s)))
+                .unwrap_or_default()
+        ),
+        None => format!(
+            "Trace {}: undefined at x = {}",
+            GraphFunction::label(sel),
+            round(trace_x)
+        ),
+    };
+    let inter_line = if app.graph.visible_count() >= 2 {
+        intersection_summary(&points)
+    } else {
+        "Show a second function to compute intersections".into()
+    };
+    let lines = [
+        inter_line,
+        format!("{}: {summary}", GraphFunction::label(sel)),
+        trace_line,
+    ];
+    let panel = Rect::new(
+        plot.x() + 8.0,
+        plot.y() + 8.0,
+        (plot.width() - 16.0).min(780.0),
+        60.0,
+    );
+    p.rounded_rect(panel, 8.0, pal.paper.with_alpha(215));
+    p.border(panel, 8.0, 1.0, pal.border.with_alpha(160));
+    for (row, line) in lines.iter().enumerate() {
+        if line.trim().ends_with(':') {
+            continue;
+        }
+        let shown = text.fit(line, 13.0, panel.width() - 12.0);
         text.draw(
             p,
-            &format!(
-                "f'(0) = {deriv}  ·  integral over [{}, {}] = {integral}",
-                -range, range
-            ),
+            &shown,
             plot.x() + 14.0,
-            plot.y() + 46.0,
+            plot.y() + 24.0 + row as f32 * 20.0,
             13.0,
-            pal.muted,
+            if row == 2 { pal.ink } else { pal.muted },
         );
     }
 }
@@ -2032,7 +2270,7 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CALCULATOR_THEME works too)
   --demo           Seeded history/memory, labelled DEMO DATA
-  --store <path>   Persist history tape, memory and angle mode
+  --store <path>   Persist history, memory, angle and graph
                    (env CRABBY_CALCULATOR_STORE too; demo and
                    render modes never write the store)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
@@ -2042,7 +2280,7 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
 
 Keyboard: digits/operators type the expression, Enter evaluates,
 Backspace deletes a token, Esc clears, Ctrl+C copies the result,
-Ctrl+V pastes an expression. Graphing evaluates in radians.
+Ctrl+V pastes an expression. Graphing plots up to 4 functions\nin x (radians) with legend toggles and intersections.
 Honest limit: no currency conversion (live rates need a
 network service).
 ";
@@ -2150,8 +2388,9 @@ fn main() {
                             }
                         }
                         4 => {
-                            if !c.is_control() && app.graph_expr.len() < 120 {
-                                app.graph_expr.push(c);
+                            if !c.is_control() && app.graph.selected_expr().len() < 120 {
+                                app.graph.selected_expr_mut().push(c);
+                                app.persist();
                             }
                         }
                         5 => {
@@ -2194,7 +2433,15 @@ fn main() {
                     }
                     PKey::Enter => match app.tab {
                         3 => app.prog_equals(),
-                        2 | 4 | 5 => {}
+                        4 => {
+                            app.persist();
+                            app.status = format!(
+                                "Graphing {} = {} (radians).",
+                                GraphFunction::label(app.graph.selected),
+                                app.graph.selected_expr()
+                            );
+                        }
+                        2 | 5 => {}
                         _ => {
                             app.calc.press(Key::Equals);
                             app.persist();
@@ -2203,7 +2450,7 @@ fn main() {
                     PKey::Escape => match app.tab {
                         2 => app.unit_value = "0".into(),
                         3 => app.activate("prog-clear"),
-                        4 => app.graph_expr.clear(),
+                        4 => app.activate("graph-clear"),
                         5 => app.focus_stats = false,
                         _ => app.calc.press(Key::Clear),
                     },
@@ -2211,7 +2458,8 @@ fn main() {
                         2 => app.activate("unit-back"),
                         3 => app.activate("prog-back"),
                         4 => {
-                            app.graph_expr.pop();
+                            app.graph.selected_expr_mut().pop();
+                            app.persist();
                         }
                         5 => {
                             if app.focus_stats {
@@ -2258,7 +2506,12 @@ mod gui_wiring_tests {
         assert_eq!(outliers(&values), vec![42.0]);
         assert!(geometric_mean(&values).is_some());
         assert!(histogram(&values).len() > 1);
-        assert!(derivative("x^2", 0.0).unwrap().abs() < 0.001);
+        assert!(
+            crabby_calculator::graph::derivative("x^2", 0.0)
+                .unwrap()
+                .abs()
+                < 0.001
+        );
     }
 
     #[test]
@@ -2280,6 +2533,57 @@ mod gui_wiring_tests {
         let mut demo = App::with_store(ThemeKind::Light, true, Some(demo_path.clone()));
         demo.press_named("eq");
         assert!(!demo_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn graph_actions_select_toggle_add_remove() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        assert_eq!(app.graph.functions.len(), 4);
+        assert_eq!(app.graph.visible_count(), 3);
+        app.activate("graph-select:1");
+        assert_eq!(app.graph.selected, 1);
+        assert_eq!(app.graph.selected_expr(), "cos(x)");
+        app.activate("graph-toggle:3");
+        assert!(app.graph.functions[3].visible);
+        app.activate("graph-add");
+        assert_eq!(app.graph.functions.len(), 4, "cap holds");
+        app.activate("graph-remove:3");
+        assert_eq!(app.graph.functions.len(), 3);
+        app.activate("graph-add");
+        assert_eq!(app.graph.functions.len(), 4);
+        assert_eq!(app.graph.selected, 3);
+        app.activate("graph-preset:tan(x)");
+        assert_eq!(app.graph.selected_expr(), "tan(x)");
+        // Slot colours are distinct in every theme.
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let themed = App::new(kind, true);
+            let pal = chrome::palette(kind);
+            let colors: Vec<_> = (0..4)
+                .map(|i| graph_color(&themed, &pal, i).to_argb_u32())
+                .collect();
+            let mut dedup = colors.clone();
+            dedup.sort_unstable();
+            dedup.dedup();
+            assert_eq!(dedup.len(), 4, "{kind:?} slot colours distinct");
+        }
+    }
+
+    #[test]
+    fn store_persists_graph_functions() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-calc-graph-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("calc.store");
+        let _ = std::fs::remove_file(&path);
+        let mut app = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        app.activate("graph-add");
+        app.activate("graph-preset:x^2 - 2");
+        app.activate("graph-toggle:0");
+        let back = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        assert_eq!(back.graph.functions.len(), 2);
+        assert_eq!(back.graph.selected, 1);
+        assert_eq!(back.graph.selected_expr(), "x^2 - 2");
+        assert!(!back.graph.functions[0].visible);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
