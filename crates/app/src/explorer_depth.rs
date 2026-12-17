@@ -1113,6 +1113,12 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.handle_access_key('e', w, h);
             app.tab().status = "Keyboard focus: Search (Alt+E)".to_string();
         }
+        "network-ftp" => {
+            // Live FTP listing over a loopback mock server: the
+            // header shows the Ctrl+D download / Del recursive
+            // delete hints with a folder selected.
+            app.seed_network_ftp_scene();
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);
