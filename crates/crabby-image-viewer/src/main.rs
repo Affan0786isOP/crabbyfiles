@@ -46,12 +46,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_image_viewer::agent::{AgentApi, AgentPermissions};
 use crabby_image_viewer::anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 use crabby_image_viewer::edit::{
     auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
 };
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+use crabby_image_viewer::slideshow::{
+    default_settings_path, ShuffleBag, SlideshowSettings, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS,
+};
 use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
     apply_orientation, blit_fit, blit_transformed, decode_still, decode_still_page,
@@ -269,6 +273,20 @@ struct App {
     chrome: bool,
     slideshow: bool,
     slide_deadline: Instant,
+    /// Agent facade whose slideshow flag the host window
+    /// applies (gap: flag was settable but never wired).
+    /// GUI toggles sync into it; agent sets are adopted in
+    /// `tick` via `apply_agent_slideshow`.
+    agent: AgentApi,
+    /// Shuffle order for the slideshow (S toggles): a
+    /// no-repeat permutation cycle, not random picks.
+    shuffle: bool,
+    shuffle_bag: ShuffleBag,
+    /// Persisted slideshow settings (interval/loop/shuffle);
+    /// `settings_path` is None in tests/demo until main
+    /// loads it, so unit tests never touch the real config.
+    settings: SlideshowSettings,
+    settings_path: Option<PathBuf>,
     hover: Point,
     drag: Option<(Point, Point)>, // start point, start pan
     dragged: bool,
@@ -347,6 +365,11 @@ impl App {
             chrome: true,
             slideshow: false,
             slide_deadline: Instant::now(),
+            agent: AgentApi::empty(AgentPermissions::default()),
+            shuffle: false,
+            shuffle_bag: ShuffleBag::new(0xC0FF_EE11_2233_4455),
+            settings: SlideshowSettings::default(),
+            settings_path: None,
             hover: Point::new(-100.0, -100.0),
             drag: None,
             dragged: false,
@@ -594,7 +617,7 @@ impl App {
         let n = self.items.len() as i32;
         let next = (self.index as i32 + delta).rem_euclid(n) as usize;
         self.goto(next);
-        self.slide_deadline = Instant::now() + Duration::from_secs(3);
+        self.slide_deadline = Instant::now() + Duration::from_secs(self.settings.interval_secs);
     }
 
     /// Move within a multi-page TIFF. Clamps at both ends (a
@@ -722,13 +745,8 @@ impl App {
                 }
             }
             Action::Slideshow => {
-                self.slideshow = !self.slideshow;
-                self.slide_deadline = Instant::now() + Duration::from_secs(3);
-                self.status = if self.slideshow {
-                    "Slideshow playing (Space to pause)".into()
-                } else {
-                    "Slideshow paused".into()
-                };
+                let on = !self.slideshow;
+                self.set_slideshow(on);
             }
             Action::Theme => {
                 let next = match self.theme.kind {
@@ -741,8 +759,57 @@ impl App {
         }
     }
 
+    /// Single slideshow state transition: GUI action and
+    /// agent flag both funnel here so status, deadline and
+    /// the agent-visible flag can never diverge.
+    fn set_slideshow(&mut self, on: bool) {
+        self.slideshow = on;
+        self.agent.slideshow = on;
+        self.slide_deadline = Instant::now() + Duration::from_secs(self.settings.interval_secs);
+        self.status = if on {
+            format!(
+                "Slideshow playing \u{b7} {} (Space pause, ,/. interval, L loop, S shuffle)",
+                self.settings.label()
+            )
+        } else {
+            "Slideshow paused".into()
+        };
+    }
+
+    /// Adopt an agent-set slideshow flag (the host-applies
+    /// half of `set_slideshow` on the agent facade).
+    /// Returns true when state changed.
+    fn apply_agent_slideshow(&mut self) -> bool {
+        if self.agent.slideshow != self.slideshow {
+            let on = self.agent.slideshow;
+            self.set_slideshow(on);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Load persisted settings and apply them (shuffle
+    /// included). Called by main; tests set fields directly.
+    fn load_slideshow_settings(&mut self, path: PathBuf) {
+        self.settings = SlideshowSettings::load(&path);
+        self.shuffle = self.settings.shuffle;
+        if self.shuffle {
+            self.shuffle_bag.restart(self.items.len(), self.index);
+        }
+        self.settings_path = Some(path);
+    }
+
+    fn persist_slideshow_settings(&mut self) {
+        self.settings.shuffle = self.shuffle;
+        self.settings = self.settings.clamped();
+        if let Some(path) = &self.settings_path {
+            let _ = self.settings.save(path);
+        }
+    }
+
     fn tick(&mut self) -> bool {
-        let mut dirty = false;
+        let mut dirty = self.apply_agent_slideshow();
         if let Some(player) = &mut self.anim {
             let elapsed = self.anim_last_tick.elapsed().as_millis() as u64;
             self.anim_last_tick = Instant::now();
@@ -752,7 +819,22 @@ impl App {
             }
         }
         if self.slideshow && self.items.len() > 1 && Instant::now() >= self.slide_deadline {
-            self.step(1);
+            let at_end = if self.shuffle {
+                self.shuffle_bag.remaining() == 0
+            } else {
+                self.index + 1 >= self.items.len()
+            };
+            if at_end && !self.settings.loop_on {
+                self.set_slideshow(false);
+                self.status = "Slideshow ended (loop off) \u{b7} Space to replay, L loop".into();
+            } else if self.shuffle {
+                let next = self.shuffle_bag.next(self.items.len(), self.index);
+                self.goto(next);
+                self.slide_deadline =
+                    Instant::now() + Duration::from_secs(self.settings.interval_secs);
+            } else {
+                self.step(1);
+            }
             dirty = true;
         }
         dirty
@@ -4344,9 +4426,43 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                     app.status = player.chip_label();
                 }
             }
+            ',' | '.' if !app.edit_open => {
+                let delta: i64 = if c == '.' { 1 } else { -1 };
+                app.settings.interval_secs = (app.settings.interval_secs as i64 + delta)
+                    .clamp(MIN_INTERVAL_SECS as i64, MAX_INTERVAL_SECS as i64)
+                    as u64;
+                if app.slideshow {
+                    app.slide_deadline =
+                        Instant::now() + Duration::from_secs(app.settings.interval_secs);
+                }
+                app.persist_slideshow_settings();
+                app.status = format!(
+                    "Slideshow {} \u{b7} ,/. interval, L loop, S shuffle",
+                    app.settings.label()
+                );
+            }
+            'l' if !app.edit_open => {
+                app.settings.loop_on = !app.settings.loop_on;
+                app.persist_slideshow_settings();
+                app.status = format!(
+                    "Slideshow {} \u{b7} L loop, S shuffle, ,/. interval",
+                    app.settings.label()
+                );
+            }
             '[' => app.set_tiff_page(-1),
             ']' => app.set_tiff_page(1),
             'r' => app.do_action(Action::Rotate, vp),
+            's' if !app.edit_open => {
+                app.shuffle = !app.shuffle;
+                if app.shuffle {
+                    app.shuffle_bag.restart(app.items.len(), app.index);
+                }
+                app.persist_slideshow_settings();
+                app.status = format!(
+                    "Slideshow {} \u{b7} S shuffle, L loop, ,/. interval",
+                    app.settings.label()
+                );
+            }
             't' => app.do_action(Action::Theme, vp),
             'x' if app.edit_open => edit_cycle_aspect(app),
             'h' if app.edit_open => {
@@ -4451,7 +4567,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow, S shuffle, L loop, ,/. interval, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -4724,6 +4840,18 @@ fn apply_render_state(app: &mut App, state: &str) {
                 "Crop 1:1 + edit rotation 90\u{b0} \u{b7} X aspect \u{b7} Q rotate \u{b7} autosaved to sidecar"
                     .into();
         }
+        "slideshow-settings" => {
+            // Persisted-settings surface via the real keys:
+            // 5s interval, loop off, shuffle on, playing.
+            // Settings path stays None: nothing is written.
+            let vp = app.last_vp;
+            for c in ['.', '.', 'l', 's'] {
+                key(app, Key::Char(c), false, vp);
+            }
+            if !app.slideshow {
+                app.do_action(Action::Slideshow, vp);
+            }
+        }
         "slideshow" => {
             // Playing slideshow through the real toolbar
             // action: Pause button active, status + deadline
@@ -4834,6 +4962,9 @@ fn main() {
         if joined {
             app.rebuild_library();
         }
+    }
+    if let Some(path) = default_settings_path() {
+        app.load_slideshow_settings(path);
     }
     apply_render_state(&mut app, &args.view);
     let text = Text::load();
@@ -5406,6 +5537,116 @@ mod gui_wiring_tests {
         assert!(sidecar.contains("keeper"));
     }
     #[test]
+    fn agent_slideshow_flag_is_applied_by_host_and_gui_syncs_back() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        // Agent sets the flag (facade verb, control granted);
+        // host tick adopts it: playing + status + deadline.
+        app.agent.permissions.can_control = true;
+        app.agent.permissions.require_confirmation = false;
+        app.agent.set_slideshow(true, false, 1_700_000_000).unwrap();
+        assert!(!app.slideshow, "not applied until host tick");
+        assert!(app.tick());
+        assert!(app.slideshow && app.agent.slideshow);
+        assert!(
+            app.status.starts_with("Slideshow playing"),
+            "{}",
+            app.status
+        );
+        // GUI Space pause syncs back into the agent flag.
+        let vp = app.last_vp;
+        key(&mut app, Key::Space, false, vp);
+        assert!(!app.slideshow && !app.agent.slideshow);
+        assert_eq!(app.status, "Slideshow paused");
+        // Agent stop/start round-trip; no-change tick is inert
+        // for the flag (deadline in future, no advance).
+        app.agent.set_slideshow(true, false, 1_700_000_001).unwrap();
+        assert!(app.tick() && app.slideshow);
+        let index = app.index;
+        app.tick();
+        assert_eq!(app.index, index);
+    }
+    #[test]
+    fn slideshow_shuffle_tick_visits_each_photo_once() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        let vp = app.last_vp;
+        key(&mut app, Key::Char('s'), false, vp);
+        assert!(app.shuffle);
+        assert!(app.status.contains("shuffle on"));
+        key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow);
+        assert!(app.status.contains("shuffle on"));
+        // Force deadlines: len-1 ticks visit every other
+        // photo exactly once, never repeating current.
+        let n = app.items.len();
+        let mut seen = vec![app.index];
+        for _ in 0..n - 1 {
+            app.slide_deadline = Instant::now() - Duration::from_secs(1);
+            let before = app.index;
+            assert!(app.tick());
+            assert_ne!(app.index, before);
+            assert!(!seen.contains(&app.index), "repeat in cycle");
+            seen.push(app.index);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..n).collect::<Vec<_>>());
+        // S off returns to sequential.
+        key(&mut app, Key::Char('s'), false, vp);
+        assert!(!app.shuffle);
+    }
+    #[test]
+    fn slideshow_settings_persist_and_loop_off_ends_show() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-settings-gui-{}", std::process::id()));
+        let path = dir.join("slideshow.txt");
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        app.load_slideshow_settings(path.clone());
+        assert_eq!(app.settings, SlideshowSettings::default());
+        let vp = app.last_vp;
+        // ,/. interval, L loop, S shuffle: each persists.
+        for c in ['.', '.', 'l', 's'] {
+            key(&mut app, Key::Char(c), false, vp);
+        }
+        assert_eq!(app.settings.interval_secs, 5);
+        assert!(!app.settings.loop_on && app.settings.shuffle && app.shuffle);
+        assert!(app.status.contains("5s"));
+        // A fresh app loads exactly what was saved.
+        let mut app2 = App::new(suite::theme_for(ThemeKind::Dark));
+        app2.open_demo();
+        app2.load_slideshow_settings(path.clone());
+        assert_eq!(app2.settings, app.settings);
+        assert!(app2.shuffle);
+        // Interval clamps at both ends via keys.
+        for _ in 0..40 {
+            key(&mut app, Key::Char('.'), false, vp);
+        }
+        assert_eq!(app.settings.interval_secs, MAX_INTERVAL_SECS);
+        for _ in 0..40 {
+            key(&mut app, Key::Char(','), false, vp);
+        }
+        assert_eq!(app.settings.interval_secs, MIN_INTERVAL_SECS);
+        // Loop off: sequential show ends on the last photo.
+        app.shuffle = false;
+        app.settings.shuffle = false;
+        app.goto(app.items.len() - 1);
+        key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow);
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        assert!(app.tick());
+        assert!(!app.slideshow && !app.agent.slideshow);
+        assert!(app.status.contains("Slideshow ended (loop off)"));
+        // Render state drives the same keys deterministically.
+        let mut app3 = App::new(suite::theme_for(ThemeKind::Glass));
+        app3.open_demo();
+        apply_render_state(&mut app3, "slideshow-settings");
+        assert!(app3.slideshow && app3.shuffle && !app3.settings.loop_on);
+        assert_eq!(app3.settings.interval_secs, 5);
+        assert!(app3.settings_path.is_none(), "render state writes nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn render_states_drive_empty_error_slideshow_and_unknown_is_inert() {
         // Empty: launch surface, nothing open.
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
@@ -5433,7 +5674,11 @@ mod gui_wiring_tests {
         app.open_demo();
         apply_render_state(&mut app, "slideshow");
         assert!(app.slideshow);
-        assert_eq!(app.status, "Slideshow playing (Space to pause)");
+        assert!(
+            app.status.starts_with("Slideshow playing"),
+            "{}",
+            app.status
+        );
         assert!(app.image.is_some());
 
         // Edit-crop: real keyboard path (X aspect, Q rotate,
