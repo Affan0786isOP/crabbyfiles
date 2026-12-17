@@ -25,15 +25,31 @@ pub struct LocaleNames {
 const EN: LocaleNames = LocaleNames {
     tag: "en",
     months: [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September",
-        "October", "November", "December",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ],
     months_short: [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ],
     weekdays_short: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
     weekdays_long: [
-        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
     ],
     today: "Today",
     new_event: "New event",
@@ -44,15 +60,31 @@ const EN: LocaleNames = LocaleNames {
 const ES: LocaleNames = LocaleNames {
     tag: "es",
     months: [
-        "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
-        "octubre", "noviembre", "diciembre",
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
     ],
     months_short: [
         "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
     ],
     weekdays_short: ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
     weekdays_long: [
-        "lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo",
+        "lunes",
+        "martes",
+        "miércoles",
+        "jueves",
+        "viernes",
+        "sábado",
+        "domingo",
     ],
     today: "Hoy",
     new_event: "Nuevo evento",
@@ -63,8 +95,18 @@ const ES: LocaleNames = LocaleNames {
 const FR: LocaleNames = LocaleNames {
     tag: "fr",
     months: [
-        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
-        "octobre", "novembre", "décembre",
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
     ],
     months_short: [
         "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
@@ -83,15 +125,31 @@ const FR: LocaleNames = LocaleNames {
 const DE: LocaleNames = LocaleNames {
     tag: "de",
     months: [
-        "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
-        "Oktober", "November", "Dezember",
+        "Januar",
+        "Februar",
+        "März",
+        "April",
+        "Mai",
+        "Juni",
+        "Juli",
+        "August",
+        "September",
+        "Oktober",
+        "November",
+        "Dezember",
     ],
     months_short: [
         "Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez",
     ],
     weekdays_short: ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"],
     weekdays_long: [
-        "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag",
+        "Montag",
+        "Dienstag",
+        "Mittwoch",
+        "Donnerstag",
+        "Freitag",
+        "Samstag",
+        "Sonntag",
     ],
     today: "Heute",
     new_event: "Neuer Termin",
@@ -166,8 +224,14 @@ mod tests {
     #[test]
     fn locales_resolve_by_language_with_english_fallback() {
         assert_eq!(LocaleNames::for_tag("es-ES").month_name(12), "diciembre");
-        assert_eq!(LocaleNames::for_tag("de_DE.UTF-8").weekday_long(Weekday::Mon), "Montag");
-        assert_eq!(LocaleNames::for_tag("fr").view_label(ViewKind::Year), "Année");
+        assert_eq!(
+            LocaleNames::for_tag("de_DE.UTF-8").weekday_long(Weekday::Mon),
+            "Montag"
+        );
+        assert_eq!(
+            LocaleNames::for_tag("fr").view_label(ViewKind::Year),
+            "Année"
+        );
         assert_eq!(LocaleNames::for_tag("pt-BR").tag, "en");
         assert_eq!(LocaleNames::for_tag("").tag, "en");
     }

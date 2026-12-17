@@ -963,8 +963,14 @@ pub fn parse_ics(
     let overrides: Vec<(String, DateTime, TimeZone, String)> = events
         .iter()
         .filter_map(|e| {
-            e.recurrence_id
-                .map(|rid| (e.uid().to_string(), rid, e.recurrence_id_timezone.clone(), e.title.clone()))
+            e.recurrence_id.map(|rid| {
+                (
+                    e.uid().to_string(),
+                    rid,
+                    e.recurrence_id_timezone.clone(),
+                    e.title.clone(),
+                )
+            })
         })
         .collect();
     for (uid, rid, rid_zone, title) in overrides {
@@ -1042,18 +1048,20 @@ fn build_event(
         event.recurrence_id = Some(decoded.wall);
         event.recurrence_id_timezone = decoded.zone;
         // Distinct internal id; uid stays the shared series UID.
-        event.id = format!(
-            "{}#{}",
-            event.uid,
-            decoded.wall.epoch_seconds_as_utc()
-        );
+        event.id = format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc());
     }
     if let Some(p) = get("ORGANIZER") {
-        let value = p.value.trim().trim_start_matches("mailto:").trim_start_matches("MAILTO:");
+        let value = p
+            .value
+            .trim()
+            .trim_start_matches("mailto:")
+            .trim_start_matches("MAILTO:");
         event.organizer = if value.contains('@') {
             value.to_string()
         } else {
-            p.param("CN").map(|s| s.to_string()).unwrap_or_else(|| value.to_string())
+            p.param("CN")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| value.to_string())
         };
     }
     for p in props.iter().filter(|p| p.name == "CATEGORIES") {
@@ -1729,10 +1737,7 @@ fn write_ics_method(
             if attendee.contains('@') {
                 push_prop(&mut out, format!("ATTENDEE:mailto:{attendee}"));
             } else {
-                push_prop(
-                    &mut out,
-                    format!("ATTENDEE;CN={}:", escape_text(attendee)),
-                );
+                push_prop(&mut out, format!("ATTENDEE;CN={}:", escape_text(attendee)));
             }
         }
         if !event.categories.is_empty() {
@@ -3133,14 +3138,21 @@ BEGIN:VEVENT\r\nUID:series-1\r\nRECURRENCE-ID:20261221T093000Z\r\n\
 DTSTART:20261221T110000Z\r\nDTEND:20261221T113000Z\r\nSUMMARY:Standup (moved)\r\n\
 TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
-        assert_eq!(imp.events.len(), 2, "series + override, neither replaces the other");
+        assert_eq!(
+            imp.events.len(),
+            2,
+            "series + override, neither replaces the other"
+        );
         let master = imp.events.iter().find(|e| !e.is_override()).unwrap();
         let over = imp.events.iter().find(|e| e.is_override()).unwrap();
         assert_eq!(master.uid(), "series-1");
         assert_eq!(over.uid(), "series-1");
         assert_ne!(master.id, over.id);
         assert_eq!(master.organizer, "boss@example.com");
-        assert_eq!(master.categories, vec!["Work".to_string(), "Team".to_string()]);
+        assert_eq!(
+            master.categories,
+            vec!["Work".to_string(), "Team".to_string()]
+        );
         assert_eq!(master.url, "https://example.com/standup");
         assert_eq!(master.sequence, 3);
         assert_eq!(master.attendees, vec!["sam@example.com".to_string()]);
@@ -3156,10 +3168,21 @@ TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             DateTime::at(d(2026, 12, 1), 0, 0),
             DateTime::at(d(2027, 2, 1), 0, 0),
         );
-        let titles: Vec<String> = occs.iter().map(|o| format!("{} {}", o.title, o.start.iso())).collect();
+        let titles: Vec<String> = occs
+            .iter()
+            .map(|o| format!("{} {}", o.title, o.start.iso()))
+            .collect();
         assert_eq!(titles.len(), 4, "{titles:?}");
-        assert!(titles.iter().any(|t| t.contains("moved") && t.contains("11:00")), "{titles:?}");
-        assert!(!titles.iter().any(|t| t == "Standup 2026-12-21 09:30"), "{titles:?}");
+        assert!(
+            titles
+                .iter()
+                .any(|t| t.contains("moved") && t.contains("11:00")),
+            "{titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|t| t == "Standup 2026-12-21 09:30"),
+            "{titles:?}"
+        );
         // Free/busy excludes the TRANSPARENT override.
         let busy = store.free_busy(
             DateTime::at(d(2026, 12, 21), 0, 0),
@@ -3167,7 +3190,11 @@ TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         );
         assert!(busy.is_empty(), "{busy:?}");
         // Export round-trips UID + RECURRENCE-ID + fields.
-        let out = write_ics(&imp.calendar, &imp.events, DateTime::at(d(2026, 12, 1), 0, 0));
+        let out = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 1), 0, 0),
+        );
         assert!(out.contains("RECURRENCE-ID:20261221T093000Z"), "{out}");
         assert_eq!(out.matches("UID:series-1").count(), 2, "{out}");
         assert!(out.contains("ORGANIZER:mailto:boss@example.com"), "{out}");

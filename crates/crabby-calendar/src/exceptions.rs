@@ -243,9 +243,9 @@ pub fn restore_occurrence(
         .find(|e| e.id == series_id)
         .expect("series checked above");
     series_mut.exdates.retain(|d| *d != occurrence_start);
-    store.events.retain(|e| {
-        !(e.uid() == uid && e.recurrence_id == Some(occurrence_start))
-    });
+    store
+        .events
+        .retain(|e| !(e.uid() == uid && e.recurrence_id == Some(occurrence_start)));
     Ok(())
 }
 

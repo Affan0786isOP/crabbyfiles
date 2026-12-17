@@ -937,7 +937,12 @@ impl App {
             start_minute: 0,
             duration_minutes: 60,
             calendar_idx: 0,
-            reminder_minutes: self.store.calendars.first().and_then(|c| c.default_reminder_minutes).or(Some(15)),
+            reminder_minutes: self
+                .store
+                .calendars
+                .first()
+                .and_then(|c| c.default_reminder_minutes)
+                .or(Some(15)),
             repeat_count: String::new(),
             repeat_interval_amount: "5".into(),
             repeat_interval_unit: RepeatUnit::Minutes,
@@ -2273,7 +2278,9 @@ impl App {
                     let zones = timezone_cycle(&form.event_timezone);
                     let idx = zones
                         .iter()
-                        .position(|z| z.id == form.event_timezone.id && z.kind == form.event_timezone.kind)
+                        .position(|z| {
+                            z.id == form.event_timezone.id && z.kind == form.event_timezone.kind
+                        })
                         .unwrap_or(0);
                     form.event_timezone = zones[(idx + 1) % zones.len()].clone();
                 }
@@ -2510,8 +2517,7 @@ impl App {
                         .iter()
                         .position(|c| *c == form.color_hex)
                         .unwrap_or(0);
-                    form.color_hex =
-                        CALENDAR_COLORS[(idx + 1) % CALENDAR_COLORS.len()].to_string();
+                    form.color_hex = CALENDAR_COLORS[(idx + 1) % CALENDAR_COLORS.len()].to_string();
                 }
                 self.editing = false;
             }
@@ -2745,7 +2751,11 @@ fn detail_button_rects(
         (
             Rect::new(r.x() + 24.0, y, 116.0, 38.0),
             "delete",
-            "Delete series".to_string(),
+            if recurring || has_excluded {
+                "Delete series".to_string()
+            } else {
+                "Delete event".to_string()
+            },
         ),
         (
             Rect::new(r.right() - 24.0 - 116.0 - 10.0 - 104.0, y, 104.0, 38.0),
@@ -3425,7 +3435,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let blocked = app.is_syncing();
 
     // Mini month.
-    let mini_title = format!("{} {}", app.locale.month_name(app.focus.month), app.focus.year);
+    let mini_title = format!(
+        "{} {}",
+        app.locale.month_name(app.focus.month),
+        app.focus.year
+    );
     text.draw(p, &mini_title, sb.x() + 16.0, geom.mini_title_y, 15.0, fg);
     let cell_w = geom.mini_grid.width() / 7.0;
     let cell_h = geom.mini_grid.height() / 6.0;
@@ -3600,7 +3614,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 Rect::new(r.right() - 28.0, r.y(), 28.0, r.height()),
                 format!("calendar-edit:{i}"),
                 HitMeta::button(format!("Edit {} calendar", cal.name))
-                    .group("Calendars")
+                    .group("Calendar edit")
                     .disabled(blocked),
             );
         }
@@ -4066,7 +4080,11 @@ fn draw_year(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             mx + 10.0,
             my + 20.0,
             13.5,
-            if month.month == app.focus.month { BRAND } else { t.text },
+            if month.month == app.focus.month {
+                BRAND
+            } else {
+                t.text
+            },
         );
         let grid = Rect::new(mx + 6.0, my + 28.0, cell_w - 12.0, cell_h - 36.0);
         let dw = grid.width() / 7.0;
@@ -4762,13 +4780,14 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             .iter()
             .enumerate()
             {
-                let tr = Rect::new(r.right() - 24.0 - 208.0 + i as f32 * 104.0, tab_y, 100.0, 32.0);
-                let selected = form.page == i;
-                p.rounded_rect(
-                    tr,
-                    8.0,
-                    if selected { BRAND } else { t.dialog_card() },
+                let tr = Rect::new(
+                    r.right() - 24.0 - 208.0 + i as f32 * 104.0,
+                    tab_y,
+                    100.0,
+                    32.0,
                 );
+                let selected = form.page == i;
+                p.rounded_rect(tr, 8.0, if selected { BRAND } else { t.dialog_card() });
                 p.border(tr, 8.0, 1.0, if selected { BRAND } else { t.border });
                 text.draw_center(
                     p,
@@ -4887,7 +4906,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     ),
                     (
                         "All day".into(),
-                        if form.all_day { "On".into() } else { "Off".into() },
+                        if form.all_day {
+                            "On".into()
+                        } else {
+                            "Off".into()
+                        },
                         "form:all-day",
                         false,
                     ),
@@ -4970,15 +4993,20 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         "form:repeat-count",
                         true,
                     ),
-                    ("Repeat every".into(), {
-                        let amount = form.repeat_interval_amount.trim();
-                        if amount.is_empty() {
-                            format!("— {}", form.repeat_interval_unit.label(2))
-                        } else {
-                            let n: i64 = amount.parse().unwrap_or(2);
-                            format!("{amount} {}", form.repeat_interval_unit.label(n))
-                        }
-                    }, "form:repeat-interval", true),
+                    (
+                        "Repeat every".into(),
+                        {
+                            let amount = form.repeat_interval_amount.trim();
+                            if amount.is_empty() {
+                                format!("— {}", form.repeat_interval_unit.label(2))
+                            } else {
+                                let n: i64 = amount.parse().unwrap_or(2);
+                                format!("{amount} {}", form.repeat_interval_unit.label(n))
+                            }
+                        },
+                        "form:repeat-interval",
+                        true,
+                    ),
                     (
                         "At (absolute)".into(),
                         if form.abs_at.trim().is_empty() {
@@ -5007,15 +5035,20 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         "form:abs-repeat-count",
                         true,
                     ),
-                    ("At repeat every".into(), {
-                        let amount = form.abs_repeat_interval_amount.trim();
-                        if amount.is_empty() {
-                            format!("— {}", form.abs_repeat_interval_unit.label(2))
-                        } else {
-                            let n: i64 = amount.parse().unwrap_or(2);
-                            format!("{amount} {}", form.abs_repeat_interval_unit.label(n))
-                        }
-                    }, "form:abs-repeat-interval", true),
+                    (
+                        "At repeat every".into(),
+                        {
+                            let amount = form.abs_repeat_interval_amount.trim();
+                            if amount.is_empty() {
+                                format!("— {}", form.abs_repeat_interval_unit.label(2))
+                            } else {
+                                let n: i64 = amount.parse().unwrap_or(2);
+                                format!("{amount} {}", form.abs_repeat_interval_unit.label(n))
+                            }
+                        },
+                        "form:abs-repeat-interval",
+                        true,
+                    ),
                     (
                         "Convert".into(),
                         match (
@@ -5401,7 +5434,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     "calform:name",
                     true,
                 ),
-                ("Colour".into(), form.color_hex.clone(), "calform:color", false),
+                (
+                    "Colour".into(),
+                    form.color_hex.clone(),
+                    "calform:color",
+                    false,
+                ),
                 (
                     "Default reminder".into(),
                     form.default_reminder_minutes
@@ -5412,7 +5450,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 ),
                 (
                     "Shown".into(),
-                    if form.visible { "Yes".into() } else { "No".into() },
+                    if form.visible {
+                        "Yes".into()
+                    } else {
+                        "No".into()
+                    },
                     "calform:visible",
                     false,
                 ),
@@ -5437,11 +5479,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let vx = fr.x() + 150.0;
                 if *id == "calform:color" {
                     if let Some(color) = Color::from_hex(&form.color_hex) {
-                        p.rounded_rect(
-                            Rect::new(vx, fr.center().y - 9.0, 36.0, 18.0),
-                            5.0,
-                            color,
-                        );
+                        p.rounded_rect(Rect::new(vx, fr.center().y - 9.0, 36.0, 18.0), 5.0, color);
                     }
                 }
                 text.draw(
@@ -6499,7 +6537,8 @@ fn main() {
                 },
                 Some(Dialog::Detail { .. }) => {}
                 Some(Dialog::Calendar(form)) => {
-                    form.name.push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+                    form.name
+                        .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
                 }
                 Some(Dialog::CalDav(form)) => {
                     let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
@@ -7501,7 +7540,12 @@ mod a11y_tests {
         assert_clean_named(&app, "event editor");
         app.activate("form:save");
         assert!(app.dialog.is_none(), "{}", app.status);
-        let e = app.store.events.iter().find(|e| e.title == "Retreat").unwrap();
+        let e = app
+            .store
+            .events
+            .iter()
+            .find(|e| e.title == "Retreat")
+            .unwrap();
         assert!(e.all_day);
         assert_eq!(e.location, "Cabin");
         assert_eq!(e.description, "Bring boots");

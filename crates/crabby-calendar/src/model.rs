@@ -786,7 +786,11 @@ impl Event {
     /// The ICS UID (series identity); falls back to the internal
     /// id for events built before the uid field existed.
     pub fn uid(&self) -> &str {
-        if self.uid.is_empty() { &self.id } else { &self.uid }
+        if self.uid.is_empty() {
+            &self.id
+        } else {
+            &self.uid
+        }
     }
 
     pub fn is_override(&self) -> bool {
@@ -1742,7 +1746,11 @@ impl CalendarStore {
     /// calendars, excluding TRANSPARENT (free) and cancelled
     /// events. This is the local free/busy computation behind
     /// VFREEBUSY-style queries; no server is contacted.
-    pub fn free_busy(&self, range_start: DateTime, range_end: DateTime) -> Vec<(DateTime, DateTime)> {
+    pub fn free_busy(
+        &self,
+        range_start: DateTime,
+        range_end: DateTime,
+    ) -> Vec<(DateTime, DateTime)> {
         let mut spans: Vec<(DateTime, DateTime)> = self
             .occurrences_between(range_start, range_end)
             .into_iter()
@@ -1818,7 +1826,9 @@ impl CalendarStore {
         hits.sort_by(|a, b| {
             let ka = a.next_occurrence(from).map(|o| o.start);
             let kb = b.next_occurrence(from).map(|o| o.start);
-            ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+            (ka.is_none(), ka)
+                .cmp(&(kb.is_none(), kb))
+                .then_with(|| a.title.cmp(&b.title))
         });
         hits
     }

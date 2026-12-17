@@ -541,10 +541,18 @@ mod tests {
         assert_eq!(view.months.len(), 12);
         assert!(view.months.iter().all(|m| m.cells.len() == 42));
         let dec = &view.months[11];
-        let cell = dec.cells.iter().find(|c| c.date == d(2026, 12, 14)).unwrap();
+        let cell = dec
+            .cells
+            .iter()
+            .find(|c| c.date == d(2026, 12, 14))
+            .unwrap();
         assert!(cell.in_month);
         assert!(cell.event_count >= 1, "standup day counted");
-        let today = dec.cells.iter().find(|c| c.date == d(2026, 12, 16)).unwrap();
+        let today = dec
+            .cells
+            .iter()
+            .find(|c| c.date == d(2026, 12, 16))
+            .unwrap();
         assert!(today.is_today && today.is_selected);
     }
 }

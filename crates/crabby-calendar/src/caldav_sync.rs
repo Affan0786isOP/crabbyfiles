@@ -231,11 +231,7 @@ pub fn event_content_hash(calendar: &Calendar, event: &crate::model::Event) -> S
 pub fn events_content_hash(calendar: &Calendar, events: &[crate::model::Event]) -> String {
     let mut sorted: Vec<crate::model::Event> = events.to_vec();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
-    let ics = write_ics(
-        calendar,
-        &sorted,
-        DateTime::from_epoch_seconds_utc(0),
-    );
+    let ics = write_ics(calendar, &sorted, DateTime::from_epoch_seconds_utc(0));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in ics.bytes() {
         hash ^= b as u64;
@@ -740,7 +736,10 @@ fn sync_round(
     // Group components by series UID: one CalDAV resource per UID.
     let mut groups: BTreeMap<String, Vec<crate::model::Event>> = BTreeMap::new();
     for event in &local_events {
-        groups.entry(event.uid().to_string()).or_default().push(event.clone());
+        groups
+            .entry(event.uid().to_string())
+            .or_default()
+            .push(event.clone());
     }
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     for (uid, components) in &groups {
@@ -748,12 +747,7 @@ fn sync_round(
         hashes.insert(uid.clone(), hash.clone());
         match session.local.get_mut(uid) {
             Some(state) => {
-                if session
-                    .hashes
-                    .get(uid)
-                    .map(|h| h != &hash)
-                    .unwrap_or(false)
-                {
+                if session.hashes.get(uid).map(|h| h != &hash).unwrap_or(false) {
                     state.dirty = true;
                 }
                 state.deleted = false;
@@ -896,20 +890,22 @@ fn sync_round(
                     // One resource = one series: replace every
                     // local component of each downloaded UID so
                     // stale overrides cannot survive a download.
-                    let mut by_uid: BTreeMap<String, Vec<crate::model::Event>> =
-                        BTreeMap::new();
+                    let mut by_uid: BTreeMap<String, Vec<crate::model::Event>> = BTreeMap::new();
                     for mut event in import.events {
                         event.calendar_id = local_calendar.id.clone();
-                        by_uid.entry(event.uid().to_string()).or_default().push(event);
+                        by_uid
+                            .entry(event.uid().to_string())
+                            .or_default()
+                            .push(event);
                     }
                     for (uid, components) in by_uid {
                         hashes.insert(
                             uid.clone(),
                             events_content_hash(&local_calendar, &components),
                         );
-                        store.events.retain(|e| {
-                            !(e.uid() == uid && e.calendar_id == local_calendar.id)
-                        });
+                        store
+                            .events
+                            .retain(|e| !(e.uid() == uid && e.calendar_id == local_calendar.id));
                         for event in components {
                             store.add_event(event);
                         }

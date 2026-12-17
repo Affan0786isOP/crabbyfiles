@@ -251,7 +251,9 @@ impl AgentApi {
         hits.sort_by(|a, b| {
             let ka = a.next_occurrence(from).map(|o| o.start);
             let kb = b.next_occurrence(from).map(|o| o.start);
-            ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+            (ka.is_none(), ka)
+                .cmp(&(kb.is_none(), kb))
+                .then_with(|| a.title.cmp(&b.title))
         });
         hits.truncate(MAX_RESULTS);
         let out: Vec<EventSummary> = hits.iter().map(|e| Self::summary(e)).collect();
@@ -1107,7 +1109,14 @@ mod tests {
             .iter()
             .all(|e| !e.detail.contains("sam@example.com")));
         // No attendees -> refused; missing grants -> refused.
-        let bare = api.store.events[1].id.clone();
+        let bare = api
+            .store
+            .events
+            .iter()
+            .find(|e| e.attendees.is_empty())
+            .unwrap()
+            .id
+            .clone();
         assert!(api
             .send_invitation(&bare, at(2026, 12, 15, 0, 0), true, now)
             .is_err());
