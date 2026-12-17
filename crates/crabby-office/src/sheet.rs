@@ -1425,6 +1425,9 @@ impl Sheet {
                 }
                 let tested = self.arg_values(&args[0], visiting)?;
                 let criteria = self.eval(&args[1], visiting)?;
+                if let CellValue::Error(e) = &criteria {
+                    return Err(e.clone());
+                }
                 let summed = if args.len() == 3 {
                     self.arg_values(&args[2], visiting)?
                 } else {
@@ -1449,6 +1452,92 @@ impl Sheet {
                         }
                         total / count as f64
                     }
+                }));
+            }
+            "COUNTIFS" | "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                // Multi-criteria conditional aggregates, Excel
+                // argument order: COUNTIFS(range, criteria, ...)
+                // counts rows meeting every pair; the others take
+                // the value range first, SUMIFS(value, range,
+                // criteria, ...). Every range must have the same
+                // shape (rows x columns) as the first, else
+                // #VALUE! as in Excel; at most 127 criteria pairs.
+                // Only numeric value cells aggregate (text/logical
+                // values are ignored): AVERAGEIFS divides by the
+                // numeric matches and is #DIV/0! when there are
+                // none, MAXIFS/MINIFS return 0 then, SUMIFS 0.
+                let count_only = name == "COUNTIFS";
+                let first_pair = if count_only { 0 } else { 1 };
+                if args.len() < first_pair + 2 || (args.len() - first_pair) % 2 != 0 {
+                    return Err("#VALUE!".into());
+                }
+                let pairs = (args.len() - first_pair) / 2;
+                if pairs > 127 {
+                    return Err("#VALUE!".into());
+                }
+                let shape = |e: &Expr| match e {
+                    Expr::Range(a, b) => (a.col.abs_diff(b.col) + 1, a.row.abs_diff(b.row) + 1),
+                    _ => (1, 1),
+                };
+                let want = shape(&args[0]);
+                // Bound total expansion across pairs (each range
+                // is already capped by arg_values).
+                if want.0 as u64 * want.1 as u64 * pairs as u64 > 1_000_000 {
+                    return Err("#VALUE!".into());
+                }
+                let values = if count_only {
+                    Vec::new()
+                } else {
+                    self.arg_values(&args[0], visiting)?
+                };
+                let mut tested: Vec<Vec<CellValue>> = Vec::with_capacity(pairs);
+                let mut criteria: Vec<CellValue> = Vec::with_capacity(pairs);
+                for p in 0..pairs {
+                    let range = &args[first_pair + p * 2];
+                    if shape(range) != want {
+                        return Err("#VALUE!".into());
+                    }
+                    tested.push(self.arg_values(range, visiting)?);
+                    let c = self.eval(&args[first_pair + p * 2 + 1], visiting)?;
+                    if let CellValue::Error(e) = &c {
+                        return Err(e.clone());
+                    }
+                    criteria.push(c);
+                }
+                let rows = tested[0].len();
+                let mut count = 0usize;
+                let mut numeric = 0usize;
+                let mut total = 0.0f64;
+                let mut extreme: Option<f64> = None;
+                for i in 0..rows {
+                    if !tested
+                        .iter()
+                        .zip(&criteria)
+                        .all(|(range, c)| criteria_matches(&range[i], c))
+                    {
+                        continue;
+                    }
+                    count += 1;
+                    if let Some(CellValue::Number(n)) = values.get(i) {
+                        numeric += 1;
+                        total += n;
+                        extreme = Some(match extreme {
+                            None => *n,
+                            Some(e) if name == "MAXIFS" => e.max(*n),
+                            Some(e) => e.min(*n),
+                        });
+                    }
+                }
+                return Ok(CellValue::Number(match name {
+                    "COUNTIFS" => count as f64,
+                    "SUMIFS" => total,
+                    "AVERAGEIFS" => {
+                        if numeric == 0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        total / numeric as f64
+                    }
+                    _ => extreme.unwrap_or(0.0),
                 }));
             }
             "VLOOKUP" => {
@@ -2283,14 +2372,64 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     p == pat.len()
 }
 
+/// Whether a criteria pattern uses Excel wildcards: an
+/// unescaped `*`/`?`, or a `~` escape of `*`, `?` or `~`
+/// (so `a~*b` is the literal text `a*b`, not `a~*b`).
+fn has_wildcard(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => return true,
+            '~' if matches!(chars.peek(), Some('*' | '?' | '~')) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// COUNTIF-family criteria test: a comparison string (">5",
 /// ">=abc", "<>done", "=x") compares against the parsed operand;
 /// any other criteria value is an equality test (numbers compare
-/// numerically, text case-insensitively).
+/// numerically, text case-insensitively). Equality text criteria
+/// support Excel wildcards (`*`, `?`, `~` escapes, text cells
+/// only), `=` matches empty cells, `<>` non-empty ones, and a
+/// `<>` comparison never matches an empty cell.
 fn criteria_matches(value: &CellValue, criteria: &CellValue) -> bool {
     use std::cmp::Ordering;
-    if let CellValue::Text(t) = criteria {
-        let t = t.trim();
+    if let CellValue::Text(raw) = criteria {
+        if raw.is_empty() {
+            return matches!(value, CellValue::Empty)
+                || matches!(value, CellValue::Text(v) if v.is_empty());
+        }
+        let t = raw.trim();
+        if t == "=" {
+            return matches!(value, CellValue::Empty);
+        }
+        if t == "<>" {
+            return !matches!(value, CellValue::Empty);
+        }
+        // Wildcard equality: plain, `=pattern` or `<>pattern`.
+        let (negated, pattern) = if let Some(rest) = t.strip_prefix("<>") {
+            (true, rest.trim())
+        } else if let Some(rest) = t.strip_prefix('=') {
+            (false, rest.trim())
+        } else {
+            (false, t)
+        };
+        // Comparison criteria (">a*") compare literally; only
+        // equality forms treat `*`/`?` as wildcards.
+        let equality_form = !t.starts_with('>') && !(t.starts_with('<') && !negated);
+        if equality_form && has_wildcard(pattern) {
+            let hit = matches!(value, CellValue::Text(v) if wildcard_match(pattern, v));
+            return if negated {
+                !matches!(value, CellValue::Empty) && !hit
+            } else {
+                hit
+            };
+        }
+        if negated && matches!(value, CellValue::Empty) {
+            return false;
+        }
         for (op, rest) in [
             (">=", &t[2.min(t.len())..]),
             ("<=", &t[2.min(t.len())..]),
@@ -2304,8 +2443,25 @@ fn criteria_matches(value: &CellValue, criteria: &CellValue) -> bool {
                     Ok(n) => CellValue::Number(n),
                     Err(_) => CellValue::Text(rest.trim().to_string()),
                 };
-                let Ok(ord) = compare(value, &operand) else {
-                    return false;
+                // Criteria comparisons are type-aware, unlike
+                // cell `>` (where text sorts above numbers):
+                // ">=6" never matches the text "many", and
+                // ">abc" never matches a number. Numeric text
+                // still compares numerically; a cross-type
+                // value only satisfies `<>`.
+                let ord = match (&operand, value) {
+                    (CellValue::Number(n), CellValue::Text(v)) => match v.trim().parse::<f64>() {
+                        Ok(m) => m.partial_cmp(n).unwrap_or(Ordering::Equal),
+                        Err(_) => return op == "<>",
+                    },
+                    (CellValue::Number(_), CellValue::Bool(_))
+                    | (CellValue::Text(_), CellValue::Number(_) | CellValue::Bool(_)) => {
+                        return op == "<>";
+                    }
+                    _ => match compare(value, &operand) {
+                        Ok(ord) => ord,
+                        Err(_) => return false,
+                    },
                 };
                 return match op {
                     ">=" => ord != Ordering::Less,
@@ -2864,6 +3020,94 @@ mod tests {
         assert_eq!(num(&s, "E9"), 4.0);
         set(&mut s, "E10", "=STDEVP(B2:B4)");
         assert!((num(&s, "E10") - 2.4944).abs() < 0.001);
+    }
+
+    #[test]
+    fn multi_criteria_ifs_functions() {
+        // item, qty, price rows 2..5; row 6 has a text qty so
+        // numeric-only aggregation is exercised.
+        let mut s = Sheet::from_csv(
+            "t",
+            "item,qty,price\napple,10,2\npear,4,3\napple,6,2\napricot,8,5\napple,many,2\n",
+        );
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        set(&mut s, "E1", "=COUNTIFS(A2:A6,\"apple\",B2:B6,\">=6\")");
+        set(&mut s, "E2", "=SUMIFS(B2:B6,A2:A6,\"apple\",C2:C6,2)");
+        set(&mut s, "E3", "=AVERAGEIFS(B2:B6,A2:A6,\"apple\")");
+        set(&mut s, "E4", "=MAXIFS(B2:B6,A2:A6,\"ap*\")");
+        set(&mut s, "E5", "=MINIFS(B2:B6,A2:A6,\"ap*\",B2:B6,\">5\")");
+        // No matches: MAXIFS/MINIFS/SUMIFS are 0, AVERAGEIFS is
+        // #DIV/0!, as in Excel.
+        set(&mut s, "E6", "=MAXIFS(B2:B6,A2:A6,\"fig\")");
+        set(&mut s, "E7", "=MINIFS(B2:B6,A2:A6,\"fig\")");
+        set(&mut s, "E8", "=SUMIFS(B2:B6,A2:A6,\"fig\")");
+        set(&mut s, "E9", "=AVERAGEIFS(B2:B6,A2:A6,\"fig\")");
+        set(&mut s, "E10", "=COUNTIFS(A2:A6,\"fig\")");
+        assert_eq!(num(&s, "E1"), 2.0); // apple qty 10 and 6; text "many" is not >=6
+        assert_eq!(num(&s, "E2"), 16.0); // 10 + 6, text qty ignored
+        assert_eq!(num(&s, "E3"), 8.0); // (10 + 6) / 2 numeric
+        assert_eq!(num(&s, "E4"), 10.0);
+        assert_eq!(num(&s, "E5"), 6.0);
+        assert_eq!(num(&s, "E6"), 0.0);
+        assert_eq!(num(&s, "E7"), 0.0);
+        assert_eq!(num(&s, "E8"), 0.0);
+        assert_eq!(val(&s, "E9"), CellValue::Error("#DIV/0!".into()));
+        assert_eq!(num(&s, "E10"), 0.0);
+
+        // Shape mismatch (incl. transposed), odd argument
+        // counts and an error criteria are honest errors.
+        set(&mut s, "F1", "=COUNTIFS(A2:A6,\"apple\",B2:B5,\">1\")");
+        set(&mut s, "F2", "=SUMIFS(B2:B6,A2:E2,\"apple\")");
+        set(&mut s, "F3", "=COUNTIFS(A2:A6)");
+        set(&mut s, "F4", "=SUMIFS(B2:B6,A2:A6)");
+        set(&mut s, "F5", "=COUNTIFS(A2:A6,1/0)");
+        set(&mut s, "F6", "=COUNTIF(A2:A6,1/0)");
+        for a in ["F1", "F2", "F3", "F4"] {
+            assert_eq!(val(&s, a), CellValue::Error("#VALUE!".into()), "{a}");
+        }
+        assert_eq!(val(&s, "F5"), CellValue::Error("#DIV/0!".into()));
+        assert_eq!(val(&s, "F6"), CellValue::Error("#DIV/0!".into()));
+
+        // Two-dimensional ranges aggregate cell by cell.
+        set(&mut s, "F7", "=SUMIFS(B2:C3,B2:C3,\">=4\")");
+        assert_eq!(num(&s, "F7"), 10.0 + 4.0);
+    }
+
+    #[test]
+    fn criteria_wildcards_and_empty() {
+        let mut s = Sheet::from_csv("t", "apple\napricot\npear\na*b\n55\n\nfig\n");
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        set(&mut s, "C1", "=COUNTIF(A1:A7,\"ap*\")");
+        set(&mut s, "C2", "=COUNTIF(A1:A7,\"a?ple\")");
+        set(&mut s, "C3", "=COUNTIF(A1:A7,\"a~*b\")");
+        set(&mut s, "C4", "=COUNTIF(A1:A7,\"<>ap*\")");
+        set(&mut s, "C5", "=COUNTIF(A1:A7,\"=\")");
+        set(&mut s, "C6", "=COUNTIF(A1:A7,\"<>\")");
+        set(&mut s, "C7", "=COUNTIF(A1:A7,\"\")");
+        set(&mut s, "C8", "=COUNTIF(A1:A7,\"<>apple\")");
+        // Wildcards match text only: the number 55 is not "5*".
+        set(&mut s, "C9", "=COUNTIF(A1:A7,\"5*\")");
+        set(&mut s, "C10", "=COUNTIFS(A1:A7,\"a*\",A1:A7,\"<>ap*\")");
+        // Comparison criteria are type-aware: text is not >=6,
+        // the number 55 is.
+        set(&mut s, "C11", "=COUNTIF(A1:A7,\">=6\")");
+        set(&mut s, "C12", "=COUNTIF(A1:A7,\"<>55\")");
+        assert_eq!(num(&s, "C1"), 2.0);
+        assert_eq!(num(&s, "C2"), 1.0);
+        assert_eq!(num(&s, "C3"), 1.0);
+        assert_eq!(num(&s, "C4"), 4.0); // pear, a*b, 55, fig (not empty)
+        assert_eq!(num(&s, "C5"), 1.0);
+        assert_eq!(num(&s, "C6"), 6.0);
+        assert_eq!(num(&s, "C7"), 1.0);
+        assert_eq!(num(&s, "C8"), 5.0); // non-empty, not apple
+        assert_eq!(num(&s, "C9"), 0.0);
+        assert_eq!(num(&s, "C10"), 1.0); // a*b only
+        assert_eq!(num(&s, "C11"), 1.0);
+        assert_eq!(num(&s, "C12"), 5.0);
     }
 
     #[test]
