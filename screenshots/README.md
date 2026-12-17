@@ -332,6 +332,33 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ### backup-real-jobs-light.png
 <img src="apps/backup/backup-real-jobs-light.png" width="720" alt="backup-real-jobs-light.png">
 
+### backup-restore-empty-dark.png
+<img src="apps/backup/backup-restore-empty-dark.png" width="720" alt="backup-restore-empty-dark.png">
+
+### backup-restore-empty-glass.png
+<img src="apps/backup/backup-restore-empty-glass.png" width="720" alt="backup-restore-empty-glass.png">
+
+### backup-restore-empty-light.png
+<img src="apps/backup/backup-restore-empty-light.png" width="720" alt="backup-restore-empty-light.png">
+
+### backup-restore-plan-dark.png
+<img src="apps/backup/backup-restore-plan-dark.png" width="720" alt="backup-restore-plan-dark.png">
+
+### backup-restore-plan-glass.png
+<img src="apps/backup/backup-restore-plan-glass.png" width="720" alt="backup-restore-plan-glass.png">
+
+### backup-restore-plan-light.png
+<img src="apps/backup/backup-restore-plan-light.png" width="720" alt="backup-restore-plan-light.png">
+
+### backup-verified-dark.png
+<img src="apps/backup/backup-verified-dark.png" width="720" alt="backup-verified-dark.png">
+
+### backup-verified-glass.png
+<img src="apps/backup/backup-verified-glass.png" width="720" alt="backup-verified-glass.png">
+
+### backup-verified-light.png
+<img src="apps/backup/backup-verified-light.png" width="720" alt="backup-verified-light.png">
+
 ### morning6-backup-dark.png
 <img src="apps/backup/morning6-backup-dark.png" width="720" alt="morning6-backup-dark.png">
 

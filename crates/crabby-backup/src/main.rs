@@ -13,7 +13,10 @@
 //!   crabby-backup [--theme light|dark|glass]
 //!   crabby-backup --render out.png   (headless screenshot;
 //!     CRABBY_BACKUP_RENDER_JOB=<index> selects that job first,
-//!     for paging screenshot QA)
+//!     for paging screenshot QA;
+//!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+//!     restore-empty|verified picks the rendered state,
+//!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
 //! The job list shows three jobs at a time and pages/scrolls past
@@ -1943,12 +1946,17 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     if !cur.is_empty() {
         lines.push(cur);
     }
+    // Summary sits between the last policy row (~d.y+280) and
+    // the buttons (top at d.y+344): three 19px lines from
+    // d.y+290 end clear of both. (At d.y+308 the third line
+    // ran under the buttons - caught by the restore-plan
+    // screenshot state, issue #11.)
     for (i, line) in lines.iter().take(3).enumerate() {
         text.draw(
             p,
             line,
             d.x() + 24.0,
-            d.y() + 308.0 + i as f32 * 19.0,
+            d.y() + 290.0 + i as f32 * 19.0,
             12.5,
             pal.muted,
         );
@@ -2066,6 +2074,72 @@ fn print_once(jobs_path: Option<PathBuf>) {
             demo.last_snapshot,
             demo.status
         );
+    }
+}
+
+/// Headless-render state for screenshot QA (issue #11):
+/// `CRABBY_BACKUP_RENDER_STATE` selects which real app state
+/// `--render` draws. Unset keeps the legacy behavior (demo
+/// snapshots + Health dialog; real jobs main view, or Health
+/// with `CRABBY_BACKUP_RENDER_HEALTH`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderState {
+    Health,
+    RestorePlan,
+    RestoreEmpty,
+    Verified,
+}
+
+fn parse_render_state(v: &str) -> Option<RenderState> {
+    match v {
+        "health" => Some(RenderState::Health),
+        "restore-plan" => Some(RenderState::RestorePlan),
+        "restore-empty" => Some(RenderState::RestoreEmpty),
+        "verified" => Some(RenderState::Verified),
+        _ => None,
+    }
+}
+
+/// Put `app` into the requested render state using the same
+/// actions the window buttons run. Demo states write only to
+/// the temp demo folder, exactly like "Run demo backup".
+fn apply_render_state(app: &mut App, state: RenderState) {
+    match state {
+        RenderState::Health => {
+            if !app.real {
+                // Two real demo snapshots (temp folder) so Health
+                // shows a real compare/chain/retention plan. An
+                // hour apart so the parent chain is sound (two
+                // runs in one second read as parent-not-older).
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::RestorePlan => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.dialog = true;
+        }
+        RenderState::RestoreEmpty => {
+            // Fresh-session state: no snapshot taken yet, so the
+            // dialog carries the honest "run a backup first"
+            // plan instead of a computed one. (Real mode shows
+            // whatever plan the selected job actually has.)
+            app.dialog = true;
+        }
+        RenderState::Verified => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.verify_action();
+        }
     }
 }
 
@@ -2398,6 +2472,19 @@ fn main() {
             // main view after the demo backup (status line with
             // the preserved-symlink count) instead of Health.
             app.health_dialog = std::env::var_os("CRABBY_BACKUP_RENDER_LINKS").is_none();
+        match std::env::var("CRABBY_BACKUP_RENDER_STATE")
+            .ok()
+            .and_then(|v| parse_render_state(&v))
+        {
+            Some(state) => apply_render_state(&mut app, state),
+            None if app.real => {
+                // Real-jobs screenshot: main view over the persisted
+                // jobs/snapshots/history exactly as loaded.
+                if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
+                    app.health_dialog = true;
+                }
+            }
+            None => apply_render_state(&mut app, RenderState::Health),
         }
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
@@ -2512,6 +2599,36 @@ mod gui_wiring_tests {
             "{lines:?}"
         );
     }
+    #[test]
+    fn render_state_names_parse_and_unknown_is_none() {
+        assert_eq!(parse_render_state("health"), Some(RenderState::Health));
+        assert_eq!(
+            parse_render_state("restore-plan"),
+            Some(RenderState::RestorePlan)
+        );
+        assert_eq!(
+            parse_render_state("restore-empty"),
+            Some(RenderState::RestoreEmpty)
+        );
+        assert_eq!(parse_render_state("verified"), Some(RenderState::Verified));
+        assert_eq!(parse_render_state("bogus"), None);
+        assert_eq!(parse_render_state(""), None);
+    }
+
+    #[test]
+    fn restore_empty_render_state_is_the_honest_no_snapshot_dialog() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        apply_render_state(&mut app, RenderState::RestoreEmpty);
+        assert!(app.dialog);
+        assert!(!app.health_dialog);
+        assert!(app.demo_snapshot.is_none());
+        assert!(
+            app.restore_plan_summary().contains("No demo snapshot yet"),
+            "{}",
+            app.restore_plan_summary()
+        );
+    }
+
     #[test]
     fn real_jobs_file_drives_gui_state_and_actions() {
         let dir =

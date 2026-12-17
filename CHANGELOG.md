@@ -567,6 +567,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   report `Unsupported`. No UI change, no screenshots, no
   new dependencies.
 
+### Added / Fixed (Backup screenshot states, issue #11, 2026-12-17)
+- **Backup**: `CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+  restore-empty|verified` selects the headless-render state
+  (unset keeps the legacy health-dialog demo render), and the
+  gallery gains the three missing Backup states in
+  Light/Dark/Glass: restore-plan dialog over a real demo
+  snapshot, the honest no-snapshot restore dialog, and the
+  post-Verify status (Backup 18 to 27 shots, gallery 1090 to
+  1099). Visual inspection caught the restore-plan summary's
+  third line running under the dialog buttons; the summary
+  block moved up clear of both the policy rows and buttons.
+  Demo states write only to the temp demo folder, as before.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
