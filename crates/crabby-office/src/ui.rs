@@ -621,12 +621,23 @@ impl OfficeApp {
     /// current slide; `from_start` jumps to slide 1 first.
     pub fn set_presenting(&mut self, on: bool, from_start: bool) {
         if self.mode != AppMode::Slides {
+            // Exiting must always work, even if the mode changed
+            // while presenting.
+            if !on {
+                self.presenting = false;
+            }
             self.status = "Presenter view works in Slides.".into();
             return;
         }
         if from_start {
             self.deck.current = 0;
         }
+        // A stale current index (slides deleted/imported since)
+        // must never reach the presenter status/draw indexing.
+        self.deck.current = self
+            .deck
+            .current
+            .min(self.deck.slides.len().saturating_sub(1));
         self.presenting = on;
         self.notes_focus = false;
         self.status = if on {
@@ -648,6 +659,10 @@ impl OfficeApp {
         if !self.presenting {
             return false;
         }
+        self.deck.current = self
+            .deck
+            .current
+            .min(self.deck.slides.len().saturating_sub(1));
         if forward {
             if self.deck.current + 1 >= self.deck.slides.len() {
                 self.presenting = false;
@@ -800,31 +815,36 @@ impl OfficeApp {
                         self.kb_focus = true;
                     }
                 }
-                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
-                    "prompt-field" => {
-                        if let Some(buf) = &mut self.open_prompt {
-                            *buf = text;
-                        } else if let Some(buf) = &mut self.find_prompt {
-                            *buf = text;
-                            self.find_cursor = 0;
-                        } else if let Some((needle, replacement, editing)) =
-                            &mut self.replace_prompt
-                        {
-                            if *editing {
-                                *replacement = text;
-                            } else {
-                                *needle = text;
+                // AT-supplied text is bounded like agent text.
+                ui::A11yCommand::SetText { action_id, text } if text.chars().count() <= 100_000 => {
+                    match action_id.as_str() {
+                        "prompt-field" => {
+                            if let Some(buf) = &mut self.open_prompt {
+                                *buf = text;
+                            } else if let Some(buf) = &mut self.find_prompt {
+                                *buf = text;
+                                self.find_cursor = 0;
+                            } else if let Some((needle, replacement, editing)) =
+                                &mut self.replace_prompt
+                            {
+                                if *editing {
+                                    *replacement = text;
+                                } else {
+                                    *needle = text;
+                                }
                             }
                         }
-                    }
-                    "notes" => {
-                        let cur = self.deck.current;
-                        if self.deck.set_notes(cur, text) {
-                            self.dirty = true;
+                        "notes" => {
+                            let cur = self.deck.current;
+                            if self.deck.set_notes(cur, text) {
+                                self.dirty = true;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
+                // Oversized AT text is honestly ignored.
+                ui::A11yCommand::SetText { .. } => {}
                 ui::A11yCommand::SelectChild {
                     action_id, index, ..
                 } => {

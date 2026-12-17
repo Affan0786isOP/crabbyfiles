@@ -93,6 +93,16 @@ pub struct OfficeModels<'a> {
 }
 
 const MAX_TEXT: usize = 10_000;
+/// Audit retention cap: oldest entries drop past this, and each
+/// entry is truncated, so a long session (or a read returning
+/// long notes) cannot grow memory or retain document text
+/// without bound in the log.
+const MAX_AUDIT_ENTRIES: usize = 1024;
+const MAX_AUDIT_ENTRY_CHARS: usize = 200;
+/// Replace-all growth cap (added characters), so a 1-char
+/// needle with a max-size replacement cannot expand a document
+/// by orders of magnitude in one action.
+const MAX_REPLACE_GROWTH: usize = 100_000;
 
 fn bounded(text: &str) -> Result<(), String> {
     if text.chars().count() > MAX_TEXT {
@@ -124,7 +134,16 @@ impl OfficeAgent {
     /// for it, by design.
     pub fn set_capability(&mut self, capability: Capability) {
         self.capability = capability;
-        self.audit.push(format!("capability -> {capability:?}"));
+        self.push_audit(format!("capability -> {capability:?}"));
+    }
+
+    fn push_audit(&mut self, entry: String) {
+        let entry: String = entry.chars().take(MAX_AUDIT_ENTRY_CHARS).collect();
+        self.audit.push(entry);
+        if self.audit.len() > MAX_AUDIT_ENTRIES {
+            let excess = self.audit.len() - MAX_AUDIT_ENTRIES;
+            self.audit.drain(..excess);
+        }
     }
 
     /// Every attempted action, allowed or refused, in order.
@@ -143,8 +162,8 @@ impl OfficeAgent {
         let name = action.name();
         let result = self.execute_inner(models, &action);
         match &result {
-            Ok(summary) => self.audit.push(format!("{name} ok: {summary}")),
-            Err(e) => self.audit.push(format!("{name} refused: {e}")),
+            Ok(summary) => self.push_audit(format!("{name} ok: {summary}")),
+            Err(e) => self.push_audit(format!("{name} refused: {e}")),
         }
         result
     }
@@ -175,6 +194,7 @@ impl OfficeAgent {
                 if needle.is_empty() {
                     return Err("empty needle".into());
                 }
+                bounded(needle)?;
                 let hits = models.doc.find(needle);
                 Ok(format!(
                     "{} match(es) in blocks {:?}",
@@ -197,7 +217,18 @@ impl OfficeAgent {
                 if needle.is_empty() {
                     return Err("empty needle".into());
                 }
+                bounded(needle)?;
                 bounded(replacement)?;
+                let growth_per_hit = replacement
+                    .chars()
+                    .count()
+                    .saturating_sub(needle.chars().count());
+                let hits = models.doc.find(needle).len();
+                if hits.saturating_mul(growth_per_hit) > MAX_REPLACE_GROWTH {
+                    return Err(format!(
+                        "replace-all would grow the document by over {MAX_REPLACE_GROWTH} characters"
+                    ));
+                }
                 let n = models.doc.replace_all(needle, replacement);
                 Ok(format!("replaced {n} occurrence(s)"))
             }
@@ -348,5 +379,36 @@ mod tests {
                 OfficeAction::SlideNotes { slide: 999 },
             )
             .is_err());
+        // Oversized needle and expansion-bomb replace are refused.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterFind {
+                    needle: "x".repeat(MAX_TEXT + 1),
+                },
+            )
+            .is_err());
+        let mut bomb_doc = Document::from_plain_text("t", &"a ".repeat(200));
+        assert!(agent
+            .execute(
+                &mut models(&mut bomb_doc, &mut sheets, &mut deck),
+                OfficeAction::WriterReplaceAll {
+                    needle: "a".into(),
+                    replacement: "b".repeat(MAX_TEXT),
+                },
+            )
+            .is_err());
+        // Audit log is capped and entries truncated.
+        for _ in 0..(MAX_AUDIT_ENTRIES + 10) {
+            let _ = agent.execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterSummary,
+            );
+        }
+        assert_eq!(agent.audit_log().len(), MAX_AUDIT_ENTRIES);
+        assert!(agent
+            .audit_log()
+            .iter()
+            .all(|e| e.chars().count() <= MAX_AUDIT_ENTRY_CHARS));
     }
 }
