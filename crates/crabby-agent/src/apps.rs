@@ -4,6 +4,16 @@
 //! app actually enforces; schemas and mutation flags are added
 //! here, once.
 //!
+//! Calculator/clock/clipboard/paint descriptors are derived
+//! from each facade's own `actions()` catalog plus a schema /
+//! mutation table here; a facade verb missing from the table
+//! panics (covered by the completeness tests at the bottom of
+//! this file), so the registry cannot silently drift behind a
+//! facade again. Office lives in [`crate::office`]; files has
+//! no catalog, so its table is hand-kept against
+//! `crabby_core::AgentRequest` (undo is `bus.undo`, redo is
+//! `files.redo`).
+//!
 //! Adapter permission stance: the bus gate (grants +
 //! confirmation) is the deciding layer, so facades are built
 //! with control allowed and confirmation required, and the
@@ -62,6 +72,105 @@ fn desc_sensitive(
     ActionDescriptor {
         sensitive: true,
         ..desc(app, name, description, false, false, input_schema)
+    }
+}
+
+/// One row of a facade-catalog adapter table: mutation flag +
+/// input schema. Confirmation comes from the facade catalog.
+struct FacadeVerb {
+    name: &'static str,
+    mutates: bool,
+    schema: Json,
+}
+
+fn fv(name: &'static str, mutates: bool, props: &[(&str, &str, bool)]) -> FacadeVerb {
+    FacadeVerb {
+        name,
+        mutates,
+        schema: schema(props),
+    }
+}
+
+/// Build descriptors from a facade `actions()` catalog
+/// `(name, description, requires_confirmation)` plus the
+/// adapter table. Panics if the table and catalog disagree —
+/// a new facade verb must be wired here, never silently
+/// dropped from the registry. `sensitive` names are excluded
+/// from `readonly` and audit-redacted; `suffix` optionally
+/// appends an honest host-state note per verb.
+fn facade_descriptors(
+    app: &str,
+    catalog: Vec<(&str, &str, bool)>,
+    table: &[FacadeVerb],
+    sensitive: &[&str],
+    suffix: &dyn Fn(&str) -> Option<&'static str>,
+) -> Vec<ActionDescriptor> {
+    assert_eq!(
+        table.len(),
+        catalog.len(),
+        "{app} adapter verb table / facade catalog size mismatch"
+    );
+    catalog
+        .into_iter()
+        .map(|(name, description, confirmation)| {
+            let row = table
+                .iter()
+                .find(|v| v.name == name)
+                .unwrap_or_else(|| panic!("{app}.{name} missing from adapter verb table"));
+            let description = match suffix(name) {
+                Some(extra) => format!("{description} {extra}"),
+                None => description.to_string(),
+            };
+            ActionDescriptor {
+                id: format!("{app}.{name}"),
+                app: app.to_string(),
+                name: name.to_string(),
+                description,
+                mutates: row.mutates,
+                requires_confirmation: confirmation,
+                available: true,
+                sensitive: sensitive.contains(&name),
+                host_confirmation_only: false,
+                input_schema: row.schema.clone(),
+            }
+        })
+        .collect()
+}
+
+fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
+    args.get(key)
+        .and_then(Json::as_i64)
+        .ok_or_else(|| BusError::InvalidInput {
+            reason: format!("missing integer argument {key:?}"),
+        })
+}
+
+fn arg_i32(args: &Json, key: &str) -> Result<i32, BusError> {
+    i32::try_from(arg_i64(args, key)?).map_err(|_| BusError::InvalidInput {
+        reason: format!("argument {key:?} out of i32 range"),
+    })
+}
+
+fn arg_bool(args: &Json, key: &str) -> Result<bool, BusError> {
+    args.get(key)
+        .and_then(Json::as_bool)
+        .ok_or_else(|| BusError::InvalidInput {
+            reason: format!("missing boolean argument {key:?}"),
+        })
+}
+
+/// ARGB colour argument: refuse values that would truncate.
+fn arg_color(args: &Json, key: &str) -> Result<u32, BusError> {
+    let v = arg_u64(args, key)?;
+    u32::try_from(v).map_err(|_| BusError::InvalidInput {
+        reason: format!("argument {key:?} must be an ARGB integer 0..=4294967295"),
+    })
+}
+
+fn opt_color(args: &Json, key: &str, default: u32) -> Result<u32, BusError> {
+    match args.get(key) {
+        None | Some(Json::Null) => Ok(default),
+        Some(_) => arg_color(args, key),
     }
 }
 
@@ -133,6 +242,7 @@ impl FilesApp {
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
+            "redo" => AgentRequest::Redo,
             other => {
                 return Err(BusError::UnknownAction {
                     id: format!("files.{other}"),
@@ -344,6 +454,14 @@ impl SemanticApp for FilesApp {
                 true,
                 p(&[("path", "string", true)]),
             ),
+            desc(
+                "files",
+                "redo",
+                "Redo the most recently undone files mutation (undo via bus.undo)",
+                true,
+                true,
+                p(&[]),
+            ),
         ]
     }
 
@@ -422,64 +540,78 @@ impl SemanticApp for CalculatorApp {
         "calculator"
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
-        vec![
-            desc(
-                "calculator",
-                "evaluate",
-                "Evaluate an expression (angle_mode: deg|rad)",
-                false,
-                false,
-                schema(&[
-                    ("expression", "string", true),
-                    ("angle_mode", "string", false),
-                ]),
-            ),
-            desc(
-                "calculator",
-                "convert",
-                "Convert between units in a category",
-                false,
-                false,
-                schema(&[
-                    ("category", "string", true),
-                    ("value", "number", true),
-                    ("from", "string", true),
-                    ("to", "string", true),
-                ]),
-            ),
-            desc(
-                "calculator",
-                "history",
-                "Calculation history tape",
-                false,
-                false,
-                schema(&[]),
-            ),
-            desc(
-                "calculator",
-                "memory",
-                "Memory register value",
-                false,
-                false,
-                schema(&[]),
-            ),
-            desc(
-                "calculator",
-                "clear_history",
-                "Clear the history tape (not undoable)",
-                true,
-                true,
-                schema(&[]),
-            ),
-            desc(
-                "calculator",
-                "set_memory",
-                "Set or clear (value: null) the memory register",
-                true,
-                true,
-                schema(&[("value", "number", false)]),
-            ),
-        ]
+        let catalog = self
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| (a.name, a.description, a.requires_confirmation))
+            .collect();
+        facade_descriptors(
+            "calculator",
+            catalog,
+            &[
+                fv(
+                    "evaluate",
+                    false,
+                    &[("expression", "string", true), ("angle_mode", "string", false)],
+                ),
+                fv(
+                    "convert",
+                    false,
+                    &[
+                        ("category", "string", true),
+                        ("value", "number", true),
+                        ("from", "string", true),
+                        ("to", "string", true),
+                    ],
+                ),
+                fv("history", false, &[]),
+                fv("memory", false, &[]),
+                fv(
+                    "convert_typed",
+                    false,
+                    &[("text", "string", true), ("to", "string", true)],
+                ),
+                fv("stats", false, &[("dataset", "string", true)]),
+                fv(
+                    "graph_roots",
+                    false,
+                    &[
+                        ("expression", "string", true),
+                        ("lo", "number", true),
+                        ("hi", "number", true),
+                    ],
+                ),
+                fv(
+                    "graph_integrate",
+                    false,
+                    &[
+                        ("expression", "string", true),
+                        ("lo", "number", true),
+                        ("hi", "number", true),
+                    ],
+                ),
+                fv(
+                    "date_diff",
+                    false,
+                    &[("from", "string", true), ("to", "string", true)],
+                ),
+                fv(
+                    "programmer",
+                    false,
+                    &[
+                        ("op", "string", true),
+                        ("a", "integer", true),
+                        ("b", "integer", false),
+                        ("bits", "integer", false),
+                    ],
+                ),
+                fv("clear_history", true, &[]),
+                fv("set_memory", true, &[("value", "number", false)]),
+            ],
+            &[],
+            &|_| None,
+        )
     }
     fn call(
         &mut self,
@@ -542,6 +674,131 @@ impl SemanticApp for CalculatorApp {
                     "value",
                     v.map(Json::Num).unwrap_or(Json::Null),
                 )])))
+            }
+            "convert_typed" => {
+                let v = self
+                    .api
+                    .convert_typed(arg_str(args, "text")?, arg_str(args, "to")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("value", Json::Num(v))])))
+            }
+            "stats" => {
+                let s = self
+                    .api
+                    .stats(arg_str(args, "dataset")?, now)
+                    .map_err(classify)?;
+                let opt = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("count", Json::Num(s.count as f64)),
+                    ("sum", Json::Num(s.sum)),
+                    ("mean", Json::Num(s.mean)),
+                    ("median", Json::Num(s.median)),
+                    (
+                        "modes",
+                        Json::Arr(s.modes.iter().map(|m| Json::Num(*m)).collect()),
+                    ),
+                    ("min", Json::Num(s.min)),
+                    ("max", Json::Num(s.max)),
+                    ("range", Json::Num(s.range)),
+                    ("variance_population", Json::Num(s.variance_population)),
+                    ("variance_sample", opt(s.variance_sample)),
+                    ("stdev_population", Json::Num(s.stdev_population)),
+                    ("stdev_sample", opt(s.stdev_sample)),
+                    ("q1", Json::Num(s.q1)),
+                    ("q3", Json::Num(s.q3)),
+                    ("iqr", Json::Num(s.iqr)),
+                ])))
+            }
+            "graph_roots" => {
+                let roots = self
+                    .api
+                    .graph_roots(
+                        arg_str(args, "expression")?,
+                        arg_f64(args, "lo")?,
+                        arg_f64(args, "hi")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "roots",
+                    Json::Arr(roots.iter().map(|r| Json::Num(*r)).collect()),
+                )])))
+            }
+            "graph_integrate" => {
+                let v = self
+                    .api
+                    .graph_integrate(
+                        arg_str(args, "expression")?,
+                        arg_f64(args, "lo")?,
+                        arg_f64(args, "hi")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("value", Json::Num(v))])))
+            }
+            "date_diff" => {
+                let parse = |key: &str| -> Result<crabby_calculator::analysis::Date, BusError> {
+                    let text = arg_str(args, key)?;
+                    let bad = || BusError::InvalidInput {
+                        reason: format!("{key} must be a YYYY-MM-DD date, got {text:?}"),
+                    };
+                    let mut parts = text.split('-');
+                    let (Some(y), Some(m), Some(d), None) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        return Err(bad());
+                    };
+                    // Strict widths so 2026-1-5 cannot alias a
+                    // different stored form; Date::new validates
+                    // the calendar day itself.
+                    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+                        return Err(bad());
+                    }
+                    let year: i64 = y.parse().map_err(|_| bad())?;
+                    let month: u32 = m.parse().map_err(|_| bad())?;
+                    let day: u32 = d.parse().map_err(|_| bad())?;
+                    crabby_calculator::analysis::Date::new(year, month, day).ok_or_else(bad)
+                };
+                let (days, business_days, breakdown) = self
+                    .api
+                    .date_diff(parse("from")?, parse("to")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("days", Json::Num(days as f64)),
+                    ("business_days", Json::Num(business_days as f64)),
+                    (
+                        "breakdown",
+                        match breakdown {
+                            Some((years, months, rest)) => Json::obj(vec![
+                                ("years", Json::Num(years as f64)),
+                                ("months", Json::Num(months as f64)),
+                                ("days", Json::Num(rest as f64)),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
+                ])))
+            }
+            "programmer" => {
+                let bits = opt_u64(args, "bits").unwrap_or(64);
+                let bits = u32::try_from(bits).map_err(|_| BusError::InvalidInput {
+                    reason: "bits must be 8, 16, 32 or 64".into(),
+                })?;
+                let v = self
+                    .api
+                    .programmer(
+                        arg_str(args, "op")?,
+                        arg_u64(args, "a")?,
+                        opt_u64(args, "b").unwrap_or(0),
+                        bits,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("value", Json::Num(v as f64)),
+                    // Exact for 64-bit results f64 cannot hold.
+                    ("value_hex", Json::s(format!("{v:#x}"))),
+                ])))
             }
             "clear_history" => {
                 let snapshot: Vec<Json> = self
@@ -684,6 +941,21 @@ impl ClockApp {
         self.store = Some(path);
         self
     }
+
+    /// Host-owned persisted stopwatch (the facade field added
+    /// in the Clock whole-app run): assign it instead of the
+    /// fresh session stopwatch `new` creates.
+    pub fn with_stopwatch(mut self, stopwatch: crabby_clock::Stopwatch) -> ClockApp {
+        self.api.stopwatch = stopwatch;
+        self
+    }
+
+    /// Host-owned persisted focus session, same rationale as
+    /// [`ClockApp::with_stopwatch`].
+    pub fn with_focus(mut self, focus: crabby_clock::FocusSession) -> ClockApp {
+        self.api.focus = focus;
+        self
+    }
 }
 
 fn alarm_json(a: &crabby_clock::Alarm) -> Json {
@@ -697,7 +969,107 @@ fn alarm_json(a: &crabby_clock::Alarm) -> Json {
             Json::Arr(a.days.iter().map(|d| Json::Bool(*d)).collect()),
         ),
         ("enabled", Json::Bool(a.enabled)),
+        (
+            "snooze_until_unix",
+            a.snooze_until_unix.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null),
+        ),
     ])
+}
+
+fn timer_state_label(state: crabby_clock::TimerState) -> &'static str {
+    match state {
+        crabby_clock::TimerState::Idle => "idle",
+        crabby_clock::TimerState::Running => "running",
+        crabby_clock::TimerState::Paused => "paused",
+        crabby_clock::TimerState::Finished => "finished",
+    }
+}
+
+fn timer_json(t: &crabby_clock::CountdownTimer, now: i64) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(t.id as f64)),
+        ("label", Json::s(&t.label)),
+        ("duration_ms", Json::Num(t.duration_ms as f64)),
+        ("state", Json::s(timer_state_label(t.state))),
+        (
+            "remaining_ms",
+            Json::Num(t.remaining_ms(now.saturating_mul(1000)) as f64),
+        ),
+        ("cycles_total", Json::Num(t.cycles_total as f64)),
+        ("cycles_done", Json::Num(t.cycles_done as f64)),
+    ])
+}
+
+fn focus_json(f: &crabby_clock::FocusSession, now: i64, offset_min: i32) -> Json {
+    let local_day = (now + offset_min as i64 * 60).div_euclid(86_400);
+    let (completed_today, focused_ms_today) = f.today_totals(local_day);
+    Json::obj(vec![
+        ("phase", Json::s(f.phase.key())),
+        ("state", Json::s(timer_state_label(f.state))),
+        (
+            "remaining_ms",
+            Json::Num(f.remaining_ms(now.saturating_mul(1000)) as f64),
+        ),
+        ("focus_minutes", Json::Num(f.focus_minutes as f64)),
+        ("short_break_minutes", Json::Num(f.short_break_minutes as f64)),
+        ("long_break_minutes", Json::Num(f.long_break_minutes as f64)),
+        ("cycles_before_long", Json::Num(f.cycles_before_long as f64)),
+        ("completed_in_set", Json::Num(f.completed_in_set as f64)),
+        ("completed_total", Json::Num(f.completed_total as f64)),
+        ("focused_ms_total", Json::Num(f.focused_ms_total as f64)),
+        ("completed_today", Json::Num(completed_today as f64)),
+        ("focused_ms_today", Json::Num(focused_ms_today as f64)),
+    ])
+}
+
+fn stopwatch_json(sw: &crabby_clock::Stopwatch, now: i64) -> Json {
+    Json::obj(vec![
+        ("running", Json::Bool(sw.is_running())),
+        (
+            "elapsed_ms",
+            Json::Num(sw.elapsed_ms(now.saturating_mul(1000)) as f64),
+        ),
+        (
+            "laps",
+            Json::Arr(
+                sw.laps
+                    .iter()
+                    .map(|lap| {
+                        Json::obj(vec![
+                            ("index", Json::Num(lap.index as f64)),
+                            ("lap_ms", Json::Num(lap.lap_ms as f64)),
+                            ("total_ms", Json::Num(lap.total_ms as f64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// Parse the optional `days[7]` (Sun..Sat) argument shared by
+/// add/update alarm. `None` when absent.
+fn arg_days(args: &Json) -> Result<Option<[bool; 7]>, BusError> {
+    match args.get("days") {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => {
+            let arr = v.as_arr().ok_or_else(|| BusError::InvalidInput {
+                reason: "days must be an array of 7 booleans (Sun..Sat)".into(),
+            })?;
+            if arr.len() != 7 {
+                return Err(BusError::InvalidInput {
+                    reason: "days must have 7 entries (Sun..Sat)".into(),
+                });
+            }
+            let mut days = [false; 7];
+            for (i, d) in arr.iter().enumerate() {
+                days[i] = d.as_bool().ok_or_else(|| BusError::InvalidInput {
+                    reason: "days entries must be booleans".into(),
+                })?;
+            }
+            Ok(Some(days))
+        }
+    }
 }
 
 impl SemanticApp for ClockApp {
@@ -705,69 +1077,112 @@ impl SemanticApp for ClockApp {
         "clock"
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
-        vec![
-            desc(
-                "clock",
-                "list_alarms",
-                "List alarms with schedule and enabled state",
-                false,
-                false,
-                schema(&[]),
-            ),
-            desc(
-                "clock",
-                "list_timers",
-                "List countdown timers",
-                false,
-                false,
-                schema(&[]),
-            ),
-            desc(
-                "clock",
-                "next_alarm",
-                "Next alarm trigger (unix seconds)",
-                false,
-                false,
-                schema(&[]),
-            ),
-            desc(
-                "clock",
-                "add_alarm",
-                "Create an alarm (label, hour, minute, days[7] Sun..Sat)",
-                true,
-                true,
-                schema(&[
-                    ("label", "string", true),
-                    ("hour", "integer", true),
-                    ("minute", "integer", true),
-                    ("days", "array", false),
-                ]),
-            ),
-            desc(
-                "clock",
-                "set_alarm_enabled",
-                "Enable or disable an alarm by id",
-                true,
-                true,
-                schema(&[("id", "integer", true), ("enabled", "boolean", true)]),
-            ),
-            desc(
-                "clock",
-                "delete_alarm",
-                "Delete an alarm by id",
-                true,
-                true,
-                schema(&[("id", "integer", true)]),
-            ),
-            desc(
-                "clock",
-                "add_timer",
-                "Create a countdown timer (label, duration_ms)",
-                true,
-                true,
-                schema(&[("label", "string", true), ("duration_ms", "integer", true)]),
-            ),
-        ]
+        let catalog = self
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| (a.name, a.description, a.requires_confirmation))
+            .collect();
+        facade_descriptors(
+            "clock",
+            catalog,
+            &[
+                fv("list_alarms", false, &[]),
+                fv("list_timers", false, &[]),
+                fv("next_alarm", false, &[]),
+                fv("world_clock", false, &[]),
+                fv("focus_state", false, &[]),
+                fv("stopwatch_state", false, &[]),
+                fv("next_timer", false, &[]),
+                fv("search_world_cities", false, &[("query", "string", true)]),
+                fv("city_detail", false, &[("name", "string", true)]),
+                fv(
+                    "add_alarm",
+                    true,
+                    &[
+                        ("label", "string", true),
+                        ("hour", "integer", true),
+                        ("minute", "integer", true),
+                        ("days", "array", false),
+                    ],
+                ),
+                fv(
+                    "update_alarm",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("label", "string", true),
+                        ("hour", "integer", true),
+                        ("minute", "integer", true),
+                        ("days", "array", false),
+                    ],
+                ),
+                fv(
+                    "set_alarm_enabled",
+                    true,
+                    &[("id", "integer", true), ("enabled", "boolean", true)],
+                ),
+                fv(
+                    "snooze_alarm",
+                    true,
+                    &[("id", "integer", true), ("minutes", "integer", true)],
+                ),
+                fv("delete_alarm", true, &[("id", "integer", true)]),
+                fv(
+                    "add_timer",
+                    true,
+                    &[("label", "string", true), ("duration_ms", "integer", true)],
+                ),
+                fv("start_timer", true, &[("id", "integer", true)]),
+                fv("pause_timer", true, &[("id", "integer", true)]),
+                fv("reset_timer", true, &[("id", "integer", true)]),
+                fv("delete_timer", true, &[("id", "integer", true)]),
+                fv(
+                    "extend_timer",
+                    true,
+                    &[("id", "integer", true), ("extra_ms", "integer", true)],
+                ),
+                fv(
+                    "set_timer_cycles",
+                    true,
+                    &[("id", "integer", true), ("cycles", "integer", true)],
+                ),
+                fv("start_focus", true, &[]),
+                fv("pause_focus", true, &[]),
+                fv("reset_focus", true, &[]),
+                fv("skip_focus", true, &[]),
+                fv(
+                    "configure_focus",
+                    true,
+                    &[
+                        ("focus_minutes", "integer", true),
+                        ("short_break_minutes", "integer", true),
+                        ("long_break_minutes", "integer", true),
+                        ("cycles", "integer", true),
+                    ],
+                ),
+                fv("start_stopwatch", true, &[]),
+                fv("pause_stopwatch", true, &[]),
+                fv("lap_stopwatch", true, &[]),
+                fv("reset_stopwatch", true, &[]),
+            ],
+            &[],
+            // Honest host-state note: the live store persists
+            // alarms only; timers/focus/stopwatch are adapter
+            // session state unless the host assigns its own
+            // persisted focus/stopwatch (with_focus/with_stopwatch).
+            &|name| match name {
+                "list_timers" | "next_timer" | "focus_state" | "stopwatch_state"
+                | "add_timer" | "start_timer" | "pause_timer" | "reset_timer"
+                | "delete_timer" | "extend_timer" | "set_timer_cycles" | "start_focus"
+                | "pause_focus" | "reset_focus" | "skip_focus" | "configure_focus"
+                | "start_stopwatch" | "pause_stopwatch" | "lap_stopwatch"
+                | "reset_stopwatch" => {
+                    Some("(adapter session state; the live store persists alarms only)")
+                }
+                _ => None,
+            },
+        )
     }
     fn call(
         &mut self,
@@ -776,6 +1191,22 @@ impl SemanticApp for ClockApp {
         confirmed: bool,
         now: i64,
     ) -> Result<CallOutcome, BusError> {
+        // Undo token for a simple inverse facade verb.
+        let inverse = |op: &str, description: String| {
+            Some(UndoToken {
+                description,
+                payload: Json::obj(vec![("op", Json::s(op))]),
+            })
+        };
+        let inverse_id = |op: &str, id: u64, description: String| {
+            Some(UndoToken {
+                description,
+                payload: Json::obj(vec![
+                    ("op", Json::s(op)),
+                    ("id", Json::Num(id as f64)),
+                ]),
+            })
+        };
         match action {
             "list_alarms" => {
                 let alarms: Vec<Json> = self
@@ -796,13 +1227,7 @@ impl SemanticApp for ClockApp {
                     .list_timers()
                     .map_err(classify)?
                     .iter()
-                    .map(|t| {
-                        Json::obj(vec![
-                            ("id", Json::Num(t.id as f64)),
-                            ("label", Json::s(&t.label)),
-                            ("duration_ms", Json::Num(t.duration_ms as f64)),
-                        ])
-                    })
+                    .map(|t| timer_json(t, now))
                     .collect();
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "timers",
@@ -819,18 +1244,104 @@ impl SemanticApp for ClockApp {
                     None => Json::obj(vec![("id", Json::Null), ("at_unix", Json::Null)]),
                 }))
             }
+            "world_clock" => {
+                let cities: Vec<Json> = self
+                    .api
+                    .world_clock(now)
+                    .map_err(classify)?
+                    .into_iter()
+                    .map(|(name, offset_min, is_dst)| {
+                        Json::obj(vec![
+                            ("name", Json::s(name)),
+                            ("offset_min", Json::Num(offset_min as f64)),
+                            ("is_dst", Json::Bool(is_dst)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "cities",
+                    Json::Arr(cities),
+                )])))
+            }
+            "focus_state" => {
+                let focus = self.api.focus_state().map_err(classify)?;
+                Ok(CallOutcome::read(focus_json(focus, now, self.api.offset_min)))
+            }
+            "stopwatch_state" => {
+                let sw = self.api.stopwatch_state().map_err(classify)?;
+                Ok(CallOutcome::read(stopwatch_json(sw, now)))
+            }
+            "next_timer" => {
+                let next = self.api.next_timer(now).map_err(classify)?;
+                Ok(CallOutcome::read(match next {
+                    Some((id, ends_at)) => Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("ends_at_unix", Json::Num(ends_at as f64)),
+                    ]),
+                    None => Json::obj(vec![
+                        ("id", Json::Null),
+                        ("ends_at_unix", Json::Null),
+                    ]),
+                }))
+            }
+            "search_world_cities" => {
+                let cities: Vec<Json> = self
+                    .api
+                    .search_world_cities(arg_str(args, "query")?, now)
+                    .map_err(classify)?
+                    .into_iter()
+                    .map(|(name, country, offset_min, is_dst)| {
+                        Json::obj(vec![
+                            ("name", Json::s(name)),
+                            ("country", Json::s(country)),
+                            ("offset_min", Json::Num(offset_min as f64)),
+                            ("is_dst", Json::Bool(is_dst)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "cities",
+                    Json::Arr(cities),
+                )])))
+            }
+            "city_detail" => {
+                let detail = self
+                    .api
+                    .city_detail(arg_str(args, "name")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(match detail {
+                    Some(d) => Json::obj(vec![
+                        ("found", Json::Bool(true)),
+                        ("name", Json::s(d.name)),
+                        ("country", Json::s(d.country)),
+                        ("offset_min", Json::Num(d.offset_min as f64)),
+                        ("is_dst", Json::Bool(d.is_dst)),
+                        ("local_hour", Json::Num(d.local_hour as f64)),
+                        ("local_minute", Json::Num(d.local_minute as f64)),
+                        (
+                            "next_transition",
+                            match d.next_transition {
+                                Some((at, to_dst)) => Json::obj(vec![
+                                    ("at_unix", Json::Num(at as f64)),
+                                    ("to_dst", Json::Bool(to_dst)),
+                                ]),
+                                None => Json::Null,
+                            },
+                        ),
+                        (
+                            "sunrise_min",
+                            d.sunrise_min.map(Json::Num).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "sunset_min",
+                            d.sunset_min.map(Json::Num).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                    None => Json::obj(vec![("found", Json::Bool(false))]),
+                }))
+            }
             "add_alarm" => {
-                let mut days = [false; 7];
-                if let Some(arr) = args.get("days").and_then(Json::as_arr) {
-                    if arr.len() != 7 {
-                        return Err(BusError::InvalidInput {
-                            reason: "days must have 7 entries (Sun..Sat)".into(),
-                        });
-                    }
-                    for (i, d) in arr.iter().enumerate() {
-                        days[i] = d.as_bool().unwrap_or(false);
-                    }
-                }
+                let days = arg_days(args)?.unwrap_or([false; 7]);
                 let id = self
                     .api
                     .add_alarm(
@@ -844,11 +1355,48 @@ impl SemanticApp for ClockApp {
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    Some(UndoToken {
-                        description: format!("Delete alarm {id}"),
+                    inverse_id("delete_alarm", id, format!("Delete alarm {id}")),
+                    None,
+                ))
+            }
+            "update_alarm" => {
+                let id = arg_u64(args, "id")?;
+                let before = self
+                    .api
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(alarm_json);
+                // Absent days keeps the alarm's current repeat
+                // days (the facade takes the full set).
+                let days = match arg_days(args)? {
+                    Some(days) => days,
+                    None => self
+                        .api
+                        .alarms
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| a.days)
+                        .unwrap_or([false; 7]),
+                };
+                self.api
+                    .update_alarm(
+                        id,
+                        arg_str(args, "label")?,
+                        arg_u64(args, "hour")? as u32,
+                        arg_u64(args, "minute")? as u32,
+                        days,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    before.map(|snap| UndoToken {
+                        description: format!("Restore alarm {id} label/time/days"),
                         payload: Json::obj(vec![
-                            ("op", Json::s("delete_alarm")),
-                            ("id", Json::Num(id as f64)),
+                            ("op", Json::s("restore_alarm_fields")),
+                            ("alarm", snap),
                         ]),
                     }),
                     None,
@@ -856,11 +1404,7 @@ impl SemanticApp for ClockApp {
             }
             "set_alarm_enabled" => {
                 let id = arg_u64(args, "id")?;
-                let enabled = args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing boolean argument \"enabled\"".into(),
-                    }
-                })?;
+                let enabled = arg_bool(args, "enabled")?;
                 let before = self
                     .api
                     .alarms
@@ -886,9 +1430,65 @@ impl SemanticApp for ClockApp {
                     None,
                 ))
             }
+            "snooze_alarm" => {
+                let id = arg_u64(args, "id")?;
+                let minutes = arg_i64(args, "minutes")?;
+                let before = self
+                    .api
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.snooze_until_unix);
+                self.api
+                    .snooze_alarm(id, minutes, confirmed, now)
+                    .map_err(classify)?;
+                let until = self
+                    .api
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .and_then(|a| a.snooze_until_unix);
+                // Undo can clear a snooze this call set, but
+                // cannot restore a previous snooze instant
+                // exactly (the facade takes relative minutes).
+                let (undo, note) = match before {
+                    Some(None) => (
+                        inverse_id(
+                            "clear_snooze",
+                            id,
+                            format!("Clear snooze on alarm {id}"),
+                        ),
+                        None,
+                    ),
+                    _ => (
+                        None,
+                        Some(
+                            "previous snooze instant is not restorable via the facade"
+                                .to_string(),
+                        ),
+                    ),
+                };
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        (
+                            "snooze_until_unix",
+                            until.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                    undo,
+                    note,
+                ))
+            }
             "delete_alarm" => {
                 let id = arg_u64(args, "id")?;
                 let snapshot = self.api.alarms.iter().find(|a| a.id == id).map(alarm_json);
+                let had_snooze = self
+                    .api
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .is_some_and(|a| a.snooze_until_unix.is_some());
                 self.api
                     .delete_alarm(id, confirmed, now)
                     .map_err(classify)?;
@@ -901,7 +1501,9 @@ impl SemanticApp for ClockApp {
                             ("alarm", snap),
                         ]),
                     }),
-                    None,
+                    had_snooze.then(|| {
+                        "undo recreates the alarm without its snooze".to_string()
+                    }),
                 ))
             }
             "add_timer" => {
@@ -909,22 +1511,210 @@ impl SemanticApp for ClockApp {
                     .api
                     .add_timer(
                         arg_str(args, "label")?,
-                        arg_u64(args, "duration_ms")? as i64,
+                        arg_i64(args, "duration_ms")?,
                         confirmed,
                         now,
                     )
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    Some(UndoToken {
-                        description: format!("Delete timer {id}"),
+                    inverse_id("delete_timer", id, format!("Delete timer {id}")),
+                    None,
+                ))
+            }
+            "start_timer" | "pause_timer" | "reset_timer" => {
+                let id = arg_u64(args, "id")?;
+                let (undo, note) = match action {
+                    "start_timer" => (
+                        inverse_id("pause_timer", id, format!("Pause timer {id}")),
+                        None,
+                    ),
+                    "pause_timer" => (
+                        inverse_id("start_timer", id, format!("Resume timer {id}")),
+                        None,
+                    ),
+                    _ => (
+                        None,
+                        Some("reset is not undoable; start the timer to run it again".into()),
+                    ),
+                };
+                match action {
+                    "start_timer" => self.api.start_timer(id, confirmed, now),
+                    "pause_timer" => self.api.pause_timer(id, confirmed, now),
+                    _ => self.api.reset_timer(id, confirmed, now),
+                }
+                .map_err(classify)?;
+                let timer = self.api.timers.iter().find(|t| t.id == id);
+                Ok(CallOutcome::mutated(
+                    timer.map(|t| timer_json(t, now)).unwrap_or(Json::Null),
+                    undo,
+                    note,
+                ))
+            }
+            "delete_timer" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .timers
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| timer_json(t, now));
+                self.api
+                    .delete_timer(id, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("deleted", Json::Num(id as f64))]),
+                    snapshot.map(|snap| UndoToken {
+                        description: format!("Recreate timer {id} (new id, idle)"),
                         payload: Json::obj(vec![
-                            ("op", Json::s("delete_timer")),
+                            ("op", Json::s("recreate_timer")),
+                            ("timer", snap),
+                        ]),
+                    }),
+                    Some("undo recreates the timer idle; run state is not restored".into()),
+                ))
+            }
+            "extend_timer" => {
+                let id = arg_u64(args, "id")?;
+                let remaining = self
+                    .api
+                    .extend_timer(id, arg_i64(args, "extra_ms")?, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("remaining_ms", Json::Num(remaining as f64)),
+                    ]),
+                    None,
+                    Some("extension is not directly undoable; reset the timer instead".into()),
+                ))
+            }
+            "set_timer_cycles" => {
+                let id = arg_u64(args, "id")?;
+                let cycles = arg_u64(args, "cycles")?;
+                let before = self
+                    .api
+                    .timers
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.cycles_total);
+                self.api
+                    .set_timer_cycles(
+                        id,
+                        u32::try_from(cycles).map_err(|_| BusError::InvalidInput {
+                            reason: "cycles must be 1..=999".into(),
+                        })?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("cycles", Json::Num(cycles as f64)),
+                    ]),
+                    before.map(|b| UndoToken {
+                        description: format!("Set timer {id} cycles back to {b}"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("set_timer_cycles")),
                             ("id", Json::Num(id as f64)),
+                            ("cycles", Json::Num(b as f64)),
                         ]),
                     }),
                     None,
                 ))
+            }
+            "start_focus" | "pause_focus" | "reset_focus" | "skip_focus" => {
+                let (undo, note) = match action {
+                    "start_focus" => (inverse("pause_focus", "Pause focus".into()), None),
+                    "pause_focus" => (inverse("start_focus", "Resume focus".into()), None),
+                    "reset_focus" => (
+                        None,
+                        Some("reset is not undoable (lifetime totals are kept)".into()),
+                    ),
+                    _ => (None, Some("skip is not undoable".into())),
+                };
+                match action {
+                    "start_focus" => self.api.start_focus(confirmed, now),
+                    "pause_focus" => self.api.pause_focus(confirmed, now),
+                    "reset_focus" => self.api.reset_focus(confirmed, now),
+                    _ => self.api.skip_focus(confirmed, now),
+                }
+                .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    focus_json(&self.api.focus, now, self.api.offset_min),
+                    undo,
+                    note,
+                ))
+            }
+            "configure_focus" => {
+                let before = (
+                    self.api.focus.focus_minutes,
+                    self.api.focus.short_break_minutes,
+                    self.api.focus.long_break_minutes,
+                    self.api.focus.cycles_before_long,
+                );
+                self.api
+                    .configure_focus(
+                        arg_i64(args, "focus_minutes")?,
+                        arg_i64(args, "short_break_minutes")?,
+                        arg_i64(args, "long_break_minutes")?,
+                        u32::try_from(arg_u64(args, "cycles")?).map_err(|_| {
+                            BusError::InvalidInput {
+                                reason: "cycles must be 1..=12".into(),
+                            }
+                        })?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    focus_json(&self.api.focus, now, self.api.offset_min),
+                    Some(UndoToken {
+                        description: "Restore previous focus configuration".into(),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("configure_focus")),
+                            ("focus_minutes", Json::Num(before.0 as f64)),
+                            ("short_break_minutes", Json::Num(before.1 as f64)),
+                            ("long_break_minutes", Json::Num(before.2 as f64)),
+                            ("cycles", Json::Num(before.3 as f64)),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "start_stopwatch" | "pause_stopwatch" | "lap_stopwatch" | "reset_stopwatch" => {
+                let (undo, note) = match action {
+                    "start_stopwatch" => {
+                        (inverse("pause_stopwatch", "Pause stopwatch".into()), None)
+                    }
+                    "pause_stopwatch" => {
+                        (inverse("start_stopwatch", "Resume stopwatch".into()), None)
+                    }
+                    "lap_stopwatch" => (
+                        None,
+                        Some("laps are cleared only by reset_stopwatch".into()),
+                    ),
+                    _ => (None, Some("reset is not undoable".into())),
+                };
+                let lap = match action {
+                    "start_stopwatch" => {
+                        self.api.start_stopwatch(confirmed, now).map(|_| None)
+                    }
+                    "pause_stopwatch" => {
+                        self.api.pause_stopwatch(confirmed, now).map(|_| None)
+                    }
+                    "lap_stopwatch" => {
+                        self.api.lap_stopwatch(confirmed, now).map(Some)
+                    }
+                    _ => self.api.reset_stopwatch(confirmed, now).map(|_| None),
+                }
+                .map_err(classify)?;
+                let mut result = stopwatch_json(&self.api.stopwatch, now);
+                if let (Some(index), Json::Obj(map)) = (lap, &mut result) {
+                    map.insert("lap_index".into(), Json::Num(index as f64));
+                }
+                Ok(CallOutcome::mutated(result, undo, note))
             }
             other => Err(BusError::UnknownAction {
                 id: format!("clock.{other}"),
@@ -946,17 +1736,57 @@ impl SemanticApp for ClockApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        // Every inverse goes back through the facade (gate +
+        // audit), never direct field edits — except recreating
+        // a timer, which is add_timer + set_timer_cycles.
         match token.payload.get("op").and_then(Json::as_str) {
             Some("delete_timer") => {
                 let id = arg_u64(&token.payload, "id")?;
-                let before = self.api.timers.len();
-                self.api.timers.retain(|t| t.id != id);
-                if self.api.timers.len() == before {
-                    return Err(BusError::Failed {
-                        reason: format!("timer {id} no longer exists"),
-                    });
-                }
+                self.api.delete_timer(id, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+            }
+            Some("recreate_timer") => {
+                let snap = token.payload.get("timer").cloned().unwrap_or(Json::Null);
+                let id = self
+                    .api
+                    .add_timer(
+                        snap.get("label").and_then(Json::as_str).unwrap_or("Timer"),
+                        snap.get("duration_ms").and_then(Json::as_i64).unwrap_or(0),
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let cycles = snap
+                    .get("cycles_total")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(1);
+                if cycles > 1 {
+                    self.api
+                        .set_timer_cycles(id, cycles as u32, true, now)
+                        .map_err(classify)?;
+                }
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("start_timer") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.start_timer(id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("pause_timer") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.pause_timer(id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("set_timer_cycles") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let cycles = arg_u64(&token.payload, "cycles")? as u32;
+                self.api
+                    .set_timer_cycles(id, cycles, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("cycles", Json::Num(cycles as f64)),
+                ]))
             }
             Some("delete_alarm") => {
                 let id = arg_u64(&token.payload, "id")?;
@@ -974,14 +1804,31 @@ impl SemanticApp for ClockApp {
                     ("enabled", Json::Bool(enabled)),
                 ]))
             }
+            Some("clear_snooze") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.snooze_alarm(id, 0, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("restore_alarm_fields") => {
+                let snap = token.payload.get("alarm").cloned().unwrap_or(Json::Null);
+                let id = snap.get("id").and_then(Json::as_u64).unwrap_or(0);
+                let days = arg_days(&snap)?.unwrap_or([false; 7]);
+                self.api
+                    .update_alarm(
+                        id,
+                        snap.get("label").and_then(Json::as_str).unwrap_or("Alarm"),
+                        snap.get("hour").and_then(Json::as_u64).unwrap_or(0) as u32,
+                        snap.get("minute").and_then(Json::as_u64).unwrap_or(0) as u32,
+                        days,
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
             Some("recreate_alarm") => {
                 let snap = token.payload.get("alarm").cloned().unwrap_or(Json::Null);
-                let mut days = [false; 7];
-                if let Some(arr) = snap.get("days").and_then(Json::as_arr) {
-                    for (i, d) in arr.iter().take(7).enumerate() {
-                        days[i] = d.as_bool().unwrap_or(false);
-                    }
-                }
+                let days = arg_days(&snap)?.unwrap_or([false; 7]);
                 let id = self
                     .api
                     .add_alarm(
@@ -999,6 +1846,35 @@ impl SemanticApp for ClockApp {
                         .map_err(classify)?;
                 }
                 Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("start_focus") => {
+                self.api.start_focus(true, now).map_err(classify)?;
+                Ok(focus_json(&self.api.focus, now, self.api.offset_min))
+            }
+            Some("pause_focus") => {
+                self.api.pause_focus(true, now).map_err(classify)?;
+                Ok(focus_json(&self.api.focus, now, self.api.offset_min))
+            }
+            Some("configure_focus") => {
+                self.api
+                    .configure_focus(
+                        arg_i64(&token.payload, "focus_minutes")?,
+                        arg_i64(&token.payload, "short_break_minutes")?,
+                        arg_i64(&token.payload, "long_break_minutes")?,
+                        arg_u64(&token.payload, "cycles")? as u32,
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(focus_json(&self.api.focus, now, self.api.offset_min))
+            }
+            Some("start_stopwatch") => {
+                self.api.start_stopwatch(true, now).map_err(classify)?;
+                Ok(stopwatch_json(&self.api.stopwatch, now))
+            }
+            Some("pause_stopwatch") => {
+                self.api.pause_stopwatch(true, now).map_err(classify)?;
+                Ok(stopwatch_json(&self.api.stopwatch, now))
             }
             _ => Err(BusError::Failed {
                 reason: "unknown clock undo token".into(),
