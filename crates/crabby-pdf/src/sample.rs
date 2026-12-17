@@ -26,6 +26,17 @@ fn text_block(lines: &[(f32, f32, f32, &str)]) -> String {
 
 /// Build the sample document bytes.
 pub fn sample_pdf() -> Vec<u8> {
+    sample_pdf_impl(false)
+}
+
+/// Sample variant with a nested outline tree (Welcome has two
+/// children), for outline collapse/keyboard QA. The plain
+/// sample's flat outline is unchanged.
+pub fn outline_sample_pdf() -> Vec<u8> {
+    sample_pdf_impl(true)
+}
+
+fn sample_pdf_impl(nested_outline: bool) -> Vec<u8> {
     // Page content streams. US Letter 612x792 pt.
     let page1 = format!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
@@ -180,7 +191,7 @@ pub fn sample_pdf() -> Vec<u8> {
     // Objects: 1 catalog, 2 pages, 3-5 page dicts, 6-8 contents,
     // 9 font, 10 info, 11 outlines root, 12-14 outline items,
     // 15 AcroForm, 16-18 form fields, 19-20 widget annotations.
-    let objects: Vec<String> = vec![
+    let mut objects: Vec<String> = vec![
         "<< /Type /Catalog /Pages 2 0 R /Outlines 11 0 R /PageMode /UseOutlines /AcroForm 15 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
         page_dict_with_widgets(6),
@@ -206,6 +217,20 @@ pub fn sample_pdf() -> Vec<u8> {
         "<< /Type /Annot /Subtype /Widget /Rect [56 300 320 324] /Parent 16 0 R >>".into(),
         "<< /Type /Annot /Subtype /Widget /Rect [56 264 74 282] /Parent 17 0 R >>".into(),
     ];
+    if nested_outline {
+        // 21-22: children of Welcome (12); root count grows.
+        objects[10] = "<< /Type /Outlines /First 12 0 R /Last 14 0 R /Count 5 >>".into();
+        objects[11] = "<< /Title (Welcome) /Parent 11 0 R /Next 13 0 R             /First 21 0 R /Last 22 0 R /Count 2 /Dest [3 0 R /XYZ 0 792 0] >>"
+            .into();
+        objects.push(
+            "<< /Title (Getting started) /Parent 12 0 R /Next 22 0 R /Dest [3 0 R /XYZ 0 640 0] >>"
+                .into(),
+        );
+        objects.push(
+            "<< /Title (Reading checklist) /Parent 12 0 R /Prev 21 0 R /Dest [3 0 R /XYZ 0 426 0] >>"
+                .into(),
+        );
+    }
 
     let mut pdf = String::from("%PDF-1.4\n");
     let mut offsets = Vec::new();
