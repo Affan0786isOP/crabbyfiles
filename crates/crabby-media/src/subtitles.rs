@@ -275,7 +275,10 @@ pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
 /// list.
 pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(media_path) else {
+    // Refuse non-regular files before opening: a FIFO would
+    // block the open, a device could stream forever. Only a
+    // bounded head window is read either way.
+    let Ok(mut file) = crate::bounded::open_regular_file(media_path) else {
         return Vec::new();
     };
     let mut head = vec![0u8; 4 * 1024 * 1024];
@@ -301,12 +304,15 @@ pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
 /// Extract the cue sheet for an embedded subtitle track
 /// from its media file: Matroska/WebM by cluster walk,
 /// MP4/M4A/MOV by sample-table walk. Reads the whole file,
-/// like the video opener. `None` when the track is a
-/// sidecar, the file cannot be read/parsed, or the track's
-/// codec is not extracted.
+/// like the video opener, capped at
+/// [`crate::bounded::MAX_VIDEO_FILE_BYTES`] and refusing
+/// non-regular files. `None` when the track is a sidecar,
+/// the file cannot be read/parsed (or is over the cap), or
+/// the track's codec is not extracted.
 pub fn load_embedded_cues(media_path: &Path, track: &SubtitleTrack) -> Option<CueSheet> {
     let track_number = track.embedded_track?;
-    let data = std::fs::read(media_path).ok()?;
+    let data =
+        crate::bounded::read_file_capped(media_path, crate::bounded::MAX_VIDEO_FILE_BYTES).ok()?;
     if crate::matroska::looks_like_ebml(&data) {
         let extraction = crate::matroska::extract_subtitle_cues(&data).ok()?;
         let cues = extraction.track(track_number)?;
@@ -342,7 +348,7 @@ impl CueSheet {
             // (from_matroska), not from text parsing.
             SubtitleFormat::Embedded => Vec::new(),
         };
-        cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         Self { cues }
     }
 
@@ -365,11 +371,12 @@ impl CueSheet {
             } else {
                 strip_markup(&cue.text)
             };
-            if text.is_empty() {
+            if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
                 continue;
             }
             let end_secs = cue
                 .end_secs
+                .filter(|end| end.is_finite())
                 .or_else(|| {
                     track
                         .default_duration_ns
@@ -380,10 +387,13 @@ impl CueSheet {
                     track.cues[i + 1..]
                         .iter()
                         .map(|next| next.start_secs)
-                        .find(|start| *start > cue.start_secs)
+                        .find(|start| start.is_finite() && *start > cue.start_secs)
                 })
-                .or_else(|| container_duration_secs.filter(|end| *end > cue.start_secs));
-            let Some(end_secs) = end_secs.filter(|end| *end > cue.start_secs) else {
+                .or_else(|| {
+                    container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+                });
+            let Some(end_secs) = end_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+            else {
                 continue;
             };
             cues.push(Cue {
@@ -392,7 +402,7 @@ impl CueSheet {
                 text,
             });
         }
-        cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         Self { cues }
     }
 
@@ -409,19 +419,23 @@ impl CueSheet {
         let mut cues = Vec::new();
         for (i, cue) in track.cues.iter().enumerate() {
             let text = strip_markup(&cue.text);
-            if text.is_empty() {
+            if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
                 continue;
             }
             let end_secs = cue
                 .end_secs
+                .filter(|end| end.is_finite())
                 .or_else(|| {
                     track.cues[i + 1..]
                         .iter()
                         .map(|next| next.start_secs)
-                        .find(|start| *start > cue.start_secs)
+                        .find(|start| start.is_finite() && *start > cue.start_secs)
                 })
-                .or_else(|| container_duration_secs.filter(|end| *end > cue.start_secs));
-            let Some(end_secs) = end_secs.filter(|end| *end > cue.start_secs) else {
+                .or_else(|| {
+                    container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+                });
+            let Some(end_secs) = end_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+            else {
                 continue;
             };
             cues.push(Cue {
@@ -430,13 +444,17 @@ impl CueSheet {
                 text,
             });
         }
-        cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         Self { cues }
     }
 
     pub fn load(track: &SubtitleTrack) -> Option<Self> {
         let path = track.path.as_ref()?;
-        let text = std::fs::read_to_string(path).ok()?;
+        // Sidecars are small text; cap the read (and refuse
+        // non-regular files) so a planted giant sidecar
+        // cannot exhaust memory. Over-cap yields no sheet.
+        let text =
+            crate::bounded::read_text_capped(path, crate::bounded::MAX_SUBTITLE_FILE_BYTES).ok()?;
         Some(Self::parse(track.format, &text))
     }
 
@@ -463,21 +481,25 @@ impl CueSheet {
 
 fn parse_timestamp(s: &str) -> Option<f64> {
     // "00:01:23,456" (SRT) or "01:23.456" / "00:01:23.456" (VTT)
+    // Every component must be finite and non-negative: Rust's
+    // f64 parser accepts "NaN"/"inf"/"-1", and a NaN cue
+    // would slip past the end<=start guards (comparisons
+    // with NaN are false) and poison sorting/lookup.
+    // is_sign_negative also rejects "-0", whose value would
+    // otherwise cancel into a positive total ("-0:01:00").
+    let component = |part: &str| -> Option<f64> {
+        let v: f64 = part.trim().parse().ok()?;
+        (v.is_finite() && !v.is_sign_negative()).then_some(v)
+    };
     let s = s.trim().replace(',', ".");
     let mut parts = s.split(':');
-    let first: f64 = parts.next()?.parse().ok()?;
-    match (parts.next(), parts.next()) {
-        (Some(m), Some(sec)) => {
-            let m: f64 = m.parse().ok()?;
-            let sec: f64 = sec.parse().ok()?;
-            Some(first * 3600.0 + m * 60.0 + sec)
-        }
-        (Some(sec), None) => {
-            let sec: f64 = sec.parse().ok()?;
-            Some(first * 60.0 + sec)
-        }
-        _ => None,
-    }
+    let first = component(parts.next()?)?;
+    let total = match (parts.next(), parts.next(), parts.next()) {
+        (Some(m), Some(sec), None) => first * 3600.0 + component(m)? * 60.0 + component(sec)?,
+        (Some(sec), None, None) => first * 60.0 + component(sec)?,
+        _ => return None,
+    };
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 fn parse_timed_blocks(text: &str) -> Vec<Cue> {
@@ -508,7 +530,12 @@ fn parse_timed_blocks(text: &str) -> Vec<Cue> {
             continue;
         };
         let text: Vec<&str> = lines.collect();
-        if text.is_empty() || end_secs <= start_secs {
+        if text.is_empty()
+            || !start_secs.is_finite()
+            || !end_secs.is_finite()
+            || start_secs < 0.0
+            || end_secs <= start_secs
+        {
             continue;
         }
         cues.push(Cue {
@@ -608,7 +635,12 @@ fn parse_ass(text: &str) -> Vec<Cue> {
             continue;
         };
         let text = clean_ass_text(text);
-        if text.is_empty() || end_secs <= start_secs {
+        if text.is_empty()
+            || !start_secs.is_finite()
+            || !end_secs.is_finite()
+            || start_secs < 0.0
+            || end_secs <= start_secs
+        {
             continue;
         }
         cues.push(Cue {
@@ -1039,6 +1071,69 @@ mod tests {
         let sheet = CueSheet::from_matroska(&extraction.tracks[0], extraction.duration_secs);
         assert_eq!(sheet.cues.len(), 1);
         assert_eq!(sheet.cues[0].text, "one");
+    }
+
+    #[test]
+    fn non_finite_and_negative_timestamps_are_dropped() {
+        // SRT: NaN/inf/negative in either endpoint drops the
+        // cue; the valid cue survives and lookup never panics.
+        let srt = "1\nNaN:00:01,000 --> 00:00:03,000\nNan start\n\n\
+                   2\n00:00:01,000 --> inf:00:03,000\nInf end\n\n\
+                   3\n-00:00:01,000 --> 00:00:03,000\nNegative\n\n\
+                   4\n-0:01:00,000 --> 00:02:00,000\nNegative zero hour\n\n\
+                   5\n00:00:04,000 --> 00:00:06,000\nValid\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, srt);
+        assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(5.0).unwrap().text, "Valid");
+
+        // WebVTT: same rejection in the short MM:SS.mmm form.
+        let vtt = "WEBVTT\n\nNaN:01.000 --> 00:03.000\nNan\n\n\
+                   00:01.000 --> inf:03.000\nInf\n\n\
+                   -00:01.000 --> 00:03.000\nNegative\n\n\
+                   00:04.000 --> 00:06.000\nValid\n";
+        let sheet = CueSheet::parse(SubtitleFormat::WebVtt, vtt);
+        assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(5.0).unwrap().text, "Valid");
+
+        // ASS: Dialogue lines with bad timestamps are dropped.
+        let ass = "[Events]\n\
+                   Format: Layer, Start, End, Style, Text\n\
+                   Dialogue: 0,NaN:00:01.00,0:00:03.00,Default,Nan\n\
+                   Dialogue: 0,0:00:01.00,inf:00:03.00,Default,Inf\n\
+                   Dialogue: 0,-0:00:01.00,0:00:03.00,Default,Negative\n\
+                   Dialogue: 0,0:00:04.00,0:00:06.00,Default,Valid\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, ass);
+        assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(5.0).unwrap().text, "Valid");
+
+        // Direct parser checks, incl. overflow to infinity.
+        assert_eq!(parse_timestamp("00:01:02,500"), Some(62.5));
+        assert_eq!(parse_timestamp("NaN:00:01.000"), None);
+        assert_eq!(parse_timestamp("00:00:inf"), None);
+        assert_eq!(parse_timestamp("-00:00:01.000"), None);
+        assert_eq!(parse_timestamp("1e308:00:00.000"), None);
+    }
+
+    #[test]
+    fn oversized_sidecar_yields_no_sheet() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-big-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("movie.en.srt");
+        // Sparse file one byte over the 16 MiB cap: refused
+        // from metadata, not read into memory.
+        let f = std::fs::File::create(&sidecar).unwrap();
+        f.set_len(crate::bounded::MAX_SUBTITLE_FILE_BYTES + 1)
+            .unwrap();
+        drop(f);
+        let track = SubtitleTrack::sidecar(sidecar.clone()).unwrap();
+        assert!(CueSheet::load(&track).is_none());
+        // A normal sidecar at the same path still loads.
+        std::fs::write(&sidecar, "1\n00:00:01,000 --> 00:00:03,000\nHello\n").unwrap();
+        let sheet = CueSheet::load(&track).unwrap();
+        assert_eq!(sheet.cue_at(2.0).unwrap().text, "Hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

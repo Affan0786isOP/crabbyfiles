@@ -229,7 +229,27 @@ fn scan_inner(
 
     if let Some(pages_ref) = dict_ref(&catalog.dict, "Pages") {
         let mut visited = HashSet::new();
-        collect_pages(pages_ref, objects, &mut visited, &mut out.page_objects, 0);
+        let mut truncated = false;
+        collect_pages(
+            pages_ref,
+            objects,
+            &mut visited,
+            &mut out.page_objects,
+            0,
+            MAX_SCANNED_PAGES,
+            &mut truncated,
+        );
+        if truncated {
+            let msg = format!(
+                "page tree exceeds the {MAX_SCANNED_PAGES}-page scan cap; \
+                 only the first {} pages were scanned",
+                out.page_objects.len()
+            );
+            out.error = Some(match out.error.take() {
+                Some(prev) => format!("{prev}; {msg}"),
+                None => msg,
+            });
+        }
     }
     out.complete = !out.page_objects.is_empty() && out.error.is_none();
     if let Some(lin) = &mut out.linearization {
@@ -269,6 +289,15 @@ fn scan_inner(
     out
 }
 
+/// Per-file embedded-data cap and aggregate retained cap:
+/// 256 files at the per-file cap would otherwise retain
+/// 16 GiB from one hostile document.
+pub const MAX_EMBEDDED_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_EMBEDDED_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+/// Scanned-page cap: page-tree leaves past this are not
+/// collected or text-extracted, and `Scan::error` says so.
+pub const MAX_SCANNED_PAGES: usize = 100_000;
+
 /// Embedded files from catalog `/Names /EmbeddedFiles`.
 /// Name-tree `/Kids` are walked depth-first with cycle and
 /// count caps; `/Names` pairs are (key, filespec ref).
@@ -276,8 +305,21 @@ fn scan_inner(
 /// like referenced ones; non-Flate EF filters are reported
 /// per-file in `error`, never silently dropped or faked.
 fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<EmbeddedFile> {
+    embedded_files_with_budgets(
+        catalog,
+        objects,
+        MAX_EMBEDDED_FILE_BYTES,
+        MAX_EMBEDDED_TOTAL_BYTES,
+    )
+}
+
+fn embedded_files_with_budgets(
+    catalog: &str,
+    objects: &HashMap<u32, Object>,
+    max_per_file: usize,
+    max_total: usize,
+) -> Vec<EmbeddedFile> {
     const MAX_FILES: usize = 256;
-    const MAX_DATA: usize = 64 * 1024 * 1024;
     let Some(names) = subdict(catalog, "Names", objects) else {
         return Vec::new();
     };
@@ -308,6 +350,10 @@ fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<Embedded
     }
     walk(&tree, objects, &mut HashSet::new(), &mut pairs, 0);
     pairs.truncate(MAX_FILES);
+    // Aggregate budget across every retained file, in
+    // name-tree order: once it is spent, later files get a
+    // per-file error and no retained bytes.
+    let mut retained_total: usize = 0;
     pairs
         .into_iter()
         .map(|(key, spec_ref, inline)| {
@@ -362,12 +408,24 @@ fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<Embedded
                 return file;
             };
             match decode_stream_strict(&stream_obj.dict, raw) {
-                Ok(data) if data.len() <= MAX_DATA => file.data = data,
-                Ok(data) => {
+                Ok(data) if data.len() > max_per_file => {
                     file.error = Some(format!(
-                        "embedded file is {} bytes, over the {MAX_DATA}-byte cap",
+                        "embedded file is {} bytes, over the {max_per_file}-byte cap",
                         data.len()
                     ))
+                }
+                Ok(data) if retained_total.saturating_add(data.len()) > max_total => {
+                    file.error = Some(format!(
+                        "embedded file is {} bytes but only {} of the \
+                         {max_total}-byte aggregate embedded-file budget remains; \
+                         not retained",
+                        data.len(),
+                        max_total.saturating_sub(retained_total)
+                    ))
+                }
+                Ok(data) => {
+                    retained_total += data.len();
+                    file.data = data;
                 }
                 Err(e) => file.error = Some(e),
             }
@@ -557,7 +615,13 @@ fn collect_pages(
     visited: &mut HashSet<u32>,
     pages: &mut Vec<u32>,
     depth: usize,
+    cap: usize,
+    truncated: &mut bool,
 ) {
+    if pages.len() >= cap {
+        *truncated = true;
+        return;
+    }
     if depth > 32 || !visited.insert(node) {
         return;
     }
@@ -570,7 +634,11 @@ fn collect_pages(
         return;
     }
     for kid in kids {
-        collect_pages(kid, objects, visited, pages, depth + 1);
+        if pages.len() >= cap {
+            *truncated = true;
+            return;
+        }
+        collect_pages(kid, objects, visited, pages, depth + 1, cap, truncated);
     }
 }
 
@@ -723,11 +791,12 @@ fn split_stream(raw: &[u8]) -> Object {
 
 // ---------------------------------------------------------- file structure
 
-/// Cap on one decoded xref/object stream. Real object streams
-/// hold at most a few hundred small dictionaries; 64 MiB is far
-/// beyond that and bounds a hostile FlateDecode expansion at
-/// the point we can check it (the render crate's inflate has
-/// no streaming cap, so this is a post-decode refusal).
+/// Cap on one decoded stream (xref/object/embedded/content).
+/// Real object streams hold at most a few hundred small
+/// dictionaries; 64 MiB is far beyond that and bounds a
+/// hostile FlateDecode expansion: the render crate's limited
+/// inflate refuses past the cap instead of allocating first
+/// and checking after.
 const MAX_DECODED_STREAM: usize = 64 * 1024 * 1024;
 /// Cap on xref entries honoured from one chain, so a corrupt
 /// `/Size`/`/Index` cannot make the scan allocate unboundedly.
@@ -1445,34 +1514,58 @@ fn dict_int_list(dict: &str, key: &str) -> Option<Vec<usize>> {
 /// decoded. (Content streams keep the lenient path in
 /// [`decode_stream`].)
 pub(crate) fn decode_stream_strict(dict: &str, stream: &[u8]) -> Result<Vec<u8>, String> {
+    decode_stream_strict_capped(dict, stream, MAX_DECODED_STREAM)
+}
+
+fn decode_stream_strict_capped(dict: &str, stream: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     let filters = filter_names(dict);
     let parms = decode_parms(dict);
-    let mut data = stream.to_vec();
+    let over_cap = || format!("decoded stream exceeds the {cap}-byte cap");
     if filters.is_empty() {
+        if stream.len() > cap {
+            return Err(over_cap());
+        }
+        let mut data = stream.to_vec();
         if let Some(parm) = &parms {
             data = apply_predictor(data, parm)?;
         }
+        if data.len() > cap {
+            return Err(over_cap());
+        }
         return Ok(data);
     }
+    let mut data = stream.to_vec();
     for filter in &filters {
         match filter.as_str() {
             "FlateDecode" | "Fl" => {
-                data = render::image::inflate_zlib(&data)
-                    .or_else(|_| {
+                data = match render::image::inflate_zlib_limited(&data, cap) {
+                    Ok(d) => d,
+                    Err(e) if format!("{e:?}").contains("exceeds limit") => {
+                        return Err(over_cap());
+                    }
+                    Err(_) => {
                         // Some producers emit raw DEFLATE without
                         // the zlib wrapper; the render crate
                         // accepts that too.
-                        render::image::inflate_zlib(&[&[0x78, 0x9c], &data[..]].concat())
-                    })
-                    .map_err(|e| format!("FlateDecode failed ({e:?})"))?;
-                if data.len() > MAX_DECODED_STREAM {
-                    return Err(format!(
-                        "decoded stream exceeds the {} MiB cap",
-                        MAX_DECODED_STREAM / (1024 * 1024)
-                    ));
-                }
+                        match render::image::inflate_zlib_limited(
+                            &[&[0x78, 0x9c], &data[..]].concat(),
+                            cap,
+                        ) {
+                            Ok(d) => d,
+                            Err(e) if format!("{e:?}").contains("exceeds limit") => {
+                                return Err(over_cap());
+                            }
+                            Err(e) => {
+                                return Err(format!("FlateDecode failed ({e:?})"));
+                            }
+                        }
+                    }
+                };
                 if let Some(parm) = &parms {
                     data = apply_predictor(data, parm)?;
+                    if data.len() > cap {
+                        return Err(over_cap());
+                    }
                 }
             }
             other => return Err(format!("unsupported stream filter /{other}")),
@@ -1535,8 +1628,25 @@ fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
     let columns = dict_number(parms, "Columns").unwrap_or(1).max(1);
     let colors = dict_number(parms, "Colors").unwrap_or(1).max(1);
     let bpc = dict_number(parms, "BitsPerComponent").unwrap_or(8).max(1);
-    let row_bytes = (columns * colors * bpc).div_ceil(8);
-    let bpp = (colors * bpc).div_ceil(8).max(1);
+    // Hostile /Columns etc. must not overflow the row-size
+    // arithmetic (panic in debug, wrap in release) or make
+    // the PNG branch allocate a `prev` row far larger than
+    // the decoded data itself.
+    let row_bits = columns
+        .checked_mul(colors)
+        .and_then(|n| n.checked_mul(bpc))
+        .ok_or_else(|| "predictor row size overflow".to_string())?;
+    let row_bytes = row_bits.div_ceil(8);
+    if row_bytes > data.len() {
+        return Err(format!(
+            "predictor row of {row_bytes} bytes exceeds {} decoded bytes",
+            data.len()
+        ));
+    }
+    let bpp = colors
+        .checked_mul(bpc)
+        .map(|n| n.div_ceil(8).max(1))
+        .ok_or_else(|| "predictor row size overflow".to_string())?;
     if predictor == 2 {
         // TIFF horizontal differencing.
         if bpc != 8 {
@@ -1942,9 +2052,17 @@ fn page_text_and_runs(
     // extracting so font state (Tf) carries across the pieces.
     let mut content = Vec::new();
     for r in refs {
+        if content.len() >= MAX_DECODED_STREAM {
+            break;
+        }
         if let Some(obj) = objects.get(&r) {
             if let Some(stream) = &obj.stream {
-                content.extend_from_slice(&decode_stream(obj, stream));
+                // Each piece is individually capped; the
+                // concatenation is capped too, so a Contents
+                // array of many large streams stays bounded.
+                let piece = decode_stream(obj, stream);
+                let room = MAX_DECODED_STREAM - content.len();
+                content.extend_from_slice(&piece[..piece.len().min(room)]);
                 content.push(b'\n');
             }
         }
@@ -2043,11 +2161,30 @@ fn form_matrix(dict: &str, objects: &HashMap<u32, Object>) -> [f32; 6] {
 /// Filter-decode an object stream (FlateDecode via the render
 /// crate's inflate; anything else is passed through raw, which
 /// keeps uncompressed streams working and never fakes a decode).
+///
+/// Capped at [`MAX_DECODED_STREAM`] like the strict path: a
+/// stream that inflates past the cap is refused (empty, so no
+/// text is extracted from it) rather than allocated whole or
+/// silently truncated mid-content, and an over-cap raw stream
+/// is refused the same way. A merely corrupt FlateDecode
+/// stream keeps the lenient raw fallback, bounded by the
+/// input size.
 fn decode_stream(obj: &Object, stream: &[u8]) -> Vec<u8> {
+    decode_stream_capped(obj, stream, MAX_DECODED_STREAM)
+}
+
+fn decode_stream_capped(obj: &Object, stream: &[u8], cap: usize) -> Vec<u8> {
     if obj.dict.contains("FlateDecode") {
-        render::image::inflate_zlib(stream).unwrap_or_else(|_| stream.to_vec())
-    } else {
+        match render::image::inflate_zlib_limited(stream, cap) {
+            Ok(data) => data,
+            Err(e) if format!("{e:?}").contains("exceeds limit") => Vec::new(),
+            Err(_) if stream.len() <= cap => stream.to_vec(),
+            Err(_) => Vec::new(),
+        }
+    } else if stream.len() <= cap {
         stream.to_vec()
+    } else {
+        Vec::new()
     }
 }
 
@@ -3832,5 +3969,181 @@ mod tests {
             "{:?}",
             oc.warnings()
         );
+    }
+
+    #[test]
+    fn embedded_files_aggregate_budget() {
+        // Three 60-byte files, per-file cap 100, aggregate 128:
+        // the first two are retained (120), the third gets a
+        // per-file aggregate error and no bytes. A fourth file
+        // over the per-file cap errors on that ground instead.
+        let mut objects: HashMap<u32, Object> = HashMap::new();
+        let mut add = |num: u32, dict: &str, stream: Option<Vec<u8>>| {
+            objects.insert(
+                num,
+                Object {
+                    dict: dict.to_string(),
+                    stream,
+                },
+            );
+        };
+        add(5, "<< /EmbeddedFiles 6 0 R >>", None);
+        add(
+            6,
+            "<< /Names [(a.bin) 10 0 R (b.bin) 11 0 R (c.bin) 12 0 R (d.bin) 13 0 R] >>",
+            None,
+        );
+        for (i, spec) in [10u32, 11, 12, 13].iter().enumerate() {
+            let stream_ref = 20 + i as u32;
+            add(
+                *spec,
+                &format!("<< /Type /Filespec /F (f{i}.bin) /EF << /F {stream_ref} 0 R >> >>"),
+                None,
+            );
+            let size = if i == 3 { 101 } else { 60 };
+            add(stream_ref, "<< /Length 60 >>", Some(vec![b'x'; size]));
+        }
+        let catalog = "<< /Type /Catalog /Pages 2 0 R /Names 5 0 R >>";
+        let files = embedded_files_with_budgets(catalog, &objects, 100, 128);
+        assert_eq!(files.len(), 4, "{files:?}");
+        assert_eq!(files[0].data.len(), 60);
+        assert_eq!(files[0].error, None);
+        assert_eq!(files[1].data.len(), 60);
+        assert_eq!(files[1].error, None);
+        assert!(files[2].data.is_empty());
+        assert!(
+            files[2]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("aggregate") && e.contains("128")),
+            "{:?}",
+            files[2].error
+        );
+        assert!(files[3].data.is_empty());
+        assert!(
+            files[3]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("100-byte cap")),
+            "{:?}",
+            files[3].error
+        );
+        let retained: usize = files.iter().map(|f| f.data.len()).sum();
+        assert!(retained <= 128);
+    }
+
+    #[test]
+    fn lenient_decode_stream_bomb_refused_not_allocated() {
+        // Valid zlib stream expanding to 10_000 bytes, cap 100:
+        // refused empty (not the raw compressed bytes, not a
+        // truncated prefix). Under the cap it decodes normally;
+        // a corrupt stream keeps the raw fallback; an over-cap
+        // raw stream is refused too.
+        let payload = vec![b'A'; 10_000];
+        let compressed = zlib_stored(&payload);
+        let obj = Object {
+            dict: "<< /Filter /FlateDecode >>".into(),
+            stream: None,
+        };
+        assert!(decode_stream_capped(&obj, &compressed, 100).is_empty());
+        assert_eq!(
+            decode_stream_capped(&obj, &compressed, 20_000).len(),
+            10_000
+        );
+        let corrupt = b"not zlib at all";
+        assert_eq!(decode_stream_capped(&obj, corrupt, 100), corrupt);
+        let raw_obj = Object {
+            dict: "<< >>".into(),
+            stream: None,
+        };
+        assert!(decode_stream_capped(&raw_obj, &payload, 100).is_empty());
+        assert_eq!(decode_stream_capped(&raw_obj, b"small", 100), b"small");
+        // Strict path: same bomb is an honest cap error, and an
+        // over-cap unfiltered stream errors before copying.
+        let err = decode_stream_strict_capped("<< /Filter /FlateDecode >>", &compressed, 100)
+            .unwrap_err();
+        assert!(err.contains("exceeds the 100-byte cap"), "{err}");
+        let err = decode_stream_strict_capped("<< >>", &payload, 100).unwrap_err();
+        assert!(err.contains("exceeds the 100-byte cap"), "{err}");
+        assert_eq!(
+            decode_stream_strict_capped("<< /Filter /FlateDecode >>", &compressed, 20_000)
+                .unwrap()
+                .len(),
+            10_000
+        );
+    }
+
+    #[test]
+    fn predictor_hostile_row_size_refused_not_overflow() {
+        // /Columns near usize::MAX: checked arithmetic refuses
+        // instead of overflowing (debug panic / release wrap),
+        // and a merely huge row is refused before allocating a
+        // `prev` row larger than the decoded data.
+        let huge = format!(
+            "<< /Predictor 12 /Columns {} /Colors 3 /BitsPerComponent 8 >>",
+            usize::MAX / 2
+        );
+        assert!(apply_predictor(vec![0u8; 16], &huge).is_err());
+        let wide = "<< /Predictor 12 /Columns 1000000 /Colors 1 /BitsPerComponent 8 >>";
+        assert!(apply_predictor(vec![0u8; 16], wide).is_err());
+        // A sane PNG predictor row still decodes.
+        let ok = "<< /Predictor 12 /Columns 2 /Colors 1 /BitsPerComponent 8 >>";
+        assert_eq!(
+            apply_predictor(vec![0, 10, 20, 0, 30, 40], ok).unwrap(),
+            vec![10, 20, 30, 40]
+        );
+    }
+
+    #[test]
+    fn collect_pages_cap_signals_truncation() {
+        // Root with 5 leaf kids, cap 3: first 3 collected and
+        // truncation signalled (scan_inner turns this into
+        // Scan::error and complete == false).
+        let mut objects: HashMap<u32, Object> = HashMap::new();
+        objects.insert(
+            1,
+            Object {
+                dict: "<< /Type /Pages /Kids [2 0 R 3 0 R 4 0 R 5 0 R 6 0 R] /Count 5 >>".into(),
+                stream: None,
+            },
+        );
+        for n in 2..=6u32 {
+            objects.insert(
+                n,
+                Object {
+                    dict: "<< /Type /Page >>".into(),
+                    stream: None,
+                },
+            );
+        }
+        let mut pages = Vec::new();
+        let mut truncated = false;
+        collect_pages(
+            1,
+            &objects,
+            &mut HashSet::new(),
+            &mut pages,
+            0,
+            3,
+            &mut truncated,
+        );
+        assert_eq!(pages, vec![2, 3, 4]);
+        assert!(truncated);
+        // Exactly at the cap: no truncation.
+        let mut pages = Vec::new();
+        let mut truncated = false;
+        collect_pages(
+            1,
+            &objects,
+            &mut HashSet::new(),
+            &mut pages,
+            0,
+            5,
+            &mut truncated,
+        );
+        assert_eq!(pages.len(), 5);
+        assert!(!truncated);
+        assert_eq!(MAX_SCANNED_PAGES, 100_000);
+        assert_eq!(MAX_EMBEDDED_TOTAL_BYTES, 128 * 1024 * 1024);
     }
 }

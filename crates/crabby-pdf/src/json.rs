@@ -51,7 +51,7 @@ impl Json {
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64().and_then(|n| {
-            if n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
                 Some(n as u64)
             } else {
                 None
@@ -79,7 +79,14 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Num(n) => {
-                if n.fract() == 0.0 && n.abs() < 1e15 {
+                if !n.is_finite() {
+                    // JSON has no inf/NaN literal: emitting Rust's
+                    // `inf`/`NaN` would produce a file our own
+                    // parser (and every other) rejects. `null`
+                    // keeps the output valid; readers drop the
+                    // field rather than trusting a fake number.
+                    out.push_str("null");
+                } else if n.fract() == 0.0 && n.abs() < 1e15 {
                     out.push_str(&format!("{}", *n as i64));
                 } else {
                     out.push_str(&format!("{n}"));
@@ -386,6 +393,29 @@ mod tests {
         let v = Json::parse(r#"{"a":"\ud834\udd1e","b":-1.5e2}"#).unwrap();
         assert_eq!(v.get("a").unwrap().as_str(), Some("\u{1d11e}"));
         assert_eq!(v.get("b").unwrap().as_f64(), Some(-150.0));
+    }
+
+    #[test]
+    fn non_finite_numbers_write_as_null_not_invalid_json() {
+        let v = Json::obj(vec![
+            ("a", Json::Num(f64::INFINITY)),
+            ("b", Json::Num(f64::NEG_INFINITY)),
+            ("c", Json::Num(f64::NAN)),
+            ("ok", Json::Num(1.5)),
+        ]);
+        let text = v.to_pretty();
+        assert!(!text.contains("inf"), "{text}");
+        assert!(!text.contains("NaN"), "{text}");
+        let back = Json::parse(&text).unwrap();
+        assert_eq!(back.get("a"), Some(&Json::Null));
+        assert_eq!(back.get("b"), Some(&Json::Null));
+        assert_eq!(back.get("c"), Some(&Json::Null));
+        assert_eq!(back.get("ok").unwrap().as_f64(), Some(1.5));
+        // A huge exponent parses to infinity in f64; it must
+        // not come back out as an invalid literal either.
+        let parsed = Json::parse("{\"x\":1e999}").unwrap();
+        assert_eq!(parsed.get("x").unwrap().as_f64(), Some(f64::INFINITY));
+        assert!(Json::parse(&parsed.to_pretty()).is_ok());
     }
 
     #[test]
