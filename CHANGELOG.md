@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 14 landing, 2026-12-17)
+- **Chief integration**: worker PR integration B
+  (PRs #72-#84: Store a11y library-audit graft;
+  Calendar VALARM REPEAT/RELATED=END; Image Viewer
+  empty/error/slideshow render states; Calculator
+  Alt+E/status a11y; Media HE-AAC SBR stage 2 band
+  tables + envelope/noise Huffman decoding and
+  MP4/M4A AAC-LC decoding; Backup
+  restored/conflict/jobs-error shots; Search
+  clipboard provider; Clock Egypt DST/Cairo edges;
+  Editor restore find state; Terminal selection
+  re-anchor on scrollback trim; Paint eight-handle
+  selection drag scaling; Media H.264 P-slice CAVLC)
+  and C (PRs #85, #88-#93: Archive
+  queue-problems/empty/drag-over shots; Notes GUI
+  restore rewrites inbound wiki links; Calculator
+  standard/units/programmer, Widgets, Quick Settings
+  and Notifications render states; Launcher binary
+  .lnk shortcut target parsing), round-14 Backup
+  path-aware exclude patterns with directory pruning
+  and negation, Office Sheets
+  COUNTIFS/SUMIFS/AVERAGEIFS/MAXIFS/MINIFS with
+  wildcard criteria, Store signed security floor
+  overriding update deferral, and worker PR #86
+  (HE-AAC SBR stage 3: QMF analysis/synthesis
+  filterbanks, patch map, limiter table,
+  dequantization/unmapping, envelope gains;
+  cherry-picked onto the merged stage-2 code, both
+  SBR band-table APIs kept). Conflicts resolved
+  preserving both sides (round-13/14 features plus
+  worker features; e.g. Paint free-angle rotation
+  and drag-handle scaling, Image Viewer TIFF paging
+  and empty/error/slideshow states, Calculator
+  tangent and standard/units/programmer states).
+  Gallery 1399 to 1471 PNGs, index recounted
+  refs == disk, no duplicate refs, sha256 audit
+  finds no new exact duplicates. Synthetic/mock
+  fixtures only where the branches used them; no
+  real-Windows/Mac/real-server proof, no HE-AAC
+  encoder fixture yet.
+
+### Integrated (chief round 14 staging, 2026-12-17)
+- **Chief integration**: round-13 staging
+  (chief/integration-round13b: Calculator
+  tangential-touch graphing intersections; Clipboard
+  shared session loader + agent-host backup recovery;
+  Clock last-good store backup/recovery; Media HE-AAC
+  SBR master/high/low band-table derivation; Paint
+  free-angle selection rotation; Task Manager macOS
+  LaunchAgents Startup backend; Text Editor LSP rename
+  with prepareRename + atomic workspace edits; Image
+  Viewer multi-page TIFF paging + Deflate) plus Store
+  signed staged-rollout wave with local device bucketing
+  and Terminal XTWINOPS size/state/title reports +
+  winsize pixels (round 13), and round-14 Explorer FTP
+  EPSV (RFC 2428) with PASV fallback, Browser CSS
+  custom properties + var() substitution, Mail
+  SPECIAL-USE folder attributes (RFC 6154) in LIST,
+  and Calendar RRULE WKST week-start anchoring, merged
+  onto main 002ddacc. Gallery 1369 to 1399 PNGs (ten
+  new Light/Dark/Glass trios), index recounted
+  refs == disk, sha256 audit finds no new exact
+  duplicates. No new dependencies claimed; no
+  real-Windows/Mac/real-server proof (mock/synthetic
+  fixtures only where the branches used them).
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries

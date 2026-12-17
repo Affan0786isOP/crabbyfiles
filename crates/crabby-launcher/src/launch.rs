@@ -14,6 +14,9 @@ pub struct LaunchPlan {
     pub app_name: String,
     pub program: String,
     pub args: Vec<String>,
+    /// Working directory to start in (from a parsed `.lnk`),
+    /// applied with `Command::current_dir`; `None` inherits.
+    pub working_dir: Option<String>,
     /// App asked for a terminal (freedesktop `Terminal=true`).
     /// The executor wraps it in `$TERMINAL -e` when set; without
     /// a known terminal it spawns directly and says so.
@@ -25,7 +28,11 @@ impl LaunchPlan {
     pub fn display(&self) -> String {
         let mut parts = vec![quote(&self.program)];
         parts.extend(self.args.iter().map(|a| quote(a)));
-        parts.join(" ")
+        let mut out = parts.join(" ");
+        if let Some(dir) = &self.working_dir {
+            out.push_str(&format!(" (working directory {})", quote(dir)));
+        }
+        out
     }
 
     /// Full argv including the program.
@@ -73,7 +80,8 @@ fn has_shell_payload(args: &[String]) -> bool {
 
 /// Build a launch plan for an entry, appending `extra_args`.
 /// Refuses, with a human-readable reason:
-/// - entries marked not launchable (unknown `.lnk` target, URL
+/// - entries marked not launchable (unparsed `.lnk`, a parsed
+///   `.lnk` whose target needs the OS handler / elevation, URL
 ///   shortcuts),
 /// - empty argv / empty program,
 /// - URL-looking programs (those belong to the OS URL handler),
@@ -106,11 +114,18 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
             app.name
         ));
     }
+    let working_dir = match &app.working_dir {
+        Some(dir) if dir.trim().is_empty() || dir.contains('\0') => {
+            return Err(format!("{} has an invalid working directory", app.name));
+        }
+        other => other.clone(),
+    };
     Ok(LaunchPlan {
         app_id: app.id.clone(),
         app_name: app.name.clone(),
         program: program.clone(),
         args,
+        working_dir,
         needs_terminal: app.terminal,
     })
 }
@@ -130,10 +145,12 @@ pub fn execute(plan: &LaunchPlan) -> Result<LaunchOutcome, String> {
     if plan.needs_terminal {
         if let Ok(term) = std::env::var("TERMINAL") {
             if !term.trim().is_empty() {
-                let child = std::process::Command::new(&term)
-                    .arg("-e")
-                    .arg(&plan.program)
-                    .args(&plan.args)
+                let mut cmd = std::process::Command::new(&term);
+                cmd.arg("-e").arg(&plan.program).args(&plan.args);
+                if let Some(dir) = &plan.working_dir {
+                    cmd.current_dir(dir);
+                }
+                let child = cmd
                     .spawn()
                     .map_err(|e| format!("could not launch {} in {term}: {e}", plan.app_name))?;
                 return Ok(LaunchOutcome {
@@ -143,16 +160,23 @@ pub fn execute(plan: &LaunchPlan) -> Result<LaunchOutcome, String> {
             }
         }
     }
-    let child = std::process::Command::new(&plan.program)
-        .args(&plan.args)
+    let mut cmd = std::process::Command::new(&plan.program);
+    cmd.args(&plan.args);
+    if let Some(dir) = &plan.working_dir {
+        cmd.current_dir(dir);
+    }
+    let child = cmd
         .spawn()
         .map_err(|e| format!("could not launch {} ({}): {e}", plan.app_name, plan.program))?;
     Ok(LaunchOutcome {
         pid: Some(child.id()),
-        how: if plan.needs_terminal {
-            "spawned directly (no TERMINAL set for this terminal app)".into()
-        } else {
-            "spawned directly, no shell".into()
+        how: match (&plan.working_dir, plan.needs_terminal) {
+            (Some(dir), true) => {
+                format!("spawned directly in {dir} (no TERMINAL set for this terminal app)")
+            }
+            (Some(dir), false) => format!("spawned directly in {dir}, no shell"),
+            (None, true) => "spawned directly (no TERMINAL set for this terminal app)".into(),
+            (None, false) => "spawned directly, no shell".into(),
         },
     })
 }
@@ -237,6 +261,7 @@ mod tests {
             category: Category::Other,
             keywords: String::new(),
             argv: argv.into_iter().map(|s| s.to_string()).collect(),
+            working_dir: None,
             icon: IconGlyph::Generic,
             icon_name: String::new(),
             source: AppSource::DesktopFile,
@@ -281,6 +306,18 @@ mod tests {
         let names = vec!["crabby-shell".to_string()];
         let running = running_ids_from_process_names(reg.apps.iter(), &names);
         assert!(running.contains("suite:shell") && running.contains("suite:settings"));
+    }
+
+    #[test]
+    fn plan_carries_working_directory() {
+        let mut e = entry(vec!["C:\\Apps\\tool.exe", "--safe"], true);
+        e.working_dir = Some("C:\\Apps".into());
+        let plan = plan_for(&e, &[]).unwrap();
+        assert_eq!(plan.working_dir.as_deref(), Some("C:\\Apps"));
+        assert!(plan.display().contains("working directory"));
+        // Blank working directory is refused, not silently ignored.
+        e.working_dir = Some("  ".into());
+        assert!(plan_for(&e, &[]).is_err());
     }
 
     #[test]

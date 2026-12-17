@@ -27,14 +27,17 @@
 //! the no-selection guard prompt.
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
-//! with sample entries, labelled as sample data in the status
-//! line (the live tab scans the real XDG autostart dirs).
+//! with sample XDG entries and =startup-macos with sample
+//! LaunchAgents, labelled as sample data in the status line
+//! (the live tab scans the real autostart directories).
 //!
-//! The Startup tab lists login autostart apps (Linux XDG
-//! `.desktop` files, user entries shadowing system ones) with
+//! The Startup tab lists login autostart apps: Linux XDG
+//! `.desktop` files (user entries shadowing system ones,
 //! Enable/Disable writing the user override — never editing a
-//! system file. Windows/macOS have no startup backend yet and
-//! the tab says so instead of showing an empty list.
+//! system file) and macOS LaunchAgents (only the user's own
+//! plists toggle, via the `Disabled` key; system agents are
+//! read-only). Windows has no startup backend yet and the tab
+//! says so instead of showing an empty list.
 //!
 //! Keyboard / assistive tech (issue #9): Tab/Shift+Tab move
 //! through theme, tabs, search, sort headers, visible process
@@ -309,8 +312,9 @@ impl App {
         }
     }
 
-    /// Enable/disable the selected startup app by writing the
-    /// user override (see `startup::set_startup_enabled`).
+    /// Enable/disable the selected startup app (XDG user
+    /// override, or the `Disabled` key of a user LaunchAgent;
+    /// see `startup::set_startup_enabled`).
     /// Reversible and scoped to the user's own config, so unlike
     /// End task it does not need the two-step confirm; the
     /// status line reports exactly which file was written.
@@ -1182,7 +1186,8 @@ fn register_hits(
         hits.push_semantic(
             l.end_btn,
             "startup-toggle",
-            HitMeta::button(toggle_label).disabled(app.selected_startup().is_none()),
+            HitMeta::button(toggle_label)
+                .disabled(app.selected_startup().is_none_or(|e| !e.can_toggle())),
         );
     }
     let has_sel = app.selected.is_some() && app.tab == TabChoice::Processes;
@@ -2496,7 +2501,12 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         let source = if entry.overrides_system {
-            format!("{} (override)", entry.source.label())
+            match entry.kind {
+                StartupKind::XdgDesktop => format!("{} (override)", entry.source.label()),
+                StartupKind::LaunchAgent => {
+                    format!("{} (same label)", entry.source.label())
+                }
+            }
         } else {
             entry.source.label().to_string()
         };
@@ -2554,15 +2564,20 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 e.status.label(),
                 e.source.label(),
                 if e.overrides_system {
-                    " (shadows system entry)"
+                    match e.kind {
+                        StartupKind::XdgDesktop => " (shadows system entry)",
+                        StartupKind::LaunchAgent => " (same label as a system agent)",
+                    }
                 } else {
                     ""
                 },
                 e.path.display(),
                 e.exec
             ),
-            None => "Select a startup app to enable or disable it. Disabling a system app writes a user override; the system file is never edited."
-                .to_string(),
+            None => match app.startup.kind {
+                StartupKind::XdgDesktop => "Select a startup app to enable or disable it. Disabling a system app writes a user override; the system file is never edited.".to_string(),
+                StartupKind::LaunchAgent => "Select a LaunchAgent to enable or disable it. Only your own agents can change; system agents are read-only here.".to_string(),
+            },
         };
         text.draw(
             p,
@@ -2572,10 +2587,12 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             13.0,
             t.text_muted,
         );
-        let hint = if app.status.is_empty() {
-            "Changes take effect at next login · F5 refreshes".to_string()
-        } else {
+        let hint = if !app.status.is_empty() {
             app.status.clone()
+        } else if app.selected_startup().is_some_and(|e| !e.can_toggle()) {
+            "System LaunchAgents are read-only here · F5 refreshes".to_string()
+        } else {
+            "Changes take effect at next login · F5 refreshes".to_string()
         };
         text.draw(
             p,
@@ -2586,8 +2603,8 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text_faint,
         );
         let (label, enabled) = match app.selected_startup() {
-            Some(e) if e.status.is_enabled() => ("Disable", true),
-            Some(_) => ("Enable", true),
+            Some(e) if e.status.is_enabled() => ("Disable", e.can_toggle()),
+            Some(e) => ("Enable", e.can_toggle()),
             None => ("Enable / Disable", false),
         };
         let b = l.end_btn;
@@ -3042,12 +3059,14 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     }
                 },
                 source,
+                kind: StartupKind::XdgDesktop,
                 status,
                 overrides_system: overrides,
                 only_show_in: only.iter().map(|s| s.to_string()).collect(),
                 not_show_in: Vec::new(),
             };
             app.startup = StartupScan {
+                kind: StartupKind::XdgDesktop,
                 entries: vec![
                     entry(
                         "chat.desktop",
@@ -3109,6 +3128,97 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.startup_scroll = 0;
             app.status =
                 "Sample startup entries (screenshot state) — the live tab scans your autostart folders."
+                    .into();
+        }
+        Some("startup-macos") => {
+            // Sample LaunchAgents for screenshot QA, labelled as
+            // sample data; the live tab scans the real
+            // LaunchAgents folders on macOS.
+            app.tab = TabChoice::Startup;
+            let agent = |label: &str,
+                         comment: &str,
+                         exec: &str,
+                         source: StartupSource,
+                         status: StartupStatus,
+                         same_label: bool| {
+                let dir = match source {
+                    StartupSource::User => "/Users/user/Library/LaunchAgents",
+                    StartupSource::System => "/Library/LaunchAgents",
+                };
+                let path = std::path::PathBuf::from(dir).join(format!("{label}.plist"));
+                StartupEntry {
+                    id: path.display().to_string(),
+                    name: label.into(),
+                    comment: comment.into(),
+                    exec: exec.into(),
+                    icon: String::new(),
+                    path,
+                    source,
+                    kind: StartupKind::LaunchAgent,
+                    status,
+                    overrides_system: same_label,
+                    only_show_in: Vec::new(),
+                    not_show_in: Vec::new(),
+                }
+            };
+            app.startup = StartupScan {
+                kind: StartupKind::LaunchAgent,
+                entries: vec![
+                    agent(
+                        "com.example.chat",
+                        "runs at login",
+                        "/Applications/Chat.app/Contents/MacOS/Chat --minimized",
+                        StartupSource::User,
+                        StartupStatus::Enabled,
+                        false,
+                    ),
+                    agent(
+                        "com.example.cloud-sync",
+                        "runs at login · kept alive (conditional)",
+                        "\"/Applications/Cloud Sync.app/Contents/MacOS/sync\" --daemon",
+                        StartupSource::User,
+                        StartupStatus::Enabled,
+                        true,
+                    ),
+                    agent(
+                        "com.example.nightly-backup",
+                        "on a calendar schedule",
+                        "/usr/local/bin/nightly-backup",
+                        StartupSource::User,
+                        StartupStatus::Disabled,
+                        false,
+                    ),
+                    agent(
+                        "com.example.updates",
+                        "every 1h · session: Aqua",
+                        "/Library/PrivilegedHelperTools/com.example.updates --check",
+                        StartupSource::System,
+                        StartupStatus::Enabled,
+                        false,
+                    ),
+                    agent(
+                        "org.example.clipboard-history",
+                        "on demand — does not run at login",
+                        "/Applications/Clipboard History.app/Contents/MacOS/history",
+                        StartupSource::User,
+                        StartupStatus::Enabled,
+                        false,
+                    ),
+                ],
+                user_dir: "/Users/user/Library/LaunchAgents".into(),
+                system_dirs: vec![
+                    "/Library/LaunchAgents".into(),
+                    "/System/Library/LaunchAgents".into(),
+                ],
+                supported: true,
+                note: Some("1 plist skipped (binary, oversized or unreadable)".into()),
+            };
+            // Select the system agent so the read-only footer and
+            // disabled toggle are part of the shot.
+            app.startup_selected = Some("/Library/LaunchAgents/com.example.updates.plist".into());
+            app.startup_scroll = 0;
+            app.status =
+                "Sample LaunchAgents (screenshot state) — the live tab scans your LaunchAgents folders."
                     .into();
         }
         Some("no-selection") => {
