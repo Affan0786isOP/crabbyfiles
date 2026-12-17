@@ -531,14 +531,101 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
     }
 }
 
+/// Refine a tangential-touch candidate: minimize `|f - g|`
+/// over `[lo, hi]` by golden-section search. `None` if the
+/// difference is undefined anywhere sampled (a pole or domain
+/// edge inside the bracket is not a touch we can locate).
+fn minimize_abs_diff(a: &str, b: &str, mut lo: f64, mut hi: f64) -> Option<(f64, f64)> {
+    let inv_phi = (5.0_f64.sqrt() - 1.0) / 2.0;
+    let mut c = hi - inv_phi * (hi - lo);
+    let mut d = lo + inv_phi * (hi - lo);
+    let mut fc = diff(a, b, c)?.abs();
+    let mut fd = diff(a, b, d)?.abs();
+    for _ in 0..120 {
+        if hi - lo < 1e-13 * (1.0 + lo.abs().max(hi.abs())) {
+            break;
+        }
+        if fc <= fd {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - inv_phi * (hi - lo);
+            fc = diff(a, b, c)?.abs();
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + inv_phi * (hi - lo);
+            fd = diff(a, b, d)?.abs();
+        }
+    }
+    let x = 0.5 * (lo + hi);
+    Some((x, diff(a, b, x)?))
+}
+
+/// Tangential touch near grid point `k`: the difference keeps
+/// one sign across the neighbouring cells (so the sign-change
+/// scan cannot see it) but `|f - g|` has a local minimum
+/// there. Refine that minimum and accept it only when it is
+/// genuinely at zero: refined `|f - g|` must be at most 1e-9
+/// absolute *and* at most 1e-7 of the neighbouring grid
+/// magnitude. The absolute bound rejects near misses such as
+/// `x^2 + 1e-6` vs `0` (minimum 1e-6); the relative bound
+/// rejects scaled near misses such as `(x^2 + 1) / 1e12`.
+/// The continuity guard then rejects jumps/asymptotes whose
+/// difference does not collapse either side of the point.
+/// Honest limit: a touch whose difference cannot be computed
+/// below 1e-9 (e.g. catastrophic cancellation at huge
+/// offsets) is not reported rather than guessed.
+fn tangential_touch(
+    a: &str,
+    b: &str,
+    ds: &[Option<f64>],
+    k: usize,
+    lo: f64,
+    hi: f64,
+    grid: usize,
+) -> Option<f64> {
+    let (dm, d0, dp) = (ds[k - 1]?, ds[k]?, ds[k + 1]?);
+    if d0 == 0.0 {
+        return None; // exact grid point: handled by the caller
+    }
+    // One sign across the bracket: a sign change is the
+    // bisection scan's job, and dedupe would drop a repeat.
+    if (dm < 0.0) != (d0 < 0.0) || (dp < 0.0) != (d0 < 0.0) {
+        return None;
+    }
+    let scale = dm.abs().max(dp.abs());
+    // Local minimum of |difference|, strictly below at least
+    // one neighbour (flat/parallel stretches are not touches)
+    // and well below the larger neighbour, so ordinary
+    // wiggles far from zero are not refined at all.
+    if d0.abs() > dm.abs() || d0.abs() > dp.abs() || d0.abs() > 0.75 * scale {
+        return None;
+    }
+    if d0.abs() >= dm.abs() && d0.abs() >= dp.abs() {
+        return None;
+    }
+    let x_at = |i: usize| lo + (hi - lo) * i as f64 / grid as f64;
+    let (x, dmin) = minimize_abs_diff(a, b, x_at(k - 1), x_at(k + 1))?;
+    if dmin.abs() > 1e-9 || dmin.abs() > 1e-7 * scale {
+        return None;
+    }
+    collapsed(a, b, x, scale).then_some(x)
+}
+
 /// Intersections of every pair of visible, non-empty functions
 /// in `[lo, hi]`, sorted by x. Numeric only: sign changes of
 /// the difference on a 1000-cell grid, refined by bisection
-/// (x tolerance ~1e-11 relative). Honest limits: tangential
-/// touches are only found when a grid point lands on them,
-/// coincident functions (difference ~0 across the grid) are
-/// not listed as infinitely many points, crossings narrower
-/// than a grid cell can be missed, and sign changes at
+/// (x tolerance ~1e-11 relative), plus tangential touches
+/// (same-sign local minima of `|f - g|`, golden-section
+/// refined, accepted only at `|f - g| <= 1e-9` and
+/// `<= 1e-7` of the neighbouring magnitude; see
+/// `tangential_touch`). Honest limits: coincident functions
+/// (difference ~0 across the grid) are not listed as
+/// infinitely many points, crossings/touches narrower than a
+/// grid cell can be missed, a touch at a range endpoint is
+/// only found when it is exact there, and sign changes at
 /// asymptotes / jump discontinuities are rejected by the
 /// magnitude + continuity guards rather than reported.
 pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<Intersection> {
@@ -611,6 +698,11 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                         .map(f64::abs)
                         .fold(0.0, f64::max);
                     if scale > 0.0 && collapsed(a, b, x, scale) {
+                        push(x, &mut out);
+                    }
+                }
+                if k >= 1 && k < GRID {
+                    if let Some(x) = tangential_touch(a, b, &ds, k, lo, hi, GRID) {
                         push(x, &mut out);
                     }
                 }
@@ -791,6 +883,48 @@ mod tests {
         assert_eq!(pts.len(), 2, "{pts:?}");
         close(pts[0].x, -1.0, 1e-9);
         close(pts[1].x, 1.0, 1e-9);
+    }
+
+    #[test]
+    fn tangential_touches_are_found_off_grid() {
+        // Ranges offset so no grid point lands on the touch:
+        // the sign-change scan alone would miss both.
+        let pts = find_intersections(&funcs(&["x^2", "0"]), -4.713, 5.287);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 0.0, 1e-9);
+        close(pts[0].y, 0.0, 1e-9);
+        let pts = find_intersections(&funcs(&["(x-1)^2", "0"]), -3.713, 6.287);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 1.0, 1e-9);
+        // Touch from below, and a V-shaped (non-smooth) touch.
+        let pts = find_intersections(&funcs(&["-(x+2)^2", "0"]), -6.713, 3.287);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, -2.0, 1e-9);
+        let pts = find_intersections(&funcs(&["abs(x-0.37)", "0"]), -4.713, 5.287);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 0.37, 1e-9);
+        // A touch and a crossing in the same pair, each once:
+        // (x-1)^2 (x+2) touches at x=1, crosses at x=-2.
+        let pts = find_intersections(&funcs(&["(x-1)^2*(x+2)", "0"]), -4.713, 5.287);
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        close(pts[0].x, -2.0, 1e-9);
+        close(pts[1].x, 1.0, 1e-9);
+    }
+
+    #[test]
+    fn near_misses_and_asymptotes_are_not_touches() {
+        // Minimum 1e-6 above zero: a near miss, not a touch.
+        assert!(find_intersections(&funcs(&["x^2+0.000001", "0"]), -4.713, 5.287).is_empty());
+        // Scaled near miss: minimum 1e-12, but that is the
+        // whole magnitude of the difference, not a collapse.
+        assert!(
+            find_intersections(&funcs(&["(x^2+1)/1000000000000", "0"]), -4.713, 5.287).is_empty()
+        );
+        // Pole with one sign both sides: |1/x^2| has no local
+        // minimum near zero, and nothing is reported.
+        assert!(find_intersections(&funcs(&["1/x^2", "0"]), -2.0, 2.0).is_empty());
+        // Jump over the line without equalling it.
+        assert!(find_intersections(&funcs(&["floor(x)", "0.5"]), -2.713, 3.287).is_empty());
     }
 
     #[test]
