@@ -40,10 +40,10 @@ use std::path::Path;
 
 use crate::channels::Channel;
 use crate::{
-    apply_update_offers, assess_manifest_freshness, builtin_catalog, check_updates,
-    generated_at_epoch, load_signed_manifest_file, merge_remote_catalog, rollout_bucket,
-    verify_artifact, Catalog, InstallState, Manifest, ManifestFreshness, Store, StoreEvent,
-    UpdateOffer,
+    apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
+    check_updates, generated_at_epoch, load_signed_manifest_file, merge_remote_catalog,
+    rollout_bucket, verify_artifact, Catalog, InstallState, Manifest, ManifestFreshness, Store,
+    StoreEvent, UpdateOffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,9 +85,34 @@ pub struct ActionInfo {
 pub struct AppView {
     pub id: String,
     pub name: String,
+    pub tagline: String,
+    pub category: String,
+    pub availability: String,
     pub version: Option<String>,
     pub installable: bool,
     pub state: String,
+}
+
+/// Read-only install plan for one app: what `install` would do
+/// and every reason it would refuse, computed without changing
+/// any state. `can_proceed_real` is true only with a verified
+/// manifest entry and no blockers; there is no production
+/// signing key or remote catalog, so on a shipped host the plan
+/// honestly reports that blocker instead of simulating.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstallPlanView {
+    pub app_id: String,
+    pub headline: String,
+    pub can_proceed_real: bool,
+    pub simulated_only: bool,
+    pub download_bytes: Option<u64>,
+    pub target_version: Option<String>,
+    pub installed_version: Option<String>,
+    pub manifest: Option<ManifestSummary>,
+    pub steps: Vec<(String, String, String)>,
+    pub blockers: Vec<String>,
+    /// Confirmation an actual install would still require.
+    pub requires_confirmation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,14 +237,140 @@ impl AgentApi {
             .search(query, None)
             .into_iter()
             .take(200)
-            .map(|a| AppView {
-                id: a.id.clone(),
-                name: a.name.clone(),
-                version: a.version.as_ref().map(|v| v.to_string()),
-                installable: a.installable(),
-                state: self.store.state(&a.id).chip_label(),
-            })
+            .map(|a| self.app_view(a))
             .collect())
+    }
+
+    fn app_view(&self, a: &crate::AppEntry) -> AppView {
+        AppView {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            tagline: a.tagline.clone(),
+            category: a.category.label().to_string(),
+            availability: a.availability.label().to_string(),
+            version: a.version.as_ref().map(|v| v.to_string()),
+            installable: a.installable(),
+            state: self.store.state(&a.id).chip_label(),
+        }
+    }
+
+    /// Whole catalog with its honest source label (local preview
+    /// catalog vs merged verified-manifest catalog), categories,
+    /// availability and per-app install state.
+    pub fn catalog(&self) -> Result<(String, Vec<AppView>), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        Ok((
+            self.catalog.source_label.clone(),
+            self.catalog
+                .apps
+                .iter()
+                .take(200)
+                .map(|a| self.app_view(a))
+                .collect(),
+        ))
+    }
+
+    /// Plan-only install preview: mirrors every refusal
+    /// `install` would make (unknown app, no pinned key, no
+    /// verified manifest/entry, revoked target, expired
+    /// manifest, downgrade/reinstall, rollout deferral) plus
+    /// the GUI plan steps, without mutating state or audit.
+    /// Artifact bytes are not part of a plan; size/SHA-256
+    /// verification still happens at install time.
+    pub fn install_plan(&self, app_id: &str, now: i64) -> Result<InstallPlanView, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if app_id.chars().count() > 256 {
+            return Err("app_id too long (max 256 chars)".into());
+        }
+        let entry = self
+            .catalog
+            .get(app_id)
+            .ok_or_else(|| format!("{app_id:?} is not in the catalog"))?;
+        let state = self.store.state(app_id);
+        let installed = state.installed_version().cloned();
+        let manifest_entry = self
+            .verified_manifest
+            .as_ref()
+            .and_then(|m| m.entry(app_id).cloned());
+        let plan = build_install_plan(
+            entry,
+            &state,
+            manifest_entry.as_ref(),
+            self.verified_manifest.is_some(),
+        );
+        let mut blockers = plan.blockers.clone();
+        let mut push = |b: String| {
+            if !blockers.contains(&b) {
+                blockers.push(b);
+            }
+        };
+        if self.pinned_key.is_none() {
+            push(
+                "no pinned signing key configured by host (no production key exists yet);                  manifest loading and installs are refused"
+                    .into(),
+            );
+        }
+        match (&self.verified_manifest, &manifest_entry) {
+            (None, _) => push("no verified manifest loaded".into()),
+            (Some(_), None) => push(format!("no manifest entry for {app_id:?}")),
+            (Some(manifest), Some(me)) => {
+                if let Some(r) = me.revocation(&me.version) {
+                    push(format!(
+                        "{app_id} v{} was revoked by the publisher ({})",
+                        me.version, r.reason
+                    ));
+                }
+                if let ManifestFreshness::Expired { .. } =
+                    assess_manifest_freshness(manifest, now, None, i64::MAX / 2)
+                {
+                    push(
+                        "accepted manifest is past its publisher-signed expiry;                          load a fresh manifest"
+                            .into(),
+                    );
+                }
+                if let Some(inst) = &installed {
+                    if me.version <= *inst {
+                        push(format!(
+                            "manifest version {} is not newer than installed {inst}                              (no downgrade/reinstall)",
+                            me.version
+                        ));
+                    } else if let Some(reason) = self.rollout_deferral(manifest, app_id, Some(inst))
+                    {
+                        push(reason);
+                    }
+                }
+            }
+        }
+        if !self.permissions.can_control {
+            push("agent has read-only access; install is not permitted".into());
+        }
+        Ok(InstallPlanView {
+            app_id: app_id.to_string(),
+            headline: plan.headline,
+            can_proceed_real: plan.can_proceed_real && blockers.is_empty(),
+            simulated_only: plan.simulated_only,
+            download_bytes: plan.download_bytes,
+            target_version: manifest_entry.as_ref().map(|e| e.version.to_string()),
+            installed_version: installed.map(|v| v.to_string()),
+            manifest: self.verified_manifest_summary(),
+            steps: plan
+                .steps
+                .iter()
+                .map(|s| {
+                    (
+                        s.title.clone(),
+                        s.detail.clone(),
+                        s.status.label().to_string(),
+                    )
+                })
+                .collect(),
+            blockers,
+            requires_confirmation: self.permissions.require_confirmation,
+        })
     }
 
     pub fn installed(&self) -> Result<Vec<(String, String)>, String> {
@@ -302,6 +453,13 @@ impl AgentApi {
         };
         vec![
             mk(
+                "catalog",
+                "Whole catalog with source label, categories and states",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "search",
                 "Search the catalog",
                 self.permissions.can_read,
@@ -325,6 +483,13 @@ impl AgentApi {
             mk(
                 "revoked_installed",
                 "Installed builds yanked by the verified manifest",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "install_plan",
+                "Plan-only install preview with refusal blockers (no state change)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -764,6 +929,94 @@ mod tests {
         let path = dir.join(format!("manifest-{stamp}-{channel}.txt"));
         std::fs::write(&path, signed.to_text()).unwrap();
         path
+    }
+
+    #[test]
+    fn catalog_and_install_plan_are_read_only_and_honest_without_key() {
+        let api = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let (source, apps) = api.catalog().unwrap();
+        assert!(source.contains("no remote store"), "{source}");
+        assert!(apps.len() >= 21, "{}", apps.len());
+        assert!(apps.iter().all(|a| !a.category.is_empty()));
+        let plan = api.install_plan("com.crabbyfiles.files", 100).unwrap();
+        assert!(!plan.can_proceed_real);
+        assert!(plan.requires_confirmation);
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("no pinned signing key")),
+            "{:?}",
+            plan.blockers
+        );
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("no verified manifest")),
+            "{:?}",
+            plan.blockers
+        );
+        // Plan-only: no audit, no state change.
+        assert!(api.audit().is_empty());
+        assert_eq!(
+            api.store.state("com.crabbyfiles.files"),
+            InstallState::NotInstalled
+        );
+        assert!(api.install_plan("com.example.nope", 100).is_err());
+        // Catalog verbs are registered read-only.
+        let actions = api.actions();
+        for name in ["catalog", "install_plan"] {
+            let a = actions.iter().find(|a| a.name == name).unwrap();
+            assert!(a.allowed && !a.requires_confirmation, "{name}");
+        }
+    }
+
+    #[test]
+    fn install_plan_proceeds_only_with_verified_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-plan-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let mut api = AgentApi::new(
+            Some(pubkey),
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let good = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        api.load_manifest(&good, true, 1_797_379_200 + 300).unwrap();
+        let plan = api
+            .install_plan("com.crabbyfiles.files", 1_797_379_200 + 301)
+            .unwrap();
+        assert!(plan.can_proceed_real, "{:?}", plan.blockers);
+        assert_eq!(plan.target_version.as_deref(), Some("0.1.4"));
+        assert_eq!(plan.download_bytes, Some(ARTIFACT.len() as u64));
+        assert!(plan.manifest.is_some());
+        // App absent from the manifest: blocked, not simulated.
+        let other = api
+            .install_plan("com.crabbyfiles.store", 1_797_379_200 + 302)
+            .unwrap();
+        assert!(!other.can_proceed_real);
+        assert!(
+            other
+                .blockers
+                .iter()
+                .any(|b| b.contains("no manifest entry")),
+            "{:?}",
+            other.blockers
+        );
     }
 
     #[test]

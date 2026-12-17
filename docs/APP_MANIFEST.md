@@ -91,6 +91,7 @@ The other 15 crates already match `crabby-<slug>`.
 |---|---|---|
 | `short_description` | string | Listing one-liner (defaults to the pitch). |
 | `long_description_status` | string | `owner-fill-in` until hand-written. Tier 1/2 long copy is real writing, never generated boilerplate. |
+| `long_description` | string, optional | The hand-written long copy (200–4000 chars). Required exactly when `long_description_status = "hand-written"`, forbidden while `owner-fill-in`. Included in generated listing/website JSON only when present. First completed: Store (Leap-1). |
 | `keywords` | string[] | Search keywords for listings/directories. |
 | `license` | string | `MIT`. |
 | `homepage` | URL | Suite hub. |

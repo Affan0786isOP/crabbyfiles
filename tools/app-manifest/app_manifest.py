@@ -68,6 +68,12 @@ REQUIRED = {
     "owner": ["todo"],
 }
 TOP_LEVEL_KEYS = {"schema_version"} | set(REQUIRED)
+# Optional schema-v1 keys: allowed, validated when present.
+# listing.long_description is the hand-written long copy; it is
+# required exactly when long_description_status is hand-written,
+# and forbidden while owner-fill-in (silence is not a value, and
+# neither is copy nobody has approved as final).
+OPTIONAL = {"listing": ["long_description"]}
 
 
 def load_manifests():
@@ -135,7 +141,8 @@ def validate(manifests):
             for key in keys:
                 if key not in value:
                     err(f"missing {section}.{key}")
-            for key in sorted(set(value) - set(keys)):
+            allowed = set(keys) | set(OPTIONAL.get(section, []))
+            for key in sorted(set(value) - allowed):
                 err(f"unknown key {section}.{key} (schema v1 is closed)")
 
         def text(section, key):
@@ -249,6 +256,14 @@ def validate(manifests):
         if long_status not in LONG_DESCRIPTION_STATUSES:
             err(f"listing.long_description_status must be one of "
                 f"{sorted(LONG_DESCRIPTION_STATUSES)}, got {long_status!r}")
+        long_desc = text("listing", "long_description")
+        if long_status == "hand-written":
+            if not (200 <= len(long_desc) <= 4000):
+                err(f"listing.long_description length {len(long_desc)} "
+                    f"outside 200..4000 (required when hand-written)")
+        elif long_desc:
+            err("listing.long_description present but status is not "
+                "hand-written; set the status or remove the copy")
         text_list("listing", "keywords", allow_empty=False)
         if text("listing", "license") != "MIT":
             err(f"listing.license must be MIT (repo license), "
@@ -294,7 +309,7 @@ def validate(manifests):
 
 def website_page_data(m):
     app, binary = m["app"], m["binary"]
-    return {
+    data = {
         "generated_from": f"apps/{app['slug']}/app.toml",
         "name": app["name"],
         "slug": app["slug"],
@@ -313,11 +328,14 @@ def website_page_data(m):
         "honest_limits": m["limits"]["honest_limits"],
         "long_description_status": m["listing"]["long_description_status"],
     }
+    if m["listing"].get("long_description"):
+        data["long_description"] = m["listing"]["long_description"]
+    return data
 
 
 def listing_metadata(m):
     app, binary = m["app"], m["binary"]
-    return {
+    data = {
         "generated_from": f"apps/{app['slug']}/app.toml",
         "name": app["name"],
         "package_id": binary["package_id"],
@@ -344,6 +362,9 @@ def listing_metadata(m):
         "honest_limits": m["limits"]["honest_limits"],
         "owner_todo": m["owner"]["todo"],
     }
+    if m["listing"].get("long_description"):
+        data["long_description"] = m["listing"]["long_description"]
+    return data
 
 
 def generated_files(m):
