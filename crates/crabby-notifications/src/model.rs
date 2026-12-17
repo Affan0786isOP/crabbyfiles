@@ -439,6 +439,29 @@ impl Group {
     }
 }
 
+/// Strip control and bidi-override characters (shell/a11y
+/// spoofing) and cap length. Bodies may keep newlines/tabs;
+/// single-line fields may not. Markup is never interpreted by
+/// the center, so `<b>` etc. stay literal text.
+pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
+    // Bound scan work on hostile oversized input too.
+    let cleaned: String = s
+        .chars()
+        .take(max.saturating_mul(4).saturating_add(64))
+        .filter_map(|c| match c {
+            '\n' | '\t' if allow_newlines => Some(c),
+            c if c.is_control() => Some(' '),
+            '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => None,
+            c => Some(c),
+        })
+        .collect();
+    truncate_chars(&cleaned, max)
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= max {
@@ -452,8 +475,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
 fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
     let mut out: Vec<NotificationAction> = Vec::new();
     for a in actions {
-        let id = a.id.trim().to_string();
-        let label = truncate_chars(&a.label, 40);
+        let id = sanitize_text(&a.id, 64, false);
+        let label = sanitize_text(&a.label, 40, false);
         if id.is_empty() || label.is_empty() || out.iter().any(|x| x.id == id) {
             continue;
         }
@@ -646,23 +669,41 @@ impl Center {
     /// input (empty title/app); permission and focus outcomes
     /// are reported in [`PostOutcome::delivery`], never errors.
     pub fn post(&mut self, new: NewNotification, now_unix: i64) -> Result<PostOutcome, String> {
-        let app_id = new.app_id.trim().to_string();
-        let app_name = truncate_chars(&new.app_name, 60);
-        let title = truncate_chars(&new.title, MAX_TITLE_CHARS);
+        let app_id = sanitize_text(&new.app_id, 128, false);
+        let app_name = sanitize_text(&new.app_name, 60, false);
+        let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
         if app_id.is_empty() || app_name.is_empty() {
             return Err("notification needs an app id and name".into());
         }
         if title.is_empty() {
             return Err("notification title is empty".into());
         }
-        let perm = self.permission_mut(&app_id, &app_name).clone();
+        // Bound stored per-app prefs: a poster minting endless
+        // app ids must not grow the store without limit.
+        let perm = if self.permission(&app_id).is_some() || self.permissions.len() < 512 {
+            self.permission_mut(&app_id, &app_name).clone()
+        } else {
+            AppPermission::new(&app_id, &app_name)
+        };
         let delivery = self.decide(&perm, new.urgency);
         let expires_unix = match new.expires_in_secs {
-            None => Some(now_unix + DEFAULT_TTL_SECS),
-            Some(secs) if secs > 0 => Some(now_unix + secs),
+            None => now_unix.checked_add(DEFAULT_TTL_SECS),
+            // Cap at a year; checked so hostile TTLs cannot
+            // overflow the expiry instant.
+            Some(secs) if secs > 0 => now_unix.checked_add(secs.min(365 * 24 * 3600)),
             Some(_) => None, // 0 / negative = never expires
         };
-        let body = truncate_chars(&new.body, MAX_BODY_CHARS);
+        let body = sanitize_text(&new.body, MAX_BODY_CHARS, true);
+        let category = new
+            .category
+            .as_deref()
+            .map(|c| sanitize_text(c, 128, false))
+            .filter(|c| !c.is_empty());
+        let group_key = new
+            .group_key
+            .as_deref()
+            .map(|g| sanitize_text(g, 128, false))
+            .filter(|g| !g.is_empty());
         let actions = sanitize_actions(new.actions);
 
         if let Delivery::Suppressed(why) = &delivery {
@@ -689,14 +730,20 @@ impl Center {
         // Replacement updates the live item in place (same id,
         // fresh content, unread again) per freedesktop rules.
         if let Some(rid) = new.replaces_id {
-            if let Some(existing) = self.items.iter_mut().find(|n| n.id == rid) {
+            // Only the owning app may replace its live item;
+            // another poster naming the id gets a fresh item.
+            if let Some(existing) = self
+                .items
+                .iter_mut()
+                .find(|n| n.id == rid && n.app_id == app_id)
+            {
                 existing.app_id = app_id;
                 existing.app_name = app_name;
                 existing.title = title;
                 existing.body = body;
                 existing.urgency = new.urgency;
-                existing.category = new.category;
-                existing.group_key = new.group_key;
+                existing.category = category.clone();
+                existing.group_key = group_key.clone();
                 existing.actions = actions;
                 existing.created_unix = now_unix;
                 existing.expires_unix = expires_unix;
@@ -721,8 +768,8 @@ impl Center {
                 title,
                 body,
                 urgency: new.urgency,
-                category: new.category,
-                group_key: new.group_key,
+                category,
+                group_key,
                 actions,
                 created_unix: now_unix,
                 expires_unix,
@@ -741,7 +788,7 @@ impl Center {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -997,7 +1044,7 @@ impl Center {
             .chain(history.iter().map(|h| h.id))
             .max()
             .unwrap_or(0)
-            + 1;
+            .saturating_add(1);
         self.items = items;
         self.history = history;
         self.permissions = permissions;
@@ -1510,5 +1557,38 @@ mod tests {
             .permission("crabby-calendar")
             .map(|p| p.allow_in_focus)
             .unwrap_or(false));
+    }
+    #[test]
+    fn post_sanitizes_controls_bidi_and_bounds_fields() {
+        let mut c = Center::default();
+        let mut new = NewNotification::new(
+            "app\u{202e}evil",
+            "App\nName",
+            "Hi\u{202e} there\u{7}",
+            "<b>bold</b>\nline2",
+        );
+        new.category = Some("x".repeat(500));
+        new.expires_in_secs = Some(i64::MAX);
+        let out = c.post(new, NOW).unwrap();
+        let item = c.get(out.id.unwrap()).unwrap();
+        assert!(!item.app_id.contains('\u{202e}'));
+        assert!(!item.title.contains('\u{202e}') && !item.title.contains('\u{7}'));
+        assert_eq!(item.body, "<b>bold</b>\nline2"); // markup literal
+        assert_eq!(item.category.as_ref().unwrap().chars().count(), 128);
+        assert_eq!(item.expires_unix, Some(NOW + 365 * 24 * 3600));
+    }
+
+    #[test]
+    fn replace_only_by_owning_app() {
+        let mut c = Center::default();
+        let first = c
+            .post(NewNotification::new("mail", "Mail", "Hi", "b"), NOW)
+            .unwrap();
+        let mut hijack = NewNotification::new("evil", "Evil", "Pwned", "b");
+        hijack.replaces_id = first.id;
+        let second = c.post(hijack, NOW + 1).unwrap();
+        assert_ne!(second.id, first.id);
+        assert!(!second.replaced);
+        assert_eq!(c.get(first.id.unwrap()).unwrap().title, "Hi");
     }
 }

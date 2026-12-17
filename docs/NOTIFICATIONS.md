@@ -168,8 +168,11 @@ error.
   reloads on mtime change, server saves after each call.
   Last-writer-wins, no lock file yet.
 - Agent bus gains `notifications.post` (can_post, deny-by-
-  default) and `notifications.health`; `--summary` prints
-  counts only.
+  default, confirmation required, 10/minute rate cap,
+  attribution forced to Crabby Agent, never critical) and
+  `notifications.health` (read-gated counts); `--summary`
+  prints counts only. Store load is 4 MiB-capped, saves are
+  atomic 0600 unique-temp; corrupt stores are never clobbered.
 - Chrome i18n En/Fr/De/Es (`--locale`), content untranslated;
   semantic a11y tree (`--dump-a11y`, `inbox_tree`).
 - Still owed: store locking, app action callbacks, sound,
