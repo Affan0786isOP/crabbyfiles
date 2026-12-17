@@ -6,8 +6,9 @@
 //! stack round-trips through a small versioned text sidecar
 //! (`photo.jpg.crabbyedit`) so edits survive restarts while the
 //! original file is never modified. Export writes PNG (the
-//! shared crabby-suite-ui encoder, same as Crabby Paint), PPM or
-//! BMP; JPEG encoding is not claimed.
+//! shared crabby-suite-ui encoder, same as Crabby Paint), JPEG
+//! (own baseline encoder, [`crate::jpeg_encode`], quality
+//! selectable, alpha flattened onto white), PPM or BMP.
 //!
 //! Pipeline order is fixed and documented so previews and exports
 //! agree pixel-for-pixel: crop -> quarter-turn/flips -> straighten
@@ -721,6 +722,7 @@ pub fn auto_enhance(img: &Image) -> Adjustments {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     Png,
+    Jpeg,
     Ppm,
     Bmp,
 }
@@ -729,7 +731,8 @@ impl ExportFormat {
     /// Cycle order for the editor's format chip.
     pub fn next(self) -> ExportFormat {
         match self {
-            ExportFormat::Png => ExportFormat::Ppm,
+            ExportFormat::Png => ExportFormat::Jpeg,
+            ExportFormat::Jpeg => ExportFormat::Ppm,
             ExportFormat::Ppm => ExportFormat::Bmp,
             ExportFormat::Bmp => ExportFormat::Png,
         }
@@ -740,16 +743,26 @@ impl ExportFormat {
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
             ExportFormat::Ppm => "ppm",
             ExportFormat::Bmp => "bmp",
         }
     }
 
+    /// Encode at the default JPEG quality (ignored by the
+    /// lossless formats).
     pub fn encode(self, img: &Image) -> Vec<u8> {
+        self.encode_with_quality(img, crate::jpeg_encode::DEFAULT_JPEG_QUALITY)
+    }
+
+    /// Encode with a JPEG quality (1..=100, clamped; ignored by
+    /// PNG/PPM/BMP). JPEG alpha is flattened onto white.
+    pub fn encode_with_quality(self, img: &Image, jpeg_quality: u8) -> Vec<u8> {
         match self {
             ExportFormat::Png => {
                 crabby_suite_ui::png::encode_png_rgba(&img.pixels, img.width, img.height)
             }
+            ExportFormat::Jpeg => crate::jpeg_encode::encode_jpeg(img, jpeg_quality),
             ExportFormat::Ppm => encode_ppm(img),
             ExportFormat::Bmp => encode_bmp(img),
         }
@@ -995,7 +1008,15 @@ mod tests {
         let back = render::decode_image(&png).unwrap();
         assert_eq!((back.width, back.height), (7, 3));
         assert_eq!(back.pixels, src.pixels);
-        assert_eq!(ExportFormat::Png.next(), ExportFormat::Ppm);
+        // JPEG via the own baseline encoder, decodable by the
+        // engine decoder at the same dimensions.
+        let jpg = ExportFormat::Jpeg.encode_with_quality(&src, 90);
+        assert!(jpg.starts_with(&[0xff, 0xd8]) && jpg.ends_with(&[0xff, 0xd9]));
+        assert_eq!(ExportFormat::Jpeg.extension(), "jpg");
+        let back = render::decode_image(&jpg).unwrap();
+        assert_eq!((back.width, back.height), (7, 3));
+        assert_eq!(ExportFormat::Png.next(), ExportFormat::Jpeg);
+        assert_eq!(ExportFormat::Jpeg.next(), ExportFormat::Ppm);
         assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Png);
     }
 }

@@ -465,6 +465,29 @@ pub fn render_export(
     resample: Resample,
     format: ExportFormat,
 ) -> (Vec<u8>, u32, u32) {
+    render_export_with_quality(
+        stack,
+        src,
+        filter,
+        max_dim,
+        resample,
+        format,
+        crate::jpeg_encode::DEFAULT_JPEG_QUALITY,
+    )
+}
+
+/// [`render_export`] with an explicit JPEG quality (1..=100;
+/// ignored by PNG/PPM/BMP).
+#[allow(clippy::too_many_arguments)]
+pub fn render_export_with_quality(
+    stack: &EditStack,
+    src: &Image,
+    filter: Filter,
+    max_dim: u32,
+    resample: Resample,
+    format: ExportFormat,
+    jpeg_quality: u8,
+) -> (Vec<u8>, u32, u32) {
     let edited = stack.render(src);
     let filtered = apply_filter(&edited, filter);
     let resized = if max_dim > 0 && (filtered.width > max_dim || filtered.height > max_dim) {
@@ -474,7 +497,7 @@ pub fn render_export(
         filtered
     };
     let (w, h) = (resized.width, resized.height);
-    (format.encode(&resized), w, h)
+    (format.encode_with_quality(&resized, jpeg_quality), w, h)
 }
 
 #[cfg(test)]
@@ -648,5 +671,19 @@ mod tests {
             ExportFormat::Bmp,
         );
         assert_eq!((w2, h2), (200, 100));
+        // JPEG through the same pipeline at an explicit quality.
+        let (jpg, w3, h3) = render_export_with_quality(
+            &EditStack::default(),
+            &src,
+            Filter::None,
+            100,
+            Resample::Bilinear,
+            ExportFormat::Jpeg,
+            85,
+        );
+        assert_eq!((w3, h3), (100, 50));
+        assert!(jpg.starts_with(&[0xff, 0xd8]) && jpg.ends_with(&[0xff, 0xd9]));
+        let back = render::decode_image(&jpg).unwrap();
+        assert_eq!((back.width, back.height), (100, 50));
     }
 }
