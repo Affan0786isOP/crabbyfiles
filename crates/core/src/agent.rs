@@ -274,6 +274,21 @@ pub enum AgentRequest {
         path: PathBuf,
         max_bytes: Option<usize>,
     },
+    /// SHA-256 of one regular file (streamed, never loaded
+    /// whole), capped by the policy copy-byte limit so hashing
+    /// cannot be used as unbounded disk work. Credential-named
+    /// files are denied like reads: a hash is a content oracle.
+    Hash { path: PathBuf },
+    /// Recursive folder totals (files/dirs/symlinks/bytes)
+    /// without returning entries. Denied, credential-named, and
+    /// (unless asked) hidden subtrees are skipped and counted
+    /// in `skipped`; symlinked dirs are never descended. The
+    /// walk is capped by the search-visited policy limit and
+    /// reports `truncated` instead of silently undercounting.
+    Usage {
+        path: PathBuf,
+        include_hidden: bool,
+    },
     /// Copy a file or folder tree to the full destination path
     /// (including the new name). The destination parent must exist.
     Copy {
@@ -307,6 +322,8 @@ impl AgentRequest {
             AgentRequest::Stat { .. } => "stat",
             AgentRequest::Search { .. } => "search",
             AgentRequest::ReadText { .. } => "read_text",
+            AgentRequest::Hash { .. } => "hash",
+            AgentRequest::Usage { .. } => "usage",
             AgentRequest::Copy { .. } => "copy",
             AgentRequest::Move { .. } => "move",
             AgentRequest::Rename { .. } => "rename",
@@ -325,6 +342,8 @@ impl AgentRequest {
                 | AgentRequest::Stat { .. }
                 | AgentRequest::Search { .. }
                 | AgentRequest::ReadText { .. }
+                | AgentRequest::Hash { .. }
+                | AgentRequest::Usage { .. }
         )
     }
 
@@ -332,6 +351,8 @@ impl AgentRequest {
         match self {
             AgentRequest::List { path, .. }
             | AgentRequest::Stat { path }
+            | AgentRequest::Hash { path }
+            | AgentRequest::Usage { path, .. }
             | AgentRequest::ReadText { path, .. }
             | AgentRequest::CreateDir { path }
             | AgentRequest::Trash { path } => vec![path.clone()],
@@ -398,6 +419,22 @@ pub enum AgentResponse {
     Text {
         path: PathBuf,
         text: String,
+        truncated: bool,
+    },
+    Hashed {
+        path: PathBuf,
+        sha256_hex: String,
+        size: u64,
+    },
+    Usage {
+        path: PathBuf,
+        files: u64,
+        dirs: u64,
+        symlinks: u64,
+        bytes: u64,
+        visited: usize,
+        /// Entries skipped (denied/sensitive/hidden/unreadable).
+        skipped: u64,
         truncated: bool,
     },
     /// `dest` is `None` when skipped by the conflict policy.
@@ -489,6 +526,13 @@ enum Validated {
         path: PathBuf,
         max_bytes: usize,
     },
+    Hash {
+        path: PathBuf,
+    },
+    Usage {
+        path: PathBuf,
+        include_hidden: bool,
+    },
     Copy {
         src: PathBuf,
         dest: PathBuf,
@@ -527,6 +571,13 @@ impl Validated {
             ),
             Validated::ReadText { path, max_bytes } => (
                 format!("Read up to {max_bytes} bytes of {}", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::Hash { path } => {
+                (format!("Hash {}", path.display()), vec![path.clone()])
+            }
+            Validated::Usage { path, .. } => (
+                format!("Measure folder usage under {}", path.display()),
                 vec![path.clone()],
             ),
             Validated::Copy { src, dest, .. } => (
@@ -1396,6 +1447,38 @@ impl Agent {
                     max_bytes: cap,
                 })
             }
+            AgentRequest::Hash { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                let meta = fs::metadata(&path)?;
+                if !meta.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                if meta.len() > self.policy.max_copy_bytes {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!("hash exceeds {} bytes", self.policy.max_copy_bytes),
+                    });
+                }
+                Ok(Validated::Hash { path })
+            }
+            AgentRequest::Usage {
+                path,
+                include_hidden,
+            } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", path.display()),
+                    });
+                }
+                Ok(Validated::Usage {
+                    path,
+                    include_hidden: *include_hidden,
+                })
+            }
             AgentRequest::Copy {
                 src,
                 dest,
@@ -1601,6 +1684,19 @@ impl Agent {
                     truncated,
                 })
             }
+            Validated::Hash { path } => {
+                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let digest = crate::sha256::hash_file(&path)?;
+                Ok(AgentResponse::Hashed {
+                    path,
+                    sha256_hex: crate::sha256::to_hex(&digest),
+                    size,
+                })
+            }
+            Validated::Usage {
+                path,
+                include_hidden,
+            } => Ok(self.run_usage(path, include_hidden)),
             Validated::Copy {
                 src,
                 dest,
@@ -1691,6 +1787,81 @@ impl Agent {
                     }
                 }
             }
+        }
+    }
+
+
+    fn run_usage(&self, root: PathBuf, include_hidden: bool) -> AgentResponse {
+        let (mut files, mut dirs, mut symlinks, mut bytes, mut skipped) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut visited = 0usize;
+        let mut truncated = false;
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let read = match fs::read_dir(&dir) {
+                Ok(r) => r,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            for item in read {
+                if visited >= self.policy.max_search_visited {
+                    truncated = true;
+                    break;
+                }
+                visited += 1;
+                let item = match item {
+                    Ok(i) => i,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let path = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                let hidden = name.starts_with('.') && name.len() > 1;
+                if (hidden && !include_hidden)
+                    || self.access_for(&path) == Some(Access::Deny)
+                    || (!self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name))
+                    || crabby_agent_types::windows_unsafe_name_reason(&name).is_some()
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    symlinks += 1;
+                } else if meta.is_dir() {
+                    dirs += 1;
+                    stack.push(path);
+                } else if meta.is_file() {
+                    files += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                } else {
+                    skipped += 1;
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+        AgentResponse::Usage {
+            path: root,
+            files,
+            dirs,
+            symlinks,
+            bytes,
+            visited,
+            skipped,
+            truncated,
         }
     }
 
@@ -3200,5 +3371,54 @@ mod tests {
             ),
             Err(AgentError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn hash_and_usage_are_read_only_and_gated() {
+        let f = fixture("agent-hash-usage");
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let file = f.root.join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        std::fs::create_dir_all(f.root.join("sub")).unwrap();
+        std::fs::write(f.root.join("sub/b.bin"), [0u8; 10]).unwrap();
+        std::fs::write(f.root.join(".hidden"), b"h").unwrap();
+        std::fs::write(f.root.join(".env"), b"SECRET=1").unwrap();
+        match agent.execute(AgentRequest::Hash { path: file }).unwrap() {
+            AgentResponse::Hashed { sha256_hex, size, .. } => {
+                assert_eq!(size, 5);
+                assert_eq!(
+                    sha256_hex,
+                    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(agent
+            .execute(AgentRequest::Hash { path: f.root.join(".env") })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::Hash { path: f.root.clone() })
+            .is_err());
+        match agent
+            .execute(AgentRequest::Usage {
+                path: f.root.clone(),
+                include_hidden: false,
+            })
+            .unwrap()
+        {
+            AgentResponse::Usage { files, dirs, bytes, skipped, truncated, .. } => {
+                assert_eq!((files, dirs, bytes), (2, 1, 15));
+                assert_eq!(skipped, 2, "hidden + sensitive skipped");
+                assert!(!truncated);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(agent
+            .execute(AgentRequest::Usage {
+                path: f.outside.clone(),
+                include_hidden: true,
+            })
+            .is_err());
+        assert!(!AgentRequest::Hash { path: f.root.clone() }.is_mutation());
     }
 }
