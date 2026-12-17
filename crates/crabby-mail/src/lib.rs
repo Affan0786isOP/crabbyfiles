@@ -19,7 +19,8 @@
 //!
 //! Network: IMAP (login, folders, header/body fetch, search,
 //! flags, IDLE push events, APPEND for Sent/Drafts, EXPUNGE /
-//! UID EXPUNGE, CONDSTORE changed-since flag sync, XOAUTH2) and
+//! UID EXPUNGE, CONDSTORE changed-since flag sync, QRESYNC
+//! quick resync, XOAUTH2) and
 //! SMTP submission (EHLO/STARTTLS/AUTH incl. XOAUTH2/MAIL/RCPT/DATA)
 //! live in [`protocol`], over the foundation TLS 1.3 client, with
 //! a persistent offline outbox queue. [`wiring`] connects the
@@ -35,15 +36,15 @@
 
 pub mod protocol;
 pub use protocol::{
-    apply_mailbox_events, attachment_refetch_blocker, drain_queue, format_imap_internal_date,
-    imap_label, parse_imap_label, parse_uid_set, parse_untagged_event,
+    apply_mailbox_events, attachment_refetch_blocker, compact_uid_set, drain_queue,
+    format_imap_internal_date, imap_label, parse_imap_label, parse_uid_set, parse_untagged_event,
     refetch_attachment_with_client, remote_attachment_ref, send_message, send_message_auth,
     send_queued, send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth,
-    AppendResult, AttachmentRefetch, AuthCredential, ConnectionState, DrainReport,
-    EventApplyReport, IdleEvent, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
-    OutgoingMessage, QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder, RemoteMessage,
-    Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport, IDLE_REISSUE_SECS,
-    MAX_REFETCH_ATTACHMENT_BYTES,
+    AppendResult, AttachmentRefetch, AuthCredential, ChangedSinceVanished, ConnectionState,
+    DrainReport, EventApplyReport, IdleEvent, ImapClient, ImapSearch, MailError, MailResult,
+    MailboxEvent, OutgoingMessage, QresyncParams, QresyncSelect, QueueState, QueuedMessage,
+    RemoteAttachmentRef, RemoteFolder, RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt,
+    SyncReport, Transport, IDLE_REISSUE_SECS, MAX_REFETCH_ATTACHMENT_BYTES,
 };
 
 pub mod keychain;
