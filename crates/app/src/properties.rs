@@ -20,8 +20,10 @@
 //!   unreadable items are skipped and counted. On Windows:
 //!   file-attribute checkboxes applied with `SetFileAttributesW`
 //!   for single items, plus an NTFS DACL editor (allow/deny
-//!   entries, rights presets, inheritance flags, protected-DACL
-//!   toggle) over the core `ntfs_acl` model: validated before
+//!   entries, rights presets, a special-permissions panel with
+//!   per-right checkboxes and generic-mapping display, inheritance
+//!   flags, protected-DACL toggle) over the core `ntfs_acl` model:
+//!   validated before
 //!   Apply, written via `SetNamedSecurityInfoW`, read back after,
 //!   inherited entries shown disabled. Multi-selections show the
 //!   aggregate attributes disabled and ACL editing explained as
@@ -447,6 +449,12 @@ pub(crate) struct PropertiesDlg {
     pub acl_preview: bool,
     pub acl_principal_field: TextField,
     pub acl_principal_focused: bool,
+    /// Special-permissions panel over the selected entry: checkbox
+    /// toggles mutate the pending DACL immediately (like the preset
+    /// cycle), so dialog Apply writes and Close/Esc discards.
+    pub acl_special_open: bool,
+    /// Focused checkbox index into `SPECIFIC_RIGHTS` (keyboard).
+    pub acl_special_focus: usize,
     pub hash_state: HashState,
     pub hash_done_bytes: u64,
     pub sha256: String,
@@ -570,6 +578,7 @@ impl PropertiesDlg {
         }
         if let Some(dacl) = &mut self.acl {
             if dacl.remove_entry(self.acl_selected).is_ok() {
+                self.acl_special_open = false;
                 self.acl_selected = self.acl_selected.min(dacl.entries.len().saturating_sub(1));
             }
         }
@@ -624,6 +633,46 @@ impl PropertiesDlg {
             // A protected DACL is a present DACL by definition.
             dacl.present = true;
         }
+    }
+    /// Open the special-permissions panel for the selected entry.
+    /// Inherited entries open read-only (checkboxes disabled);
+    /// the sample preview never opens it interactively.
+    pub fn acl_open_special(&mut self) {
+        if self.acl_editable() && self.acl_selected_entry().is_some() {
+            self.acl_special_open = true;
+            self.acl_special_focus = 0;
+            self.acl_principal_focused = false;
+        }
+    }
+    pub fn acl_close_special(&mut self) {
+        self.acl_special_open = false;
+    }
+    /// Toggle one specific right on the selected entry. Refused
+    /// (inert) for inherited entries and in the sample preview,
+    /// via the core model's edit rules.
+    pub fn acl_toggle_special(&mut self, index: usize) {
+        if !self.acl_editable() {
+            return;
+        }
+        let Some(right) = crabby_core::SPECIFIC_RIGHTS.get(index) else {
+            return;
+        };
+        let bit = right.bit;
+        if let Some(dacl) = &mut self.acl {
+            if let Ok(selected) = dacl.toggle_entry_right(self.acl_selected, bit) {
+                self.acl_selected = selected;
+                self.acl_special_focus = index;
+            }
+        }
+    }
+    /// Move checkbox focus in the 2-column x 7-row grid (column-
+    /// major, matching the draw order).
+    pub fn acl_special_move(&mut self, dx: i32, dy: i32) {
+        let col = (self.acl_special_focus / 7) as i32;
+        let row = (self.acl_special_focus % 7) as i32;
+        let col = (col + dx).clamp(0, 1);
+        let row = (row + dy).clamp(0, 6);
+        self.acl_special_focus = (col * 7 + row) as usize;
     }
     pub fn dirty(&self) -> bool {
         self.name_dirty() || self.mode_dirty() || self.attrs_dirty() || self.acl_dirty()
@@ -1105,6 +1154,8 @@ impl App {
                 &i18n::t("prop.acl_principal_ph"),
             ),
             acl_principal_focused: false,
+            acl_special_open: false,
+            acl_special_focus: 0,
             hash_state: HashState::Idle,
             hash_done_bytes: 0,
             sha256: String::new(),
@@ -1454,6 +1505,54 @@ fn acl_preset_label(rights: u32) -> String {
     }
 }
 
+/// Localized checkbox label for one specific right; file and
+/// folder names differ where the right's meaning does.
+fn acl_right_label(bit: u32, is_dir: bool) -> String {
+    use crabby_core::ntfs_acl::*;
+    i18n::t(match (bit, is_dir) {
+        (FILE_EXECUTE, true) => "prop.acl_right_traverse_folder",
+        (FILE_EXECUTE, false) => "prop.acl_right_execute_file",
+        (FILE_READ_DATA, true) => "prop.acl_right_list_folder",
+        (FILE_READ_DATA, false) => "prop.acl_right_read_data",
+        (FILE_READ_ATTRIBUTES, _) => "prop.acl_right_read_attributes",
+        (FILE_READ_EA, _) => "prop.acl_right_read_ea",
+        (FILE_WRITE_DATA, true) => "prop.acl_right_create_files",
+        (FILE_WRITE_DATA, false) => "prop.acl_right_write_data",
+        (FILE_APPEND_DATA, true) => "prop.acl_right_create_folders",
+        (FILE_APPEND_DATA, false) => "prop.acl_right_append_data",
+        (FILE_WRITE_ATTRIBUTES, _) => "prop.acl_right_write_attributes",
+        (FILE_WRITE_EA, _) => "prop.acl_right_write_ea",
+        (FILE_DELETE_CHILD, _) => "prop.acl_right_delete_child",
+        (DELETE, _) => "prop.acl_right_delete",
+        (READ_CONTROL, _) => "prop.acl_right_read_permissions",
+        (WRITE_DAC, _) => "prop.acl_right_change_permissions",
+        (WRITE_OWNER, _) => "prop.acl_right_take_ownership",
+        (SYNCHRONIZE, _) => "prop.acl_right_synchronize",
+        _ => "prop.acl_rights",
+    })
+}
+
+/// SDDL generic codes (`GA GR GW GX`) present in a generic mask,
+/// for the mapping line; localized "none" when empty.
+fn acl_generic_codes(generic: u32) -> String {
+    use crabby_core::ntfs_acl::{GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE};
+    let codes: Vec<&str> = [
+        (GENERIC_ALL, "GA"),
+        (GENERIC_READ, "GR"),
+        (GENERIC_WRITE, "GW"),
+        (GENERIC_EXECUTE, "GX"),
+    ]
+    .iter()
+    .filter(|(bit, _)| generic & bit != 0)
+    .map(|(_, code)| *code)
+    .collect();
+    if codes.is_empty() {
+        i18n::t("prop.acl_special_none")
+    } else {
+        codes.join(" ")
+    }
+}
+
 fn acl_inherits_label(flags: u8) -> String {
     use crabby_core::ntfs_acl::{CONTAINER_INHERIT, INHERIT_ONLY, OBJECT_INHERIT};
     let mut label = match (flags & OBJECT_INHERIT != 0, flags & CONTAINER_INHERIT != 0) {
@@ -1589,15 +1688,47 @@ fn prop_acl_add_rect(r: Rect, base: f32, rows: usize) -> Rect {
     Rect::new(field.right() + 8.0, field.top(), 84.0, 32.0)
 }
 fn prop_acl_action_rect(r: Rect, base: f32, rows: usize, i: usize) -> Rect {
-    // 0 = Allow/Deny, 1 = rights preset, 2 = inheritance, 3 = Remove
+    // 0 = Allow/Deny, 1 = rights preset, 2 = inheritance, 3 = Remove,
+    // 4 = Special permissions panel
     let field = prop_acl_principal_rect(r, base, rows);
-    let widths = [104.0f32, 148.0, 128.0, 104.0];
+    let widths = [96.0f32, 140.0, 120.0, 96.0, 128.0];
     let x = r.left() + 24.0 + widths[..i].iter().sum::<f32>() + i as f32 * 8.0;
     Rect::new(x, field.bottom() + 8.0, widths[i], 32.0)
 }
 fn prop_acl_protected_rect(r: Rect, base: f32, rows: usize) -> Rect {
     let action = prop_acl_action_rect(r, base, rows, 0);
     Rect::new(r.left() + 24.0, action.bottom() + 6.0, 320.0, 26.0)
+}
+/// Special-permissions panel: overlays the tab content above the
+/// Apply/Close row, in both the live editor and the sample preview.
+fn prop_acl_special_panel_rect(r: Rect) -> Rect {
+    let top = prop_content_top(r) + 4.0;
+    Rect::new(
+        r.left() + 24.0,
+        top,
+        r.width() - 48.0,
+        r.bottom() - 72.0 - top,
+    )
+}
+fn prop_acl_special_row_h(panel: Rect) -> f32 {
+    ((panel.height() - 154.0) / 7.0).clamp(22.0, 30.0)
+}
+/// Checkbox rect for `SPECIFIC_RIGHTS[index]`: 2 columns x 7 rows,
+/// column-major (index 0..7 left, 7..14 right).
+fn prop_acl_special_rect(r: Rect, index: usize) -> Rect {
+    let panel = prop_acl_special_panel_rect(r);
+    let col_w = (panel.width() - 32.0) / 2.0;
+    let row_h = prop_acl_special_row_h(panel);
+    Rect::new(
+        panel.left() + 16.0 + (index / 7) as f32 * col_w,
+        panel.top() + 52.0 + (index % 7) as f32 * row_h,
+        col_w - 12.0,
+        row_h - 2.0,
+    )
+}
+fn prop_acl_special_done_rect(r: Rect) -> Rect {
+    let panel = prop_acl_special_panel_rect(r);
+    Rect::new(panel.right() - 126.0, panel.bottom() - 44.0, 110.0, 32.0)
 }
 /// Windows editor geometry (below the attribute checkboxes).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2309,17 +2440,25 @@ impl App {
             rights_label,
             inherits_label,
             i18n::t("prop.acl_remove"),
+            i18n::t("prop.acl_special"),
         ]
         .iter()
         .enumerate()
         {
+            // Special opens read-only for inherited entries too;
+            // the other actions need an editable entry.
+            let button_enabled = if i == 4 {
+                enabled && selected.is_some()
+            } else {
+                entry_enabled && (i != 2 || dlg.is_dir)
+            };
             self.prop_button(
                 p,
                 text,
                 prop_acl_action_rect(r, base, rows, i),
                 label,
                 false,
-                entry_enabled && (i != 2 || dlg.is_dir),
+                button_enabled,
             );
         }
         self.prop_checkbox(
@@ -2349,6 +2488,136 @@ impl App {
                 color,
             );
         }
+        if dlg.acl_special_open {
+            self.draw_prop_acl_special(p, text, r, dlg, enabled);
+        }
+    }
+
+    /// Special-permissions panel for the selected entry: one
+    /// checkbox per specific/standard right (file vs folder
+    /// naming), generic-mapping line, mask + preset readout.
+    /// Checkbox state is the generic-expanded mask; toggling
+    /// materializes generic bits in the pending DACL. Inherited
+    /// entries and the sample preview render disabled.
+    fn draw_prop_acl_special(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+        enabled: bool,
+    ) {
+        let t = &self.theme;
+        let Some(entry) = dlg.acl_selected_entry() else {
+            return;
+        };
+        let panel = prop_acl_special_panel_rect(r);
+        p.shadow(
+            panel,
+            12.0,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::from_argb_u32(0x3000_0000),
+        );
+        p.rounded_rect(panel, 12.0, t.dialog_card());
+        p.border(panel, 12.0, 1.0, t.border);
+        let entry_enabled = enabled && entry.editable();
+        let kind = i18n::t(match entry.kind {
+            crabby_core::AceKind::Allow => "prop.acl_allow",
+            crabby_core::AceKind::Deny => "prop.acl_deny",
+        });
+        let title = format!(
+            "{} — {} · {}",
+            i18n::t("prop.acl_special_title"),
+            entry.display_name(),
+            kind
+        );
+        text.draw(
+            p,
+            &text.fit(&title, 15.0, panel.width() - 32.0),
+            panel.left() + 16.0,
+            panel.top() + 26.0,
+            15.0,
+            t.text,
+        );
+        let mapping = crabby_core::generic_mapping(entry.rights);
+        let mask_line = i18n::tf(
+            "prop.acl_special_mask",
+            &[
+                ("mask", &format!("{:#010x}", entry.rights)),
+                ("expanded", &format!("{:#010x}", mapping.expanded)),
+                ("preset", &acl_preset_label(entry.rights)),
+            ],
+        );
+        text.draw(
+            p,
+            &text.fit(&mask_line, 12.5, panel.width() - 32.0),
+            panel.left() + 16.0,
+            panel.top() + 46.0,
+            12.5,
+            t.text_muted,
+        );
+        for (index, right) in crabby_core::SPECIFIC_RIGHTS.iter().enumerate() {
+            let rect = prop_acl_special_rect(r, index);
+            if entry_enabled && index == dlg.acl_special_focus {
+                p.rounded_rect(rect, 6.0, t.accent.with_alpha(36));
+                p.border(rect, 6.0, 1.0, t.accent);
+            }
+            let label = acl_right_label(right.bit, dlg.is_dir);
+            self.prop_checkbox(
+                p,
+                text,
+                rect,
+                &text.fit(&label, 13.5, rect.width() - 36.0),
+                mapping.expanded & right.bit != 0,
+                entry_enabled,
+            );
+        }
+        let grid_bottom = prop_acl_special_rect(r, 6).bottom();
+        let generic_line = i18n::tf(
+            "prop.acl_special_generic",
+            &[
+                ("stored", &acl_generic_codes(mapping.stored_generic)),
+                ("covered", &acl_generic_codes(mapping.covered_generic)),
+            ],
+        );
+        text.draw(
+            p,
+            &text.fit(&generic_line, 12.5, panel.width() - 32.0),
+            panel.left() + 16.0,
+            grid_bottom + 22.0,
+            12.5,
+            t.text_muted,
+        );
+        // One status line, most important first: validation error,
+        // inherited read-only, sample banner, warning, else keys.
+        let (status, color) = if let Some(error) = dlg.acl_error() {
+            (error, t.danger)
+        } else if entry.inherited() {
+            (i18n::t("prop.acl_special_inherited"), t.text_muted)
+        } else if dlg.acl_preview {
+            (i18n::t("prop.acl_sample_banner"), t.text_muted)
+        } else if let Some(warning) = dlg.acl_warning() {
+            (warning, t.text_muted)
+        } else {
+            (i18n::t("prop.acl_special_hint"), t.text_muted)
+        };
+        text.draw(
+            p,
+            &text.fit(&status, 12.0, panel.width() - 158.0),
+            panel.left() + 16.0,
+            panel.bottom() - 24.0,
+            12.0,
+            color,
+        );
+        self.prop_button(
+            p,
+            text,
+            prop_acl_special_done_rect(r),
+            &i18n::t("prop.acl_special_done"),
+            false,
+            true,
+        );
     }
 
     fn draw_prop_permissions(
@@ -2984,7 +3253,20 @@ impl App {
                                 }
                             }
                         }
-                        if dlg.acl_editable() {
+                        if dlg.acl_editable() && dlg.acl_special_open {
+                            // Panel overlays the editor: Done closes
+                            // it, checkboxes toggle pending rights
+                            // (inherited entries refuse in the model).
+                            if prop_acl_special_done_rect(r).contains(pt) {
+                                dlg.acl_close_special();
+                            } else {
+                                for index in 0..crabby_core::SPECIFIC_RIGHTS.len() {
+                                    if prop_acl_special_rect(r, index).contains(pt) {
+                                        dlg.acl_toggle_special(index);
+                                    }
+                                }
+                            }
+                        } else if dlg.acl_editable() {
                             dlg.acl_principal_focused =
                                 prop_acl_principal_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS).contains(pt);
                             if prop_acl_add_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS).contains(pt) {
@@ -2997,7 +3279,7 @@ impl App {
                             {
                                 dlg.acl_toggle_protected();
                             } else {
-                                for i in 0..4 {
+                                for i in 0..5 {
                                     if prop_acl_action_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS, i)
                                         .contains(pt)
                                     {
@@ -3005,7 +3287,8 @@ impl App {
                                             0 => dlg.acl_cycle_kind(),
                                             1 => dlg.acl_cycle_rights(),
                                             2 => dlg.acl_cycle_inheritance(),
-                                            _ => dlg.acl_remove_selected(),
+                                            3 => dlg.acl_remove_selected(),
+                                            _ => dlg.acl_open_special(),
                                         }
                                     }
                                 }
@@ -3060,7 +3343,31 @@ impl App {
             return false;
         }
         match key {
+            // Esc backs out of the special-permissions panel first;
+            // a second Esc discards pending edits like everywhere.
+            Key::Escape
+                if self
+                    .properties
+                    .as_ref()
+                    .map(|d| d.tab == 1 && d.acl_special_open)
+                    .unwrap_or(false) =>
+            {
+                if let Some(dlg) = &mut self.properties {
+                    dlg.acl_close_special();
+                }
+            }
             Key::Escape => self.close_properties(),
+            Key::Enter
+                if self
+                    .properties
+                    .as_ref()
+                    .map(|d| d.tab == 1 && d.acl_special_open)
+                    .unwrap_or(false) =>
+            {
+                if let Some(dlg) = &mut self.properties {
+                    dlg.acl_close_special();
+                }
+            }
             Key::Enter => {
                 if self
                     .properties
@@ -3117,6 +3424,17 @@ impl App {
                             dlg.apply_mode_field_text();
                         }
                         1 if dlg.acl_editable() => match key {
+                            Key::Down if dlg.acl_special_open => dlg.acl_special_move(0, 1),
+                            Key::Up if dlg.acl_special_open => dlg.acl_special_move(0, -1),
+                            Key::Right if dlg.acl_special_open => dlg.acl_special_move(1, 0),
+                            Key::Left if dlg.acl_special_open => dlg.acl_special_move(-1, 0),
+                            Key::Space if dlg.acl_special_open => {
+                                let focus = dlg.acl_special_focus;
+                                dlg.acl_toggle_special(focus);
+                            }
+                            Key::Char('s' | 'S') if !dlg.acl_special_open => {
+                                dlg.acl_open_special();
+                            }
                             Key::Down => {
                                 if let Some(dacl) = &dlg.acl {
                                     dlg.acl_selected = (dlg.acl_selected + 1)
@@ -3266,6 +3584,8 @@ mod tests {
             acl_preview: false,
             acl_principal_field: TextField::new(ui::WidgetId(43), ""),
             acl_principal_focused: false,
+            acl_special_open: false,
+            acl_special_focus: 0,
             hash_state: HashState::Idle,
             hash_done_bytes: 0,
             sha256: String::new(),
@@ -3514,6 +3834,108 @@ mod tests {
         dlg.acl_remove_selected();
         assert_eq!(dlg.acl.as_ref().unwrap().entries.len(), 1);
         assert!(dlg.acl.as_ref().unwrap().entries[0].inherited());
+    }
+
+    #[test]
+    fn acl_special_panel_toggles_custom_mask() {
+        use crabby_core::ntfs_acl::{DELETE, FILE_READ_DATA, WRITE_DAC};
+        let mut dlg = dlg_with_acl();
+        // Open on Administrators (Full control): unchecking Change
+        // permissions yields a custom mask, pending until Apply.
+        dlg.acl_open_special();
+        assert!(dlg.acl_special_open);
+        let index = crabby_core::SPECIFIC_RIGHTS
+            .iter()
+            .position(|r| r.bit == WRITE_DAC)
+            .unwrap();
+        dlg.acl_toggle_special(index);
+        let entry = &dlg.acl.as_ref().unwrap().entries[dlg.acl_selected];
+        assert_eq!(
+            entry.rights,
+            crabby_core::ntfs_acl::FILE_ALL_ACCESS & !WRITE_DAC
+        );
+        assert_eq!(
+            crabby_core::RightsPreset::of(entry.rights),
+            crabby_core::RightsPreset::Custom
+        );
+        assert!(dlg.acl_dirty());
+        assert!(dlg.acl_error().is_none());
+        // Custom mask round-trips through SDDL unchanged.
+        let dacl = dlg.acl.as_ref().unwrap();
+        assert_eq!(
+            &crabby_core::Dacl::from_sddl(&dacl.to_sddl()).unwrap(),
+            dacl
+        );
+        // Keyboard focus moves in the 2x7 grid and clamps.
+        dlg.acl_special_focus = 0;
+        dlg.acl_special_move(0, 1);
+        assert_eq!(dlg.acl_special_focus, 1);
+        dlg.acl_special_move(1, 0);
+        assert_eq!(dlg.acl_special_focus, 8);
+        dlg.acl_special_move(1, 99);
+        assert_eq!(dlg.acl_special_focus, 13);
+        dlg.acl_special_move(-9, -99);
+        assert_eq!(dlg.acl_special_focus, 0);
+        // Generic stored mask materializes on first toggle.
+        dlg.acl = crabby_core::Dacl::from_sddl("D:(A;OICI;GR;;;BU)").ok();
+        dlg.acl_selected = 0;
+        let read = crabby_core::SPECIFIC_RIGHTS
+            .iter()
+            .position(|r| r.bit == FILE_READ_DATA)
+            .unwrap();
+        dlg.acl_toggle_special(read);
+        assert_eq!(
+            dlg.acl.as_ref().unwrap().entries[0].rights,
+            crabby_core::ntfs_acl::FILE_GENERIC_READ & !FILE_READ_DATA
+        );
+        // Inherited entry: panel opens but toggles are inert.
+        let mut dlg = dlg_with_acl();
+        dlg.acl_selected = 1;
+        dlg.acl_open_special();
+        assert!(dlg.acl_special_open);
+        let before = dlg.acl.clone();
+        dlg.acl_toggle_special(0);
+        assert_eq!(dlg.acl, before);
+        // Preview: never opens interactively, toggles inert.
+        dlg.acl_close_special();
+        dlg.acl_preview = true;
+        dlg.acl_selected = 0;
+        dlg.acl_open_special();
+        assert!(!dlg.acl_special_open);
+        dlg.acl_toggle_special(0);
+        assert_eq!(dlg.acl, before);
+        // Unchecking the last right is a validation error (Apply
+        // blocked), matching the existing zero-rights rule.
+        let mut dlg = dlg_with_acl();
+        dlg.acl = crabby_core::Dacl::from_sddl("D:(A;;0x00010000;;;BU)").ok();
+        dlg.acl_selected = 0;
+        let delete = crabby_core::SPECIFIC_RIGHTS
+            .iter()
+            .position(|r| r.bit == DELETE)
+            .unwrap();
+        dlg.acl_toggle_special(delete);
+        assert!(dlg.acl_error().is_some());
+    }
+
+    #[test]
+    fn acl_right_labels_file_vs_folder() {
+        use crabby_core::ntfs_acl::{FILE_EXECUTE, FILE_READ_DATA, WRITE_DAC};
+        assert_ne!(
+            acl_right_label(FILE_READ_DATA, true),
+            acl_right_label(FILE_READ_DATA, false)
+        );
+        assert_ne!(
+            acl_right_label(FILE_EXECUTE, true),
+            acl_right_label(FILE_EXECUTE, false)
+        );
+        assert_eq!(
+            acl_right_label(WRITE_DAC, true),
+            acl_right_label(WRITE_DAC, false)
+        );
+        for right in crabby_core::SPECIFIC_RIGHTS {
+            assert!(!acl_right_label(right.bit, true).is_empty());
+            assert!(!acl_right_label(right.bit, false).is_empty());
+        }
     }
 
     #[test]

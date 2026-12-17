@@ -127,8 +127,9 @@ pub use nearby::{
     PIN_MAX_ATTEMPTS, PIN_TTL_SECS, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 pub use ntfs_acl::{
-    acl_supported, apply_dacl, expand_generic, read_dacl, resolve_principal, write_set, AceEntry,
-    AceKind, AclError, AclIssue, AclResult, Dacl, IssueSeverity, RightsPreset, Sid,
+    acl_supported, apply_dacl, expand_generic, generic_mapping, read_dacl, resolve_principal,
+    toggle_specific_right, write_set, AceEntry, AceKind, AclError, AclIssue, AclResult, Dacl,
+    GenericMapping, IssueSeverity, RightsPreset, Sid, SpecificRight, SPECIFIC_RIGHTS,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
