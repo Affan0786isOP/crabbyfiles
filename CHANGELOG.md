@@ -7,6 +7,11 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### PDF Leap-1 finalization (2026-12-17)
+- Inline embedded-filespec resolution, cross-run
+  glyph-weighted search rectangles, en/fr/de/es chrome
+  i18n (`--locale`), manifest copy/limits finalized.
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
