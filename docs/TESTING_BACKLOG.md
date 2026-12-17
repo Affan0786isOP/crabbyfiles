@@ -468,3 +468,10 @@ app, the testing still owed before the app can be called done.
       release; no C/framework/webview regression
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
+
+## Device Manager bundle (2026-12-17)
+- [ ] Real Bluetooth adapter + driver-version sysfs proof on
+      hardware with hci devices (VM may expose none)
+- [ ] Screen-reader pass over accessibility_tree model
+      (Orca/UIA/VoiceOver); i18n beyond chrome labels
+- [ ] Enable/disable/uninstall on real Windows/macOS hardware
