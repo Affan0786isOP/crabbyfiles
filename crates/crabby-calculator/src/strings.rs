@@ -44,6 +44,11 @@ impl Lang {
     /// resolve; anything else is `None` so the caller can exit
     /// with an error instead of silently showing English.
     pub fn try_from_tag(tag: &str) -> Option<Lang> {
+        // Locale::parse("") defaults to English; an explicit
+        // empty/blank tag is unsupported, not English.
+        if tag.trim().is_empty() {
+            return None;
+        }
         let locale = Locale::parse(tag.trim());
         match locale.language.as_str() {
             "en" => Some(Lang::En),
