@@ -20,7 +20,12 @@
 //! (v2, v1 still readable) lives in `project` and persists
 //! text objects; PNG/BMP export still flattens, honestly
 //! labelled in the GUI.
-//! Honest limits: no IME composition, bold is synthetic,
+//! IME composition (preedit underlined in the entry,
+//! candidate popup where the backend supplies one, commit/
+//! cancel) is live in the text tool; honest limits: bold is
+//! synthetic, composition sits at the entry caret (no
+//! mid-text caret) in the single chosen face (no per-glyph
+//! fallback),
 //! brush/eraser paint beneath text objects and adjustments
 //! do not affect them, adjustments are destructive (undoable), PNG
 //! export uses the shared suite-ui encoder (filtered,
@@ -53,8 +58,9 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 pub use text_tool::{
     clamp_text_size, commit_entry, commit_entry_with_font, entry_from_object, make_text_object,
-    make_text_object_ui_font, measure_entry, rasterize_entry, TextEntry, TEXT_MAX_CHARS,
-    TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+    make_text_object_ui_font, measure_entry, rasterize_entry, CandidateList, CompositionState,
+    TextEntry, CANDIDATE_MAX_CHARS, CANDIDATE_MAX_ITEMS, TEXT_MAX_CHARS, TEXT_SIZE_MAX,
+    TEXT_SIZE_MIN,
 };
 
 /// Wall-clock Unix seconds for audit entries.

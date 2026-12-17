@@ -36,7 +36,14 @@ Ctrl+Enter commits a retained editable text object on the
 active layer, Esc cancels); click existing text to select
 it, drag to move, double-click (or Enter / Edit) to
 re-edit, Delete removes it, blanking it in the editor
-deletes it — all undoable. The font button opens a picker
+deletes it — all undoable. IME composition works in the
+entry: platform preedit (XIM / Wayland text-input-v3 /
+Windows IMM / macOS marked text) shows underlined at the
+caret with the converting clause highlighted and a
+candidate popup where the backend supplies one; the IME
+commit inserts, Esc cancels the composition only, and
+unconverted preedit is never saved into a text object.
+The font button opens a picker
 over the system family catalog (search, arrow keys, live
 preview rasterized in the chosen face, Use font to apply).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
@@ -50,8 +57,12 @@ tool shortcuts.
   `.crabbypaint` v2 with their glyph raster so projects
   display identically without the font; re-editing on a
   machine without the family falls back and says so).
-  Bold is synthetic, there is no IME composition, and
-  colour-bitmap families are omitted from the font picker
+  Bold is synthetic, IME composition sits at the entry
+  caret in the single chosen face (no mid-text caret, no
+  per-glyph fallback — pick a family covering the script
+  being composed; the path/hex/font-search fields take
+  committed text only), and colour-bitmap families are
+  omitted from the font picker
   (they rasterize empty). Brush/eraser paint beneath text
   objects and adjustments do not affect them; merge-down
   and apply-mask bake text into pixels, as does PNG/BMP

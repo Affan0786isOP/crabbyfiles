@@ -65,7 +65,11 @@ nothing here claims real-Windows/Mac proof.
   drag-move, double-click re-edit (old glyphs hidden while
   editing), Delete, undo/redo, merge-down/apply-mask bake
   to pixels, export flattening, `.crabbypaint` v2
-  persistence (v1 still readable). No IME composition;
+  persistence (v1 still readable). IME composition in the
+  text entry (platform preedit underlined at the caret,
+  converting clause highlighted, candidate popup where the
+  backend supplies one, commit/cancel, preedit never
+  persisted; no mid-text caret or per-glyph fallback);
   brush/adjustments do not affect text objects.
 - Archive: traditional ZipCrypto decryption (stored/deflate)
   with password APIs in the app; strong / RAR encryption
@@ -335,13 +339,12 @@ nothing here claims real-Windows/Mac proof.
 5. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
-6. Paint: IME composition.
-7. Screenshot thin spots (2026-12-16 counts): Notes 12,
+6. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 10 after this round; gallery 964 PNGs,
+   coverage as those apps deepen. (Archive 25, Paint 21,
+   Explorer properties 10 after this round; gallery 967 PNGs,
    index recounted.)
-8. Real-hardware verification debt across all apps: Windows
+7. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
     CI (Linux/Windows/macOS/Nix) is the current ceiling.
