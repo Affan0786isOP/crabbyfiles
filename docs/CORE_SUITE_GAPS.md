@@ -1709,7 +1709,11 @@ nothing here claims real-Windows/Mac proof.
    screenshot-verified on the Linux VM, never run on
    Windows).
 5. Task Manager: real-Windows proof of the NT process
-   sampler and the round-4 Windows network/disk I/O
+   sampler, the Windows Startup-folder backend (landed
+   whole-app run: user/common Startup folders, user-only
+   toggle via `Disabled` subfolder; Run keys and
+   `StartupApproved` not read, `.lnk` targets unresolved)
+   and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers
    unit-tested with synthetic buffers), and real-Mac proof
