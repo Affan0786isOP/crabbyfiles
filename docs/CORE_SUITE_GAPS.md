@@ -1624,9 +1624,9 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1366 PNGs after chief
+6. Screenshot coverage: gallery 1369 PNGs after chief
    integration round 12 (2026-12-17),
-   index counts recounted against disk, all 1366 PNGs
+   index counts recounted against disk, all 1369 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
    duplicate). Per-app counts: Notes 57, Clock 48,
