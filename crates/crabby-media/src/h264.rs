@@ -1173,7 +1173,7 @@ pub fn parse_annex_b_access_units(data: &[u8]) -> DecodeResult<Vec<AccessUnitInf
     let mut ppss: Vec<Pps> = Vec::new();
     let mut units: Vec<AccessUnitInfo> = Vec::new();
     let mut current: Option<AccessUnitInfo> = None;
-    let mut flush = |current: &mut Option<AccessUnitInfo>, units: &mut Vec<AccessUnitInfo>| {
+    let flush = |current: &mut Option<AccessUnitInfo>, units: &mut Vec<AccessUnitInfo>| {
         if let Some(au) = current.take() {
             if !au.slices.is_empty() {
                 units.push(au);
