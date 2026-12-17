@@ -2706,6 +2706,16 @@ shows clearly-labeled demo jobs; 'Run demo backup' performs a
 real incremental backup of sample files in your temp folder, so
 the copy/verify/restore-plan paths are exercised for real
 without touching your documents.
+
+Keyboard: Tab/Shift+Tab move through every control with a
+visible focus ring, arrows move within the theme, job list
+and conflict-policy groups (selection follows focus),
+Alt+B/V/R/H/P/N activate Back up/Verify/Restore/Health/
+Previous/Next, Enter or Space activates the focused control,
+Up/Down/PageUp/PageDown/Home/End page the job list, H opens
+Health and Esc closes dialogs. Controls publish names/roles
+to the AT-SPI bridge on Unix (CRABBY_A11Y_DISABLE=1 opts out);
+not yet verified with a real screen reader.
 ";
 
 fn crc32(data: &[u8]) -> u32 {
