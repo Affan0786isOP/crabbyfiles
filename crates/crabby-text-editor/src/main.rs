@@ -28,6 +28,14 @@
 //!   CRABBY_EDIT_FIND=1       demo: find/replace, case+word on (QA)
 //!   CRABBY_EDIT_SNIPPET=1    demo: expanded snippet tab-stops (QA)
 //!   CRABBY_EDIT_OPEN=1       demo: open-file path card (QA)
+//!   CRABBY_EDIT_LSP=1        demo: sample LSP diagnostics (QA)
+//!
+//! Language server (opt-in, nothing spawned by default):
+//!   CRABBY_EDIT_LSP_CMD="rust-analyzer"   server command + args
+//!   (split on whitespace, no shell quoting). Diagnostics show as
+//!   squiggles + a Problems panel; Ctrl+Space completion,
+//!   Ctrl+K Ctrl+I hover, F12 go to definition. See lsp.rs for
+//!   the exact protocol subset; no server is bundled.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -37,12 +45,16 @@ use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
+use crabby_text_editor::lsp::{
+    offset_to_position, path_for_uri, position_to_offset, uri_for_path, LspClient, LspEvent,
+};
 use crabby_text_editor::session::{
     default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
 };
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
-    compute_folds, highlight, Document, Editor, Language, MinimapKind, TokenKind,
+    compute_folds, highlight, Document, Editor, Language, LspCompletionItem, LspDiagnostic,
+    LspPosition, LspRange, LspSeverity, MinimapKind, TokenKind,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -202,6 +214,17 @@ struct App {
     external_warned: HashMap<PathBuf, (SystemTime, u64)>,
     last_session_save: Instant,
     last_external_check: Instant,
+    /// Opt-in language server (CRABBY_EDIT_LSP_CMD); None = off.
+    lsp: Option<LspClient>,
+    /// Display name of the running server (or the demo label).
+    lsp_label: Option<String>,
+    /// Diagnostics for the active document (from the server, or
+    /// the labelled sample set in the LSP demo scene).
+    lsp_diags: Vec<LspDiagnostic>,
+    /// Hover card text (Ctrl+K Ctrl+I), Esc dismisses.
+    lsp_hover: Option<String>,
+    /// Completion popup: items + selected index (Ctrl+Space).
+    lsp_completion: Option<(Vec<LspCompletionItem>, usize)>,
 }
 
 impl App {
@@ -239,6 +262,11 @@ impl App {
             external_warned: HashMap::new(),
             last_session_save: Instant::now(),
             last_external_check: Instant::now(),
+            lsp: None,
+            lsp_label: None,
+            lsp_diags: Vec::new(),
+            lsp_hover: None,
+            lsp_completion: None,
         }
     }
 
@@ -601,6 +629,11 @@ impl App {
                         self.stamp_file(&path);
                         self.note_recent(path.clone());
                         self.external_warned.remove(&path);
+                        if let Some(client) = &mut self.lsp {
+                            let uri = uri_for_path(&path);
+                            let text = self.editor.doc().text.clone();
+                            let _ = client.did_save(&uri, Some(&text));
+                        }
                         self.status = if lossy > 0 {
                             format!(
                                 "Saved {} ({lossy} characters not representable in {}, written as ?)",
@@ -696,7 +729,10 @@ impl App {
         self.pending_close = None;
         if let Some(path) = self.editor.tabs[idx].path.clone() {
             let entries = self.editor.tabs[idx].folds.collapsed_entries();
-            self.remember_folds(path, entries);
+            self.remember_folds(path.clone(), entries);
+            if let Some(client) = &mut self.lsp {
+                let _ = client.did_close(&uri_for_path(&path));
+            }
         }
         self.editor.close_tab(idx);
         self.status = "Tab closed".into();
@@ -845,6 +881,232 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------- LSP
+impl App {
+    fn lsp_active_uri(&self) -> Option<String> {
+        self.editor.doc().path.as_ref().map(|p| uri_for_path(p))
+    }
+
+    /// Start the opt-in server from CRABBY_EDIT_LSP_CMD. Failure is
+    /// reported in the status bar; the editor keeps working.
+    fn lsp_start(&mut self) {
+        let Ok(cmd) = std::env::var("CRABBY_EDIT_LSP_CMD") else {
+            return;
+        };
+        let mut parts = cmd.split_whitespace().map(str::to_string);
+        let Some(program) = parts.next() else {
+            return;
+        };
+        let args: Vec<String> = parts.collect();
+        match LspClient::spawn(&program, &args) {
+            Ok(mut client) => {
+                let root = std::env::current_dir().ok().map(|d| uri_for_path(&d));
+                match client.initialize(root.as_deref(), Duration::from_secs(10)) {
+                    Ok(()) => {
+                        let name = client
+                            .server_name
+                            .clone()
+                            .unwrap_or_else(|| program.clone());
+                        self.status = format!(
+                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition"
+                        );
+                        self.lsp_label = Some(name);
+                        self.lsp = Some(client);
+                        self.lsp_sync_active();
+                    }
+                    Err(e) => {
+                        self.status = format!("LSP: {program} failed to initialize: {e}");
+                        client.shutdown(Duration::from_millis(500));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = format!("LSP: cannot start {program}: {e}");
+            }
+        }
+    }
+
+    /// didOpen/didChange for the active document (the client
+    /// dedupes unchanged text) and refresh the diagnostics cache.
+    fn lsp_sync_active(&mut self) {
+        let Some(uri) = self.lsp_active_uri() else {
+            if self.lsp.is_some() {
+                self.lsp_diags.clear();
+            }
+            return;
+        };
+        let (language, text) = {
+            let doc = self.editor.doc();
+            (doc.language(), doc.text.clone())
+        };
+        if let Some(client) = &mut self.lsp {
+            let _ = client.did_open(&uri, language, &text);
+            self.lsp_diags = client.diagnostics_for(&uri).to_vec();
+        }
+    }
+
+    /// Drain server notifications; true when the UI should redraw.
+    fn lsp_poll(&mut self) -> bool {
+        let Some(client) = &mut self.lsp else {
+            return false;
+        };
+        let events = client.poll();
+        if events.is_empty() {
+            return false;
+        }
+        for event in events {
+            match event {
+                LspEvent::Diagnostics { .. } => {}
+                LspEvent::Message { text, .. } => {
+                    self.status = format!("LSP: {text}");
+                }
+                LspEvent::Died { reason } => {
+                    self.status = format!("LSP disconnected: {reason}");
+                    self.lsp_label = None;
+                }
+            }
+        }
+        self.lsp_sync_active();
+        true
+    }
+
+    fn lsp_position(&self) -> Option<(String, LspPosition)> {
+        let uri = self.lsp_active_uri()?;
+        let doc = self.editor.doc();
+        Some((uri, offset_to_position(&doc.text, doc.cursor)))
+    }
+
+    fn lsp_no_server(&mut self) {
+        self.status =
+            "LSP off \u{2014} set CRABBY_EDIT_LSP_CMD to a server command (e.g. rust-analyzer)"
+                .into();
+    }
+
+    fn lsp_hover_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP hover needs a file-backed tab".into();
+            return;
+        };
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        match client.hover(&uri, pos, Duration::from_secs(3)) {
+            Ok(Some(hover)) => {
+                self.lsp_hover = Some(hover.text);
+                self.status = "Hover (Esc to dismiss)".into();
+            }
+            Ok(None) => self.status = "No hover information here".into(),
+            Err(e) => self.status = format!("LSP hover failed: {e}"),
+        }
+    }
+
+    fn lsp_complete_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP completion needs a file-backed tab".into();
+            return;
+        };
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        match client.completion(&uri, pos, Duration::from_secs(3)) {
+            Ok((items, incomplete)) if !items.is_empty() => {
+                self.status = format!(
+                    "{} completions{} \u{b7} Enter inserts \u{b7} Esc cancels",
+                    items.len(),
+                    if incomplete { " (incomplete list)" } else { "" }
+                );
+                self.lsp_completion = Some((items, 0));
+            }
+            Ok(_) => self.status = "No completions here".into(),
+            Err(e) => self.status = format!("LSP completion failed: {e}"),
+        }
+    }
+
+    /// Insert the selected completion, replacing the word prefix
+    /// immediately before the caret.
+    fn lsp_accept_completion(&mut self) {
+        let Some((items, selected)) = self.lsp_completion.take() else {
+            return;
+        };
+        let Some(item) = items.get(selected) else {
+            return;
+        };
+        let insert = item.insert_text.clone();
+        let doc = self.editor.doc_mut();
+        let mut start = doc.cursor;
+        while start > 0 {
+            let prev = doc.text[..start].chars().next_back().unwrap();
+            if prev.is_alphanumeric() || prev == '_' {
+                start -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        doc.anchor = start;
+        doc.insert(&insert);
+        doc.reseed_multi();
+        self.status = format!("Inserted {}", item.label);
+    }
+
+    fn lsp_definition_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP definition needs a file-backed tab".into();
+            return;
+        };
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        let locations = match client.definition(&uri, pos, Duration::from_secs(3)) {
+            Ok(locations) => locations,
+            Err(e) => {
+                self.status = format!("LSP definition failed: {e}");
+                return;
+            }
+        };
+        let Some(first) = locations.first() else {
+            self.status = "No definition found".into();
+            return;
+        };
+        let Some(path) = path_for_uri(&first.uri) else {
+            self.status = format!("Definition is not a local file: {}", first.uri);
+            return;
+        };
+        if self.lsp_active_uri().as_deref() != Some(first.uri.as_str()) {
+            match self.editor.open_path(path.clone()) {
+                Ok(_) => {
+                    self.stamp_file(&path);
+                    self.note_recent(path);
+                    self.apply_remembered_folds();
+                }
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+        }
+        let offset = {
+            let doc = self.editor.doc();
+            position_to_offset(&doc.text, first.range.start)
+        };
+        self.editor.doc_mut().move_to(offset, false);
+        self.reveal_caret();
+        self.status = format!(
+            "Definition: {} line {}{}",
+            self.editor.doc().title(),
+            first.range.start.line + 1,
+            if locations.len() > 1 {
+                format!(" (1 of {})", locations.len())
+            } else {
+                String::new()
+            }
+        );
+        self.lsp_sync_active();
+    }
+}
+
 fn expand_home(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
@@ -886,12 +1148,20 @@ fn minimap_w(w: f32) -> f32 {
         0.0
     }
 }
+/// Height of the LSP Problems panel (0 when no diagnostics).
+fn problems_h(app: &App) -> f32 {
+    if app.lsp_diags.is_empty() {
+        0.0
+    } else {
+        36.0 + app.lsp_diags.len().min(4) as f32 * 24.0
+    }
+}
 fn editor_rect(app: &App, w: f32, h: f32) -> Rect {
     Rect::new(
         0.0,
         tab_h() + tool_h(),
         (w - outline_w(app, w) - minimap_w(w)).max(0.0),
-        (h - tab_h() - tool_h() - status_h()).max(0.0),
+        (h - tab_h() - tool_h() - status_h() - problems_h(app)).max(0.0),
     )
 }
 fn outline_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
@@ -994,6 +1264,17 @@ fn path_layout(w: f32) -> (Rect, Rect) {
 // ---------------------------------------------------------------- colours
 fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
+}
+
+fn severity_color(severity: LspSeverity, dark: bool) -> Color {
+    match (severity, dark) {
+        (LspSeverity::Error, true) => hex(0xf14c4c),
+        (LspSeverity::Error, false) => hex(0xd10e0e),
+        (LspSeverity::Warning, true) => hex(0xe8b93e),
+        (LspSeverity::Warning, false) => hex(0xb58900),
+        (LspSeverity::Information, _) => hex(0x3794ff),
+        (LspSeverity::Hint, _) => hex(0x8a8a8a),
+    }
 }
 
 fn token_color(kind: TokenKind, dark: bool, theme: &Theme) -> Color {
@@ -1218,6 +1499,18 @@ fn draw(
         t.border,
     );
 
+    // LSP diagnostics as byte spans for squiggles / gutter dots.
+    let diag_spans: Vec<(usize, usize, LspSeverity)> = app
+        .lsp_diags
+        .iter()
+        .map(|d| {
+            (
+                position_to_offset(&doc.text, d.range.start),
+                position_to_offset(&doc.text, d.range.end),
+                d.severity,
+            )
+        })
+        .collect();
     p.push_clip(area);
     for row in 0..visible {
         let Some(&line_idx) = vis_lines.get(first_idx + row) else {
@@ -1377,6 +1670,40 @@ fn draw(
                     p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
                 }
             }
+        }
+        // LSP diagnostic squiggle + gutter dot (worst severity).
+        let mut worst: Option<LspSeverity> = None;
+        for &(ds, de, severity) in &diag_spans {
+            if de <= ls || ds >= le {
+                continue;
+            }
+            worst = Some(match worst {
+                None => severity,
+                Some(w) => w.min(severity),
+            });
+            let a = doc.line_col(ds.max(ls)).1;
+            let b = doc.line_col(de.min(le)).1;
+            let x = x0 + visual_col(line, a) as f32 * char_w;
+            let width = ((visual_col(line, b) - visual_col(line, a)) as f32 * char_w).max(char_w);
+            let color = severity_color(severity, app.dark);
+            let base_y = baseline + 3.5;
+            let mut sx = x;
+            let mut up = true;
+            while sx < x + width {
+                let nx = (sx + 4.0).min(x + width);
+                let y1 = if up { base_y } else { base_y - 2.5 };
+                let y2 = if up { base_y - 2.5 } else { base_y };
+                p.line(Point::new(sx, y1), Point::new(nx, y2), 1.4, color);
+                sx = nx;
+                up = !up;
+            }
+        }
+        if let Some(severity) = worst {
+            p.circle(
+                Point::new(19.0, baseline - 4.0),
+                3.2,
+                severity_color(severity, app.dark),
+            );
         }
         // Folded-block placeholder chip.
         if let Some(hidden) = doc.folds.placeholder(&folds, line_idx) {
@@ -1841,6 +2168,195 @@ fn draw(
         );
     }
 
+    // ---- LSP Problems panel
+    if !app.lsp_diags.is_empty() {
+        let panel = Rect::new(0.0, h - status_h() - problems_h(app), w, problems_h(app));
+        p.fill_rect(panel, t.surface);
+        p.fill_rect(Rect::new(0.0, panel.y(), w, 1.0), t.border);
+        let errors = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Error)
+            .count();
+        let warnings = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Warning)
+            .count();
+        ui_text.draw(
+            &mut p,
+            &format!(
+                "PROBLEMS  {}  \u{b7}  {errors} errors  \u{b7}  {warnings} warnings{}",
+                app.lsp_diags.len(),
+                app.lsp_label
+                    .as_ref()
+                    .map(|label| format!("  \u{b7}  {label}"))
+                    .unwrap_or_default()
+            ),
+            14.0,
+            panel.y() + 21.0,
+            12.0,
+            t.text_muted,
+        );
+        for (i, diag) in app.lsp_diags.iter().take(4).enumerate() {
+            let y = panel.y() + 36.0 + i as f32 * 24.0;
+            let color = severity_color(diag.severity, app.dark);
+            p.circle(Point::new(20.0, y + 8.0), 4.0, color);
+            ui_text.draw(&mut p, diag.severity.label(), 32.0, y + 12.0, 12.0, color);
+            let where_label = format!(
+                "{}:{}:{}",
+                doc.title(),
+                diag.range.start.line + 1,
+                diag.range.start.character + 1
+            );
+            let ww = ui_text.width(&where_label, 11.5);
+            let source = diag
+                .source
+                .as_ref()
+                .map(|src| {
+                    format!(
+                        " [{src}{}]",
+                        diag.code
+                            .as_ref()
+                            .map(|c| format!(" {c}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
+            let message = ui_text.fit(
+                &format!("{}{source}", diag.message.replace('\n', " ")),
+                12.5,
+                (w - 130.0 - ww).max(80.0),
+            );
+            ui_text.draw(&mut p, &message, 104.0, y + 12.0, 12.5, t.text);
+            ui_text.draw(
+                &mut p,
+                &where_label,
+                w - ww - 14.0,
+                y + 12.0,
+                11.5,
+                t.text_faint,
+            );
+        }
+        if app.lsp_diags.len() > 4 {
+            let more = format!("+{} more", app.lsp_diags.len() - 4);
+            let mw = ui_text.width(&more, 11.5);
+            ui_text.draw(
+                &mut p,
+                &more,
+                w - mw - 14.0,
+                panel.y() + 21.0,
+                11.5,
+                t.text_faint,
+            );
+        }
+    }
+
+    // ---- LSP hover card
+    if let Some(hover) = &app.lsp_hover {
+        let lines: Vec<&str> = hover.lines().take(8).collect();
+        let cw = 580.0f32.min(w - 24.0);
+        let card = Rect::new(
+            (w - cw) / 2.0,
+            tab_h() + tool_h() + 14.0,
+            cw,
+            34.0 + lines.len().max(1) as f32 * 19.0,
+        );
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        ui_text.draw(
+            &mut p,
+            "HOVER  \u{b7}  Esc to dismiss",
+            card.x() + 14.0,
+            card.y() + 20.0,
+            11.0,
+            t.text_muted,
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let shown = mono.fit(line, 12.5, cw - 28.0);
+            mono.draw(
+                &mut p,
+                &shown,
+                card.x() + 14.0,
+                card.y() + 42.0 + i as f32 * 19.0,
+                12.5,
+                t.text,
+            );
+        }
+    }
+
+    // ---- LSP completion popup (anchored under the caret)
+    if let Some((items, selected)) = &app.lsp_completion {
+        let shown = items.len().min(8);
+        let start = selected
+            .saturating_sub(shown.saturating_sub(1))
+            .min(items.len() - shown);
+        let cw = 440.0f32.min(w - 24.0);
+        let caret_row = vis_lines
+            .iter()
+            .position(|&l| l == cur_line)
+            .map(|idx| idx.saturating_sub(first_idx))
+            .unwrap_or(0);
+        let line_text = doc.line_text(cur_line);
+        let caret_x = gutter_w + 14.0 + visual_col(line_text, cur_col) as f32 * char_w;
+        let popup = Rect::new(
+            caret_x.min((w - cw - 12.0).max(12.0)),
+            (area.y() + 6.0 + (caret_row + 1) as f32 * lh)
+                .min(h - status_h() - shown as f32 * 26.0 - 16.0),
+            cw,
+            shown as f32 * 26.0 + 8.0,
+        );
+        p.shadow(
+            popup,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(popup, 10.0, t.dialog_surface());
+        p.border(popup, 10.0, 1.0, t.border);
+        for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
+            let idx = start + vi;
+            let row = Rect::new(
+                popup.x() + 5.0,
+                popup.y() + 4.0 + vi as f32 * 26.0,
+                cw - 10.0,
+                24.0,
+            );
+            if idx == *selected {
+                p.rounded_rect(row, 6.0, t.surface_selected);
+            }
+            let label = ui_text.fit(&item.label, 12.5, cw * 0.55);
+            ui_text.draw(
+                &mut p,
+                &label,
+                row.x() + 9.0,
+                row.center().y + 4.5,
+                12.5,
+                t.text,
+            );
+            if let Some(detail) = &item.detail {
+                let detail = ui_text.fit(detail, 11.5, cw * 0.38);
+                let dw = ui_text.width(&detail, 11.5);
+                ui_text.draw(
+                    &mut p,
+                    &detail,
+                    row.right() - dw - 9.0,
+                    row.center().y + 4.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
+        }
+    }
+
     // ---- status bar
     let sy = h - status_h();
     suite::panel_gradient(
@@ -1876,8 +2392,23 @@ fn draw(
         12.0,
         Color::rgb(0xc9, 0xd6, 0xe6),
     );
+    let lsp_seg = if app.lsp_label.is_some() || !app.lsp_diags.is_empty() {
+        let errors = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Error)
+            .count();
+        let warnings = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Warning)
+            .count();
+        format!("LSP {errors}E {warnings}W   ·   ")
+    } else {
+        String::new()
+    };
     let right = format!(
-        "{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
+        "{lsp_seg}{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
         doc.language().name(),
         doc.encoding.label(),
         doc.line_ending.label(),
@@ -2040,6 +2571,8 @@ recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ct
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
+LSP (opt-in): CRABBY_EDIT_LSP_CMD=\"rust-analyzer\" enables diagnostics,
+Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition.
 Outline + minimap: click to jump/scroll."
         );
         return;
@@ -2170,6 +2703,62 @@ Outline + minimap: click to jump/scroll."
         app.run_action(Action::Open);
         app.path_text = "~/notes.md".into();
     }
+    if demo && std::env::var_os("CRABBY_EDIT_LSP").is_some() {
+        // Screenshot QA: Problems panel + squiggles + hover card
+        // with clearly-labelled sample diagnostics (no server).
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let diag =
+            |line: u32, start: u32, end: u32, severity, code: &str, message: &str| LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line,
+                        character: start,
+                    },
+                    end: LspPosition {
+                        line,
+                        character: end,
+                    },
+                },
+                severity,
+                code: Some(code.into()),
+                source: Some("sample".into()),
+                message: message.into(),
+            };
+        app.lsp_diags = vec![
+            diag(
+                12,
+                19,
+                33,
+                LspSeverity::Error,
+                "E0308",
+                "mismatched types: expected String, found Result",
+            ),
+            diag(
+                19,
+                11,
+                15,
+                LspSeverity::Warning,
+                "dead_code",
+                "function `find` is never used",
+            ),
+            diag(
+                5,
+                11,
+                23,
+                LspSeverity::Information,
+                "hint",
+                "consider deriving Debug for CrabbyEditor",
+            ),
+        ];
+        app.lsp_label = Some("sample diagnostics (demo, no server)".into());
+        app.lsp_hover = Some(
+            "pub fn open(&mut self, path: PathBuf) -> Result<usize, String>\n\nOpen a file in a new tab and return its index.".into(),
+        );
+        app.status =
+            "LSP demo \u{b7} sample diagnostics \u{b7} Ctrl+Space completion \u{b7} F12 definition"
+                .into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
             let path = PathBuf::from(arg);
@@ -2182,6 +2771,9 @@ Outline + minimap: click to jump/scroll."
                 Err(e) => app.status = e,
             }
         }
+    }
+    if !demo {
+        app.lsp_start();
     }
     let ui_text = Text::ui();
     let mono = Text::mono();
@@ -2226,6 +2818,9 @@ Outline + minimap: click to jump/scroll."
         if app.last_external_check.elapsed() > Duration::from_secs(2)
             && app.check_external_changes()
         {
+            dirty = true;
+        }
+        if app.lsp_poll() {
             dirty = true;
         }
         if app.session_path.is_some() && app.last_session_save.elapsed() > Duration::from_secs(10) {
@@ -2363,6 +2958,9 @@ Outline + minimap: click to jump/scroll."
             _ => {}
         }
         if dirty {
+            if app.lsp.is_some() {
+                app.lsp_sync_active();
+            }
             ensure_visible(&mut app, w as f32, h as f32, &mono);
             let doc = app.editor.doc();
             window.set_title(&format!(
@@ -2386,6 +2984,13 @@ Outline + minimap: click to jump/scroll."
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+    lsp_shutdown(&mut app);
+}
+
+fn lsp_shutdown(app: &mut App) {
+    if let Some(mut client) = app.lsp.take() {
+        client.shutdown(Duration::from_secs(2));
     }
 }
 
@@ -2591,6 +3196,10 @@ fn handle_key(
     // (VS Code style). Anything unrecognised cancels the chord.
     if app.pending_chord {
         app.pending_chord = false;
+        if matches!(key, Key::Char('i') | Key::Char('I')) {
+            app.lsp_hover_at_caret();
+            return false;
+        }
         let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
         let folds = compute_folds(app.editor.doc());
         let doc = app.editor.doc_mut();
@@ -2634,6 +3243,32 @@ fn handle_key(
             _ => app.status = "Chord cancelled".into(),
         }
         return false;
+    }
+    // LSP completion popup captures navigation keys.
+    if app.lsp_completion.is_some() && app.focus == Focus::Editor {
+        match key {
+            Key::Down | Key::Up => {
+                if let Some((items, selected)) = &mut app.lsp_completion {
+                    let n = items.len();
+                    *selected = if key == Key::Down {
+                        (*selected + 1) % n
+                    } else {
+                        (*selected + n - 1) % n
+                    };
+                }
+                return false;
+            }
+            Key::Enter | Key::Tab => {
+                app.lsp_accept_completion();
+                return false;
+            }
+            Key::Escape => {
+                app.lsp_completion = None;
+                app.status = "Completion cancelled".into();
+                return false;
+            }
+            _ => app.lsp_completion = None,
+        }
     }
     // Field editing for find/replace/path.
     if app.focus != Focus::Editor && !primary {
@@ -2714,6 +3349,7 @@ fn handle_key(
                     return true;
                 }
             }
+            Key::Space | Key::Char(' ') => app.lsp_complete_at_caret(),
             Key::Char('f') => app.run_action(Action::Find),
             Key::Char('g') => app.run_action(Action::Goto),
             Key::Char('h') => app.run_action(Action::Replace),
@@ -2868,7 +3504,9 @@ fn handle_key(
         Key::Tab if !m.shift && try_expand_snippet(app) => {}
         Key::Tab => app.editor.doc_mut().indent(m.shift),
         Key::Escape => {
-            if app.editor.doc().multi.is_multi() {
+            if app.lsp_hover.take().is_some() {
+                app.status = "Hover dismissed".into();
+            } else if app.editor.doc().multi.is_multi() {
                 app.editor.doc_mut().collapse_multi();
                 app.status = "Single cursor".into();
             } else if app.snippet.is_some() {
@@ -2905,6 +3543,7 @@ fn handle_key(
         Key::End => app.editor.doc_mut().move_end(m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),
         Key::PageDown => app.editor.doc_mut().move_vertical(24, m.shift),
+        Key::F(12) => app.lsp_definition_at_caret(),
         Key::F(3) => {
             if app.find_open {
                 app.do_find(!m.shift);
