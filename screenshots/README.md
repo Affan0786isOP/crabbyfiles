@@ -1468,7 +1468,7 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ## apps/pdf
 
-Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh pdf`. `pdf-objstm-{light,dark,glass}.png` is the object-stream/xref-stream sample (`CRABBY_PDF_SAMPLE=objstm CRABBY_PDF_DEMO=1`). `pdf-encrypted-{light,dark,glass}.png` is the owner-restricted encrypted sample decrypted in memory (`CRABBY_PDF_SAMPLE=encrypted`).
+Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh pdf`. `pdf-objstm-{light,dark,glass}.png` is the object-stream/xref-stream sample (`CRABBY_PDF_SAMPLE=objstm CRABBY_PDF_DEMO=1`). `pdf-encrypted-{light,dark,glass}.png` is the owner-restricted encrypted sample decrypted in memory (`CRABBY_PDF_SAMPLE=encrypted`). `pdf-password-{light,dark,glass}.png` and `pdf-password-error-{light,dark,glass}.png` are the masked modal password prompt for the locked sample and its wrong-password retry state (`CRABBY_PDF_DIALOG=password` / `password-error`; dummy masked value, not a credential).
 
 ### depth-pdf-dark.png
 <img src="apps/pdf/depth-pdf-dark.png" width="720" alt="depth-pdf-dark.png">
@@ -1523,6 +1523,24 @@ Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate w
 
 ### pdf-objstm-light.png
 <img src="apps/pdf/pdf-objstm-light.png" width="720" alt="pdf-objstm-light.png">
+
+### pdf-password-dark.png
+<img src="apps/pdf/pdf-password-dark.png" width="720" alt="pdf-password-dark.png">
+
+### pdf-password-error-dark.png
+<img src="apps/pdf/pdf-password-error-dark.png" width="720" alt="pdf-password-error-dark.png">
+
+### pdf-password-error-glass.png
+<img src="apps/pdf/pdf-password-error-glass.png" width="720" alt="pdf-password-error-glass.png">
+
+### pdf-password-error-light.png
+<img src="apps/pdf/pdf-password-error-light.png" width="720" alt="pdf-password-error-light.png">
+
+### pdf-password-glass.png
+<img src="apps/pdf/pdf-password-glass.png" width="720" alt="pdf-password-glass.png">
+
+### pdf-password-light.png
+<img src="apps/pdf/pdf-password-light.png" width="720" alt="pdf-password-light.png">
 
 ### pdf-search-dark.png
 <img src="apps/pdf/pdf-search-dark.png" width="720" alt="pdf-search-dark.png">

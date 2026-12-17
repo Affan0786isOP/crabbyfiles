@@ -34,6 +34,10 @@
 //!   foundation's audited dalek, SHA-256 via RustCrypto),
 //!   self-signed certificate, byte-range verification
 //! - [`recent`] — recent files with last-read page
+//! - [`password_prompt`] — modal password-prompt state machine
+//!   for encrypted PDFs (masked input, wrong-password retry
+//!   with attempt count, cancel; password used once, scrubbed,
+//!   never retained/logged/persisted)
 //! - [`print`] — print settings + page-range parsing + full
 //!   job planning (odd/even, reverse, collation, booklet
 //!   imposition, N-up; spooler is a later platform slice)
@@ -52,6 +56,7 @@ pub mod extract;
 pub mod forms;
 pub mod json;
 pub mod outline_nav;
+pub mod password_prompt;
 pub mod print;
 pub mod recent;
 pub mod sample;
@@ -74,6 +79,7 @@ pub use outline_nav::{
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,
     OutlineRow,
 };
+pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
 pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::OutlineItem;
