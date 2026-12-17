@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Docs (Task Manager screenshot states, issue #11, 2026-12-17)
+- **Task Manager**: sort-memory, force-kill-confirm (armed
+  only, never signals) and no-selection guard states added
+  in Light/Dark/Glass via `CRABBY_TM_RENDER_STATE`
+  (`task-manager-{sort-memory,force-kill-confirm,no-selection}-*`);
+  render-state selection refactored into tested
+  `apply_render_state`. Task Manager 21 to 30 shots, gallery
+  1090 to 1099 on this branch. Live VM process data, so
+  re-renders differ.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
