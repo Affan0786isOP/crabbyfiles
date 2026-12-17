@@ -7,27 +7,6 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
-### Notes Leap-1 finalization (2026-12-17)
-- **Notes**: folder sync transport wired (manifest +
-  hash-verified content-addressed blobs, three-way merge,
-  conflict copies, tombstone deletes, sync-state sidecar;
-  GUI Library panel + `--sync-folder`), import picker
-  (any folder path in Library panel, `--import-dir`;
-  empty keeps `crabby-notes-import/` default), En/Fr/De/Es
-  chrome i18n (`--locale`), `apps/notes/app.toml` finalized
-  (long description, keywords, honest limits), new
-  sync/locale-fr screenshot trios, stale exact-duplicate
-  depth/overnight4 trios removed, import/library/scale
-  trios recaptured. Limits: no network sync protocol, sync
-  folder not encrypted by the app, screen-reader proof owed.
-### Media Leap-1 finalization (2026-12-17)
-- **Media**: PCE channel_configuration 0 wired into ADTS +
-  MP4/M4A format reporting and mono/stereo synthesis
-  (`scan_program_config`, layout label); En/Fr/De/Es chrome
-  i18n (`--locale`) + locale-fr trio; manifest codec list /
-  long description / honest limits finalized; README truth
-  for AAC/H.264. CCE and SILK remain named gaps.
-
 ### Archive Leap 1 bundle (2026-12-17)
 - **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
   `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model
@@ -45,6 +24,33 @@ version (currently 0.2.0, pre-release; packaging prep on
   (`--locale`); AVIF/HEIC explicit open is a named refusal;
   `apps/viewer/app.toml` finalized (associations, honest
   limits, hand-written long description in crate README).
+### Security persistence + quarantine hardening (2026-12-17)
+- **Atomic private writes**: vault and durable state
+  (privacy/policy/quarantine/audit) now stage through a unique
+  `create_new` temp file, `0600` at creation on unix, fsync,
+  rename, parent-directory fsync. A symlink planted at the old
+  predictable temp name is never followed. All four state files
+  are staged before any is renamed, so a staging failure
+  changes nothing (rename phase is still sequential; no
+  multi-file transaction is claimed).
+- **Bounded, strict state loads**: per-file caps (privacy/policy
+  64 KiB, quarantine 4 MiB, audit 16 MiB); symlink/non-regular/
+  oversized/non-UTF8 state files and corrupt privacy files
+  (malformed, unknown toggle, bad value, locked-toggle flip)
+  are load errors — the app runs session-only and overwrites
+  nothing instead of silently resetting evidence.
+- **Quarantine trust boundaries**: guard judges paths lexically
+  normalized, canonicalized, and via canonical parent
+  (relative traversal, symlinks into system dirs, `/usr`
+  itself, case variants, `C:\Windows` all refused); symlink
+  and non-regular sources refused; stored names are unique
+  full-hash names reserved with `create_new`, never
+  overwriting an existing held file; restore/delete/verify
+  validate the stored path (quarantine-shaped name, inside the
+  known quarantine directory) so a tampered registry cannot
+  delete or restore arbitrary files; restore is no-clobber
+  including dangling-symlink destinations and refuses system
+  destinations. Registry parse caps entries/fields/ids.
 
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column
@@ -67,6 +73,7 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
+
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
