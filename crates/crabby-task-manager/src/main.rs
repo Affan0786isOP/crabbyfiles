@@ -19,6 +19,10 @@
 //! renders the Resource Monitor's honest no-counters (macOS),
 //! counters-unreadable-with-reason, and first-sample states
 //! instead of this machine's live counters.
+//! CRABBY_TM_RENDER_STATE=sort-memory|force-kill-confirm|no-selection
+//! renders the process table sorted by memory, the armed
+//! Force kill confirmation (arms only, never signals), and
+//! the no-selection guard prompt.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2003,24 +2007,15 @@ fn print_once() {
     );
 }
 
-fn render_png(app: &mut App, text: &Text, path: &str) {
-    // Build a short real history so graphs/CPU% are honest, not flat.
-    for _ in 0..14 {
-        std::thread::sleep(Duration::from_millis(80));
-        app.refresh();
-    }
-    if app.selected.is_none() {
-        if let Some(top) = app.visible().first() {
-            app.selected = Some(top.proc.pid);
-        }
-    }
-    // Screenshot coverage for the confirmation gate: arm (never
-    // execute) a suspend/priority action on the first eligible
-    // process so the armed button + prompt are what renders.
-    match std::env::var("CRABBY_TM_RENDER_STATE").as_deref() {
+/// Screenshot render states (CRABBY_TM_RENDER_STATE): drive the
+/// same fields/actions as the window. Confirmation states arm
+/// only and never signal or renice the selected process.
+/// Unknown/absent names are inert.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
         // Honest no-counters / first-sample Resource Monitor states,
         // for screenshot QA on a machine whose counters do work.
-        Ok("io-unsupported") => {
+        Some("io-unsupported") => {
             app.tab = TabChoice::Resource;
             app.res_snap = ResourceSnapshot {
                 net_source: CounterSource::UnsupportedPlatform,
@@ -2030,7 +2025,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.resources = ResourceTracker::new();
             app.resources.update(&app.res_snap, 1.0);
         }
-        Ok("io-unreadable") => {
+        Some("io-unreadable") => {
             app.tab = TabChoice::Resource;
             app.res_snap = ResourceSnapshot {
                 net_source: CounterSource::Unreadable,
@@ -2038,7 +2033,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 net_reason: Some("GetIfTable2 failed: Windows error 8".into()),
                 disk_reason: Some(
                     "PhysicalDrive1: open failed: Windows error 5 \
-                     (partial disk total not shown)"
+                 (partial disk total not shown)"
                         .into(),
                 ),
                 ..Default::default()
@@ -2046,13 +2041,13 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.resources = ResourceTracker::new();
             app.resources.update(&app.res_snap, 1.0);
         }
-        Ok("io-sampling") => {
+        Some("io-sampling") => {
             app.tab = TabChoice::Resource;
             app.res_snap = sample_resources();
             app.resources = ResourceTracker::new();
             app.resources.update(&app.res_snap, 1.0);
         }
-        Ok(state @ ("suspend-confirm" | "priority-confirm")) => {
+        Some(state @ ("suspend-confirm" | "priority-confirm")) => {
             let eligible = app
                 .visible()
                 .iter()
@@ -2068,8 +2063,55 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 }
             }
         }
+        Some("sort-memory") => {
+            app.tab = TabChoice::Processes;
+            app.sort = SortKey::Memory;
+            app.descending = true;
+            sort_rows(&mut app.rows, app.sort, app.descending);
+            app.scroll = 0;
+            if let Some(top) = app.visible().first() {
+                let pid = top.proc.pid;
+                app.select(pid);
+            }
+        }
+        Some("force-kill-confirm") => {
+            // Arm only: request_kill's first call never signals.
+            let eligible = app
+                .visible()
+                .iter()
+                .map(|r| (r.proc.pid, r.proc.ppid))
+                .find(|(pid, ppid)| *pid > 1 && *ppid > 0 && *pid != std::process::id())
+                .map(|(pid, _)| pid);
+            if let Some(pid) = eligible {
+                app.tab = TabChoice::Processes;
+                app.select(pid);
+                app.request_kill(KillSignal::Kill);
+            }
+        }
+        Some("no-selection") => {
+            // Guard prompt: an action with nothing selected
+            // asks for a selection instead of acting.
+            app.tab = TabChoice::Processes;
+            app.selected = None;
+            app.confirm = None;
+            app.request_kill(KillSignal::Term);
+        }
         _ => {}
     }
+}
+
+fn render_png(app: &mut App, text: &Text, path: &str) {
+    // Build a short real history so graphs/CPU% are honest, not flat.
+    for _ in 0..14 {
+        std::thread::sleep(Duration::from_millis(80));
+        app.refresh();
+    }
+    if app.selected.is_none() {
+        if let Some(top) = app.visible().first() {
+            app.selected = Some(top.proc.pid);
+        }
+    }
+    apply_render_state(app, std::env::var("CRABBY_TM_RENDER_STATE").ok().as_deref());
     let (w, h) = (1180u32, 760u32);
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
@@ -2210,5 +2252,77 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_app(n: u32) -> App {
+        let mut app = App::new(theme_from(ThemeChoice::Light), TabChoice::Processes);
+        // Replace live rows with deterministic synthetic ones:
+        // rss grows with pid, so memory sort must reverse them.
+        app.rows = (0..n)
+            .map(|i| ProcRow {
+                proc: ProcInfo {
+                    pid: 1000 + i,
+                    ppid: 1,
+                    name: format!("proc{i}"),
+                    rss_kb: (i as u64 + 1) * 1024,
+                    state: 'S',
+                    threads: 1,
+                    ..Default::default()
+                },
+                cpu_pct: 0.0,
+            })
+            .collect();
+        app.selected = None;
+        app.scroll = 0;
+        app.query.clear();
+        app.confirm = None;
+        app
+    }
+
+    #[test]
+    fn render_states_drive_real_fields() {
+        let mut app = synthetic_app(60);
+        apply_render_state(&mut app, Some("sort-memory"));
+        assert_eq!(app.sort, SortKey::Memory);
+        assert!(app.descending);
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected, Some(1059));
+        assert!(app
+            .rows
+            .windows(2)
+            .all(|w| w[0].proc.rss_kb >= w[1].proc.rss_kb));
+
+        apply_render_state(&mut app, Some("force-kill-confirm"));
+        // Armed only: confirmation pending, nothing signalled.
+        assert!(matches!(
+            app.confirm,
+            Some((_, ConfirmAction::Kill(KillSignal::Kill)))
+        ));
+        assert!(
+            app.status.contains("Click again to confirm"),
+            "{}",
+            app.status
+        );
+
+        let mut app = synthetic_app(60);
+        app.selected = Some(1000);
+        apply_render_state(&mut app, Some("no-selection"));
+        assert_eq!(app.selected, None);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, "Select a process first");
+
+        // Unknown/absent states are inert.
+        let mut app = synthetic_app(5);
+        apply_render_state(&mut app, Some("nope"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.sort, SortKey::Cpu);
+        assert_eq!(app.selected, None);
+        assert_eq!(app.scroll, 0);
+        assert!(app.confirm.is_none());
     }
 }
