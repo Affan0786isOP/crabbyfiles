@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Text Editor keyboard + AT-SPI accessibility, issue #9)
+- **Text Editor**: adopts `SuiteA11y` — tabs, toolbar,
+  find/replace, path/go-to fields (modal-contained), outline
+  symbols, minimap and status bar register name/role/state;
+  F6 chrome-focus mode (plain Tab still indents/expands
+  snippets), Tab/arrows traverse, Enter/Space activates,
+  AT-SPI tree published on Unix with Action/Focus/
+  EditableText/Selection routing. Light/Dark/Glass
+  a11y-focus screenshots added (gallery 1090 to 1093).
+  Honest limits: no real Orca verification; document text
+  is not yet a screen-reader text object (editor surface
+  named with file + caret only).
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
