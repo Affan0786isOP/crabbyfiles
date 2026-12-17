@@ -1089,6 +1089,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                expires_at: None,
                 rollout_percent: None,
                 entries,
             },
@@ -1659,6 +1660,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                expires_at: None,
                 rollout_percent: None,
                 entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
             },
@@ -1699,6 +1701,7 @@ mod tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
         };
