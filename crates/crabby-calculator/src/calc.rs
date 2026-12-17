@@ -193,7 +193,9 @@ impl Calculator {
         matches!(
             self.expr.chars().last(),
             Some(c) if c.is_ascii_digit() || c == '.' || c == ')' || c == '!' || c == '%'
-        ) || ["pi", "tau"].iter().any(|k| self.expr.ends_with(k))
+        ) || ["pi", "tau", "phi", "egamma"]
+            .iter()
+            .any(|k| self.expr.ends_with(k))
             || (self.expr.ends_with('e')
                 && !self.expr.ends_with("exp")
                 && self
@@ -474,9 +476,12 @@ impl Calculator {
         }
         // Whole-token removal for function names and ` mod `.
         for name in [
-            "asin(", "acos(", "atan(", "sinh(", "cosh(", "tanh(", "sqrt(", "cbrt(", "log2(",
-            "sin(", "cos(", "tan(", "log(", "abs(", "exp(", "ln(", "nthroot(", "atan2(", "logb(",
-            "hypot(", "min(", "max(", "gcd(", "lcm(", "ncr(", "npr(", "pow(", "pi", "tau",
+            "asec(", "acsc(", "acot(", "sech(", "csch(", "coth(", "log10(", "exp2(", "expm1(",
+            "log1p(", "asin(", "acos(", "atan(", "sinh(", "cosh(", "tanh(", "sqrt(", "cbrt(",
+            "log2(", "sec(", "csc(", "cot(", "deg(", "rad(", "sin(", "cos(", "tan(", "log(",
+            "abs(", "exp(", "ln(", "nthroot(", "atan2(", "logb(", "hypot(", "clamp(", "median(",
+            "product(", "mean(", "sum(", "avg(", "min(", "max(", "gcd(", "lcm(", "ncr(", "npr(",
+            "pow(", "egamma", "phi", "pi", "tau",
         ] {
             if self.expr.ends_with(name) {
                 self.expr.truncate(self.expr.len() - name.len());
@@ -806,6 +811,24 @@ mod tests {
         c.press(Key::Comma);
         type_str(&mut c, "2=");
         assert_eq!(c.display(), "11");
+    }
+
+    #[test]
+    fn new_function_tokens_edit_whole() {
+        let mut c = Calculator::new();
+        type_str(&mut c, "clamp(15,0,10)=");
+        assert_eq!(c.display(), "10");
+        c.press(Key::Clear);
+        type_str(&mut c, "sec(");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "");
+        type_str(&mut c, "egamma");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "");
+        // phi/egamma count as operands for postfix keys.
+        type_str(&mut c, "phi");
+        c.press(Key::Factorial);
+        assert_eq!(c.expression(), "phi!");
     }
 
     #[test]
