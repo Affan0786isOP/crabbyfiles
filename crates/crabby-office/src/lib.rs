@@ -29,16 +29,25 @@
 //! `.pptx` or `.odp`; saving still uses the Crabby own
 //! formats.
 //!
+//! [`agent`] is the deny-by-default typed action facade over
+//! the three models (read-only until the host grants write;
+//! no file/network action; audited). [`i18n`] is the chrome
+//! message catalog (en/es/de/fr, English fallback).
+//!
 //! Honest limits live in `GAPS.md` in this crate.
 
+pub mod agent;
 pub mod export;
+pub mod i18n;
 pub mod import;
 pub mod sheet;
 pub mod slides;
 pub mod ui;
 pub mod writer;
 
+pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
 pub use export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
+pub use i18n::Locale;
 pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
 pub use sheet::{CellAddr, CellValue, Sheet, SheetClipboard};
 pub use slides::{Deck, Shape, ShapeKind, Slide};

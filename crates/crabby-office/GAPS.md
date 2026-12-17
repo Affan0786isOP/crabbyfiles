@@ -214,6 +214,30 @@ external dependencies, no telemetry):
   and speaker notes intact); it has not been opened in real
   Impress/PowerPoint.
 
+- **Accessibility**: every control registers semantic hits
+  (human label, role, selected state, group) over the same
+  registry the pointer uses; Tab/Shift+Tab move keyboard
+  focus with a visible ring and status-line naming,
+  Enter/Space activate the focused control, Ctrl+Tab cycles
+  Writer/Sheets/Slides, high-contrast/reduced-transparency
+  palettes resolve through `SuiteA11y`, and the semantics
+  tree publishes to the AT-SPI bridge snapshot with
+  activate/focus/set-text/select commands routed through the
+  same activation paths. No real screen reader has verified
+  this yet.
+- **Agent facade** (`src/agent.rs`): typed actions over the
+  three models (summaries, find, cell read/write, append
+  paragraph/slide, replace-all, notes), deny-by-default
+  read-only until the host grants write, bounded text, every
+  attempt audited in-memory, and deliberately no file,
+  network or shell action.
+- **i18n** (`src/i18n.rs`): chrome message catalog in
+  English/Spanish/German/French with English fallback
+  (`CRABBY_OFFICE_LOCALE`, else `LANG`); wired strings are
+  the app subtitles, demo/new status and presenter status.
+  Most ribbon/status text is still English-only, and document
+  content is never translated.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the
@@ -269,8 +293,8 @@ What does **not** exist — no compatibility is claimed:
   Excel functions and cross-sheet ODS formulas keep their
   cached values) are approximated or reported. Imported
   worksheets all appear on the bottom sheet tabs and are
-  editable; Save writes the active sheet only (the status line
-  says so), Export writes all of them as `.xlsx` and `.ods`.
+  editable; Save writes all of them as `.crabworkbook`,
+  Export writes all of them as `.xlsx` and `.ods`.
 - Writer editing is append-oriented in the window: typing goes
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
@@ -278,10 +302,12 @@ What does **not** exist — no compatibility is claimed:
   no true pagination engine (page count/thumbnails are computed
   from laid-out block heights, but pages do not break the text
   flow), no print/PDF export, no track changes or comments.
-  Find is wired; replace-all exists in the model but has no
-  GUI yet.
-- Sheets has no cross-sheet formulas and Save writes the
-  active sheet only (Export writes the whole workbook); no
+  Find and Replace are wired (Ctrl+F / Ctrl+H, two-field
+  replace-all prompt with match count, one undo step).
+- Sheets has no cross-sheet formulas; Save writes the whole
+  workbook (`.crabworkbook` for multi-tab, `.crabsheet` for a
+  single sheet, both reopen in-app) and Export writes
+  .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
   no pivot tables, conditional formatting, data validation,
@@ -296,11 +322,16 @@ What does **not** exist — no compatibility is claimed:
   no series extrapolation), and there is no drag selection or
   column resize in the window; Delete clears the selected
   cell.
-- Slides has no transitions/animations, no presenter view,
-  no image shapes, no rotation (shapes are axis-aligned), no
+- Slides has no transitions/animations, no image shapes, no
+  rotation (shapes are axis-aligned), no
   freeform paths, no drag move/resize, and text editing appends
   to the selected shape rather than offering an in-place caret.
   Speaker notes are click-to-edit (append/backspace).
+  Presenter view exists (F5 / Present / From start: slide
+  fills the content area, arrows/Enter/click advance,
+  Previous/Next/Exit bar, Esc exits, notes never drawn on
+  the audience surface; it is in-window, not a second-screen
+  presenter console).
 - No collaboration, cloud sync, macros, or plug-ins.
 - Verification is VM/CI only: unit tests plus headless
   screenshot renders. Nothing here has been run on real
