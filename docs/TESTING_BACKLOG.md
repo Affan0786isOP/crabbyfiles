@@ -237,6 +237,12 @@ app, the testing still owed before the app can be called done.
       version opens, edits, re-saves without data loss
 - [ ] Large-canvas performance; selection transforms (drag-handle
       scaling, free-angle rotation, skew) visual QA
+- [x] Whole-app run (remy/paint-whole): skew H/V pixel+mask+text,
+      canvas resize anchors, layer rename, settings v2 round-trip
+      + v1 upgrade, recent files, unsaved-changes guard, bounded
+      open read, atomic no-clobber export, layer-op undo history,
+      agent verbs, i18n labels — unit tests + Light/Dark/Glass
+      screenshot trios at end gate (paint-skew/image/i18n-es)
 
 ### Text Editor (Remy)
 
