@@ -98,6 +98,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   (`viewer-{color,recents}-{light,dark,glass}.png`, 1675 to
   1681). Limits: no AVIF/HEIC decode, no LUT ICC conversion,
   no real-Windows/Mac colour proof.
+### Task Manager whole-app run (2026-12-17)
+- **Task Manager**: Windows Startup-folder backend (user
+  entries toggle via a `Disabled` subfolder, common entries
+  read-only; Run keys/`StartupApproved` not read, `.lnk`
+  targets unresolved, never run on real Windows); agent
+  suspend/resume + priority set/step as separate default-off
+  grants with ancestor refusal and full audit; CSV/JSON
+  snapshot export (GUI + `--export-csv/--export-json`, never
+  overwrites, unavailable I/O is null/empty never 0);
+  sort/tab persistence; process Details panel; en/fr/de/es
+  tab/action labels from the POSIX locale. Gallery +9 PNGs
+  (details/locale-fr/startup-windows trios), processes-tab
+  shots recaptured for the new Details/Export buttons.
 
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator

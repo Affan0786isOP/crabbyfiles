@@ -64,15 +64,15 @@ pub use resource::{
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    PriorityChange, ProcessSummary, StartupSummary, SystemSummary,
+    PriorityChange, PriorityStep, ProcessSummary, StartupSummary, SystemSummary,
 };
 
 pub use startup::{
     autostart_dirs_from_env, filter_startup, launch_agent_dirs_from_env, parse_desktop_entry,
     parse_launch_agent, parse_plist_dict, plist_get, scan_launch_agents_in, scan_startup,
-    scan_startup_in, set_desktop_key, set_plist_disabled, set_startup_enabled, ParsedDesktop,
-    ParsedLaunchAgent, PlistValue, StartupEntry, StartupKind, StartupScan, StartupSource,
-    StartupStatus,
+    scan_startup_in, scan_windows_startup_dirs, set_desktop_key, set_plist_disabled,
+    set_startup_enabled, windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent,
+    PlistValue, StartupEntry, StartupKind, StartupScan, StartupSource, StartupStatus,
 };
 
 /// Windows priority class (platform layer). Re-exported so the UI
@@ -952,6 +952,36 @@ impl SortKey {
             SortKey::CpuTime => "CPU time",
         }
     }
+    /// Stable machine-readable name, as persisted in the
+    /// preferences file (`sort=<name>`); see [`SortKey::parse`].
+    pub fn name(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "cpu",
+            SortKey::Memory => "memory",
+            SortKey::Name => "name",
+            SortKey::Pid => "pid",
+            SortKey::Threads => "threads",
+            SortKey::CpuTime => "cpu_time",
+        }
+    }
+    /// Lenient inverse of [`SortKey::name`]: case-insensitive,
+    /// surrounding whitespace and `-`/space separators are
+    /// tolerated, and a few obvious aliases (`mem`, `rss`,
+    /// `cpu_pct`, ...) are accepted so a hand-edited
+    /// preferences file still loads. Unknown names are `None`,
+    /// never a guessed key.
+    pub fn parse(s: &str) -> Option<Self> {
+        let norm = s.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match norm.as_str() {
+            "cpu" | "cpu_pct" | "cpu_percent" | "cpu%" => Some(Self::Cpu),
+            "memory" | "mem" | "rss" | "rss_kb" => Some(Self::Memory),
+            "name" => Some(Self::Name),
+            "pid" => Some(Self::Pid),
+            "threads" | "thread" => Some(Self::Threads),
+            "cpu_time" | "cputime" | "time" => Some(Self::CpuTime),
+            _ => None,
+        }
+    }
 }
 
 /// Sort in place; `descending` is the natural direction for numeric
@@ -1712,8 +1742,19 @@ impl TabChoice {
             Self::Startup => "Startup",
         }
     }
+    /// Stable machine-readable name, as persisted in the
+    /// preferences file (`tab=<name>`); [`TabChoice::parse`]
+    /// is its lenient inverse.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Processes => "processes",
+            Self::Performance => "performance",
+            Self::Resource => "resource",
+            Self::Startup => "startup",
+        }
+    }
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "processes" | "process" => Some(Self::Processes),
             "performance" | "perf" => Some(Self::Performance),
             "resource" | "resources" | "monitor" => Some(Self::Resource),
@@ -1737,6 +1778,8 @@ pub struct Args {
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    pub export_csv: Option<String>,
+    pub export_json: Option<String>,
     pub tab: TabChoice,
 }
 
@@ -1746,6 +1789,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--export-csv" => {
+                a.export_csv = Some(it.next().ok_or("--export-csv needs a path")?);
+            }
+            "--export-json" => {
+                a.export_json = Some(it.next().ok_or("--export-json needs a path")?);
+            }
             "--tab" => {
                 let v = it
                     .next()
@@ -1810,6 +1859,18 @@ pub struct TreePrefs {
     /// Only names in `collapsed_names` with a count above
     /// zero are stored; a present name resets to zero.
     pub collapsed_unseen: std::collections::BTreeMap<String, u32>,
+    /// Persisted process-table sort key, when the user has
+    /// chosen one. `None` (including every preferences file
+    /// written before this field existed) means "no stored
+    /// choice": the caller keeps its own default, and the
+    /// serializer writes no `sort=` line at all.
+    pub sort: Option<SortKey>,
+    /// Persisted sort direction; `None` likewise means no
+    /// stored choice and no `descending=` line.
+    pub descending: Option<bool>,
+    /// Persisted tab to open on; `None` likewise means no
+    /// stored choice and no `tab=` line.
+    pub tab: Option<TabChoice>,
 }
 
 /// Launches a collapsed name may be absent before it is
@@ -1836,6 +1897,24 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
         };
         match (key.trim(), value.trim()) {
             ("tree_mode", v) => prefs.tree_mode = matches!(v, "true" | "1" | "yes" | "on"),
+            // An unrecognised sort/tab value is ignored (the
+            // field stays `None`, or keeps an earlier valid
+            // line's value), never guessed.
+            ("sort", v) => {
+                if let Some(k) = SortKey::parse(v) {
+                    prefs.sort = Some(k);
+                }
+            }
+            ("descending", v) => match v.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.descending = Some(true),
+                "false" | "0" | "no" | "off" => prefs.descending = Some(false),
+                _ => {}
+            },
+            ("tab", v) => {
+                if let Some(t) = TabChoice::parse(v) {
+                    prefs.tab = Some(t);
+                }
+            }
             ("collapsed", name)
                 if !name.is_empty()
                     && name.chars().count() <= 128
@@ -1912,6 +1991,22 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
     } else {
         "tree_mode=false\n"
     });
+    // Written only when set, so preferences that never chose
+    // a sort/direction/tab serialize byte-identically to
+    // files from before these fields existed.
+    if let Some(sort) = prefs.sort {
+        out.push_str(&format!("sort={}\n", sort.name()));
+    }
+    if let Some(descending) = prefs.descending {
+        out.push_str(if descending {
+            "descending=true\n"
+        } else {
+            "descending=false\n"
+        });
+    }
+    if let Some(tab) = prefs.tab {
+        out.push_str(&format!("tab={}\n", tab.name()));
+    }
     for name in &prefs.collapsed_names {
         // Names come from the process table; a newline in one
         // would corrupt the line format, so skip such names
@@ -1975,6 +2070,401 @@ pub fn save_tree_prefs(path: &std::path::Path, prefs: &TreePrefs) -> Result<(), 
     }
     std::fs::write(path, serialize_tree_prefs(prefs))
         .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+// ---------- snapshot export (CSV / JSON) ----------
+
+/// One exported process row's fields, in order. Shared by the
+/// CSV header and the JSON process objects so the two formats
+/// cannot drift apart. Every field is read straight from
+/// [`ProcRow`]/[`ProcInfo`]; nothing is synthesised.
+const EXPORT_FIELDS: [&str; 12] = [
+    "pid",
+    "ppid",
+    "name",
+    "user",
+    "state",
+    "cpu_pct",
+    "rss_kb",
+    "threads",
+    "cpu_time_secs",
+    "cmdline",
+    "io_read_bytes",
+    "io_write_bytes",
+];
+
+/// State as exported: the single-letter code, with a control
+/// character (e.g. the `'\0'` of a default-constructed
+/// `ProcInfo`) reported as `?` — unknown, as the Windows
+/// sampler already reports it — instead of a raw NUL byte.
+fn export_state(state: char) -> String {
+    if state.is_control() {
+        "?".to_string()
+    } else {
+        state.to_string()
+    }
+}
+
+/// RFC 4180 quoting: a field containing a comma, quote or
+/// line break is wrapped in double quotes with inner quotes
+/// doubled. Leading/trailing whitespace is quoted too, so a
+/// name like `" lead"` survives parsers that trim unquoted
+/// fields.
+fn csv_field(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r'])
+        || field.starts_with(char::is_whitespace)
+        || field.ends_with(char::is_whitespace)
+    {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+/// JSON string escaping: quote, backslash and control
+/// characters (short escapes where JSON defines them,
+/// `\u00XX` otherwise). Non-ASCII text passes through as
+/// UTF-8, which is valid JSON.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A JSON number with two decimals, or `null` for a
+/// non-finite value (NaN/infinity have no JSON spelling and
+/// must not be written out as if they did).
+fn json_number(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.2}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn json_opt_u64(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "null".into())
+}
+
+fn json_opt_number(v: Option<f32>) -> String {
+    v.map(|n| json_number(n as f64))
+        .unwrap_or_else(|| "null".into())
+}
+
+/// Export process rows as CSV: a header line naming
+/// [`EXPORT_FIELDS`], then one line per row, `\n`-terminated.
+/// `cpu_pct` and `cpu_time_secs` carry two decimals (100%
+/// is one busy core; see [`ProcRow`]). Unavailable I/O
+/// counters (`None`, e.g. another user's process) are empty
+/// fields, never zeroes, and a non-finite `cpu_pct` is empty
+/// likewise.
+pub fn export_csv(rows: &[ProcRow]) -> String {
+    let mut out = EXPORT_FIELDS.join(",");
+    out.push('\n');
+    for row in rows {
+        let p = &row.proc;
+        let cpu_pct = if row.cpu_pct.is_finite() {
+            format!("{:.2}", row.cpu_pct)
+        } else {
+            String::new()
+        };
+        let fields = [
+            p.pid.to_string(),
+            p.ppid.to_string(),
+            p.name.clone(),
+            p.user.clone(),
+            export_state(p.state),
+            cpu_pct,
+            p.rss_kb.to_string(),
+            p.threads.to_string(),
+            format!("{:.2}", p.cpu_time_secs()),
+            p.cmdline.clone(),
+            p.io_read_bytes.map(|n| n.to_string()).unwrap_or_default(),
+            p.io_write_bytes.map(|n| n.to_string()).unwrap_or_default(),
+        ];
+        out.push_str(
+            &fields
+                .iter()
+                .map(|f| csv_field(f))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+/// Export process rows plus the system snapshot they came
+/// from as pretty-printed JSON: a `system` object (sampler
+/// provenance and any sampler error, uptime, load average,
+/// memory, aggregate CPU ticks and core count, pressure
+/// stall averages, and the exported process count) and a
+/// `processes` array whose objects carry the same fields as
+/// [`export_csv`]. Unavailable values are `null`, never
+/// zeroes or invented numbers. There is deliberately no
+/// timestamp: this function has no clock, so it does not
+/// pretend to know when the snapshot was taken.
+pub fn export_json(rows: &[ProcRow], snap: &SystemSnapshot) -> String {
+    let mem = &snap.mem;
+    let sampler_error = snap
+        .sampler_error
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".into());
+    let mut out = String::new();
+    out.push_str("{\n  \"system\": {\n");
+    out.push_str(&format!(
+        "    \"sampler\": {},\n",
+        json_escape(snap.sampler.label())
+    ));
+    out.push_str(&format!("    \"sampler_error\": {sampler_error},\n"));
+    out.push_str(&format!("    \"uptime_secs\": {},\n", snap.uptime_secs));
+    out.push_str(&format!(
+        "    \"load_average\": [{}, {}, {}],\n",
+        json_number(snap.load.0 as f64),
+        json_number(snap.load.1 as f64),
+        json_number(snap.load.2 as f64)
+    ));
+    out.push_str(&format!(
+        "    \"memory\": {{\"total_kb\": {}, \"avail_kb\": {}, \"free_kb\": {}, \
+         \"cached_kb\": {}, \"used_kb\": {}, \"swap_total_kb\": {}, \
+         \"swap_free_kb\": {}, \"swap_used_kb\": {}}},\n",
+        mem.total_kb,
+        mem.avail_kb,
+        mem.free_kb,
+        mem.cached_kb,
+        mem.used_kb(),
+        mem.swap_total_kb,
+        mem.swap_free_kb,
+        mem.swap_used_kb()
+    ));
+    out.push_str(&format!(
+        "    \"cpu\": {{\"total_ticks\": {}, \"idle_ticks\": {}, \"core_count\": {}}},\n",
+        snap.cpu.total,
+        snap.cpu.idle,
+        snap.cores.len()
+    ));
+    out.push_str(&format!(
+        "    \"pressure_some_avg10\": {{\"cpu\": {}, \"memory\": {}, \"io\": {}}},\n",
+        json_opt_number(snap.pressure.cpu_some_avg10),
+        json_opt_number(snap.pressure.memory_some_avg10),
+        json_opt_number(snap.pressure.io_some_avg10)
+    ));
+    out.push_str(&format!("    \"process_count\": {}\n", rows.len()));
+    out.push_str("  },\n");
+    if rows.is_empty() {
+        out.push_str("  \"processes\": []\n}\n");
+        return out;
+    }
+    out.push_str("  \"processes\": [\n");
+    for (i, row) in rows.iter().enumerate() {
+        let p = &row.proc;
+        out.push_str(&format!(
+            "    {{\"pid\": {}, \"ppid\": {}, \"name\": {}, \"user\": {}, \
+             \"state\": {}, \"cpu_pct\": {}, \"rss_kb\": {}, \"threads\": {}, \
+             \"cpu_time_secs\": {}, \"cmdline\": {}, \"io_read_bytes\": {}, \
+             \"io_write_bytes\": {}}}{}\n",
+            p.pid,
+            p.ppid,
+            json_escape(&p.name),
+            json_escape(&p.user),
+            json_escape(&export_state(p.state)),
+            json_number(row.cpu_pct as f64),
+            p.rss_kb,
+            p.threads,
+            json_number(p.cpu_time_secs()),
+            json_escape(&p.cmdline),
+            json_opt_u64(p.io_read_bytes),
+            json_opt_u64(p.io_write_bytes),
+            if i + 1 == rows.len() { "" } else { "," }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+// ---------- localisation ----------
+
+/// UI languages with translations in [`tr`]. Anything else
+/// falls back to English rather than showing untranslated
+/// keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Locale {
+    #[default]
+    En,
+    Fr,
+    De,
+    Es,
+}
+
+impl Locale {
+    /// ISO 639-1 code (`"en"`, `"fr"`, `"de"`, `"es"`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::Fr => "fr",
+            Locale::De => "de",
+            Locale::Es => "es",
+        }
+    }
+}
+
+/// Map one POSIX locale name to a supported [`Locale`]:
+/// `fr_CA.UTF-8`, `de_DE@euro`, `es-ES` and bare `fr` all
+/// work (encoding and modifier are stripped, `-` is accepted
+/// for `_`), and `C`/`POSIX` are English. `None` for a
+/// language with no translations here.
+fn parse_locale_name(name: &str) -> Option<Locale> {
+    let name = name.trim();
+    let name = name.split(['.', '@']).next().unwrap_or("");
+    let lang = name
+        .split(['_', '-'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match lang.as_str() {
+        "en" | "c" | "posix" => Some(Locale::En),
+        "fr" => Some(Locale::Fr),
+        "de" => Some(Locale::De),
+        "es" => Some(Locale::Es),
+        _ => None,
+    }
+}
+
+/// Pick a [`Locale`] from the environment, following POSIX /
+/// gettext precedence. `get` reads one variable by name
+/// (pass `|k| std::env::var(k).ok()` in the binary; tests
+/// pass a map).
+///
+/// 1. `LC_ALL`, when set and non-empty, decides outright —
+///    an unsupported language there means English, and the
+///    variables below are not consulted, as POSIX requires.
+/// 2. Otherwise `LANGUAGE`, a colon-separated preference
+///    list (`fr_CA:fr:de`): the first entry with
+///    translations wins, unsupported entries are skipped,
+///    and if none match the variables below still apply.
+/// 3. Otherwise `LC_MESSAGES`, then `LANG`, each deciding
+///    outright like `LC_ALL`.
+///
+/// Empty or whitespace-only values count as unset. With
+/// nothing set (or only `C`/`POSIX`), the result is English.
+pub fn locale_from_env(get: impl Fn(&str) -> Option<String>) -> Locale {
+    let set = |key: &str| get(key).filter(|v| !v.trim().is_empty());
+    if let Some(v) = set("LC_ALL") {
+        return parse_locale_name(&v).unwrap_or(Locale::En);
+    }
+    if let Some(v) = set("LANGUAGE") {
+        for entry in v.split(':') {
+            if let Some(locale) = parse_locale_name(entry) {
+                return locale;
+            }
+        }
+    }
+    if let Some(v) = set("LC_MESSAGES") {
+        return parse_locale_name(&v).unwrap_or(Locale::En);
+    }
+    if let Some(v) = set("LANG") {
+        return parse_locale_name(&v).unwrap_or(Locale::En);
+    }
+    Locale::En
+}
+
+/// Translate a UI string key. Known keys: `processes`,
+/// `performance`, `resource`, `startup`, `search`,
+/// `end_task`, `force_kill`, `suspend`, `resume`,
+/// `priority`, `tree`, `details`, `export`, `name`, `pid`,
+/// `cpu`, `memory`, `threads`, `cpu_time`, `user`, `state`.
+/// Every known key has a real translation in every
+/// [`Locale`]. An unknown key returns `"?"`: the return type
+/// is `&'static str`, so the caller's key cannot be echoed
+/// back, and a visible `?` is more honest than a guessed
+/// string. (Callers should only pass the keys above.)
+pub fn tr(locale: Locale, key: &str) -> &'static str {
+    // (key, en, fr, de, es)
+    const TABLE: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "processes",
+            "Processes",
+            "Processus",
+            "Prozesse",
+            "Procesos",
+        ),
+        (
+            "performance",
+            "Performance",
+            "Performances",
+            "Leistung",
+            "Rendimiento",
+        ),
+        (
+            "resource",
+            "Resource Monitor",
+            "Moniteur de ressources",
+            "Ressourcenmonitor",
+            "Monitor de recursos",
+        ),
+        ("startup", "Startup", "Démarrage", "Autostart", "Inicio"),
+        ("search", "Search", "Rechercher", "Suchen", "Buscar"),
+        (
+            "end_task",
+            "End task",
+            "Terminer la tâche",
+            "Task beenden",
+            "Finalizar tarea",
+        ),
+        (
+            "force_kill",
+            "Force kill",
+            "Forcer la fermeture",
+            "Beenden erzwingen",
+            "Forzar finalización",
+        ),
+        ("suspend", "Suspend", "Suspendre", "Anhalten", "Suspender"),
+        ("resume", "Resume", "Reprendre", "Fortsetzen", "Reanudar"),
+        ("priority", "Priority", "Priorité", "Priorität", "Prioridad"),
+        ("tree", "Tree", "Arborescence", "Baumansicht", "Árbol"),
+        ("details", "Details", "Détails", "Details", "Detalles"),
+        ("export", "Export", "Exporter", "Exportieren", "Exportar"),
+        ("name", "Name", "Nom", "Name", "Nombre"),
+        ("pid", "PID", "PID", "PID", "PID"),
+        ("cpu", "CPU", "Processeur", "CPU", "CPU"),
+        ("memory", "Memory", "Mémoire", "Speicher", "Memoria"),
+        ("threads", "Threads", "Threads", "Threads", "Subprocesos"),
+        (
+            "cpu_time",
+            "CPU time",
+            "Temps processeur",
+            "CPU-Zeit",
+            "Tiempo de CPU",
+        ),
+        ("user", "User", "Utilisateur", "Benutzer", "Usuario"),
+        ("state", "State", "État", "Status", "Estado"),
+    ];
+    for (k, en, fr, de, es) in TABLE {
+        if *k == key {
+            return match locale {
+                Locale::En => en,
+                Locale::Fr => fr,
+                Locale::De => de,
+                Locale::Es => es,
+            };
+        }
+    }
+    "?"
 }
 
 pub const HELP: &str = "\
@@ -2263,6 +2753,289 @@ mod tests {
     }
 
     #[test]
+    fn export_csv_quoting_and_unavailable_io() {
+        let mut r = row(42, "a,\"b\"\nc", 12.5, 2048);
+        r.proc.ppid = 1;
+        r.proc.user = " lead".into();
+        r.proc.state = 'R';
+        r.proc.threads = 3;
+        r.proc.ticks = 250; // 2.50 s at CLK_TCK
+        r.proc.cmdline = "run --flag=x,y \"quoted\"".into();
+        r.proc.io_read_bytes = Some(4096);
+        // io_write_bytes stays None: empty field, never 0.
+        let csv = export_csv(&[r]);
+        assert_eq!(
+            csv,
+            "pid,ppid,name,user,state,cpu_pct,rss_kb,threads,cpu_time_secs,\
+             cmdline,io_read_bytes,io_write_bytes\n\
+             42,1,\"a,\"\"b\"\"\nc\",\" lead\",R,12.50,2048,3,2.50,\
+             \"run --flag=x,y \"\"quoted\"\"\",4096,\n"
+        );
+        // Empty input is just the header; a default state
+        // (NUL) exports as unknown, and a non-finite CPU% as
+        // an empty field rather than "NaN".
+        assert_eq!(
+            export_csv(&[]),
+            "pid,ppid,name,user,state,cpu_pct,rss_kb,threads,cpu_time_secs,\
+             cmdline,io_read_bytes,io_write_bytes\n"
+        );
+        let nan = export_csv(&[row(7, "x", f32::NAN, 0)]);
+        assert!(nan.lines().nth(1).unwrap().contains(",?,,0,"), "{nan}");
+    }
+
+    #[test]
+    fn export_json_escaping_nulls_and_system_block() {
+        let mut r = row(42, "a\"b\\c\nd\te\u{1}é", 12.5, 2048);
+        r.proc.ppid = 1;
+        r.proc.user = "roshan".into();
+        r.proc.state = 'S';
+        r.proc.threads = 3;
+        r.proc.ticks = 250;
+        r.proc.cmdline = "run \"x\"".into();
+        r.proc.io_write_bytes = Some(8192);
+        // io_read_bytes stays None: null, never 0.
+        let snap = SystemSnapshot {
+            cpu: CpuTimes {
+                total: 1000,
+                idle: 800,
+            },
+            cores: vec![CpuTimes::default(), CpuTimes::default()],
+            mem: MemInfo {
+                total_kb: 8000,
+                avail_kb: 6000,
+                swap_total_kb: 2000,
+                swap_free_kb: 1500,
+                ..Default::default()
+            },
+            load: (1.5, 0.25, 0.0),
+            pressure: Pressure {
+                cpu_some_avg10: Some(3.25),
+                ..Default::default()
+            },
+            uptime_secs: 3600,
+            sampler: SamplerKind::LinuxProc,
+            sampler_error: Some("boom \"x\"".into()),
+            ..Default::default()
+        };
+        let json = export_json(&[r], &snap);
+        assert!(json.starts_with("{\n  \"system\": {\n"), "{json}");
+        assert!(json.ends_with("  ]\n}\n"), "{json}");
+        assert!(
+            json.contains("\"sampler\": \"Linux /proc sampler\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"sampler_error\": \"boom \\\"x\\\"\""),
+            "{json}"
+        );
+        assert!(json.contains("\"uptime_secs\": 3600"), "{json}");
+        assert!(
+            json.contains("\"load_average\": [1.50, 0.25, 0.00]"),
+            "{json}"
+        );
+        assert!(json.contains("\"used_kb\": 2000"), "{json}");
+        assert!(json.contains("\"swap_used_kb\": 500"), "{json}");
+        assert!(json.contains("\"core_count\": 2"), "{json}");
+        assert!(
+            json.contains(
+                "\"pressure_some_avg10\": {\"cpu\": 3.25, \"memory\": null, \"io\": null}"
+            ),
+            "{json}"
+        );
+        assert!(json.contains("\"process_count\": 1"), "{json}");
+        assert!(
+            json.contains("\"name\": \"a\\\"b\\\\c\\nd\\te\\u0001é\""),
+            "{json}"
+        );
+        assert!(json.contains("\"cpu_pct\": 12.50"), "{json}");
+        assert!(json.contains("\"cpu_time_secs\": 2.50"), "{json}");
+        assert!(json.contains("\"io_read_bytes\": null"), "{json}");
+        assert!(json.contains("\"io_write_bytes\": 8192"), "{json}");
+        // No invented timestamp, and non-finite numbers are
+        // null (bare NaN would be invalid JSON).
+        assert!(!json.contains("timestamp"), "{json}");
+        let nan = export_json(&[row(7, "x", f32::INFINITY, 0)], &SystemSnapshot::default());
+        assert!(nan.contains("\"cpu_pct\": null"), "{nan}");
+        assert!(!nan.contains("inf"), "{nan}");
+        // Empty rows: an empty array, a zero count, and a
+        // null (absent) sampler error.
+        let empty = export_json(&[], &SystemSnapshot::default());
+        assert!(empty.contains("\"processes\": []"), "{empty}");
+        assert!(empty.contains("\"process_count\": 0"), "{empty}");
+        assert!(empty.contains("\"sampler_error\": null"), "{empty}");
+    }
+
+    #[test]
+    fn tree_prefs_sort_descending_tab_extension() {
+        // Round-trip with every new field set.
+        let prefs = TreePrefs {
+            tree_mode: true,
+            sort: Some(SortKey::CpuTime),
+            descending: Some(false),
+            tab: Some(TabChoice::Startup),
+            ..Default::default()
+        };
+        let text = serialize_tree_prefs(&prefs);
+        assert!(text.contains("sort=cpu_time\n"), "{text}");
+        assert!(text.contains("descending=false\n"), "{text}");
+        assert!(text.contains("tab=startup\n"), "{text}");
+        assert_eq!(parse_tree_prefs(&text), prefs);
+        // Old files (no new keys) parse exactly as before,
+        // and prefs without the new fields serialize
+        // byte-identically to the old format.
+        let old = parse_tree_prefs("# hi\ntree_mode=true\ncollapsed=bash\n");
+        assert_eq!((old.sort, old.descending, old.tab), (None, None, None));
+        assert_eq!(
+            serialize_tree_prefs(&TreePrefs::default()),
+            "# Crabby Task Manager tree-view preferences\ntree_mode=false\n"
+        );
+        // Lenient: case/aliases/whitespace accepted, junk
+        // ignored rather than guessed, later valid lines win.
+        let parsed = parse_tree_prefs("sort=MEM\nsort=banana\ndescending=YES\ntab= perf \n");
+        assert_eq!(parsed.sort, Some(SortKey::Memory));
+        assert_eq!(parsed.descending, Some(true));
+        assert_eq!(parsed.tab, Some(TabChoice::Performance));
+        let junk = parse_tree_prefs("sort=\ndescending=maybe\ntab=nope\n");
+        assert_eq!((junk.sort, junk.descending, junk.tab), (None, None, None));
+        // name()/parse() round-trip for every variant.
+        for key in [
+            SortKey::Cpu,
+            SortKey::Memory,
+            SortKey::Name,
+            SortKey::Pid,
+            SortKey::Threads,
+            SortKey::CpuTime,
+        ] {
+            assert_eq!(SortKey::parse(key.name()), Some(key));
+        }
+        assert_eq!(SortKey::parse("cpu-time"), Some(SortKey::CpuTime));
+        assert_eq!(SortKey::parse("rss"), Some(SortKey::Memory));
+        assert_eq!(SortKey::parse("banana"), None);
+        for tab in [
+            TabChoice::Processes,
+            TabChoice::Performance,
+            TabChoice::Resource,
+            TabChoice::Startup,
+        ] {
+            assert_eq!(TabChoice::parse(tab.name()), Some(tab));
+        }
+    }
+
+    #[test]
+    fn locale_from_env_precedence() {
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| name == k)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        // Nothing set, and C/POSIX, are English.
+        assert_eq!(locale_from_env(env(&[])), Locale::En);
+        assert_eq!(locale_from_env(env(&[("LANG", "C")])), Locale::En);
+        assert_eq!(locale_from_env(env(&[("LANG", "POSIX")])), Locale::En);
+        assert_eq!(locale_from_env(env(&[("LANG", "C.UTF-8")])), Locale::En);
+        // Territory/encoding/modifier are stripped.
+        assert_eq!(locale_from_env(env(&[("LANG", "fr_CA.UTF-8")])), Locale::Fr);
+        assert_eq!(locale_from_env(env(&[("LANG", "de_DE@euro")])), Locale::De);
+        assert_eq!(locale_from_env(env(&[("LANG", "es-ES")])), Locale::Es);
+        assert_eq!(locale_from_env(env(&[("LANG", "en_GB")])), Locale::En);
+        // Unsupported language falls back to English.
+        assert_eq!(locale_from_env(env(&[("LANG", "ja_JP.UTF-8")])), Locale::En);
+        // Precedence: LC_ALL > LANGUAGE > LC_MESSAGES > LANG.
+        assert_eq!(
+            locale_from_env(env(&[
+                ("LC_ALL", "de_DE"),
+                ("LANGUAGE", "fr"),
+                ("LC_MESSAGES", "es"),
+                ("LANG", "fr"),
+            ])),
+            Locale::De
+        );
+        // LC_ALL decides outright: unsupported there does
+        // not fall through to LANGUAGE.
+        assert_eq!(
+            locale_from_env(env(&[("LC_ALL", "ja_JP"), ("LANGUAGE", "fr")])),
+            Locale::En
+        );
+        assert_eq!(
+            locale_from_env(env(&[
+                ("LANGUAGE", "ja:es_MX:fr"),
+                ("LC_MESSAGES", "de"),
+                ("LANG", "de"),
+            ])),
+            Locale::Es
+        );
+        // A LANGUAGE list with no supported entry falls
+        // through to LC_MESSAGES/LANG.
+        assert_eq!(
+            locale_from_env(env(&[("LANGUAGE", "ja:pt"), ("LANG", "fr_FR")])),
+            Locale::Fr
+        );
+        assert_eq!(
+            locale_from_env(env(&[("LC_MESSAGES", "de"), ("LANG", "fr")])),
+            Locale::De
+        );
+        // Empty values count as unset.
+        assert_eq!(
+            locale_from_env(env(&[("LC_ALL", ""), ("LANGUAGE", " "), ("LANG", "fr")])),
+            Locale::Fr
+        );
+    }
+
+    #[test]
+    fn tr_translations_and_unknown_key() {
+        let keys = [
+            "processes",
+            "performance",
+            "resource",
+            "startup",
+            "search",
+            "end_task",
+            "force_kill",
+            "suspend",
+            "resume",
+            "priority",
+            "tree",
+            "details",
+            "export",
+            "name",
+            "pid",
+            "cpu",
+            "memory",
+            "threads",
+            "cpu_time",
+            "user",
+            "state",
+        ];
+        // Every key is translated (never the unknown-key
+        // marker, never empty) in every locale.
+        for locale in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
+            for key in keys {
+                let text = tr(locale, key);
+                assert!(!text.is_empty() && text != "?", "{locale:?} {key}");
+            }
+        }
+        // Spot-check real translations, incl. ones that
+        // legitimately match English (PID everywhere).
+        assert_eq!(tr(Locale::En, "end_task"), "End task");
+        assert_eq!(tr(Locale::Fr, "end_task"), "Terminer la tâche");
+        assert_eq!(tr(Locale::De, "memory"), "Speicher");
+        assert_eq!(tr(Locale::Es, "startup"), "Inicio");
+        assert_eq!(tr(Locale::Fr, "processes"), "Processus");
+        assert_eq!(tr(Locale::De, "pid"), "PID");
+        // Unknown keys are a visible "?", documented on tr.
+        assert_eq!(tr(Locale::Fr, "no_such_key"), "?");
+        assert_eq!(Locale::default(), Locale::En);
+        assert_eq!(Locale::Fr.code(), "fr");
+    }
+
+    #[test]
     fn tree_prefs_parse_serialize_and_path() {
         // Round-trip, including a name containing '='.
         let prefs = TreePrefs {
@@ -2271,6 +3044,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             collapsed_unseen: [("weird=name".to_string(), 7)].into_iter().collect(),
+            ..Default::default()
         };
         assert_eq!(parse_tree_prefs(&serialize_tree_prefs(&prefs)), prefs);
         // Lenient: comments, junk, unknown keys, bad values
@@ -2415,6 +3189,7 @@ mod tests {
             collapsed_unseen: [("gone".to_string(), MAX_COLLAPSED_UNSEEN_LAUNCHES)]
                 .into_iter()
                 .collect(),
+            ..Default::default()
         };
         // Present names reset, absent names age by one, and a
         // name crossing the threshold is pruned and reported.

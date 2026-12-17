@@ -266,7 +266,8 @@ app, the testing still owed before the app can be called done.
 - [ ] Real-Mac proof: libproc sampler, NET_RT_IFLIST2 + IOKit
       disk statistics — compile-checked only, never run on a Mac
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
-      Run keys) on each real OS
+      Startup folders; registry Run keys deliberately not read
+      and labelled as not shown) on each real OS
 
 ## Remy lane
 
