@@ -50,9 +50,24 @@
 //! re-prime); the 32-bit `ReadCount`/`WriteCount` wrap after
 //! 4 billion operations and surface the same way. Nothing here
 //! has run on real Windows yet: evidence is the synthetic-buffer
-//! tests plus a windows-gnu compile check. macOS has no sampler
-//! here yet (it would need `getifaddrs`/`NET_RT_IFLIST2` for
-//! network and IOKit block-storage statistics for disk).
+//! tests plus a windows-gnu compile check.
+//!
+//! macOS network uses the `NET_RT_IFLIST2` sysctl
+//! (`CTL_NET`/`PF_ROUTE`), whose `if_msghdr2` records carry
+//! 64-bit `if_data64` counters — `getifaddrs` would expose the
+//! 32-bit `if_data` and wrap at 4 GiB. Interfaces that are not
+//! `IFF_UP` are dropped (frozen counters, as with disconnected
+//! Windows adapters); loopback is kept and flagged. macOS disk
+//! uses IOKit `IOBlockStorageDriver` `Statistics` dictionaries
+//! (`Bytes/Operations/Total Time (Read|Write)`, times in ns)
+//! read through CoreFoundation FFI; driver-level rows only, so
+//! partitions are not double-counted, though virtual disk
+//! images report alongside physical drives exactly as virtual
+//! adapters do on the network side. A driver whose statistics
+//! are missing or malformed fails the whole disk source rather
+//! than understating the total. Nothing here has run on a real
+//! Mac yet: evidence is synthetic-buffer parser tests plus
+//! apple-darwin compile checks.
 
 /// `sizeof(MIB_IF_ROW2)` on 64-bit Windows. The field offsets in
 /// [`parse_mib_if_table2`] follow the documented member order in
@@ -361,8 +376,8 @@ pub fn combine_disk_probes(
 }
 
 /// Sample per-interface network counters. Windows only; elsewhere
-/// an honest refusal (Linux reads `/proc/net/dev`, macOS has no
-/// sampler yet).
+/// an honest refusal (Linux reads `/proc/net/dev`, macOS uses
+/// `NET_RT_IFLIST2`).
 pub fn sample_windows_network() -> Result<Vec<WindowsNetInterface>, String> {
     #[cfg(windows)]
     {
@@ -376,7 +391,7 @@ pub fn sample_windows_network() -> Result<Vec<WindowsNetInterface>, String> {
 
 /// Sample per-physical-drive disk counters. Windows only;
 /// elsewhere an honest refusal (Linux reads `/proc/diskstats`,
-/// macOS has no sampler yet).
+/// macOS uses IOKit statistics).
 pub fn sample_windows_disks() -> Result<Vec<WindowsDiskCounters>, String> {
     #[cfg(windows)]
     {
@@ -388,6 +403,598 @@ pub fn sample_windows_disks() -> Result<Vec<WindowsDiskCounters>, String> {
             "Windows disk counters (IOCTL_DISK_PERFORMANCE) are not available on this platform"
                 .into(),
         )
+    }
+}
+
+// ---------- macOS ----------
+
+/// `sizeof(struct if_msghdr2)` on 64-bit Darwin: 32-byte header
+/// (msglen/version/type/addrs/flags/index/snd_*/timer) plus the
+/// 128-byte `if_data64` (`#pragma pack(4)` in net/if_var.h).
+/// The `sockaddr_dl` naming the interface follows it.
+pub const IF_MSGHDR2_SIZE: usize = 160;
+/// `RTM_IFINFO2` (net/route.h), the record type NET_RT_IFLIST2
+/// emits per interface.
+pub const RTM_IFINFO2: u8 = 0x12;
+/// `AF_LINK` (sys/socket.h), `sockaddr_dl.sdl_family`.
+pub const AF_LINK: u8 = 18;
+/// `IFF_UP` / `IFF_LOOPBACK` (net/if.h).
+pub const IFF_UP: u32 = 0x1;
+pub const IFF_LOOPBACK: u32 = 0x8;
+/// Hard cap on routing-message records per dump, so a corrupt
+/// length chain cannot loop unboundedly.
+pub const MAX_ROUTE_MESSAGES: usize = 65_536;
+
+/// One network interface from a `NET_RT_IFLIST2` dump.
+/// Counters are cumulative 64-bit kernel totals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacNetInterface {
+    /// BSD name from the trailing `sockaddr_dl` (`en0`, `lo0`),
+    /// falling back to `Interface {index}`; duplicates are
+    /// disambiguated with the index.
+    pub name: String,
+    pub interface_index: u16,
+    pub flags: u32,
+    pub loopback: bool,
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errors: u64,
+    pub rx_drops: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+    pub tx_drops: u64,
+}
+
+/// Cumulative counters for one `IOBlockStorageDriver`.
+/// `Total Time` values are nanoseconds of service time;
+/// read + write is the busy basis (can exceed wall time under
+/// queued parallelism, so callers cap the percent).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacDiskCounters {
+    /// Whole-device BSD name (`disk0`) when the registry
+    /// subtree reports one, else the driver registry name;
+    /// duplicates are disambiguated by the sampler.
+    pub name: String,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_count: u64,
+    pub write_count: u64,
+    pub read_time_ns: u64,
+    pub write_time_ns: u64,
+}
+
+impl MacDiskCounters {
+    pub fn busy_ms(&self) -> u64 {
+        self.read_time_ns.saturating_add(self.write_time_ns) / 1_000_000
+    }
+    pub fn read_ms(&self) -> u64 {
+        self.read_time_ns / 1_000_000
+    }
+    pub fn write_ms(&self) -> u64 {
+        self.write_time_ns / 1_000_000
+    }
+}
+
+/// Parse a `NET_RT_IFLIST2` sysctl buffer: a chain of routing
+/// messages, each `ifm_msglen` long. Only `RTM_IFINFO2`
+/// records are read; address records are skipped by length.
+/// A truncated or zero-length record is an error, never a
+/// partial row set (a partial set understates the total).
+/// Interfaces without `IFF_UP` are omitted (frozen counters).
+pub fn parse_iflist2(buf: &[u8]) -> Result<Vec<MacNetInterface>, String> {
+    // if_msghdr2 / if_data64 field offsets (documented member
+    // order, pack(4); see IF_MSGHDR2_SIZE).
+    const OFF_FLAGS: usize = 8;
+    const OFF_INDEX: usize = 12;
+    const OFF_IPACKETS: usize = 56;
+    const OFF_IERRORS: usize = 64;
+    const OFF_OPACKETS: usize = 72;
+    const OFF_OERRORS: usize = 80;
+    const OFF_IBYTES: usize = 96;
+    const OFF_OBYTES: usize = 104;
+    const OFF_IQDROPS: usize = 128;
+
+    let mut out: Vec<MacNetInterface> = Vec::new();
+    let mut off = 0usize;
+    let mut messages = 0usize;
+    while off < buf.len() {
+        messages += 1;
+        if messages > MAX_ROUTE_MESSAGES {
+            return Err(format!(
+                "NET_RT_IFLIST2 dump exceeds {MAX_ROUTE_MESSAGES} messages; refusing"
+            ));
+        }
+        let head = &buf[off..];
+        if head.len() < 4 {
+            return Err(format!(
+                "NET_RT_IFLIST2 truncated at message {messages}: {} bytes left",
+                head.len()
+            ));
+        }
+        let msglen = u16::from_le_bytes(head[0..2].try_into().unwrap()) as usize;
+        let msg_type = head[3];
+        if msglen == 0 || msglen > head.len() {
+            return Err(format!(
+                "NET_RT_IFLIST2 message {messages} has length {msglen} \
+                 with {} bytes left; refusing",
+                head.len()
+            ));
+        }
+        let msg = &head[..msglen];
+        off += msglen;
+        if msg_type != RTM_IFINFO2 {
+            continue;
+        }
+        if msglen < IF_MSGHDR2_SIZE {
+            return Err(format!(
+                "RTM_IFINFO2 record is {msglen} bytes (need {IF_MSGHDR2_SIZE}); refusing"
+            ));
+        }
+        let flags = u32_at(msg, OFF_FLAGS).unwrap_or(0);
+        if flags & IFF_UP == 0 {
+            continue;
+        }
+        let interface_index = u16::from_le_bytes(msg[OFF_INDEX..OFF_INDEX + 2].try_into().unwrap());
+        // sockaddr_dl follows the header: len, family, index,
+        // type, nlen, alen, slen, then the name bytes.
+        let mut name = String::new();
+        if msglen > IF_MSGHDR2_SIZE + 8 {
+            let sdl = &msg[IF_MSGHDR2_SIZE..];
+            if sdl[1] == AF_LINK {
+                let nlen = sdl[5] as usize;
+                if nlen > 0 && 8 + nlen <= sdl.len() {
+                    name = String::from_utf8_lossy(&sdl[8..8 + nlen])
+                        .trim()
+                        .to_string();
+                }
+            }
+        }
+        if name.is_empty() {
+            name = format!("Interface {interface_index}");
+        }
+        if out.iter().any(|r: &MacNetInterface| r.name == name) {
+            let base = format!("{name} ({interface_index})");
+            name = base.clone();
+            let mut n = 2;
+            while out.iter().any(|r: &MacNetInterface| r.name == name) {
+                name = format!("{base} #{n}");
+                n += 1;
+            }
+        }
+        let get64 = |o: usize| u64_at(msg, o).unwrap_or(0);
+        out.push(MacNetInterface {
+            name,
+            interface_index,
+            flags,
+            loopback: flags & IFF_LOOPBACK != 0,
+            rx_bytes: get64(OFF_IBYTES),
+            rx_packets: get64(OFF_IPACKETS),
+            rx_errors: get64(OFF_IERRORS),
+            // if_data64 has no output-drop counter; input queue
+            // drops are the only drop total it reports.
+            rx_drops: get64(OFF_IQDROPS),
+            tx_bytes: get64(OFF_OBYTES),
+            tx_packets: get64(OFF_OPACKETS),
+            tx_errors: get64(OFF_OERRORS),
+            tx_drops: 0,
+        });
+        if out.len() > MAX_INTERFACES as usize {
+            return Err(format!(
+                "NET_RT_IFLIST2 reports over {MAX_INTERFACES} interfaces; refusing"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// `IOBlockStorageDriver` Statistics dictionary keys.
+pub const MAC_DISK_STAT_KEYS: [&str; 6] = [
+    "Bytes (Read)",
+    "Bytes (Write)",
+    "Operations (Read)",
+    "Operations (Write)",
+    "Total Time (Read)",
+    "Total Time (Write)",
+];
+
+/// Build one disk row from a Statistics dictionary flattened
+/// to key/value pairs (the FFI layer extracts CFNumbers; this
+/// stays pure and testable). Every key must be present and
+/// non-negative: a driver missing counters is unreadable, not
+/// a zero row that would understate the total.
+pub fn mac_disk_counters(name: String, stats: &[(String, i64)]) -> Result<MacDiskCounters, String> {
+    let get = |key: &str| -> Result<u64, String> {
+        let v = stats
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| *v)
+            .ok_or_else(|| format!("{name}: Statistics is missing \"{key}\""))?;
+        u64::try_from(v)
+            .map_err(|_| format!("{name}: Statistics \"{key}\" is negative ({v}); refusing"))
+    };
+    Ok(MacDiskCounters {
+        read_bytes: get(MAC_DISK_STAT_KEYS[0])?,
+        write_bytes: get(MAC_DISK_STAT_KEYS[1])?,
+        read_count: get(MAC_DISK_STAT_KEYS[2])?,
+        write_count: get(MAC_DISK_STAT_KEYS[3])?,
+        read_time_ns: get(MAC_DISK_STAT_KEYS[4])?,
+        write_time_ns: get(MAC_DISK_STAT_KEYS[5])?,
+        name,
+    })
+}
+
+/// Sample per-interface network counters. macOS only.
+pub fn sample_macos_network() -> Result<Vec<MacNetInterface>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::network()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS network counters (NET_RT_IFLIST2) are not available on this platform".into())
+    }
+}
+
+/// Sample per-driver disk counters. macOS only.
+pub fn sample_macos_disks() -> Result<Vec<MacDiskCounters>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::disks()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS disk counters (IOBlockStorageDriver) are not available on this platform".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{
+        mac_disk_counters, parse_iflist2, MacDiskCounters, MacNetInterface, MAC_DISK_STAT_KEYS,
+    };
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+    extern "C" {
+        fn sysctl(
+            name: *const c_int,
+            namelen: u32,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+        fn __error() -> *mut c_int;
+    }
+
+    fn errno() -> c_int {
+        // SAFETY: __error returns this thread's errno slot.
+        unsafe { *__error() }
+    }
+
+    pub fn network() -> Result<Vec<MacNetInterface>, String> {
+        // CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0
+        let mib: [c_int; 6] = [4, 17, 0, 0, 6, 0];
+        // Two-call sizing, retrying if the table grows between
+        // calls (ENOMEM); cap the buffer so a corrupt size
+        // cannot force a huge allocation.
+        for _ in 0..4 {
+            let mut len: usize = 0;
+            // SAFETY: null oldp with a live length pointer is
+            // the documented size query.
+            let rc = unsafe {
+                sysctl(
+                    mib.as_ptr(),
+                    mib.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "NET_RT_IFLIST2 size query failed: errno {}",
+                    errno()
+                ));
+            }
+            if len == 0 || len > 16 * 1024 * 1024 {
+                return Err(format!("NET_RT_IFLIST2 reports {len} bytes; refusing"));
+            }
+            let mut buf = vec![0u8; len];
+            let mut filled = len;
+            // SAFETY: buf has `len` writable bytes and `filled`
+            // is the live in/out length.
+            let rc = unsafe {
+                sysctl(
+                    mib.as_ptr(),
+                    mib.len() as u32,
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut filled,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                buf.truncate(filled.min(len));
+                return parse_iflist2(&buf);
+            }
+            let e = errno();
+            if e != 12 {
+                // ENOMEM: table grew; re-size and retry.
+                return Err(format!("NET_RT_IFLIST2 query failed: errno {e}"));
+            }
+        }
+        Err("NET_RT_IFLIST2 table kept growing between size queries".into())
+    }
+
+    // ---- IOKit / CoreFoundation ----
+    type IoObject = u32;
+    type KernReturn = i32;
+    type CfTypeRef = *const c_void;
+    type CfStringRef = *const c_void;
+    type CfDictionaryRef = *const c_void;
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(
+            main_port: u32,
+            matching: *mut c_void,
+            existing: *mut IoObject,
+        ) -> KernReturn;
+        fn IOIteratorNext(iterator: IoObject) -> IoObject;
+        fn IOObjectRelease(object: IoObject) -> KernReturn;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoObject,
+            key: CfStringRef,
+            allocator: *const c_void,
+            options: u32,
+        ) -> CfTypeRef;
+        fn IORegistryEntrySearchCFProperty(
+            entry: IoObject,
+            plane: *const c_char,
+            key: CfStringRef,
+            allocator: *const c_void,
+            options: u32,
+        ) -> CfTypeRef;
+        fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            cstr: *const c_char,
+            encoding: u32,
+        ) -> CfStringRef;
+        fn CFStringGetCString(
+            s: CfStringRef,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryGetValue(dict: CfDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, ty: isize, value: *mut c_void) -> u8;
+        fn CFGetTypeID(cf: CfTypeRef) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFRelease(cf: CfTypeRef);
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64: isize = 4;
+    /// kIORegistryIterateRecursively.
+    const REGISTRY_RECURSIVE: u32 = 1;
+    const MAX_DRIVERS: usize = 1024;
+
+    struct CfOwned(CfTypeRef);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned +1 reference from a Create call.
+                unsafe { CFRelease(self.0) }
+            }
+        }
+    }
+
+    fn cf_string(s: &str) -> Result<CfOwned, String> {
+        let c = CString::new(s).map_err(|_| format!("invalid CFString key {s:?}"))?;
+        // SAFETY: NUL-terminated UTF-8; null allocator = default.
+        let r = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        if r.is_null() {
+            Err(format!("CFStringCreateWithCString failed for {s:?}"))
+        } else {
+            Ok(CfOwned(r))
+        }
+    }
+
+    fn cf_string_value(cf: CfTypeRef) -> Option<String> {
+        if cf.is_null() {
+            return None;
+        }
+        // SAFETY: type-checked before reading as a string.
+        unsafe {
+            if CFGetTypeID(cf) != CFStringGetTypeID() {
+                return None;
+            }
+            let mut buf = [0 as c_char; 256];
+            if CFStringGetCString(
+                cf,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            Some(
+                CStr::from_ptr(buf.as_ptr())
+                    .to_string_lossy()
+                    .trim()
+                    .to_string(),
+            )
+        }
+    }
+
+    pub fn disks() -> Result<Vec<MacDiskCounters>, String> {
+        let class = CString::new("IOBlockStorageDriver").unwrap();
+        // SAFETY: NUL-terminated class name; the matching
+        // dictionary is consumed by IOServiceGetMatchingServices.
+        let matching = unsafe { IOServiceMatching(class.as_ptr()) };
+        if matching.is_null() {
+            return Err("IOServiceMatching(IOBlockStorageDriver) failed".into());
+        }
+        let mut iter: IoObject = 0;
+        // SAFETY: kIOMainPortDefault is 0; `iter` is a live
+        // out-pointer and the matching dict is consumed here.
+        let kr = unsafe { IOServiceGetMatchingServices(0, matching, &mut iter) };
+        if kr != 0 {
+            return Err(format!(
+                "IOServiceGetMatchingServices failed: kern_return {kr}"
+            ));
+        }
+        let stats_key = cf_string("Statistics")?;
+        let bsd_key = cf_string("BSD Name")?;
+        let plane = CString::new("IOService").unwrap();
+        let stat_keys: Vec<CfOwned> = MAC_DISK_STAT_KEYS
+            .iter()
+            .map(|k| cf_string(k))
+            .collect::<Result<_, _>>()?;
+
+        let mut rows: Vec<MacDiskCounters> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        loop {
+            // SAFETY: iter is a live iterator; 0 ends it. Each
+            // returned object is released below exactly once.
+            let entry = unsafe { IOIteratorNext(iter) };
+            if entry == 0 {
+                break;
+            }
+            if rows.len() + failures.len() >= MAX_DRIVERS {
+                // SAFETY: releasing the just-returned object and
+                // the iterator before refusing.
+                unsafe {
+                    IOObjectRelease(entry);
+                    IOObjectRelease(iter);
+                }
+                return Err(format!(
+                    "over {MAX_DRIVERS} IOBlockStorageDrivers; refusing"
+                ));
+            }
+            // Name: whole-device BSD name from the subtree when
+            // present, else the driver registry name.
+            let mut name = String::new();
+            // SAFETY: entry is live; returned property is +1.
+            let bsd = CfOwned(unsafe {
+                IORegistryEntrySearchCFProperty(
+                    entry,
+                    plane.as_ptr(),
+                    bsd_key.0,
+                    std::ptr::null(),
+                    REGISTRY_RECURSIVE,
+                )
+            });
+            if let Some(s) = cf_string_value(bsd.0) {
+                // Only a whole-device name (diskN) names the row;
+                // a partition name (diskNsM) would mislabel it.
+                let whole = s
+                    .strip_prefix("disk")
+                    .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()));
+                if whole {
+                    name = s;
+                }
+            }
+            if name.is_empty() {
+                let mut buf = [0 as c_char; 128];
+                // SAFETY: entry live; buf is io_name_t-sized.
+                let kr = unsafe { IORegistryEntryGetName(entry, buf.as_mut_ptr()) };
+                if kr == 0 {
+                    // SAFETY: NUL-terminated on success.
+                    name = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                        .to_string_lossy()
+                        .trim()
+                        .to_string();
+                }
+            }
+            if name.is_empty() {
+                name = "IOBlockStorageDriver".to_string();
+            }
+            if rows.iter().any(|r: &MacDiskCounters| r.name == name) {
+                let base = name.clone();
+                let mut n = 2;
+                while rows.iter().any(|r: &MacDiskCounters| r.name == name) {
+                    name = format!("{base} #{n}");
+                    n += 1;
+                }
+            }
+
+            // SAFETY: entry live; returned property is +1.
+            let stats = CfOwned(unsafe {
+                IORegistryEntryCreateCFProperty(entry, stats_key.0, std::ptr::null(), 0)
+            });
+            // SAFETY: entry released exactly once.
+            unsafe { IOObjectRelease(entry) };
+
+            let mut pairs: Vec<(String, i64)> = Vec::new();
+            let mut bad: Option<String> = None;
+            if stats.0.is_null() {
+                bad = Some(format!("{name}: no Statistics property"));
+            } else {
+                // SAFETY: type-checked as a dictionary before
+                // any GetValue; values type-checked as numbers.
+                unsafe {
+                    if CFGetTypeID(stats.0) != CFDictionaryGetTypeID() {
+                        bad = Some(format!("{name}: Statistics is not a dictionary"));
+                    } else {
+                        for (key, cf_key) in MAC_DISK_STAT_KEYS.iter().zip(&stat_keys) {
+                            let v = CFDictionaryGetValue(stats.0, cf_key.0);
+                            if v.is_null() {
+                                continue; // mac_disk_counters names it
+                            }
+                            if CFGetTypeID(v) != CFNumberGetTypeID() {
+                                bad = Some(format!("{name}: Statistics \"{key}\" is not a number"));
+                                break;
+                            }
+                            let mut n: i64 = 0;
+                            if CFNumberGetValue(
+                                v,
+                                K_CF_NUMBER_SINT64,
+                                &mut n as *mut i64 as *mut c_void,
+                            ) == 0
+                            {
+                                bad =
+                                    Some(format!("{name}: Statistics \"{key}\" does not fit i64"));
+                                break;
+                            }
+                            pairs.push((key.to_string(), n));
+                        }
+                    }
+                }
+            }
+            match bad {
+                Some(e) => failures.push(e),
+                None => match mac_disk_counters(name, &pairs) {
+                    Ok(row) => rows.push(row),
+                    Err(e) => failures.push(e),
+                },
+            }
+        }
+        // SAFETY: iterator released exactly once.
+        unsafe { IOObjectRelease(iter) };
+        if !failures.is_empty() {
+            return Err(format!(
+                "{} (partial disk total not shown)",
+                failures.join("; ")
+            ));
+        }
+        if rows.is_empty() {
+            return Err("no IOBlockStorageDriver reported Statistics".into());
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
     }
 }
 
@@ -832,5 +1439,127 @@ mod tests {
         assert!(sample_windows_disks()
             .unwrap_err()
             .contains("not available"));
+    }
+
+    /// One RTM_IFINFO2 record at the documented offsets, with a
+    /// trailing sockaddr_dl naming the interface.
+    fn ifinfo2(index: u16, name: &str, flags: u32) -> Vec<u8> {
+        let sdl_len = 8 + name.len();
+        let msglen = IF_MSGHDR2_SIZE + sdl_len;
+        let mut msg = vec![0u8; msglen];
+        msg[0..2].copy_from_slice(&(msglen as u16).to_le_bytes());
+        msg[2] = 5; // RTM_VERSION
+        msg[3] = RTM_IFINFO2;
+        put_u32(&mut msg, 8, flags);
+        msg[12..14].copy_from_slice(&index.to_le_bytes());
+        put_u64(&mut msg, 56, 20_000); // ifi_ipackets
+        put_u64(&mut msg, 64, 2); // ifi_ierrors
+        put_u64(&mut msg, 72, 10_000); // ifi_opackets
+        put_u64(&mut msg, 80, 3); // ifi_oerrors
+        put_u64(&mut msg, 96, 5_000_000_000); // ifi_ibytes (>4 GiB)
+        put_u64(&mut msg, 104, 2_000_000_000); // ifi_obytes
+        put_u64(&mut msg, 128, 7); // ifi_iqdrops
+        let sdl = &mut msg[IF_MSGHDR2_SIZE..];
+        sdl[0] = sdl_len as u8;
+        sdl[1] = AF_LINK;
+        sdl[2..4].copy_from_slice(&index.to_le_bytes());
+        sdl[5] = name.len() as u8;
+        sdl[8..8 + name.len()].copy_from_slice(name.as_bytes());
+        msg
+    }
+
+    #[test]
+    fn iflist2_parses_counters_flags_and_names() {
+        let mut buf = ifinfo2(4, "en0", IFF_UP);
+        buf.extend(ifinfo2(1, "lo0", IFF_UP | IFF_LOOPBACK));
+        // A non-IFINFO2 record (e.g. RTM_NEWADDR) is skipped.
+        let mut addr = vec![0u8; 32];
+        addr[0..2].copy_from_slice(&32u16.to_le_bytes());
+        addr[3] = 0x0c;
+        buf.extend(addr);
+        let rows = parse_iflist2(&buf).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "en0");
+        assert!(!rows[0].loopback);
+        assert_eq!(
+            (
+                rows[0].rx_bytes,
+                rows[0].tx_bytes,
+                rows[0].rx_packets,
+                rows[0].tx_packets,
+                rows[0].rx_errors,
+                rows[0].tx_errors,
+                rows[0].rx_drops
+            ),
+            (5_000_000_000, 2_000_000_000, 20_000, 10_000, 2, 3, 7)
+        );
+        assert_eq!(rows[1].name, "lo0");
+        assert!(rows[1].loopback);
+    }
+
+    #[test]
+    fn iflist2_drops_down_interfaces_and_dedupes_names() {
+        let mut buf = ifinfo2(4, "en0", IFF_UP);
+        buf.extend(ifinfo2(5, "en1", 0)); // down: frozen counters
+        buf.extend(ifinfo2(6, "en0", IFF_UP)); // duplicate name
+        let rows = parse_iflist2(&buf).unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["en0", "en0 (6)"]);
+    }
+
+    #[test]
+    fn iflist2_refuses_truncated_and_zero_length() {
+        assert_eq!(parse_iflist2(&[]).unwrap(), []);
+        // Zero msglen would loop forever; refuse.
+        assert!(parse_iflist2(&[0u8; 16]).is_err());
+        // msglen beyond the buffer.
+        let mut buf = ifinfo2(4, "en0", IFF_UP);
+        buf.truncate(100);
+        assert!(parse_iflist2(&buf).is_err());
+        // IFINFO2 shorter than the header.
+        let mut short = vec![0u8; 64];
+        short[0..2].copy_from_slice(&64u16.to_le_bytes());
+        short[3] = RTM_IFINFO2;
+        assert!(parse_iflist2(&short).unwrap_err().contains("RTM_IFINFO2"));
+        // Trailing partial record.
+        let mut buf = ifinfo2(4, "en0", IFF_UP);
+        buf.extend([1u8, 2]);
+        assert!(parse_iflist2(&buf).is_err());
+    }
+
+    #[test]
+    fn mac_disk_counters_from_statistics_pairs() {
+        let pairs: Vec<(String, i64)> = vec![
+            ("Bytes (Read)".into(), 40_960_000),
+            ("Bytes (Write)".into(), 81_920_000),
+            ("Operations (Read)".into(), 1000),
+            ("Operations (Write)".into(), 2000),
+            ("Total Time (Read)".into(), 300_000_000),
+            ("Total Time (Write)".into(), 700_000_000),
+        ];
+        let c = mac_disk_counters("disk0".into(), &pairs).unwrap();
+        assert_eq!(
+            (c.read_bytes, c.write_bytes, c.read_count, c.write_count),
+            (40_960_000, 81_920_000, 1000, 2000)
+        );
+        assert_eq!((c.read_ms(), c.write_ms(), c.busy_ms()), (300, 700, 1000));
+        // Missing key: unreadable, named, never zero-filled.
+        let err = mac_disk_counters("disk0".into(), &pairs[..5]).unwrap_err();
+        assert!(err.contains("Total Time (Write)"), "{err}");
+        // Negative counter refused.
+        let mut bad = pairs.clone();
+        bad[0].1 = -1;
+        assert!(mac_disk_counters("disk0".into(), &bad)
+            .unwrap_err()
+            .contains("negative"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn mac_sampling_refuses_off_macos() {
+        assert!(sample_macos_network()
+            .unwrap_err()
+            .contains("not available"));
+        assert!(sample_macos_disks().unwrap_err().contains("not available"));
     }
 }
