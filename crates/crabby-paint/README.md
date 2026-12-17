@@ -50,6 +50,12 @@ unconverted preedit is never saved into a text object.
 The font button opens a picker
 over the system family catalog (search, arrow keys, live
 preview rasterized in the chosen face, Use font to apply).
+Zoom (+/-/Fit under the canvas): while the zoomed canvas
+overflows, pan with Space+drag (canvas focused),
+middle-drag, the mouse wheel over the canvas, or the edge
+scrollbars (draggable, and Left/Right adjustable when
+focused); the pan is clamped so the canvas always covers
+the viewport, and Fit/New/Open recentre it.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.

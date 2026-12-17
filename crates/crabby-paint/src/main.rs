@@ -48,6 +48,9 @@
 //! ignored (opacity/mask gate the effect), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
+//! Zoomed canvas pans with Space+drag, middle-drag, the
+//! mouse wheel over the canvas, or the edge scrollbars that
+//! appear while it overflows; Fit/New/Open recentre it.
 //!
 //! Keyboard / assistive tech: Tab and Shift+Tab move through
 //! every control (theme, toolbar, tools, canvas, colour,
@@ -228,6 +231,16 @@ struct TextDrag {
     moved: bool,
 }
 
+/// In-progress pan of the zoomed canvas: Space+left-drag or
+/// middle-drag moves the view with the pointer; dragging an
+/// edge scrollbar maps the pointer along its track.
+#[derive(Clone, Copy)]
+enum PanDrag {
+    Grab { start: Point, pan: (f32, f32) },
+    HBar,
+    VBar,
+}
+
 struct App {
     kind: ThemeKind,
     hover: Point,
@@ -259,6 +272,15 @@ struct App {
     gradient_radial: bool,
     fill_shapes: bool,
     zoom: f32, // multiplier on fit scale
+    /// Pan offset (logical px) of the zoomed canvas from its
+    /// centred position; clamped so an overflowing canvas
+    /// always covers the viewport, and forced to zero while
+    /// the canvas fits (see `clamp_pan_axis`).
+    pan: (f32, f32),
+    /// Space held (and not typing / activating a focused
+    /// control): left-drag pans instead of drawing.
+    space_held: bool,
+    pan_drag: Option<PanDrag>,
     path: String,
     focus_path: bool,
     focus_hex: bool,
@@ -272,6 +294,18 @@ struct App {
     cursor_canvas: Option<(i32, i32)>,
     // Last drawn canvas destination, for pointer mapping.
     canvas_dest: Rect,
+    /// Visible part of the canvas card above the zoom
+    /// controls. Zoomed canvas/selection rendering and
+    /// pointer mapping are clipped to this rect so they
+    /// never paint over (or hit through) the chrome.
+    canvas_viewport: Rect,
+    /// Centred (unpanned) canvas origin from the last frame;
+    /// `canvas_dest` origin is this plus `pan`.
+    canvas_home: Point,
+    /// Edge scrollbar tracks from the last frame, present
+    /// only while the zoomed canvas overflows that axis.
+    pan_hbar: Option<Rect>,
+    pan_vbar: Option<Rect>,
     canvas_scale: f32,
     /// Brush dynamics panel (paint_ops) + live stroke state.
     dynamics_open: bool,
@@ -361,6 +395,9 @@ impl App {
             gradient_radial: false,
             fill_shapes: false,
             zoom: 1.0,
+            pan: (0.0, 0.0),
+            space_held: false,
+            pan_drag: None,
             path: "crabby-paint.png".into(),
             focus_path: false,
             focus_hex: false,
@@ -372,6 +409,10 @@ impl App {
             shape_end: None,
             cursor_canvas: None,
             canvas_dest: Rect::ZERO,
+            canvas_viewport: Rect::ZERO,
+            canvas_home: Point::ZERO,
+            pan_hbar: None,
+            pan_vbar: None,
             canvas_scale: 1.0,
             dynamics_open: false,
             dynamics: BrushDynamics::default(),
@@ -461,13 +502,113 @@ impl App {
     }
 
     fn to_canvas(&self, pt: Point) -> Option<(f32, f32)> {
-        if !self.canvas_dest.contains(pt) || self.canvas_scale <= 0.0 {
+        if !self.canvas_viewport.contains(pt)
+            || !self.canvas_dest.contains(pt)
+            || self.canvas_scale <= 0.0
+        {
             return None;
         }
         Some((
             (pt.x - self.canvas_dest.x()) / self.canvas_scale,
             (pt.y - self.canvas_dest.y()) / self.canvas_scale,
         ))
+    }
+
+    /// Re-clamp `pan` against the last frame's geometry and
+    /// move `canvas_dest` with it, so pointer mapping is
+    /// consistent even before the next draw.
+    fn clamp_pan(&mut self) {
+        self.pan = (
+            clamp_pan_axis(
+                self.pan.0,
+                self.canvas_home.x,
+                self.canvas_dest.width(),
+                self.canvas_viewport.x(),
+                self.canvas_viewport.width(),
+            ),
+            clamp_pan_axis(
+                self.pan.1,
+                self.canvas_home.y,
+                self.canvas_dest.height(),
+                self.canvas_viewport.y(),
+                self.canvas_viewport.height(),
+            ),
+        );
+        self.canvas_dest = Rect::new(
+            self.canvas_home.x + self.pan.0,
+            self.canvas_home.y + self.pan.1,
+            self.canvas_dest.width(),
+            self.canvas_dest.height(),
+        );
+    }
+
+    fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan.0 += dx;
+        self.pan.1 += dy;
+        self.clamp_pan();
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.pan_drag = None;
+    }
+
+    /// Mouse wheel over the canvas viewport pans the zoomed
+    /// view (positive delta_y scrolls down: content moves
+    /// up). Returns false outside the viewport / modal, so
+    /// the caller can leave other wheel uses alone.
+    fn wheel_pan(&mut self, pt: Point, delta_x: f32, delta_y: f32) -> bool {
+        if self.font_picker_open || !self.canvas_viewport.contains(pt) {
+            return false;
+        }
+        const LINE_PX: f32 = 48.0;
+        self.pan_by(-delta_x * LINE_PX, -delta_y * LINE_PX);
+        true
+    }
+
+    /// Scrollbar drag: pointer fraction along the track maps
+    /// to the same fraction of the pan range on that axis.
+    fn pan_scrollbar_to(&mut self, vertical: bool, pt: Point) {
+        let (track, home, dest_len, vp_origin, vp_len) = if vertical {
+            (
+                self.pan_vbar,
+                self.canvas_home.y,
+                self.canvas_dest.height(),
+                self.canvas_viewport.y(),
+                self.canvas_viewport.height(),
+            )
+        } else {
+            (
+                self.pan_hbar,
+                self.canvas_home.x,
+                self.canvas_dest.width(),
+                self.canvas_viewport.x(),
+                self.canvas_viewport.width(),
+            )
+        };
+        let Some(track) = track else { return };
+        let overflow = dest_len - vp_len;
+        if overflow <= 0.0 {
+            return;
+        }
+        // Thumb fraction/pos mirror draw_scrollbar: pos 0 =
+        // canvas start edge at the viewport start edge.
+        let frac = (vp_len / dest_len).clamp(0.05, 1.0);
+        let (along, track_len) = if vertical {
+            (pt.y - track.y(), track.height())
+        } else {
+            (pt.x - track.x(), track.width())
+        };
+        let thumb = (track_len * frac).max(28.0);
+        let pos = ((along - thumb / 2.0) / (track_len - thumb).max(1.0)).clamp(0.0, 1.0);
+        let pan = (vp_origin - home) - pos * overflow;
+        if vertical {
+            self.pan.1 = pan;
+        } else {
+            self.pan.0 = pan;
+        }
+        self.clamp_pan();
     }
 
     /// True when any dynamics control differs from the plain
@@ -1012,6 +1153,18 @@ impl App {
         }
     }
 
+    /// Middle-drag pans from anywhere on the canvas viewport.
+    fn pan_pointer_down(&mut self, pt: Point) {
+        if self.font_picker_open || !self.canvas_viewport.contains(pt) {
+            return;
+        }
+        self.a11y.pointer_focus("canvas");
+        self.pan_drag = Some(PanDrag::Grab {
+            start: pt,
+            pan: self.pan,
+        });
+    }
+
     fn pointer_down(&mut self, pt: Point) {
         // The font picker is modal: clicks land on its
         // controls or nowhere (never through to the canvas).
@@ -1022,6 +1175,33 @@ impl App {
                     self.activate(&id);
                 }
             }
+            return;
+        }
+        // Edge scrollbars sit over the canvas: they win over
+        // drawing (and over Space-pan, which they refine).
+        if let Some(track) = self.pan_vbar {
+            if track.inflate(4.0).contains(pt) {
+                self.a11y.pointer_focus("pan-v");
+                self.pan_drag = Some(PanDrag::VBar);
+                self.pan_scrollbar_to(true, pt);
+                return;
+            }
+        }
+        if let Some(track) = self.pan_hbar {
+            if track.inflate(4.0).contains(pt) {
+                self.a11y.pointer_focus("pan-h");
+                self.pan_drag = Some(PanDrag::HBar);
+                self.pan_scrollbar_to(false, pt);
+                return;
+            }
+        }
+        // Space+drag pans the zoomed canvas instead of drawing.
+        if self.space_held && self.canvas_viewport.contains(pt) {
+            self.a11y.pointer_focus("canvas");
+            self.pan_drag = Some(PanDrag::Grab {
+                start: pt,
+                pan: self.pan,
+            });
             return;
         }
         // Brush panel sliders sit over the canvas: they win.
@@ -1218,10 +1398,23 @@ impl App {
 
     fn pointer_move(&mut self, pt: Point) {
         self.hover = pt;
+        if let Some(drag) = self.pan_drag {
+            match drag {
+                PanDrag::Grab { start, pan } => {
+                    self.pan = (pan.0 + pt.x - start.x, pan.1 + pt.y - start.y);
+                    self.clamp_pan();
+                }
+                PanDrag::HBar => self.pan_scrollbar_to(false, pt),
+                PanDrag::VBar => self.pan_scrollbar_to(true, pt),
+            }
+            self.cursor_canvas = self.to_canvas(pt).map(|(x, y)| (x as i32, y as i32));
+            return;
+        }
         self.cursor_canvas = self.to_canvas(pt).map(|(x, y)| (x as i32, y as i32));
         if self.text_drag.is_some() {
             // Drag-move a selected text object (clamped like
             // drawing, so it cannot be lost off-canvas).
+            let pt = self.canvas_viewport.clamp_point(pt);
             let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
                 .clamp(0.0, self.doc.width as f32 - 1.0);
             let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -1245,6 +1438,7 @@ impl App {
             return;
         }
         // Allow drawing slightly outside the dest rect by clamping.
+        let pt = self.canvas_viewport.clamp_point(pt);
         let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
             .clamp(0.0, self.doc.width as f32 - 1.0);
         let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -1319,6 +1513,10 @@ impl App {
     }
 
     fn pointer_up(&mut self) {
+        if self.pan_drag.take().is_some() {
+            self.status = "Panned zoomed view. Fit recentres it.".into();
+            return;
+        }
         if let Some(drag) = self.text_drag.take() {
             if drag.moved {
                 // One undo step for the whole drag.
@@ -1509,6 +1707,18 @@ impl App {
 
     fn adjust_slider(&mut self, id: &str, increase: bool) -> bool {
         let dir = if increase { 1.0 } else { -1.0 };
+        // Edge scrollbars: Right/Down reveals more of the
+        // canvas end (content moves left/up), like scrolling.
+        if id == "pan-h" {
+            self.pan_by(-dir * 48.0, 0.0);
+            self.status = "Panned zoomed view. Fit recentres it.".into();
+            return true;
+        }
+        if id == "pan-v" {
+            self.pan_by(0.0, -dir * 48.0);
+            self.status = "Panned zoomed view. Fit recentres it.".into();
+            return true;
+        }
         if id == "text-size-slider" {
             self.text_size = clamp_text_size(self.text_size + dir * 4.0);
             self.status = format!("Text size: {:.0} px", self.text_size);
@@ -1881,7 +2091,7 @@ impl App {
                 self.doc = Document::new(w, h, BACKGROUND);
                 self.selection = None;
                 self.refresh();
-                self.zoom = 1.0;
+                self.reset_view();
                 self.status = format!("New blank canvas {w} x {h} (undo restores the old one).");
             }
             "clear" => {
@@ -2011,7 +2221,10 @@ impl App {
             "save-bmp" => self.save_path("bmp"),
             "zoom-in" => self.zoom = (self.zoom * 1.25).min(8.0),
             "zoom-out" => self.zoom = (self.zoom / 1.25).max(0.1),
-            "zoom-fit" => self.zoom = 1.0,
+            "zoom-fit" => {
+                self.reset_view();
+                self.status = "Zoom to fit; view recentred.".into();
+            }
             "path-field" => {
                 self.focus_path = true;
                 self.focus_hex = false;
@@ -2470,7 +2683,7 @@ impl App {
                     self.selection = None;
                     self.mask_paint = None;
                     self.refresh();
-                    self.zoom = 1.0;
+                    self.reset_view();
                 }
                 Err(e) => self.status = format!("Open project failed: {e}"),
             },
@@ -2486,7 +2699,7 @@ impl App {
                     self.doc = Document::from_canvas(canvas, "Background");
                     self.selection = None;
                     self.refresh();
-                    self.zoom = 1.0;
+                    self.reset_view();
                 }
                 Err(e) => self.status = format!("Open failed: {e}"),
             },
@@ -2751,6 +2964,19 @@ fn tool_icon(p: &mut Painter, tool: Tool, c: Point, color: Color) {
     }
 }
 
+/// Clamp one pan axis: while the canvas fits the viewport
+/// the pan is zero (centred); once it overflows, the pan
+/// range is exactly the range where the canvas still covers
+/// the whole viewport (no gap at either edge).
+fn clamp_pan_axis(pan: f32, home: f32, dest_len: f32, vp_origin: f32, vp_len: f32) -> f32 {
+    if !pan.is_finite() || dest_len <= vp_len {
+        return 0.0;
+    }
+    let lo = vp_origin + vp_len - dest_len - home;
+    let hi = vp_origin - home;
+    pan.clamp(lo, hi)
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let pal = app.a11y.palette(app.kind);
     let glass = app.kind == ThemeKind::Glass;
@@ -2768,6 +2994,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w - 32.0 - tools_w - palette_w - 24.0,
         content_h,
     );
+    // Canvas viewport: inside the card, above the zoom
+    // controls row (40px tall at the card bottom).
+    let canvas_viewport = Rect::new(
+        canvas_area.x() + 1.0,
+        canvas_area.y() + 1.0,
+        (canvas_area.width() - 2.0).max(0.0),
+        (canvas_area.height() - 50.0).max(0.0),
+    );
+    app.canvas_viewport = canvas_viewport;
 
     {
         let mut p = Painter::new(fb);
@@ -2785,7 +3020,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         draw_toolbar(app, text, &mut p, toolbar_y, w, &pal);
         app.hits.push_semantic(
-            canvas_area,
+            canvas_viewport,
             "canvas",
             HitMeta::button(format!(
                 "Canvas {} by {} pixels, {} tool, layer {}",
@@ -2817,14 +3052,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let cs = (fit * app.zoom).max(0.02);
         let dest_w = app.canvas.width as f32 * cs;
         let dest_h = app.canvas.height as f32 * cs;
-        let dest = Rect::new(
+        let home = Point::new(
             canvas_area.x() + (canvas_area.width() - dest_w) / 2.0,
             canvas_area.y() + (canvas_area.height() - 36.0 - dest_h) / 2.0,
-            dest_w,
-            dest_h,
         );
-        app.canvas_dest = dest;
+        app.canvas_home = home;
+        app.canvas_dest = Rect::new(home.x, home.y, dest_w, dest_h);
+        app.clamp_pan();
+        let dest = app.canvas_dest;
         app.canvas_scale = cs;
+        p.push_clip(canvas_viewport);
         p.shadow(
             dest,
             4.0,
@@ -2860,6 +3097,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             yy += cell;
             row += 1;
         }
+        p.pop_clip();
     }
 
     // Blit canvas pixels (nearest neighbour, alpha over checker).
@@ -2868,6 +3106,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
+        // Canvas overlays (border, shape preview, brush ring,
+        // selection/text handles, text entry) clip to the
+        // viewport; the IME candidate popup and everything
+        // after it draw unclipped.
+        p.push_clip(canvas_viewport);
+        let mut canvas_clipped = true;
         p.border(app.canvas_dest, 2.0, 1.0, pal.border);
         // Shape preview.
         if app.drawing && app.tool.is_shape() {
@@ -3228,6 +3472,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                         py = (by - popup_h - 6.0).max(8.0);
                     }
                     let popup = Rect::new(px, py, popup_w, popup_h);
+                    if canvas_clipped {
+                        p.pop_clip();
+                        canvas_clipped = false;
+                    }
                     p.shadow(
                         popup,
                         8.0,
@@ -3283,6 +3531,71 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     }
                 }
             }
+        }
+        if canvas_clipped {
+            p.pop_clip();
+        }
+        // Edge scrollbars while the zoomed canvas overflows
+        // the viewport: draggable, and keyboard/AT adjustable
+        // (Left/Right) via adjust_slider.
+        app.pan_hbar = None;
+        app.pan_vbar = None;
+        let dest = app.canvas_dest;
+        if dest.width() > canvas_viewport.width() + 0.5 {
+            let track = Rect::new(
+                canvas_viewport.x() + 6.0,
+                canvas_viewport.y() + canvas_viewport.height() - 12.0,
+                (canvas_viewport.width() - 24.0).max(0.0),
+                8.0,
+            );
+            let pos = (canvas_viewport.x() - dest.x()) / (dest.width() - canvas_viewport.width());
+            chrome::draw_scrollbar(
+                &mut p,
+                track,
+                &pal,
+                canvas_viewport.width() / dest.width(),
+                pos,
+                false,
+            );
+            app.hits.push_semantic(
+                track.inflate(4.0),
+                "pan-h",
+                HitMeta::button(format!(
+                    "Pan canvas horizontally, {:.0}% across",
+                    pos.clamp(0.0, 1.0) * 100.0
+                ))
+                .role(ui::Role::ScrollBar)
+                .group("Zoom"),
+            );
+            app.pan_hbar = Some(track);
+        }
+        if dest.height() > canvas_viewport.height() + 0.5 {
+            let track = Rect::new(
+                canvas_viewport.x() + canvas_viewport.width() - 12.0,
+                canvas_viewport.y() + 6.0,
+                8.0,
+                (canvas_viewport.height() - 24.0).max(0.0),
+            );
+            let pos = (canvas_viewport.y() - dest.y()) / (dest.height() - canvas_viewport.height());
+            chrome::draw_scrollbar(
+                &mut p,
+                track,
+                &pal,
+                canvas_viewport.height() / dest.height(),
+                pos,
+                true,
+            );
+            app.hits.push_semantic(
+                track.inflate(4.0),
+                "pan-v",
+                HitMeta::button(format!(
+                    "Pan canvas vertically, {:.0}% down",
+                    pos.clamp(0.0, 1.0) * 100.0
+                ))
+                .role(ui::Role::ScrollBar)
+                .group("Zoom"),
+            );
+            app.pan_vbar = Some(track);
         }
         // Zoom controls under the canvas.
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
@@ -3378,11 +3691,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
 fn blit_canvas(app: &App, fb: &mut Framebuffer, scale: f32) {
     let dest = app.canvas_dest;
+    // Only the part inside the canvas viewport is visible;
+    // a zoomed dest rect extends past the chrome.
+    let Some(visible) = dest.intersect(app.canvas_viewport) else {
+        return;
+    };
     let (fb_w, fb_h) = (fb.width() as i32, fb.height() as i32);
-    let x0 = (dest.x() * scale).round() as i32;
-    let y0 = (dest.y() * scale).round() as i32;
-    let x1 = ((dest.x() + dest.width()) * scale).round() as i32;
-    let y1 = ((dest.y() + dest.height()) * scale).round() as i32;
+    let x0 = (visible.x() * scale).ceil() as i32;
+    let y0 = (visible.y() * scale).ceil() as i32;
+    let x1 = ((visible.x() + visible.width()) * scale).floor() as i32;
+    let y1 = ((visible.y() + visible.height()) * scale).floor() as i32;
     let pixels = fb.pixels_mut();
     for dy in y0.max(0)..y1.min(fb_h) {
         let cy = (((dy as f32 / scale) - dest.y()) / app.canvas_scale) as i32;
@@ -5084,8 +5402,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|a11y-focus]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|a11y-focus|pan]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|pan]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5120,6 +5438,9 @@ objects and layer masks are not transformed).
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
+Zoom (+/-/Fit under the canvas) pans with Space+drag,
+middle-drag, the wheel over the canvas, or the edge
+scrollbars; Fit/New/Open recentre.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush/text size.
 Honest limits: text bold is synthetic, IME composition
 sits at the entry caret in the chosen face only (no
@@ -5173,6 +5494,18 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.tool = Tool::Select;
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.selection_action("copy");
+            true
+        }
+        "pan" => {
+            // Zoomed in and panned toward the lower-right
+            // (house/path/selection region): edge scrollbars
+            // show, canvas clipped to the viewport.
+            app.tool = Tool::Select;
+            app.zoom = 2.5;
+            app.pan = (-520.0, -300.0);
+            app.status =
+                "Zoomed and panned: Space+drag, middle-drag, wheel or scrollbars pan; Fit recentres."
+                    .into();
             true
         }
         "picker" => {
@@ -5478,6 +5811,42 @@ fn main() {
                 app.pointer_up();
                 dirty = true;
             }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Middle,
+                ..
+            }) => {
+                app.pan_pointer_down(Point::new(x as f32, y as f32));
+                dirty = true;
+            }
+            Some(Event::MouseUp {
+                button: MouseButton::Middle,
+                ..
+            }) => {
+                if app.pan_drag.is_some() {
+                    app.pointer_up();
+                }
+                dirty = true;
+            }
+            Some(Event::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                ..
+            }) => {
+                if app.wheel_pan(Point::new(x as f32, y as f32), delta_x, delta_y) {
+                    dirty = true;
+                }
+            }
+            Some(Event::Key {
+                key: PKey::Space,
+                pressed: false,
+                ..
+            }) => {
+                app.space_held = false;
+            }
             Some(Event::Text(s)) => {
                 app.handle_text_input(&s);
                 dirty = true;
@@ -5501,6 +5870,8 @@ fn main() {
                 if let Some(entry) = &mut app.text_entry {
                     entry.cancel_composition();
                 }
+                app.space_held = false;
+                app.pan_drag = None;
                 dirty = true;
             }
             Some(Event::Key {
@@ -5509,7 +5880,18 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
-                if app.handle_a11y_key(key, modifiers) {
+                // Space held over the canvas pans (Space+drag);
+                // with a control focused it still activates it,
+                // and while typing it stays text.
+                let space_pan = key == PKey::Space
+                    && !app.font_picker_open
+                    && app.text_entry.is_none()
+                    && !app.focus_path
+                    && !app.focus_hex
+                    && matches!(app.a11y.focused_id(), None | Some("canvas"));
+                if space_pan {
+                    app.space_held = true;
+                } else if app.handle_a11y_key(key, modifiers) {
                     // consumed; redraw below
                 } else if app.font_picker_open {
                     match key {
@@ -5883,6 +6265,7 @@ mod gui_wiring_tests {
         assert!((app.gradient_angle - 90.0).abs() < 0.01);
         // A dynamic stroke really paints, tapered at the ends.
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.brush_radius = 12.0;
         app.pointer_down(Point::new(100.0, 320.0));
@@ -5899,6 +6282,7 @@ mod gui_wiring_tests {
     fn text_tool_commit_undo_cancel_and_empty() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Select Text via the same hit id the grid pushes.
         let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
@@ -5968,6 +6352,7 @@ mod gui_wiring_tests {
     fn font_picker_select_confirm_cancel_and_commit() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Inject an embedded-only catalog so the test never
         // scans the host's font directories.
@@ -6066,6 +6451,7 @@ mod gui_wiring_tests {
     fn editable_text_select_drag_double_click_edit_and_delete() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.tool = Tool::Text;
         // Commit creates a retained object, not layer pixels.
@@ -6475,5 +6861,116 @@ mod gui_wiring_tests {
         app.activate("adjust-as-layer");
         app.activate("hue");
         assert_eq!(app.doc.active_layer().name, "Hue Shift adjustment");
+    }
+
+    #[test]
+    fn pan_clamps_to_viewport_and_resets_on_fit_and_new() {
+        // Fits (or non-finite): no pan. Overflows: pan range
+        // is exactly where the canvas still covers the viewport.
+        assert_eq!(clamp_pan_axis(50.0, 10.0, 300.0, 0.0, 400.0), 0.0);
+        assert_eq!(clamp_pan_axis(f32::NAN, 0.0, 800.0, 100.0, 400.0), 0.0);
+        assert_eq!(clamp_pan_axis(999.0, 0.0, 800.0, 100.0, 400.0), 100.0);
+        assert_eq!(clamp_pan_axis(-999.0, 0.0, 800.0, 100.0, 400.0), -300.0);
+        assert_eq!(clamp_pan_axis(-50.0, 0.0, 800.0, 100.0, 400.0), -50.0);
+
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_viewport = Rect::new(100.0, 100.0, 400.0, 300.0);
+        app.canvas_home = Point::new(0.0, 0.0);
+        app.canvas_dest = Rect::new(0.0, 0.0, 800.0, 600.0);
+        app.canvas_scale = 800.0 / 960.0;
+        app.zoom = 2.0;
+        app.pan_by(-9999.0, 9999.0);
+        assert_eq!(app.pan, (-300.0, 100.0));
+        // Dest moved with the pan: hit-testing stays consistent.
+        assert_eq!((app.canvas_dest.x(), app.canvas_dest.y()), (-300.0, 100.0));
+        // Wheel pans only over the viewport, scroll-down = content up.
+        assert!(!app.wheel_pan(Point::new(50.0, 50.0), 0.0, 1.0));
+        assert!(app.wheel_pan(Point::new(200.0, 200.0), 0.0, -1.0));
+        assert_eq!(app.pan.1, 100.0); // already at the clamp
+        assert!(app.wheel_pan(Point::new(200.0, 200.0), -1.0, 1.0));
+        assert_eq!(app.pan, (-252.0, 52.0));
+        // Fit and New both recentre.
+        app.activate("zoom-fit");
+        assert_eq!((app.zoom, app.pan), (1.0, (0.0, 0.0)));
+        app.zoom = 3.0;
+        app.pan = (-100.0, -80.0);
+        app.activate("new");
+        assert_eq!((app.zoom, app.pan), (1.0, (0.0, 0.0)));
+    }
+
+    #[test]
+    fn space_middle_and_scrollbar_drag_pan_without_drawing() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_viewport = Rect::new(100.0, 100.0, 400.0, 300.0);
+        app.canvas_home = Point::new(0.0, 0.0);
+        app.canvas_dest = Rect::new(0.0, 0.0, 800.0, 600.0);
+        app.canvas_scale = 800.0 / 960.0;
+        let pixels_before = app.canvas.pixels.clone();
+        // Space+drag pans, does not draw.
+        app.space_held = true;
+        app.pointer_down(Point::new(200.0, 200.0));
+        app.pointer_move(Point::new(150.0, 170.0));
+        assert_eq!(app.pan, (-50.0, -30.0));
+        assert!(!app.drawing);
+        app.pointer_up();
+        assert!(app.pan_drag.is_none());
+        assert!(app.status.contains("Fit recentres"), "{}", app.status);
+        app.space_held = false;
+        // Middle-drag pans from the viewport, clamps at edges.
+        app.pan_pointer_down(Point::new(200.0, 200.0));
+        app.pointer_move(Point::new(2000.0, -2000.0));
+        assert_eq!(app.pan, (100.0, -200.0));
+        app.pointer_up();
+        // Outside the viewport middle-drag does nothing.
+        app.pan_pointer_down(Point::new(20.0, 20.0));
+        assert!(app.pan_drag.is_none());
+        // Scrollbar drag maps track fraction to pan range.
+        app.pan_hbar = Some(Rect::new(106.0, 388.0, 376.0, 8.0));
+        app.pointer_down(Point::new(478.0, 392.0));
+        assert!(matches!(app.pan_drag, Some(PanDrag::HBar)));
+        assert_eq!(app.pan.0, -300.0);
+        app.pointer_move(Point::new(110.0, 392.0));
+        assert_eq!(app.pan.0, 100.0);
+        app.pointer_up();
+        // Keyboard/AT adjustment on both scrollbar ids.
+        assert!(app.adjust_slider("pan-h", true));
+        assert_eq!(app.pan.0, 52.0);
+        assert!(app.adjust_slider("pan-v", false));
+        assert_eq!(app.pan.1, -152.0);
+        assert_eq!(app.canvas.pixels, pixels_before);
+    }
+
+    #[test]
+    fn pan_view_draws_scrollbars_and_hit_testing_follows_pan() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        assert!(apply_screenshot_view(&mut app, "pan"));
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        let vp = app.canvas_viewport;
+        let dest = app.canvas_dest;
+        // Zoomed dest overflows and still covers the viewport.
+        assert!(dest.width() > vp.width() && dest.height() > vp.height());
+        assert!(dest.x() <= vp.x() && dest.y() <= vp.y());
+        assert!(dest.x() + dest.width() >= vp.x() + vp.width());
+        assert!(dest.y() + dest.height() >= vp.y() + vp.height());
+        assert_ne!(app.pan, (0.0, 0.0));
+        // Both scrollbars present and hit-testable.
+        let hbar = app.pan_hbar.expect("horizontal scrollbar");
+        let vbar = app.pan_vbar.expect("vertical scrollbar");
+        assert_eq!(app.hits.hit(hbar.center()), Some("pan-h"));
+        assert_eq!(app.hits.hit(vbar.center()), Some("pan-v"));
+        // Pointer mapping follows the panned dest, and points
+        // over the chrome are not canvas.
+        let centre = vp.center();
+        let (cx, cy) = app.to_canvas(centre).expect("viewport centre is canvas");
+        assert!((cx - (centre.x - dest.x()) / app.canvas_scale).abs() < 0.01);
+        assert!((cy - (centre.y - dest.y()) / app.canvas_scale).abs() < 0.01);
+        assert!(app.to_canvas(Point::new(20.0, 200.0)).is_none());
+        // Fit recentres and the scrollbars go away.
+        app.activate("zoom-fit");
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        assert_eq!(app.pan, (0.0, 0.0));
+        assert!(app.pan_hbar.is_none() && app.pan_vbar.is_none());
     }
 }
