@@ -7,6 +7,18 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (worker PRs #41-48, round8-prep, 2026-12-17)
+- **Chief integration**: PR #41 qpdf corpus, #42 Terminal
+  a11y, #43 Paint a11y, #44 Text Editor a11y, #45 Task
+  Manager a11y (macOS CI test bug fixed chief-side:
+  synthetic row seeded where no process sampler exists),
+  #46 SILK stages 1-2 (supersedes PR #30 stage 1), #48
+  HE-AAC SBR stage-1 parsing. PR #47 RAR4 v29 compressed
+  skipped as fully duplicated by round-6 404b2cf (more
+  complete local implementation). Gallery 1183 to 1195
+  PNGs (+12 a11y-focus Light/Dark/Glass); sha256 audit
+  finds no new exact duplicates.
+
 ### Added (HE-AAC SBR stage-1 parsing, 2026-12-17)
 - **Media**: SBR extension payloads in AAC fill elements
   are now stage-1 parsed (`aac_sbr`): CRC form located

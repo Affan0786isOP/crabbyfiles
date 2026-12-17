@@ -1069,8 +1069,8 @@ nothing here claims real-Windows/Mac proof.
   validated by poppler `pdfsig`/NSS or OpenSSL 3.0 (field,
   signer, ranges, coverage parse; CMS math via
   `openssl pkeyutl`); ECDSA/RSA needs a new audited
-  dependency. Acrobat/qpdf corpus still owed (Remaining
-  #3). No UI change, no screenshots.
+  dependency. Acrobat corpus still owed (Remaining #3;
+  qpdf corpus landed PR #41, see round8-prep Closed). No UI change, no screenshots.
 - Image Viewer: animated WebP playback (every composited
   frame, not just the first) via a window-free `anim`
   module unifying GIF/WebP playback: authored per-frame
@@ -1141,6 +1141,43 @@ nothing here claims real-Windows/Mac proof.
   (only the pre-existing media-aac-huffman trio
   byte-identical to media-aac-synth). No new
   dependencies, no telemetry, no spending.
+
+## Closed 2026-12-17 (worker PRs #41-48, round8-prep integration)
+
+- PDF: qpdf 12.4 producer corpus (PR #41) — linearized,
+  AES-256 R6 user/owner, object-stream and linearized+R6
+  fixtures open/decrypt/extract/validate clean; hint
+  validation relaxed where qpdf writes placeholders.
+  Acrobat-produced and true hybrid /XRefStm producer
+  files still owed (Remaining #3).
+- Terminal/Paint/Text Editor/Task Manager: keyboard +
+  AT-SPI accessibility wiring (PRs #42-45, issue #9) —
+  every control named/roled via `push_semantic`, Tab
+  traversal with visible ring, mnemonics, AT-SPI
+  publication on Unix; Light/Dark/Glass a11y-focus
+  screenshots each (gallery 1183 to 1195). Not verified
+  with a real screen reader. PR #45's macOS CI failure
+  was a real test bug (no macOS process sampler, so
+  End task stayed disabled/unreachable); fixed chief-side
+  by seeding a synthetic row in the test.
+- Media: SILK/Hybrid Opus LP-layer stages 1-2 (PR #46,
+  superseding PR #30 stage 1) — LSF stage-2 residuals,
+  interpolation, pitch/LTP, LCG seed on libopus
+  NB/MB/WB/Hybrid fixtures; LSF reconstruction,
+  excitation and LPC synthesis still missing, Opus
+  stays indexed-only.
+- Media: HE-AAC SBR stage-1 extension parsing (PR #48)
+  — header/grid/dtdf parsed from fill elements and
+  flagged unapplied; envelope/QMF reconstruction and
+  PS still missing, HE-AAC stays indexed-only.
+- Archive: PR #47 (RAR4 v29 compressed) NOT merged —
+  fully duplicated by round-6 commit 404b2cf already
+  on main, which is the more complete implementation
+  (dictionary-size handling, split compressed entries,
+  encrypted-entry wiring, three compressed-entry
+  tests vs the worker's two); worker fixtures were
+  libarchive-cross-checked but add no new coverage
+  over the local spec-crafted suite.
 
 ## Remaining, ranked
 
@@ -1220,10 +1257,10 @@ nothing here claims real-Windows/Mac proof.
    scale set: 100%/125%/150% x Light/Dark/Glass via
    tools/render-scale-screenshots.sh, visually inspected),
    Clock 36, Clipboard 36 (pinned/watch/revealed +
-   a11y-focus states), Terminal 36, Task Manager 30,
-   Paint 33, Text Editor 31, Calculator 18, Image
+   a11y-focus states), Terminal 39, Task Manager 33,
+   Paint 36, Text Editor 34, Calculator 18, Image
    Viewer 24, Store 21, Browser 77, Calendar 39,
-   Office 48, Media 40; gallery 1183 PNGs, index counts
+   Office 48, Media 40; gallery 1195 PNGs, index counts
    verified against disk, all PNGs referenced in the
    index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to
