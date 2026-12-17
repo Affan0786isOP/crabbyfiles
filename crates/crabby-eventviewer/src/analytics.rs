@@ -177,6 +177,15 @@ impl EventSort {
             Self::Provider => "Provider",
         }
     }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "newest" | "newest first" => Some(Self::Newest),
+            "oldest" | "oldest first" => Some(Self::Oldest),
+            "severity" => Some(Self::Severity),
+            "provider" => Some(Self::Provider),
+            _ => None,
+        }
+    }
     pub fn next(self) -> Self {
         match self {
             Self::Newest => Self::Severity,
