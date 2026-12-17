@@ -185,11 +185,12 @@ pub use celt::{
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use h264::{
-    parse_annex_b_access_units, parse_avcc, parse_cabac_b_slice, parse_cabac_i_slice, parse_cabac_p_slice, parse_cavlc_i_slice,
-    parse_cavlc_slice, parse_nal_header, parse_pps, parse_slice_header, parse_sps, split_annex_b,
-    split_length_prefixed, AccessUnitInfo, AvccConfig, CabacMacroblockInfo, CabacSlice, CavlcBlock,
-    CavlcISlice, CavlcSlice, InterMbKind, IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition,
-    NalHeader, NalType, Pps, SliceHeader, SliceType, Sps, VuiParams,
+    parse_annex_b_access_units, parse_avcc, parse_cabac_b_slice, parse_cabac_i_slice,
+    parse_cabac_p_slice, parse_cavlc_i_slice, parse_cavlc_slice, parse_nal_header, parse_pps,
+    parse_slice_header, parse_sps, split_annex_b, split_length_prefixed, AccessUnitInfo,
+    AvccConfig, CabacMacroblockInfo, CabacSlice, CavlcBlock, CavlcISlice, CavlcSlice, InterMbKind,
+    IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition, NalHeader, NalType, Pps, SliceHeader,
+    SliceType, Sps, VuiParams,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{
