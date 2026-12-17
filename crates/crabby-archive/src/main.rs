@@ -2634,18 +2634,20 @@ fn parse_args() -> (Theme, Option<PathBuf>, Locale) {
             "--help" | "-h" => {
                 println!(
                     "Crabby Archive — archive manager on the Crabby engine\n\
-                     Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]\n\
+                     Usage: crabby-archive [--theme light|dark|glass] [--locale en|fr|de|es] [ARCHIVE]\n\
                      Keys: Tab/Shift+Tab focus, arrows in lists, Enter/Space activate,\n\
                      Alt+E/T/I/P/F mnemonics, E extract, T test, I inspect, P preview,\n\
                      Ctrl+F filter, Esc closes dialogs / clears filter."
                 );
                 std::process::exit(0);
             }
-            "--locale" => {
-                if let Some(l) = args.next().as_deref().and_then(Locale::parse) {
-                    locale = l;
+            "--locale" => match args.next().as_deref().and_then(Locale::parse) {
+                Some(l) => locale = l,
+                None => {
+                    eprintln!("crabby-archive: --locale expects en|fr|de|es");
+                    std::process::exit(2);
                 }
-            }
+            },
             "--theme" => match args.next().as_deref() {
                 Some("dark") => theme = suite::theme_for(ThemeKind::Dark),
                 Some("glass") => theme = suite::theme_for(ThemeKind::Glass),
