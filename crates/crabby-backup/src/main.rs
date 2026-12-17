@@ -648,12 +648,13 @@ impl App {
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = format!(
-                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} empty dirs created",
+                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created",
                     target.display(),
                     r.copied,
                     r.overwritten,
                     r.renamed,
                     r.skipped,
+                    r.metadata_updated,
                     r.empty_dirs_created
                 );
                 self.dialog = false;
