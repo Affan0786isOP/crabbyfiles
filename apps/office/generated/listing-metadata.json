@@ -1,0 +1,57 @@
+{
+  "generated_from": "apps/office/app.toml",
+  "name": "Crabby Office",
+  "package_id": "crabby-office",
+  "crate_name": "crabby-office",
+  "version": "0.2.0",
+  "tag_prefix": "office-v",
+  "update_channel": "office-stable",
+  "short_description": "Writer, Sheets and Slides with real document, spreadsheet and presentation models \u2014 pure Rust, no webview.",
+  "long_description_status": "owner-fill-in",
+  "keywords": [
+    "office",
+    "documents",
+    "spreadsheet",
+    "presentations"
+  ],
+  "category": "office-suite",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/office",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "docx",
+      "xlsx",
+      "pptx",
+      "odt",
+      "ods",
+      "odp",
+      "csv"
+    ],
+    "mime_types": [
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/vnd.oasis.opendocument.text",
+      "application/vnd.oasis.opendocument.spreadsheet",
+      "application/vnd.oasis.opendocument.presentation",
+      "text/csv"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-office.svg",
+  "honest_limits": [
+    "Format fidelity vs Microsoft Office/LibreOffice is not yet proven on real-world files.",
+    "Not yet released as a standalone download."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal)."
+  ]
+}
