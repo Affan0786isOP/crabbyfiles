@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::analysis::{
-    breakdown_between, geometric_mean, histogram, linear_regression, loan,
+    breakdown_between, business_days_between, geometric_mean, histogram, linear_regression, loan,
     median_absolute_deviation, outliers, parse_dataset, percentile, percentile_rank,
     spearman_correlation, standard_error_mean, summarize, trimmed_mean, z_score, Date,
 };
@@ -3029,7 +3029,20 @@ fn draw_date_stats_tab(
         13.5,
         pal.muted,
     );
-    cy += 76.0;
+    let (iso_y, iso_w, _) = app.date_a.iso_week();
+    text.draw(
+        p,
+        &format!(
+            "{} business days (Mon-Fri)  ·  From is ISO {iso_y}-W{iso_w:02}, day {}",
+            format_number(business_days_between(app.date_a, app.date_b) as f64),
+            app.date_a.day_of_year()
+        ),
+        x + 18.0,
+        cy + 74.0,
+        13.0,
+        pal.muted,
+    );
+    cy += 98.0;
     // Add days.
     text.draw(p, "From + days:", x + 18.0, cy + 20.0, 13.0, pal.muted);
     let mut bx = x + 118.0;
