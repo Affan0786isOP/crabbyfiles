@@ -3680,7 +3680,7 @@ Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
 markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|
-library|search|a11y-focus renders those states for screenshots.
+library|search|a11y-focus|pinned|trash renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
 Keyboard: Tab/Shift+Tab move focus through every control,
@@ -3787,6 +3787,24 @@ fn main() {
             Ok("a11y-focus") => {
                 app.status =
                     "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
+            }
+            Ok("pinned") => {
+                app.view = View::Pinned;
+                let ids = app.visible_ids();
+                app.selected = ids.first().copied();
+                app.sync_buffers();
+                app.status = "Pinned notes stay at the top of the list.".into();
+            }
+            Ok("trash") => {
+                app.view = View::Trash;
+                let ids = app.visible_ids();
+                app.selected = ids.first().copied();
+                app.sync_buffers();
+                // Armed permanent-delete confirmation, as after the
+                // first Delete click in the Trash view.
+                app.confirm_purge = app.selected;
+                app.status =
+                    "In Trash: Restore brings it back, Delete again permanently deletes.".into();
             }
             _ => {}
         }
