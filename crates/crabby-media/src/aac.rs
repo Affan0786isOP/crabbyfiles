@@ -806,6 +806,9 @@ pub struct AdtsIndex {
     /// them — that needs the element walk; call
     /// [`verify_adts_frame_crc`] per frame for a verdict.
     pub crc_protected_frames: usize,
+    /// PCE from the first frame when channel_configuration
+    /// is 0 (layout deferred to program config).
+    pub program_config: Option<crate::aac_spectral::AacProgramConfig>,
 }
 
 impl AdtsIndex {
@@ -899,7 +902,15 @@ impl AdtsIndex {
             .iter()
             .filter(|f| !f.header.protection_absent)
             .count();
+        let program_config = if first.channel_configuration == 0 {
+            frames
+                .first()
+                .and_then(|f| crate::aac_spectral::scan_program_config(&data[f.payload_range()]))
+        } else {
+            None
+        };
         Ok(Self {
+            program_config,
             frames,
             total_samples,
             duration_secs,
@@ -933,13 +944,22 @@ impl AdtsIndex {
         let bytes: usize = self.frames.iter().map(|f| f.header.frame_length).sum();
         (bytes as f64 * 8.0 / self.duration_secs) as u32
     }
-    /// Format of the first frame. Channels are 0 when the
-    /// stream defers layout to a program config element.
+    /// Resolved channels: header config, else PCE layout.
+    pub fn resolved_channels(&self) -> Option<u16> {
+        self.first_header()
+            .channels
+            .or_else(|| {
+                self.program_config
+                    .as_ref()
+                    .map(|p| p.channel_count() as u16)
+            })
+            .filter(|&c| c > 0)
+    }
     pub fn format(&self) -> AudioFormat {
         let first = self.first_header();
         AudioFormat {
             sample_rate: first.sample_rate,
-            channels: first.channels.unwrap_or(0),
+            channels: self.resolved_channels().unwrap_or(0),
         }
     }
 
@@ -1196,7 +1216,7 @@ impl AacDecoder {
                 header.profile.label()
             ));
         }
-        match header.channels {
+        match self.index.resolved_channels() {
             Some(1) | Some(2) => None,
             Some(ch) => Some(format!(
                 "AAC-LC {ch}-channel playback is not implemented yet \
@@ -1204,8 +1224,9 @@ impl AacDecoder {
                  synthesis is wired, multichannel is not)"
             )),
             None => Some(
-                "AAC-LC with program-config-defined layout is not implemented \
-                 yet (ADTS frames are indexed for duration/seek)"
+                "AAC-LC channel_configuration 0 without a leading \
+                 program config element: layout unknown (ADTS frames \
+                 are indexed for duration/seek)"
                     .into(),
             ),
         }
@@ -1234,7 +1255,7 @@ impl AacDecoder {
                 first.channel_configuration
             )));
         }
-        let channels = first.channels.unwrap_or(0) as usize;
+        let channels = self.index.resolved_channels().unwrap_or(0) as usize;
         let payload = &self.data[entry.payload_range()];
         // One ADTS frame can carry several raw data blocks,
         // each byte-aligned after the previous.
