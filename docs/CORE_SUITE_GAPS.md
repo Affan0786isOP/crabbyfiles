@@ -803,8 +803,8 @@ nothing here claims real-Windows/Mac proof.
    unit-tested with synthetic buffers), and a macOS I/O
    counter source (still honestly unsupported).
 6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
-   Terminal 27, Task Manager 21, Paint 21, Text Editor 19
-   after round 4; gallery 1066 PNGs, index counts
+   Terminal 27, Task Manager 21, Paint 30, Text Editor 19
+   after round 4 + Paint coverage round; gallery 1075 PNGs, index counts
    verified against disk, sha256 audit finds no exact
    duplicates, all PNGs referenced in the index.
 7. Real-hardware verification debt across all apps: Windows
