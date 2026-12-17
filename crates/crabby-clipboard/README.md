@@ -116,12 +116,18 @@ transform-preview states).
   (possible only via many large pinned entries, which are
   cap-exempt) is refused before either file is touched, so
   the previous loadable store and backup survive.
-- `transform` — pure text transforms applied as new entries
-  (original kept); sensitive entries are refused outright,
-  so a transformed secret is never produced or persisted.
-  Hex decode accepts only unseparated even-length hex, and
-  JSON minify validates strictly while copying string,
-  number, and literal tokens verbatim.
+- `transform` — 36 pure text transforms (case incl.
+  Pascal/CONSTANT, slug/snake/camel, line sort/dedupe/
+  natural sort/blank/trim/join, HTML strip/escape/unescape
+  with single-pass entity decoding, URL/email/number
+  extraction, JSON pretty-print/minify (strict validation,
+  tokens copied verbatim), base64/base64url, hex (unseparated
+  even-length only) and URL encode/decode with strict
+  padding/alphabet validation, quoting, Markdown link,
+  line-ending normalisation). Sensitive entries are refused,
+  re-detected from the text rather than trusting the stored
+  flag; input/output caps bound expansion. Results are added
+  as new entries, the original is never destroyed.
 - `agent` — semantic facade: masked list/search with
   re-detected sensitivity, audited sensitive reads,
   sensitive-add refusal, add/delete/clear behind
