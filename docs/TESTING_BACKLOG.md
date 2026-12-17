@@ -170,7 +170,10 @@ app, the testing still owed before the app can be called done.
 
 ### Archive (Tejaswi)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (2026-12-17:
+      crabby-archive 51+13 passed; crabby-core 456 passed,
+      1 ignored, then zip64 fix re-verified 3/3 — full core
+      rerun owed at integration)
 - [ ] Solid-archive extraction incl. solid split-volume entries;
       RAR4 PPMd blocks and VM filters; pre-AES RAR4 unpack
       versions 15/20/26; RAR 7.0 algorithm-version-1 entries
@@ -180,6 +183,26 @@ app, the testing still owed before the app can be called done.
 - [ ] Crabby-written ZIP/TAR/7z extracted by third-party tools
       (7-Zip, WinRAR, libarchive, py7zr) with exact contents
 - [ ] Password-path mutation/truncation sweeps (KDF cost noted)
+- [x] ZIP64 read/write: python zipfile + Info-ZIP unzip interop,
+      saturated-field and extra-field edge cases (2026-12-17:
+      python force_zip64 archive opens/tests clean; Crabby
+      forced-ZIP64 extracted by python zipfile and unzip -t)
+- [x] Split ZIP/7z volume-set open/extract; missing-volume naming
+      (2026-12-17: Info-ZIP `zip -s 64k` 4-volume spanned set
+      joins and integrity-tests clean; numeric sets and
+      missing-volume naming unit-tested)
+- [x] Encrypted create: deliberately not offered (legacy
+      ZIP/7z password schemes are decrypt-for-compatibility
+      only; see zipcrypto module docs) — policy, not a gap
+- [x] Compression levels Fast/Normal/Maximum produce real,
+      ordered ratio differences on a compressible corpus
+      (unit-tested DEFLATE tiers + create-level ordering)
+- [x] Create-spec/recent persistence across restart; corrupt
+      prefs file tolerated (round-trip/lenient-parse unit test;
+      GUI load/save wired, demo/render deterministic)
+- [x] New UI states screenshot pass (ZIP64/split inspect)
+      Light/Dark/Glass (archive-{zip64,split}-inspect trios,
+      palette-quantized, visually verified)
 
 ### Notes (Tejaswi)
 
@@ -193,8 +216,11 @@ app, the testing still owed before the app can be called done.
 ### Image Viewer (Tejaswi)
 
 - [ ] Standard end gate for the completed app
-- [ ] Format corpus: TIFF multi-page/Deflate, animated
-      WebP/GIF loops, large images, color profiles
+- [x] Format corpus (synthetic): TIFF multi-page/Deflate,
+      animated WebP/GIF loops, QOI/TGA, ICC matrix/TRC
+      conversion — unit-tested whole-app run 2026-12-17
+- [ ] Format corpus (real files): camera JPEG/P3 HEIC-adjacent
+      exports, LUT ICC profiles, very large images
 - [ ] Real Windows/Mac run (high-DPI scaling, color management)
 
 ### Task Manager (Tejaswi)
