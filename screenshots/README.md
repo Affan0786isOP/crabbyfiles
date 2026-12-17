@@ -21,7 +21,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/archive](#appsarchive) — 64 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 42 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 92 shots. Crabby Browser engine, reader and JavaScript pages
-- [apps/calculator](#appscalculator) — 39 shots. Crabby Calculator
+- [apps/calculator](#appscalculator) — 48 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 57 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 60 shots. Crabby Clipboard history
 - [apps/clock](#appsclock) — 63 shots. Crabby Clock
@@ -826,6 +826,24 @@ Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regen
 ### calculator-date-stats-light.png
 <img src="apps/calculator/calculator-date-stats-light.png" width="720" alt="calculator-date-stats-light.png">
 
+### calculator-empty-history-dark.png
+<img src="apps/calculator/calculator-empty-history-dark.png" width="720" alt="calculator-empty-history-dark.png">
+
+### calculator-empty-history-glass.png
+<img src="apps/calculator/calculator-empty-history-glass.png" width="720" alt="calculator-empty-history-glass.png">
+
+### calculator-empty-history-light.png
+<img src="apps/calculator/calculator-empty-history-light.png" width="720" alt="calculator-empty-history-light.png">
+
+### calculator-error-dark.png
+<img src="apps/calculator/calculator-error-dark.png" width="720" alt="calculator-error-dark.png">
+
+### calculator-error-glass.png
+<img src="apps/calculator/calculator-error-glass.png" width="720" alt="calculator-error-glass.png">
+
+### calculator-error-light.png
+<img src="apps/calculator/calculator-error-light.png" width="720" alt="calculator-error-light.png">
+
 ### calculator-frequency-units-dark.png
 <img src="apps/calculator/calculator-frequency-units-dark.png" width="720" alt="calculator-frequency-units-dark.png">
 
@@ -864,6 +882,15 @@ Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regen
 
 ### calculator-graphing-light.png
 <img src="apps/calculator/calculator-graphing-light.png" width="720" alt="calculator-graphing-light.png">
+
+### calculator-i18n-es-dark.png
+<img src="apps/calculator/calculator-i18n-es-dark.png" width="720" alt="calculator-i18n-es-dark.png">
+
+### calculator-i18n-es-glass.png
+<img src="apps/calculator/calculator-i18n-es-glass.png" width="720" alt="calculator-i18n-es-glass.png">
+
+### calculator-i18n-es-light.png
+<img src="apps/calculator/calculator-i18n-es-light.png" width="720" alt="calculator-i18n-es-light.png">
 
 ### calculator-light.png
 <img src="apps/calculator/calculator-light.png" width="720" alt="calculator-light.png">
