@@ -388,7 +388,7 @@ impl App {
     /// status line reports exactly which file was written.
     fn toggle_selected_startup(&mut self) {
         let Some(entry) = self.selected_startup().cloned() else {
-            self.status = "Select a startup app first".into();
+            self.status = tr(self.locale, "select_startup_first").into();
             return;
         };
         let user_dir = self.startup.user_dir.clone();
@@ -437,7 +437,7 @@ impl App {
         self.status = if self.tree_mode {
             "Tree view: children under their parent · Left/Right collapse/expand".into()
         } else {
-            "Flat view".into()
+            tr(self.locale, "flat_view").into()
         };
         self.save_tree_prefs();
     }
@@ -663,7 +663,7 @@ impl App {
     /// Two-step kill: first call arms confirmation, second executes.
     fn request_kill(&mut self, signal: KillSignal) {
         let Some(pid) = self.selected else {
-            self.status = "Select a process first".into();
+            self.status = tr(self.locale, "select_process_first").into();
             return;
         };
         if let Err(e) = kill_guard(pid, std::process::id()) {
@@ -705,7 +705,7 @@ impl App {
         kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
     ) -> bool {
         let Some(pid) = self.selected else {
-            self.status = "Select a process first".into();
+            self.status = tr(self.locale, "select_process_first").into();
             return false;
         };
         let plan = match end_tree_plan(&self.rows, pid, std::process::id()) {
@@ -772,7 +772,7 @@ impl App {
     /// second click on the same button executes.
     fn request_suspend_toggle(&mut self) {
         let Some(row) = self.selected_row() else {
-            self.status = "Select a process first".into();
+            self.status = tr(self.locale, "select_process_first").into();
             return;
         };
         let (pid, name, stopped) = (
@@ -818,7 +818,7 @@ impl App {
     /// enforces privilege; failures are reported, never hidden.
     fn request_priority_step(&mut self, raise: bool) {
         let Some(row) = self.selected_row() else {
-            self.status = "Select a process first".into();
+            self.status = tr(self.locale, "select_process_first").into();
             return;
         };
         let (pid, name) = (row.proc.pid, row.proc.name.clone());
@@ -842,7 +842,11 @@ impl App {
                 self.confirm = Some((pid, action));
                 self.status = format!(
                     "{name} priority {current} -> {target}? Click {} again to confirm.",
-                    if raise { "Priority +" } else { "Priority -" }
+                    if raise {
+                        tr(self.locale, "priority_up")
+                    } else {
+                        tr(self.locale, "priority_down")
+                    }
                 );
             }
             Err(e) => {
@@ -947,7 +951,7 @@ impl App {
             "export-snapshot" => self.export_snapshot(),
             "refresh" => {
                 self.refresh();
-                self.status = "Refreshed".into();
+                self.status = tr(self.locale, "refreshed").into();
             }
             "search" => self.search_focus = true,
             "sort:name" => self.set_sort(SortKey::Name),
@@ -1518,7 +1522,9 @@ fn register_hits(
     hits.push_semantic(
         l.refresh_btn,
         "refresh",
-        HitMeta::button("Refresh").access_key('r').shortcut("F5"),
+        HitMeta::button(tr(app.locale, "refresh"))
+            .access_key('r')
+            .shortcut("F5"),
     );
     for (i, tab) in [
         TabChoice::Processes,
@@ -1576,9 +1582,9 @@ fn register_hits(
         "search",
         HitMeta::button(if app.query.is_empty() {
             match app.tab {
-                TabChoice::Startup => "Search startup apps".to_string(),
-                TabChoice::Resource => "Filter interfaces and disks".to_string(),
-                _ => "Search processes".to_string(),
+                TabChoice::Startup => tr(app.locale, "search_startup").to_string(),
+                TabChoice::Resource => tr(app.locale, "filter_resources").to_string(),
+                _ => tr(app.locale, "search_processes").to_string(),
             }
         } else {
             format!("Search, {}", app.query)
@@ -1804,9 +1810,9 @@ fn register_hits(
         },
         _ => {
             if signal == KillSignal::Kill {
-                "Force tree".to_string()
+                tr(app.locale, "force_tree").to_string()
             } else {
-                "End tree".to_string()
+                tr(app.locale, "end_tree").to_string()
             }
         }
     };
@@ -1818,14 +1824,14 @@ fn register_hits(
             "suspend",
             if armed(ConfirmAction::SuspendToggle { stopped }) {
                 if stopped {
-                    "Confirm resume".to_string()
+                    tr(app.locale, "confirm_resume").to_string()
                 } else {
-                    "Confirm suspend".to_string()
+                    tr(app.locale, "confirm_suspend").to_string()
                 }
             } else if stopped {
-                "Resume".to_string()
+                tr(app.locale, "resume").to_string()
             } else {
-                "Suspend".to_string()
+                tr(app.locale, "suspend").to_string()
             },
             has_sel,
         ),
@@ -1833,9 +1839,9 @@ fn register_hits(
             l.prio_down_btn,
             "prio-down",
             if armed(ConfirmAction::PriorityStep { raise: false }) {
-                "Confirm priority down".to_string()
+                tr(app.locale, "confirm_priority_down").to_string()
             } else {
-                "Priority down".to_string()
+                tr(app.locale, "priority_down").to_string()
             },
             has_sel && priority_known,
         ),
@@ -1843,9 +1849,9 @@ fn register_hits(
             l.prio_up_btn,
             "prio-up",
             if armed(ConfirmAction::PriorityStep { raise: true }) {
-                "Confirm priority up".to_string()
+                tr(app.locale, "confirm_priority_up").to_string()
             } else {
-                "Priority up".to_string()
+                tr(app.locale, "priority_up").to_string()
             },
             has_sel && priority_known,
         ),
@@ -1853,9 +1859,9 @@ fn register_hits(
             l.end_btn,
             "end-task",
             if armed(ConfirmAction::Kill(KillSignal::Term)) {
-                "Confirm end task".to_string()
+                tr(app.locale, "confirm_end_task").to_string()
             } else {
-                "End task".to_string()
+                tr(app.locale, "end_task").to_string()
             },
             has_sel,
         ),
@@ -1865,9 +1871,9 @@ fn register_hits(
             l.force_btn,
             "force-kill",
             if armed(ConfirmAction::Kill(KillSignal::Kill)) {
-                "Confirm force kill".to_string()
+                tr(app.locale, "confirm_force_kill").to_string()
             } else {
-                "Force kill".to_string()
+                tr(app.locale, "force_kill").to_string()
             },
             has_sel,
         ),
@@ -1888,7 +1894,7 @@ fn register_hits(
         l.footer,
         "status",
         HitMeta::button(if app.status.is_empty() {
-            "Status".to_string()
+            tr(app.locale, "status").to_string()
         } else {
             format!("Status, {}", app.status)
         })
@@ -1951,9 +1957,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text.draw(
             &mut p,
             match app.tab {
-                TabChoice::Resource => "Filter interface or disk…",
-                TabChoice::Startup => "Search startup apps…",
-                _ => "Search name, command, user or pid…",
+                TabChoice::Resource => tr(app.locale, "filter_hint"),
+                TabChoice::Startup => tr(app.locale, "search_startup"),
+                _ => tr(app.locale, "search_hint"),
             },
             s.x() + 38.0,
             s.center().y + 5.0,
@@ -2042,7 +2048,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         text.draw_center(
             &mut p,
-            if app.tree_mode { "Tree on" } else { "Tree" },
+            if app.tree_mode {
+                tr(app.locale, "tree_on")
+            } else {
+                tr(app.locale, "tree")
+            },
             b.center().x,
             b.center().y + 5.0,
             14.0,
@@ -2911,35 +2921,58 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             let on = app.sort == key;
             draw(p, label, if on { t.text } else { t.text_muted });
         };
-    hdr(p, "Name", SortKey::Name, &|p, s, c| {
+    hdr(p, tr(app.locale, "name"), SortKey::Name, &|p, s, c| {
         text.draw(p, s, cols.name_x, hy, 13.0, c)
     });
-    hdr(p, "PID", SortKey::Pid, &|p, s, c| {
+    hdr(p, tr(app.locale, "pid"), SortKey::Pid, &|p, s, c| {
         text.draw_right(p, s, cols.pid_r, hy, 13.0, c)
     });
-    text.draw(p, "User", cols.user_x, hy, 13.0, t.text_muted);
-    text.draw(p, "State", cols.state_x, hy, 13.0, t.text_muted);
+    text.draw(
+        p,
+        tr(app.locale, "user"),
+        cols.user_x,
+        hy,
+        13.0,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        tr(app.locale, "state"),
+        cols.state_x,
+        hy,
+        13.0,
+        t.text_muted,
+    );
     hdr(p, "CPU %", SortKey::Cpu, &|p, s, c| {
         text.draw_right(p, s, cols.cpu_r, hy, 13.0, c)
     });
-    hdr(p, "Memory", SortKey::Memory, &|p, s, c| {
+    hdr(p, tr(app.locale, "memory"), SortKey::Memory, &|p, s, c| {
         text.draw_right(p, s, cols.mem_r, hy, 13.0, c)
     });
-    hdr(p, "Threads", SortKey::Threads, &|p, s, c| {
-        text.draw_right(p, s, cols.threads_r, hy, 13.0, c)
-    });
-    hdr(p, "CPU time", SortKey::CpuTime, &|p, s, c| {
-        text.draw_right(p, s, cols.time_r, hy, 13.0, c)
-    });
+    hdr(
+        p,
+        tr(app.locale, "threads"),
+        SortKey::Threads,
+        &|p, s, c| text.draw_right(p, s, cols.threads_r, hy, 13.0, c),
+    );
+    hdr(
+        p,
+        tr(app.locale, "cpu_time"),
+        SortKey::CpuTime,
+        &|p, s, c| text.draw_right(p, s, cols.time_r, hy, 13.0, c),
+    );
     // Sort direction triangle next to the active column label.
     {
         let (label, right_edge) = match app.sort {
-            SortKey::Name => ("Name", cols.name_x + text.width("Name", 13.0) + 14.0),
+            SortKey::Name => (
+                tr(app.locale, "name"),
+                cols.name_x + text.width(tr(app.locale, "name"), 13.0) + 14.0,
+            ),
             SortKey::Pid => ("PID", cols.pid_r + 12.0),
             SortKey::Cpu => ("CPU %", cols.cpu_r + 12.0),
-            SortKey::Memory => ("Memory", cols.mem_r + 12.0),
-            SortKey::Threads => ("Threads", cols.threads_r + 12.0),
-            SortKey::CpuTime => ("CPU time", cols.time_r + 12.0),
+            SortKey::Memory => (tr(app.locale, "memory"), cols.mem_r + 12.0),
+            SortKey::Threads => (tr(app.locale, "threads"), cols.threads_r + 12.0),
+            SortKey::CpuTime => (tr(app.locale, "cpu_time"), cols.time_r + 12.0),
         };
         let _ = label;
         let cx = right_edge - 4.0;
@@ -3197,10 +3230,24 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let source_x = l.table.x() + 560.0;
     let cmd_x = l.table.x() + 700.0;
     let hy = l.header.center().y + 5.0;
-    text.draw(p, "Name", name_x, hy, 13.0, t.text_muted);
-    text.draw(p, "Status", status_x, hy, 13.0, t.text_muted);
-    text.draw(p, "Source", source_x, hy, 13.0, t.text_muted);
-    text.draw(p, "Command", cmd_x, hy, 13.0, t.text_muted);
+    text.draw(p, tr(app.locale, "name"), name_x, hy, 13.0, t.text_muted);
+    text.draw(
+        p,
+        tr(app.locale, "status"),
+        status_x,
+        hy,
+        13.0,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        tr(app.locale, "source"),
+        source_x,
+        hy,
+        13.0,
+        t.text_muted,
+    );
+    text.draw(p, tr(app.locale, "command"), cmd_x, hy, 13.0, t.text_muted);
     p.line(
         Point::new(l.table.x() + 12.0, l.header.bottom()),
         Point::new(l.table.right() - 12.0, l.header.bottom()),
@@ -3213,7 +3260,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let msg = if app.startup.entries.is_empty() {
             app.startup.empty_message()
         } else {
-            "No startup apps match your search.".to_string()
+            tr(app.locale, "no_startup_match").to_string()
         };
         // Wrap the honest empty/unsupported explanation instead
         // of clipping it at the panel edge.
@@ -3440,7 +3487,7 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ],
         None => vec![
             tr(app.locale, "details").to_string(),
-            "Select a process".into(),
+            tr(app.locale, "select_process").into(),
         ],
     };
     for (i, line) in lines.iter().enumerate() {
@@ -3512,9 +3559,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text_faint,
         );
         let (label, enabled) = match app.selected_startup() {
-            Some(e) if e.status.is_enabled() => ("Disable", e.can_toggle()),
-            Some(e) => ("Enable", e.can_toggle()),
-            None => ("Enable / Disable", false),
+            Some(e) if e.status.is_enabled() => (tr(app.locale, "disable"), e.can_toggle()),
+            Some(e) => (tr(app.locale, "enable"), e.can_toggle()),
+            None => (tr(app.locale, "enable_disable"), false),
         };
         let b = l.end_btn;
         p.rounded_rect(
@@ -3614,9 +3661,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             app.confirm,
             Some((_, ConfirmAction::EndTree(KillSignal::Kill)))
         ) {
-            "Force tree"
+            tr(app.locale, "force_tree")
         } else {
-            "End tree"
+            tr(app.locale, "end_tree")
         };
         format!("Click {button} again to confirm \u{b7} Escape disarms")
     } else if app.status.is_empty() {
@@ -3683,10 +3730,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         l.suspend_btn,
         match (stopped, suspend_armed) {
-            (true, true) => "Confirm resume?",
-            (true, false) => "Resume",
-            (false, true) => "Confirm suspend?",
-            (false, false) => "Suspend",
+            (true, true) => tr(app.locale, "confirm_resume"),
+            (true, false) => tr(app.locale, "resume"),
+            (false, true) => tr(app.locale, "confirm_suspend"),
+            (false, false) => tr(app.locale, "suspend"),
         },
         has_sel,
     );
@@ -3694,9 +3741,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         l.prio_down_btn,
         if prio_down_armed {
-            "Confirm -?"
+            tr(app.locale, "confirm_priority_down")
         } else {
-            "Priority -"
+            tr(app.locale, "priority_down")
         },
         has_sel && priority_known,
     );
@@ -3704,9 +3751,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         l.prio_up_btn,
         if prio_up_armed {
-            "Confirm +?"
+            tr(app.locale, "confirm_priority_up")
         } else {
-            "Priority +"
+            tr(app.locale, "priority_up")
         },
         has_sel && priority_known,
     );
@@ -3728,9 +3775,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw_center(
         p,
         if end_armed {
-            "Confirm end task?"
+            tr(app.locale, "confirm_end_task")
         } else {
-            "End task"
+            tr(app.locale, "end_task")
         },
         eb.center().x,
         eb.center().y + 5.0,
@@ -3764,9 +3811,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw_center(
         p,
         if end_tree_armed {
-            "Confirm tree?"
+            tr(app.locale, "confirm_tree")
         } else {
-            "End tree"
+            tr(app.locale, "end_tree")
         },
         etb.center().x,
         etb.center().y + 5.0,
@@ -3804,9 +3851,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw_center(
         p,
         if force_tree_armed {
-            "Confirm force?"
+            tr(app.locale, "confirm_force_tree")
         } else {
-            "Force tree"
+            tr(app.locale, "force_tree")
         },
         ftb.center().x,
         ftb.center().y + 5.0,
@@ -3837,9 +3884,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw_center(
         p,
         if force_armed {
-            "Confirm force?"
+            tr(app.locale, "confirm_force_kill")
         } else {
-            "Force kill"
+            tr(app.locale, "force_kill")
         },
         fb2.center().x,
         fb2.center().y + 5.0,
