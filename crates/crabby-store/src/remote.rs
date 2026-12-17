@@ -250,9 +250,15 @@ pub fn is_loopback_host(host: &str) -> bool {
         || host == "[::1]"
         || (host.split('.').count() == 4
             && host.split('.').next() == Some("127")
-            && host
-                .split('.')
-                .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit())))
+            && host.split('.').all(|o| {
+                // Canonical octets only: "127.999.1.1" is not an
+                // IPv4 literal, and a resolver may treat it as a
+                // DNS name — plain http must not follow it off-box.
+                !o.is_empty()
+                    && o.bytes().all(|b| b.is_ascii_digit())
+                    && (o.len() == 1 || !o.starts_with('0'))
+                    && o.parse::<u16>().is_ok_and(|n| n <= 255)
+            }))
 }
 
 fn url_to_string(url: &Url) -> String {
@@ -1859,6 +1865,8 @@ mod tests {
         assert!(is_loopback_host("127.0.0.2"));
         assert!(is_loopback_host("localhost."));
         assert!(!is_loopback_host("127.0.0.1.evil.example"));
+        assert!(!is_loopback_host("127.999.1.1"));
+        assert!(!is_loopback_host("127.000.0.1"));
         assert!(!is_loopback_host("example.com"));
         let good = "crabby-store-staged v1\napp: com.crabbyfiles.files\nversion: 1.0.0\nsha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize: 3\nsource: test\n";
         assert!(parse_marker(good, "crabby-store-staged v1").is_ok());

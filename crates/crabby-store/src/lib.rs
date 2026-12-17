@@ -1469,9 +1469,15 @@ fn artifact_url_ok(url: &str) -> bool {
                 .is_some_and(|first| {
                     *first == "127"
                         && host.split('.').count() == 4
-                        && host
-                            .split('.')
-                            .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()))
+                        && host.split('.').all(|o| {
+                            // Canonical octets only (see remote.rs):
+                            // 127.999.1.1 is a DNS name to some
+                            // resolvers, not a loopback literal.
+                            !o.is_empty()
+                                && o.bytes().all(|b| b.is_ascii_digit())
+                                && (o.len() == 1 || !o.starts_with('0'))
+                                && o.parse::<u16>().is_ok_and(|n| n <= 255)
+                        })
                 });
         return port_ok && loopback && !authority.contains('@');
     }
@@ -2602,6 +2608,8 @@ mod tests {
         assert!(artifact_url_ok("http://[::1]:9000/a.zip"));
         assert!(!artifact_url_ok("http://127.0.0.1.evil.example/a.zip"));
         assert!(!artifact_url_ok("http://localhost.evil.example/a.zip"));
+        assert!(!artifact_url_ok("http://127.999.1.1/a.zip"));
+        assert!(!artifact_url_ok("http://127.000.0.1/a.zip"));
         assert!(!artifact_url_ok("http://example.com/a.zip"));
         assert!(artifact_url_ok("https://example.com/a.zip"));
         assert!(!artifact_url_ok("https://user@example.com/a.zip"));

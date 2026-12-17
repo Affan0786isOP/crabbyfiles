@@ -5116,8 +5116,7 @@ fn main() {
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
-            app.status =
-                "Keyboard focus on Get Crabby Notes. Tab moves, Enter activates.".into();
+            app.status = "Keyboard focus on Get Crabby Notes. Tab moves, Enter activates.".into();
             // Warm draw registers controls; Tab to the Notes
             // action button so the ring is visible.
             draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
@@ -5133,7 +5132,8 @@ fn main() {
             // catalog window with its position label.
             app.category = Some(Category::Productivity);
             app.scroll_rows = 1;
-            app.status = "Productivity category, scrolled. Scroll controls show the visible range.".into();
+            app.status =
+                "Productivity category, scrolled. Scroll controls show the visible range.".into();
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -6021,11 +6021,10 @@ mod gui_wiring_tests {
             assert!(app.a11y.focus("scroll-down"));
         }
         assert!(app.scroll_rows > 0);
-        assert!(
-            app.hits
-                .entries()
-                .any(|(_, id, _)| id == "app-action:com.crabbyfiles.task-manager")
-        );
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, _)| id == "app-action:com.crabbyfiles.task-manager"));
         app.scroll_rows = 0;
         drawn(&mut app);
         // Ctrl+F focuses search; Enter there lands on the first
@@ -6052,10 +6051,7 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(app.view == View::Home);
         drawn(&mut app);
-        assert_eq!(
-            app.a11y.focused_id(),
-            Some("app:com.crabbyfiles.browser")
-        );
+        assert_eq!(app.a11y.focused_id(), Some("app:com.crabbyfiles.browser"));
         // Nav arrows switch views (selection follows focus);
         // Alt+U opens the channel dialog modally on the current
         // channel radio, arrows switch channel, Escape returns
