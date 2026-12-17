@@ -47,17 +47,20 @@
 //!   reference PCM), and AAC-LC mono/stereo ADTS streams
 //!   and MP4/M4A AAC tracks play ([`mp4::index_aac_frames`]
 //!   + [`mp4::Mp4AacDecoder`], ffmpeg M4A fixtures matching
-//!   reference PCM); other AAC profiles/layouts (HE-AAC,
-//!   multichannel, Main/SSR/LTP) stay indexed-only; HE-AAC
-//!   SBR extension payloads are parsed and envelope-decoded
-//!   ([`aac_sbr`]: header/grid/dtdf, band tables,
-//!   envelope/noise Huffman data, QMF analysis/synthesis,
-//!   patch map, limiter table, dequantization, envelope
-//!   gains and HF generation with inverse filtering, gain
-//!   smoothing and noise/sinusoid addition, proven on
-//!   synthetic payloads) and flagged unapplied; decoder
-//!   wiring and PS not
-//!   implemented. ALAC-in-MP4/M4A
+//!   reference PCM); other AAC profiles/layouts (HE-AAC
+//!   v2/PS, multichannel, Main/SSR/LTP) stay indexed-only;
+//!   HE-AAC SBR extension payloads are parsed and
+//!   envelope-decoded ([`aac_sbr`]: header/grid/dtdf, band
+//!   tables, envelope/noise Huffman data, QMF
+//!   analysis/synthesis, patch map, limiter table,
+//!   dequantization, envelope gains and HF generation with
+//!   inverse filtering, gain smoothing and noise/sinusoid
+//!   addition) and wired into the ADTS decoder: implicit
+//!   SBR is probed from the first frames and decodes to
+//!   2x-rate PCM via a per-channel `SbrHfGenerator`, with
+//!   concealed SBR failures surfaced via `sbr_error`; PS
+//!   stereo reconstruction is not implemented.
+//!   ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
