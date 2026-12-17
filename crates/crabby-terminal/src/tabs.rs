@@ -36,8 +36,11 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
         for ch in s.chars() {
             let drop = ch.is_control()
                 || matches!(ch,
-                    '\u{200b}'..='\u{200f}'   // zero-width + directional marks
+                    '\u{061c}'                 // arabic letter mark
+                    | '\u{180e}'               // mongolian vowel separator
+                    | '\u{200b}'..='\u{200f}' // zero-width + directional marks
                     | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
+                    | '\u{2060}'               // word joiner
                     | '\u{2066}'..='\u{2069}' // bidi isolates
                     | '\u{feff}'); // BOM / zero-width no-break space
             if drop {

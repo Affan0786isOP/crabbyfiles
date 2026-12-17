@@ -183,6 +183,9 @@ app, the testing still owed before the app can be called done.
       prediction, inverse transform, motion compensation, loop
       filter) against FFmpeg-decoded frames — currently
       indexed-only, no picture reconstructed
+- [ ] H.264 playback + interop (#213): reconstructed frames
+      through the player pipeline (seek/pause/A-V sync) and
+      interop against FFmpeg/real-camera H.264 streams
 - [ ] AAC multichannel/Main/SSR/LTP and MP4/M4A AAC playback
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
@@ -205,6 +208,10 @@ app, the testing still owed before the app can be called done.
       third-party readers (poppler, Ghostscript, LibreOffice,
       Acrobat when available)
 - [ ] Signature verification against externally signed PDFs
+- [ ] Workspace + fmt gate (#222): full workspace
+      check/test and `cargo fmt --check` once at integration
+      (PDF whole-app landed without the workspace gate; the
+      bus registry test caught the missing adapter verbs)
 
 ### Archive (Tejaswi)
 
@@ -247,6 +254,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
+- [ ] Sync transport + i18n (#214): real sync transport
+      round-trip/conflict handling between two stores, and
+      localized Notes chrome verified in each shipped locale
 - [ ] Search (phrase/exclusion) correctness on a large corpus
 - [ ] Accessibility pass with a real screen reader (Orca/UIA/
       VoiceOver as available)
@@ -283,9 +293,23 @@ app, the testing still owed before the app can be called done.
       version opens, edits, re-saves without data loss
 - [ ] Large-canvas performance; selection transforms (drag-handle
       scaling, free-angle rotation, skew) visual QA
+- [x] Whole-app run (remy/paint-whole): skew H/V pixel+mask+text,
+      canvas resize anchors, layer rename, settings v2 round-trip
+      + v1 upgrade, recent files, unsaved-changes guard, bounded
+      open read, atomic no-clobber export, layer-op undo history,
+      agent verbs, i18n labels — unit tests + Light/Dark/Glass
+      screenshot trios at end gate (paint-skew/image/i18n-es)
 
 ### Text Editor (Remy)
 
+- [x] Whole-app run (remy/editor-whole): atomic GUI save/save-as
+      + overwrite confirmation, session 0600 wiring, regex
+      find/replace, word wrap, editing commands (sort/join/move
+      lines, case, trim, bracket match), grapheme movement,
+      snippet re-indent, indent detection, agent verbs,
+      highlight/match caching — 185 lib + 11 bin tests,
+      Light/Dark/Glass wrap/palette/regex trios visually
+      verified, gallery 1684 exact
 - [ ] Standard end gate for the completed app
 - [ ] LSP against real language servers (rust-analyzer et al.):
       incremental sync, rename F2, find references, diagnostics
@@ -296,6 +320,17 @@ app, the testing still owed before the app can be called done.
 ### Terminal (Remy)
 
 - [ ] Standard end gate for the completed app
+- [x] Whole-app run (remy/terminal-whole) owed tests:
+      theme persistence round-trip + settings-panel theme
+      control, atomic owner-only save/load wiring, execve
+      child-env isolation (real bash PTY), aligned 16 KiB
+      OSC payload cap, profile-import caps, settings +
+      split-down Light/Dark/Glass screenshots with exact
+      gallery recount — evidenced in the PR end gate
+- [ ] Whole-app run leftovers needing real hardware/other
+      lanes: chdir-failure/NUL-arg/Drop-wedged-reader fault
+      injection, Windows ConPTY write path, standalone
+      i18n (suite catalog extraction is chief lane)
 - [ ] Real Windows ConPTY + PowerShell (pwsh → powershell → cmd
       preference) on Roshan's machine
 - [ ] XTWINOPS/selection/scrollback behavior against reference
@@ -304,19 +339,44 @@ app, the testing still owed before the app can be called done.
 
 ### Calculator (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run
+      2026-12-17: fmt check clean, 120 lib + 22 bin tests,
+      Light/Dark/Glass trios visually verified, gallery
+      recounted exact)
 - [ ] Numeric correctness corpus (tangential intersections,
       statistics, unit conversion incl. Frequency) against a
       reference calculator
 - [ ] Accessibility live region with a real screen reader
+- [x] Whole-app run owed tests (all landed with the run): i18n catalog completeness +
+      GUI wiring, ui-* persistence roundtrip/default store,
+      live-region announcement politeness, new unit
+      categories + temperature difference, programmer
+      rotate/arithmetic-shift/shift-count, analysis
+      overflow/caps/outliers/regression-r, date/finance/
+      distribution depth, graph tangential roots/endpoint
+      intersections/improper integrals, agent extended
+      actions, engine erf/sinc/lgamma/mod/rem
 
 ### Clock (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run
+      remy/clock-whole: 74 lib + 17 bin tests, fmt clean,
+      Light/Dark/Glass trios visually verified, gallery
+      recount exact at 1687)
 - [ ] DST rules (incl. Egypt/Cairo) against system tzdata across
       transition boundaries; focus/timer survival across restart
       and system sleep
 - [ ] Notification delivery on real Windows/Mac/Linux
+- [x] Whole-app run (remy/clock-whole) owed at end gate: expanded
+      world catalogue + Israel DST + solar sunrise/sunset vs
+      known almanac values; accent/alias city search; i18n
+      strings (en/es/de/fr/pt) + locale date/hour defaults;
+      agent stopwatch/focus-skip/configure/timer-extend/world
+      search actions (gate-before-lookup, audit); repeating
+      timers + focus daily totals + locale/seconds prefs through
+      store v5 (v2-v4 load, future-version refusal); custom timer
+      label/duration text input; Light/Dark/Glass trios for new
+      states, visually verified; gallery recount exact
 
 ### Clipboard (Remy)
 

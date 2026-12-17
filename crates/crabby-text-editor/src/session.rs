@@ -137,6 +137,8 @@ pub struct FindState {
     pub replace: String,
     pub case_sensitive: bool,
     pub whole_word: bool,
+    /// Regex find mode (additive field; absent in older files).
+    pub regex: bool,
     pub current_match_start: Option<usize>,
 }
 
@@ -169,6 +171,8 @@ pub struct SessionState {
     pub theme: ThemeChoice,
     pub font_size: f32,
     pub outline_open: bool,
+    /// Soft word wrap (additive; absent in older files = off).
+    pub wrap: bool,
     pub tabs: Vec<TabState>,
     pub active: usize,
     /// Most recent first.
@@ -186,6 +190,7 @@ impl Default for SessionState {
             theme: ThemeChoice::Dark,
             font_size: 14.0,
             outline_open: true,
+            wrap: false,
             tabs: Vec::new(),
             active: 0,
             recent: Vec::new(),
@@ -245,6 +250,9 @@ impl SessionState {
 ",
             u8::from(self.outline_open)
         ));
+        if self.wrap {
+            out.push_str("wrap\t1\n");
+        }
         let active = if tabs.is_empty() {
             0
         } else {
@@ -256,11 +264,12 @@ impl SessionState {
         ));
         if !self.find.is_default() && self.find.within_caps() {
             out.push_str(&format!(
-                "find	{}	{}	{}	{}	{}	{}
+                "find	{}	{}	{}	{}	{}	{}	{}
 ",
                 u8::from(self.find.open),
                 u8::from(self.find.case_sensitive),
                 u8::from(self.find.whole_word),
+                u8::from(self.find.regex),
                 self.find
                     .current_match_start
                     .map(|n| n.to_string())
@@ -366,9 +375,8 @@ impl SessionState {
     /// failure. A failed save leaves the previous session
     /// untouched. Note the rename replaces a symlinked
     /// destination itself rather than writing through it.
-    /// The GUI currently writes via `serialize` + its own
-    /// tmp+rename; wiring it to this is the follow-up that
-    /// gets the 0600/capped-read guarantees end to end.
+    /// The GUI writes through this (`App::save_session`), so
+    /// the 0600/capped-read guarantees hold end to end.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         if path.as_os_str().is_empty() {
             return Err(io::Error::new(
@@ -523,6 +531,9 @@ impl SessionState {
                         }
                     }
                 }
+                ["wrap", flag] => {
+                    state.wrap = *flag == "1";
+                }
                 ["active", idx] => {
                     if !seen_active {
                         if let Ok(idx) = idx.parse::<usize>() {
@@ -605,7 +616,12 @@ impl SessionState {
                         }
                     }
                 }
-                ["find", open, case, whole, start, query, replace] => {
+                ["find", open, case, whole, start, query, replace]
+                | ["find", open, case, whole, _, start, query, replace] => {
+                    // The 8-field form carries the regex flag
+                    // after whole-word; the 7-field form is the
+                    // pre-regex record (regex off). Fields are
+                    // re-split below to tell them apart.
                     // Malformed flags or oversize text skip the
                     // line (keeping any earlier valid record);
                     // a garbage/`-` match start degrades to
@@ -616,8 +632,13 @@ impl SessionState {
                         "1" => Some(true),
                         _ => None,
                     };
-                    if let (Some(open), Some(case), Some(whole)) =
-                        (flag(open), flag(case), flag(whole))
+                    let regex = if fields.len() == 8 {
+                        flag(fields[4])
+                    } else {
+                        Some(false)
+                    };
+                    if let (Some(open), Some(case), Some(whole), Some(regex)) =
+                        (flag(open), flag(case), flag(whole), regex)
                     {
                         let find = FindState {
                             open,
@@ -625,6 +646,7 @@ impl SessionState {
                             replace: unescape(replace),
                             case_sensitive: case,
                             whole_word: whole,
+                            regex,
                             current_match_start: start.parse().ok(),
                         };
                         if find.within_caps() {
@@ -882,6 +904,7 @@ mod tests {
             theme: ThemeChoice::Glass,
             font_size: 16.0,
             outline_open: false,
+            wrap: true,
             tabs: vec![
                 TabState {
                     path: Some(PathBuf::from("/home/u/dev/main.rs")),
@@ -910,6 +933,7 @@ mod tests {
                 replace: "x\ty".into(),
                 case_sensitive: true,
                 whole_word: true,
+                regex: true,
                 current_match_start: Some(42),
             },
         }

@@ -23,8 +23,13 @@ it never silently substitutes another shell.
 ## Use
 
 ```sh
-cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
+cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR] [DIR]
 ```
+
+Unknown options, a missing option value, an unknown profile
+or a second directory argument are errors (exit 2 with
+usage), never silently ignored. `--help` prints usage;
+`--version` prints the crate version.
 
 - `+ PowerShell` / `+ bash` buttons, `+` for the default profile
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
@@ -51,7 +56,9 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   count, Esc closes; matches refresh as output streams without
   yanking the view. No regex find.
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
-  dark terminal surface in every theme, like Windows Terminal)
+  dark terminal surface in every theme, like Windows Terminal).
+  The choice is persisted in the session file and restored on
+  start (the `CRABBY_TERMINAL_THEME` QA override wins when set)
 - **Selection + clipboard** (`src/selection.rs`): drag to select
   (stream selection over scrollback + live screen, highlight in
   the pane), **Alt+drag selects a rectangular block** — the same
@@ -90,9 +97,10 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   bar (or Ctrl+,) opens a settings panel with the current
   size and −/+/Reset controls (Esc closes; +/−/0 work while
   it is open) — the same clamp/persist/geometry path as the
-  keyboard zoom, with accessible names/roles. Font size is
-  the panel's only setting; it says so and shows the
-  persistence state honestly.
+  keyboard zoom, with accessible names/roles. The panel also
+  carries the theme cycle button (same path as Ctrl+Shift+L);
+  both settings persist in the session file, and the panel
+  says so honestly.
 - **Link detection** (`src/links.rs`): URLs (incl. bare `www.`,
   bracketed IPv6 hosts, bare `host:port/path` dev servers,
   Markdown-embedded links and scp-like git remotes), e-mail
@@ -112,8 +120,13 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - **Profile import** (`src/profile_import.rs`):
   `crabby-terminal --import-profiles <file>` reads Windows
   Terminal `settings.json` (JSONC), `alacritty.toml` or
-  `kitty.conf` and prints importable profiles plus what was
-  skipped and why (hidden/generated profiles, unset shell).
+  `kitty.conf` (VS Code settings too) and prints importable
+  profiles plus what was skipped and why (hidden/generated
+  profiles, unset shell). The file is untrusted input: reads
+  are bounded (4 MiB, regular files only), JSON nesting is
+  depth-capped, profile/field counts are capped, and the
+  printed report is stripped of control/bidi characters so a
+  hostile config cannot inject escapes into your terminal.
 - **Session persistence** (`src/persistence.rs`): on by default
   in the per-OS config dir (`~/.config/crabby-terminal/` on
   Linux, `%APPDATA%\CrabbyTerminal\` on Windows,
@@ -121,7 +134,10 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   `CRABBY_TERMINAL_SESSION=<path>` relocates the file and
   `=off` disables it. Tabs/profiles/cwds, the active tab, the
   split layout and the font size are restored on start and
-  saved on zoom/close. Layout, directories and font only —
+  saved on zoom/theme change/close through the atomic
+  owner-only library path (temp file + rename, 0600 on Unix,
+  bounded non-regular-refusing load). Layout, directories,
+  font and theme only —
   running processes and scrollback cannot survive a restart
   and are not claimed to. Older session files without a
   `font-size` line restore at the default 13pt; out-of-range
@@ -239,7 +255,15 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   output, carries sequences split across read chunks, and only
   adopts absolute, control-free OSC 7 cwds; OSC titles are
   control-stripped and capped before reaching tab labels.
-  Modified keys encode xterm-style (Ctrl+Right = `CSI 1;5C`,
+  On Unix the child environment is built explicitly and
+  handed to `execve` (TERM/COLORTERM forced for the child
+  only; the app's own environment is never mutated, so
+  parallel tab spawns cannot race it), bare program names
+  resolve only through absolute PATH entries (a relative
+  entry cannot let the tab's cwd choose the shell), a failed
+  `chdir` exits instead of exec'ing in the wrong directory,
+  and NUL-bearing program/args/cwd are refused. Modified
+  keys encode xterm-style (Ctrl+Right = `CSI 1;5C`,
   Alt = ESC prefix); Meta combos stay with the app. A restored
   cwd that no longer exists falls back to its nearest existing
   ancestor instead of silently spawning elsewhere.
@@ -251,7 +275,12 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
 - Not yet: packaging/installer entry; settings beyond font
-  size (the panel deliberately has no inert controls). Block selection
+  size and theme (the panel deliberately has no inert
+  controls). UI strings are English-only in the standalone
+  crate: the suite i18n catalog lives in the app crate, so
+  localizing this binary needs that catalog extracted to a
+  shared crate (cross-lane, chief) — the `i18n` shim in
+  `lib.rs` is the seam. Block selection
   is standalone-terminal only; the embedded CrabbyFiles pane
   still selects linearly. Selection uses absolute line
   coordinates and re-anchors when scrollback trims at its

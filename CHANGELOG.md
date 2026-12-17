@@ -25,6 +25,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   Light/Dark/Glass trios added (gallery 1675 to 1687).
 
 
+
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
