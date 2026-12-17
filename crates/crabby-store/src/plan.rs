@@ -334,6 +334,7 @@ mod tests {
             url: "https://example.invalid/files.zip".into(),
             release_notes: String::new(),
             deltas: vec![],
+            security_floor: None,
         }
     }
 
