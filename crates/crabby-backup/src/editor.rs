@@ -214,9 +214,7 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
         }
         ["weekly", d, t] => {
             let weekday: u8 = d.parse().map_err(|_| {
-                crate::BackupError::Invalid(format!(
-                    "bad weekday {d:?} (want 0 Sun .. 6 Sat)"
-                ))
+                crate::BackupError::Invalid(format!("bad weekday {d:?} (want 0 Sun .. 6 Sat)"))
             })?;
             let (hour, minute) = hm(t)?;
             Schedule::Weekly {
@@ -227,8 +225,8 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
         }
         _ => {
             return invalid(format!(
-                "bad schedule {text:?} (want manual, hourly, daily HH:MM, or weekly <0-6> HH:MM, UTC)"
-            ))
+            "bad schedule {text:?} (want manual, hourly, daily HH:MM, or weekly <0-6> HH:MM, UTC)"
+        ))
         }
     };
     schedule.validate()?;
@@ -263,14 +261,11 @@ pub fn retention_text(retention: Retention) -> String {
 pub fn parse_retention_text(text: &str) -> Result<Retention> {
     let cleaned = text.trim().replace([',', ' '], "/");
     let mut parts = cleaned.split('/').filter(|p| !p.is_empty());
-    let keep_last: usize = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| {
-            crate::BackupError::Invalid(format!(
-                "bad retention {text:?} (want keep-last or keep-last/keep-days)"
-            ))
-        })?;
+    let keep_last: usize = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
+        crate::BackupError::Invalid(format!(
+            "bad retention {text:?} (want keep-last or keep-last/keep-days)"
+        ))
+    })?;
     let keep_days = match parts.next() {
         Some(s) => Some(s.parse::<u64>().map_err(|_| {
             crate::BackupError::Invalid(format!("bad keep-days in retention {text:?}"))
@@ -395,9 +390,7 @@ pub fn plan_delete_job(path: &Path, id: &str) -> Result<DeleteJobPlan> {
 pub fn execute_delete_job(path: &Path, plan: &DeleteJobPlan) -> Result<BackupJob> {
     let current = plan_delete_job(path, &plan.job.id)?;
     if current.confirmation_token() != plan.confirmation_token() {
-        return invalid(
-            "job changed since the delete plan was made; re-plan and confirm again",
-        );
+        return invalid("job changed since the delete plan was made; re-plan and confirm again");
     }
     let mut jobs = load_jobs_file(path)?;
     let pos = jobs
@@ -517,7 +510,10 @@ mod tests {
         assert!(parse_retention_text("0").is_err());
         assert!(parse_retention_text("x").is_err());
         assert_eq!(
-            cycle_schedule(Schedule::Daily { hour: 4, minute: 30 }),
+            cycle_schedule(Schedule::Daily {
+                hour: 4,
+                minute: 30
+            }),
             Schedule::Weekly {
                 weekday: 1,
                 hour: 4,

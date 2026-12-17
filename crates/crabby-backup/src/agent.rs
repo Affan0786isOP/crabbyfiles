@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     apply_retention, execute_restore, list_snapshots, load_history, plan_restore, run_backup,
-    verify_snapshot, BackupJob, ConflictPolicy, HistoryEntry, JobDraft, RestorePlan,
-    RestoreReport, RunReport, VerifyReport,
+    verify_snapshot, BackupJob, ConflictPolicy, HistoryEntry, JobDraft, RestorePlan, RestoreReport,
+    RunReport, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -622,12 +622,24 @@ impl AgentApi {
     ) -> Result<BackupJob, String> {
         self.gate_manage("create_job", confirmed, now)?;
         if draft.editing_id.is_some() {
-            self.log(now, "create_job", "refused: draft carries editing id".into(), false, "no state changed");
+            self.log(
+                now,
+                "create_job",
+                "refused: draft carries editing id".into(),
+                false,
+                "no state changed",
+            );
             return Err("create draft must not carry an editing id".into());
         }
         match draft.to_job(&self.jobs) {
             Ok(job) => {
-                self.log(now, "create_job", format!("created {} ({})", job.name, job.id), true, "delete_job removes it; no snapshot data exists yet");
+                self.log(
+                    now,
+                    "create_job",
+                    format!("created {} ({})", job.name, job.id),
+                    true,
+                    "delete_job removes it; no snapshot data exists yet",
+                );
                 self.jobs.push(job.clone());
                 Ok(job)
             }
@@ -657,7 +669,13 @@ impl AgentApi {
         draft.editing_id = Some(job_id.to_string());
         match draft.to_job(&self.jobs) {
             Ok(job) => {
-                self.log(now, "update_job", format!("updated {} ({})", job.name, job.id), true, "edit again to revert; snapshot data was not moved");
+                self.log(
+                    now,
+                    "update_job",
+                    format!("updated {} ({})", job.name, job.id),
+                    true,
+                    "edit again to revert; snapshot data was not moved",
+                );
                 self.jobs[pos] = job.clone();
                 Ok(job)
             }
@@ -683,7 +701,13 @@ impl AgentApi {
         };
         job.enabled = enabled;
         let out = job.clone();
-        self.log(now, "set_job_enabled", format!("{job_id} enabled={enabled}"), true, "toggle back to revert");
+        self.log(
+            now,
+            "set_job_enabled",
+            format!("{job_id} enabled={enabled}"),
+            true,
+            "toggle back to revert",
+        );
         Ok(out)
     }
 
@@ -702,7 +726,18 @@ impl AgentApi {
             return Err(e);
         };
         let removed = self.jobs.remove(pos);
-        self.log(now, "delete_job", format!("removed {} ({}); snapshots under {} stay on disk", removed.name, removed.id, removed.job_dir().display()), true, "re-create the job to reattach its snapshots");
+        self.log(
+            now,
+            "delete_job",
+            format!(
+                "removed {} ({}); snapshots under {} stay on disk",
+                removed.name,
+                removed.id,
+                removed.job_dir().display()
+            ),
+            true,
+            "re-create the job to reattach its snapshots",
+        );
         Ok(removed)
     }
 
@@ -789,11 +824,18 @@ mod tests {
         };
         let updated = api.update_job("photos", &renamed, true, 5).unwrap();
         assert_eq!(updated.id, "photos");
-        assert!(!api.set_job_enabled("photos", false, true, 6).unwrap().enabled);
+        assert!(
+            !api.set_job_enabled("photos", false, true, 6)
+                .unwrap()
+                .enabled
+        );
         let removed = api.delete_job("photos", true, 7).unwrap();
         assert_eq!(removed.id, "photos");
         assert_eq!(api.list_jobs().unwrap().len(), 1);
-        assert!(api.actions().iter().any(|a| a.name == "create_job" && a.allowed));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "create_job" && a.allowed));
         let _ = std::fs::remove_dir_all(&root);
     }
 
