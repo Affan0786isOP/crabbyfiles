@@ -227,12 +227,12 @@ impl Calculator {
         self.ends_with_constant()
     }
 
-    /// Ends with a named constant (`pi`, `tau`, `phi`, or a
+    /// Ends with a named constant (`pi`, `tau`, `phi`, `egamma`, or a
     /// standalone `e`) as a whole token. The `e` of an
     /// incomplete exponent (`1e`) and identifier suffixes
     /// (`api`) do not count.
     fn ends_with_constant(&self) -> bool {
-        for name in ["pi", "tau", "phi"] {
+        for name in ["egamma", "pi", "tau", "phi"] {
             if let Some(head) = self.expr.strip_suffix(name) {
                 if !head
                     .chars()
@@ -1147,6 +1147,24 @@ mod tests {
         c.press(Key::Comma);
         type_str(&mut c, "2=");
         assert_eq!(c.display(), "11");
+    }
+
+    #[test]
+    fn new_function_tokens_edit_whole() {
+        let mut c = Calculator::new();
+        type_str(&mut c, "clamp(15,0,10)=");
+        assert_eq!(c.display(), "10");
+        c.press(Key::Clear);
+        type_str(&mut c, "sec(");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "");
+        type_str(&mut c, "egamma");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "");
+        // phi/egamma count as operands for postfix keys.
+        type_str(&mut c, "phi");
+        c.press(Key::Factorial);
+        assert_eq!(c.expression(), "phi!");
     }
 
     #[test]

@@ -1,29 +1,50 @@
 //! Daylight-saving rules for the world-clock cities.
 //!
 //! This is a small rule engine, not a timezone database: each
-//! city carries the rule family its jurisdiction uses today
-//! (US, EU/UK, Australia, New Zealand, Egypt, or none) and
+//! city carries the rule family its jurisdiction uses, and
 //! the offset in force at any instant is computed from the
-//! current rules.
-//! Historical rule changes and one-off government decisions are
-//! NOT modelled, so times far in the past/future may differ
-//! from a full tz database. The UI labels this honestly.
+//! encoded rules. Rules are era-aware where a family's dates
+//! changed in living memory (verified against the IANA tz
+//! database transitions for each listed city):
 //!
-//! Rules encoded (as of 2026):
-//! - US: DST from the second Sunday of March 02:00 local
-//!   standard time to the first Sunday of November 02:00 local
-//!   daylight time.
-//! - EU/UK: last Sunday of March 01:00 UTC to last Sunday of
-//!   October 01:00 UTC.
-//! - Australia (Sydney): first Sunday of October 02:00 standard
-//!   to first Sunday of April 03:00 daylight.
-//! - New Zealand: last Sunday of September 02:00 standard to
-//!   first Sunday of April 03:00 daylight.
-//! - Egypt (reintroduced 2023): last Friday of April 00:00
-//!   standard to last Thursday of October 24:00 daylight.
-//! - Brazil abolished DST in 2019 and Mexico in 2022; Hawaii,
-//!   UAE, India, Singapore, Japan, Korea and South Africa
-//!   entries here use no DST rule.
+//! - US/Canada (Anchorage..Toronto): second Sunday of March
+//!   02:00 standard to first Sunday of November 02:00
+//!   daylight since 2007; first Sunday of April to last
+//!   Sunday of October for 1987..=2006.
+//! - EU/UK (London/Berlin/Paris): last Sunday of March
+//!   01:00 UTC to last Sunday of October 01:00 UTC since
+//!   1996 (before that the UK and continental end dates
+//!   differed, so earlier years are not modelled).
+//! - Australia (Sydney; Perth has no DST): first Sunday of
+//!   October 02:00 standard to first Sunday of April 03:00
+//!   daylight for seasons starting 2008+; the 2007 season
+//!   still started on the last Sunday of October.
+//! - New Zealand (Auckland): last Sunday of September 02:00
+//!   standard to first Sunday of April 03:00 daylight for
+//!   seasons starting 2007+.
+//! - Egypt (Cairo): last Friday of April 00:00 standard to
+//!   last Thursday of October 24:00 daylight since DST was
+//!   reintroduced in 2023; no DST 2015..=2022.
+//! - Mexico (Mexico City): first Sunday of April 02:00
+//!   standard to last Sunday of October 02:00 daylight for
+//!   1996..=2022 (2001 was a one-off: first Sunday of May
+//!   to last Sunday of September), abolished after 2022.
+//! - Brazil (Sao Paulo): third Sunday of October 00:00
+//!   standard to third Sunday of February 00:00 daylight
+//!   for the 2015..=2017 seasons, first Sunday of November
+//!   start for 2018, abolished after February 2019.
+//! - Honolulu, Johannesburg, Dubai, Mumbai, Singapore,
+//!   Perth, Tokyo and Seoul use no DST rule (none has
+//!   observed DST since 2010; Perth's trial ended in 2009).
+//!
+//! Instants before a family's modelled era (see
+//! [`is_dst_checked`]) are outside coverage: the legacy
+//! infallible helpers treat them as standard time, which is
+//! NOT a historical claim. One-off government decisions
+//! outside the eras above and historical standard-offset
+//! changes are not modelled. Future years extrapolate the
+//! current rules, which governments can change. The UI
+//! labels this honestly.
 
 use crate::model::WorldCity;
 use crate::time::{civil_from_unix, days_from_civil, days_in_month, weekday_from_days};
@@ -36,6 +57,8 @@ pub enum DstRule {
     Australia,
     NewZealand,
     Egypt,
+    Mexico,
+    Brazil,
 }
 
 /// The rule family for a world-clock city, by name.
@@ -46,6 +69,8 @@ pub fn rule_for_city(city: &WorldCity) -> DstRule {
         "Cairo" => DstRule::Egypt,
         "Sydney" => DstRule::Australia,
         "Auckland" => DstRule::NewZealand,
+        "Mexico City" => DstRule::Mexico,
+        "Sao Paulo" => DstRule::Brazil,
         _ => DstRule::None,
     }
 }
@@ -72,40 +97,158 @@ fn local_unix(year: i64, month: u32, day: u32, hour: i64, offset_min: i32) -> i6
 
 /// (DST start, DST end) instants for the DST season that begins
 /// in `year`, for a city whose standard offset is `std_min`.
-/// Southern-hemisphere seasons end in `year + 1`.
+/// Southern-hemisphere seasons end in `year + 1`. Returns None
+/// for years outside the family's modelled era (including
+/// abolished years, where there is genuinely no season).
 fn season(rule: DstRule, std_min: i32, year: i64) -> Option<(i64, i64)> {
     let dst_min = std_min + 60;
     match rule {
         DstRule::None => None,
-        DstRule::Us => Some((
-            local_unix(year, 3, nth_weekday(year, 3, 0, 2), 2, std_min),
-            local_unix(year, 11, nth_weekday(year, 11, 0, 1), 2, dst_min),
-        )),
-        DstRule::Eu => Some((
-            local_unix(year, 3, last_weekday(year, 3, 0), 1, 0),
-            local_unix(year, 10, last_weekday(year, 10, 0), 1, 0),
-        )),
-        DstRule::Australia => Some((
-            local_unix(year, 10, nth_weekday(year, 10, 0, 1), 2, std_min),
-            local_unix(year + 1, 4, nth_weekday(year + 1, 4, 0, 1), 3, dst_min),
-        )),
-        DstRule::Egypt => Some((
-            // Last Friday of April at 00:00 standard time.
-            local_unix(year, 4, last_weekday(year, 4, 5), 0, std_min),
-            // Last Thursday of October at 24:00 daylight time
-            // (= Friday 00:00 daylight).
-            local_unix(year, 10, last_weekday(year, 10, 4) + 1, 0, dst_min),
-        )),
-        DstRule::NewZealand => Some((
-            local_unix(year, 9, last_weekday(year, 9, 0), 2, std_min),
-            local_unix(year + 1, 4, nth_weekday(year + 1, 4, 0, 1), 3, dst_min),
-        )),
+        DstRule::Us => {
+            if year >= 2007 {
+                Some((
+                    local_unix(year, 3, nth_weekday(year, 3, 0, 2), 2, std_min),
+                    local_unix(year, 11, nth_weekday(year, 11, 0, 1), 2, dst_min),
+                ))
+            } else if year >= 1987 {
+                // 1987..=2006 federal/Canadian dates.
+                Some((
+                    local_unix(year, 4, nth_weekday(year, 4, 0, 1), 2, std_min),
+                    local_unix(year, 10, last_weekday(year, 10, 0), 2, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Eu => {
+            if year >= 1996 {
+                Some((
+                    local_unix(year, 3, last_weekday(year, 3, 0), 1, 0),
+                    local_unix(year, 10, last_weekday(year, 10, 0), 1, 0),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Australia => {
+            if year >= 2008 {
+                Some((
+                    local_unix(year, 10, nth_weekday(year, 10, 0, 1), 2, std_min),
+                    local_unix(year + 1, 4, nth_weekday(year + 1, 4, 0, 1), 3, dst_min),
+                ))
+            } else if year == 2007 {
+                // Transition season: old start, new end.
+                Some((
+                    local_unix(year, 10, last_weekday(year, 10, 0), 2, std_min),
+                    local_unix(year + 1, 4, nth_weekday(year + 1, 4, 0, 1), 3, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Egypt => {
+            if year >= 2023 {
+                Some((
+                    // Last Friday of April at 00:00 standard time.
+                    local_unix(year, 4, last_weekday(year, 4, 5), 0, std_min),
+                    // Last Thursday of October at 24:00 daylight
+                    // time (= Friday 00:00 daylight; the day may
+                    // roll to 1 November, which the civil math
+                    // handles linearly).
+                    local_unix(year, 10, last_weekday(year, 10, 4) + 1, 0, dst_min),
+                ))
+            } else {
+                // Abolished 2015..=2022; earlier years (with
+                // Ramadan pauses and decree changes) unmodelled.
+                None
+            }
+        }
+        DstRule::NewZealand => {
+            if year >= 2007 {
+                Some((
+                    local_unix(year, 9, last_weekday(year, 9, 0), 2, std_min),
+                    local_unix(year + 1, 4, nth_weekday(year + 1, 4, 0, 1), 3, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Mexico => {
+            if year == 2001 {
+                // One-off delayed season.
+                Some((
+                    local_unix(year, 5, nth_weekday(year, 5, 0, 1), 2, std_min),
+                    local_unix(year, 9, last_weekday(year, 9, 0), 2, dst_min),
+                ))
+            } else if (1996..=2022).contains(&year) {
+                Some((
+                    local_unix(year, 4, nth_weekday(year, 4, 0, 1), 2, std_min),
+                    local_unix(year, 10, last_weekday(year, 10, 0), 2, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Brazil => {
+            if (2015..=2017).contains(&year) {
+                Some((
+                    local_unix(year, 10, nth_weekday(year, 10, 0, 3), 0, std_min),
+                    local_unix(year + 1, 2, nth_weekday(year + 1, 2, 0, 3), 0, dst_min),
+                ))
+            } else if year == 2018 {
+                // Final season: November start after the 2018
+                // decree, abolished before the 2019 season.
+                Some((
+                    local_unix(year, 11, nth_weekday(year, 11, 0, 1), 0, std_min),
+                    local_unix(year + 1, 2, nth_weekday(year + 1, 2, 0, 3), 0, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Instants the legacy helpers will compute on. Outside this
+/// range the civil math in `time` can overflow, so helpers
+/// refuse (None) or report standard time instead of panicking
+/// in debug or wrapping in release.
+const MIN_UNIX: i64 = -62_167_219_200; // 0000-01-01T00:00:00Z
+const MAX_UNIX: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+
+fn in_range(unix: i64) -> bool {
+    (MIN_UNIX..=MAX_UNIX).contains(&unix)
+}
+
+/// First instant from which [`is_dst_checked`] answers for a
+/// family: the start of its modelled era. Southern families
+/// are covered from their first modelled season's start (the
+/// preceding winter is standard time in reality, but is
+/// reported as outside coverage rather than guessed from a
+/// season this engine does not encode).
+fn coverage_start(rule: DstRule, std_min: i32) -> i64 {
+    let jan1 = |year: i64| days_from_civil(year, 1, 1) * 86_400;
+    match rule {
+        DstRule::None => jan1(2010),
+        DstRule::Us => jan1(1987),
+        DstRule::Eu => jan1(1996),
+        DstRule::Australia | DstRule::NewZealand | DstRule::Brazil => {
+            let first = match rule {
+                DstRule::Brazil => 2015,
+                _ => 2007,
+            };
+            season(rule, std_min, first)
+                .map(|(start, _)| start)
+                .unwrap_or(i64::MAX)
+        }
+        DstRule::Egypt => jan1(2015),
+        DstRule::Mexico => jan1(1996),
     }
 }
 
 /// Whether DST is in force at `unix` under `rule`.
 pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
-    if rule == DstRule::None {
+    if rule == DstRule::None || !in_range(unix) {
         return false;
     }
     // Check seasons starting this year and last year (the latter
@@ -121,25 +264,54 @@ pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
     false
 }
 
+/// Whether DST is in force, or None when `unix` is before
+/// the family's modelled era (or beyond year 9999), where
+/// this engine cannot honestly answer. Abolished years
+/// inside coverage (Egypt 2015..=2022, Mexico after 2022,
+/// Brazil after February 2019) answer Some(false).
+pub fn is_dst_checked(rule: DstRule, std_min: i32, unix: i64) -> Option<bool> {
+    if !in_range(unix) || unix < coverage_start(rule, std_min) {
+        return None;
+    }
+    Some(is_dst(rule, std_min, unix))
+}
+
 /// Effective offset (minutes east of UTC) and DST flag for a
-/// city at an instant.
+/// city at an instant. Before the modelled era this reports
+/// standard time; use [`effective_offset_checked`] to tell
+/// that apart from a genuinely standard-time instant.
 pub fn effective_offset(city: &WorldCity, unix: i64) -> (i32, bool) {
     let dst = is_dst(rule_for_city(city), city.offset_min, unix);
     (city.offset_min + if dst { 60 } else { 0 }, dst)
 }
 
+/// [`effective_offset`] with coverage honesty: None before
+/// the city's modelled era or beyond year 9999.
+pub fn effective_offset_checked(city: &WorldCity, unix: i64) -> Option<(i32, bool)> {
+    let dst = is_dst_checked(rule_for_city(city), city.offset_min, unix)?;
+    Some((city.offset_min + if dst { 60 } else { 0 }, dst))
+}
+
 /// Next DST transition after `unix`: (instant, dst_after).
+/// None for no-DST and abolished cities, before the modelled
+/// era (earlier transitions exist but are not encoded, so
+/// claiming the first modelled one is "next" would lie), and
+/// beyond year 9999. The search spans enough years to cross
+/// Egypt's 2015..=2022 abolition gap.
 pub fn next_transition(city: &WorldCity, unix: i64) -> Option<(i64, bool)> {
     let rule = rule_for_city(city);
-    if rule == DstRule::None {
+    if rule == DstRule::None || !in_range(unix) || unix < coverage_start(rule, city.offset_min) {
         return None;
     }
     let year = civil_from_unix(unix, 0).year;
     let mut best: Option<(i64, bool)> = None;
-    for y in year - 1..=year + 1 {
+    for y in year - 1..=year + 12 {
         if let Some((start, end)) = season(rule, city.offset_min, y) {
             for (instant, after) in [(start, true), (end, false)] {
-                if instant > unix && best.map(|(b, _)| instant < b).unwrap_or(true) {
+                if instant > unix
+                    && instant <= MAX_UNIX
+                    && best.map(|(b, _)| instant < b).unwrap_or(true)
+                {
                     best = Some((instant, after));
                 }
             }
@@ -175,7 +347,12 @@ pub fn resolve_local(
     minute: u32,
     second: u32,
 ) -> Option<LocalResolution> {
-    if hour > 23 || minute > 59 || second > 59 || !(1..=12).contains(&month) {
+    if hour > 23
+        || minute > 59
+        || second > 59
+        || !(1..=12).contains(&month)
+        || !(0..=9999).contains(&year)
+    {
         return None;
     }
     if day < 1 || day > days_in_month(year, month) {
@@ -210,6 +387,31 @@ pub fn resolve_local(
     }
 }
 
+/// [`resolve_local`] with coverage honesty: None (the outer
+/// Option) when the requested wall time is before the city's
+/// modelled era, instead of silently resolving it at
+/// standard time. Invalid fields also return None.
+pub fn resolve_local_checked(
+    city: &WorldCity,
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<LocalResolution> {
+    let resolved = resolve_local(city, year, month, day, hour, minute, second)?;
+    let approx = match resolved {
+        LocalResolution::Unique(t) => t,
+        LocalResolution::Ambiguous(a, _) => a,
+        LocalResolution::Nonexistent(t) => t,
+    };
+    if approx < coverage_start(rule_for_city(city), city.offset_min) {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// Minutes until the next DST transition, for "clocks go back
 /// in 12 days" labels. None for no-DST cities.
 pub fn minutes_until_transition(city: &WorldCity, unix: i64) -> Option<i64> {
@@ -230,7 +432,7 @@ pub fn business_overlap(
     start_hour: u32,
     end_hour: u32,
 ) -> Option<(i64, i64)> {
-    if cities.is_empty() || start_hour >= end_hour || end_hour > 24 {
+    if cities.is_empty() || start_hour >= end_hour || end_hour > 24 || !in_range(day_unix) {
         return None;
     }
     let day_start = day_unix.div_euclid(86_400) * 86_400;
@@ -489,5 +691,248 @@ mod tests {
         );
         assert!(minutes_until_transition(ny, utc(2026, 1, 15, 12)).unwrap() > 0);
         assert_eq!(minutes_until_transition(tokyo, utc(2026, 1, 15, 12)), None);
+    }
+
+    #[test]
+    fn era_boundaries_match_tz_database() {
+        // US/Canada pre-2007 dates: first Sunday of April to
+        // last Sunday of October (2006: 2 Apr 07:00Z to
+        // 29 Oct 06:00Z in New York).
+        let ny = city("New York");
+        assert_eq!(effective_offset(ny, utc(2006, 4, 2, 6)).1, false);
+        assert_eq!(effective_offset(ny, utc(2006, 4, 2, 7)).1, true);
+        assert_eq!(effective_offset(ny, utc(2006, 10, 29, 5)).1, true);
+        assert_eq!(effective_offset(ny, utc(2006, 10, 29, 6)).1, false);
+        assert_eq!(effective_offset(ny, utc(1987, 4, 5, 7)).1, true);
+        // EU harmonised end date from 1996 (31 Mar / 27 Oct
+        // 01:00Z for both London and Berlin).
+        for name in ["London", "Berlin", "Paris"] {
+            assert_eq!(effective_offset(city(name), utc(1996, 3, 31, 0)).1, false);
+            assert_eq!(effective_offset(city(name), utc(1996, 3, 31, 1)).1, true);
+            assert_eq!(effective_offset(city(name), utc(1996, 10, 27, 0)).1, true);
+            assert_eq!(effective_offset(city(name), utc(1996, 10, 27, 1)).1, false);
+        }
+        // Sydney transition season: last-Sunday-October start
+        // in 2007 (27 Oct 16:00Z), first-Sunday-April end in
+        // 2008 (5 Apr 16:00Z); first-Sunday start from 2008.
+        let sydney = city("Sydney");
+        assert_eq!(effective_offset(sydney, utc(2007, 10, 27, 15)).1, false);
+        assert_eq!(effective_offset(sydney, utc(2007, 10, 27, 16)).1, true);
+        assert_eq!(effective_offset(sydney, utc(2008, 4, 5, 15)).1, true);
+        assert_eq!(effective_offset(sydney, utc(2008, 4, 5, 16)).1, false);
+        assert_eq!(effective_offset(sydney, utc(2008, 10, 4, 16)).1, true);
+        // Auckland extended season from 2007 (29 Sep 14:00Z
+        // to 5 Apr 2008 14:00Z).
+        let auckland = city("Auckland");
+        assert_eq!(effective_offset(auckland, utc(2007, 9, 29, 13)).1, false);
+        assert_eq!(effective_offset(auckland, utc(2007, 9, 29, 14)).1, true);
+        assert_eq!(effective_offset(auckland, utc(2008, 4, 5, 13)).1, true);
+        assert_eq!(effective_offset(auckland, utc(2008, 4, 5, 14)).1, false);
+    }
+
+    #[test]
+    fn abolished_dst_mexico_brazil_egypt() {
+        // Mexico: final season 2022, standard time after.
+        let mexico = city("Mexico City");
+        assert_eq!(effective_offset(mexico, utc(2022, 4, 3, 7)), (-360, false));
+        assert_eq!(effective_offset(mexico, utc(2022, 4, 3, 8)), (-300, true));
+        assert_eq!(effective_offset(mexico, utc(2022, 10, 30, 6)).1, true);
+        assert_eq!(effective_offset(mexico, utc(2022, 10, 30, 7)).1, false);
+        assert_eq!(
+            effective_offset(mexico, utc(2023, 7, 15, 12)),
+            (-360, false)
+        );
+        assert_eq!(next_transition(mexico, utc(2023, 1, 15, 12)), None);
+        // 2001 one-off: May-to-September season, so mid-April
+        // 2001 was still standard time.
+        assert_eq!(effective_offset(mexico, utc(2001, 4, 15, 12)).1, false);
+        assert_eq!(effective_offset(mexico, utc(2001, 5, 6, 8)).1, true);
+        assert_eq!(effective_offset(mexico, utc(2001, 9, 30, 6)).1, true);
+        assert_eq!(effective_offset(mexico, utc(2001, 9, 30, 7)).1, false);
+        // Brazil: 2017 October start, 2018 November start,
+        // final end 17 Feb 2019 02:00Z, abolished after.
+        let sao_paulo = city("Sao Paulo");
+        assert_eq!(effective_offset(sao_paulo, utc(2017, 10, 15, 2)).1, false);
+        assert_eq!(effective_offset(sao_paulo, utc(2017, 10, 15, 3)).1, true);
+        assert_eq!(effective_offset(sao_paulo, utc(2018, 2, 18, 1)).1, true);
+        assert_eq!(effective_offset(sao_paulo, utc(2018, 2, 18, 2)).1, false);
+        assert_eq!(effective_offset(sao_paulo, utc(2018, 10, 21, 12)).1, false);
+        assert_eq!(
+            effective_offset(sao_paulo, utc(2018, 11, 4, 3)),
+            (-120, true)
+        );
+        assert_eq!(effective_offset(sao_paulo, utc(2019, 2, 17, 1)).1, true);
+        assert_eq!(effective_offset(sao_paulo, utc(2019, 2, 17, 2)).1, false);
+        assert_eq!(
+            effective_offset(sao_paulo, utc(2019, 12, 15, 12)),
+            (-180, false)
+        );
+        assert_eq!(next_transition(sao_paulo, utc(2019, 3, 1, 12)), None);
+        // Egypt abolition gap: standard time, and the next
+        // transition search crosses the gap to 2023.
+        let cairo = city("Cairo");
+        assert_eq!(effective_offset(cairo, utc(2020, 7, 15, 12)), (120, false));
+        assert_eq!(
+            next_transition(cairo, utc(2020, 1, 15, 12)),
+            Some((utc(2023, 4, 27, 22), true))
+        );
+    }
+
+    #[test]
+    fn checked_coverage_is_honest() {
+        // Before the modelled era: no answer, not a guess.
+        assert_eq!(
+            effective_offset_checked(city("New York"), utc(1986, 7, 15, 12)),
+            None
+        );
+        assert_eq!(
+            effective_offset_checked(city("New York"), utc(1987, 7, 15, 12)),
+            Some((-240, true))
+        );
+        assert_eq!(
+            effective_offset_checked(city("Berlin"), utc(1995, 7, 15, 12)),
+            None
+        );
+        assert_eq!(
+            effective_offset_checked(city("Sydney"), utc(2007, 7, 15, 12)),
+            None
+        );
+        assert_eq!(
+            effective_offset_checked(city("Cairo"), utc(2014, 7, 15, 12)),
+            None
+        );
+        assert_eq!(
+            effective_offset_checked(city("Cairo"), utc(2020, 7, 15, 12)),
+            Some((120, false))
+        );
+        assert_eq!(
+            effective_offset_checked(city("Mexico City"), utc(2023, 7, 15, 12)),
+            Some((-360, false))
+        );
+        // Perth observed DST in the 2006..2009 trial, so the
+        // no-DST answer is only claimed from 2010.
+        assert_eq!(
+            effective_offset_checked(city("Perth"), utc(2007, 1, 15, 12)),
+            None
+        );
+        assert_eq!(
+            effective_offset_checked(city("Perth"), utc(2026, 1, 15, 12)),
+            Some((480, false))
+        );
+        assert_eq!(
+            is_dst_checked(DstRule::Us, -300, utc(1980, 7, 15, 12)),
+            None
+        );
+        // Checked local resolution refuses pre-era wall times.
+        assert!(resolve_local_checked(city("New York"), 1980, 7, 15, 12, 0, 0).is_none());
+        assert!(resolve_local_checked(city("New York"), 2026, 7, 15, 12, 0, 0).is_some());
+        // Next transition before coverage is unknown, not the
+        // first modelled transition.
+        assert_eq!(
+            next_transition(city("New York"), utc(1980, 1, 15, 12)),
+            None
+        );
+    }
+
+    #[test]
+    fn southern_and_eu_local_resolution() {
+        // Sydney springs forward 4 Oct 2026 02:00 AEST
+        // (3 Oct 16:00Z): 02:30 never happens; falls back
+        // 5 Apr 2026 03:00 AEDT: 02:30 happens twice.
+        let sydney = city("Sydney");
+        match resolve_local(sydney, 2026, 10, 4, 2, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 10, 3, 16)),
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(sydney, 2026, 4, 5, 2, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(a, utc(2026, 4, 4, 15) + 1800);
+                assert_eq!(b - a, 3600);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Auckland: gap 27 Sep 2026 02:30, repeat 5 Apr 2026.
+        let auckland = city("Auckland");
+        match resolve_local(auckland, 2026, 9, 27, 2, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 9, 26, 14)),
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(auckland, 2026, 4, 5, 2, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(a, utc(2026, 4, 4, 13) + 1800);
+                assert_eq!(b - a, 3600);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Berlin gap/repeat are 02:30; London's are 01:30,
+        // both at the shared 01:00Z transition.
+        match resolve_local(city("Berlin"), 2026, 3, 29, 2, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 3, 29, 1)),
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(city("Berlin"), 2026, 10, 25, 2, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(a, utc(2026, 10, 25, 0) + 1800);
+                assert_eq!(b - a, 3600);
+            }
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(city("London"), 2026, 3, 29, 1, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 3, 29, 1)),
+            other => panic!("{other:?}"),
+        }
+        match resolve_local(city("London"), 2026, 10, 25, 1, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(a, utc(2026, 10, 25, 0) + 1800);
+                assert_eq!(b - a, 3600);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn extremes_do_not_overflow() {
+        let ny = city("New York");
+        assert!(!is_dst(DstRule::Us, -300, i64::MAX));
+        assert!(!is_dst(DstRule::Us, -300, i64::MIN));
+        assert_eq!(is_dst_checked(DstRule::Us, -300, i64::MAX), None);
+        assert_eq!(next_transition(ny, i64::MAX), None);
+        assert_eq!(next_transition(ny, i64::MIN), None);
+        assert_eq!(minutes_until_transition(ny, i64::MAX), None);
+        assert!(resolve_local(ny, 10_000, 1, 1, 12, 0, 0).is_none());
+        assert!(resolve_local(ny, -1, 1, 1, 12, 0, 0).is_none());
+        assert!(business_overlap(&[ny], i64::MAX, 9, 17).is_none());
+        // At the exact transition instant the *next* change
+        // is the following one; minutes are exact.
+        assert_eq!(
+            next_transition(ny, utc(2026, 3, 8, 7)),
+            Some((utc(2026, 11, 1, 6), false))
+        );
+        assert_eq!(minutes_until_transition(ny, utc(2026, 3, 8, 6)), Some(60));
+    }
+
+    #[test]
+    fn business_overlap_half_hour_and_transition_day() {
+        // Mumbai (+5:30) 9-17 IST is 03:30-11:30Z; with
+        // London in January the overlap is 09:00-11:30Z.
+        let (a, b) = business_overlap(
+            &[city("Mumbai"), city("London")],
+            utc(2026, 1, 15, 0),
+            9,
+            17,
+        )
+        .unwrap();
+        assert_eq!((a, b), (utc(2026, 1, 15, 9), utc(2026, 1, 15, 11) + 1800));
+        // US spring-forward day (8 Mar 2026): New York is on
+        // EDT while London is still GMT, so 9-17 overlap is
+        // 13:00-17:00Z, an hour earlier than in January.
+        let (a, b) = business_overlap(
+            &[city("New York"), city("London")],
+            utc(2026, 3, 8, 0),
+            9,
+            17,
+        )
+        .unwrap();
+        assert_eq!((a, b), (utc(2026, 3, 8, 13), utc(2026, 3, 8, 17)));
     }
 }

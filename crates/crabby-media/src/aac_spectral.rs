@@ -25,9 +25,18 @@
 //! [`AacToolsState`] (the standard leaves the generator to
 //! the decoder; each band is scaled to exactly the coded
 //! energy `2^(noise_nrg/2)` in spec units).
-//! SBR extension payloads in fill elements are stage-1
-//! parsed (header/grid/dtdf, see [`crate::aac_sbr`]) and
-//! attached to the block, flagged unapplied.
+//! SBR extension payloads in fill elements are fully
+//! decoded (header/grid, band tables, envelope/noise
+//! Huffman data; see [`crate::aac_sbr`]) and attached to
+//! the block as [`crate::aac_sbr::SbrDecoded`], with the
+//! effective header and previous-frame envelope/noise
+//! values carried in [`AacToolsState`] so headerless and
+//! time-delta payloads decode across frames. Applying
+//! them (HF generation at twice the core rate) is the
+//! streaming decoder's job; a malformed SBR payload does
+//! not sink the LC core — it is recorded in
+//! [`AacRawDataBlock::sbr_error`] and the block decodes
+//! without band replication for that frame.
 //!
 //! What is not: coupling channel elements, program config
 //! elements, AAC Main prediction, LTP data, SSR gain control
@@ -58,24 +67,33 @@ pub struct AacTools {
     pub pns: bool,
     /// Intensity-stereo bands present and reconstructed.
     pub intensity: bool,
-    /// SBR extension data present (HE-AAC; header/grid/dtdf
-    /// parsed, high-band reconstruction not applied, so the
-    /// core spectrum is half-rate bandwidth only).
+    /// SBR extension data present (HE-AAC). The payload is
+    /// fully decoded and attached to the block; the core
+    /// spectrum itself is still half-rate bandwidth — HF
+    /// reconstruction happens after the filterbank, in the
+    /// streaming decoder.
     pub sbr: bool,
 }
 
 /// Back-compat name from when these tools were parsed only.
 pub type AacUnappliedTools = AacTools;
 
-/// Cross-frame tool state: the PNS noise generator. A
-/// streaming decoder keeps one of these for the stream so
-/// noise does not repeat every frame; seeking resets it
-/// (the noise sequence after a seek therefore differs from
-/// continuous playback, which the standard permits — the
-/// generator is decoder-chosen).
+/// Cross-frame tool state: the PNS noise generator plus
+/// the SBR header in force and previous-frame SBR
+/// envelope/noise values (the reference for headerless
+/// payloads and time-delta coding). A streaming decoder
+/// keeps one of these for the stream so noise does not
+/// repeat every frame and SBR state carries across
+/// frames; seeking resets it (the noise sequence after a
+/// seek therefore differs from continuous playback, which
+/// the standard permits — the generator is
+/// decoder-chosen; SBR likewise re-primes from the next
+/// header-carrying payload).
 #[derive(Clone, Debug)]
 pub struct AacToolsState {
     pns_seed: u32,
+    sbr_header: Option<crate::aac_sbr::SbrHeader>,
+    sbr_prev: Vec<Option<crate::aac_sbr::SbrPrevChannel>>,
 }
 
 impl Default for AacToolsState {
@@ -86,10 +104,21 @@ impl Default for AacToolsState {
 
 impl AacToolsState {
     pub fn new() -> Self {
-        Self { pns_seed: 0 }
+        Self {
+            pns_seed: 0,
+            sbr_header: None,
+            sbr_prev: Vec::new(),
+        }
     }
     pub fn reset(&mut self) {
         self.pns_seed = 0;
+        self.sbr_header = None;
+        self.sbr_prev.clear();
+    }
+    /// SBR header currently in force, when one has been
+    /// seen in this stream.
+    pub fn sbr_header(&self) -> Option<crate::aac_sbr::SbrHeader> {
+        self.sbr_header
     }
     /// Next noise sample in [-1, 1): a Numerical-Recipes
     /// style LCG (constants are the classic 1664525 /
@@ -266,9 +295,15 @@ pub struct AacRawDataBlock {
     /// True when TNS filtering ran on at least one channel.
     pub tns_applied: bool,
     pub tools: AacTools,
-    /// Stage-1 parsed SBR extension payloads from fill
+    /// Fully decoded SBR extension payloads from fill
     /// elements, in stream order (usually zero or one).
-    pub sbr: Vec<crate::aac_sbr::SbrExtension>,
+    pub sbr: Vec<crate::aac_sbr::SbrDecoded>,
+    /// Why an SBR fill payload in this block could not be
+    /// decoded, when one was present but malformed or
+    /// unsupported. The LC core still decoded; the frame
+    /// simply has no band replication. `None` when every
+    /// SBR payload decoded (or none was present).
+    pub sbr_error: Option<String>,
     /// Bits consumed by elements (excluding final padding).
     pub bits_consumed: usize,
     /// Element spans in stream order (see [`AacElementSpan`]).
@@ -867,6 +902,7 @@ pub fn decode_raw_data_block_with_state(
     let mut tns_applied = false;
     let mut tools = AacTools::default();
     let mut sbr = Vec::new();
+    let mut sbr_error: Option<String> = None;
     let mut last_channel_element: Option<u8> = None;
     let mut elements: Vec<AacElementSpan> = Vec::new();
     let mut terminated = false;
@@ -1019,15 +1055,56 @@ pub fn decode_raw_data_block_with_state(
                             "AAC SBR fill element before any channel element".into(),
                         )
                     })?;
-                    let parsed = crate::aac_sbr::parse_sbr_extension_data(
+                    tools.sbr = true;
+                    // Full SBR decode at twice the core rate,
+                    // with the header in force and previous
+                    // envelope/noise values carried in the
+                    // tool state. A malformed payload must
+                    // not sink the LC core: record the
+                    // failure and decode this frame without
+                    // band replication (the streaming
+                    // decoder conceals at the output rate).
+                    let core_rate = crate::aac::AAC_SAMPLE_RATES[sampling_frequency_index as usize];
+                    match crate::aac_sbr::decode_sbr_extension_data(
                         payload,
                         bits.pos,
                         payload_bits,
                         id_aac,
                         extension_type == crate::aac_sbr::EXT_SBR_DATA_CRC,
-                    )?;
-                    tools.sbr = true;
-                    sbr.push(parsed);
+                        state.sbr_header,
+                        core_rate * 2,
+                        &state.sbr_prev,
+                    ) {
+                        Ok(decoded) => {
+                            state.sbr_header = Some(decoded.header);
+                            state.sbr_prev = decoded
+                                .channels
+                                .iter()
+                                .zip(decoded.extension.channels.iter())
+                                .map(|(data, grid)| {
+                                    Some(crate::aac_sbr::SbrPrevChannel {
+                                        envelope: data
+                                            .envelopes
+                                            .last()
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        envelope_freq_res: grid
+                                            .freq_res
+                                            .last()
+                                            .copied()
+                                            .unwrap_or(true),
+                                        noise: data.noise.last().cloned().unwrap_or_default(),
+                                    })
+                                })
+                                .collect();
+                            sbr.push(decoded);
+                        }
+                        Err(e) => {
+                            if sbr_error.is_none() {
+                                sbr_error = Some(e.to_string());
+                            }
+                        }
+                    }
                 }
                 bits.get(payload_bits)?;
                 elements.push(AacElementSpan {
@@ -1066,6 +1143,7 @@ pub fn decode_raw_data_block_with_state(
         tns_applied,
         tools,
         sbr,
+        sbr_error,
         bits_consumed: bits.pos,
         elements,
         terminated,
@@ -2324,9 +2402,12 @@ mod tests {
                        // SBR payload, padded to a whole byte count.
                        // SBR payload: header_flag, header (no extras),
                        // data_extra=0, FIXFIX num_env=2, freq_res, dtdf.
+                       // Full payload at a 22050 Hz core (sf index 7), so
+                       // the SBR tables derive at 44100 Hz: 16 high bands,
+                       // 3 noise bands. Flat envelope q=0, noise q=12.
         let mut sbr = Writer::default();
         sbr.flag(true);
-        sbr.flag(true); // amp_res
+        sbr.flag(false); // amp_res 1.5 dB
         sbr.put(4, 4); // start_freq
         sbr.put(8, 4); // stop_freq
         sbr.put(0, 3); // xover_band
@@ -2337,14 +2418,35 @@ mod tests {
         sbr.put(0, 2); // FIXFIX
         sbr.put(1, 2); // num_env=2
         sbr.flag(true); // freq_res
-        sbr.flag(true);
-        sbr.flag(false); // df_env
-        sbr.flag(false);
-        sbr.flag(true); // df_noise
+        sbr.flag(false); // df_env[0] frequency
+        sbr.flag(false); // df_env[1]
+        sbr.flag(false); // df_noise[0]
+        sbr.flag(false); // df_noise[1]
+        for _ in 0..3 {
+            sbr.put(2, 2); // invf intermediate
+        }
+        for _ in 0..2 {
+            sbr.put(0, 7); // envelope start q=0
+            for _ in 0..15 {
+                sbr.put(0, 2); // F_ENV_1_5 zero delta
+            }
+        }
+        for _ in 0..2 {
+            sbr.put(12, 5); // noise start q=12
+            sbr.put(0, 1); // F_ENV_3 zero delta
+            sbr.put(0, 1);
+        }
+        sbr.flag(false); // no harmonics
+        sbr.flag(false); // no extended data
         let payload_bits = sbr.bits.len();
         let count = (4 + payload_bits).div_ceil(8);
         w.put(6, 3); // fill element id
-        w.put(count as u32, 4);
+        if count < 15 {
+            w.put(count as u32, 4);
+        } else {
+            w.put(15, 4);
+            w.put((count - 14) as u32, 8);
+        }
         w.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
         for &bit in &sbr.bits {
             w.flag(bit);
@@ -2353,16 +2455,18 @@ mod tests {
             w.flag(false);
         }
         w.put(7, 3); // END
-        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 7).unwrap();
         assert_eq!(block.channels.len(), 1);
         assert!(block.tools.sbr);
         assert!(block.tools.any());
         assert_eq!(block.sbr.len(), 1);
-        let ext = &block.sbr[0];
-        assert_eq!(ext.header.unwrap().start_freq, 4);
-        assert_eq!(ext.channels[0].num_env, 2);
-        assert_eq!(ext.channels[0].df_env, vec![true, false]);
-        assert!(ext.unparsed_bits < 8);
+        assert!(block.sbr_error.is_none(), "{:?}", block.sbr_error);
+        let decoded = &block.sbr[0];
+        assert_eq!(decoded.header.start_freq, 4);
+        assert_eq!(decoded.extension.channels[0].num_env, 2);
+        assert_eq!(decoded.channels[0].envelopes, vec![vec![0; 16]; 2]);
+        assert_eq!(decoded.channels[0].noise, vec![vec![12; 3]; 2]);
+        assert!(decoded.unparsed_bits < 8);
 
         // SBR fill before any channel element is an error,
         // and a plain fill element still skips cleanly.
@@ -2373,6 +2477,33 @@ mod tests {
         w.put(0, 4);
         w.put(7, 3);
         assert!(decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).is_err());
+
+        // A malformed SBR payload after a channel element
+        // does not sink the LC core: the block decodes with
+        // the failure recorded and no SBR data attached.
+        let mut w = Writer::default();
+        w.put(0, 3); // SCE
+        w.put(0, 4);
+        w.put(100, 8);
+        w.flag(false);
+        w.put(0, 2);
+        w.flag(true);
+        w.put(0, 6); // max_sfb=0
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.put(6, 3); // fill
+        w.put(2, 4); // count = 2 bytes
+        w.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
+        w.put(0xFF, 8);
+        w.put(0xF, 4);
+        w.put(7, 3); // END
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 7).unwrap();
+        assert_eq!(block.channels.len(), 1);
+        assert!(block.tools.sbr);
+        assert!(block.sbr.is_empty());
+        assert!(block.sbr_error.is_some(), "malformed SBR recorded");
     }
 
     #[test]

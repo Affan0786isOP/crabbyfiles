@@ -124,6 +124,14 @@ impl LzmaProps {
 
 /// Dictionary size for an LZMA2 dictionary-size property byte
 /// (7z coder properties and the xz LZMA2 filter properties).
+///
+/// Encoding: property `p` in `0..=39` means
+/// `(2 | (p & 1)) << (p / 2 + 11)` bytes (4 KiB, 6 KiB, 8 KiB,
+/// 12 KiB, …, 3 GiB); property 40 means `0xFFFF_FFFF` (4 GiB − 1).
+/// Properties 41..=255 are reserved and invalid — including
+/// `0xFF`, which is *not* an alias for the maximum (verified
+/// against liblzma through Python's `lzma` module: an xz stream
+/// patched to property 40 decodes, 41 and 0xFF are rejected).
 pub fn lzma2_dict_size(prop: u8) -> Result<u32> {
     if prop > 40 {
         return Err(ArchiveError::Invalid("lzma2 dictionary size property"));
@@ -918,8 +926,14 @@ pub fn decode_lzma_alone(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Decode an LZMA2 chunk stream. `dict_prop` is the dictionary-size
 /// property byte from the container (7z coder properties / xz filter
-/// properties); pass `None` when the container does not carry one
-/// (raw LZMA2), in which case a large dictionary is assumed.
+/// properties, see [`lzma2_dict_size`]); pass `None` when the
+/// container does not carry one (raw LZMA2), in which case a large
+/// dictionary is assumed. The dictionary size is enforced as the
+/// match window: a match distance beyond it is
+/// [`ArchiveError::Invalid`] even when the output history is longer,
+/// and dictionary/state/property reset sequencing follows the
+/// format rules (first chunk and first compressed chunk after an
+/// uncompressed chunk must reset the dictionary).
 /// Returns the decoded bytes and input bytes consumed (including the
 /// terminating zero control byte when present).
 pub fn decode_lzma2(
@@ -948,6 +962,14 @@ pub fn decode_lzma2(
         core.out.reserve(size.min(64 << 20) as usize);
     }
     let mut have_props = false;
+    // Reset sequencing (liblzma-verified): the first chunk must
+    // reset the dictionary (uncompressed control 0x01, or a
+    // compressed chunk with reset indicator 3), and the first
+    // compressed chunk after any uncompressed chunk must likewise
+    // reset dictionary + state + properties. Uncompressed chunks
+    // after the first may use either control byte.
+    let mut first_chunk = true;
+    let mut dict_reset_required = true;
     let mut pos = 0usize;
     loop {
         if let Some(size) = expected_size {
@@ -966,6 +988,13 @@ pub fn decode_lzma2(
         match control {
             0x00 => break,
             0x01 | 0x02 => {
+                if first_chunk && control == 0x02 {
+                    return Err(ArchiveError::Invalid(
+                        "lzma2 first chunk must reset dictionary",
+                    ));
+                }
+                first_chunk = false;
+                dict_reset_required = true;
                 let size = read_u16be(input, pos)? as usize + 1;
                 pos += 2;
                 let end = pos
@@ -991,6 +1020,11 @@ pub fn decode_lzma2(
                 let packed = read_u16be(input, pos + 2)? as usize + 1;
                 pos += 4;
                 let reset = (control >> 5) & 0x03;
+                if dict_reset_required && reset != 3 {
+                    return Err(ArchiveError::Invalid("lzma2 chunk must reset dictionary"));
+                }
+                first_chunk = false;
+                dict_reset_required = false;
                 let mut new_props = None;
                 if reset >= 2 {
                     let byte = *input
@@ -1081,6 +1115,154 @@ mod tests {
         assert_eq!(lzma2_dict_size(22).unwrap(), 8 << 20);
         assert_eq!(lzma2_dict_size(40).unwrap(), u32::MAX);
         assert!(lzma2_dict_size(41).is_err());
+    }
+
+    #[test]
+    fn lzma2_dict_prop_table() {
+        // Spot values cross-checked against liblzma (Python `lzma`
+        // FORMAT_XZ filter property bytes for exact dictionary
+        // sizes: 4096->0, 6144->1, 8192->2, 12288->3, 1 MiB->16,
+        // 8 MiB->22, 64 MiB->28, 1 GiB->36).
+        let spots: [(u8, u32); 12] = [
+            (0, 4096),
+            (1, 6144),
+            (2, 8192),
+            (3, 12288),
+            (4, 16384),
+            (10, 128 << 10),
+            (16, 1 << 20),
+            (17, 3 << 19),
+            (22, 8 << 20),
+            (28, 64 << 20),
+            (36, 1 << 30),
+            (39, 3 << 30),
+        ];
+        for (prop, size) in spots {
+            assert_eq!(lzma2_dict_size(prop).unwrap(), size, "prop {prop}");
+        }
+        // Whole range is strictly increasing; 40 is 4 GiB - 1.
+        let mut prev = 0;
+        for prop in 0..=40u8 {
+            let size = lzma2_dict_size(prop).unwrap();
+            assert!(size > prev, "prop {prop}");
+            prev = size;
+        }
+        assert_eq!(prev, 0xFFFF_FFFF);
+        // 41..=255 reserved, including 0xFF (not a max alias).
+        for prop in [41u8, 42, 100, 254, 255] {
+            assert!(lzma2_dict_size(prop).is_err(), "prop {prop}");
+            assert!(decode_lzma2(&[0x00], Some(prop), None).is_err());
+        }
+        assert_eq!(decode_lzma2(&[0x00], Some(40), None).unwrap().0, b"");
+    }
+
+    /// Wrap a raw LZMA1 payload (no end marker) as a single
+    /// dictionary/state/property-reset LZMA2 compressed chunk.
+    fn lzma2_wrap(payload: &[u8], unpacked: usize) -> Vec<u8> {
+        let mut out = vec![0xE0 | (((unpacked - 1) >> 16) as u8 & 0x1F)];
+        out.extend_from_slice(&((unpacked - 1) as u16).to_be_bytes());
+        out.extend_from_slice(&((payload.len() - 1) as u16).to_be_bytes());
+        out.push(0x5D); // lc=3 lp=0 pb=2
+        out.extend_from_slice(payload);
+        out.push(0x00);
+        out
+    }
+
+    #[test]
+    fn lzma2_dictionary_window_enforced() {
+        // Incompressible prefix + repeat of its start, so the only
+        // long match is at distance == prefix length. Encoded with
+        // a 1 MiB dictionary; the same chunk stream must then
+        // decode or fail purely by the container dictionary
+        // property (liblzma behaves identically on the equivalent
+        // Python-encoded stream: dict 4096 rejects a distance-6000
+        // match, 6144 accepts).
+        let make = |prefix_len: usize, repeat: usize| {
+            let mut state = 12345u32;
+            let prefix: Vec<u8> = (0..prefix_len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12345) & 0x7FFF_FFFF;
+                    (state >> 16) as u8
+                })
+                .collect();
+            let mut data = prefix.clone();
+            data.extend_from_slice(&prefix[..repeat]);
+            let props = LzmaProps {
+                dict_size: 1 << 20,
+                ..LzmaProps::default_props()
+            };
+            let payload = encode_lzma(&data, &props, false).unwrap();
+            (data.clone(), lzma2_wrap(&payload, data.len()))
+        };
+
+        // Distance exactly == dictionary size (4096) is in window.
+        let (data, stream) = make(4096, 500);
+        assert_eq!(decode_lzma2(&stream, Some(0), None).unwrap().0, data);
+        // Distance 4097 exceeds the 4 KiB window but fits 6 KiB.
+        let (data, stream) = make(4097, 500);
+        assert!(decode_lzma2(&stream, Some(0), None).is_err());
+        assert_eq!(decode_lzma2(&stream, Some(1), None).unwrap().0, data);
+        // Distance 6000: rejected at 4 KiB, accepted at 6 KiB,
+        // at the maximum property, and with no property (raw).
+        let (data, stream) = make(6000, 2000);
+        assert!(decode_lzma2(&stream, Some(0), None).is_err());
+        assert_eq!(decode_lzma2(&stream, Some(1), None).unwrap().0, data);
+        assert_eq!(decode_lzma2(&stream, Some(40), None).unwrap().0, data);
+        assert_eq!(decode_lzma2(&stream, None, None).unwrap().0, data);
+    }
+
+    #[test]
+    fn lzma2_reset_sequencing() {
+        // Rules verified against liblzma (Python FORMAT_RAW LZMA2):
+        // first chunk must reset the dictionary, and the first
+        // compressed chunk after an uncompressed chunk must reset
+        // dictionary + state + properties.
+        let raw2 = fixture(include_str!("lzma_fixture_raw2.hex"));
+        assert_eq!(raw2[0], 0xE0); // reset indicator 3
+        let body = &raw2[..raw2.len() - 1]; // strip terminator
+        let uncomp = |control: u8, data: &[u8]| {
+            let mut v = vec![control];
+            v.extend_from_slice(&((data.len() - 1) as u16).to_be_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+
+        // First compressed chunk without dictionary reset.
+        let mut bad = raw2.clone();
+        bad[0] = 0xC0; // reset indicator 2: state + properties only
+        assert!(decode_lzma2(&bad, None, None).is_err());
+        // First uncompressed chunk without dictionary reset.
+        let mut bad = uncomp(0x02, b"abc");
+        bad.push(0x00);
+        assert!(decode_lzma2(&bad, None, None).is_err());
+        // Uncompressed, then compressed without dictionary reset.
+        let mut bad = uncomp(0x01, b"abc");
+        bad.push(0xC0);
+        bad.extend_from_slice(&raw2[1..]);
+        assert!(decode_lzma2(&bad, None, None).is_err());
+        // Compressed, uncompressed, then reset-2 compressed.
+        let mut bad = body.to_vec();
+        bad.extend_from_slice(&uncomp(0x02, b"xyz"));
+        bad.push(0xC0);
+        bad.extend_from_slice(&raw2[1..]);
+        assert!(decode_lzma2(&bad, None, None).is_err());
+
+        // Valid sequences: uncompressed chunks (either control
+        // after the first) followed by a reset-3 compressed chunk,
+        // and compressed -> uncompressed -> reset-3 compressed.
+        let mut good = uncomp(0x01, b"abc");
+        good.extend_from_slice(&uncomp(0x02, b"def"));
+        good.extend_from_slice(&raw2);
+        let (out, consumed) = decode_lzma2(&good, None, None).unwrap();
+        assert_eq!(&out[..6], b"abcdef");
+        assert_eq!(&out[6..], text().as_slice());
+        assert_eq!(consumed, good.len());
+
+        let mut good = body.to_vec();
+        good.extend_from_slice(&uncomp(0x02, b"xyz"));
+        good.extend_from_slice(&raw2);
+        let (out, _) = decode_lzma2(&good, None, None).unwrap();
+        assert_eq!(out.len(), text().len() * 2 + 3);
     }
 
     #[test]
