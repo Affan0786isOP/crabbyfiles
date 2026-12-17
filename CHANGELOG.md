@@ -7,6 +7,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Calendar screenshot states, issue #11, 2026-12-17)
+- **Calendar**: day-view, agenda-view and search-results
+  screenshot states in Light/Dark/Glass
+  (`apps/calendar/calendar-{day,agenda,search}-*.png`, demo
+  data via the existing `--view`/`--search` render helpers,
+  palette-quantized, visually inspected; Calendar 36 to 45
+  shots, gallery 1090 to 1099). No code or UI change.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
