@@ -32,7 +32,8 @@
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
 //!   RAR4 stored + unpack-version-29 compressed entries
-//!   readable, incl. split volume sets; solid/encrypted/PPMd/
+//!   readable, incl. split volume sets and AES encrypted
+//!   stored/compressed entries with a password; solid/PPMd/
 //!   VM-filter are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
 //!   + Noise-style XXpsk0 encrypted TCP transfer, trusted-device

@@ -21,13 +21,14 @@
 //! error. Encrypted archives prompt for their password here
 //! (masked modal, wrong-password retry, cancel): ZipCrypto /
 //! WinZip AES ZIP, AES-256 7z entries and headers, and RAR4
-//! AES-128 / RAR5 AES-256 stored entries and headers decrypt
-//! through core's `*_with_password` APIs. The password is used
-//! for exactly one operation, scrubbed, and never retained,
-//! logged, or persisted — the next encrypted operation prompts
-//! again. ZIP strong encryption and compressed/solid RAR
-//! entries refuse with their reason and never prompt for a
-//! password that cannot help.
+//! AES-128 / RAR5 AES-256 stored and non-solid compressed
+//! entries and headers decrypt through core's
+//! `*_with_password` APIs (decrypt-then-unpack). The password
+//! is used for exactly one operation, scrubbed, and never
+//! retained, logged, or persisted — the next encrypted
+//! operation prompts again. ZIP strong encryption and solid
+//! or otherwise unsupported RAR entries refuse with their
+//! reason and never prompt for a password that cannot help.
 //! Extraction restores
 //! stored modification times (files as written, explicit
 //! directories deepest-first after children; entries with no
@@ -597,7 +598,7 @@ fn rar_archive_entries(set: &crabby_core::rar::RarVolumeSet) -> Vec<ArchiveEntry
                 e.mode
             },
             encrypted: e.encrypted,
-            decryptable: e.is_decryptable_stored(),
+            decryptable: e.is_decryptable(),
         })
         .collect()
 }
