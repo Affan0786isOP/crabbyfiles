@@ -101,7 +101,12 @@ cargo run -p crabby-text-editor -- [FILE...]
   step each: rename never writes to disk by itself, and file
   create/rename/delete operations in an edit are refused by
   name), Shift+Alt+F format selection/document as one undo
-  step. Only capabilities the server actually offers are used;
+  step. Document sync follows the server's declared kind:
+  incremental servers (`textDocumentSync.change: 2`, static or
+  dynamically registered) get single range edits computed by
+  prefix/suffix diff, full-sync servers get the whole
+  document, and sync-none servers get no change events. Only
+  capabilities the server actually offers are used;
   code actions/semantic tokens are not implemented and not
   advertised.
 
