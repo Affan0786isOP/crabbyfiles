@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod depth;
+pub mod i18n;
 pub mod totp;
 pub mod vault;
 mod winmac;
@@ -121,10 +122,11 @@ pub enum Category {
     AgentApi,
     MalwareScan,
     KernelHardening,
+    Backup,
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Firewall,
         Category::Updates,
         Category::DiskEncryption,
@@ -133,6 +135,7 @@ impl Category {
         Category::AgentApi,
         Category::MalwareScan,
         Category::KernelHardening,
+        Category::Backup,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -144,6 +147,7 @@ impl Category {
             Category::AgentApi => "Agent API access",
             Category::MalwareScan => "Malware scanning",
             Category::KernelHardening => "Kernel hardening",
+            Category::Backup => "Backup",
         }
     }
     pub fn id(self) -> &'static str {
@@ -156,6 +160,7 @@ impl Category {
             Category::AgentApi => "agent-api",
             Category::MalwareScan => "malware-scan",
             Category::KernelHardening => "kernel-hardening",
+            Category::Backup => "backup",
         }
     }
     /// Relative weight in the overall score.
@@ -169,6 +174,7 @@ impl Category {
             Category::AgentApi => 1.5,
             Category::MalwareScan => 2.0,
             Category::KernelHardening => 2.0,
+            Category::Backup => 2.0,
         }
     }
 }
@@ -854,6 +860,218 @@ fn probe_malware_scan(engine: &ScanEngine) -> Check {
     }
 }
 
+/// Backup signal, aggregated from the Crabby Backup jobs file
+/// (the same file `crabby-backup` reads). Honest limits: the jobs
+/// file proves configuration, not a successful run — run history
+/// lives in each destination's history log, which this probe does
+/// not read, so a configured schedule is `Unknown` (not verified),
+/// never `Protected`. No file at all is also `Unknown` with a
+/// recommendation, because backups may exist outside Crabby.
+pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
+    let Some(text) = text else {
+        return Check::new(
+            "backup",
+            Category::Backup,
+            "Backup",
+            Status::Unknown,
+            "No Crabby Backup jobs file was found, so no backup schedule is verified here. Backups made outside Crabby are not visible to this probe.",
+            evidence.to_string(),
+            Some("Set up a scheduled backup job in Crabby Backup, or verify your existing backup runs.".into()),
+        );
+    };
+    let (mut jobs, mut enabled, mut scheduled) = (0usize, 0usize, 0usize);
+    let mut cur_enabled = true;
+    let mut cur_scheduled = false;
+    let flush = |jobs: &mut usize,
+                 enabled: &mut usize,
+                 scheduled: &mut usize,
+                 e: bool,
+                 s: bool,
+                 started: bool| {
+        if started {
+            *jobs += 1;
+            if e {
+                *enabled += 1;
+                if s {
+                    *scheduled += 1;
+                }
+            }
+        }
+    };
+    let mut started = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("job ") {
+            if !rest.trim().is_empty() {
+                flush(
+                    &mut jobs,
+                    &mut enabled,
+                    &mut scheduled,
+                    cur_enabled,
+                    cur_scheduled,
+                    started,
+                );
+                started = true;
+                cur_enabled = true;
+                cur_scheduled = false;
+            }
+        } else if let Some(rest) = line.strip_prefix("schedule ") {
+            cur_scheduled = rest.trim() != "manual";
+        } else if let Some(rest) = line.strip_prefix("enabled ") {
+            cur_enabled = rest.trim() == "true";
+        }
+    }
+    flush(
+        &mut jobs,
+        &mut enabled,
+        &mut scheduled,
+        cur_enabled,
+        cur_scheduled,
+        started,
+    );
+    if jobs == 0 {
+        Check::new("backup", Category::Backup, "Backup", Status::Attention,
+            "The Crabby Backup jobs file exists but defines no jobs, so nothing is scheduled to be backed up.",
+            evidence.to_string(),
+            Some("Create a backup job in Crabby Backup.".into()))
+    } else if enabled == 0 {
+        Check::new(
+            "backup",
+            Category::Backup,
+            "Backup",
+            Status::Attention,
+            format!("{jobs} backup job(s) are defined but every one is disabled."),
+            evidence.to_string(),
+            Some("Enable a backup job in Crabby Backup.".into()),
+        )
+    } else if scheduled == 0 {
+        Check::new("backup", Category::Backup, "Backup", Status::Attention,
+            format!("{enabled} of {jobs} backup job(s) are enabled, but all are manual-only, so no recurring backup is verified."),
+            evidence.to_string(),
+            Some("Give a backup job an hourly, daily or weekly schedule.".into()))
+    } else {
+        Check::new("backup", Category::Backup, "Backup", Status::Unknown,
+            format!("{scheduled} enabled, scheduled backup job(s) are configured ({enabled} enabled of {jobs} defined). Configuration is not proof of a successful run: run history is not read by this probe, so backup success is not verified here."),
+            evidence.to_string(),
+            Some("Check the last successful run in Crabby Backup history.".into()))
+    }
+}
+
+fn backup_jobs_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("CRABBY_BACKUP_JOBS") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby").join("backup-jobs.txt"));
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        if !appdata.is_empty() {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("Crabby")
+                    .join("backup-jobs.txt"),
+            );
+        }
+    }
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("crabby")
+            .join("backup-jobs.txt")
+    })
+}
+
+fn probe_backup() -> Check {
+    match backup_jobs_path() {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).ok();
+            backup_check_from_jobs(text.as_deref(), &path.display().to_string())
+        }
+        None => backup_check_from_jobs(
+            None,
+            "no config directory known (CRABBY_BACKUP_JOBS/XDG_CONFIG_HOME/APPDATA/HOME unset)",
+        ),
+    }
+}
+
+/// ClamAV signature freshness from the newest signature database
+/// file's mtime. Fresh signatures alone never make the device
+/// "protected" — the malware-scan check stays `Unknown` because
+/// no scheduled/real-time scanning is verified — but stale
+/// signatures are a verified, actionable weakness.
+pub fn clamav_freshness_check(age_days: Option<u64>, evidence: &str) -> Check {
+    match age_days {
+        None => Check::new("clamav-signatures", Category::MalwareScan,
+            "ClamAV signature freshness", Status::Unknown,
+            "No ClamAV signature database file was found in the standard locations, so signature freshness is not verified.",
+            evidence.to_string(),
+            Some("Run freshclam (or your package manager's ClamAV update) so signatures exist and stay current.".into())),
+        Some(d) if d <= 2 => Check::new("clamav-signatures", Category::MalwareScan,
+            "ClamAV signature freshness", Status::Protected,
+            format!("The newest ClamAV signature database is {d} day(s) old."),
+            evidence.to_string(), None),
+        Some(d) if d <= 7 => Check::new("clamav-signatures", Category::MalwareScan,
+            "ClamAV signature freshness", Status::Attention,
+            format!("The newest ClamAV signature database is {d} days old; signatures should update daily."),
+            evidence.to_string(),
+            Some("Run freshclam to update ClamAV signatures.".into())),
+        Some(d) => Check::new("clamav-signatures", Category::MalwareScan,
+            "ClamAV signature freshness", Status::AtRisk,
+            format!("The newest ClamAV signature database is {d} days old; scans are missing weeks of known malware."),
+            evidence.to_string(),
+            Some("Run freshclam now and check why signature updates stopped.".into())),
+    }
+}
+
+fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
+    if !engine.is_available() {
+        return clamav_freshness_check(
+            None,
+            "no scan engine installed; no signature database probed",
+        );
+    }
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/var/lib/clamav"),
+        PathBuf::from("/usr/local/share/clamav"),
+        PathBuf::from("/opt/homebrew/share/clamav"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".clamav"));
+    }
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for dir in &dirs {
+        for name in [
+            "daily.cld",
+            "daily.cvd",
+            "main.cld",
+            "main.cvd",
+            "bytecode.cld",
+            "bytecode.cvd",
+        ] {
+            let path = dir.join(name);
+            if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+                if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                    newest = Some((mtime, path));
+                }
+            }
+        }
+    }
+    match newest {
+        Some((mtime, path)) => {
+            let age = std::time::SystemTime::now()
+                .duration_since(mtime)
+                .map(|d| d.as_secs() / 86_400)
+                .unwrap_or(0);
+            clamav_freshness_check(Some(age), &path.display().to_string())
+        }
+        None => clamav_freshness_check(None, "/var/lib/clamav, /usr/local/share/clamav, ~/.clamav (no daily/main/bytecode database found)"),
+    }
+}
+
 /// Kernel hardening from real `/proc/sys` + `/sys/kernel/security`
 /// readouts (Linux). Aggregated into one check so the overview
 /// stays readable; the detail lists every value actually read and
@@ -1003,6 +1221,7 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
         probe_app_permissions(),
         probe_agent_api(policy),
         probe_kernel_hardening(),
+        probe_backup(),
     ];
     #[cfg(windows)]
     {
@@ -1014,6 +1233,7 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
         checks.extend(winmac::extra_checks_macos());
         if engine.is_available() {
             checks.push(probe_malware_scan(engine));
+            checks.push(probe_clamav_freshness(engine));
         } else {
             checks.push(Check::new(
                 "malware-scan",
@@ -1029,6 +1249,7 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         checks.push(probe_malware_scan(engine));
+        checks.push(probe_clamav_freshness(engine));
         if std::env::consts::OS == "linux" {
             checks.extend(extra_checks_linux());
         }
@@ -1965,6 +2186,8 @@ pub struct AgentAction {
 pub const AGENT_ACTIONS: &[AgentAction] = &[
     AgentAction { id: "security.status", scope: AgentScope::ReadStatus,
         description: "Overall score, grade and per-category status" },
+    AgentAction { id: "security.health", scope: AgentScope::ReadStatus,
+        description: "One-line health: healthy only when nothing is unverified or flagged" },
     AgentAction { id: "security.checks.list", scope: AgentScope::ListChecks,
         description: "Every check with status, detail and evidence source" },
     AgentAction { id: "security.recommendations.list", scope: AgentScope::ListChecks,
@@ -2230,6 +2453,45 @@ pub fn api_list_checks(report: &ProtectionReport) -> String {
     format!("{{\"checks\":[{}]}}", items.join(","))
 }
 
+/// `security.health` payload: one-line health for agent/bus
+/// consumers. `healthy` is only true when every check that could
+/// be verified is protected AND nothing is unverified — an
+/// incomplete picture is reported as such, never as healthy.
+pub fn api_health(report: &ProtectionReport) -> String {
+    let s = &report.score;
+    let healthy = s.attention == 0 && s.at_risk == 0 && s.unverified == 0 && s.total > 0;
+    let worst = report
+        .checks
+        .iter()
+        .map(|c| c.status)
+        .min_by_key(|st| st.severity())
+        .unwrap_or(Status::NotAvailable);
+    format!(
+        "{{\"healthy\":{},\"grade\":{},\"score\":{},\"worst_status\":{},\"protected\":{},\"attention\":{},\"at_risk\":{},\"unverified\":{},\"total\":{},\"summary\":{}}}",
+        healthy, js(s.grade()), s.value, js(worst.label()),
+        s.protected, s.attention, s.at_risk, s.unverified, s.total, js(&s.summary()),
+    )
+}
+
+/// `security.recommendations.list` payload: worst-first actions
+/// derived only from checks that carry a recommendation.
+pub fn api_recommendations(report: &ProtectionReport) -> String {
+    let items: Vec<String> = report
+        .recommendations()
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"priority\":{},\"category\":{},\"title\":{},\"action\":{}}}",
+                r.priority,
+                js(r.category.id()),
+                js(&r.title),
+                js(&r.action),
+            )
+        })
+        .collect();
+    format!("{{\"recommendations\":[{}]}}", items.join(","))
+}
+
 /// `security.actions.list` payload: catalog + live permission state.
 pub fn api_list_actions(policy: &AgentPolicy, agent_api_enabled: bool) -> String {
     let items: Vec<String> = AGENT_ACTIONS
@@ -2310,6 +2572,7 @@ pub struct Args {
     pub once: bool,
     pub json: bool,
     pub hash: Option<String>,
+    pub locale: Option<String>,
     pub scan: Option<String>,
     pub help: bool,
 }
@@ -2326,7 +2589,8 @@ USAGE:
   crabby-security --json            semantic API status+checks JSON, then exit
   crabby-security --hash FILE       SHA-256 of FILE, then exit
   crabby-security --scan FILE       hash + ClamAV scan if installed, then exit
-Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER
+  crabby-security --locale en|es|fr|de   UI chrome language (probe evidence stays English)
+Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
@@ -2351,11 +2615,14 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
                     _ => return Err(format!("unknown page {v}")),
                 }
             }
+            "--locale" => out.locale = Some(it.next().ok_or("--locale needs en|es|fr|de")?),
             "--hash" => out.hash = Some(it.next().ok_or("--hash needs a file")?),
             "--scan" => out.scan = Some(it.next().ok_or("--scan needs a file")?),
             other => {
                 if let Some(v) = other.strip_prefix("--theme=") {
                     out.theme = Some(parse_theme(v).ok_or_else(|| format!("unknown theme {v}"))?);
+                } else if let Some(v) = other.strip_prefix("--locale=") {
+                    out.locale = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--render=") {
                     out.render = Some(v.to_string());
                 } else {
@@ -2929,14 +3196,15 @@ mod tests {
         // Whatever this machine is, the report must be complete and
         // every check must name its evidence.
         let report = probe_all(&AgentPolicy::new(), &ScanEngine::Unavailable);
-        // 7 base (incl. kernel hardening) + malware; macOS adds
-        // FileVault/Gatekeeper, Linux adds SSH/sudo/PATH depth probes.
+        // 8 base (incl. kernel hardening + backup) + malware;
+        // macOS adds FileVault/Gatekeeper, Linux adds signature
+        // freshness + SSH/sudo/PATH depth probes.
         #[cfg(target_os = "macos")]
-        assert_eq!(report.checks.len(), 10);
+        assert_eq!(report.checks.len(), 11);
         #[cfg(target_os = "linux")]
-        assert_eq!(report.checks.len(), 12);
+        assert_eq!(report.checks.len(), 14);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert_eq!(report.checks.len(), 8);
+        assert_eq!(report.checks.len(), 9);
         for c in &report.checks {
             assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);
             assert!(!c.detail.is_empty());
@@ -2951,5 +3219,100 @@ mod tests {
         // Deny-by-default policy -> agent check Protected.
         let agent = report.checks.iter().find(|c| c.id == "agent-api").unwrap();
         assert_eq!(agent.status, Status::Protected);
+    }
+    #[test]
+    fn backup_signal_is_honest() {
+        // No jobs file: unknown, never protected or at-risk.
+        let c = backup_check_from_jobs(None, "missing");
+        assert_eq!(c.category, Category::Backup);
+        assert_eq!(c.status, Status::Unknown);
+        assert!(c.recommendation.is_some());
+        // Empty file: verified nothing scheduled.
+        assert_eq!(
+            backup_check_from_jobs(Some("# none\n"), "f").status,
+            Status::Attention
+        );
+        // Disabled + manual-only are attention.
+        let disabled = "job a\nname A\nschedule daily 02:00\nenabled false\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(disabled), "f").status,
+            Status::Attention
+        );
+        let manual = "job a\nname A\nschedule manual\nenabled true\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(manual), "f").status,
+            Status::Attention
+        );
+        // Enabled + scheduled: configuration only, still not
+        // verified as a successful run.
+        let ok = "job a\nname A\nschedule daily 02:00\nenabled true\njob b\nname B\nschedule manual\nenabled true\n";
+        let c = backup_check_from_jobs(Some(ok), "f");
+        assert_eq!(c.status, Status::Unknown);
+        assert!(
+            c.detail.contains("not proof of a successful run"),
+            "{}",
+            c.detail
+        );
+        assert!(Category::ALL.contains(&Category::Backup));
+        assert_eq!(Category::Backup.id(), "backup");
+    }
+
+    #[test]
+    fn clamav_freshness_bands() {
+        assert_eq!(clamav_freshness_check(None, "e").status, Status::Unknown);
+        assert_eq!(
+            clamav_freshness_check(Some(0), "e").status,
+            Status::Protected
+        );
+        assert_eq!(
+            clamav_freshness_check(Some(2), "e").status,
+            Status::Protected
+        );
+        assert_eq!(
+            clamav_freshness_check(Some(5), "e").status,
+            Status::Attention
+        );
+        assert_eq!(clamav_freshness_check(Some(30), "e").status, Status::AtRisk);
+    }
+
+    #[test]
+    fn health_and_recommendations_api() {
+        let report = ProtectionReport::from_checks(vec![
+            Check::new(
+                "a",
+                Category::Firewall,
+                "FW",
+                Status::Protected,
+                "d",
+                "e",
+                None,
+            ),
+            Check::new(
+                "backup",
+                Category::Backup,
+                "Backup",
+                Status::Unknown,
+                "d",
+                "e",
+                Some("Set up a backup.".into()),
+            ),
+        ]);
+        let health = api_health(&report);
+        // Unverified present: never "healthy".
+        assert!(health.contains("\"healthy\":false"), "{health}");
+        assert!(health.contains("\"unverified\":1"), "{health}");
+        let recs = api_recommendations(&report);
+        assert!(recs.contains("Set up a backup."), "{recs}");
+        assert!(recs.contains("\"category\":\"backup\""), "{recs}");
+        let all_ok = ProtectionReport::from_checks(vec![Check::new(
+            "a",
+            Category::Firewall,
+            "FW",
+            Status::Protected,
+            "d",
+            "e",
+            None,
+        )]);
+        assert!(api_health(&all_ok).contains("\"healthy\":true"));
     }
 }

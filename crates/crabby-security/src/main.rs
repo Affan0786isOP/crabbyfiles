@@ -17,13 +17,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crabby_security::i18n::{category_label, status_label, tr, Locale};
 use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::Hits;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::{Theme, ThemeKind};
+use ui::{LiveRegion, Theme, ThemeKind};
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
@@ -157,13 +160,25 @@ impl Page {
         Page::Agent,
         Page::Vault,
     ];
-    fn label(self) -> &'static str {
+    fn label_in(self, locale: Locale) -> &'static str {
+        tr(
+            locale,
+            match self {
+                Page::Overview => "page.overview",
+                Page::Scan => "page.scan",
+                Page::Privacy => "page.privacy",
+                Page::Agent => "page.agent",
+                Page::Vault => "page.vault",
+            },
+        )
+    }
+    fn subtitle_key(self) -> &'static str {
         match self {
-            Page::Overview => "Overview",
-            Page::Scan => "Scan & quarantine",
-            Page::Privacy => "Privacy",
-            Page::Agent => "Agent API & audit",
-            Page::Vault => "Vault & sign-in",
+            Page::Overview => "subtitle.overview",
+            Page::Scan => "subtitle.scan",
+            Page::Privacy => "subtitle.privacy",
+            Page::Agent => "subtitle.agent",
+            Page::Vault => "subtitle.vault",
         }
     }
     fn from_id(s: &str) -> Page {
@@ -184,6 +199,10 @@ enum Dialog {
 
 struct App {
     theme: Theme,
+    locale: Locale,
+    a11y: SuiteA11y,
+    hits: Hits,
+    last_announced: String,
     page: Page,
     report: ProtectionReport,
     policy: AgentPolicy,
@@ -252,6 +271,10 @@ impl App {
         });
         Self {
             theme,
+            locale: Locale::from_env(),
+            a11y: SuiteA11y::load(),
+            hits: Hits::default(),
+            last_announced: String::new(),
             page: Page::Overview,
             report,
             policy: state.policy,
@@ -683,6 +706,25 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
             p.rounded_rect(Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0), 3.0, color);
             p.rounded_rect(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 2.0, Color::WHITE);
         }
+        Category::Backup => {
+            // Archive box with a restore arrow.
+            p.rounded_rect(Rect::new(cx - 12.0, cy - 6.0, 24.0, 17.0), 3.0, color);
+            p.rounded_rect(Rect::new(cx - 14.0, cy - 12.0, 28.0, 6.0), 2.0, color);
+            p.line(
+                Point::new(cx, cy + 7.0),
+                Point::new(cx, cy - 1.0),
+                2.4,
+                Color::WHITE,
+            );
+            p.polygon(
+                &[
+                    Point::new(cx, cy - 4.0),
+                    Point::new(cx - 4.0, cy + 1.0),
+                    Point::new(cx + 4.0, cy + 1.0),
+                ],
+                Color::WHITE,
+            );
+        }
         Category::MalwareScan => {
             icon_shield(p, cx, cy, 13.0, color);
             p.circle_border(Point::new(cx + 1.0, cy - 1.0), 4.5, 2.2, Color::WHITE);
@@ -785,7 +827,131 @@ fn toggle_switch(
     }
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+/// Register this frame's controls with accessible names/roles/
+/// states and sync them into SuiteA11y (Tab order = registration
+/// order; nav and theme are roving groups). When a dialog is
+/// open only its buttons register, so focus cannot wander behind
+/// the modal. Activation reuses `click` at the control centre,
+/// so keyboard and pointer can never diverge.
+fn register_a11y(app: &mut App, w: f32, h: f32) {
+    app.hits.clear();
+    if app.dialog.is_some() {
+        let (cancel, confirm) = dialog_buttons(w, h);
+        app.hits
+            .push_semantic(cancel, "dialog:cancel", HitMeta::button("Cancel"));
+        app.hits
+            .push_semantic(confirm, "dialog:confirm", HitMeta::button("Confirm"));
+        app.a11y.sync_hits(&app.hits);
+        return;
+    }
+    let l = layout(w, h);
+    for (i, page) in Page::ALL.into_iter().enumerate() {
+        app.hits.push_semantic(
+            l.nav[i],
+            format!("nav:{}", i),
+            HitMeta::button(page.label_in(app.locale))
+                .selected(app.page == page)
+                .group("nav"),
+        );
+    }
+    for (i, name) in ["Light theme", "Dark theme", "Glass theme"]
+        .into_iter()
+        .enumerate()
+    {
+        app.hits.push_semantic(
+            l.theme_btns[i],
+            format!("theme:{}", i),
+            HitMeta::button(name).group("theme"),
+        );
+    }
+    app.hits.push_semantic(
+        l.refresh_btn,
+        "refresh",
+        HitMeta::button(tr(app.locale, "refresh")),
+    );
+    app.hits.push_semantic(
+        l.about_btn,
+        "about",
+        HitMeta::button(tr(app.locale, "about")),
+    );
+    match app.page {
+        Page::Overview => {}
+        Page::Scan => {
+            let sl = scan_layout(&l);
+            app.hits
+                .push_semantic(sl.hash_btn, "scan:hash", HitMeta::button("Hash this app"));
+            app.hits.push_semantic(
+                sl.scan_btn,
+                "scan:scan",
+                HitMeta::button("Scan this app").disabled(!app.engine.is_available()),
+            );
+            app.hits.push_semantic(
+                sl.quarantine_btn,
+                "scan:quarantine",
+                HitMeta::button("Quarantine last file").disabled(app.last_scan.is_none()),
+            );
+        }
+        Page::Privacy => {
+            for (i, tog) in app.privacy.toggles.iter().enumerate() {
+                app.hits.push_semantic(
+                    privacy_row(&l, i),
+                    format!("privacy:{}", tog.id),
+                    HitMeta::button(tog.label).checked(tog.enabled),
+                );
+            }
+        }
+        Page::Agent => {
+            for (i, perm) in app.policy.permissions.iter().enumerate() {
+                app.hits.push_semantic(
+                    agent_scope_row(&l, i),
+                    format!("scope:{}", perm.scope.id()),
+                    HitMeta::button(perm.scope.label()).checked(perm.granted),
+                );
+            }
+        }
+        Page::Vault => {
+            let vl = vault_layout(&l);
+            app.hits.push_semantic(
+                vl.create_btn,
+                "vault:create",
+                HitMeta::button("Create vault"),
+            );
+            app.hits.push_semantic(
+                vl.unlock_btn,
+                "vault:unlock",
+                HitMeta::button("Unlock vault"),
+            );
+            app.hits.push_semantic(
+                vl.passkey_btn,
+                "vault:passkey",
+                HitMeta::button("Add passkey"),
+            );
+            app.hits.push_semantic(
+                vl.generate_btn,
+                "vault:generate",
+                HitMeta::button("Generate password"),
+            );
+        }
+    }
+    app.a11y.sync_hits(&app.hits);
+}
+
+/// Activate a registered control by id through the same click
+/// path the pointer uses.
+fn activate_a11y(app: &mut App, id: &str, w: f32, h: f32) {
+    let center = app
+        .hits
+        .entries()
+        .find(|(_, hid, _)| *hid == id)
+        .map(|(r, _, _)| r.center());
+    if let Some(c) = center {
+        app.a11y.pointer_focus(id);
+        click(app, c.x, c.y, w, h);
+    }
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    register_a11y(app, w, h);
     let t = &app.theme;
     let l = layout(w, h);
     let mut p = Painter::new(fb);
@@ -803,10 +969,17 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
     // App identity lives in the navy OS header band (drawn below,
     // over the sidebar top); the honest note stays under it.
-    text.draw(&mut p, "Not an antivirus.", 28.0, 92.0, 12.5, t.text_faint);
     text.draw(
         &mut p,
-        "Verified status, honestly labeled.",
+        tr(app.locale, "not_antivirus"),
+        28.0,
+        92.0,
+        12.5,
+        t.text_faint,
+    );
+    text.draw(
+        &mut p,
+        tr(app.locale, "verified_note"),
         28.0,
         108.0,
         12.5,
@@ -833,7 +1006,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         icon_nav(&mut p, page, r.x() + 26.0, r.center().y, col);
         text.draw(
             &mut p,
-            page.label(),
+            page.label_in(app.locale),
             r.x() + 50.0,
             r.center().y + 5.0,
             14.0,
@@ -863,7 +1036,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         text,
         &mut p,
         l.about_btn,
-        "What this tool does",
+        tr(app.locale, "about"),
         false,
         true,
     );
@@ -877,7 +1050,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
     text.draw(
         &mut p,
-        &format!("{} · read-only probes", app.report.os),
+        &format!("{} · {}", app.report.os, tr(app.locale, "read_only_probes")),
         28.0,
         h - 30.0,
         12.0,
@@ -886,18 +1059,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Navy OS header band (shared suite chrome) across the full
     // width, over the sidebar top; click rects unchanged.
-    let sub = match app.page {
-        Page::Overview => "What read-only probes verified on this device, and what they could not.",
-        Page::Scan => "Hash and quarantine files. Scanning happens only with a real engine.",
-        Page::Privacy => {
-            "Crabby privacy promises and toggles. System settings are labeled as models."
-        }
-        Page::Agent => "Deny-by-default agent scopes. Every decision lands in the audit log.",
-        Page::Vault => {
-            "Encrypted password vault, authenticator codes and passkeys, honestly labeled."
-        }
-    };
-    let title = format!("Crabby Security Center · {}", app.page.label());
+    let sub = tr(app.locale, app.page.subtitle_key());
+    let title = format!(
+        "{} · {}",
+        tr(app.locale, "title"),
+        app.page.label_in(app.locale)
+    );
     suite::draw_os_header_ex(
         &mut p,
         w,
@@ -908,7 +1075,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         l.theme_btns,
         l.theme_btns[0].x(),
         Some((
-            "Re-check",
+            tr(app.locale, "refresh"),
             l.refresh_btn,
             l.refresh_btn.contains(app.hover),
             false,
@@ -937,6 +1104,16 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
+    }
+    // Accessibility: focus ring over everything, status changes
+    // announced once via the live region (host drains to AT).
+    let pal = suite::palette(t.kind);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    if app.status != app.last_announced {
+        let at_ms = now_unix().saturating_mul(1000);
+        app.a11y
+            .announce(app.status.clone(), LiveRegion::Polite, at_ms);
+        app.last_announced = app.status.clone();
     }
 }
 
@@ -1058,7 +1235,15 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(Point::new(rx + 5.0, y - 4.0), 4.0, col);
         text.draw(
             p,
-            &text.fit(&rec.action, 12.5, 268.0),
+            &text.fit(
+                &format!(
+                    "{}: {}",
+                    category_label(app.locale, rec.category),
+                    rec.action
+                ),
+                12.5,
+                268.0,
+            ),
             rx + 18.0,
             y,
             12.5,
@@ -1067,10 +1252,10 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Check rows. Row height compacts as checks are added so the
-    // full list always fits above the footer (11 checks on Linux).
+    // full list always fits above the footer (14 checks on Linux).
     let list_y = top.bottom() + 16.0;
     let available = (l.footer.y() - 12.0 - list_y - 8.0).max(120.0);
-    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(38.0, 64.0);
+    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 64.0);
     let compact = row_h < 52.0;
     let list = Rect::new(
         c.x(),
@@ -1103,7 +1288,9 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             status_color(check.status),
         );
         let tx = list.x() + 76.0;
-        let (title_size, detail_size, title_dy, detail_dy) = if compact {
+        let (title_size, detail_size, title_dy, detail_dy) = if row_h < 38.0 {
+            (12.5, 10.5, -3.0, 9.5)
+        } else if compact {
             (13.5, 11.5, -4.0, 11.0)
         } else {
             (15.0, 12.5, -6.0, 14.0)
@@ -1122,7 +1309,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         pill(
             text,
             p,
-            check.status.label(),
+            status_label(app.locale, check.status),
             list.right() - 18.0,
             cy,
             status_color(check.status),
@@ -2251,6 +2438,9 @@ fn main() {
         })
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice));
+    if let Some(locale) = &args.locale {
+        app.locale = Locale::from_tag(locale);
+    }
     if let Some(page) = &args.page {
         app.page = Page::from_id(page);
     }
@@ -2292,31 +2482,73 @@ fn main() {
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                let pt = Point::new(x as f32, y as f32);
+                if let Some((_, id, _)) = app.hits.entries().find(|(r, _, _)| r.contains(pt)) {
+                    let id = id.to_string();
+                    app.a11y.pointer_focus(&id);
+                }
+                click(&mut app, x as f32, y as f32, w as f32, h as f32)
+            }
             Some(Event::DropFiles { paths, .. }) => {
                 if let Some(first) = paths.into_iter().next() {
                     app.scan_dropped(first);
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
-            }) => match key {
-                Key::Escape => app.dialog = None,
-                Key::Char('1') => app.page = Page::Overview,
-                Key::Char('2') => app.page = Page::Scan,
-                Key::Char('3') => app.page = Page::Privacy,
-                Key::Char('4') => app.page = Page::Agent,
-                Key::Char('5') => app.page = Page::Vault,
-                Key::Char('r') | Key::F(5) => app.refresh(),
-                _ => dirty = false,
-            },
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            }) => {
+                // Accessibility keyboard first: Tab/arrows move
+                // focus, Enter/Space activate the focused control
+                // through the pointer click path.
+                let a11y_key = match key {
+                    Key::Tab if modifiers.shift => Some(A11yKey::ShiftTab),
+                    Key::Tab => Some(A11yKey::Tab),
+                    Key::Left => Some(A11yKey::Left),
+                    Key::Right => Some(A11yKey::Right),
+                    Key::Up => Some(A11yKey::Up),
+                    Key::Down => Some(A11yKey::Down),
+                    Key::Home => Some(A11yKey::Home),
+                    Key::End => Some(A11yKey::End),
+                    Key::Enter => Some(A11yKey::Enter),
+                    Key::Space => Some(A11yKey::Space),
+                    Key::Char(c) if modifiers.alt => Some(A11yKey::AccessKey(c)),
+                    _ => None,
+                };
+                let mut handled = false;
+                if let Some(k) = a11y_key {
+                    match app.a11y.handle_key(k) {
+                        A11yKeyOutcome::Activate(id) => {
+                            activate_a11y(&mut app, &id, w as f32, h as f32);
+                            handled = true;
+                        }
+                        A11yKeyOutcome::Focused(_) | A11yKeyOutcome::Trapped => handled = true,
+                        A11yKeyOutcome::Unhandled => {}
+                    }
+                }
+                if !handled {
+                    match key {
+                        Key::Escape => app.dialog = None,
+                        Key::Char('1') => app.page = Page::Overview,
+                        Key::Char('2') => app.page = Page::Scan,
+                        Key::Char('3') => app.page = Page::Privacy,
+                        Key::Char('4') => app.page = Page::Agent,
+                        Key::Char('5') => app.page = Page::Vault,
+                        Key::Char('r') | Key::F(5) => app.refresh(),
+                        _ => dirty = false,
+                    }
+                }
+            }
             _ => dirty = false,
         }
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
     }
