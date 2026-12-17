@@ -7,6 +7,28 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Tasks / export hardening (2026-12-17)
+- **Startup scans bounded**: XDG/LaunchAgent/Windows folder
+  scans cap entries per folder (1024) and items examined,
+  read `.desktop` files (256 KiB) and plists (1 MiB) with
+  bounded regular-file reads, and report truncation in the
+  scan note. Toggle writes use a unique `create_new` temp
+  (planted temp/destination symlinks never followed),
+  fsync + rename, preserved-or-`0600` permissions, and
+  canonical-parent checks so entries outside the expected
+  startup folders are refused.
+- **Task Manager prefs**: atomic save; an oversized,
+  unreadable or non-UTF-8 prefs file loads as defaults but
+  is never overwritten by them.
+- **Event Viewer CLI `--out`** now matches the GUI export:
+  create-new, owner-only (`0600` on Unix), refuses an
+  existing path or symlink instead of clobbering it.
+- **CSV formula guard** aligned across Event Viewer, Device
+  Manager and Services with Task Manager: whitespace-prefixed
+  formulas (`" =cmd"`, tab/CR) are neutralised and
+  leading/trailing whitespace / embedded CR are quoted.
+
+
 ### Notes Leap-1 finalization (2026-12-17)
 - **Notes**: folder sync transport wired (manifest +
   hash-verified content-addressed blobs, three-way merge,
