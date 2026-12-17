@@ -26,9 +26,10 @@ Capture/copy go through the platform clipboard
 (`request_clipboard_text` / `set_clipboard_text`). Search
 supports words (AND), `kind:url` and `#pin`. Ctrl+F search,
 Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
-The detail pane previews the selected transform (or its
-refusal for sensitive entries) before Apply adds a new
-entry; Insights shows the kind breakdown, most-copied
+The detail pane previews the selected transform (case and
+line operations, extraction, JSON pretty-print/minify,
+Base64/hex/URL encode-decode, and more; or its refusal for
+sensitive entries) before Apply adds a new entry; Insights shows the kind breakdown, most-copied
 entries and retention with a prune-now action.
 
 ## Privacy and honest limits
@@ -81,6 +82,12 @@ entries and retention with a prune-now action.
   readable, saving off) so no host can start empty with
   saving on over a store it never read — including a
   corrupt backup whose primary is gone.
+- `transform` — pure text transforms applied as new entries
+  (original kept); sensitive entries are refused outright,
+  so a transformed secret is never produced or persisted.
+  Hex decode accepts only unseparated even-length hex, and
+  JSON minify validates strictly while copying string,
+  number, and literal tokens verbatim.
 - `agent` — semantic facade: masked list/search, audited
   sensitive reads, add/delete/clear behind permissions +
   confirmation.
