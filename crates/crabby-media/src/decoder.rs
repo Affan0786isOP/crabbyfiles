@@ -8,6 +8,10 @@
 //! indexed-only with its real codec/rate/channels, and raw
 //! ADTS AAC is frame-indexed via [`crate::aac`] (exact
 //! duration/seek cues) with synthesis named as missing.
+//! Audio-only ALAC (M4A) opens as the indexed-only
+//! [`crate::alac::AlacDecoder`] over the sample-table
+//! frame index, so its exact coded sample count and seek
+//! position are real while `decodable()` stays false.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -183,6 +187,24 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
                 ),
                 None => format!("MP4/MOV {} video has no audio track", video.info().codec),
             }));
+        }
+        // Audio-only ALAC opens indexed-only (exact frame
+        // index/seek, decodable() false), like ADTS AAC.
+        // A corrupt ALAC table keeps the probe error below
+        // rather than failing the open with table detail.
+        if let Ok(info) = crate::mp4::probe_mp4_path(path) {
+            if info.is_audio_only()
+                && info
+                    .first_audio_track()
+                    .is_some_and(|t| t.sample_entry == "alac")
+            {
+                let mut bytes = Vec::new();
+                file.seek(SeekFrom::Start(0))?;
+                file.read_to_end(&mut bytes)?;
+                if let Ok(dec) = crate::alac::AlacDecoder::new(bytes) {
+                    return Ok(Box::new(dec));
+                }
+            }
         }
         return Err(DecodeError::Unsupported(mp4_audio_unsupported(path)));
     }
@@ -1383,6 +1405,43 @@ mod tests {
             }
             other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alac_m4a_opens_indexed_only_with_exact_frames() {
+        let dir = std::env::temp_dir().join(format!("crabby-decoder-alac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.m4a");
+        std::fs::write(&path, crate::mp4::test_fixtures::sample_alac_m4a()).unwrap();
+
+        let info = probe_audio(&path).unwrap();
+        assert_eq!(info.codec, "ALAC");
+        assert_eq!(info.format.sample_rate, 48_000);
+        assert_eq!(info.format.channels, 2);
+        // Exact coded samples from the sample-table index.
+        assert_eq!(info.total_frames, Some(9192));
+        assert!((info.duration_secs.unwrap() - 9192.0 / 48_000.0).abs() < 1e-12);
+        assert!(!info.decodable);
+        let reason = info.unsupported_reason.as_deref().unwrap();
+        assert!(reason.contains("ALAC PCM synthesis"), "{reason}");
+        assert!(reason.contains("24-bit"), "{reason}");
+
+        let mut dec = open_decoder(&path).unwrap();
+        assert_eq!(dec.codec_name(), "ALAC");
+        assert!(!dec.decodable());
+        assert_eq!(dec.total_frames(), Some(9192));
+        // Seek lands on the containing frame's first sample.
+        dec.seek_frame(4096 + 17).unwrap();
+        assert_eq!(dec.position_frames(), 4096);
+        dec.seek_frame(u64::MAX).unwrap();
+        assert_eq!(dec.position_frames(), 9192);
+        let mut out = Vec::new();
+        assert!(matches!(
+            dec.read_frames(&mut out, 16),
+            Err(DecodeError::Unsupported(_))
+        ));
+        assert!(out.is_empty(), "no fake PCM");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
