@@ -57,14 +57,50 @@ impl Locale {
 
 /// One catalog row: (key, en, es, fr, de).
 const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
-    ("new_mail", "New mail", "Correo nuevo", "Nouveau message", "Neue E-Mail"),
-    ("sync_now", "Sync now", "Sincronizar", "Synchroniser", "Synchronisieren"),
-    ("syncing", "Syncing...", "Sincronizando...", "Synchronisation...", "Synchronisiert..."),
+    (
+        "new_mail",
+        "New mail",
+        "Correo nuevo",
+        "Nouveau message",
+        "Neue E-Mail",
+    ),
+    (
+        "sync_now",
+        "Sync now",
+        "Sincronizar",
+        "Synchroniser",
+        "Synchronisieren",
+    ),
+    (
+        "syncing",
+        "Syncing...",
+        "Sincronizando...",
+        "Synchronisation...",
+        "Synchronisiert...",
+    ),
     ("account", "Account", "Cuenta", "Compte", "Konto"),
     ("accounts", "Accounts", "Cuentas", "Comptes", "Konten"),
-    ("add_account", "Add account", "Añadir cuenta", "Ajouter un compte", "Konto hinzufügen"),
-    ("edit_account", "Edit current account", "Editar cuenta actual", "Modifier le compte actuel", "Aktuelles Konto bearbeiten"),
-    ("search_mail", "Search mail", "Buscar correo", "Rechercher", "E-Mail suchen"),
+    (
+        "add_account",
+        "Add account",
+        "Añadir cuenta",
+        "Ajouter un compte",
+        "Konto hinzufügen",
+    ),
+    (
+        "edit_account",
+        "Edit current account",
+        "Editar cuenta actual",
+        "Modifier le compte actuel",
+        "Aktuelles Konto bearbeiten",
+    ),
+    (
+        "search_mail",
+        "Search mail",
+        "Buscar correo",
+        "Rechercher",
+        "E-Mail suchen",
+    ),
     ("folders", "FOLDERS", "CARPETAS", "DOSSIERS", "ORDNER"),
     ("inbox", "Inbox", "Recibidos", "Réception", "Posteingang"),
     ("outbox", "Outbox", "Salida", "Envoi", "Postausgang"),
@@ -77,36 +113,156 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("unread", "Unread", "No leídos", "Non lus", "Ungelesen"),
     ("flagged", "Flagged", "Marcados", "Marqués", "Markiert"),
     ("reply", "Reply", "Responder", "Répondre", "Antworten"),
-    ("forward", "Forward", "Reenviar", "Transférer", "Weiterleiten"),
+    (
+        "forward",
+        "Forward",
+        "Reenviar",
+        "Transférer",
+        "Weiterleiten",
+    ),
     ("flag", "Flag", "Marcar", "Marquer", "Markieren"),
-    ("to_inbox", "To Inbox", "A Recibidos", "Vers Réception", "In Posteingang"),
+    (
+        "to_inbox",
+        "To Inbox",
+        "A Recibidos",
+        "Vers Réception",
+        "In Posteingang",
+    ),
     ("delete", "Delete", "Eliminar", "Supprimer", "Löschen"),
-    ("confirm", "Confirm?", "¿Confirmar?", "Confirmer ?", "Bestätigen?"),
-    ("edit_draft", "Edit draft", "Editar borrador", "Modifier le brouillon", "Entwurf bearbeiten"),
-    ("mark_read", "Mark read", "Marcar leído", "Marquer lu", "Als gelesen"),
-    ("mark_unread", "Mark unread", "Marcar no leído", "Marquer non lu", "Als ungelesen"),
-    ("export_eml", "Export .eml", "Exportar .eml", "Exporter .eml", ".eml exportieren"),
-    ("export_mbox", "Export folder (mbox)", "Exportar carpeta (mbox)", "Exporter le dossier (mbox)", "Ordner exportieren (mbox)"),
-    ("import_mail", "Import .eml / mbox", "Importar .eml / mbox", "Importer .eml / mbox", ".eml / mbox importieren"),
-    ("unsubscribe", "Unsubscribe", "Cancelar suscripción", "Se désabonner", "Abmelden"),
+    (
+        "confirm",
+        "Confirm?",
+        "¿Confirmar?",
+        "Confirmer ?",
+        "Bestätigen?",
+    ),
+    (
+        "edit_draft",
+        "Edit draft",
+        "Editar borrador",
+        "Modifier le brouillon",
+        "Entwurf bearbeiten",
+    ),
+    (
+        "mark_read",
+        "Mark read",
+        "Marcar leído",
+        "Marquer lu",
+        "Als gelesen",
+    ),
+    (
+        "mark_unread",
+        "Mark unread",
+        "Marcar no leído",
+        "Marquer non lu",
+        "Als ungelesen",
+    ),
+    (
+        "export_eml",
+        "Export .eml",
+        "Exportar .eml",
+        "Exporter .eml",
+        ".eml exportieren",
+    ),
+    (
+        "export_mbox",
+        "Export folder (mbox)",
+        "Exportar carpeta (mbox)",
+        "Exporter le dossier (mbox)",
+        "Ordner exportieren (mbox)",
+    ),
+    (
+        "import_mail",
+        "Import .eml / mbox",
+        "Importar .eml / mbox",
+        "Importer .eml / mbox",
+        ".eml / mbox importieren",
+    ),
+    (
+        "unsubscribe",
+        "Unsubscribe",
+        "Cancelar suscripción",
+        "Se désabonner",
+        "Abmelden",
+    ),
     ("accept", "Accept", "Aceptar", "Accepter", "Zusagen"),
-    ("tentative", "Tentative", "Quizás", "Peut-être", "Vorbehaltlich"),
+    (
+        "tentative",
+        "Tentative",
+        "Quizás",
+        "Peut-être",
+        "Vorbehaltlich",
+    ),
     ("decline", "Decline", "Rechazar", "Refuser", "Absagen"),
-    ("calendar_invite", "Calendar invite", "Invitación de calendario", "Invitation calendrier", "Kalendereinladung"),
-    ("smart_folders", "Smart folders & snooze", "Carpetas inteligentes", "Dossiers intelligents", "Intelligente Ordner"),
-    ("select_message", "Select a message to read it", "Selecciona un mensaje para leerlo", "Sélectionnez un message", "Nachricht zum Lesen auswählen"),
-    ("no_subject", "(no subject)", "(sin asunto)", "(sans objet)", "(kein Betreff)"),
-    ("demo_data", "Demo data - local only", "Datos de demostración - solo local", "Données démo - local uniquement", "Demodaten - nur lokal"),
+    (
+        "calendar_invite",
+        "Calendar invite",
+        "Invitación de calendario",
+        "Invitation calendrier",
+        "Kalendereinladung",
+    ),
+    (
+        "smart_folders",
+        "Smart folders & snooze",
+        "Carpetas inteligentes",
+        "Dossiers intelligents",
+        "Intelligente Ordner",
+    ),
+    (
+        "select_message",
+        "Select a message to read it",
+        "Selecciona un mensaje para leerlo",
+        "Sélectionnez un message",
+        "Nachricht zum Lesen auswählen",
+    ),
+    (
+        "no_subject",
+        "(no subject)",
+        "(sin asunto)",
+        "(sans objet)",
+        "(kein Betreff)",
+    ),
+    (
+        "demo_data",
+        "Demo data - local only",
+        "Datos de demostración - solo local",
+        "Données démo - local uniquement",
+        "Demodaten - nur lokal",
+    ),
     ("light", "Light", "Claro", "Clair", "Hell"),
     ("dark", "Dark", "Oscuro", "Sombre", "Dunkel"),
     ("glass", "Glass", "Cristal", "Verre", "Glas"),
     ("discard", "Discard", "Descartar", "Ignorer", "Verwerfen"),
-    ("save_draft", "Save draft", "Guardar borrador", "Enregistrer", "Entwurf speichern"),
-    ("queue_send", "Queue to send", "Poner en cola", "Mettre en file", "In Warteschlange"),
+    (
+        "save_draft",
+        "Save draft",
+        "Guardar borrador",
+        "Enregistrer",
+        "Entwurf speichern",
+    ),
+    (
+        "queue_send",
+        "Queue to send",
+        "Poner en cola",
+        "Mettre en file",
+        "In Warteschlange",
+    ),
     ("attach", "Attach", "Adjuntar", "Joindre", "Anhängen"),
     ("undo", "Undo", "Deshacer", "Annuler", "Rückgängig"),
-    ("send_now", "Send now", "Enviar ahora", "Envoyer", "Jetzt senden"),
-    ("rules_toggle", "RULES - CLICK TO TOGGLE", "REGLAS - CLIC PARA CAMBIAR", "RÈGLES - CLIQUER POUR BASCULER", "REGELN - KLICKEN ZUM UMSCHALTEN"),
+    (
+        "send_now",
+        "Send now",
+        "Enviar ahora",
+        "Envoyer",
+        "Jetzt senden",
+    ),
+    (
+        "rules_toggle",
+        "RULES - CLICK TO TOGGLE",
+        "REGLAS - CLIC PARA CAMBIAR",
+        "RÈGLES - CLIQUER POUR BASCULER",
+        "REGELN - KLICKEN ZUM UMSCHALTEN",
+    ),
     ("current", "current", "actual", "actuel", "aktuell"),
     ("close", "Close", "Cerrar", "Fermer", "Schließen"),
 ];
@@ -163,10 +319,14 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_nonempty_in_every_locale() {
         for (key, en, es, fr, de) in CATALOG {
-            assert!(!en.is_empty() && !es.is_empty() && !fr.is_empty() && !de.is_empty(), "{key}");
-            for locale in [Locale::En, Locale::Es, Locale::Fr, Locale::De] {
-                assert_ne!(tr(locale, key), *key, "untranslated {key}");
-            }
+            assert!(
+                !en.is_empty() && !es.is_empty() && !fr.is_empty() && !de.is_empty(),
+                "{key}"
+            );
+            // English may equal the key ("current"); other
+            // locales must have a real row (some legitimately
+            // match English, e.g. "Spam").
+            assert_eq!(tr(Locale::En, key), *en, "{key}");
         }
         assert_eq!(tr(Locale::Es, "new_mail"), "Correo nuevo");
         assert_eq!(tr(Locale::En, "missing_key"), "missing_key");

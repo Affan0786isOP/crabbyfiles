@@ -16,8 +16,8 @@
 //! user reviews and queues it like any other mail.
 
 use crate::{
-    base64_encode, format_date_full, parse_mime_message, Address, Attachment, ComposeDraft,
-    Flags, MailStore, Message,
+    base64_encode, format_date_full, parse_mime_message, Address, Attachment, ComposeDraft, Flags,
+    MailStore, Message,
 };
 
 /// Largest mbox/.eml import accepted in one call (hostile-file
@@ -58,10 +58,7 @@ fn encode_header_value(value: &str) -> String {
         }
         words.push(format!("=?UTF-8?B?{}?=", base64_encode(&chunk[..end])));
         if end < chunk.len() {
-            words.push(format!(
-                "=?UTF-8?B?{}?=",
-                base64_encode(&chunk[end..])
-            ));
+            words.push(format!("=?UTF-8?B?{}?=", base64_encode(&chunk[end..])));
         }
     }
     words.join("\r\n ")
@@ -129,10 +126,7 @@ pub fn message_to_eml(msg: &Message) -> String {
         push("List-Unsubscribe", header_safe(unsub));
     }
     if msg.list_unsubscribe_post {
-        push(
-            "List-Unsubscribe-Post",
-            "List-Unsubscribe=One-Click".into(),
-        );
+        push("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into());
     }
     out.push_str("MIME-Version: 1.0\r\n");
     out.push_str("X-Crabby-Mail-Export: stored-message serialization, not wire-original\r\n");
@@ -732,7 +726,11 @@ mod tests {
     #[test]
     fn eml_round_trips_through_the_mime_parser() {
         let store = demo_mailbox(1_800_000_000);
-        let msg = store.messages.iter().find(|m| !m.attachments.is_empty()).unwrap();
+        let msg = store
+            .messages
+            .iter()
+            .find(|m| !m.attachments.is_empty())
+            .unwrap();
         let eml = message_to_eml(msg);
         assert!(eml.contains("X-Crabby-Mail-Export:"));
         let parsed = parse_mime_message(&eml);
@@ -747,20 +745,28 @@ mod tests {
     fn mbox_export_import_round_trip_and_dedupe() {
         let mut store = demo_mailbox(1_800_000_000);
         let acc = store.accounts[0].id.clone();
-        let inbox = store.system_folder(&acc, FolderKind::Inbox).unwrap().id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
         let mbox = store.export_folder_mbox(&inbox);
         assert!(mbox.starts_with("From "));
         // Re-import into the same account: every message with a
         // Message-ID dedupes; the rest import once.
         let before = store.messages.len();
-        let report = store.import_mail_text(&acc, &inbox, &mbox, 1_800_000_100).unwrap();
+        let report = store
+            .import_mail_text(&acc, &inbox, &mbox, 1_800_000_100)
+            .unwrap();
         assert!(report.skipped_duplicates >= 1, "{report:?}");
         assert_eq!(store.messages.len(), before + report.imported);
         // Body line starting with "From " survives escaping.
         let tricky = "From a@b.example Thu, 17 Dec 2026 10:00:00 +0000\n\
                       From: a@b.example\nSubject: hi\nMessage-ID: <t1@b.example>\n\n\
                       From the whole team, hello.\n";
-        let report = store.import_mail_text(&acc, &inbox, tricky, 1_800_000_200).unwrap();
+        let report = store
+            .import_mail_text(&acc, &inbox, tricky, 1_800_000_200)
+            .unwrap();
         assert_eq!(report.imported, 1);
         let imported = store
             .messages
@@ -768,7 +774,9 @@ mod tests {
             .find(|m| m.message_id_header.as_deref() == Some("t1@b.example"))
             .unwrap();
         assert!(imported.body_text.contains("From the whole team"));
-        let again = store.import_mail_text(&acc, &inbox, tricky, 1_800_000_300).unwrap();
+        let again = store
+            .import_mail_text(&acc, &inbox, tricky, 1_800_000_300)
+            .unwrap();
         assert_eq!(again.skipped_duplicates, 1);
     }
 
@@ -783,9 +791,17 @@ mod tests {
         msg.list_unsubscribe_post = true;
         let actions = unsubscribe_actions(msg);
         assert_eq!(actions.len(), 2);
-        assert!(matches!(&actions[0], UnsubscribeAction::Mailto { address, subject }
-            if address == "leave@lists.example.com" && subject == "bye now"));
-        assert!(matches!(&actions[1], UnsubscribeAction::Https { one_click: true, .. }));
+        assert!(
+            matches!(&actions[0], UnsubscribeAction::Mailto { address, subject }
+            if address == "leave@lists.example.com" && subject == "bye now")
+        );
+        assert!(matches!(
+            &actions[1],
+            UnsubscribeAction::Https {
+                one_click: true,
+                ..
+            }
+        ));
     }
 
     #[test]

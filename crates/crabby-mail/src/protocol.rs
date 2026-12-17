@@ -5350,8 +5350,8 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
             .message(&change.message_id)
             .filter(|m| m.account_id == account_id);
         let modseq = message.and_then(|m| m.modseq);
-        let identity = message
-            .and_then(|m| m.labels.iter().find_map(|l| parse_imap_label_identity(l)));
+        let identity =
+            message.and_then(|m| m.labels.iter().find_map(|l| parse_imap_label_identity(l)));
         match identity {
             Some((folder, uid_validity, uid)) => resolved.push(ResolvedFlag {
                 folder: exact_remote_name(&folder, remote_folders),
@@ -5394,7 +5394,9 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
         let selected = if want_condstore && client.condstore_active {
             client.select(&folder)
         } else if want_condstore {
-            client.select_condstore(&folder).or_else(|_| client.select(&folder))
+            client
+                .select_condstore(&folder)
+                .or_else(|_| client.select(&folder))
         } else {
             client.select(&folder)
         };
@@ -6703,7 +6705,7 @@ mod tests {
                         send(w, &format!("{tag} NO bad password in: {line}\r\n"));
                         return;
                     }
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(w, "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n");
                     send(w, "* LIST (\\HasChildren) \"/\" \"Projects\"\r\n");
@@ -8576,7 +8578,7 @@ mod tests {
                     }
                 } else if upper.contains(" LOGIN") || upper.contains("AUTHENTICATE XOAUTH2") {
                     send(w, &format!("{tag} OK authenticated\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(w, &format!("{tag} OK list done\r\n"));
                 } else if upper.contains(" SELECT") {
@@ -9978,7 +9980,7 @@ mod tests {
                     send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     if st.folders.contains_key("Trash") {
                         send(w, "* LIST (\\HasNoChildren \\Trash) \"/\" \"Trash\"\r\n");
@@ -10062,7 +10064,10 @@ mod tests {
                     // Another client touched UID 41 first:
                     // conflict record + [MODIFIED 41].
                     send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (950))\r\n");
-                    send(w, &format!("{tag} OK [MODIFIED 41] conditional store done\r\n"));
+                    send(
+                        w,
+                        &format!("{tag} OK [MODIFIED 41] conditional store done\r\n"),
+                    );
                 } else if upper.contains("UID STORE") {
                     send(w, &format!("{tag} OK store done\r\n"));
                 } else if upper.contains("UID EXPUNGE") {
@@ -10769,7 +10774,7 @@ mod tests {
                         "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Nur Spezial\"\r\n",
                     );
                     send(w, &format!("{tag} OK list done\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"[Gmail]/Gesendet\"\r\n");
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"Papierkorb\"\r\n");
@@ -10901,7 +10906,7 @@ mod tests {
                     send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" LIST") && upper.contains("STATUS (") {
+                } else if upper.contains(" LIST ") && upper.contains("STATUS (") {
                     if reject_status_return {
                         send(w, &format!("{tag} BAD status return not supported\r\n"));
                     } else {
@@ -10935,7 +10940,7 @@ mod tests {
                         );
                         send(w, &format!("{tag} OK list done\r\n"));
                     }
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(
                         w,
@@ -11113,7 +11118,7 @@ mod tests {
                     send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(
                         w,
