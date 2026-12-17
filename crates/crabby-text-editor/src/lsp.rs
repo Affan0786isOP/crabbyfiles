@@ -13,7 +13,8 @@
 //!   this client actually does: full-document sync, `didSave`,
 //!   publish-diagnostics, hover (plaintext/markdown), completion
 //!   (no snippet support claimed), definition with link support,
-//!   document + range formatting, `workspace/configuration`
+//!   find-all-references, document + range formatting,
+//!   `workspace/configuration`
 //!   (answered with nulls: we have no settings to give), UTF-16
 //!   positions.
 //! - `textDocument/didOpen|didChange|didClose|didSave` with
@@ -24,6 +25,14 @@
 //!   (`$/cancelRequest` on expiry) and tolerant result parsing
 //!   (MarkupContent/MarkedString/array hovers, CompletionList or
 //!   bare arrays, Location/LocationLink/array definitions).
+//! - `textDocument/references` (Shift+F12 in the binary): the
+//!   declaration is included, results are sorted by file/line and
+//!   de-duplicated (servers may return either in any order, with
+//!   repeats), and capped at [`MAX_REFERENCE_LOCATIONS`] with the
+//!   truncation reported to the caller instead of hidden. Gated
+//!   on the server actually offering references (static
+//!   `referencesProvider` or a dynamic registration), like
+//!   formatting — a server that never offered it is not asked.
 //! - `textDocument/formatting` / `textDocument/rangeFormatting`
 //!   (Shift+Alt+F in the binary: selection formats the range, no
 //!   selection the document). Returned `TextEdit[]` is applied
@@ -45,7 +54,7 @@
 //!   `file://` URI percent-encoding/decoding.
 //!
 //! Not implemented (not advertised): incremental sync, rename,
-//! references, code actions, semantic tokens, workspace edits
+//! code actions, semantic tokens, workspace edits
 //! (`workspace/applyEdit` is still refused; formatting edits are
 //! applied only for the document the user asked to format),
 //! watched-files, snippet completion items, on-type formatting.
@@ -669,6 +678,27 @@ pub fn parse_locations(result: &Json) -> Vec<Location> {
         Json::Null => Vec::new(),
         other => one(other).into_iter().collect(),
     }
+}
+
+/// Most reference locations kept from one response; a symbol used
+/// more often than this is reported as truncated, not silently
+/// trimmed (the panel would otherwise claim completeness).
+pub const MAX_REFERENCE_LOCATIONS: usize = 10_000;
+
+/// Sort locations by file, then position, and drop exact
+/// duplicates. Reference results arrive in server order, which
+/// is often discovery order with repeats; a stable file/line
+/// order is what a reader scanning the list expects.
+pub fn normalize_locations(locations: &mut Vec<Location>) {
+    locations.sort_by(|a, b| {
+        a.uri
+            .cmp(&b.uri)
+            .then(a.range.start.line.cmp(&b.range.start.line))
+            .then(a.range.start.character.cmp(&b.range.start.character))
+            .then(a.range.end.line.cmp(&b.range.end.line))
+            .then(a.range.end.character.cmp(&b.range.end.character))
+    });
+    locations.dedup();
 }
 
 /// One LSP `TextEdit`: replace `range` with `new_text`.
@@ -1453,6 +1483,10 @@ impl LspClient {
                 Json::obj(vec![("linkSupport", Json::Bool(true))]),
             ),
             (
+                "references",
+                Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
+            ),
+            (
                 "formatting",
                 Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
             ),
@@ -1678,6 +1712,42 @@ impl LspClient {
             Some(Json::Object(_)) => true,
             _ => false,
         }
+    }
+
+    pub fn supports_references(&self) -> bool {
+        self.server_offers("referencesProvider", "textDocument/references")
+    }
+
+    /// `textDocument/references`: every use of the symbol at
+    /// `position` (the declaration included when
+    /// `include_declaration`), sorted by file/line with exact
+    /// duplicates removed. The bool is true when the server
+    /// returned more than [`MAX_REFERENCE_LOCATIONS`] and the
+    /// list was truncated — callers must not present it as
+    /// complete in that case.
+    pub fn references(
+        &mut self,
+        uri: &str,
+        position: Position,
+        include_declaration: bool,
+        timeout: Duration,
+    ) -> Result<(Vec<Location>, bool), String> {
+        let mut params = Self::position_params(uri, position);
+        if let Json::Object(fields) = &mut params {
+            fields.push((
+                "context".into(),
+                Json::obj(vec![(
+                    "includeDeclaration",
+                    Json::Bool(include_declaration),
+                )]),
+            ));
+        }
+        let result = self.call("textDocument/references", params, timeout)?;
+        let mut locations = parse_locations(&result);
+        normalize_locations(&mut locations);
+        let truncated = locations.len() > MAX_REFERENCE_LOCATIONS;
+        locations.truncate(MAX_REFERENCE_LOCATIONS);
+        Ok((locations, truncated))
     }
 
     pub fn supports_formatting(&self) -> bool {
@@ -2381,6 +2451,137 @@ mod tests {
             .unwrap();
         dyn_client.poll();
         assert!(!dyn_client.supports_formatting());
+    }
+
+    #[test]
+    fn references_request_sorting_dedupe_and_gating() {
+        // Unsorted, with an exact duplicate and a second file:
+        // the client returns file/line order, de-duplicated.
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| {
+            match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"referencesProvider":true},"serverInfo":{"name":"fake-refs"}}"#,
+            )
+            .unwrap(),
+            "textDocument/references" => Json::parse(
+                r#"[
+                  {"uri":"file:///b.rs","range":{"start":{"line":4,"character":2},"end":{"line":4,"character":6}}},
+                  {"uri":"file:///a.rs","range":{"start":{"line":9,"character":0},"end":{"line":9,"character":4}}},
+                  {"uri":"file:///a.rs","range":{"start":{"line":1,"character":3},"end":{"line":1,"character":7}}},
+                  {"uri":"file:///a.rs","range":{"start":{"line":9,"character":0},"end":{"line":9,"character":4}}},
+                  {"uri":"file:///a.rs"}
+                ]"#,
+            )
+            .unwrap(),
+            _ => Json::Null,
+        }
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert!(client.supports_references());
+        // Client advertises references (dynamic registration ok).
+        let init = seen.lock().unwrap()[0].clone();
+        let td = init
+            .get("params")
+            .unwrap()
+            .get("capabilities")
+            .unwrap()
+            .get("textDocument")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            td.get("references").unwrap().get("dynamicRegistration"),
+            Some(&Json::Bool(true))
+        );
+
+        let (locations, truncated) = client
+            .references(
+                "file:///a.rs",
+                Position {
+                    line: 1,
+                    character: 4,
+                },
+                true,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(!truncated);
+        let summary: Vec<(&str, u32, u32)> = locations
+            .iter()
+            .map(|l| (l.uri.as_str(), l.range.start.line, l.range.start.character))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("file:///a.rs", 1, 3),
+                ("file:///a.rs", 9, 0),
+                ("file:///b.rs", 4, 2),
+            ],
+            "sorted by file/line, duplicate and malformed dropped"
+        );
+        // Request params carry the position and the declaration flag.
+        std::thread::sleep(Duration::from_millis(30));
+        let sent = seen.lock().unwrap().clone();
+        let req = sent
+            .iter()
+            .find(|m| m.get("method").and_then(Json::as_str) == Some("textDocument/references"))
+            .unwrap();
+        let params = req.get("params").unwrap();
+        assert_eq!(
+            params.get("context").unwrap().get("includeDeclaration"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            params.get("position").unwrap().get("line"),
+            Some(&Json::Num(1.0))
+        );
+
+        // Null result = no references, not an error.
+        let (mut empty_client, empty_written, empty_tx) = test_client();
+        let _seen = fake_server(empty_written, empty_tx, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"referencesProvider":{}}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        empty_client
+            .initialize(None, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            empty_client.supports_references(),
+            "options-object provider counts as offered"
+        );
+        let (none, truncated) = empty_client
+            .references(
+                "file:///a.rs",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                false,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(none.is_empty() && !truncated);
+
+        // No static provider: dynamic registration offers it,
+        // unregister withdraws it again.
+        let (mut dyn_client, _written, dyn_tx) = test_client();
+        assert!(!dyn_client.supports_references());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":7,"method":"client/registerCapability","params":{"registrations":[{"id":"refs","method":"textDocument/references"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(dyn_client.supports_references());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":8,"method":"client/unregisterCapability","params":{"unregistrations":[{"id":"refs","method":"textDocument/references"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(!dyn_client.supports_references());
     }
 
     #[test]
