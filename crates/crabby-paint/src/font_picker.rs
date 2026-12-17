@@ -108,9 +108,12 @@ pub struct FontCatalog {
     /// Faces dropped for an empty sanitized family name or
     /// past the catalog caps.
     pub dropped_faces: usize,
-    /// Database faces whose loaded family name has been
-    /// verified against the catalog entry (preview path).
-    verified_preview: HashSet<usize>,
+    /// Owned preview faces loaded through the bounded
+    /// read (preview path). Caching owned fonts here means
+    /// preview never goes through the database's unbounded
+    /// file load: a face path swapped for a FIFO/oversized
+    /// file after the scan previews as None, promptly.
+    preview_cache: HashMap<usize, Font>,
 }
 
 /// Strip characters that must never reach the UI from a
@@ -189,6 +192,9 @@ fn normalize_search(raw: &str) -> String {
             'þ' => out.push_str("th"),
             'ź' | 'ż' | 'ž' => out.push('z'),
             'ƒ' => out.push('f'),
+            // Punctuation folds to a space so `dejavu-sans`
+            // matches "DejaVu Sans" and vice versa.
+            '-' | '_' | '.' | '/' | '+' => out.push(' '),
             _ => out.push(c),
         }
     }
@@ -563,7 +569,7 @@ impl FontCatalog {
             omitted_color_families,
             face_total,
             dropped_faces: dropped + unnamed,
-            verified_preview: HashSet::new(),
+            preview_cache: HashMap::new(),
         }
     }
 
@@ -628,29 +634,16 @@ impl FontCatalog {
     /// does not match the catalog entry previews as `None`
     /// rather than as a mislabelled typeface.
     pub fn preview_face(&mut self, index: usize) -> Option<&Font> {
-        let family = self.families.get(index)?;
-        let db_face = family.db_face?;
-        if !self.verified_preview.contains(&db_face) {
-            let expected = family.name.to_lowercase();
-            let matches = self
-                .db
-                .face_mut(db_face)
-                .and_then(|face| face.load())
-                .map(|(font, _)| {
-                    font.family_name()
-                        .map(|n| sanitize_family_name(&n).to_lowercase() == expected)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
-            if !matches {
-                return None;
-            }
-            self.verified_preview.insert(db_face);
+        if !self.preview_cache.contains_key(&index) {
+            // load_family is the bounded, family-verified
+            // path; embedded families preview via the
+            // caller's own copy (db_face is None there).
+            let family = self.families.get(index)?;
+            family.db_face?;
+            let font = self.load_family(index)?;
+            self.preview_cache.insert(index, font);
         }
-        self.db
-            .face_mut(db_face)
-            .and_then(|face| face.load())
-            .map(|(font, _)| font)
+        self.preview_cache.get(&index)
     }
 
     /// Resolve a requested family name to a font that can
@@ -659,6 +652,9 @@ impl FontCatalog {
     /// the caller surfaces `fell_back` instead of silently
     /// painting in a different typeface than the label claims.
     pub fn resolve(&self, requested: Option<&str>) -> Option<ResolvedFont> {
+        // Empty family means "UI font" everywhere else in
+        // the text tool; it is not a fallback.
+        let requested = requested.filter(|name| !name.trim().is_empty());
         if let Some(name) = requested {
             if let Some(index) = self.find(name) {
                 if let Some(font) = self.load_family(index) {

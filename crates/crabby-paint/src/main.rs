@@ -142,6 +142,26 @@ impl Tool {
             Tool::Text => "Text",
         }
     }
+    fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Tool::Pencil => "tool_pencil",
+            Tool::Brush => "tool_brush",
+            Tool::Spray => "tool_spray",
+            Tool::Eraser => "tool_eraser",
+            Tool::Fill => "tool_fill",
+            Tool::Gradient => "tool_gradient",
+            Tool::Line => "tool_line",
+            Tool::Rect => "tool_rect",
+            Tool::Rounded => "tool_rounded",
+            Tool::Ellipse => "tool_ellipse",
+            Tool::Triangle => "tool_triangle",
+            Tool::Star => "tool_star",
+            Tool::Select => "tool_select",
+            Tool::Picker => "tool_picker",
+            Tool::Text => "tool_text",
+        };
+        crabby_paint::strings::tr(lang, key)
+    }
     fn is_shape(self) -> bool {
         matches!(
             self,
@@ -392,6 +412,8 @@ struct App {
     /// Save Project / Open / New. Export does not clear it
     /// (the layered project is still unsaved). New/Open over
     /// a dirty document need a confirming second click.
+    /// Chrome language (primary subtag) from CRABBY_LANG/LANG.
+    lang: String,
     dirty: bool,
     /// Pending two-step confirmation: "new", "open",
     /// "recent-file:<i>" or "overwrite:<path>".
@@ -572,6 +594,7 @@ impl App {
             text_drag: None,
             last_text_click: None,
             embedded_font: None,
+            lang: crabby_paint::strings::session_language(),
             dirty: false,
             pending_confirm: None,
             recent_files: Vec::new(),
@@ -4404,7 +4427,7 @@ fn draw_dynamics_panel(
     chrome::heading(
         text,
         p,
-        "Brush dynamics",
+        crabby_paint::strings::tr(&app.lang, "brush_dynamics"),
         panel.x() + 16.0,
         panel.y() + 28.0,
         pal,
@@ -4529,7 +4552,7 @@ fn draw_image_panel(
     );
     chrome::card(p, panel, pal, glass);
     p.border(panel, 14.0, 1.0, pal.border);
-    chrome::heading(text, p, "Image", panel.x() + 16.0, panel.y() + 28.0, pal);
+    chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "image"), panel.x() + 16.0, panel.y() + 28.0, pal);
     text.draw(
         p,
         &format!(
@@ -4624,7 +4647,7 @@ fn draw_image_panel(
     }
     // Layer rename.
     let y = panel.y() + 196.0;
-    chrome::heading(text, p, "Layer name", panel.x() + 16.0, y, pal);
+    chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "layer_name"), panel.x() + 16.0, y, pal);
     let field = Rect::new(panel.x() + 16.0, y + 10.0, w - 32.0 - 76.0, 32.0);
     p.rounded_rect(field, 8.0, pal.field);
     p.border(
@@ -4649,7 +4672,7 @@ fn draw_image_panel(
     );
     // Recent files.
     let y = panel.y() + 262.0;
-    chrome::heading(text, p, "Recent files", panel.x() + 16.0, y, pal);
+    chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "recent_files"), panel.x() + 16.0, y, pal);
     if app.recent_files.is_empty() {
         text.draw(
             p,
@@ -4678,16 +4701,18 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal
     // the right panel so labels never truncate here. Button width
     // is text + 36 (chrome pads 16px per side) — the old +24
     // clipped every label to "N...", "O...", "S...".
+    let lang = app.lang.clone();
+    let tr = |key: &str| crabby_paint::strings::tr(&lang, key);
     let buttons: [(&str, &str, Btn); 9] = [
-        ("New", "new", Btn::Normal),
-        ("Open", "open", Btn::Normal),
-        ("Save PNG", "save-png", Btn::Accent),
-        ("Save BMP", "save-bmp", Btn::Normal),
-        ("Save Project", "save-project", Btn::Normal),
-        ("Brush", "dynamics", Btn::Normal),
-        ("Image", "image", Btn::Normal),
-        ("Undo", "undo", Btn::Normal),
-        ("Redo", "redo", Btn::Normal),
+        (tr("new"), "new", Btn::Normal),
+        (tr("open"), "open", Btn::Normal),
+        (tr("save_png"), "save-png", Btn::Accent),
+        (tr("save_bmp"), "save-bmp", Btn::Normal),
+        (tr("save_project"), "save-project", Btn::Normal),
+        (tr("brush"), "dynamics", Btn::Normal),
+        (tr("image"), "image", Btn::Normal),
+        (tr("undo"), "undo", Btn::Normal),
+        (tr("redo"), "redo", Btn::Normal),
     ];
     let mut x = 16.0;
     for (i, (label, id, style)) in buttons.iter().enumerate() {
@@ -4773,7 +4798,7 @@ fn draw_tools(
 ) {
     let panel = Rect::new(x, y, w, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Tools", x + 14.0, y + 26.0, pal);
+    chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "tools"), x + 14.0, y + 26.0, pal);
     // Two-column tool grid, icon over label. Cells are a touch
     // tighter than the original 14-tool grid so all 15 tools
     // plus the contextual controls below fit the panel.
@@ -4798,7 +4823,7 @@ fn draw_tools(
         );
         text.draw_center(
             p,
-            tool.label(),
+            tool.label_i18n(&app.lang),
             r.x() + cell_w / 2.0,
             r.y() + 34.0,
             11.0,
@@ -4867,7 +4892,7 @@ fn draw_tools(
     // for the Transform controls below (contextual, like the
     // Text tool's controls), so both fit the panel.
     if app.tool != Tool::Select {
-        text.draw(p, "Brush size", x + 14.0, cy + 14.0, 12.0, pal.muted);
+        text.draw(p, crabby_paint::strings::tr(&app.lang, "brush_size"), x + 14.0, cy + 14.0, 12.0, pal.muted);
         text.draw_right(
             p,
             &format!("{} px", (app.brush_radius * 2.0) as i32),
@@ -4909,7 +4934,7 @@ fn draw_tools(
     }
     // Selection actions.
     if cy + 96.0 < y + h {
-        chrome::heading(text, p, "Selection", x + 14.0, cy + 14.0, pal);
+        chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "selection"), x + 14.0, cy + 14.0, pal);
         cy += 24.0;
         let actions: [(&str, &str); 6] = [
             ("Copy", "sel-copy"),
@@ -4953,7 +4978,7 @@ fn draw_tools(
     // (they take the brush-size block's space). They act on
     // the selection's contents on the active layer.
     if app.tool == Tool::Select && cy + 96.0 < y + h {
-        chrome::heading(text, p, "Transform", x + 14.0, cy + 14.0, pal);
+        chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "transform"), x + 14.0, cy + 14.0, pal);
         cy += 24.0;
         let actions: [(&str, &str); 10] = [
             ("Flip H", "sel-flip-h"),
@@ -5847,7 +5872,7 @@ fn draw_palette(
     cy += 23.0;
 
     // Layers (top layer first).
-    chrome::heading(text, p, "Layers", x + 16.0, cy + 14.0, pal);
+    chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "layers"), x + 16.0, cy + 14.0, pal);
     let layer_btns: [(&str, &str); 6] = [
         ("Add", "layer:add"),
         ("Dup", "layer:dup"),
@@ -6098,7 +6123,7 @@ fn draw_palette(
     // Adjustments (active layer, or adjustment layers with
     // the As layer toggle) + whole-document transforms.
     if cy + 112.0 < y + h {
-        chrome::heading(text, p, "Adjust", x + 16.0, cy + 14.0, pal);
+        chrome::heading(text, p, crabby_paint::strings::tr(&app.lang, "adjust"), x + 16.0, cy + 14.0, pal);
         // Heading-row controls: Hue (no grid slot left) and
         // the destructive / adjustment-layer mode toggle.
         let hue_r = Rect::new(x + w - 16.0 - 150.0, cy - 4.0, 62.0, 24.0);
@@ -6744,6 +6769,33 @@ pressure is 1.0.
 /// Returns false for unknown names (inert).
 fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
     match view {
+        "skew" => {
+            // Selection skewed through the same Skew H button
+            // path a user takes, Transform panel visible.
+            app.tool = Tool::Select;
+            app.doc.active = 0;
+            app.selection = Some(Selection::from_corners(120, 330, 340, 560));
+            app.activate("sel-skew-h");
+            app.activate("sel-skew-h");
+            true
+        }
+        "image" => {
+            // Image panel: resize steppers, rename field,
+            // recent files seeded as after real saves.
+            app.note_recent_file("crabby-paint.crabbypaint");
+            app.note_recent_file("artwork.png");
+            app.dirty = true;
+            app.activate("image");
+            true
+        }
+        "i18n-es" => {
+            // Spanish chrome (toolbar/tools/headings) with the
+            // Image panel open; status copy stays English.
+            app.lang = "es".into();
+            app.note_recent_file("obra.crabbypaint");
+            app.activate("image");
+            true
+        }
         "adjustment" => {
             // Sepia adjustment layer added through the same
             // Adjust-panel path a user takes (As layer toggle
