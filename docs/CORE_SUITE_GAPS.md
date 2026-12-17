@@ -903,6 +903,80 @@ nothing here claims real-Windows/Mac proof.
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
 
+## Closed 2026-12-17 (worker slice)
+
+- Archive: RAR4 compressed stage 1 — unpack-version-29
+  (RAR 2.9 / 3.x-4.x) non-solid LZSS/Huffman entry decoding in
+  core (byte-aligned blocks, delta-coded 299/60/17/28 tables
+  with keep-old-table, literal/short/repeat-last/repeat-distance/
+  match commands, low-offset repeat marker, large-distance
+  length increments), wired through read/extract, split-volume
+  reassembly and the Archive app. Fixtures are spec-crafted by
+  an independent Python encoder and cross-checked byte-exact
+  through libarchive 3.7.2 on the VM; no WinRAR-produced
+  archive is pinned yet. PPMd blocks, VM filters, solid
+  archives, unpack versions 15/20/26 and encrypted entries
+  remain honest Unsupported (see Remaining #2). No UI surface
+  changed, so no new screenshots.
+- Archive: RAR solid/PPMd/VM-filter honest-refusal depth —
+  every unsupported compression feature now refuses by name,
+  consistently in list, read, integrity-test and extract
+  paths, with no partial output written (extract pre-checks
+  the whole archive). Header-detectable classes refuse up
+  front via `RarEntry::unsupported_reason` (also shown in the
+  Archive app listing detail): solid compressed entries
+  (per-file flag, plus archive-level RAR5/RAR4 solid flags
+  marking every entry after the first data entry), RAR5
+  methods 6/7, RAR 7.0 and unknown algorithm versions
+  (stored entries included), reserved compression-information
+  flags, RAR4 unpack versions 15/20/26 compressed and unknown
+  unpack versions, and unknown RAR4 method bytes (now list
+  with the byte preserved instead of failing the whole
+  archive). Stream-detectable classes refuse by name when
+  reached: RAR4 PPMd blocks (first block, later block, and
+  empty entry) and VM-filter commands, RAR5 unknown output
+  filter types and reserved compressed-block header sizes.
+  Fixtures are synthetic hand-built headers/streams; no
+  WinRAR/rar-produced archive is claimed. Honest limits:
+  PPMd/VM decoding, solid-archive extraction and encrypted
+  RAR remain unimplemented (see Remaining #2); stored entries
+  in a solid archive and at old unpack versions still read,
+  since stored bytes need no dictionary. No UI layout or
+  rendering changed (listing detail text only), so no new
+  screenshots.
+
+- Archive: split-volume RAR compressed/encrypted depth —
+  compressed entries spanning volumes are now proven at every
+  packed-stream cut point in both generations (RAR5 and RAR4
+  version-29: fragments reassemble, then decode, including
+  empty and 1-byte outer fragments and three-volume extract;
+  this reassembly already existed, the proof and the RAR4
+  proper-volume-header coverage are new). Encrypted split
+  entries refuse precisely instead of generically:
+  `RarEntry::unsupported_reason` (hence listing detail, read,
+  integrity and extract) names the exact combination —
+  RAR5/RAR4 x split/unsplit x stored/compressed — including
+  for a lone fragment, where encryption is named rather than
+  a missing volume. Header-encrypted volumes name their
+  generation, and the split-volume set when a set was
+  supplied or sequenced from disk (part naming / later-volume
+  open), in list and extract alike. Fragment continuity now
+  also compares the encryption parameters each fragment
+  header repeats (RAR5 encryption extra record, RAR4 salt),
+  the RAR4 method byte, reserved compression flags and the
+  unknown-size flag, so mismatched continuations refuse to
+  merge instead of silently joining; a RAR5 encryption record
+  too short for its salt/IV (or flagged password-check value)
+  is corrupt, not listed as merely encrypted. Fixtures are
+  synthetic spec-shaped headers with placeholder ciphertext;
+  no WinRAR/rar-produced archive is claimed. Honest limits:
+  RAR encryption extraction itself (either generation,
+  header-encrypted or not) remains unimplemented — see
+  Remaining #2 — so encrypted split entries list merged and
+  refuse, never returning ciphertext as plaintext. No UI
+  layout/rendering changed (listing detail text only), so no
+  new screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
@@ -913,11 +987,17 @@ nothing here claims real-Windows/Mac proof.
    video frame decoding, WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
-2. Archive: RAR4 compressed, solid-archive and encrypted
-   RAR extraction, including compressed/encrypted
-   split-volume entries (stored RAR4/RAR5 landed,
-   split-volume stored landed round 3, compressed RAR5
-   landed round 5).
+2. Archive: RAR4 PPMd/VM-filter decoding, solid-archive and
+   encrypted RAR extraction, including encrypted split-volume
+   entries (all of these now refuse by name up front or at the
+   stream feature; decoding them is what remains)
+   (stored RAR4/RAR5 landed, split-volume stored landed
+   round 3, compressed RAR5 landed round 5, RAR4
+   version-29 LZSS landed 2026-12-17, split-volume
+   compressed proven at every cut point and encrypted
+   split/header-encrypted refusals named precisely
+   2026-12-17; a WinRAR-produced RAR4 archive is still
+   untested).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
