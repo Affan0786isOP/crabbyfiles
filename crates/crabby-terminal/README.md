@@ -73,12 +73,19 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   parsed, and only http/https/mailto/file URIs are considered
   openable. Single-line links only (wrapped URLs are not joined).
 - **Shell integration** (`src/shell_integration.rs`): OSC 133
-  prompt/command/output/exit marks and OSC 7 cwd are scanned from
-  PTY output per pane — gutter dots (green/red/accent) on prompt
-  lines, last exit code in the status bar, Ctrl+Up/Down jumps
-  between prompts, and the reported cwd follows the shell for
-  session restore. Shells without integration simply show none
-  of this.
+  prompt/command/output/exit marks (plus the VS Code OSC 633
+  variant, including `E` command-line and `P;Cwd=`/prompt-type
+  properties) and cwd reports (OSC 7, OSC 9;9, iTerm2
+  `1337;CurrentDir`) are scanned from PTY output per pane —
+  gutter dots (green/red/accent) on prompt lines, last exit
+  code in the status bar, Ctrl+Up/Down jumps between prompts,
+  and the reported cwd follows the shell for session restore.
+  Secondary/right/continuation prompts do not open command
+  blocks, prompt redraws coalesce, and a cwd reported for a
+  different host (SSH) is not adopted as a local directory.
+  Cwd reports must be absolute and control-character free;
+  payload, cwd, command-text, and block counts are capped.
+  Shells without integration simply show none of this.
 - **Profile import** (`src/profile_import.rs`):
   `crabby-terminal --import-profiles <file>` reads Windows
   Terminal `settings.json` (JSONC), `alacritty.toml` or
