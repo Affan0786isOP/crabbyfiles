@@ -21,8 +21,13 @@
 //! regular files and directories are created; symlinks, hardlinks,
 //! devices, and fifos are skipped rather than created (a deliberate
 //! safety choice, mirroring ZIP extraction rejecting symlinks). File
-//! modes are applied masked to `0o777` on Unix; mtimes are reported in
-//! listings but not restored (std has no utimensat).
+//! modes are applied masked to `0o777` on Unix, after the entry's
+//! mtime is restored (directories stamp deepest-first once all
+//! children exist); see [`crate::archive::ExtractionReport`] for
+//! how inexact stamps are reported. TAR carries an mtime field on
+//! every entry, so it is always restored — including 0, which
+//! writers also use for "unknown" and which therefore extracts as
+//! the Unix epoch, matching GNU tar.
 //!
 //! Gzip uses the DEFLATE codec from [`crate::archive`]; multi-member
 //! streams are concatenated and each member's CRC-32/ISIZE trailer is
@@ -34,7 +39,8 @@ use std::path::{Path, PathBuf};
 
 use crate::archive::{
     crc32, create_contained_dir, deflate, inflate_consumed_capped, open_contained_file,
-    prepare_dest, safe_join, ArchiveError, ExtractionBudget, ExtractionLimits, Result,
+    prepare_dest, safe_join, ArchiveError, ExtractionBudget, ExtractionLimits, ExtractionReport,
+    MtimeRestorer, Result,
 };
 
 const BLOCK: usize = 512;
@@ -580,10 +586,17 @@ pub fn read_tar_entry(data: &[u8], entry: &TarEntry) -> Result<Vec<u8>> {
     }
 }
 
-/// Extract regular files and directories under `dest`. Symlinks,
-/// hardlinks, devices, and fifos are skipped (see module docs).
-/// Returns the paths of files written.
+/// [`extract_tar_with_report`] discarding the modification-time
+/// warnings; prefer the report form where a status/result is shown.
 pub fn extract_tar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    Ok(extract_tar_with_report(data, dest)?.written)
+}
+
+/// Extract regular files and directories under `dest`, restoring
+/// each entry's mtime. Symlinks, hardlinks, devices, and fifos are
+/// skipped, never created (see module docs), so they are not
+/// stamped either.
+pub fn extract_tar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
     let entries = list_tar(data)?;
     // Pre-pass: unsafe names and the bomb budget (sparse entries are
     // ratio-checked against their stored chunk bytes, so a tiny
@@ -604,10 +617,12 @@ pub fn extract_tar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
+    let mut mtimes = MtimeRestorer::new();
     for entry in &entries {
         match entry.kind {
             TarKind::Dir => {
-                create_contained_dir(&dest, &entry.name)?;
+                let path = create_contained_dir(&dest, &entry.name)?;
+                mtimes.dir(&path, Some(entry.mtime));
             }
             TarKind::File => {
                 let (path, mut file) = open_contained_file(&dest, &entry.name)?;
@@ -637,6 +652,12 @@ pub fn extract_tar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
                         }
                     }
                 }
+                // Stamp before applying the stored mode: a
+                // read-only mode must not block the stamp. The
+                // sparse set_len/writes above are done, and chmod
+                // does not change mtime.
+                drop(file);
+                mtimes.file(&path, Some(entry.mtime));
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -652,7 +673,12 @@ pub fn extract_tar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    Ok(written)
+    let (mtimes_restored, mtime_warnings) = mtimes.finish();
+    Ok(ExtractionReport {
+        written,
+        mtimes_restored,
+        mtime_warnings,
+    })
 }
 
 // ---------- writer ----------
@@ -1059,6 +1085,13 @@ pub fn extract_tar_gz(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     extract_tar(&gunzip(data)?, dest)
 }
 
+/// [`extract_tar_with_report`] over a gzip-wrapped tar. The gzip
+/// wrapper's own header mtime is not an entry time and is ignored;
+/// the tar entries' mtimes are restored.
+pub fn extract_tar_gz_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+    extract_tar_with_report(&gunzip(data)?, dest)
+}
+
 pub fn write_tar_gz_file(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
     let mut writer = TarWriter::new();
     for (name, data) in files {
@@ -1296,5 +1329,95 @@ mod tests {
             "tar_fixture_ustar.hex"
         ))));
         assert!(!looks_like_tar(b"PK\x03\x04 rest of a zip file........"));
+    }
+
+    fn mtime_of(path: &Path) -> i64 {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    #[test]
+    fn extract_restores_mtimes() {
+        // Nested dirs, odd second, 1960, a read-only file (stamp
+        // must land before the mode is applied), and a symlink
+        // entry that stays uncreated and unstamped.
+        let mut w = TarWriter::new();
+        w.add_dir("a", 0o755, 1_600_000_000);
+        w.add_dir("a/b", 0o755, 1_650_000_001);
+        w.add_file("a/b/odd.txt", b"odd", 0o644, 1_709_251_199);
+        w.add_file("a/old.txt", b"old", 0o644, -301_233_599); // 1960
+        w.add_file("readonly.txt", b"ro", 0o444, 1_700_000_001);
+        w.add_symlink("link.txt", "a/b/odd.txt", 1_600_000_000);
+        let tar = w.finish();
+        for (tag, data) in [("tar", tar.clone()), ("tar-gz", gzip(&tar, 0, None))] {
+            let dir = tempdir(&format!("mtime-{tag}"));
+            let report = if tag == "tar" {
+                extract_tar_with_report(&data, &dir).unwrap()
+            } else {
+                extract_tar_gz_with_report(&data, &dir).unwrap()
+            };
+            assert_eq!(report.written.len(), 3, "{tag}");
+            assert_eq!(
+                report.mtimes_restored, 5,
+                "{tag}: {:?}",
+                report.mtime_warnings
+            );
+            assert!(report.mtime_warnings.is_empty(), "{tag}");
+            assert_eq!(mtime_of(&dir.join("a")), 1_600_000_000, "{tag}");
+            assert_eq!(mtime_of(&dir.join("a/b")), 1_650_000_001, "{tag}");
+            assert_eq!(mtime_of(&dir.join("a/b/odd.txt")), 1_709_251_199, "{tag}");
+            assert_eq!(mtime_of(&dir.join("a/old.txt")), -301_233_599, "{tag}");
+            assert_eq!(mtime_of(&dir.join("readonly.txt")), 1_700_000_001, "{tag}");
+            assert!(!dir.join("link.txt").exists(), "{tag}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(dir.join("readonly.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o444, "{tag}");
+                // Restore writability for cleanup on strict setups.
+                let _ = fs::set_permissions(
+                    dir.join("readonly.txt"),
+                    fs::Permissions::from_mode(0o644),
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extract_extreme_mtimes_exact_or_reported() {
+        // Year 9999 and year 1336: filesystems differ, so either
+        // the exact time lands or the report names the clamp and
+        // the applied value matches what is on disk. Never a
+        // silent claim.
+        for (tag, requested) in [("far", 253_402_300_799i64), ("ancient", -20_000_000_000)] {
+            let mut w = TarWriter::new();
+            w.add_file("f.txt", b"x", 0o644, requested);
+            let dir = tempdir(&format!("mtime-{tag}"));
+            let report = extract_tar_with_report(&w.finish(), &dir).unwrap();
+            let on_disk = mtime_of(&dir.join("f.txt"));
+            if on_disk == requested {
+                assert_eq!(report.mtimes_restored, 1, "{tag}");
+                assert!(report.mtime_warnings.is_empty(), "{tag}");
+            } else {
+                assert_eq!(report.mtimes_restored, 0, "{tag}");
+                assert_eq!(report.mtime_warnings.len(), 1, "{tag}");
+                assert_eq!(report.mtime_warnings[0].requested_unix, requested, "{tag}");
+                assert_eq!(
+                    report.mtime_warnings[0].applied_unix,
+                    Some(on_disk),
+                    "{tag}"
+                );
+                assert!(report.mtime_warning_summary().is_some(), "{tag}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -398,7 +398,7 @@ impl App {
             .doc
             .extract_with_password(indices, &dest, self.overwrite, password)?;
         self.status = format!(
-            "Extracted {} file{} ({}) to {}{}",
+            "Extracted {} file{} ({}) to {}{}{}",
             r.written.len(),
             if r.written.len() == 1 { "" } else { "s" },
             format_size(r.bytes_written),
@@ -407,7 +407,12 @@ impl App {
                 String::new()
             } else {
                 format!(" — {} already existed, skipped", r.skipped.len())
-            }
+            },
+            // Inexact modification-time stamps are named, never
+            // silently claimed as restored.
+            r.mtime_warning_summary()
+                .map(|w| format!(" — {w}"))
+                .unwrap_or_default()
         );
         Ok(())
     }

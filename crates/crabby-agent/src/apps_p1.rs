@@ -3395,6 +3395,28 @@ impl SemanticApp for ArchiveApp {
                     ("written", paths_json(&report.written)),
                     ("skipped", paths_json(&report.skipped)),
                     ("bytes_written", Json::Num(report.bytes_written as f64)),
+                    ("mtimes_restored", Json::Num(report.mtimes_restored as f64)),
+                    (
+                        "mtime_warnings",
+                        Json::Arr(
+                            report
+                                .mtime_warnings
+                                .iter()
+                                .map(|w| {
+                                    Json::obj(vec![
+                                        ("path", Json::s(w.path.to_string_lossy())),
+                                        ("requested_unix", Json::Num(w.requested_unix as f64)),
+                                        (
+                                            "applied_unix",
+                                            w.applied_unix
+                                                .map_or(Json::Null, |a| Json::Num(a as f64)),
+                                        ),
+                                        ("message", Json::s(&w.message)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
                 ]);
                 if action == "extract_replace" {
                     // Replaced files' old contents are gone;

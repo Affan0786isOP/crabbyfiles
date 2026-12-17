@@ -28,6 +28,12 @@
 //!   TAR/TAR.GZ mtime (pax when out of octal range), and the 7z
 //!   MTime property. RAR writing is not offered: the
 //!   format is proprietary and its compression is unpublished.
+//! - Extraction restores each selected entry's stored
+//!   modification time (files as written, explicit directories
+//!   deepest-first after their children; skipped existing files
+//!   and entries with no stored time are untouched). Stamps the
+//!   platform/filesystem cannot store exactly are reported in
+//!   [`ExtractReport::mtime_warnings`], never silently claimed.
 //! - Compression levels map onto core's single-speed encoders:
 //!   `Store` stores, every other level compresses (ZIP/TAR.GZ via
 //!   deflate, 7z via LZMA; both store when coding would grow the
@@ -71,9 +77,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use crabby_core::archive::MtimeWarning;
 use crabby_core::archive::{
-    contained_join, create_contained_dir, detect_format, list_archive, list_zip, prepare_dest,
-    read_archive_entry, safe_join, write_contained_file, ArchiveError, ExtractionBudget, ZipWriter,
+    contained_join, create_contained_dir, detect_format, list_archive, list_zip,
+    mtime_warning_summary, prepare_dest, read_archive_entry, safe_join, write_contained_file,
+    ArchiveError, ExtractionBudget, MtimeRestorer, ZipWriter,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
@@ -878,12 +886,16 @@ impl ArchiveDoc {
             }
         }
         let mut report = ExtractReport::default();
+        let mut mtimes = MtimeRestorer::new();
         for (entry, path) in plan {
             if entry.is_dir {
-                create_contained_dir(&dest, &entry.name)?;
+                let dir = create_contained_dir(&dest, &entry.name)?;
+                mtimes.dir(&dir, entry.modified_unix);
                 continue;
             }
             if path.exists() && overwrite == Overwrite::Skip {
+                // Not written, so not stamped either: the existing
+                // file keeps its own time.
                 report.skipped.push(path);
                 continue;
             }
@@ -894,9 +906,15 @@ impl ArchiveDoc {
                 ));
             }
             let written = write_contained_file(&dest, &entry.name, &bytes)?;
+            mtimes.file(&written, entry.modified_unix);
             report.bytes_written += bytes.len() as u64;
             report.written.push(written);
         }
+        // Directories stamp last (deepest first) so writing their
+        // children cannot re-dirty them.
+        let (restored, warnings) = mtimes.finish();
+        report.mtimes_restored = restored;
+        report.mtime_warnings = warnings;
         Ok(report)
     }
 
@@ -937,6 +955,22 @@ pub struct ExtractReport {
     pub written: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
     pub bytes_written: u64,
+    /// Entries whose stored modification time was restored
+    /// exactly to disk.
+    pub mtimes_restored: usize,
+    /// Entries whose stored modification time could not be
+    /// restored exactly (clamped/rounded/refused/failed), with
+    /// what the filesystem actually holds. Empty only when every
+    /// stored time landed exactly or none was stored.
+    pub mtime_warnings: Vec<MtimeWarning>,
+}
+
+impl ExtractReport {
+    /// Short user-facing suffix naming inexact/failed stamps, or
+    /// `None` when every stored time landed exactly.
+    pub fn mtime_warning_summary(&self) -> Option<String> {
+        mtime_warning_summary(&self.mtime_warnings)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2454,6 +2488,122 @@ mod tests {
             assert_eq!(time_of("docs/odd.txt"), Some(1_709_251_199), "{format:?}");
             assert_eq!(time_of("old.txt"), Some(-301_233_599), "{format:?}");
             assert_eq!(time_of("unknown.txt"), unknown, "{format:?} unknown");
+        }
+    }
+
+    #[test]
+    fn extract_restores_mtimes_all_formats() {
+        // Create -> extract must land the stored times on disk:
+        // nested dirs (stamped after children), odd second, 1960.
+        // Unknown extracts as the format's stored placeholder
+        // (ZIP DOS epoch, TAR epoch) or stays untouched (7z).
+        fn mtime_of(path: &Path) -> i64 {
+            let modified = fs::metadata(path).unwrap().modified().unwrap();
+            match modified.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_secs() as i64,
+                Err(e) => -(e.duration().as_secs() as i64),
+            }
+        }
+        let items = vec![
+            CreateItem {
+                archive_name: "docs".into(),
+                data: vec![],
+                is_dir: true,
+                modified_unix: Some(1_600_000_000),
+            },
+            CreateItem {
+                archive_name: "docs/sub".into(),
+                data: vec![],
+                is_dir: true,
+                modified_unix: Some(1_650_000_001),
+            },
+            CreateItem {
+                archive_name: "docs/sub/odd.txt".into(),
+                data: b"odd second".to_vec(),
+                is_dir: false,
+                modified_unix: Some(1_709_251_199),
+            },
+            CreateItem {
+                archive_name: "old.txt".into(),
+                data: b"old".to_vec(),
+                is_dir: false,
+                modified_unix: Some(-301_233_599),
+            },
+            CreateItem {
+                archive_name: "unknown.txt".into(),
+                data: b"unknown".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            },
+        ];
+        for format in [
+            CreateFormat::Zip,
+            CreateFormat::Tar,
+            CreateFormat::TarGz,
+            CreateFormat::SevenZip,
+        ] {
+            let bytes = create_archive(
+                CreateSpec {
+                    format,
+                    level: CompressionLevel::Normal,
+                },
+                &items,
+            )
+            .unwrap();
+            let doc = ArchiveDoc::open_bytes(format!("t.{}", format.extension()), bytes).unwrap();
+            let dir = tempdir(&format!("extract-mtime-{}", format.extension()));
+            // A pre-existing old.txt under Skip is neither written
+            // nor stamped.
+            fs::write(dir.join("old.txt"), b"mine").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(dir.join("old.txt"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+                .unwrap();
+            let report = doc.extract_all(&dir, Overwrite::Skip).unwrap();
+            assert_eq!(report.skipped.len(), 1, "{format:?}");
+            assert!(
+                report.mtime_warnings.is_empty(),
+                "{format:?}: {:?}",
+                report.mtime_warnings
+            );
+            assert_eq!(mtime_of(&dir.join("docs")), 1_600_000_000, "{format:?} dir");
+            assert_eq!(
+                mtime_of(&dir.join("docs/sub")),
+                1_650_000_001,
+                "{format:?} sub"
+            );
+            assert_eq!(
+                mtime_of(&dir.join("docs/sub/odd.txt")),
+                1_709_251_199,
+                "{format:?} odd"
+            );
+            assert_eq!(
+                mtime_of(&dir.join("old.txt")),
+                1_600_000_000,
+                "{format:?} skipped"
+            );
+            match format {
+                CreateFormat::Zip => {
+                    assert_eq!(mtime_of(&dir.join("unknown.txt")), 315_532_800)
+                }
+                CreateFormat::Tar | CreateFormat::TarGz => {
+                    assert_eq!(mtime_of(&dir.join("unknown.txt")), 0)
+                }
+                CreateFormat::SevenZip => {
+                    assert!(mtime_of(&dir.join("unknown.txt")) > 1_700_000_000)
+                }
+            }
+            // 2 dirs + odd (+ unknown placeholder except 7z);
+            // skipped old.txt never counts.
+            let expected = if format == CreateFormat::SevenZip {
+                3
+            } else {
+                4
+            };
+            assert_eq!(report.mtimes_restored, expected, "{format:?}");
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 

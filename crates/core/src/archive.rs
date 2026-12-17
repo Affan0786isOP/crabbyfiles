@@ -30,6 +30,21 @@
 //! decoded into memory before the budget check on the result, so
 //! their peak RAM is bounded by the decoder, not the budget; ZIP
 //! and gzip inflate enforce caps during decoding.
+//!
+//! Extraction restores each entry's stored modification time
+//! (whole Unix seconds; formats that carry no time leave the
+//! extracted file/dir untouched). Files are stamped right after
+//! writing (before any stored permission mode is applied, so a
+//! read-only mode cannot block the stamp); explicit directory
+//! entries are stamped deepest-first after all children exist, so
+//! creating children cannot re-dirty a parent. Implicit parent
+//! directories (no archive entry) keep their extraction time.
+//! Symlink/link entries are never created (per-format policy), and
+//! the stamp itself never follows a symlink/reparse point at the
+//! target. A time the platform/filesystem cannot store exactly
+//! (pre-1601 on Windows, beyond the filesystem's range, coarser
+//! timestamp granularity) is clamped/rounded and reported in the
+//! [`ExtractionReport`] warnings — never silently claimed exact.
 
 use std::fmt;
 use std::fs;
@@ -1360,7 +1375,263 @@ pub fn write_contained_file(dest: &Path, entry_name: &str, bytes: &[u8]) -> Resu
     Ok(path)
 }
 
+// ---------- modification-time restoration ----------
+
+/// One entry whose stored modification time could not be restored
+/// exactly. `applied_unix` is what the filesystem actually holds
+/// afterwards when that could be read back (clamped/rounded), or
+/// `None` when nothing was applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MtimeWarning {
+    pub path: PathBuf,
+    pub requested_unix: i64,
+    pub applied_unix: Option<i64>,
+    pub message: String,
+}
+
+/// Outcome of an extraction: files written plus modification-time
+/// restoration accounting. `mtime_warnings` is empty only when
+/// every stored time was restored exactly (or none was stored).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtractionReport {
+    pub written: Vec<PathBuf>,
+    pub mtimes_restored: usize,
+    pub mtime_warnings: Vec<MtimeWarning>,
+}
+
+impl ExtractionReport {
+    /// Short user-facing suffix naming inexact/failed stamps, or
+    /// `None` when every stored time landed exactly.
+    pub fn mtime_warning_summary(&self) -> Option<String> {
+        mtime_warning_summary(&self.mtime_warnings)
+    }
+}
+
+/// [`ExtractionReport::mtime_warning_summary`] over a bare warning
+/// list (for extractors with their own report type).
+pub fn mtime_warning_summary(warnings: &[MtimeWarning]) -> Option<String> {
+    let first = warnings.first()?;
+    Some(format!(
+        "{} modification time{} could not be restored exactly (first: {}: {})",
+        warnings.len(),
+        if warnings.len() == 1 { "" } else { "s" },
+        first.path.display(),
+        first.message
+    ))
+}
+
+/// Fallback clamp when the platform/filesystem rejects the exact
+/// time: 1901-12-13 (signed 32-bit floor, storable on every
+/// filesystem that accepts pre-1970 times at all) through
+/// 2100-01-01. Exact times inside the filesystem's own range are
+/// always attempted first, so e.g. 1960 and 2112 restore exactly
+/// where the filesystem allows.
+const MTIME_FALLBACK_MIN_UNIX: i64 = -2_147_483_648;
+const MTIME_FALLBACK_MAX_UNIX: i64 = 4_102_444_800;
+/// Windows FILETIME epoch (1601-01-01) as Unix seconds: the
+/// earliest time `SetFileTime` can represent.
+#[cfg(windows)]
+const MTIME_WINDOWS_MIN_UNIX: i64 = -11_644_473_600;
+
+fn unix_to_system_time(secs: i64) -> Option<std::time::SystemTime> {
+    let dur = std::time::Duration::from_secs(secs.unsigned_abs());
+    if secs >= 0 {
+        std::time::UNIX_EPOCH.checked_add(dur)
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(dur)
+    }
+}
+
+fn system_time_to_unix(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
+/// Open an extracted file/dir for stamping without following a
+/// symlink/reparse point at the final component.
+fn open_for_mtime(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (a swapped-in symlink fails the open) and
+        // O_NONBLOCK (a swapped-in FIFO cannot block it).
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100 | 0x0004);
+        #[cfg(not(target_os = "macos"))]
+        opts.custom_flags(0x2_0000 | 0x0800);
+        opts.read(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // SetFileTime needs write access; FILE_FLAG_BACKUP_SEMANTICS
+        // lets directories open, FILE_FLAG_OPEN_REPARSE_POINT opens
+        // a link itself so the type check below refuses it instead
+        // of stamping its target.
+        opts.write(true).custom_flags(0x0200_0000 | 0x0020_0000);
+    }
+    #[cfg(not(any(unix, windows)))]
+    opts.read(true);
+    opts.open(path)
+}
+
+/// Stamp `path` with `requested_unix` (whole Unix seconds).
+/// Returns `Ok(())` only when the read-back time matches exactly;
+/// every clamp, rounding, refusal, or failure is an
+/// [`MtimeWarning`] describing what actually happened.
+fn stamp_mtime(
+    path: &Path,
+    is_dir: bool,
+    requested_unix: i64,
+) -> std::result::Result<(), MtimeWarning> {
+    let warn = |applied_unix: Option<i64>, message: String| MtimeWarning {
+        path: path.to_path_buf(),
+        requested_unix,
+        applied_unix,
+        message,
+    };
+    // Never stamp through a link: the target may live outside the
+    // extraction destination.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_link_or_reparse(&meta) => {
+            return Err(warn(
+                None,
+                "refused to follow a symlink/reparse point at the extracted path".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(warn(None, format!("cannot stat extracted path: {e}"))),
+    }
+    let file = open_for_mtime(path)
+        .map_err(|e| warn(None, format!("cannot open extracted path to stamp it: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| warn(None, format!("cannot stat extracted path: {e}")))?;
+    if is_link_or_reparse(&meta) || meta.is_dir() != is_dir || (!is_dir && !meta.is_file()) {
+        return Err(warn(
+            None,
+            "extracted path is not the expected regular file/directory".into(),
+        ));
+    }
+    // First attempt: the exact stored time (on Windows pre-clamped
+    // to the FILETIME epoch, which SetFileTime cannot go below).
+    #[cfg(windows)]
+    let first = requested_unix.max(MTIME_WINDOWS_MIN_UNIX);
+    #[cfg(not(windows))]
+    let first = requested_unix;
+    let attempt = |secs: i64| -> io::Result<Option<i64>> {
+        let time = unix_to_system_time(secs).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "time out of representable range",
+            )
+        })?;
+        file.set_modified(time)?;
+        Ok(file
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(system_time_to_unix))
+    };
+    match attempt(first) {
+        Ok(Some(applied)) if applied == requested_unix => Ok(()),
+        Ok(applied) => Err(warn(
+            applied,
+            match applied {
+                Some(applied) => format!(
+                    "filesystem stored Unix time {applied} instead of {requested_unix} (clamped or rounded by the platform/filesystem)"
+                ),
+                None => "stamped time could not be read back for verification".into(),
+            },
+        )),
+        Err(exact_err) => {
+            let clamped = requested_unix.clamp(MTIME_FALLBACK_MIN_UNIX, MTIME_FALLBACK_MAX_UNIX);
+            if clamped == first {
+                return Err(warn(None, format!("could not set modification time: {exact_err}")));
+            }
+            match attempt(clamped) {
+                Ok(applied) => Err(warn(
+                    applied,
+                    format!(
+                        "Unix time {requested_unix} is outside the range this platform/filesystem stores ({exact_err}); clamped to {}",
+                        applied.map_or_else(|| clamped.to_string(), |a| a.to_string())
+                    ),
+                )),
+                Err(clamp_err) => Err(warn(
+                    None,
+                    format!(
+                        "could not set modification time {requested_unix} ({exact_err}) or clamped time {clamped} ({clamp_err})"
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+/// Accumulates modification-time restoration during an extraction:
+/// files stamp immediately, explicit directories defer to
+/// [`MtimeRestorer::finish`] (deepest first, after all children).
+#[derive(Clone, Debug, Default)]
+pub struct MtimeRestorer {
+    dirs: Vec<(PathBuf, i64)>,
+    restored: usize,
+    warnings: Vec<MtimeWarning>,
+}
+
+impl MtimeRestorer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stamp an extracted file now. `None` (format stored no time)
+    /// leaves the file untouched. Call before applying any stored
+    /// permission mode, so a read-only mode cannot block the stamp.
+    pub fn file(&mut self, path: &Path, modified_unix: Option<i64>) {
+        if let Some(secs) = modified_unix {
+            match stamp_mtime(path, false, secs) {
+                Ok(()) => self.restored += 1,
+                Err(w) => self.warnings.push(w),
+            }
+        }
+    }
+
+    /// Queue an explicit directory entry for stamping in
+    /// [`MtimeRestorer::finish`]. `None` leaves it untouched.
+    pub fn dir(&mut self, path: &Path, modified_unix: Option<i64>) {
+        if let Some(secs) = modified_unix {
+            self.dirs.push((path.to_path_buf(), secs));
+        }
+    }
+
+    /// Stamp queued directories deepest-first (stable for duplicate
+    /// entries, so a later duplicate wins), then return the totals.
+    pub fn finish(mut self) -> (usize, Vec<MtimeWarning>) {
+        // Stable sort: equal depths keep archive order.
+        self.dirs
+            .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        for (path, secs) in std::mem::take(&mut self.dirs) {
+            match stamp_mtime(&path, true, secs) {
+                Ok(()) => self.restored += 1,
+                Err(w) => self.warnings.push(w),
+            }
+        }
+        (self.restored, self.warnings)
+    }
+}
+
+/// [`extract_zip_with_report`] discarding the modification-time
+/// warnings; prefer the report form where a status/result is shown.
 pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    Ok(extract_zip_with_report(data, dest)?.written)
+}
+
+/// Extract a ZIP under `dest`, restoring stored modification
+/// times (UT extra field preferred, else DOS date/time as UTC;
+/// entries with no valid stored time are left untouched).
+pub fn extract_zip_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
     let entries = list_zip(data)?;
     // Pre-pass: symlink entries, unsafe names, and the bomb budget
     // are all refused before anything is written.
@@ -1382,15 +1653,24 @@ pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
+    let mut mtimes = MtimeRestorer::new();
     for entry in &entries {
         if entry.is_dir {
-            create_contained_dir(&dest, &entry.name)?;
+            let path = create_contained_dir(&dest, &entry.name)?;
+            mtimes.dir(&path, entry.modified_unix);
         } else {
             let bytes = read_zip_entry(data, entry)?;
-            written.push(write_contained_file(&dest, &entry.name, &bytes)?);
+            let path = write_contained_file(&dest, &entry.name, &bytes)?;
+            mtimes.file(&path, entry.modified_unix);
+            written.push(path);
         }
     }
-    Ok(written)
+    let (mtimes_restored, mtime_warnings) = mtimes.finish();
+    Ok(ExtractionReport {
+        written,
+        mtimes_restored,
+        mtime_warnings,
+    })
 }
 
 pub struct ZipWriter {
@@ -1747,24 +2027,42 @@ pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
     }
 }
 
-/// Extract any supported archive under `dest` (zip-slip safe in all
-/// formats). Returns the paths of files written.
+/// [`extract_archive_with_report`] discarding the
+/// modification-time warnings; prefer the report form where a
+/// status/result is shown. Returns the paths of files written.
 pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    Ok(extract_archive_with_report(data, dest)?.written)
+}
+
+/// Extract any supported archive under `dest` (zip-slip safe in all
+/// formats), restoring stored modification times. A single-file
+/// gzip wrapper restores its header mtime when one is stored
+/// (non-zero); xz/bzip2/zstd wrappers store none and leave the
+/// file untouched.
+pub fn extract_archive_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
     match detect_format(data) {
-        Some(ArchiveFormat::Zip) => extract_zip(data, dest),
-        Some(ArchiveFormat::Tar) => crate::tar::extract_tar(data, dest),
+        Some(ArchiveFormat::Zip) => extract_zip_with_report(data, dest),
+        Some(ArchiveFormat::Tar) => crate::tar::extract_tar_with_report(data, dest),
         Some(format) if is_single_file_wrapper(format) => {
-            let (inner, name, _) = unwrap_single_file(format, data)?;
+            let (inner, name, mtime) = unwrap_single_file(format, data)?;
             if crate::tar::looks_like_tar(&inner) {
-                crate::tar::extract_tar(&inner, dest)
+                crate::tar::extract_tar_with_report(&inner, dest)
             } else {
                 let name = name.unwrap_or_else(|| "data".to_string());
                 let dest = prepare_dest(dest)?;
-                Ok(vec![write_contained_file(&dest, &name, &inner)?])
+                let path = write_contained_file(&dest, &name, &inner)?;
+                let mut mtimes = MtimeRestorer::new();
+                mtimes.file(&path, mtime);
+                let (mtimes_restored, mtime_warnings) = mtimes.finish();
+                Ok(ExtractionReport {
+                    written: vec![path],
+                    mtimes_restored,
+                    mtime_warnings,
+                })
             }
         }
-        Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z(data, dest),
-        Some(ArchiveFormat::Rar) => crate::rar::extract_rar(data, dest),
+        Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z_with_report(data, dest),
+        Some(ArchiveFormat::Rar) => crate::rar::extract_rar_with_report(data, dest),
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
@@ -2260,5 +2558,110 @@ mod tests {
             read_zip_entry(&zip, &entries[0]),
             Err(ArchiveError::CrcMismatch { .. })
         ));
+    }
+
+    fn mtime_of(path: &Path) -> i64 {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    #[test]
+    fn zip_extract_restores_mtimes() {
+        // Nested explicit dirs, an odd-second file, a 1960 file,
+        // and an empty file; dirs must keep their stored times
+        // even though children are created inside them afterwards.
+        let mut w = ZipWriter::new();
+        w.add_dir_with_mtime("a", Some(1_600_000_000));
+        w.add_dir_with_mtime("a/b", Some(1_650_000_001));
+        w.add_file_with_mtime("a/b/odd.txt", b"odd", false, Some(1_709_251_199));
+        w.add_file_with_mtime("a/old.txt", b"old", false, Some(-301_233_599)); // 1960
+        w.add_file_with_mtime("empty.txt", b"", false, Some(1_700_000_000));
+        let dir = tempdir("zip-mtime");
+        let report = extract_zip_with_report(&w.finish(), &dir).unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(report.mtimes_restored, 5, "{:?}", report.mtime_warnings);
+        assert!(report.mtime_warnings.is_empty());
+        assert_eq!(mtime_of(&dir.join("a")), 1_600_000_000);
+        assert_eq!(mtime_of(&dir.join("a/b")), 1_650_000_001);
+        assert_eq!(mtime_of(&dir.join("a/b/odd.txt")), 1_709_251_199);
+        assert_eq!(mtime_of(&dir.join("a/old.txt")), -301_233_599);
+        assert_eq!(mtime_of(&dir.join("empty.txt")), 1_700_000_000);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Directory entries listed after their children (and a
+        // duplicate dir entry) still stamp last, deepest first,
+        // with the later duplicate winning.
+        let mut w = ZipWriter::new();
+        w.add_file_with_mtime("x/y/f.txt", b"f", false, Some(1_700_000_000));
+        w.add_dir_with_mtime("x/y", Some(1_600_000_000));
+        w.add_dir_with_mtime("x", Some(1_610_000_000));
+        w.add_dir_with_mtime("x/y", Some(1_620_000_000));
+        let dir = tempdir("zip-mtime-reversed");
+        let report = extract_zip_with_report(&w.finish(), &dir).unwrap();
+        assert_eq!(report.mtimes_restored, 4, "{:?}", report.mtime_warnings);
+        assert_eq!(mtime_of(&dir.join("x")), 1_610_000_000);
+        assert_eq!(mtime_of(&dir.join("x/y")), 1_620_000_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_extract_unknown_time_untouched() {
+        // Zeroed DOS fields and no UT extra: no stored time, so
+        // the extracted file keeps its extraction time.
+        let mut w = ZipWriter::new();
+        w.add_file("a.txt", b"data", false);
+        let mut zip = w.finish();
+        zip[10..14].fill(0); // local header DOS time/date
+        let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        zip[central + 12..central + 16].fill(0); // central DOS time/date
+        assert_eq!(list_zip(&zip).unwrap()[0].modified_unix, None);
+        let dir = tempdir("zip-mtime-unknown");
+        let report = extract_zip_with_report(&zip, &dir).unwrap();
+        assert_eq!(report.mtimes_restored, 0);
+        assert!(report.mtime_warnings.is_empty());
+        assert!(mtime_of(&dir.join("a.txt")) > 1_700_000_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gzip_single_file_extract_restores_header_mtime() {
+        let gz = crate::tar::gzip(b"payload", 1_709_251_199, Some("note.txt"));
+        let dir = tempdir("gz-mtime");
+        let report = extract_archive_with_report(&gz, &dir).unwrap();
+        assert_eq!(report.mtimes_restored, 1, "{:?}", report.mtime_warnings);
+        assert_eq!(mtime_of(&dir.join("note.txt")), 1_709_251_199);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Zero header mtime means "not stored": left untouched.
+        let gz = crate::tar::gzip(b"payload", 0, Some("note.txt"));
+        let dir = tempdir("gz-mtime-none");
+        let report = extract_archive_with_report(&gz, &dir).unwrap();
+        assert_eq!(report.mtimes_restored, 0);
+        assert!(mtime_of(&dir.join("note.txt")) > 1_700_000_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mtime_stamp_refuses_symlink_target() {
+        // A symlink swapped in at the stamp target is refused and
+        // reported; its target outside is never stamped.
+        let dir = tempdir("mtime-symlink");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"precious").unwrap();
+        let before = mtime_of(&outside);
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut restorer = MtimeRestorer::new();
+        restorer.file(&link, Some(1_600_000_000));
+        let (restored, warnings) = restorer.finish();
+        assert_eq!(restored, 0);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].applied_unix, None);
+        assert_eq!(mtime_of(&outside), before);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
