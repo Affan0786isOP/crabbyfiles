@@ -2515,6 +2515,16 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.filter_focused = true;
             true
         }
+        Some("selected") => {
+            // Screenshot QA: select the first file entry so the
+            // status bar shows its method/detail line.
+            app.inspect = false;
+            if let Some(entry) = app.doc.entries.iter().find(|e| !e.is_dir) {
+                let index = entry.index;
+                app.select_entry(index);
+            }
+            true
+        }
         _ => false,
     }
 }
