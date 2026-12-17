@@ -37,7 +37,7 @@ pub mod slides;
 pub mod ui;
 pub mod writer;
 
-pub use export::{export_docx, export_ods, export_pptx, export_xlsx};
+pub use export::{export_docx, export_odp, export_ods, export_pptx, export_xlsx};
 pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
 pub use sheet::{CellAddr, CellValue, Sheet};
 pub use slides::{Deck, Shape, ShapeKind, Slide};
