@@ -1427,9 +1427,20 @@ nothing here claims real-Windows/Mac proof.
    TNS/PNS/intensity applied and wired, on the ADTS index,
    config parsing, dequantizer, IMDCT/filterbank, Huffman
    spectral/scalefactor decoding and ADTS CRC verification
-   from rounds 4-5 + hardening; HE-AAC SBR/PS,
-   multichannel/Main/SSR/LTP AAC and MP4/M4A AAC remain
-   indexed-only.) Largest honest-stub surface in the
+   from rounds 4-5 + hardening. MP4/M4A AAC-LC mono/stereo
+   playback has since landed on the same raw-data-block
+   path: `mp4a` + `esds` AudioSpecificConfig resolution,
+   sample-table access-unit index with seek cues, and PCM
+   synthesis wired into the audio decoder for audio-only
+   files, verified against ffmpeg-generated stereo/mono
+   M4A fixtures (coded sample counts and per-channel
+   RMS/peak matching ffmpeg's own decode). Still
+   indexed-only: HE-AAC SBR/PS, multichannel/Main/SSR/LTP
+   and ER AAC in any container, 960-sample-frame and
+   core-coder-dependent AAC-LC, fragmented-MP4 (`moof`)
+   AAC, LATM/LOAS framing, an MP4 video file's AAC track,
+   and gapless priming/edit-list trimming — coded samples
+   are reported as-is.) Largest honest-stub surface in the
    suite. (CEA-708 decoding and ALAC synthesis landed;
    see Closed.)
 2. Archive: solid-archive extraction, including
