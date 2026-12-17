@@ -30,11 +30,14 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
   Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
-- Ctrl+Shift+F find in scrollback + live screen: smart-case
-  (lowercase query = case-insensitive), all matches highlighted,
-  current match in Crabby orange, Enter/Shift+Enter/F3 step with
-  wrap, `n of m` count, Esc closes; matches refresh as output
-  streams without yanking the view
+- Ctrl+Shift+F find in scrollback + live screen: smart-case by
+  default (lowercase query = case-insensitive), Aa toggle /
+  Alt+C cycles smart → match case → ignore case, W toggle /
+  Alt+W matches whole words only (underscore/digits count as
+  word characters), all matches highlighted, current match in
+  Crabby orange, Enter/Shift+Enter/F3 step with wrap, `n of m`
+  count, Esc closes; matches refresh as output streams without
+  yanking the view. No regex find.
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal)
 - **Selection + clipboard** (`src/selection.rs`): drag to select
