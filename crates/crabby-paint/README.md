@@ -34,6 +34,7 @@ cargo run -p crabby-paint -- --open art.crabbypaint
 cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 cargo run -p crabby-paint -- --view selection --render out.png
 cargo run -p crabby-paint -- --view rotate --render out.png
+cargo run -p crabby-paint -- --view zoom --render out.png
 ```
 
 Headless screenshot states (`--view`, also `CRABBY_PAINT_VIEW`):
@@ -41,8 +42,8 @@ dynamics, text, text-edit, text-selected, text-ime, font,
 gradient, shapes, layers, selection, picker, adjustment,
 a11y-focus, blank (new blank canvas), rotate (free-angle
 selection rotation), rotate-doc (document rotated 90
-degrees), and mask-paint (mask Hide painting
-mode), each
+degrees), mask-paint (mask Hide painting
+mode), and zoom (300% canvas clipped to the viewport), each
 driven through the same activation paths as the window.
 
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
@@ -64,6 +65,12 @@ unconverted preedit is never saved into a text object.
 The font button opens a picker
 over the system family catalog (search, arrow keys, live
 preview rasterized in the chosen face, Use font to apply).
+Zooming past fit clips the canvas, checkerboard, selection
+outline/handles and text overlays to the canvas viewport
+(the card area above the zoom controls); pointer mapping
+uses the same viewport, so clicks on the tools/palette/
+toolbar never land on the canvas underneath. There is no
+pan/scroll yet — the zoomed view stays centred.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
