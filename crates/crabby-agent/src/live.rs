@@ -228,9 +228,7 @@ pub fn register_live_suite(
                 let dropped = if loaded.dropped_anything() {
                     format!(
                         " ({} unreadable line(s), {} sensitive, {} duplicate entr(ies) dropped)",
-                        loaded.skipped_total,
-                        loaded.sensitive_dropped,
-                        loaded.duplicates_dropped
+                        loaded.skipped_total, loaded.sensitive_dropped, loaded.duplicates_dropped
                     )
                 } else {
                     String::new()
@@ -268,9 +266,8 @@ pub fn register_live_suite(
         )
     };
     let shared_clipboard = std::sync::Arc::new(std::sync::Mutex::new(history));
-    let clipboard_app =
-        ClipboardApp::new(crabby_clipboard::History::new(200), false)
-            .with_shared(shared_clipboard.clone());
+    let clipboard_app = ClipboardApp::new(crabby_clipboard::History::new(200), false)
+        .with_shared(shared_clipboard.clone());
     let clipboard_app = match &clipboard_store {
         Some(store) => clipboard_app.with_store(store.clone()),
         None => clipboard_app,
@@ -1075,10 +1072,7 @@ mod tests {
         let mut registry = opts.build_registry().unwrap();
         registry.set_prompt(Box::new(|_| true));
         let entries = call(&mut registry, "clipboard.list", Json::obj(vec![]));
-        assert!(
-            !entries.to_string_compact().contains("junk"),
-            "{entries:?}"
-        );
+        assert!(!entries.to_string_compact().contains("junk"), "{entries:?}");
         call(
             &mut registry,
             "clipboard.add",

@@ -7,13 +7,37 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (worker PRs #61/#62, 2026-12-17)
+- **Chief integration**: worker PR #61 Clock
+  city-no-matches/alarm-snoozed/focus-break and #62 Notes
+  archived/notebook/no-matches screenshot states (issue
+  #11, Light/Dark/Glass, +9 PNGs each; no CI failures at
+  merge check, a few checks still running). Render-state
+  selection in both apps is now a tested
+  `apply_render_state` union with the newer main states
+  (Clock world-sorted/world-pinned/timer-finished/
+  focus-finished; Notes rename/pinned/trash). Gallery 1291
+  to 1309 PNGs, index recounted refs == disk, no
+  missing/stale/duplicate refs. No new dependencies, no
+  telemetry, no real-Windows/Mac claim.
+
+### Added (Notes screenshot states, issue #11)
+- **Notes**: archived / Work-notebook / no-matches-search
+  screenshot states in Light/Dark/Glass
+  (`screenshots/apps/notes/notes-{archived,notebook,no-matches}-*.png`,
+  Notes 48 to 57 shots), distinct from
+  the tag/pinned/trash set. Render-state selection refactored
+  into a tested `apply_render_state` driving the same
+  view/query/selection fields as the window; unknown names
+  inert. Demo data only, labelled in-shot.
+
 ### Added (Clock screenshot states, issue #11)
 - **Clock**: `CRABBY_CLOCK_RENDER_STATE` gains
   `city-no-matches` (honest empty world-clock search),
   `alarm-snoozed` (ringing medication alarm snoozed 10 min
   through the real snooze action) and `focus-break` (short
   break running at 02:57), rendered Light/Dark/Glass
-  (Clock 27 to 36 shots, gallery 1090 to 1099) and visually
+  (Clock 39 to 48 shots) and visually
   inspected. Render-state selection is now a tested
   `apply_render_state` helper; unknown names stay inert.
   Demo data only; no behaviour change outside headless
@@ -750,7 +774,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   driven through the real sort activation and tick/poll paths,
   with Light/Dark/Glass screenshots
   `screenshots/apps/clock/clock-{world-sorted,timer-finished,focus-finished}-*.png`
-  (Clock 27 to 36 shots, gallery 1090 to 1099). Screenshot
+  (Clock 39 to 48 shots). Screenshot
   states only; no behaviour change, no new dependencies.
 
 ### Added (Terminal screenshot states, 2026-12-17)

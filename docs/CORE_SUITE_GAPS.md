@@ -1334,6 +1334,22 @@ nothing here claims real-Windows/Mac proof.
   no real Windows/Mac/screen-reader proof; Linux VM + CI
   only, macOS sampler compile-checked only.
 
+## Closed 2026-12-17 (worker PRs #61/#62)
+
+- Worker PRs (no CI failures at merge check, a few checks
+  still running): #61 Clock city-no-matches/alarm-snoozed/
+  focus-break and #62 Notes archived/notebook/no-matches
+  screenshot states (issue #11, Light/Dark/Glass, +9 PNGs
+  each). Both render-state selections refactored into a
+  tested `apply_render_state`, unioned chief-side with the
+  newer main states (Clock world-sorted/world-pinned/
+  timer-finished/focus-finished; Notes rename/pinned/
+  trash); unknown names inert.
+- Gallery 1291 to 1309 PNGs; index recounted against
+  disk, refs == PNGs, no missing/stale/duplicate refs.
+  Honest limits unchanged: no real Windows/Mac/
+  screen-reader proof; Linux VM + CI only.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1341,26 +1357,39 @@ nothing here claims real-Windows/Mac proof.
    stereo weights/frame type/gains/LSF stage-1+2
    residuals/interpolation/pitch/LTP/LCG seed on libopus
    NB/MB/WB/Hybrid fixtures; LSF reconstruction,
-   excitation, LPC synthesis still missing), HE-AAC SBR envelope/noise Huffman decoding, master
-   band-table derivation, QMF HF reconstruction and PS
-   (stage-1 header/grid/dtdf parsing landed PR #48; no
-   HE-AAC encoder fixture yet), video frame decoding (H.264
-   stage-1 structure parsing landed PR #38: Annex B/AVCC
-   NAL splitting, avcC, SPS/PPS and slice headers verified
-   against libx264 High/Baseline fixtures; macroblock
-   layer — CAVLC/CABAC residual, prediction, motion
-   compensation, loop filter — still missing, H.264 stays
+   excitation, LPC synthesis still missing), HE-AAC SBR
+   envelope/noise Huffman decoding, master band-table
+   derivation, QMF HF reconstruction and PS (stage-1
+   header/grid/dtdf parsing landed PR #48; no HE-AAC
+   encoder fixture yet), video frame decoding (H.264
+   stage-1+2 landed PR #38 and after: Annex B/AVCC NAL
+   splitting, avcC, SPS/PPS, slice headers, and the CAVLC
+   macroblock layer for I slices — mb_type, Intra_4x4/
+   chroma modes, CBP, QP tracking, residual coefficient
+   levels in scan order, exact RBSP consumption — verified
+   against libx264 High/Baseline fixtures with FFmpeg
+   mb_type/QP cross-checks; CAVLC VLC tables are the
+   normative H.264 Tables 9-4/9-5/9-7..9-10 transcribed
+   from the specification, same provenance question as AAC
+   Huffman/SILK tables. Still missing: CABAC and
+   P/B/SP/SI macroblock layers, prediction, inverse
+   transform/quantisation, motion compensation, loop
+   filter — no picture is reconstructed, H.264 stays
    indexed-only), WASAPI/CoreAudio output backends.
    (AAC-LC mono/stereo ADTS playback landed round 6 —
-   TNS/PNS/intensity applied and wired; HE-AAC SBR/PS,
+   TNS/PNS/intensity applied and wired, on the ADTS index,
+   config parsing, dequantizer, IMDCT/filterbank, Huffman
+   spectral/scalefactor decoding and ADTS CRC verification
+   from rounds 4-5 + hardening; HE-AAC SBR/PS,
    multichannel/Main/SSR/LTP AAC and MP4/M4A AAC remain
    indexed-only.) Largest honest-stub surface in the
    suite. (CEA-708 decoding and ALAC synthesis landed;
    see Closed.)
 2. Archive: solid-archive extraction, encrypted
    compressed RAR extraction (decrypt-then-unpack for
-   RAR4/RAR5), RAR4 PPMd blocks and VM filters, pre-AES
-   RAR4 unpack versions 15/20/26, RAR 7.0
+   RAR4/RAR5), including compressed/encrypted split-volume
+   entries, RAR4 PPMd blocks and VM filters, pre-AES RAR4
+   unpack versions 15/20/26, RAR 7.0
    algorithm-version-1 entries, BLAKE2sp hash-record
    verification, an Explorer archive-browsing password
    prompt, and a real WinRAR-produced encrypted-archive
@@ -1369,34 +1398,6 @@ nothing here claims real-Windows/Mac proof.
    RAR5 AES-256 stored/header decryption landed PR #25,
    RAR4 unpack-version-29 compressed and RAR4 AES-128
    stored/header decryption landed round 6 / PR #36).
-1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
-   intensity-stereo application + playback wiring (ADTS
-   index, config parsing, dequantizer, IMDCT/filterbank,
-   Huffman spectral/scalefactor decoding and ADTS CRC
-   verification landed rounds 4-5 + hardening;
-   still indexed-only until those tools are applied),
-   video frame decoding (H.264 stage-1+2 landed: Annex
-   B/AVCC NAL splitting, avcC, SPS/PPS, slice headers, and
-   the CAVLC macroblock layer for I slices — mb_type,
-   Intra_4x4/chroma modes, CBP, QP tracking, residual
-   coefficient levels in scan order, exact RBSP
-   consumption — verified against libx264 High/Baseline
-   fixtures with FFmpeg mb_type/QP cross-checks; CAVLC
-   VLC tables are the normative H.264 Tables
-   9-4/9-5/9-7..9-10 transcribed from the specification,
-   same provenance question as AAC Huffman/SILK tables.
-   Still missing: CABAC and P/B/SP/SI macroblock layers,
-   prediction, inverse transform/quantisation, motion
-   compensation, loop filter — no picture is
-   reconstructed, H.264 stays indexed-only),
-   WASAPI/CoreAudio output backends.
-   Largest honest-stub surface in the suite. (CEA-708
-   decoding and ALAC synthesis landed; see Closed.)
-2. Archive: RAR4 compressed, solid-archive and encrypted
-   RAR extraction, including compressed/encrypted
-   split-volume entries (stored RAR4/RAR5 landed,
-   split-volume stored landed round 3, compressed RAR5
-   landed round 5).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
@@ -1438,19 +1439,17 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1291 PNGs after chief
-   integration round 9 + worker PRs #59/#60 (2026-12-17),
-   index counts recounted against disk, all 1291 PNGs
-   referenced in screenshots/README.md (refs == disk,
-   0 missing/stale/duplicate). Per-app counts:
-   Notes 48, Clock 39, Clipboard 45, Terminal 42, Task
-   Manager 42, Paint 42, Text Editor 46, Calculator 18,
-   Image Viewer 27, Store 24, Browser 80, Calendar 51,
-   Archive 40, Backup 33, Office 51, Media 40. New
-   Light/Dark/Glass trios this round: Text Editor
-   replace/markdown/close-confirm + LSP format, Task
-   Manager sort-memory/force-kill-confirm/no-selection,
-   Terminal iTerm2 inline images, Image Viewer APNG.
+6. Screenshot coverage: gallery 1309 PNGs after worker
+   PRs #61/#62 (2026-12-17), index counts recounted
+   against disk, all 1309 PNGs referenced in
+   screenshots/README.md (refs == disk, 0 missing/stale/
+   duplicate). Per-app counts: Notes 57, Clock 48,
+   Clipboard 45, Terminal 42, Task Manager 42, Paint 42,
+   Text Editor 46, Calculator 18, Image Viewer 27,
+   Store 24, Browser 80, Calendar 51, Archive 40,
+   Backup 33, Office 51, Media 40. New Light/Dark/Glass
+   trios this round: Clock city-no-matches/alarm-snoozed/
+   focus-break, Notes archived/notebook/no-matches.
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
