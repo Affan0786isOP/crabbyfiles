@@ -709,6 +709,19 @@ impl Hits {
         self.items = kept;
         self.meta = kept_meta;
     }
+    /// Keep only hits whose id starts with `prefix` (modal
+    /// dialogs: keyboard/AT/pointer see dialog controls only,
+    /// never the covered app underneath).
+    pub fn retain_id_prefix(&mut self, prefix: &str) {
+        let items = std::mem::take(&mut self.items);
+        let meta = std::mem::take(&mut self.meta);
+        for ((r, id), m) in items.into_iter().zip(meta) {
+            if id.starts_with(prefix) {
+                self.items.push((r, id));
+                self.meta.push(m);
+            }
+        }
+    }
     /// Topmost (last pushed) hit wins.
     pub fn hit(&self, pt: Point) -> Option<&str> {
         self.items
@@ -1970,6 +1983,20 @@ mod tests {
             assert_eq!(theme_name(k), name);
         }
         assert_eq!(theme_from_str("sepia"), None);
+    }
+
+    #[test]
+    fn retain_id_prefix_keeps_only_modal_hits() {
+        let mut h = Hits::default();
+        h.push(Rect::new(0.0, 0.0, 10.0, 10.0), "save");
+        h.push_semantic(
+            Rect::new(0.0, 20.0, 10.0, 10.0),
+            "font-use",
+            HitMeta::button("Use font"),
+        );
+        h.retain_id_prefix("font");
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.entries().next().unwrap().1, "font-use");
     }
 
     #[test]
