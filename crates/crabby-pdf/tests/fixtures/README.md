@@ -126,6 +126,16 @@ highlight/note/underline/strikeout/free-text; signing seed
   checks over bakes of the object-stream, hybrid,
   linearized and LibreOffice-producer documents also pass;
   only the sample bake is committed to keep fixtures small.
+- `crabby-filled.pdf` — `write_form_values` incremental
+  update (full_name=Ada Lovelace, agree=Yes, color=blue;
+  byte-equal to the generator pinned in
+  `../third_party_fixtures.rs`). Verified with poppler
+  24.02 on 2026-12-17: `pdfinfo` Title/Author,
+  `Form: AcroForm`, 3 pages; `pdftotext` extracts the
+  regenerated appearance text "Ada Lovelace" on page 1;
+  `pdftoppm` renders cleanly. Appearance text is Helvetica
+  sized to the widget; the document `/DA` styling is not
+  reproduced (recorded limit).
 - `crabby-signed.pdf` — `sign_pdf` incremental update
   (Ed25519 detached CMS, RFC 8419). Poppler `pdfsig`
   parses the signature field, signer CN, signing time,

@@ -513,15 +513,30 @@ impl App {
         self.collapsed.clear();
         self.apply_collapsed_names();
         if !pruned.is_empty() {
+            // Cap the named list: up to MAX_COLLAPSED_NAMES
+            // names could prune at once, and the status line
+            // is one line.
+            let shown = pruned.len().min(4);
+            let mut list = pruned[..shown].join(", ");
+            if pruned.len() > shown {
+                list.push_str(&format!(", and {} more", pruned.len() - shown));
+            }
             self.status = format!(
                 "Pruned {} stale collapsed subtree{} not seen in {} launches: {}",
                 pruned.len(),
                 if pruned.len() == 1 { "" } else { "s" },
                 MAX_COLLAPSED_UNSEEN_LAUNCHES,
-                pruned.join(", ")
+                list
             );
         }
-        self.save_tree_prefs();
+        // Write back only when aging had state to age: with
+        // no collapsed names there is nothing to persist,
+        // and an unreadable/corrupt prefs file (parsed as
+        // defaults) must not be silently overwritten -- or
+        // a fresh config created -- just for launching.
+        if !self.collapsed_names.is_empty() || !pruned.is_empty() {
+            self.save_tree_prefs();
+        }
     }
 
     /// Best-effort save after a tree toggle. A failure is
@@ -5038,6 +5053,13 @@ mod tests {
         app4.rows = rows;
         app4.load_tree_prefs(path.clone());
         assert!(!app4.tree_mode);
+        // Load alone must not overwrite the malformed file:
+        // write-back happens only when aging had collapsed
+        // names to age.
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"garbage\x00\ntree_mode=maybe\n"
+        );
         app4.toggle_tree_mode();
         assert!(app4.tree_mode);
         let _ = std::fs::remove_dir_all(&dir);

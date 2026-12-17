@@ -47,11 +47,11 @@ use std::time::{Duration, Instant};
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown_with_attachments, export_note_markdown, export_notebook_markdown,
-    link_summary, load_store, now_unix, orphan_notes, outgoing_links, parse_markdown,
-    related_notes, relative_date, rename_note, restore_revision_rewriting_links,
-    rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
-    Store, View,
+    export_all_markdown_with_attachments, export_note_markdown,
+    export_notebook_markdown_with_attachments, link_summary, load_store, now_unix, orphan_notes,
+    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
+    restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
+    Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -1320,14 +1320,35 @@ impl App {
                 match target.and_then(|id| self.store.notebook(id).map(|nb| (id, nb.name.clone())))
                 {
                     Some((id, name)) => {
+                        let base = self
+                            .store_path
+                            .as_ref()
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                            .unwrap_or_else(|| PathBuf::from("."));
                         let dir =
                             self.unique_export_dir(&format!("crabby-notes-{}", slugify(&name)));
-                        match export_notebook_markdown(&self.store, id, &dir) {
-                            Ok(paths) => {
+                        // Attachment files copy alongside the
+                        // notebook's notes, as in export-all.
+                        match export_notebook_markdown_with_attachments(
+                            &self.store,
+                            id,
+                            &dir,
+                            Some(&base),
+                        ) {
+                            Ok(report) => {
                                 self.status = format!(
-                                    "Exported {} live {name} notes to {}",
-                                    paths.len(),
-                                    dir.display()
+                                    "Exported {} live {name} notes to {} ({} attachment files copied{})",
+                                    report.notes.len(),
+                                    dir.display(),
+                                    report.attachments_copied.len(),
+                                    if report.attachments_missing.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            ", {} missing on disk",
+                                            report.attachments_missing.len()
+                                        )
+                                    }
                                 )
                             }
                             Err(e) => self.status = format!("Export notebook failed: {e}"),

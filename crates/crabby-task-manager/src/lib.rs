@@ -1890,7 +1890,7 @@ pub fn age_collapsed_names(
             true
         } else {
             let count = prefs.collapsed_unseen.entry(name.clone()).or_insert(0);
-            *count += 1;
+            *count = count.saturating_add(1);
             if *count > MAX_COLLAPSED_UNSEEN_LAUNCHES {
                 pruned.push(name.clone());
                 false
