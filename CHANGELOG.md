@@ -140,20 +140,6 @@ version (currently 0.2.0, pre-release; packaging prep on
   focus ring, agent `health`/`export` (CSV inventory) and
   plan-only `plan_retention` verbs, `--locale`/`--export-csv`
   CLI, crate README. Destructive paths remain disabled.
-<<<<<<< HEAD
-=======
-
-### Device Manager whole vertical bundle (2026-12-17)
-- Bluetooth adapter enumeration and driver module-version
-  properties; problems-only filter (Ctrl+P, `--problems`);
-  CSV/text inventory export (Ctrl+E, `--export`);
-  en/fr/de/es chrome i18n (`--locale`, labels only);
-  preferences persistence (theme/locale/category/filter);
-  agent verbs health/categories/diagnose/export/
-  accessibility_tree. Enable/disable/uninstall privilege
-  limits unchanged and honest (sysfs errors surfaced).
->>>>>>> origin/main
-
 ### Device Manager whole vertical bundle (2026-12-17)
 - Bluetooth adapter enumeration and driver module-version
   properties; problems-only filter (Ctrl+P, `--problems`);
