@@ -497,3 +497,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Screen-reader pass over accessibility_tree model
       (Orca/UIA/VoiceOver); i18n beyond chrome labels
 - [ ] Enable/disable/uninstall on real Windows/macOS hardware
+- [ ] Notifications bundle: concurrent posters to shared
+      store (locking), GUI reload under --serve-dbus + --post
+      load, D-Bus Notify from real apps (notify-send, Firefox),
+      Windows toast/macOS UNUserNotificationCenter transport,
+      AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
+      screenshot trio visual QA

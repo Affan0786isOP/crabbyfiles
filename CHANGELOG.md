@@ -7,6 +7,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notifications bundle (2026-12-17)
+- **Notifications**: posting API for suite apps (`Poster`,
+  `post_to_store`, CLI `--post` with 60s coalescing), GUI /
+  `--serve-dbus` / `--post` merged onto one shared store,
+  agent `post`/`health` verbs, `--summary`/`--dump-a11y`,
+  En/Fr/De/Es chrome i18n, locale-fr screenshot trio.
+
+
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
   (Content-Disposition/filename*, `download` attribute,

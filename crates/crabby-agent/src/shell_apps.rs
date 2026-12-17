@@ -786,6 +786,7 @@ impl NotificationsApp {
                 can_invoke_actions: true,
                 can_manage_focus: true,
                 can_manage_permissions: true,
+                can_post: true,
                 require_confirmation: true,
             },
         ))
@@ -822,7 +823,18 @@ impl SemanticApp for NotificationsApp {
             .iter()
             .map(|a| {
                 let (mutates, input) = match a.name {
-                    "list" | "summary" | "history" => (false, schema(&[])),
+                    "list" | "summary" | "history" | "health" => (false, schema(&[])),
+                    "post" => (
+                        true,
+                        schema(&[
+                            ("app_id", "string", true),
+                            ("app_name", "string", false),
+                            ("title", "string", true),
+                            ("body", "string", false),
+                            ("urgency", "string", false),
+                            ("group", "string", false),
+                        ]),
+                    ),
                     "dismiss" => (true, schema(&[("id", "integer", true)])),
                     "snooze" => (
                         true,
@@ -906,6 +918,45 @@ impl SemanticApp for NotificationsApp {
                     ("history", Json::Num(s.history as f64)),
                     ("focus", Json::s(s.focus.label())),
                 ]))
+            }
+            "health" => {
+                let line = self.api.health(now).map_err(err)?;
+                read(Json::obj(vec![("health", Json::s(line))]))
+            }
+            "post" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let mut new = crabby_notifications::model::NewNotification::new(
+                    &app_id,
+                    opt_str(args, "app_name").unwrap_or(&app_id),
+                    arg_str(args, "title")?,
+                    opt_str(args, "body").unwrap_or(""),
+                );
+                if let Some(u) = opt_str(args, "urgency") {
+                    new.urgency =
+                        crabby_notifications::model::Urgency::parse(u).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!("unknown urgency {u:?} (low|normal|critical)"),
+                            }
+                        })?;
+                }
+                if let Some(g) = opt_str(args, "group") {
+                    new = new.group(g);
+                }
+                let outcome = self.api.post(new, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        (
+                            "id",
+                            outcome
+                                .id
+                                .map(|v| Json::Num(v as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("delivery", Json::s(outcome.delivery.label())),
+                        ("replaced", Json::Bool(outcome.replaced)),
+                    ]),
+                    "dismiss the posted id to undo",
+                )
             }
             "history" => {
                 let n = self.api.history(now).map_err(err)?.len();
