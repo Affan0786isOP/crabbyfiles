@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fixed (Clock Cairo DST docs/tests, issue #13)
+- **Clock**: README no longer claims Cairo's Friday-based
+  DST is unencoded (the Egypt rule was already in
+  `dst.rs`); Egypt added to the documented DST families,
+  current-rules/not-a-tzdb limit kept. New tests pin the
+  2023 first year, 2024 October-31 overflow end,
+  second-precision 2026 boundaries, Cairo local-time
+  gap/repeat resolution, and next-transition instants.
+  No UI change.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries

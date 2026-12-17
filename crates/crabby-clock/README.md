@@ -57,10 +57,11 @@ source was used.
 ## Honest limits
 
 - DST is a current-rules engine (US/EU/Australia/New
-  Zealand families), not a full timezone database:
-  historical rule changes are not modelled, and Cairo's
-  Friday-based DST is not encoded, so it may be an hour off
-  in its DST season. The world clock labels this.
+  Zealand/Egypt families, including Cairo's Friday-based
+  rule), not a full timezone database: historical rule
+  changes are not modelled, so times before a rule change
+  (e.g. Egypt before DST returned in 2023) may differ from
+  a full tz database. The world clock labels this.
 - Alarms ring only while Crabby Clock is running; there is
   no system alarm service wired up yet.
 - The agent API is a library facade with permissions,
