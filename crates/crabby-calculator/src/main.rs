@@ -2976,6 +2976,71 @@ network service); the AT-SPI semantics tree is published on
 Unix but not yet verified with a real screen reader.
 ";
 
+/// Headless screenshot state selection (`CRABBY_CALCULATOR_RENDER_STATE`).
+/// Each named state drives the real app model (tab, expression,
+/// unit selection, programmer value) so the render shows a
+/// genuinely reachable surface; unknown names are inert.
+/// Returns true when the state was recognised. The a11y-focus
+/// keyboard traversal itself happens in the render branch,
+/// after a warm draw registers the controls.
+fn apply_render_state(app: &mut App, state: &str) -> bool {
+    match state {
+        "a11y-focus" => {
+            app.tab = 1;
+            app.status =
+                "Keyboard focus on the keypad. Tab moves, arrows move in groups, Enter activates."
+                    .into();
+        }
+        "multi-arg" => {
+            app.tab = 1;
+            app.calc.set_expression("hypot(3,4)+min(9,4,7)");
+            app.status =
+                "Multi-argument keys: value becomes first argument, comma separates the rest."
+                    .into();
+        }
+        "tangent" => {
+            // Tangential touch: (x-1.373)^2+1 kisses y=1 without
+            // crossing; the intersection marker/list must show it
+            // even though no grid point lands on x=1.373.
+            app.tab = 4;
+            app.graph.functions =
+                vec![GraphFunction::new("(x-1.373)^2+1"), GraphFunction::new("1")];
+            app.graph.selected = 0;
+            app.graph.range = 5.0;
+            app.graph_cache = None;
+            app.status =
+                "Tangential touch: curves that kiss without crossing are listed as intersections."
+                    .into();
+        }
+        "standard" => {
+            app.tab = 0;
+            app.calc.set_expression("128*62-144");
+            app.status = "Standard mode: basic keypad with history tape and memory.".into();
+        }
+        "units" => {
+            app.tab = 2;
+            app.unit_cat = 0; // Length
+            app.unit_from = 7; // Mile
+            app.unit_to = 3; // Kilometre
+            app.unit_value = "26.2".into();
+            app.status =
+                "Units: 26.2 miles in kilometres. No currency conversion (needs live rates)."
+                    .into();
+        }
+        "programmer" => {
+            app.tab = 3;
+            app.prog_value = 0xC0FF_EE42;
+            app.prog_base = Base::Hex;
+            app.prog_word = WordSize::Bits32;
+            app.prog_pending = None;
+            app.prog_entry.clear();
+            app.status = "Programmer mode: hex value with clickable bit grid.".into();
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -3015,30 +3080,8 @@ fn main() {
     }
     let text = Text::load();
 
-    if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("a11y-focus") {
-        app.tab = 1;
-        app.status =
-            "Keyboard focus on the keypad. Tab moves, arrows move in groups, Enter activates."
-                .into();
-    }
-    if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("tangent") {
-        // Tangential touch: (x-1.373)^2+1 kisses y=1 without
-        // crossing; the intersection marker/list must show it
-        // even though no grid point lands on x=1.373.
-        app.tab = 4;
-        app.graph.functions = vec![GraphFunction::new("(x-1.373)^2+1"), GraphFunction::new("1")];
-        app.graph.selected = 0;
-        app.graph.range = 5.0;
-        app.graph_cache = None;
-        app.status =
-            "Tangential touch: curves that kiss without crossing are listed as intersections."
-                .into();
-    }
-    if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("multi-arg") {
-        app.tab = 1;
-        app.calc.set_expression("hypot(3,4)+min(9,4,7)");
-        app.status =
-            "Multi-argument keys: value becomes first argument, comma separates the rest.".into();
+    if let Ok(state) = std::env::var("CRABBY_CALCULATOR_RENDER_STATE") {
+        apply_render_state(&mut app, &state);
     }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
@@ -3680,5 +3723,59 @@ mod gui_wiring_tests {
             .find(|(_, id, _)| *id == "expression")
             .expect("expression field registered");
         assert!(expr.2.label.contains("angle mode"), "{}", expr.2.label);
+    }
+
+    #[test]
+    fn render_states_drive_standard_units_programmer_and_unknown_is_inert() {
+        // Standard: basic keypad tab with a live expression.
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_render_state(&mut app, "standard"));
+        assert_eq!(app.tab, 0);
+        assert_eq!(app.calc.expression(), "128*62-144");
+        assert_eq!(app.calc.display(), "7,792");
+        assert!(app.status.contains("Standard mode"));
+
+        // Units: marathon distance, miles to kilometres.
+        assert!(apply_render_state(&mut app, "units"));
+        assert_eq!(app.tab, 2);
+        assert_eq!(CATEGORIES[app.unit_cat].name, "Length");
+        assert_eq!(CATEGORIES[app.unit_cat].units[app.unit_from].symbol, "mi");
+        assert_eq!(CATEGORIES[app.unit_cat].units[app.unit_to].symbol, "km");
+        let km = convert(
+            &CATEGORIES[app.unit_cat],
+            app.unit_value.parse().unwrap(),
+            app.unit_from,
+            app.unit_to,
+        )
+        .unwrap();
+        assert!((km - 42.164_812_8).abs() < 1e-6, "{km}");
+
+        // Programmer: hex value, 32-bit word, no pending op.
+        assert!(apply_render_state(&mut app, "programmer"));
+        assert_eq!(app.tab, 3);
+        assert_eq!(app.prog_value, 0xC0FF_EE42);
+        assert_eq!(app.prog_base, Base::Hex);
+        assert_eq!(app.prog_word, WordSize::Bits32);
+        assert!(app.prog_pending.is_none());
+        assert!(app.prog_entry.is_empty());
+
+        // Pre-existing states still select as before.
+        assert!(apply_render_state(&mut app, "multi-arg"));
+        assert_eq!(app.tab, 1);
+        assert_eq!(app.calc.expression(), "hypot(3,4)+min(9,4,7)");
+        assert!(apply_render_state(&mut app, "a11y-focus"));
+        assert_eq!(app.tab, 1);
+        assert!(app.status.contains("Keyboard focus"));
+
+        // Unknown names change nothing.
+        let (tab, status, expr) = (
+            app.tab,
+            app.status.clone(),
+            app.calc.expression().to_string(),
+        );
+        assert!(!apply_render_state(&mut app, "no-such-state"));
+        assert_eq!(app.tab, tab);
+        assert_eq!(app.status, status);
+        assert_eq!(app.calc.expression(), expr);
     }
 }

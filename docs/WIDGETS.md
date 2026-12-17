@@ -168,7 +168,11 @@ convention). Glass is chrome-only: cards use glass panels,
 dialogs and the status bar stay opaque. `--render` writes a
 1280x880 PNG headlessly (demo board: frozen clock, seeded
 notes, live system readout); `--view add|configure|confirm`
-and `--edit` render those states for screenshot QA.
+and `--edit` render those states for screenshot QA, and
+`CRABBY_WIDGETS_RENDER_STATE=empty|calendar-next-month|configure-notes`
+(with `--render`) drives the demo board into the empty-board,
+calendar-next-month and Configure Notes screenshot states
+through the tested `apply_render_state` dispatch.
 
 ## Integration
 
