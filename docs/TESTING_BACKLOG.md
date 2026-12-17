@@ -63,6 +63,15 @@ app, the testing still owed before the app can be called done.
       companion (BLE/QR/PIN accept, encrypted transfer, resume)
 - [ ] macOS: Finder/FSEvents/Retina/IME/Gatekeeper on a real Mac
 - [ ] Linux Wayland compositor run (X11/Xvfb evidence only)
+- [ ] Leap-1 finalization (chief/explorer-leap1): manifest
+      owner decisions (package-id rename, accent vs icon bg,
+      long listing copy, default-handler claims, signing)
+- [ ] Leap-1: icon size generation (ico/icns/png) from
+      assets/icons/suite/crabby-files.svg via manifest pipeline
+- [ ] Leap-1: depth Settings section labels in partial
+      languages (hi/pt/zh/ko/it fall back to English)
+- [ ] Leap-1: screen-reader pass over Settings depth sections
+      with localized labels (VM tree evidence only)
 
 ### Browser (chief)
 

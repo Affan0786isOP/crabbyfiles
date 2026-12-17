@@ -21,7 +21,7 @@ binary_name = "crabby-files"
 [associations]
 status = "proposed-owner-confirm"  # not yet registered with any OS
 extensions = []
-mime_types = ["inode/directory"]
+mime_types = ["inode/directory", "x-scheme-handler/file"]
 default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
@@ -31,7 +31,7 @@ status = "released-prerelease-unsigned"
 [listing]
 short_description = "A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry."
 long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
-keywords = ["file manager", "file explorer", "rust"]
+keywords = ["file manager", "file explorer", "rust", "tabs", "nearby sharing", "no telemetry"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
 page_url = "https://crabbyfiles.com/apps/files"
@@ -49,7 +49,7 @@ update_channel = "files-stable"
 tag_prefix = "files-v"
 
 [limits]
-honest_limits = ["Unsigned pre-releases; Windows SmartScreen will warn until a signing route is approved.", "Real-Windows/Mac/LAN verification still owed on owner hardware (see docs/TESTING_BACKLOG.md).", "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core)."]
+honest_limits = ["Unsigned pre-releases; Windows SmartScreen will warn until a signing route is approved.", "Real-Windows/Mac/LAN verification still owed on owner hardware (see docs/TESTING_BACKLOG.md).", "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core).", "FTP/SMB are mock-tested only; no real-server interop proof yet.", "Five of twelve UI languages are partial catalogs with English fallback in deeper dialogs.", "Not registered as the OS default file manager; associations are proposed, owner-confirm."]
 
 [owner]
-todo = ["Confirm package-id rename crabbyfiles -> crabby-files (breaks existing winget/Store identity if already registered).", "Confirm accent color (proposal)."]
+todo = ["Confirm package-id rename crabbyfiles -> crabby-files (breaks existing winget/Store identity if already registered).", "Confirm accent color (proposal); icon master background #e8a33d does not yet match accent #E4572E.", "Write the tier-1 long listing description (long_description_status is owner-fill-in).", "Decide default file-manager handler claims per platform (default_for is empty).", "Approve signing route before any store listing submission."]
