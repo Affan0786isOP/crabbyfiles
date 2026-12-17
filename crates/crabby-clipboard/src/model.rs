@@ -99,13 +99,27 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Effective sensitivity: the stored flag OR re-detection
+    /// from the text. Fields are public, so a hand-built or
+    /// hand-edited entry can carry a cleared flag; nothing in
+    /// the model may trust the flag alone.
+    pub fn is_sensitive(&self) -> bool {
+        self.sensitive || looks_sensitive(&self.text)
+    }
+
     /// One-line preview; sensitive entries are masked.
     pub fn preview(&self) -> String {
-        if self.sensitive {
+        if self.is_sensitive() {
             return masked_preview(&self.text);
         }
         let first = self.text.lines().next().unwrap_or("").trim();
-        let mut out: String = first.chars().take(90).collect();
+        // Control characters (ESC above all) must not ride a
+        // preview into a label or accessibility name.
+        let mut out: String = first
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(90)
+            .collect();
         if first.chars().count() > 90 || self.text.contains('\n') {
             out.push('…');
         }
@@ -123,7 +137,7 @@ impl Entry {
     /// only that they are masked: facts must never leak the
     /// secret they describe.
     pub fn detail_facts(&self) -> Vec<(&'static str, String)> {
-        if self.sensitive {
+        if self.is_sensitive() {
             return vec![
                 ("Visibility", "Masked; reveal to inspect".into()),
                 ("Storage", "Never written to disk".into()),
@@ -385,7 +399,9 @@ pub fn looks_sensitive(text: &str) -> bool {
         "npm_",
         "pypi-",
     ] {
-        if let Some(pos) = t.find(prefix) {
+        // Every occurrence: a short first mention must not
+        // shield a real token later in the same text.
+        for (pos, _) in t.match_indices(prefix) {
             let rest = &t[pos + prefix.len()..];
             let token_chars = rest
                 .chars()
@@ -410,15 +426,39 @@ pub fn looks_sensitive(text: &str) -> bool {
     }
     // Authorization headers and bearer/basic credentials.
     let lower_early = t.to_ascii_lowercase();
-    if (lower_early.contains("bearer ") || lower_early.contains("basic ")) && t.len() > 24 {
-        return true;
+    // Require an actual credential token after the scheme:
+    // prose like "the bearer of this note" is not a secret.
+    for scheme in ["bearer ", "basic "] {
+        for (pos, _) in lower_early.match_indices(scheme) {
+            let token_chars = t[pos + scheme.len()..]
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=')
+                })
+                .count();
+            let token = &t[pos + scheme.len()..pos + scheme.len() + token_chars];
+            if token_chars >= 8
+                && token.bytes().any(|b| {
+                    b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                })
+            {
+                return true;
+            }
+        }
     }
     // URLs and connection strings with an embedded password:
     // scheme://user:password@host (the password is the secret,
     // even when the rest looks like an ordinary link). A bare
     // user@host (no colon in the userinfo) is not masked.
-    if let Some((_, rest)) = t.split_once("://") {
-        if let Some((userinfo, _host)) = rest.split_once('@') {
+    for (pos, _) in t.match_indices("://") {
+        let rest = &t[pos + 3..];
+        // Authority only: an '@' in the path/query and a port
+        // colon are not userinfo (example.com:8080/@user).
+        let authority = rest
+            .split(['/', '?', '#', ' ', '\t', '\n', '"', '\''])
+            .next()
+            .unwrap_or(rest);
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
             if let Some((user, password)) = userinfo.split_once(':') {
                 if !user.is_empty() && password.len() >= 3 {
                     return true;
@@ -426,18 +466,20 @@ pub fn looks_sensitive(text: &str) -> bool {
             }
         }
     }
-    // Cloud / connection-string key assignments.
+    // Cloud / connection-string key assignments. A bare
+    // mention of the name (docs, code identifiers) is not a
+    // secret; an assignment of a value is.
     for name in [
-        "accountkey=",
-        "sharedaccesskey=",
-        "sharedaccesssignature=",
+        "accountkey",
+        "sharedaccesskey",
+        "sharedaccesssignature",
         "client_secret",
         "private_key",
         "aws_secret_access_key",
         "refresh_token",
         "access_token",
     ] {
-        if lower_early.contains(name) {
+        if has_secret_assignment(&lower_early, name) {
             return true;
         }
     }
@@ -466,35 +508,54 @@ pub fn looks_sensitive(text: &str) -> bool {
     {
         return true;
     }
-    // US SSN shape 123-45-6789 (never a valid area/group/serial
-    // of all zeroes; those are placeholders in docs).
+    // US SSN shape 123-45-6789 anywhere in the text (never a
+    // valid area/group/serial of all zeroes or area 666;
+    // those are placeholders in docs). Digit boundaries are
+    // required so longer numbers/dates do not match inside.
     {
         let b = t.as_bytes();
-        if b.len() == 11
-            && b[3] == b'-'
-            && b[6] == b'-'
-            && b.iter()
-                .enumerate()
-                .all(|(i, c)| i == 3 || i == 6 || c.is_ascii_digit())
-            && &t[0..3] != "000"
-            && &t[4..6] != "00"
-            && &t[7..11] != "0000"
-            && &t[0..3] != "666"
+        if b.len() >= 11 {
+            for i in 0..=b.len() - 11 {
+                let w = &b[i..i + 11];
+                let boundary = (i == 0 || !b[i - 1].is_ascii_digit())
+                    && (i + 11 == b.len() || !b[i + 11].is_ascii_digit());
+                if boundary
+                    && w[3] == b'-'
+                    && w[6] == b'-'
+                    && w.iter()
+                        .enumerate()
+                        .all(|(j, c)| j == 3 || j == 6 || c.is_ascii_digit())
+                    && &t[i..i + 3] != "000"
+                    && &t[i + 4..i + 6] != "00"
+                    && &t[i + 7..i + 11] != "0000"
+                    && &t[i..i + 3] != "666"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // JWT anywhere in the text: three base64url segments,
+    // header starts with eyJ, each segment non-trivial.
+    for (pos, _) in t.match_indices("eyJ") {
+        let token: String = t[pos..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        let segments: Vec<&str> = token.split('.').collect();
+        if segments.len() == 3
+            && segments[0].len() >= 8
+            && segments[1].len() >= 8
+            && segments[2].len() >= 8
         {
             return true;
         }
     }
-    // JWT: three base64url segments, header starts with eyJ.
-    if t.starts_with("eyJ") && t.matches('.').count() == 2 && !t.contains(char::is_whitespace) {
-        return true;
-    }
-    // Credit-card-like: 13-19 digits (spaces/dashes allowed), Luhn-valid.
-    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-    if (13..=19).contains(&digits.len())
-        && t.chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-'))
-        && luhn_valid(&digits)
-    {
+    // Credit-card-like anywhere: a run of digit groups
+    // (spaces/dashes between groups) totalling 13-19 digits
+    // and Luhn-valid. Group boundaries keep dates and phone
+    // numbers from combining into a false card.
+    if contains_card_number(t) {
         return true;
     }
     // Long single token with mixed character classes: likely a
@@ -510,12 +571,104 @@ pub fn looks_sensitive(text: &str) -> bool {
             return true;
         }
     }
-    // key = value shapes with secret-ish names.
-    let lower = t.to_ascii_lowercase();
+    // key = value shapes with secret-ish names. The name
+    // must be a whole word followed by an assignment, so
+    // "secretary: ..." and "tokenizer = ..." stay visible
+    // while "password: hunter2" in a long log still masks.
     for name in ["password", "passwd", "api_key", "apikey", "secret", "token"] {
-        if lower.contains(name) && (t.contains('=') || t.contains(':')) && t.len() < 300 {
+        if has_secret_assignment(&lower_early, name) {
             return true;
         }
+    }
+    false
+}
+
+/// True when `name` appears in lowercased `lower` as a whole
+/// word (not glued to other identifier characters) followed
+/// by an optional quote and `=`/`:` plus a non-empty value.
+fn has_secret_assignment(lower: &str, name: &str) -> bool {
+    for (pos, _) in lower.match_indices(name) {
+        let before_ok =
+            pos == 0 || !matches!(lower.as_bytes()[pos - 1], b'a'..=b'z' | b'0'..=b'9' | b'_');
+        if !before_ok {
+            continue;
+        }
+        let rest = lower[pos + name.len()..].trim_start_matches(['"', '\'']);
+        let rest = rest.trim_start();
+        let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
+            continue;
+        };
+        // A value must follow (not just punctuation/closing
+        // quotes); placeholders like "password: <redacted>"
+        // still count, masking is the safe direction.
+        let value = value.trim().trim_start_matches(['"', '\'']);
+        if value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '<' | '*' | '_' | '-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Luhn-valid 13-19 digit card number as digit groups
+/// separated by single spaces or dashes, anywhere in `t`.
+fn contains_card_number(t: &str) -> bool {
+    // Collect (digit-group) runs: groups of digits joined by
+    // one space or dash, not glued to other digits/letters.
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        // Maximal group sequence starting here.
+        let mut groups: Vec<(usize, usize)> = Vec::new(); // byte ranges
+        let mut j = i;
+        loop {
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            groups.push((start, j));
+            // One separator then another digit group?
+            if j + 1 < bytes.len()
+                && matches!(bytes[j], b' ' | b'-')
+                && bytes[j + 1].is_ascii_digit()
+            {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        // Any window of consecutive groups totalling 13-19
+        // digits, Luhn-valid, with group shapes a card uses
+        // (no group longer than 8, at most 5 groups).
+        for a in 0..groups.len() {
+            let mut digits = String::new();
+            for b in a..groups.len().min(a + 5) {
+                let (gs, ge) = groups[b];
+                if ge - gs > 8 {
+                    break;
+                }
+                digits.push_str(&t[gs..ge]);
+                if digits.len() > 19 {
+                    break;
+                }
+                if digits.len() >= 13 && luhn_valid(&digits) {
+                    // A single unseparated group must not be
+                    // part of a longer alphanumeric token.
+                    let end = groups[b].1;
+                    if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                        return true;
+                    }
+                }
+            }
+        }
+        i = groups.last().map(|g| g.1).unwrap_or(i + 1);
     }
     false
 }
@@ -619,12 +772,26 @@ impl History {
             let mut entry = self.entries.remove(pos);
             entry.created_unix = now_unix;
             entry.source = source;
+            // A hand-built copy may carry a cleared flag or a
+            // wrong kind; re-copying must not resurrect it
+            // unmasked.
+            entry.sensitive = entry.sensitive || looks_sensitive(&entry.text);
+            entry.kind = classify(&entry.text);
             let id = entry.id;
             self.entries.insert(0, entry);
             return AddOutcome::Deduped(id);
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        // Allocate an unused id, never 0 or u64::MAX (the
+        // saturating insert path can leave next_id at MAX;
+        // issuing it would overflow on the next add).
+        let mut id = self.next_id.max(1);
+        while id != u64::MAX && self.entries.iter().any(|e| e.id == id) {
+            id += 1;
+        }
+        if id == u64::MAX {
+            return AddOutcome::Rejected("clipboard id space exhausted".into());
+        }
+        self.next_id = id + 1;
         self.entries.insert(
             0,
             Entry {
@@ -653,6 +820,7 @@ impl History {
         // Never trust a stored flag: re-detect so a hand-edited
         // or legacy store cannot smuggle a secret in unmasked.
         entry.sensitive = entry.sensitive || looks_sensitive(&entry.text);
+        entry.kind = classify(&entry.text);
         if entry.id == 0
             || entry.text.trim().is_empty()
             || entry.text.len() > MAX_ENTRY_BYTES
@@ -685,6 +853,7 @@ impl History {
             .filter(|e| e.id != 0 && !e.text.trim().is_empty() && e.text.len() <= MAX_ENTRY_BYTES)
             .map(|mut e| {
                 e.sensitive = e.sensitive || looks_sensitive(&e.text);
+                e.kind = classify(&e.text);
                 e
             })
             .collect();
@@ -787,7 +956,13 @@ impl History {
     pub fn toggle_pin(&mut self, id: u64) -> Option<bool> {
         let entry = self.entries.iter_mut().find(|e| e.id == id)?;
         entry.pinned = !entry.pinned;
-        Some(entry.pinned)
+        let pinned = entry.pinned;
+        if !pinned {
+            // Unpinning can put history over cap; restore the
+            // invariant now instead of at the next add.
+            self.enforce_cap();
+        }
+        Some(pinned)
     }
 
     pub fn delete(&mut self, id: u64) -> bool {
@@ -814,16 +989,12 @@ impl History {
     /// how many were removed.
     pub fn clear_sensitive(&mut self) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|e| !e.sensitive && !looks_sensitive(&e.text));
+        self.entries.retain(|e| !e.is_sensitive());
         before - self.entries.len()
     }
 
     pub fn sensitive_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.sensitive || looks_sensitive(&e.text))
-            .count()
+        self.entries.iter().filter(|e| e.is_sensitive()).count()
     }
 
     pub fn record_copy(&mut self, id: u64) {
@@ -833,31 +1004,29 @@ impl History {
     }
 
     /// Search: whitespace-separated terms, AND semantics,
-    /// case-insensitive substring over text and kind label.
-    /// `#pin` filters pinned; `kind:url` filters by kind.
-    /// Sensitive text is not searched (only its kind label),
-    /// so a query cannot probe secret contents.
+    /// Unicode case-insensitive substring over text and kind
+    /// label, plus `"quoted phrases"`, `-exclude` terms,
+    /// `#pin`, `kind:url` (also `kind:color`) and
+    /// `source:manual` filters — the same grammar as
+    /// `search_ranked`, minus fuzzy matching. Sensitive text
+    /// is not searched (only its kind label), so a query
+    /// cannot probe secret contents.
     pub fn search(&self, query: &str) -> Vec<&Entry> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
+        let (phrases, terms) = parse_query(query);
         self.entries
             .iter()
             .filter(|entry| {
-                terms.iter().all(|term| {
-                    if term == "#pin" || term == "pinned" {
-                        return entry.pinned;
-                    }
-                    if let Some(kind) = term.strip_prefix("kind:") {
-                        return entry.kind.label().eq_ignore_ascii_case(kind);
-                    }
-                    if entry.sensitive {
-                        return entry.kind.label().to_ascii_lowercase().contains(term);
-                    }
-                    entry.text.to_ascii_lowercase().contains(term)
-                        || entry.kind.label().to_ascii_lowercase().contains(term)
-                })
+                let lower = if entry.is_sensitive() {
+                    String::new()
+                } else {
+                    entry.text.to_lowercase()
+                };
+                terms
+                    .iter()
+                    .all(|term| term_score(entry, &lower, term, false).is_some())
+                    && phrases
+                        .iter()
+                        .all(|phrase| !entry.is_sensitive() && lower.contains(phrase.as_str()))
             })
             .collect()
     }
@@ -918,13 +1087,16 @@ impl History {
             if e.pinned && !policy.expire_pinned {
                 return true;
             }
-            let limit = if e.sensitive {
+            let limit = if e.is_sensitive() {
                 policy.sensitive_max_age_secs
             } else {
                 policy.max_age_secs
             };
             match limit {
-                Some(max_age) => now_unix.saturating_sub(e.created_unix) <= max_age,
+                // Saturating: corrupt i64-extreme timestamps
+                // must not overflow; a negative limit behaves
+                // as zero rather than expiring the future.
+                Some(max_age) => now_unix.saturating_sub(e.created_unix) <= max_age.max(0),
                 None => true,
             }
         });
@@ -935,7 +1107,10 @@ impl History {
     pub fn set_pin(&mut self, id: u64, pinned: bool) -> Option<bool> {
         let entry = self.entries.iter_mut().find(|e| e.id == id)?;
         entry.pinned = pinned;
-        Some(entry.pinned)
+        if !pinned {
+            self.enforce_cap();
+        }
+        Some(pinned)
     }
 
     /// Entries with pinned first, each group newest-first
@@ -962,8 +1137,11 @@ impl History {
         HistoryStats {
             total: self.entries.len(),
             pinned: self.pinned_count(),
-            sensitive: self.entries.iter().filter(|e| e.sensitive).count(),
-            total_bytes: self.entries.iter().map(|e| e.text.len()).sum(),
+            sensitive: self.sensitive_count(),
+            total_bytes: self
+                .entries
+                .iter()
+                .fold(0usize, |acc, e| acc.saturating_add(e.text.len())),
             unpinned_bytes: self.unpinned_bytes(),
             byte_budget: self.byte_budget.max(MAX_ENTRY_BYTES),
             total_copies: self
@@ -974,36 +1152,43 @@ impl History {
     }
 
     /// Merge another history into this one (import/sync):
-    /// duplicates by exact text keep the newer copy's pin and
-    /// copy count, new entries are added with fresh ids, cap
-    /// is enforced. Sensitive entries from the other history
-    /// are skipped, never imported. Returns (added, skipped).
+    /// duplicates by exact text keep the existing copy (its
+    /// timestamp/source are not overwritten by the import)
+    /// and absorb the imported pin and larger copy count;
+    /// new entries are added with fresh ids, cap enforced.
+    /// Sensitive entries from the other history — by flag or
+    /// by re-detection — are skipped, never imported.
+    /// Returns (added, skipped).
     pub fn merge(&mut self, other: &History) -> (usize, usize) {
         let (mut added, mut skipped) = (0, 0);
         // Oldest first so add() leaves newest at the front.
         for entry in other.entries.iter().rev() {
-            if entry.sensitive {
+            if entry.is_sensitive() {
+                skipped += 1;
+                continue;
+            }
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.text == entry.text) {
+                existing.pinned |= entry.pinned;
+                existing.copy_count = existing.copy_count.max(entry.copy_count);
                 skipped += 1;
                 continue;
             }
             match self.add(&entry.text, entry.source, entry.created_unix) {
                 AddOutcome::Added(id) => {
-                    if entry.pinned {
-                        self.set_pin(id, true);
+                    // The cap may have evicted the new entry
+                    // immediately (all-pinned history); only
+                    // count what actually landed.
+                    if self.get(id).is_none() {
+                        skipped += 1;
+                        continue;
                     }
                     if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                         e.copy_count = entry.copy_count;
+                        e.pinned = entry.pinned;
                     }
                     added += 1;
                 }
-                AddOutcome::Deduped(id) => {
-                    if entry.pinned {
-                        self.set_pin(id, true);
-                    }
-                    skipped += 1;
-                    let _ = id;
-                }
-                AddOutcome::Rejected(_) => skipped += 1,
+                AddOutcome::Deduped(_) | AddOutcome::Rejected(_) => skipped += 1,
             }
         }
         (added, skipped)
@@ -1021,10 +1206,15 @@ impl History {
         let (phrases, terms) = parse_query(query);
         let mut scored: Vec<(i64, &Entry)> = Vec::new();
         for entry in &self.entries {
+            let lower = if entry.is_sensitive() {
+                String::new()
+            } else {
+                entry.text.to_lowercase()
+            };
             let mut score: i64 = 0;
             let mut matched = true;
             for term in &terms {
-                match term_score(entry, term) {
+                match term_score(entry, &lower, term, true) {
                     Some(s) => score += s,
                     None => {
                         matched = false;
@@ -1034,7 +1224,7 @@ impl History {
             }
             if matched {
                 for phrase in &phrases {
-                    if entry.sensitive || !entry.text.to_ascii_lowercase().contains(phrase) {
+                    if entry.is_sensitive() || !lower.contains(phrase.as_str()) {
                         matched = false;
                         break;
                     }
@@ -1063,34 +1253,37 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<String>) {
         if c == '"' {
             let phrase: String = chars.by_ref().take_while(|c| *c != '"').collect();
             if !phrase.trim().is_empty() {
-                phrases.push(phrase.to_ascii_lowercase());
+                phrases.push(phrase.to_lowercase());
             }
         } else {
             rest.push(c);
         }
     }
-    let terms = rest
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
+    let terms = rest.split_whitespace().map(|t| t.to_lowercase()).collect();
     (phrases, terms)
 }
 
-/// Score one term against an entry; None = term does not match.
-fn term_score(entry: &Entry, term: &str) -> Option<i64> {
+/// Score one term against an entry; None = term does not
+/// match. `lower_text` is the entry text Unicode-lowercased
+/// once by the caller (empty for sensitive entries, whose
+/// text is never searched). `fuzzy` enables subsequence
+/// matching (ranked search only).
+fn term_score(entry: &Entry, lower_text: &str, term: &str, fuzzy: bool) -> Option<i64> {
     if let Some(excluded) = term.strip_prefix('-') {
         if excluded.is_empty() {
             return Some(0);
         }
-        return match term_score(entry, excluded) {
+        return match term_score(entry, lower_text, excluded, fuzzy) {
             Some(_) => None,
             None => Some(0),
         };
     }
-    if term == "#pin" || term == "pinned" {
+    if term == "#pin" || term == "#pinned" || term == "pinned" {
         return if entry.pinned { Some(5) } else { None };
     }
     if let Some(kind) = term.strip_prefix("kind:") {
+        // Accept the US spelling for the Colour kind.
+        let kind = if kind == "color" { "colour" } else { kind };
         return if entry.kind.label().eq_ignore_ascii_case(kind) {
             Some(5)
         } else {
@@ -1098,13 +1291,15 @@ fn term_score(entry: &Entry, term: &str) -> Option<i64> {
         };
     }
     if let Some(source) = term.strip_prefix("source:") {
-        return if entry.source.label().eq_ignore_ascii_case(source) {
+        return if entry.source.label().eq_ignore_ascii_case(source)
+            || entry.source.token() == source
+        {
             Some(5)
         } else {
             None
         };
     }
-    if entry.sensitive {
+    if entry.is_sensitive() {
         // Only the kind label is searchable, as in `search`.
         return if entry.kind.label().to_ascii_lowercase().contains(term) {
             Some(1)
@@ -1112,14 +1307,13 @@ fn term_score(entry: &Entry, term: &str) -> Option<i64> {
             None
         };
     }
-    let text = entry.text.to_ascii_lowercase();
-    if text.starts_with(term) {
+    if lower_text.starts_with(term) {
         Some(40)
-    } else if text.contains(term) {
+    } else if lower_text.contains(term) {
         Some(30)
     } else if entry.kind.label().to_ascii_lowercase().contains(term) {
         Some(10)
-    } else if is_subsequence(term, &text) {
+    } else if fuzzy && term.chars().count() >= 3 && is_subsequence(term, lower_text) {
         Some(5)
     } else {
         None
@@ -1136,7 +1330,7 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 
 /// `just now`, `5 min ago`, `3 h ago`, `2 d ago`, or a date.
 pub fn relative_time(now_unix: i64, then_unix: i64) -> String {
-    let delta = now_unix - then_unix;
+    let delta = now_unix.saturating_sub(then_unix);
     match delta {
         i64::MIN..=-1 => "in the future".into(),
         0..=44 => "just now".into(),
@@ -1581,5 +1775,151 @@ mod tests {
         // expires, future-dated (clock skew) is kept.
         assert_eq!(h.prune_expired(1_000_000, RetentionPolicy::default()), 1);
         assert_eq!(h.entries[0].text, "future");
+
+    #[test]
+    fn cleared_flag_secret_never_leaks_through_model() {
+        // Hand-built entry with the flag cleared (public
+        // fields): every model surface re-detects.
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        let mut h = History::new(50);
+        h.entries.push(Entry {
+            id: 7,
+            text: secret.clone(),
+            kind: EntryKind::Text,
+            pinned: false,
+            created_unix: 0,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: 0,
+        });
+        let e = &h.entries[0];
+        assert!(e.is_sensitive());
+        assert!(!e.preview().contains("ghp_"));
+        assert!(e.detail_facts().iter().all(|(_, v)| !v.contains("ghp_")));
+        assert!(h.search("ghp_1234").is_empty());
+        assert!(h.search_ranked("ghp1234").is_empty());
+        assert!(h.search(&format!("\"{secret}\"")).is_empty());
+        assert_eq!(h.stats().sensitive, 1);
+        assert_eq!(h.sensitive_count(), 1);
+        // Merge never imports it; prune uses the sensitive
+        // limit; re-adding dedupes and repairs the flag.
+        let mut target = History::new(50);
+        assert_eq!(target.merge(&h), (0, 1));
+        assert!(target.entries.is_empty());
+        assert_eq!(h.add(&secret, Source::Captured, 10), AddOutcome::Deduped(7));
+        assert!(h.entries[0].sensitive);
+        let policy = RetentionPolicy {
+            max_age_secs: None,
+            sensitive_max_age_secs: Some(5),
+            expire_pinned: false,
+        };
+        assert_eq!(h.prune_expired(100, policy), 1);
+    }
+
+    #[test]
+    fn sensitive_detection_embedded_and_false_positives() {
+        // A short first prefix mention does not shield a
+        // real token later in the text.
+        assert!(looks_sensitive(&format!(
+            "ghp_short and {}",
+            ["ghp", "_1234567890abcdef"].concat()
+        )));
+        // Bearer/basic prose is not a credential.
+        assert!(!looks_sensitive("the bearer of this note should call home"));
+        assert!(!looks_sensitive("basic training starts on Monday morning"));
+        assert!(looks_sensitive(
+            "Authorization: Bearer abcdefghij0123456789"
+        ));
+        // Port + '@' in path is not userinfo; a password URL
+        // after an ordinary URL still masks.
+        assert!(!looks_sensitive("ftp://ex.co:21/@u"));
+        assert!(looks_sensitive(
+            "see https://example.com/a then postgres://app:s3cretpw@db.example.com/prod"
+        ));
+        // Secret-ish names must be whole-word assignments.
+        assert!(!looks_sensitive("secretary: please book the room"));
+        assert!(!looks_sensitive("tokenizer = split on whitespace"));
+        assert!(!looks_sensitive("the client_secret field is documented"));
+        assert!(looks_sensitive("{\"client_secret\": \"abc123def456\"}"));
+        assert!(looks_sensitive(&format!(
+            "{} password: hunter2",
+            "log line ".repeat(50)
+        )));
+        // Embedded SSN / card / JWT; malformed JWT does not.
+        assert!(looks_sensitive("ssn 078-05-1120 on file"));
+        assert!(looks_sensitive("card 4111 1111 1111 1111 expires soon"));
+        assert!(!looks_sensitive("order 4111 1111 1111 1112 shipped"));
+        assert!(looks_sensitive(
+            "auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature ok"
+        ));
+        assert!(!looks_sensitive("eyJ.a.b"));
+    }
+
+    #[test]
+    fn search_grammar_unicode_and_filters() {
+        let mut h = History::new(50);
+        h.add("Caf\u{e9} \u{dc}ber release checklist", Source::Manual, 10);
+        h.add("#f06423", Source::Captured, 20);
+        h.add("release notes draft", Source::Captured, 30);
+        // Unicode case-insensitive, both directions.
+        assert_eq!(h.search("CAF\u{c9}").len(), 1);
+        assert_eq!(h.search("\u{fc}ber").len(), 1);
+        // Plain search shares the ranked grammar minus fuzzy.
+        assert_eq!(h.search("\"release checklist\"").len(), 1);
+        assert_eq!(h.search("release -checklist").len(), 1);
+        assert_eq!(h.search("source:manual").len(), 1);
+        assert_eq!(h.search("kind:color").len(), 1);
+        assert_eq!(h.search("kind:colour").len(), 1);
+        assert!(h.search("rlschk").is_empty());
+        assert!(!h.search_ranked("rlschk").is_empty());
+    }
+
+    #[test]
+    fn merge_unpin_cap_and_id_exhaustion() {
+        let mut h = History::new(50);
+        h.add("two", Source::Manual, 20);
+        let mut other = History::new(50);
+        other.add("two", Source::Captured, 25);
+        other.set_pin(other.entries[0].id, true);
+        other.entries[0].copy_count = 5;
+        assert_eq!(h.merge(&other), (0, 1));
+        // Existing copy keeps its timestamp/source, absorbs
+        // pin and the larger copy count.
+        assert_eq!(h.entries[0].created_unix, 20);
+        assert_eq!(h.entries[0].source, Source::Manual);
+        assert!(h.entries[0].pinned);
+        assert_eq!(h.entries[0].copy_count, 5);
+        // Unpinning restores the cap immediately.
+        let mut capped = History::new(2);
+        capped.add("a", Source::Manual, 1);
+        let a = capped.entries[0].id;
+        capped.set_pin(a, true);
+        capped.add("b", Source::Manual, 2);
+        capped.add("c", Source::Manual, 3);
+        capped.set_pin(a, false);
+        assert_eq!(capped.entries.len(), 2);
+        assert!(capped.get(a).is_none());
+        // Id exhaustion refuses instead of overflowing.
+        let mut full = History::new(50);
+        full.insert_entry(Entry {
+            id: u64::MAX,
+            text: "note".into(),
+            kind: EntryKind::Text,
+            pinned: false,
+            created_unix: 0,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: u32::MAX,
+        });
+        assert!(matches!(
+            full.add("other", Source::Manual, 1),
+            AddOutcome::Rejected(_)
+        ));
+        full.record_copy(u64::MAX);
+        assert_eq!(full.entries[0].copy_count, u32::MAX);
+        assert_eq!(full.stats().total_copies, u32::MAX);
+        // Extreme timestamps do not overflow prune/relative.
+        let _ = relative_time(i64::MAX, i64::MIN);
+        assert_eq!(relative_time(i64::MIN, i64::MAX), "in the future");
     }
 }
