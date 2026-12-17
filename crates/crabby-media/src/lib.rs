@@ -52,9 +52,11 @@
 //!   SBR extension payloads are parsed and envelope-decoded
 //!   ([`aac_sbr`]: header/grid/dtdf, band tables,
 //!   envelope/noise Huffman data, QMF analysis/synthesis,
-//!   patch map, limiter table, dequantization and envelope
-//!   gains) and flagged unapplied; HF whitening/smoothing/
-//!   noise application, decoder wiring and PS not
+//!   patch map, limiter table, dequantization, envelope
+//!   gains and HF generation with inverse filtering, gain
+//!   smoothing and noise/sinusoid addition, proven on
+//!   synthetic payloads) and flagged unapplied; decoder
+//!   wiring and PS not
 //!   implemented. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
@@ -136,10 +138,10 @@ pub use aac_sbr::{
     apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,
     dequantize_sbr_coupled_envelope, dequantize_sbr_coupled_noise, dequantize_sbr_envelope,
     dequantize_sbr_noise, derive_sbr_band_tables, derive_sbr_limiter_bands, derive_sbr_patches,
-    parse_sbr_extension_data, sbr_qmf_prototype, SbrBandTables, SbrChannelData, SbrChannelGrid,
-    SbrDecoded, SbrEnvelopeGains, SbrExtension, SbrFrameClass, SbrHeader, SbrPatch, SbrPrevChannel,
-    SbrQmfAnalysis, SbrQmfSample, SbrQmfSynthesis, EXT_SBR_DATA, EXT_SBR_DATA_CRC,
-    SBR_SAMPLE_RATES,
+    derive_sbr_time_grid, parse_sbr_extension_data, sbr_chirp_factor, sbr_qmf_prototype,
+    SbrBandTables, SbrChannelData, SbrChannelGrid, SbrDecoded, SbrEnvelopeGains, SbrExtension,
+    SbrFrameClass, SbrHeader, SbrHfFrame, SbrHfGenerator, SbrPatch, SbrPrevChannel, SbrQmfAnalysis,
+    SbrQmfSample, SbrQmfSynthesis, SbrTimeGrid, EXT_SBR_DATA, EXT_SBR_DATA_CRC, SBR_SAMPLE_RATES,
 };
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
