@@ -1,8 +1,8 @@
 //! Crabby Writer document model: blocks of paragraphs (styled
 //! runs) and tables, with undo/redo, find/replace and honest
 //! plain-text / Markdown-subset / own-format (`CRABDOC 1`) IO.
-//! Read-only OOXML/ODF import lives in `crate::import`
-//! (no OOXML/ODF writing; see crate `GAPS.md`).
+//! OOXML/ODF import lives in `crate::import`; `.docx`
+//! writing lives in `crate::export` (see crate `GAPS.md`).
 
 use crate::{esc, split_fields};
 
@@ -1016,7 +1016,7 @@ impl Document {
             }),
             Block::Para({
                 let mut p = Paragraph::styled(
-                    "Honest note: .docx and .odt files import read-only; files save in Crabby's own format plus plain text, Markdown and CSV.",
+                    "Honest note: .docx and .odt files import read-only; Export writes .docx, and saving uses Crabby's own format.",
                     ParaStyle::Quote,
                 );
                 p.space_after_pt = 4.0;

@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive LZMA encoder + 7z LZMA coder, 2026-12-16)
+- **Archive**: pure-Rust LZMA1 encoder in core (`encode_lzma` /
+  `encode_lzma_alone`, no new dependencies): range coder with the
+  decoder's probability model, greedy hash-chain match finder,
+  literal/new-match symbols only (no rep matches, no optimal
+  parsing), end-marker or known-size streams, any valid
+  lc/lp/pb and dictionary size. `SevenZipWriter` gains a
+  `SevenZipCoder` option (Copy/Deflate/Lzma); Archive-app and
+  Explorer 7z creation now LZMA-code the solid folder (Copy
+  fallback when that would not shrink it, honestly listed).
+  Ratios trail a full encoder: on a 158,890-byte text sample
+  core LZMA produced 3,618 bytes vs liblzma preset-6's 2,725
+  (`.lzma` container) and core deflate's 8,771.
+- **Evidence**: round-trip tests vs the in-tree decoder (empty,
+  small, repetitive, binary, noise, custom props, 4 KiB
+  dictionary window, every lc/lp/pb shape) and 7z writer
+  round-trips; on the build VM, Python's liblzma-backed `lzma`
+  module decoded core's `.lzma` output, its raw known-size
+  stream, and the packed stream extracted from a core-written
+  LZMA 7z archive. No 7-Zip/libarchive/py7zr reader exists on
+  the VM, so a third-party 7z reader opening the whole archive
+  is still unverified. No LZMA2 encoder. Remaining ranked gaps
+  in `docs/CORE_SUITE_GAPS.md`.
+
 ### Added / Fixed (Media MP4 subtitle cues, 2026-12-16)
 - **Media**: MP4/M4A embedded subtitle cue extraction from
   the sample tables (`stts`/`ctts`/`stsz`/`stz2`/`stsc`/

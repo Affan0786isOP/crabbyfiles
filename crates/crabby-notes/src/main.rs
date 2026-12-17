@@ -32,9 +32,10 @@ use std::time::{Duration, Instant};
 
 use crabby_notes::markdown::Block;
 use crabby_notes::{
-    demo_store, encode_png_argb, export_note_markdown, link_summary, load_store, now_unix,
-    parse_markdown, related_notes, relative_date, save_store, slugify, EditorBuffer, Id,
-    SearchIndex, Span, Store, View,
+    audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
+    export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
+    outgoing_links, parse_markdown, related_notes, relative_date, save_store, slugify,
+    EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -534,6 +535,14 @@ enum Focus {
     Notebook(Id),
 }
 
+/// Inspector panels over the editor (History / Links / Library).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Panel {
+    History,
+    Links,
+    Library,
+}
+
 struct Layout {
     title: Rect,
     sidebar: Rect,
@@ -621,6 +630,9 @@ struct App {
     checkbox_rects: Vec<(Rect, usize)>,
     new_notebook_rect: Option<Rect>,
     add_tag_rect: Option<Rect>,
+    panel: Option<Panel>,
+    /// (rect, action id) for panel buttons and panel tab chips.
+    panel_rects: Vec<(Rect, String)>,
 }
 
 impl App {
@@ -656,6 +668,8 @@ impl App {
             checkbox_rects: Vec::new(),
             new_notebook_rect: None,
             add_tag_rect: None,
+            panel: None,
+            panel_rects: Vec::new(),
         };
         app.sync_buffers();
         app
@@ -883,6 +897,106 @@ impl App {
         }
     }
 
+    /// Inspector-panel actions (also used by the GUI tests).
+    fn panel_action(&mut self, id: &str) {
+        let now = now_unix();
+        match id {
+            "panel:history" => self.panel = Some(Panel::History),
+            "panel:links" => self.panel = Some(Panel::Links),
+            "panel:library" => self.panel = Some(Panel::Library),
+            "panel:close" => self.panel = None,
+            "rev:snapshot" => {
+                if let Some(note_id) = self.selected {
+                    match self.store.snapshot_labeled(note_id, "Manual snapshot", now) {
+                        Some(_) => self.after_change("Snapshot saved to History."),
+                        None => self.status = "Nothing new to snapshot.".into(),
+                    }
+                    self.selected = Some(note_id);
+                }
+            }
+            "export-all" => {
+                let base = self
+                    .store_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                // Never silently overwrite an earlier export folder.
+                let mut dir = base.join("crabby-notes-export");
+                let mut n = 2;
+                while dir.exists() {
+                    dir = base.join(format!("crabby-notes-export-{n}"));
+                    n += 1;
+                }
+                match export_all_markdown(&self.store, &dir) {
+                    Ok(paths) => {
+                        self.status = format!("Exported {} notes to {}", paths.len(), dir.display())
+                    }
+                    Err(e) => self.status = format!("Export all failed: {e}"),
+                }
+            }
+            _ => {
+                if let Some(rest) = id.strip_prefix("rev-") {
+                    if let Some((action, n)) = rest.split_once(':') {
+                        if let (Ok(rev_id), Some(note_id)) = (n.parse::<Id>(), self.selected) {
+                            match action {
+                                "restore" => {
+                                    if self.store.restore_revision(note_id, rev_id, now) {
+                                        self.buf_note = None;
+                                        self.after_change(
+                                            "Revision restored (pre-restore state snapshotted).",
+                                        );
+                                        self.selected = Some(note_id);
+                                        self.buf_note = None;
+                                        self.sync_buffers();
+                                    }
+                                }
+                                "copy" => {
+                                    if let Some(new_id) = self
+                                        .store
+                                        .restore_revision_as_new_note(note_id, rev_id, now)
+                                    {
+                                        self.view = View::All;
+                                        self.query.clear();
+                                        self.after_change("Revision restored as a new note.");
+                                        self.selected = Some(new_id);
+                                        self.buf_note = None;
+                                        self.sync_buffers();
+                                    }
+                                }
+                                "pin" => {
+                                    let pinned = self
+                                        .store
+                                        .revision(rev_id)
+                                        .map(|r| r.pinned)
+                                        .unwrap_or(false);
+                                    if self.store.set_revision_pinned(rev_id, !pinned) {
+                                        self.after_change(if pinned {
+                                            "Revision unpinned."
+                                        } else {
+                                            "Revision pinned (exempt from pruning)."
+                                        });
+                                        self.selected = Some(note_id);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if let Some(n) = id.strip_prefix("goto:") {
+                    if let Ok(note_id) = n.parse::<Id>() {
+                        self.view = View::All;
+                        self.query.clear();
+                        self.selected = Some(note_id);
+                        self.editor_scroll = 0.0;
+                        self.buf_note = None;
+                        self.sync_buffers();
+                        self.status = "Opened linked note.".into();
+                    }
+                }
+            }
+        }
+    }
+
     fn click(&mut self, pt: Point, w: f32, h: f32) {
         let l = layout(w, h);
         for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
@@ -892,6 +1006,12 @@ impl App {
             if theme_seg_rect(i, w).contains(pt) {
                 self.theme = theme_from(*kind);
                 self.status = format!("{} theme.", ["Light", "Dark", "Glass"][i]);
+                return;
+            }
+        }
+        for (rect, action) in self.panel_rects.iter().rev().cloned().collect::<Vec<_>>() {
+            if rect.contains(pt) {
+                self.panel_action(&action);
                 return;
             }
         }
@@ -1150,6 +1270,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_sidebar(app, text, &mut p, &l, &pal, glass);
     draw_list(app, text, &mut p, &l, &pal, glass);
     draw_editor(app, text, &mut p, &l, &pal, glass);
+    draw_panel_tabs(app, text, &mut p, &l, &pal);
+    if app.panel.is_some() {
+        draw_panel(app, text, &mut p, &l, &pal);
+    }
 
     // Status bar: opaque in every theme.
     let status_bg = if glass { hex(0x10243e) } else { pal.chrome };
@@ -1645,7 +1769,21 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             r.width() - (if note.pinned { 52.0 } else { 28.0 }),
         );
         text.draw_styled(p, &title, r.x() + 14.0, r.y() + 24.0, 14.5, pal.ink, true);
-        let excerpt = note.excerpt(150);
+        // Searching shows the ranked hit snippet (centred on the
+        // match) instead of the generic excerpt, plus its score
+        // in the meta row below.
+        let hit = if searching {
+            app.index
+                .search(&app.query)
+                .into_iter()
+                .find(|h| h.note_id == note.id)
+        } else {
+            None
+        };
+        let excerpt = match &hit {
+            Some(h) if !h.snippet.trim().is_empty() => h.snippet.clone(),
+            _ => note.excerpt(150),
+        };
         for (i, line) in text
             .wrap_plain(&excerpt, 12.5, r.width() - 28.0, 2)
             .iter()
@@ -1662,14 +1800,23 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         }
         // Meta row: date, notebook, first tag, checklist progress.
         let mut meta = relative_date(now, note.updated_at);
-        if let Some(nb) = note.notebook_id.and_then(|nb| app.store.notebook(nb)) {
-            meta.push_str(&format!("  ·  {}", nb.name));
-        }
-        if let Some(tag) = note.tags.first() {
-            meta.push_str(&format!("  ·  #{tag}"));
-        }
-        if note.archived {
-            meta.push_str("  ·  Archived");
+        if let Some(h) = &hit {
+            // Search cards prioritise the score over notebook/tag
+            // so it never truncates against the checklist bar.
+            meta.push_str(&format!("  ·  score {:.0}", h.score));
+            if note.archived {
+                meta.push_str("  ·  Archived");
+            }
+        } else {
+            if let Some(nb) = note.notebook_id.and_then(|nb| app.store.notebook(nb)) {
+                meta.push_str(&format!("  ·  {}", nb.name));
+            }
+            if let Some(tag) = note.tags.first() {
+                meta.push_str(&format!("  ·  #{tag}"));
+            }
+            if note.archived {
+                meta.push_str("  ·  Archived");
+            }
         }
         let meta = text.fit(&meta, 11.5, r.width() - 110.0);
         text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
@@ -2005,6 +2152,509 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         }
     }
     let _ = glass;
+}
+
+// ---------- inspector panels (History / Links / Library) ----------
+
+/// History / Links / Library chips at the right of the tag row.
+fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+    app.panel_rects.retain(|(_, id)| !id.starts_with("panel:"));
+    if app.selected.is_none() {
+        return;
+    }
+    let labels = [
+        ("History", Panel::History, "panel:history"),
+        ("Links", Panel::Links, "panel:links"),
+        ("Library", Panel::Library, "panel:library"),
+    ];
+    let mut x = l.editor.right() - 28.0;
+    for (label, panel, id) in labels.iter().rev() {
+        let w = text.width(label, 11.5) + 20.0;
+        x -= w;
+        let r = Rect::new(x, l.editor.y() + 76.0, w, 22.0);
+        let active = app.panel == Some(*panel);
+        p.rounded_rect(
+            r,
+            11.0,
+            if active {
+                CRAB
+            } else if r.contains(app.hover) {
+                pal.border
+            } else {
+                pal.chip
+            },
+        );
+        text.draw_styled(
+            p,
+            label,
+            r.x() + 10.0,
+            r.y() + 15.5,
+            11.5,
+            if active { Color::WHITE } else { pal.ink },
+            active,
+        );
+        app.panel_rects.push((r, id.to_string()));
+        x -= 8.0;
+    }
+}
+
+fn panel_button(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    id: String,
+    pal: &Pal,
+    accent: bool,
+) {
+    p.rounded_rect(
+        r,
+        8.0,
+        if accent {
+            CRAB
+        } else if r.contains(app.hover) {
+            pal.chip
+        } else {
+            pal.card
+        },
+    );
+    p.border(r, 8.0, 1.0, pal.border);
+    let shown = text.fit(label, 12.0, r.width() - 16.0);
+    let tw = text.width(&shown, 12.0);
+    text.draw_styled(
+        p,
+        &shown,
+        r.center().x - tw / 2.0,
+        r.center().y + 4.0,
+        12.0,
+        if accent { Color::WHITE } else { pal.ink },
+        accent,
+    );
+    app.panel_rects.push((r, id));
+}
+
+fn panel_heading(text: &Text, p: &mut Painter, x: f32, y: f32, label: &str, pal: &Pal) {
+    p.fill_rect(Rect::new(x, y - 11.0, 3.0, 14.0), CRAB);
+    text.draw_styled(p, label, x + 10.0, y, 12.5, pal.ink, true);
+}
+
+fn panel_row(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    title: &str,
+    sub: &str,
+    goto: Option<Id>,
+    pal: &Pal,
+) {
+    p.rounded_rect(
+        r,
+        9.0,
+        if goto.is_some() && r.contains(app.hover) {
+            pal.chip
+        } else {
+            pal.card
+        },
+    );
+    p.border(r, 9.0, 1.0, pal.border);
+    let title = text.fit(title, 13.0, r.width() - 24.0);
+    text.draw_styled(p, &title, r.x() + 12.0, r.y() + 21.0, 13.0, pal.ink, true);
+    let sub = text.fit(sub, 11.5, r.width() - 24.0);
+    text.draw(p, &sub, r.x() + 12.0, r.y() + 39.0, 11.5, pal.muted);
+    if let Some(id) = goto {
+        app.panel_rects.push((r, format!("goto:{id}")));
+    }
+}
+
+fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+    // Opaque inspector card over the editor's right side (Glass
+    // included: panels stay readable, like the editor paper).
+    app.panel_rects.retain(|(_, id)| id.starts_with("panel:"));
+    let panel = app.panel.unwrap();
+    let w = 392.0f32.min(l.editor.width() - 32.0);
+    let r = Rect::new(
+        l.editor.right() - w - 16.0,
+        l.editor.y() + 108.0,
+        w,
+        l.editor.height() - 124.0,
+    );
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 5.0),
+        14.0,
+        Color::BLACK.with_alpha(70),
+    );
+    p.rounded_rect(r, 14.0, pal.paper);
+    p.border(r, 14.0, 1.2, pal.border);
+    // Background hit first so panel clicks never fall through
+    // to the editor underneath; buttons pushed later win.
+    app.panel_rects.push((r, "panel:bg".into()));
+    let title = match panel {
+        Panel::History => "Revision history",
+        Panel::Links => "Links and related notes",
+        Panel::Library => "Library and export",
+    };
+    text.draw_styled(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink, true);
+    let close = Rect::new(r.right() - 80.0, r.y() + 12.0, 62.0, 28.0);
+    panel_button(
+        app,
+        text,
+        p,
+        close,
+        "Close",
+        "panel:close".into(),
+        pal,
+        false,
+    );
+    // Widen the close hit label area visually via text already fit.
+    let x = r.x() + 18.0;
+    let inner_w = w - 36.0;
+    let mut y = r.y() + 52.0;
+    let note_id = app.selected;
+    match panel {
+        Panel::History => {
+            let Some(note_id) = note_id else { return };
+            let revs: Vec<_> = app
+                .store
+                .revisions_for(note_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            text.draw(
+                p,
+                &text.fit(
+                    "Auto-snapshots per edit session; restore is undoable.",
+                    11.5,
+                    inner_w,
+                ),
+                x,
+                y,
+                11.5,
+                pal.muted,
+            );
+            y += 14.0;
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 34.0),
+                "Snapshot now",
+                "rev:snapshot".into(),
+                pal,
+                true,
+            );
+            y += 48.0;
+            if revs.is_empty() {
+                text.draw(
+                    p,
+                    "No revisions yet. Edit the note or snapshot it.",
+                    x,
+                    y + 16.0,
+                    12.5,
+                    pal.muted,
+                );
+                return;
+            }
+            for rev in revs.iter().take(4) {
+                let diff = app
+                    .store
+                    .diff_revision(note_id, rev.id)
+                    .map(|d| {
+                        if d.is_empty() {
+                            "identical to current".to_string()
+                        } else {
+                            format!("{} vs current", d.summary())
+                        }
+                    })
+                    .unwrap_or_default();
+                let row = Rect::new(x, y, inner_w, 92.0);
+                p.rounded_rect(row, 10.0, pal.card);
+                p.border(row, 10.0, 1.0, pal.border);
+                let label = format!(
+                    "{}{}",
+                    rev.display_label(),
+                    if rev.pinned { "  ·  pinned" } else { "" }
+                );
+                text.draw_styled(
+                    p,
+                    &text.fit(&label, 13.5, inner_w - 24.0),
+                    x + 12.0,
+                    y + 22.0,
+                    13.5,
+                    pal.ink,
+                    true,
+                );
+                let sub = format!(
+                    "{}  ·  {} words  ·  {}",
+                    relative_date(now_unix(), rev.saved_at),
+                    rev.word_count(),
+                    diff
+                );
+                text.draw(
+                    p,
+                    &text.fit(&sub, 11.5, inner_w - 24.0),
+                    x + 12.0,
+                    y + 41.0,
+                    11.5,
+                    pal.muted,
+                );
+                let bw = (inner_w - 24.0 - 16.0) / 3.0;
+                for (i, (label, action)) in [
+                    ("Restore", "restore"),
+                    ("Restore copy", "copy"),
+                    (if rev.pinned { "Unpin" } else { "Pin" }, "pin"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x + 12.0 + i as f32 * (bw + 8.0), y + 50.0, bw, 30.0),
+                        label,
+                        format!("rev-{action}:{}", rev.id),
+                        pal,
+                        false,
+                    );
+                }
+                y += 102.0;
+                if y + 92.0 > r.bottom() - 12.0 {
+                    break;
+                }
+            }
+            if revs.len() > 4 {
+                text.draw(
+                    p,
+                    &format!("{} revisions total (newest first)", revs.len()),
+                    x,
+                    y + 14.0,
+                    11.5,
+                    pal.faint,
+                );
+            }
+        }
+        Panel::Links => {
+            let Some(note_id) = note_id else { return };
+            panel_heading(text, p, x, y + 8.0, "Outgoing", pal);
+            y += 18.0;
+            let outs = outgoing_links(&app.store, note_id);
+            if outs.is_empty() {
+                text.draw(
+                    p,
+                    "No [[wiki links]] in this note.",
+                    x,
+                    y + 14.0,
+                    12.0,
+                    pal.muted,
+                );
+                y += 28.0;
+            }
+            for link in outs.iter().take(3) {
+                let (sub, goto) = match &link.resolution {
+                    Resolution::Resolved(id) => ("resolved — click to open".to_string(), Some(*id)),
+                    Resolution::Unresolved => ("broken: no note with this title".to_string(), None),
+                    Resolution::Ambiguous(ids) => (
+                        format!("ambiguous: {} notes share this title", ids.len()),
+                        None,
+                    ),
+                };
+                panel_row(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 48.0),
+                    &link.link.target,
+                    &sub,
+                    goto,
+                    pal,
+                );
+                y += 56.0;
+            }
+            panel_heading(text, p, x, y + 16.0, "Backlinks", pal);
+            y += 26.0;
+            let backs = backlinks(&app.store, note_id);
+            if backs.is_empty() {
+                text.draw(p, "Nothing links here yet.", x, y + 14.0, 12.0, pal.muted);
+                y += 28.0;
+            }
+            for back in backs.iter().take(2) {
+                panel_row(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 48.0),
+                    &back.from_title,
+                    &format!(
+                        "{} mention(s){}",
+                        back.mentions,
+                        if back.archived { " · archived" } else { "" }
+                    ),
+                    Some(back.from_id),
+                    pal,
+                );
+                y += 56.0;
+            }
+            panel_heading(text, p, x, y + 16.0, "Related", pal);
+            y += 26.0;
+            for rel in related_notes(&app.store, note_id, 2) {
+                let why = if rel.shared_tags.is_empty() {
+                    "linked".to_string()
+                } else {
+                    format!(
+                        "shared {}",
+                        rel.shared_tags
+                            .iter()
+                            .map(|t| format!("#{t}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                };
+                panel_row(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 48.0),
+                    &rel.title,
+                    &why,
+                    Some(rel.id),
+                    pal,
+                );
+                y += 56.0;
+            }
+            // Library-wide link health.
+            let broken = broken_links(&app.store);
+            let orphans = orphan_notes(&app.store);
+            let first_tag = app
+                .store
+                .note(note_id)
+                .and_then(|n| n.tags.first().cloned());
+            let co = first_tag
+                .as_deref()
+                .map(|t| cooccurring_tags(&app.store, t))
+                .unwrap_or_default();
+            let health = format!(
+                "{} broken target(s) · {} orphan note(s)",
+                broken.len(),
+                orphans.len()
+            );
+            text.draw(
+                p,
+                &health,
+                x,
+                (y + 18.0).min(r.bottom() - 34.0),
+                12.0,
+                if broken.is_empty() {
+                    pal.muted
+                } else {
+                    hex(0xdc2626)
+                },
+            );
+            if let (Some(tag), false) = (first_tag, co.is_empty()) {
+                let line = format!(
+                    "With #{tag}: {}",
+                    co.iter()
+                        .take(3)
+                        .map(|(t, n)| format!("#{t} ({n})"))
+                        .collect::<Vec<_>>()
+                        .join("  ")
+                );
+                text.draw(
+                    p,
+                    &text.fit(&line, 11.5, inner_w),
+                    x,
+                    (y + 38.0).min(r.bottom() - 14.0),
+                    11.5,
+                    pal.faint,
+                );
+            }
+        }
+        Panel::Library => {
+            let live: Vec<_> = app.store.notes.iter().filter(|n| !n.trashed).collect();
+            let words: usize = live.iter().map(|n| n.word_count()).sum();
+            let (done, total): (usize, usize) = live
+                .iter()
+                .map(|n| n.checklist_progress())
+                .fold((0, 0), |(d, t), (nd, nt)| (d + nd, t + nt));
+            let audit = audit_attachments(&app.store);
+            let rows = [
+                ("Notes (live)", format!("{}", live.len())),
+                ("Notebooks", format!("{}", app.store.notebooks.len())),
+                ("Tags", format!("{}", app.store.tag_counts().len())),
+                ("Words", format!("{words}")),
+                ("Checklist", format!("{done}/{total} done")),
+                ("Archived", format!("{}", app.store.count(&View::Archived))),
+                ("In Trash", format!("{}", app.store.count(&View::Trash))),
+                ("Revisions kept", format!("{}", app.store.revisions.len())),
+            ];
+            for (label, value) in rows {
+                text.draw(p, label, x, y + 14.0, 13.0, pal.muted);
+                text.draw_styled(
+                    p,
+                    &value,
+                    x + inner_w - text.width(&value, 13.5),
+                    y + 14.0,
+                    13.5,
+                    pal.ink,
+                    true,
+                );
+                y += 30.0;
+            }
+            y += 6.0;
+            panel_heading(text, p, x, y + 8.0, "Attachments", pal);
+            y += 20.0;
+            for line in text.wrap_plain(&audit.summary(), 12.0, inner_w, 3) {
+                text.draw(p, &line, x, y + 14.0, 12.0, pal.muted);
+                y += 18.0;
+            }
+            text.draw(
+                p,
+                "Orphans are listed for review, never auto-deleted.",
+                x,
+                y + 14.0,
+                11.5,
+                pal.faint,
+            );
+            y += 34.0;
+            panel_heading(text, p, x, y + 8.0, "Export", pal);
+            y += 20.0;
+            text.draw(
+                p,
+                &text.fit(
+                    "Plain markdown files; earlier exports are never overwritten.",
+                    11.5,
+                    inner_w,
+                ),
+                x,
+                y + 12.0,
+                11.5,
+                pal.muted,
+            );
+            y += 24.0;
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 38.0),
+                "Export all notes (.md)",
+                "export-all".into(),
+                pal,
+                true,
+            );
+            y += 50.0;
+            text.draw(
+                p,
+                "Single-note export stays in the editor toolbar.",
+                x,
+                y + 12.0,
+                11.5,
+                pal.faint,
+            );
+        }
+    }
 }
 
 /// Wrap styled spans into lines of (word, span-style) tokens.
@@ -2407,8 +3057,10 @@ title or body to edit with a cursor (arrows/Home/End, Ctrl+Z /
 Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
 markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
-\"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag renders
-the editing / tag-entry state for screenshots.
+\"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|
+library|search renders those states for screenshots.
+History / Links / Library chips open inspector panels
+(revision restore/copy/pin, link health, export all).
 ";
 
 fn main() {
@@ -2481,6 +3133,26 @@ fn main() {
                 } else {
                     "Editing — autosaves in a moment (Ctrl+S saves now).".into()
                 };
+            }
+            Ok("history") => {
+                app.panel = Some(Panel::History);
+                app.status = "Revision history: restore, restore a copy, or pin a draft.".into();
+            }
+            Ok("links") => {
+                app.panel = Some(Panel::Links);
+                app.status = "Outgoing, backlinks, related notes and link health.".into();
+            }
+            Ok("library") => {
+                app.panel = Some(Panel::Library);
+                app.status = "Library totals, attachment audit and markdown export.".into();
+            }
+            Ok("search") => {
+                app.query = "markdown #demo".into();
+                app.focus = Focus::Search;
+                let ids = app.visible_ids();
+                app.selected = ids.first().copied();
+                app.sync_buffers();
+                app.status = "Ranked search: snippet and score on each card.".into();
             }
             Ok("tag") => {
                 app.focus = Focus::Tag;
@@ -2574,6 +3246,15 @@ fn main() {
                     Key::Char(c) if primary && c.eq_ignore_ascii_case(&'d') => {
                         app.duplicate_selected()
                     }
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'h') => {
+                        app.panel = Some(Panel::History)
+                    }
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'l') => {
+                        app.panel = Some(Panel::Links)
+                    }
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {
+                        app.panel = Some(Panel::Library)
+                    }
                     Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                         app.focus = Focus::Search
                     }
@@ -2605,6 +3286,7 @@ fn main() {
                         }
                     }
                     Key::Escape => {
+                        app.panel = None;
                         if app.focus == Focus::Search && !app.query.is_empty() {
                             app.query.clear();
                             let ids = app.visible_ids();
@@ -2694,5 +3376,80 @@ fn main() {
     // Final save on close when backed by a real store.
     if let Some(path) = &app.store_path {
         let _ = save_store(&app.store, path);
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(
+            theme_from(ThemeKind::Light),
+            demo_store(now_unix()),
+            None,
+            true,
+        )
+    }
+
+    #[test]
+    fn history_panel_restore_copy_and_pin() {
+        let mut app = demo_app();
+        let note_id = app.selected.unwrap();
+        assert_eq!(app.store.revisions_for(note_id).len(), 2);
+        app.panel_action("panel:history");
+        assert_eq!(app.panel, Some(Panel::History));
+        // Restore the scratch-line revision, then it is current.
+        let scratch = app.store.revisions_for(note_id)[0].id;
+        app.panel_action(&format!("rev-restore:{scratch}"));
+        assert!(app
+            .store
+            .note(note_id)
+            .unwrap()
+            .body
+            .contains("Scratch line"));
+        // Restore-as-copy leaves the note alone and selects the copy.
+        let pinned = app
+            .store
+            .revisions_for(note_id)
+            .iter()
+            .find(|r| r.pinned)
+            .map(|r| r.id)
+            .unwrap();
+        app.panel_action(&format!("rev-copy:{pinned}"));
+        assert_ne!(app.selected, Some(note_id));
+        assert!(app
+            .store
+            .note(app.selected.unwrap())
+            .unwrap()
+            .title
+            .contains("(restored)"));
+        // Pin toggling goes through the panel action.
+        app.selected = Some(note_id);
+        app.panel_action(&format!("rev-pin:{pinned}"));
+        assert!(!app.store.revision(pinned).unwrap().pinned);
+    }
+
+    #[test]
+    fn links_panel_goto_and_search_snippets() {
+        let mut app = demo_app();
+        app.panel_action("panel:links");
+        assert_eq!(app.panel, Some(Panel::Links));
+        assert_eq!(broken_links(&app.store).len(), 1);
+        let groceries = app
+            .store
+            .notes
+            .iter()
+            .find(|n| n.title.contains("groceries"))
+            .map(|n| n.id)
+            .unwrap();
+        app.panel_action(&format!("goto:{groceries}"));
+        assert_eq!(app.selected, Some(groceries));
+        // Ranked search carries a snippet for the card.
+        app.query = "markdown #demo".into();
+        let hits = app.index.search(&app.query);
+        assert!(!hits.is_empty());
+        assert!(hits[0].snippet.to_lowercase().contains("markdown"));
+        assert_eq!(app.visible_ids()[0], hits[0].note_id);
     }
 }

@@ -10,10 +10,11 @@
 //! labeled as not extracted and yield no cue sheet. Embedded
 //! MP4/M4A text/subtitle tracks are listed from the
 //! [`crate::mp4`] probe with language flags, and
-//! `tx3g`/`text`/`wvtt`/`stpp` cues are extracted from the
-//! sample tables by [`load_embedded_cues`]; other entries
-//! (`clcp`, generic `sbtl`/`subt`, ...) and fragmented-MP4
-//! samples are labeled as not extracted and yield no sheet.
+//! `tx3g`/`text`/`wvtt`/`stpp` plus CEA-608 (`c608`/`clcp`)
+//! cues are extracted from the sample tables and from
+//! fragmented-MP4 `moof` samples by [`load_embedded_cues`];
+//! other entries (`c708` CEA-708, generic `sbtl`/`subt`,
+//! ...) are labeled as not extracted and yield no sheet.
 
 use std::path::{Path, PathBuf};
 
@@ -223,11 +224,10 @@ pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<Subti
 
 /// Embedded subtitle tracks declared by an MP4/M4A
 /// container probe, in track order. Tracks whose sample
-/// entry extracts (`tx3g`/`text`/`wvtt`/`stpp`) yield a cue
-/// sheet from [`load_embedded_cues`]; the rest say so in
-/// their label. A fragmented file's subtitle samples live
-/// in `moof` fragments and are not extracted, which the
-/// label also states.
+/// entry extracts (`tx3g`/`text`/`wvtt`/`stpp` text and
+/// `c608`/`clcp` CEA-608 captions, from the sample tables
+/// or `moof` fragments) yield a cue sheet from
+/// [`load_embedded_cues`]; the rest say so in their label.
 pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
     info.subtitle_tracks()
         .map(|track| {
@@ -241,8 +241,7 @@ pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
                 None if !language.is_empty() && language != "und" => language_name(&language),
                 None => "Subtitles".to_string(),
             };
-            let extractable = crate::mp4::embedded_subtitle_codec_supported(&track.sample_entry)
-                && !(info.fragmented && track.sample_count == 0);
+            let extractable = crate::mp4::embedded_subtitle_codec_supported(&track.sample_entry);
             let label = if extractable {
                 format!("{base} (embedded, {})", track.codec_label)
             } else {
@@ -811,8 +810,8 @@ mod tests {
     #[test]
     fn embedded_mp4_unsupported_entry_is_labeled_not_extracted() {
         use crate::mp4::test_fixtures::{subtitle_mp4, tx3g_sample};
-        // clcp closed captions: listed, honestly not extracted.
-        let data = subtitle_mp4(b"clcp", b"sbtl", 1000, &[(2000, tx3g_sample("CC"))]);
+        // c708 CEA-708 captions: listed, honestly not extracted.
+        let data = subtitle_mp4(b"c708", b"clcp", 1000, &[(2000, tx3g_sample("CC"))]);
         let info = crate::mp4::parse_mp4(&data).unwrap();
         let tracks = embedded_from_mp4(&info);
         assert_eq!(tracks.len(), 1);
@@ -822,11 +821,82 @@ mod tests {
             tracks[0].label
         );
         let dir =
-            std::env::temp_dir().join(format!("crabby-media-clcp-subs-{}", std::process::id()));
+            std::env::temp_dir().join(format!("crabby-media-c708-subs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let movie = dir.join("captions.mp4");
         std::fs::write(&movie, &data).unwrap();
         assert!(load_embedded_cues(&movie, &tracks[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_mp4_clcp_and_fragmented_cues_load() {
+        use crate::mp4::test_fixtures::*;
+        // CEA-608 caption track (handler clcp, entry c608)
+        // listed as extractable and loaded into a cue sheet.
+        let load = clcp_sample(&[
+            (0x14, 0x20),
+            (0x14, 0x70),
+            (b'H', b'i'),
+            (0x14, 0x2F), // EOC at 3 s
+        ]);
+        let erase = clcp_sample(&[(0x14, 0x2C), (0x80, 0x80)]); // EDM at 4 s
+        let data = subtitle_mp4(b"c608", b"clcp", 1000, &[(4000, load), (2000, erase)]);
+        let info = crate::mp4::parse_mp4(&data).unwrap();
+        let tracks = embedded_from_mp4(&info);
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            !tracks[0].label.contains("cues not extracted"),
+            "{}",
+            tracks[0].label
+        );
+        assert!(tracks[0].label.contains("CEA-608"), "{}", tracks[0].label);
+
+        // Fragmented tx3g track: listed as extractable
+        // despite the empty sample table, cues load from
+        // the moof segment.
+        let sample = tx3g_sample("Fragmented hello");
+        let segment = moof_mdat(&sample, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, Some(2000), Some(sample.len() as u32), true),
+                tfdt(1000, 0),
+                trun(0, Some(data_offset as i32), &[(None, None, None)]),
+            ])]
+        });
+        let fragmented = fragmented_file(
+            vec![
+                subtitle_trak_empty(1, b"tx3g", b"sbtl", 1000),
+                mvex(vec![trex(1, 1, 0, 0)]),
+            ],
+            vec![segment],
+        );
+        let info = crate::mp4::parse_mp4(&fragmented).unwrap();
+        assert!(info.fragmented);
+        let frag_tracks = embedded_from_mp4(&info);
+        assert_eq!(frag_tracks.len(), 1);
+        assert!(
+            !frag_tracks[0].label.contains("cues not extracted"),
+            "{}",
+            frag_tracks[0].label
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-media-clcp-frag-subs-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let captions = dir.join("captions.mov");
+        std::fs::write(&captions, &data).unwrap();
+        let sheet = load_embedded_cues(&captions, &tracks[0]).unwrap();
+        assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(3.5).unwrap().text, "Hi");
+        assert!(sheet.cue_at(4.5).is_none());
+        let movie = dir.join("fragmented.mp4");
+        std::fs::write(&movie, &fragmented).unwrap();
+        assert_eq!(discover_embedded(&movie).len(), 1);
+        let sheet = load_embedded_cues(&movie, &frag_tracks[0]).unwrap();
+        assert_eq!(sheet.cue_at(1.5).unwrap().text, "Fragmented hello");
+        assert!(sheet.cue_at(3.5).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

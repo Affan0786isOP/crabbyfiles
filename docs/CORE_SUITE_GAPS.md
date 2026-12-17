@@ -137,10 +137,39 @@ nothing here claims real-Windows/Mac proof.
   interop beyond that is still open under remaining #3.
   Light/Dark/Glass shots in `screenshots/apps/pdf/pdf-objstm-*`
   (gallery 937 PNGs).
+- PDF: Standard security handler decryption + linearized
+  corpus. Encrypted PDFs (R2 RC4-40, R3/R4 RC4/AESV2
+  AES-128 crypt filters incl. Identity strings, R5/R6
+  AESV3 AES-256 with Algorithm 2.B) authenticate with the
+  empty/user/owner password and are rewritten decrypted in
+  memory only, so render, outline, search and forms read
+  them like plain files; the status line reports
+  `decrypted (RC4-128, R3)`-style provenance. Object
+  streams behind xref streams decrypt too (contained
+  strings are not individually encrypted), plaintext XMP
+  metadata from pre-R4 producers survives, and a synthetic
+  linearized fixture (linearization dict, first-page xref,
+  hint stream, main xref with `/Prev` back) proves both
+  xref sections merge. Independent corpus: committed
+  Ghostscript 10.02 pdfwrite fixtures (R3-128 empty-user,
+  R2-40 user-password; indirect `/Length`, plaintext XMP)
+  — they caught a password-padding bug the synthetic
+  fixtures were self-consistent through. Limits: no
+  password prompt UI yet (non-empty user password is a
+  clear open error; `open_bytes_with_password` is the API),
+  PubSec/SubFilter unsupported, bake/sign still refuse
+  encrypted originals, permission bits reported not
+  enforced, R5/R6 validated against spec fixtures only
+  (no Acrobat/qpdf producer on the VM). Light/Dark/Glass
+  shots in `screenshots/apps/pdf/pdf-encrypted-*`
+  (`CRABBY_PDF_SAMPLE=encrypted`; gallery 967 PNGs).
 - Archive: 7z writing end to end. Core `SevenZipWriter` emits
-  one solid folder (Copy, or Deflate when that shrinks it —
-  there is no LZMA encoder in the tree, so output is never
-  claimed to be LZMA), plain header, pack/folder/substream
+  one solid folder (Copy, Deflate, or LZMA1 via core's own
+  greedy encoder — literal/new-match only, no rep matches or
+  optimal parsing, so ratios trail 7-Zip/liblzma; Archive-app
+  and Explorer creation use the LZMA coder with Copy fallback
+  when it would not shrink the folder), plain header,
+  pack/folder/substream
   CRC-32s, UTF-16LE names, empty-stream/empty-file bits for
   empty files and directories, Windows attributes with the Unix
   mode in the high bits (libarchive layout). Wired into the
@@ -150,10 +179,12 @@ nothing here claims real-Windows/Mac proof.
   Round-trip tested through the app model and Explorer extract;
   header structure cross-checked against the libarchive
   fixtures and an independent Python parse (signature/start/
-  header CRCs, raw-deflate payload). No external 7z/libarchive
-  binary exists on the build VM, so third-party-reader interop
-  is not yet proven. (Timestamps landed in the create-model
-  round below.)
+  header CRCs, raw-deflate payload). The LZMA encoder's output
+  (`.lzma`, raw known-size, and the packed stream of a written
+  7z) was decoded by Python's liblzma on the build VM; no
+  external 7z/libarchive binary exists there, so a third-party
+  7z reader opening the whole archive is not yet proven.
+  (Timestamps landed in the create-model round below.)
 - Explorer: Unix permissions editing completed end to end. The
   Properties rwx/setuid/setgid/sticky checkboxes already existed;
   they now sit on a core permissions API (validated 0000-7777,
@@ -281,11 +312,40 @@ nothing here claims real-Windows/Mac proof.
   extraction is fuzz-tested no-panic. Cross-checked against
   an ffmpeg-generated mov_text MP4 pinned as a fixture
   (exact cue times/text vs ffprobe + SRT round-trip).
-  Limits: fragmented MP4 (`moof`) subtitle samples and
-  `clcp` CEA-608/708 captions are named skips, generic
+  Limits: `c708` CEA-708 captions are a named skip, generic
   `sbtl`/`subt` entries are not guessed, tx3g/TTML styling
   is stripped not rendered, TTML ancestor timing is not
   applied, and legacy MacRoman QuickTime text is dropped.
+- Media: fragmented-MP4 subtitle samples and CEA-608
+  closed captions. `moof`/`traf` samples extract for every
+  supported subtitle entry (`tfhd` defaults/base-data-offset
+  incl. default-base-is-moof and the implicit first-traf/
+  previous-traf rule, `tfdt` decode clock with continuation
+  when absent, `trun` runs incl. continue-after-previous-run
+  and version-1 composition offsets, `mvex`/`trex`
+  defaults; hybrid table+fragment samples merge, edit list
+  applies, an init segment alone yields zero cues not a
+  skip). QuickTime caption tracks (handler `clcp`, entry
+  `c608`, also entry `clcp`) decode CEA-608 from `cdat`
+  (CC1; `cdt2`/CC3 when no `cdat`) in pop-on, roll-up and
+  paint-on modes on the 15x32 grid (PAC row/indent, mid-row
+  spacing, tab offsets, BS/DER, doubled-control suppression,
+  basic/special/extended character sets) into the same cue
+  sheet/overlay surface; cue boundaries follow EOC/EDM/CR
+  as displayed, attributes are dropped to plain text.
+  Corrupt fragments in an extracted track are refused by
+  box name, in other tracks warned + skipped; truncated
+  trailing `moof` is flagged with earlier cues kept.
+  Synthetic spec-built fixtures only (no encoder on the VM
+  writes fragmented subtitles or `c608` tracks), plus
+  truncation/mutation no-panic sweeps over both shapes.
+  Limits: CEA-708 (`c708`/`ccdp`) is not decoded, CEA-608
+  second channel/XDS/text mode are skipped with a warning,
+  a first `trun` without `data-offset` cannot be located
+  and is refused by name, and fragment samples with no
+  declared duration get an unknown cue end. No UI surface
+  changed (existing subtitle menu/overlay), so no new
+  screenshots.
 
 - Archive: create-model timestamps end to end. `CreateItem`
   carries `modified_unix` (whole Unix seconds, pre-1970 kept
@@ -311,37 +371,69 @@ nothing here claims real-Windows/Mac proof.
   0, and no third-party 7z reader exists on the VM to verify
   the MTime property externally.
 
+- Explorer: Windows NTFS ACL editing model + Properties surface.
+  Core `ntfs_acl` models DACLs platform-independently (canonical
+  SIDs, allow/deny ACEs, generic/specific masks, Explorer rights
+  presets, OI/CI/NP/IO/ID inheritance flags, protected and
+  null-vs-empty DACL distinction, canonical ordering, duplicate
+  merging, effective-rights computation, SDDL DACL round-trip)
+  with validation that blocks Apply on errors (zero/unknown
+  rights or flags, inheritance modifiers without an inherit flag,
+  inheritance flags on a file, oversized ACL) and warns on
+  lockout shapes (deny-Everyone-full, empty/null DACL, allow/deny
+  overlap, non-canonical order). The OS path is cfg(windows):
+  `GetNamedSecurityInfoW` read (principal names via
+  `LookupAccountSidW`; unmodelled ACE types such as object/
+  callback/audit ACEs refuse the read instead of being dropped on
+  rewrite), `SetNamedSecurityInfoW` write of explicit entries
+  only in canonical order with the protected/unprotected flag,
+  then read-back; account-name resolution via
+  `LookupAccountNameW`. Non-Windows returns honest Unsupported
+  after validation. Properties on Windows replaces the no-ACL
+  note with the DACL editor (entry list, add-by-name-or-SID,
+  allow/deny + preset + inheritance cycling, remove, protected
+  toggle, inherited rows disabled, multi-selection explained as
+  single-item); Unix keeps the mode grid plus a Windows-only ACL
+  note, and the headless `properties-ntfs-acl` scene renders the
+  same surface disabled over labelled sample entries. Limits:
+  DACL only (no owner/group/SACL editing), no arbitrary
+  special-permissions mask editor beyond presets/custom display,
+  3 visible rows on Windows (selection window + arrow keys), and
+  no real-Windows proof — the Windows path is compile-checked
+  for x86_64-pc-windows-gnu and the model/UI are unit-tested and
+  screenshot-verified on the Linux VM only. Light/Dark/Glass in
+  screenshots/file-explorer/properties/ (gallery 967 PNGs).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
    video frame decoding, WASAPI/CoreAudio output backends;
-   plus fragmented-MP4 subtitle samples and CEA-608/708
-   (`clcp`) caption decoding. Largest honest-stub surface
+   plus CEA-708 (`c708`) caption decoding. Largest
+   honest-stub surface
    in the suite.
-2. Archive: compressed RAR extraction, an LZMA encoder
-   so 7z output can use the format's native coder, third-party
+2. Archive: compressed RAR extraction, third-party
    7z interop verification (including a real 7-Zip/py7zr-written
    AES-encrypted archive and header-encrypted archive, and a
    third-party reader opening Crabby-written 7z). RAR writing
    stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
-   (object-stream/xref-stream support landed and its fixture
-   is poppler/Ghostscript-validated; a corpus of
-   producer-generated compressed/encrypted/linearized files
+   (object-stream/xref-stream and Standard-handler
+   decryption landed; Ghostscript encrypted fixtures are
+   committed, but an Acrobat/qpdf producer corpus —
+   AES-256 R6, linearized, hybrid — a password prompt UI,
    and third-party-reader checks of Crabby-written updates
    are still owed).
-4. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
-   editing.
-5. Task Manager: Windows suspend/resume and set-priority
-   machinery, network/disk I/O counters on unsupported
-   platforms.
-6. Paint: IME composition.
-7. Screenshot thin spots (2026-12-16 counts): Notes 12,
-   Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 10 after this round; gallery 964 PNGs,
-   index recounted.)
-8. Real-hardware verification debt across all apps: Windows
+4. Explorer: drag-out on unsupported platforms; real-Windows
+   proof of the NTFS ACL read/apply path (model + UI landed,
+   compile-checked for windows-gnu, never run on Windows).
+5. Task Manager: Windows process sampler (suspend/resume +
+   priority machinery landed, compile-checked windows-gnu,
+   no rows to act on yet), network/disk I/O counters display
+   on unsupported platforms.
+6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
+   Task Manager 18, Paint 21 after this round; gallery
+   1015 PNGs, index recounted.
+7. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
     CI (Linux/Windows/macOS/Nix) is the current ceiling.

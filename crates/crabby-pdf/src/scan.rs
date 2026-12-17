@@ -17,8 +17,11 @@
 //! the way they did before xref parsing existed here.
 //!
 //! Honest scope:
-//! - Encrypted PDFs (`/Encrypt` in any trailer) and corrupt
-//!   xref/object streams are reported via `Scan::error` with
+//! - Encrypted PDFs (`/Encrypt` in any trailer) are reported
+//!   via `Scan::error` when scanned directly; the document
+//!   layer decrypts them first (see [`crate::decrypt`]) and
+//!   scans the decrypted rewrite. Corrupt xref/object
+//!   streams are likewise reported via `Scan::error` with
 //!   `complete == false`; the scan never fakes an empty
 //!   outline/form for a document it could not actually read.
 //!   Only FlateDecode (with PNG/TIFF predictors) is decoded
@@ -407,8 +410,8 @@ fn parse_document(data: &[u8]) -> Parsed {
             trailers,
             compressed_objects: 0,
             error: Some(
-                "encrypted PDF: outline, search and form fields are unavailable \
-                 without decryption"
+                "encrypted PDF: outline, search and form fields need the \
+                 decrypted rewrite from crate::decrypt (Document decrypts on open)"
                     .into(),
             ),
         };
@@ -871,7 +874,7 @@ fn dict_int_list(dict: &str, key: &str) -> Option<Vec<usize>> {
 /// caller reports, never a raw pass-through pretending to be
 /// decoded. (Content streams keep the lenient path in
 /// [`decode_stream`].)
-fn decode_stream_strict(dict: &str, stream: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_stream_strict(dict: &str, stream: &[u8]) -> Result<Vec<u8>, String> {
     let filters = filter_names(dict);
     let parms = decode_parms(dict);
     let mut data = stream.to_vec();

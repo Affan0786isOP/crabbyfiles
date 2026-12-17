@@ -24,10 +24,13 @@
 //!   name (case-sensitive), so a reused pid or a name-only
 //!   guess cannot kill the wrong process. PID 0/1, kernel
 //!   threads (ppid 0) and the task manager itself are refused
-//!   before the OS is asked. `suspend_process` (SIGSTOP) shares
-//!   the same grant, confirmation and exact pid+name check;
-//!   resuming (SIGCONT) is its undo, not a separate verb.
-//!   `set_priority` (nice value, via `renice`) shares the same
+//!   before the OS is asked. `suspend_process` (SIGSTOP on
+//!   Unix, `NtSuspendProcess` on Windows) shares the same
+//!   grant, confirmation and exact pid+name check; resuming
+//!   (SIGCONT / `NtResumeProcess`) is its undo, not a separate
+//!   verb. `set_priority` (nice value, via `renice` on Unix and
+//!   mapped to a priority class via `SetPriorityClass` on
+//!   Windows) shares the same
 //!   grant, confirmation and exact pid+name check; the previous
 //!   nice value is captured where readable so the host can undo
 //!   (restoring a lower nice value may need privilege the OS
@@ -144,8 +147,10 @@ pub struct ProcessSummary {
 type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 
 /// Priority backend: returns `(previous_nice, message)`.
-/// Previous nice is `None` when it cannot be read (non-Linux,
-/// unreadable `/proc`), in which case no undo is offered.
+/// Previous nice is `None` when it cannot be read (unreadable
+/// `/proc`, refused priority-class read, unsupported platform),
+/// in which case no undo is offered. On Windows it is the
+/// representative nice of the previous priority class.
 type Renicer = Box<dyn FnMut(u32, i32) -> Result<(Option<i32>, String), String> + Send>;
 
 /// Result of one `set_priority` call.
@@ -491,14 +496,14 @@ impl AgentApi {
             ),
             info(
                 "suspend_process",
-                "Suspend one process by exact pid+name (SIGSTOP; undo resumes with SIGCONT)",
+                "Suspend one process by exact pid+name (SIGSTOP/NtSuspendProcess; undo resumes it)",
                 p.can_kill,
                 true,
                 kill_reason.clone(),
             ),
             info(
                 "set_priority",
-                "Set one process's nice value by exact pid+name (undo restores the previous nice where readable)",
+                "Set one process's nice value by exact pid+name (Windows: mapped to a priority class; undo restores the previous nice where readable)",
                 p.can_kill,
                 true,
                 kill_reason,
@@ -576,10 +581,10 @@ impl AgentApi {
         self.signal_process("kill_process", pid, expected_name, signal, confirmed, now)
     }
 
-    /// Suspend one process (SIGSTOP). Same gate as
+    /// Suspend one process (SIGSTOP / NtSuspendProcess). Same gate as
     /// [`Self::kill_process`]: `can_kill`, explicit confirmation
     /// on every call, exact `(pid, expected_name)` in the latest
-    /// snapshot. Undoable by resuming (SIGCONT) via
+    /// snapshot. Undoable by resuming (SIGCONT / NtResumeProcess) via
     /// [`Self::resume_process`], which the bus wires as this
     /// verb's undo token; there is no standalone resume verb.
     pub fn suspend_process(
@@ -599,7 +604,8 @@ impl AgentApi {
         )
     }
 
-    /// Resume a suspended process (SIGCONT). Not a catalog verb:
+    /// Resume a suspended process (SIGCONT / NtResumeProcess).
+    /// Not a catalog verb:
     /// it exists so the bus can undo `suspend_process` with the
     /// same exact pid+name check. Still gated and audited.
     pub fn resume_process(
@@ -691,11 +697,14 @@ impl AgentApi {
                 self.log(
                     now,
                     action,
-                    format!("sent {} to pid {pid} {expected_name:?}", signal.label()),
+                    format!(
+                        "sent {} to pid {pid} {expected_name:?}",
+                        signal.platform_label()
+                    ),
                     true,
                     match signal {
-                        KillSignal::Stop => "resume the process (SIGCONT) to undo",
-                        KillSignal::Cont => "suspend the process (SIGSTOP) to undo",
+                        KillSignal::Stop => "resume the process to undo",
+                        KillSignal::Cont => "suspend the process to undo",
                         _ => "a killed process cannot be unkilled; restart it to undo",
                     },
                 );

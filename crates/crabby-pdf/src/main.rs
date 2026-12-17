@@ -18,8 +18,9 @@
 //! and exits; CRABBY_PDF_DEMO=1 seeds annotations, fills the
 //! sample form and opens search; CRABBY_PDF_DIALOG=forms|print|open
 //! opens a dialog; CRABBY_PDF_THEME=light|dark|glass;
-//! CRABBY_PDF_SAMPLE=objstm opens the object-stream/xref-stream
-//! sample instead of the plain one.
+//! CRABBY_PDF_SAMPLE=objstm|encrypted|linearized opens the
+//! object-stream/xref-stream, owner-restricted encrypted, or
+//! linearized sample instead of the plain one.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2347,10 +2348,21 @@ fn main() {
     let (file, theme) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme, Document::sample());
-    if file.is_none() && std::env::var("CRABBY_PDF_SAMPLE").as_deref() == Ok("objstm") {
-        match Document::open_bytes(&crabby_pdf::sample::compressed_sample_pdf()) {
-            Ok(doc) => app.open_document(doc),
-            Err(e) => app.status = format!("compressed sample failed to open: {e}"),
+    if file.is_none() {
+        let sample = match std::env::var("CRABBY_PDF_SAMPLE").as_deref() {
+            Ok("objstm") => Some(crabby_pdf::sample::compressed_sample_pdf()),
+            Ok("encrypted") => Some(crabby_pdf::sample::encrypted_sample_pdf()),
+            Ok("linearized") => Some(crabby_pdf::sample::linearized_sample_pdf()),
+            _ => None,
+        };
+        if let Some(bytes) = sample {
+            match Document::open_bytes(&bytes) {
+                Ok(doc) => {
+                    app.status = format!("{} - sample document", doc.summary());
+                    app.open_document(doc);
+                }
+                Err(e) => app.status = format!("sample failed to open: {e}"),
+            }
         }
     }
     match file {

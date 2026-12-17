@@ -62,8 +62,9 @@ engine plays the sound while the UI shows frames:
   codec/rate/channels/duration; embedded MP4 text tracks are
   listed in the subtitle menu and `tx3g`/`text`/`wvtt`/`stpp`
   cues extract from the sample tables into the cue overlay
-  (fragmented-MP4 samples and `clcp` captions are labeled
-  not extracted).
+  (fragmented-MP4 `moof` samples extract too, and
+  CEA-608 `c608`/`clcp` caption tracks decode to cues;
+  CEA-708 `c708` is labeled not extracted).
 
 ## Audio codec gaps closed in the same branch
 

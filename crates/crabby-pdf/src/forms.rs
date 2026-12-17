@@ -4,8 +4,10 @@
 //! Field dictionaries resolve through [`crate::scan`]'s object
 //! map, so fields inside FlateDecode object streams behind an
 //! xref stream parse exactly like uncompressed ones. Encrypted
-//! or structurally corrupt files surface the scan error rather
-//! than a fake empty form.
+//! files are decrypted by the document layer before form
+//! parsing (see [`crate::decrypt`]); scanned directly, an
+//! encrypted or structurally corrupt file surfaces the scan
+//! error rather than a fake empty form.
 //! XFA forms are detected (`/XFA`) and reported, not filled.
 //! Writing filled values back into the PDF bytes is a later slice
 //! (it needs appearance-stream regeneration to look right in other

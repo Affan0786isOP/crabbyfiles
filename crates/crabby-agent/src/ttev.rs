@@ -658,12 +658,12 @@ impl SemanticApp for TaskManagerApp {
                 arg_str(args, "expected_name")?
             ),
             "suspend_process" => format!(
-                "Suspend pid {} ({:?}) with SIGSTOP; exact pid+name rechecked, undo resumes with SIGCONT",
+                "Suspend pid {} ({:?}) (SIGSTOP on Unix, NtSuspendProcess on Windows); exact pid+name rechecked, undo resumes it",
                 arg_u64(args, "pid")?,
                 arg_str(args, "expected_name")?
             ),
             "set_priority" => format!(
-                "Set pid {} ({:?}) nice to {}; exact pid+name rechecked, undo restores the previous nice where readable",
+                "Set pid {} ({:?}) nice to {} (Windows: mapped to a priority class); exact pid+name rechecked, undo restores the previous nice where readable",
                 arg_u64(args, "pid")?,
                 arg_str(args, "expected_name")?,
                 arg_i64(args, "nice")?
@@ -804,7 +804,9 @@ impl SemanticApp for TaskManagerApp {
                         ("pid", Json::Num(pid as f64)),
                         ("message", Json::s(msg)),
                     ]),
-                    format!("Resume pid {pid} ({name:?}) with SIGCONT"),
+                    format!(
+                        "Resume pid {pid} ({name:?}) (SIGCONT on Unix, NtResumeProcess on Windows)"
+                    ),
                     Json::obj(vec![
                         ("op", Json::s("resume_process")),
                         ("pid", Json::Num(pid as f64)),

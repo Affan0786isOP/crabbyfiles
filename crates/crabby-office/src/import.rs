@@ -2189,10 +2189,24 @@ fn xlsx_sheet(
                     }),
                 };
             }
-            if let Some(input) = input {
-                if !input.is_empty() || format != CellFormat::default() {
-                    sheet.cells.insert(addr, Cell { input, format });
+            match input {
+                Some(input) => {
+                    if !input.is_empty() || format != CellFormat::default() {
+                        sheet.cells.insert(addr, Cell { input, format });
+                    }
                 }
+                // Style-only cell (formatting, no value): keep
+                // it so the formatting survives a round-trip.
+                None if format != CellFormat::default() => {
+                    sheet.cells.insert(
+                        addr,
+                        Cell {
+                            input: String::new(),
+                            format,
+                        },
+                    );
+                }
+                None => {}
             }
         }
     }

@@ -37,7 +37,12 @@ fastest/slowest highlighting and average), Timer (presets,
 custom durations, progress bars), Alarms (editor with repeat
 days, toggle switches, snooze / dismiss banner when
 ringing), Focus (pomodoro cycles with progress ring, cycle
-dots, configurable durations and totals). Space
+dots, configurable durations and totals). Spacedots, configurable durations and totals). The world clock
+filters by city/country search (Enter selects the first
+match); stopwatch laps show the gap to the fastest lap with
+spread and a projected 10-lap total; the alarm editor lists
+the next-up schedule and a ringing alarm snoozes 5, 10 or
+30 minutes. Space
 starts/pauses the stopwatch or focus phase, L records a lap.
 
 Local offset discovery follows the Crabby Shell precedent:

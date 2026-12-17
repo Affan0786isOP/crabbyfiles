@@ -19,10 +19,14 @@
 //! so a non-faststart file whose `moov` sits past any head
 //! window still probes without reading the media payload.
 //!
-//! Embedded text subtitle cues are extracted from the sample
-//! tables by [`extract_subtitle_cues`] (`tx3g`/`text`/`wvtt`/
-//! `stpp`; other entries and fragmented samples are named
-//! skips, not silent gaps).
+//! Embedded subtitle cues are extracted by
+//! [`extract_subtitle_cues`] from the sample tables and
+//! from fragmented-MP4 `moof`/`traf` samples alike
+//! (`tx3g`/`text`/`wvtt`/`stpp` text, plus CEA-608 closed
+//! captions from `c608`/`clcp` tracks via
+//! [`crate::cea608`]); other entries (`c708` CEA-708,
+//! generic `sbtl`/`subt`, ...) are named skips, not silent
+//! gaps.
 //!
 //! What is not: no enclosed audio/video codec is decoded
 //! here. AAC/ALAC (and H.264/HEVC video) stay honest stubs
@@ -313,7 +317,7 @@ impl Mp4Track {
             || (self.kind == TrackKind::Text
                 && matches!(
                     self.sample_entry.as_str(),
-                    "tx3g" | "text" | "stpp" | "wvtt" | "sbtl" | "subt" | "clcp"
+                    "tx3g" | "text" | "stpp" | "wvtt" | "sbtl" | "subt" | "clcp" | "c608" | "c708"
                 ))
     }
 
@@ -623,7 +627,8 @@ pub fn codec_label(entry: &str, esds: Option<&EsdsInfo>) -> String {
         "stpp" => "XML subtitles (TTML)",
         "wvtt" => "WebVTT subtitles",
         "sbtl" | "subt" => "Subtitles",
-        "clcp" => "Closed captions",
+        "clcp" | "c608" => "CEA-608 closed captions",
+        "c708" => "CEA-708 closed captions",
         "meta" => "Timed metadata",
         "tmcd" => "Timecode",
         "" => "unknown codec",
@@ -1342,13 +1347,15 @@ fn track_kind(handler: &str, entry: &str) -> TrackKind {
     match handler {
         "vide" => TrackKind::Video,
         "soun" => TrackKind::Audio,
-        "sbtl" | "subt" => TrackKind::Subtitle,
+        "sbtl" | "subt" | "clcp" => TrackKind::Subtitle,
         "text" => TrackKind::Text,
         "hint" => TrackKind::Hint,
         "meta" => TrackKind::Metadata,
         "chap" => TrackKind::Chapter,
         _ => match entry {
-            "tx3g" | "text" | "stpp" | "wvtt" | "sbtl" | "subt" | "clcp" => TrackKind::Subtitle,
+            "tx3g" | "text" | "stpp" | "wvtt" | "sbtl" | "subt" | "clcp" | "c608" | "c708" => {
+                TrackKind::Subtitle
+            }
             _ => TrackKind::Other,
         },
     }
@@ -2487,12 +2494,16 @@ fn parse_chpl(body: &[u8], info: &mut Mp4Info) -> Result<()> {
 /// muxer embedded in the text is *not* removed here); for
 /// `wvtt` the `vttc`/`payl` text; for `stpp` the TTML `<p>`
 /// text with tags removed and entities decoded (see
-/// [`extract_subtitle_cues`] for the TTML limits). Display
+/// [`extract_subtitle_cues`] for the TTML limits); for
+/// `c608`/`clcp` the CEA-608 caption text as displayed
+/// (rows joined by `\n`, attributes dropped). Display
 /// cleaning lives in [`crate::subtitles::CueSheet::from_mp4`].
-/// `end_secs` is the sample's presentation end (start plus its
-/// `stts` delta, mapped through `ctts`/`elst`); it is `None`
-/// only for a zero-delta sample, whose end the container does
-/// not state.
+/// `end_secs` is the presentation end (sample start plus
+/// its delta, mapped through composition offsets and the
+/// edit list; for CEA-608, when the caption was erased or
+/// replaced); it is `None` only when the container states
+/// no end (zero/undeclared delta, caption still displayed
+/// at stream end).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mp4SubtitleCue {
     pub start_secs: f64,
@@ -2512,8 +2523,8 @@ pub struct Mp4SubtitleCues {
 }
 
 /// An embedded subtitle track whose cues were not extracted,
-/// with the reason (unsupported sample entry, fragmented
-/// samples, duplicate track id, zero timescale).
+/// with the reason (unsupported sample entry, duplicate
+/// track id, zero timescale).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mp4SkippedSubtitleTrack {
     pub track_id: u32,
@@ -2543,7 +2554,9 @@ pub struct Mp4SubtitleExtraction {
     /// Non-fatal oddities (malformed modifier tails ignored,
     /// unsupported edit-list segments skipped, ...), capped.
     pub warnings: Vec<String>,
-    /// Container duration from the probe, when declared.
+    /// Container duration from the probe, when declared;
+    /// in a fragmented file that declares none, the
+    /// subtitle samples' own presentation end.
     pub duration_secs: Option<f64>,
 }
 
@@ -2559,15 +2572,24 @@ impl Mp4SubtitleExtraction {
 /// True for the embedded subtitle sample entries whose cues
 /// [`extract_subtitle_cues`] extracts: `tx3g` (3GPP timed
 /// text / mov_text), `text` (QuickTime text), `wvtt`
-/// (WebVTT-in-MP4) and `stpp` (TTML-in-MP4).
+/// (WebVTT-in-MP4), `stpp` (TTML-in-MP4), and CEA-608
+/// closed captions (`c608`, the QuickTime caption-track
+/// entry under a `clcp` handler, and `clcp` itself as some
+/// muxers write it as the entry). `c708` CEA-708 captions
+/// are recognised as subtitle tracks but not decoded.
 pub fn embedded_subtitle_codec_supported(sample_entry: &str) -> bool {
-    matches!(sample_entry, "tx3g" | "text" | "wvtt" | "stpp")
+    matches!(
+        sample_entry,
+        "tx3g" | "text" | "wvtt" | "stpp" | "c608" | "clcp"
+    )
 }
 
 fn skipped_reason(sample_entry: &str) -> String {
     match sample_entry {
         "" => "subtitle track declares no sample entry".to_string(),
-        "clcp" => "clcp closed captions are binary CEA-608/708 data; not decoded".to_string(),
+        "c708" => "c708 CEA-708 closed captions (ccdp Caption Distribution \
+                   Packets) are not decoded yet"
+            .to_string(),
         "sbtl" | "subt" => format!(
             "generic '{sample_entry}' subtitle sample entry; the payload \
              format is not identified by the entry alone, cues not extracted"
@@ -2582,15 +2604,49 @@ fn push_warning(warnings: &mut Vec<String>, msg: String) {
     }
 }
 
-/// Extract timed cues from every embedded text subtitle track
-/// in an MP4/M4A/MOV buffer, walking each subtitle track's
-/// sample tables (`stts`/`ctts` timing, `stsz`/`stz2` sizes,
-/// `stsc` chunk mapping, `stco`/`co64` chunk offsets) and
-/// reading the sample payloads they point at. Presentation
-/// times apply the `ctts` composition offset and the `elst`
-/// edit list (empty edits shift, media-time offsets and
-/// clipping are honoured, rate scaling is applied; dwell
-/// rate-0 and reverse segments are skipped with a warning).
+/// One subtitle sample located in the buffer, from either
+/// the sample tables or a movie fragment, before payload
+/// decoding and edit-list mapping.
+struct RawSample<'a> {
+    entry: String,
+    /// Composition (presentation) time in media timescale
+    /// units, before the edit list.
+    composition_ticks: i64,
+    delta_ticks: u32,
+    payload: &'a [u8],
+}
+
+/// A supported subtitle track being extracted: its sample
+/// tables' edit list and entries, plus every sample found
+/// for it (sample-table samples first, then fragment
+/// samples in file order).
+struct PendingTrack<'a> {
+    /// Index into `Mp4Info::tracks`.
+    track_index: usize,
+    entries: Vec<String>,
+    edits: Vec<EditSegment>,
+    samples: Vec<RawSample<'a>>,
+    /// Decode time the sample tables end at; a first
+    /// fragment without `tfdt` continues from here (zero
+    /// for the usual empty fragmented sample table).
+    table_delta_ticks: i64,
+}
+
+/// Extract timed cues from every embedded subtitle track
+/// in an MP4/M4A/MOV buffer. Samples come from each
+/// track's sample tables (`stts`/`ctts` timing,
+/// `stsz`/`stz2` sizes, `stsc` chunk mapping, `stco`/`co64`
+/// chunk offsets) and, in a fragmented file, from its
+/// `moof`/`traf` fragments (`tfhd` defaults and base-data
+/// offset, `tfdt` decode time, `trun` runs, `mvex`/`trex`
+/// defaults; the implicit base-offset rule and
+/// continue-after-previous-run `trun`s are honoured).
+/// Presentation times apply composition offsets and the
+/// `elst` edit list (empty edits shift, media-time offsets
+/// and clipping are honoured, rate scaling is applied;
+/// dwell rate-0 and reverse segments are skipped with a
+/// warning). A hybrid file's table and fragment samples
+/// merge in presentation order.
 ///
 /// Track metadata comes from [`parse_mp4`], so the same
 /// defensive box validation applies; QuickTime chapter tracks
@@ -2598,24 +2654,36 @@ fn push_warning(warnings: &mut Vec<String>, msg: String) {
 /// neither extracted nor reported as skipped. Unsupported
 /// sample entries are reported in `skipped_tracks`, not
 /// treated as errors. Structurally corrupt sample tables
-/// (count mismatches between `stts`/`ctts`/`stsz`/`stsc`,
-/// a missing or duplicated table, a bad `stsc` run, ...)
-/// are refused with an error naming the table. Samples whose
-/// bytes lie past the buffer are dropped and flagged
-/// `truncated` instead, so a head window still yields the
-/// cues it contains.
+/// or fragments (count mismatches between `stts`/`ctts`/
+/// `stsz`/`stsc`, a missing or duplicated table, a bad
+/// `stsc` run, a `trun` claiming samples past its box, a
+/// first `trun` with no `data-offset` to locate its
+/// samples, ...) are refused with an error naming the box;
+/// corruption inside a fragment of a track that is not
+/// being extracted is a warning and that fragment is
+/// skipped. Samples whose bytes lie past the buffer are
+/// dropped and flagged `truncated` instead, so a head
+/// window still yields the cues it contains. A supported
+/// track with no samples at all (an init segment) extracts
+/// as a track with zero cues, not a skip.
 ///
-/// Limits: fragmented MP4 (`moof`/`traf`) subtitle samples
-/// are not extracted (reported as skipped when the sample
-/// table is empty, as every fragmented file's is); `stpp`
-/// TTML support reads `<p>` elements with `begin`/`end`/`dur`
-/// treated as offsets from the sample's presentation start
-/// (clock and offset time expressions; frame/tick expressions
-/// fall back to the sample interval) and does not apply
-/// ancestor `<div>`/`<body>` timing or styling; `tx3g`/`text`
-/// styling modifiers are stripped, not rendered, and text
-/// must be UTF-8 or BOM-marked UTF-16 (legacy MacRoman
-/// QuickTime text is dropped, not guessed).
+/// Limits: `stpp` TTML support reads `<p>` elements with
+/// `begin`/`end`/`dur` treated as offsets from the sample's
+/// presentation start (clock and offset time expressions;
+/// frame/tick expressions fall back to the sample interval)
+/// and does not apply ancestor `<div>`/`<body>` timing or
+/// styling; `tx3g`/`text` styling modifiers are stripped,
+/// not rendered, and text must be UTF-8 or BOM-marked
+/// UTF-16 (legacy MacRoman QuickTime text is dropped, not
+/// guessed). CEA-608 (`c608`/`clcp`) decoding covers the
+/// primary data channel of `cdat` (CC1), or of `cdt2`
+/// (CC3) when a sample carries no `cdat`, in pop-on,
+/// roll-up and paint-on modes with plain-text cues (see
+/// [`crate::cea608`]); the second data channel, XDS and
+/// text mode are skipped with a warning, and CEA-708
+/// (`c708`) is a named skip. Fragment samples whose
+/// duration no `trun`/`tfhd`/`trex` declares get an
+/// unknown cue end and do not advance the decode clock.
 pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
     let info = parse_mp4(data)?;
     let trak_bodies = locate_trak_bodies(data)?;
@@ -2635,7 +2703,9 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
         duration_secs: info.duration_secs,
     };
     let mut seen_ids: Vec<u32> = Vec::new();
-    for (track, trak_body) in info.tracks.iter().zip(trak_bodies.iter()) {
+    let mut pending: Vec<PendingTrack> = Vec::new();
+    for (track_index, (track, trak_body)) in info.tracks.iter().zip(trak_bodies.iter()).enumerate()
+    {
         if !track.is_subtitle() {
             continue;
         }
@@ -2665,16 +2735,54 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
             );
             continue;
         }
-        if info.fragmented && track.sample_count == 0 {
-            skip(
-                &mut extraction,
-                "fragmented MP4: subtitle samples live in moof fragments, \
-                 which are not extracted yet"
-                    .to_string(),
-            );
-            continue;
+        let tables = parse_sample_tables(trak_body, track.id)?;
+        if tables.entries.is_empty() {
+            return invalid(format!(
+                "stsd: subtitle track {} declares no sample entries",
+                track.id
+            ));
         }
-        let cues = extract_track_cues(data, &info, track, trak_body, &mut extraction)?;
+        let (samples, table_delta_ticks) =
+            collect_table_samples(data, track, &tables, &mut extraction)?;
+        pending.push(PendingTrack {
+            track_index,
+            entries: tables.entries,
+            edits: tables.edits,
+            samples,
+            table_delta_ticks,
+        });
+    }
+    if info.fragmented && !pending.is_empty() {
+        collect_fragment_samples(data, &info, &mut pending, &mut extraction)?;
+    }
+    // A fragmented file often declares no movie/track
+    // duration; the subtitle samples' own presentation end
+    // (edit list aside) is a stated bound, not an invented
+    // one, and lets an open-ended final caption close.
+    if extraction.duration_secs.is_none() {
+        let mut end: Option<f64> = None;
+        for track_pending in &pending {
+            if !track_pending.edits.is_empty() {
+                continue;
+            }
+            let track = &info.tracks[track_pending.track_index];
+            for sample in &track_pending.samples {
+                let sample_end = (sample.composition_ticks + sample.delta_ticks as i64) as f64
+                    / track.timescale as f64;
+                end = Some(end.map_or(sample_end, |e: f64| e.max(sample_end)));
+            }
+        }
+        extraction.duration_secs = end.filter(|e| *e > 0.0);
+    }
+    for track_pending in &mut pending {
+        let track = &info.tracks[track_pending.track_index];
+        let cues = cues_from_samples(
+            &mut track_pending.samples,
+            &info,
+            track,
+            &track_pending.edits,
+            &mut extraction,
+        )?;
         extraction.tracks.push(Mp4SubtitleCues {
             track_id: track.id,
             sample_entry: track.sample_entry.clone(),
@@ -3087,25 +3195,23 @@ fn map_through_edits(
     Ok(out)
 }
 
-fn extract_track_cues(
-    data: &[u8],
-    info: &Mp4Info,
+/// Locate a track's sample-table samples in the buffer.
+/// Returns the samples and the decode time (media ticks)
+/// the table ends at. Unsupported-entry, oversized and
+/// past-the-buffer samples are dropped here (counted in
+/// the extraction); zero-size samples are gaps.
+fn collect_table_samples<'a>(
+    data: &'a [u8],
     track: &Mp4Track,
-    trak_body: &[u8],
+    tables: &SampleTables,
     extraction: &mut Mp4SubtitleExtraction,
-) -> Result<Vec<Mp4SubtitleCue>> {
-    let tables = parse_sample_tables(trak_body, track.id)?;
-    if tables.entries.is_empty() {
-        return invalid(format!(
-            "stsd: subtitle track {} declares no sample entries",
-            track.id
-        ));
-    }
+) -> Result<(Vec<RawSample<'a>>, i64)> {
     let Some(sizes) = &tables.sizes else {
         // No size table: only honest when the track also
-        // declares no samples (handled as zero cues).
+        // declares no samples (the fragmented case; its
+        // samples arrive via moof fragments).
         if track.sample_count == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         return invalid(format!(
             "stsz: subtitle track {} declares {} samples but has no stsz/stz2",
@@ -3114,7 +3220,7 @@ fn extract_track_cues(
     };
     let sample_count = sizes.len();
     if sample_count == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let stts = tables.stts.as_ref().ok_or_else(|| {
         Mp4Error::Invalid(format!(
@@ -3227,56 +3333,124 @@ fn extract_track_cues(
             "stsc/stco: chunks hold {sample_idx} samples, stsz declares {sample_count}"
         ));
     }
-    let mut cues: Vec<Mp4SubtitleCue> = Vec::new();
-    let mut text_bytes = 0usize;
+    let mut samples: Vec<RawSample> = Vec::new();
     let mut decode_time: i64 = 0;
     for (i, &(offset, size, description)) in layout.iter().enumerate() {
         let delta = deltas[i];
         let composition_time = decode_time.saturating_add(offsets[i]);
         decode_time = decode_time.saturating_add(delta as i64);
+        if size == 0 {
+            continue; // gap sample
+        }
         let entry = &tables.entries[(description - 1) as usize];
-        if !embedded_subtitle_codec_supported(entry) {
-            extraction.dropped_cues += 1;
-            push_warning(
-                &mut extraction.warnings,
-                format!(
-                    "track {}: samples with '{entry}' sample entry are not extracted",
-                    track.id
-                ),
+        if let Some(payload) =
+            locate_sample_payload(data, offset, size, entry, track.id, extraction)
+        {
+            samples.push(RawSample {
+                entry: entry.clone(),
+                composition_ticks: composition_time,
+                delta_ticks: delta,
+                payload,
+            });
+        }
+    }
+    Ok((samples, decode_time))
+}
+
+/// Shared sample gate for table and fragment samples:
+/// unsupported entry, oversized sample and bytes past the
+/// buffer are dropped (counted, warned, truncation
+/// flagged); anything else returns its payload slice.
+fn locate_sample_payload<'a>(
+    data: &'a [u8],
+    offset: u64,
+    size: u32,
+    entry: &str,
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Option<&'a [u8]> {
+    if !embedded_subtitle_codec_supported(entry) {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!("track {track_id}: samples with '{entry}' sample entry are not extracted"),
+        );
+        return None;
+    }
+    if size as usize > MAX_TEXT_BYTES {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: subtitle sample of {size} bytes exceeds the \
+                 {MAX_TEXT_BYTES}-byte cue cap; dropped"
+            ),
+        );
+        return None;
+    }
+    let start = usize::try_from(offset).ok()?;
+    let payload = data.get(start..start.saturating_add(size as usize));
+    if payload.is_none() {
+        // Past the buffer: truncated file/head window.
+        // (A corrupt offset lands here too; it is flagged,
+        // never silently read as something else.)
+        extraction.truncated = true;
+        extraction.dropped_cues += 1;
+    }
+    payload
+}
+
+/// Decode one track's located samples (table and fragment
+/// samples merged in presentation order) into cues.
+/// Text samples decode independently; CEA-608 samples
+/// feed one stateful decoder in media time and its cues
+/// are then mapped through the edit list like the rest.
+fn cues_from_samples(
+    samples: &mut [RawSample],
+    info: &Mp4Info,
+    track: &Mp4Track,
+    edits: &[EditSegment],
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Result<Vec<Mp4SubtitleCue>> {
+    samples.sort_by_key(|sample| sample.composition_ticks);
+    let mut cues: Vec<Mp4SubtitleCue> = Vec::new();
+    let mut text_bytes = 0usize;
+    let check_text_cap = |text_bytes: &mut usize, len: usize| -> Result<()> {
+        *text_bytes += len;
+        if *text_bytes > MAX_SUBTITLE_TEXT_BYTES {
+            return invalid(format!(
+                "subtitle track {}: cue text exceeds the \
+                 {MAX_SUBTITLE_TEXT_BYTES}-byte cap",
+                track.id
+            ));
+        }
+        Ok(())
+    };
+    let mut cea608: Option<crate::cea608::Cea608Decoder> = None;
+    for sample in samples.iter() {
+        if sample.entry == "c608" || sample.entry == "clcp" {
+            let decoder = cea608.get_or_insert_with(crate::cea608::Cea608Decoder::new);
+            feed_clcp_sample(
+                sample.payload,
+                sample.composition_ticks as f64 / track.timescale as f64,
+                sample.delta_ticks as f64 / track.timescale as f64,
+                decoder,
+                track.id,
+                extraction,
             );
             continue;
         }
-        if size as usize > MAX_TEXT_BYTES {
-            extraction.dropped_cues += 1;
-            push_warning(
-                &mut extraction.warnings,
-                format!(
-                    "track {}: subtitle sample of {size} bytes exceeds the \
-                     {MAX_TEXT_BYTES}-byte cue cap; dropped",
-                    track.id
-                ),
-            );
-            continue;
-        }
-        let start = offset as usize;
-        let Some(payload) = data.get(start..start.saturating_add(size as usize)) else {
-            // Past the buffer: truncated file/head window.
-            // (A corrupt offset lands here too; it is flagged,
-            // never silently read as something else.)
-            extraction.truncated = true;
-            extraction.dropped_cues += 1;
-            continue;
-        };
-        let payload_cues = decode_sample_payload(entry, payload, track.id, extraction);
+        let payload_cues =
+            decode_sample_payload(&sample.entry, sample.payload, track.id, extraction);
         if payload_cues.is_empty() {
             continue;
         }
         let intervals = map_through_edits(
-            &tables.edits,
+            edits,
             info.movie_timescale,
             track.timescale,
-            composition_time,
-            delta,
+            sample.composition_ticks,
+            sample.delta_ticks,
             track.id,
             &mut extraction.warnings,
         )?;
@@ -3296,18 +3470,66 @@ fn extract_track_cues(
                         continue;
                     }
                 }
-                text_bytes += payload_cue.text.len();
-                if text_bytes > MAX_SUBTITLE_TEXT_BYTES {
-                    return invalid(format!(
-                        "subtitle track {}: cue text exceeds the \
-                         {MAX_SUBTITLE_TEXT_BYTES}-byte cap",
-                        track.id
-                    ));
-                }
+                check_text_cap(&mut text_bytes, payload_cue.text.len())?;
                 cues.push(Mp4SubtitleCue {
                     start_secs,
                     end_secs,
                     text: payload_cue.text.clone(),
+                });
+            }
+        }
+    }
+    if let Some(decoder) = cea608 {
+        if decoder.skipped_channel2 > 0 {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: {} CEA-608 second-channel (CC2/CC4) pair(s) skipped; \
+                     only the primary channel is decoded",
+                    track.id, decoder.skipped_channel2
+                ),
+            );
+        }
+        if decoder.skipped_other > 0 {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: {} CEA-608 XDS/text-mode/unrecognised pair(s) skipped",
+                    track.id, decoder.skipped_other
+                ),
+            );
+        }
+        for (start_secs, end_secs, text) in decoder.finish() {
+            // Map the media-time caption through the edit
+            // list (empty edits shift it, clipping trims it,
+            // a repeated segment repeats it).
+            let start_ticks = (start_secs * track.timescale as f64).round() as i64;
+            let delta_ticks = end_secs
+                .map(|end| {
+                    ((end - start_secs) * track.timescale as f64)
+                        .round()
+                        .clamp(0.0, u32::MAX as f64) as u32
+                })
+                .unwrap_or(0);
+            let intervals = map_through_edits(
+                edits,
+                info.movie_timescale,
+                track.timescale,
+                start_ticks,
+                delta_ticks,
+                track.id,
+                &mut extraction.warnings,
+            )?;
+            for (interval_start, interval_end) in intervals {
+                check_text_cap(&mut text_bytes, text.len())?;
+                cues.push(Mp4SubtitleCue {
+                    start_secs: interval_start,
+                    end_secs: if end_secs.is_some() {
+                        interval_end
+                    } else {
+                        None
+                    },
+                    text: text.clone(),
                 });
             }
         }
@@ -3318,6 +3540,662 @@ fn extract_track_cues(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(cues)
+}
+
+/// Feed one `c608`/`clcp` sample to the CEA-608 decoder:
+/// a sequence of atoms, `cdat` carrying field-1 byte pairs
+/// and `cdt2` field-2 pairs, one pair per video frame, so
+/// pair times spread evenly across the sample interval.
+/// `cdat` (CC1) wins when both are present; a `cdt2`-only
+/// sample decodes CC3. Unknown atoms are skipped. A
+/// sample with no caption atom, or a malformed atom walk,
+/// is dropped and counted.
+fn feed_clcp_sample(
+    payload: &[u8],
+    start_secs: f64,
+    duration_secs: f64,
+    decoder: &mut crate::cea608::Cea608Decoder,
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) {
+    let mut cdat: Option<&[u8]> = None;
+    let mut cdt2: Option<&[u8]> = None;
+    let result = for_each_child(payload, "clcp sample", &mut |typ, body| {
+        match typ {
+            b"cdat" => cdat = Some(body),
+            b"cdt2" => cdt2 = Some(body),
+            _ => {}
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!("track {track_id}: malformed clcp sample atoms; dropped"),
+        );
+        return;
+    }
+    if cdat.is_some() && cdt2.is_some() {
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: clcp samples carry both cdat (field 1) and \
+                 cdt2 (field 2); decoding field 1 only"
+            ),
+        );
+    }
+    let Some(pairs) = cdat.or(cdt2) else {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!("track {track_id}: clcp sample has no cdat/cdt2 caption atom; dropped"),
+        );
+        return;
+    };
+    if pairs.len() % 2 != 0 {
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: clcp caption atom has an odd byte count; \
+                 trailing byte ignored"
+            ),
+        );
+    }
+    let pair_count = pairs.len() / 2;
+    for (i, pair) in pairs.chunks_exact(2).enumerate() {
+        let time = if pair_count > 0 && duration_secs > 0.0 {
+            start_secs + duration_secs * i as f64 / pair_count as f64
+        } else {
+            start_secs
+        };
+        decoder.feed_pair(pair[0], pair[1], time);
+    }
+}
+
+// ------------------------------------------------------------------
+// Fragmented MP4 (moof/traf) subtitle samples
+// ------------------------------------------------------------------
+
+/// Child boxes of a parent payload with their offsets
+/// relative to the parent payload start, refusing any
+/// child that claims bytes past the parent.
+fn child_boxes<'a>(data: &'a [u8], ctx: &str) -> Result<Vec<([u8; 4], &'a [u8], usize)>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some((header, end)) = read_header(data, pos, ctx)? {
+        if out.len() >= MAX_BOXES_PER_PARENT {
+            return invalid(format!("{ctx}: more than {MAX_BOXES_PER_PARENT} boxes"));
+        }
+        if end > data.len() as u64 {
+            return invalid(format!(
+                "{ctx}: box '{}' at {pos} claims {} bytes, parent has {}",
+                fourcc_text(&header.typ),
+                end - pos as u64,
+                data.len() - pos
+            ));
+        }
+        out.push((header.typ, &data[header.body_start..header.body_end], pos));
+        pos = header.body_end;
+    }
+    Ok(out)
+}
+
+/// `mvex`/`trex` per-track sample defaults.
+#[derive(Clone, Copy, Default)]
+struct TrexDefaults {
+    description: u32,
+    duration: u32,
+    size: u32,
+}
+
+fn parse_trex_defaults(
+    moov: &[u8],
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Vec<(u32, TrexDefaults)> {
+    let mut defaults: Vec<(u32, TrexDefaults)> = Vec::new();
+    let Ok(moov_children) = child_boxes(moov, "moov") else {
+        return defaults;
+    };
+    for (typ, mvex, _) in moov_children {
+        if &typ != b"mvex" {
+            continue;
+        }
+        let Ok(mvex_children) = child_boxes(mvex, "mvex") else {
+            push_warning(
+                &mut extraction.warnings,
+                "mvex: malformed child boxes; trex defaults ignored".to_string(),
+            );
+            continue;
+        };
+        for (typ, trex, _) in mvex_children {
+            if &typ != b"trex" {
+                continue;
+            }
+            let parsed = (|| -> Result<(u32, TrexDefaults)> {
+                table_version(trex, "trex", &[0])?;
+                need(trex, 24, "trex")?;
+                Ok((
+                    be32(trex, 4).unwrap_or(0),
+                    TrexDefaults {
+                        description: be32(trex, 8).unwrap_or(0),
+                        duration: be32(trex, 12).unwrap_or(0),
+                        size: be32(trex, 16).unwrap_or(0),
+                    },
+                ))
+            })();
+            match parsed {
+                Ok((track_id, trex_defaults)) => {
+                    if defaults.iter().any(|(id, _)| *id == track_id) {
+                        push_warning(
+                            &mut extraction.warnings,
+                            format!("trex: duplicate defaults for track {track_id}; first wins"),
+                        );
+                    } else {
+                        defaults.push((track_id, trex_defaults));
+                    }
+                }
+                Err(e) => push_warning(&mut extraction.warnings, e.to_string()),
+            }
+        }
+    }
+    defaults
+}
+
+/// Parsed `tfhd`: track id, base-data-offset anchor and
+/// per-fragment sample defaults.
+struct Tfhd {
+    track_id: u32,
+    base_data_offset: Option<u64>,
+    default_base_is_moof: bool,
+    description: Option<u32>,
+    duration: Option<u32>,
+    size: Option<u32>,
+}
+
+fn parse_tfhd(body: &[u8]) -> Result<Tfhd> {
+    let version = full_box_version(body, "tfhd")?;
+    if version != 0 {
+        return invalid(format!("tfhd: unsupported version {version}"));
+    }
+    let flags = be32(body, 0).unwrap_or(0) & 0x00FF_FFFF;
+    need(body, 8, "tfhd")?;
+    let mut pos = 8usize;
+    let take32 = |pos: &mut usize, ctx: &str| -> Result<u32> {
+        let value = be32(body, *pos)
+            .ok_or_else(|| Mp4Error::Invalid(format!("tfhd: truncated {ctx} field")))?;
+        *pos += 4;
+        Ok(value)
+    };
+    let base_data_offset = if flags & 0x00_0001 != 0 {
+        let value = be64(body, pos)
+            .ok_or_else(|| Mp4Error::Invalid("tfhd: truncated base-data-offset".to_string()))?;
+        pos += 8;
+        Some(value)
+    } else {
+        None
+    };
+    let description = if flags & 0x00_0002 != 0 {
+        Some(take32(&mut pos, "sample-description-index")?)
+    } else {
+        None
+    };
+    let duration = if flags & 0x00_0008 != 0 {
+        Some(take32(&mut pos, "default-sample-duration")?)
+    } else {
+        None
+    };
+    let size = if flags & 0x00_0010 != 0 {
+        Some(take32(&mut pos, "default-sample-size")?)
+    } else {
+        None
+    };
+    // default-sample-flags (0x20) carry sync/dependency
+    // bits subtitle extraction does not need.
+    Ok(Tfhd {
+        track_id: be32(body, 4).unwrap_or(0),
+        base_data_offset,
+        default_base_is_moof: flags & 0x02_0000 != 0,
+        description,
+        duration,
+        size,
+    })
+}
+
+fn parse_tfdt(body: &[u8]) -> Result<i64> {
+    let version = full_box_version(body, "tfdt")?;
+    let ticks = match version {
+        0 => {
+            need(body, 8, "tfdt")?;
+            be32(body, 4).unwrap_or(0) as u64
+        }
+        1 => {
+            need(body, 12, "tfdt")?;
+            be64(body, 4).unwrap_or(0)
+        }
+        other => return invalid(format!("tfdt: unsupported version {other}")),
+    };
+    i64::try_from(ticks)
+        .map_err(|_| Mp4Error::Invalid("tfdt: base decode time overflows".to_string()))
+}
+
+/// Walk every `moof` in file order and append its subtitle
+/// samples to the pending tracks. Fragments of tracks not
+/// being extracted are still walked (their data end
+/// anchors a following implicit-base `traf`), but their
+/// samples are not materialised and their corruption is a
+/// warning, not an error.
+fn collect_fragment_samples<'a>(
+    data: &'a [u8],
+    info: &Mp4Info,
+    pending: &mut [PendingTrack<'a>],
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Result<()> {
+    // Top-level walk with offsets (already validated by
+    // parse_mp4; a clamped payload box ends the walk).
+    let mut moov: Option<&[u8]> = None;
+    let mut moofs: Vec<(u64, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while let Some((header, end)) = read_header(data, pos, "top level")? {
+        if end > data.len() as u64 {
+            extraction.truncated = true;
+            break;
+        }
+        match &header.typ {
+            b"moov" => moov = Some(&data[header.body_start..header.body_end]),
+            b"moof" => moofs.push((pos as u64, &data[header.body_start..header.body_end])),
+            _ => {}
+        }
+        pos = header.body_end;
+    }
+    let trex_defaults = moov
+        .map(|moov| parse_trex_defaults(moov, extraction))
+        .unwrap_or_default();
+    // Next decode time per track, seeded from the sample
+    // tables so a tfdt-less first fragment continues a
+    // hybrid file's table samples.
+    let mut cursors: Vec<(u32, i64)> = pending
+        .iter()
+        .map(|p| (info.tracks[p.track_index].id, p.table_delta_ticks))
+        .collect();
+
+    for (moof_offset, moof_body) in moofs {
+        let traf_boxes = match child_boxes(moof_body, "moof") {
+            Ok(boxes) => boxes,
+            Err(e) => {
+                // A moof whose children do not fit cannot be
+                // attributed to a track; skip it whole.
+                push_warning(
+                    &mut extraction.warnings,
+                    format!("moof at {moof_offset}: {e}; fragment skipped"),
+                );
+                continue;
+            }
+        };
+        // Implicit base anchor: the first traf counts from
+        // the moof start, later trafs from the end of the
+        // preceding traf's data.
+        let mut prev_data_end: u64 = moof_offset;
+        let mut first_traf = true;
+        for (typ, traf_body, _) in traf_boxes {
+            if &typ != b"traf" {
+                continue;
+            }
+            match process_traf(
+                data,
+                info,
+                pending,
+                &trex_defaults,
+                &mut cursors,
+                moof_offset,
+                traf_body,
+                first_traf,
+                prev_data_end,
+                extraction,
+            ) {
+                Ok(Some(data_end)) => prev_data_end = data_end,
+                Ok(None) => {}
+                Err((track_id, e)) => {
+                    let extracted = pending
+                        .iter()
+                        .any(|p| info.tracks[p.track_index].id == track_id);
+                    if extracted {
+                        return Err(e);
+                    }
+                    push_warning(
+                        &mut extraction.warnings,
+                        format!("moof at {moof_offset}: {e}; fragment skipped"),
+                    );
+                }
+            }
+            first_traf = false;
+        }
+    }
+    Ok(())
+}
+
+/// Process one `traf`: resolve its base data offset and
+/// decode clock, walk its `trun` runs, and append samples
+/// when the track is being extracted. Returns the end of
+/// the fragment's sample data (the next implicit base),
+/// or `None` when it defines no data. Errors carry the
+/// track id when known (0 when the `tfhd` itself is
+/// unusable) so the caller can refuse corruption in an
+/// extracted track and merely skip it in others.
+#[allow(clippy::too_many_arguments)]
+fn process_traf<'a>(
+    data: &'a [u8],
+    info: &Mp4Info,
+    pending: &mut [PendingTrack<'a>],
+    trex_defaults: &[(u32, TrexDefaults)],
+    cursors: &mut Vec<(u32, i64)>,
+    moof_offset: u64,
+    traf_body: &[u8],
+    first_traf: bool,
+    prev_data_end: u64,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> std::result::Result<Option<u64>, (u32, Mp4Error)> {
+    let children = child_boxes(traf_body, "traf").map_err(|e| (0, e))?;
+    let mut tfhd: Option<Tfhd> = None;
+    let mut tfdt: Option<i64> = None;
+    let mut truns: Vec<&[u8]> = Vec::new();
+    for (typ, body, _) in children {
+        match &typ {
+            b"tfhd" => {
+                let parsed = parse_tfhd(body).map_err(|e| (0, e))?;
+                if tfhd.is_some() {
+                    return Err((
+                        parsed.track_id,
+                        Mp4Error::Invalid("tfhd: duplicate box in traf".to_string()),
+                    ));
+                }
+                tfhd = Some(parsed);
+            }
+            b"tfdt" => {
+                if tfdt.is_some() {
+                    let track_id = tfhd.as_ref().map(|t| t.track_id).unwrap_or(0);
+                    return Err((
+                        track_id,
+                        Mp4Error::Invalid("tfdt: duplicate box in traf".to_string()),
+                    ));
+                }
+                tfdt = Some(
+                    parse_tfdt(body)
+                        .map_err(|e| (tfhd.as_ref().map(|t| t.track_id).unwrap_or(0), e))?,
+                );
+            }
+            b"trun" => truns.push(body),
+            _ => {}
+        }
+    }
+    let Some(tfhd) = tfhd else {
+        return Err((0, Mp4Error::Invalid("traf: no tfhd box".to_string())));
+    };
+    let track_id = tfhd.track_id;
+    let fail = |e: Mp4Error| (track_id, e);
+    let trex = trex_defaults
+        .iter()
+        .find(|(id, _)| *id == track_id)
+        .map(|(_, defaults)| *defaults)
+        .unwrap_or_default();
+    let base = if let Some(explicit) = tfhd.base_data_offset {
+        explicit
+    } else if tfhd.default_base_is_moof || first_traf {
+        moof_offset
+    } else {
+        prev_data_end
+    };
+    let pending_index = pending
+        .iter()
+        .position(|p| info.tracks[p.track_index].id == track_id);
+    let mut decode_time = tfdt.unwrap_or_else(|| {
+        cursors
+            .iter()
+            .find(|(id, _)| *id == track_id)
+            .map(|(_, cursor)| *cursor)
+            .unwrap_or(0)
+    });
+    let mut data_cursor: Option<u64> = None;
+    let mut traf_data_end: Option<u64> = None;
+    for trun_body in truns {
+        process_trun(
+            data,
+            pending,
+            pending_index,
+            &tfhd,
+            &trex,
+            base,
+            trun_body,
+            &mut decode_time,
+            &mut data_cursor,
+            &mut traf_data_end,
+            extraction,
+        )
+        .map_err(fail)?;
+    }
+    match cursors.iter_mut().find(|(id, _)| *id == track_id) {
+        Some((_, cursor)) => *cursor = decode_time,
+        None => cursors.push((track_id, decode_time)),
+    }
+    Ok(traf_data_end)
+}
+
+/// Process one `trun` run: locate its samples (explicit
+/// `data-offset` from the traf base, or continuing after
+/// the previous run), resolve duration/size/description
+/// through trun -> tfhd -> trex, and append extracted
+/// samples. Advances the decode clock and data cursor.
+#[allow(clippy::too_many_arguments)]
+fn process_trun<'a>(
+    data: &'a [u8],
+    pending: &mut [PendingTrack<'a>],
+    pending_index: Option<usize>,
+    tfhd: &Tfhd,
+    trex: &TrexDefaults,
+    base: u64,
+    body: &[u8],
+    decode_time: &mut i64,
+    data_cursor: &mut Option<u64>,
+    traf_data_end: &mut Option<u64>,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Result<()> {
+    let version = full_box_version(body, "trun")?;
+    if version > 1 {
+        return invalid(format!("trun: unsupported version {version}"));
+    }
+    let flags = be32(body, 0).unwrap_or(0) & 0x00FF_FFFF;
+    need(body, 8, "trun")?;
+    let count = be32(body, 4).unwrap_or(0) as u64;
+    let mut pos = 8usize;
+    let data_offset = if flags & 0x00_0001 != 0 {
+        let value = be32(body, pos)
+            .ok_or_else(|| Mp4Error::Invalid("trun: truncated data-offset".to_string()))?
+            as i32 as i64;
+        pos += 4;
+        Some(value)
+    } else {
+        None
+    };
+    if flags & 0x00_0004 != 0 {
+        // first-sample-flags: sync/dependency bits only.
+        if be32(body, pos).is_none() {
+            return invalid("trun: truncated first-sample-flags");
+        }
+        pos += 4;
+    }
+    let has_duration = flags & 0x00_0100 != 0;
+    let has_size = flags & 0x00_0200 != 0;
+    let has_flags = flags & 0x00_0400 != 0;
+    let has_composition = flags & 0x00_0800 != 0;
+    let entry_len = 4 * [has_duration, has_size, has_flags, has_composition]
+        .iter()
+        .filter(|present| **present)
+        .count() as u64;
+    if pos as u64 + count.saturating_mul(entry_len) > body.len() as u64 {
+        return invalid(format!(
+            "trun: {count} samples claim {} bytes, box has {}",
+            pos as u64 + count * entry_len,
+            body.len()
+        ));
+    }
+    let data_start = match data_offset {
+        Some(offset) => {
+            let start = base as i128 + offset as i128;
+            u64::try_from(start).map_err(|_| {
+                Mp4Error::Invalid(format!(
+                    "trun: data-offset {offset} from base {base} is not a file offset"
+                ))
+            })?
+        }
+        None => data_cursor.ok_or_else(|| {
+            Mp4Error::Invalid(
+                "trun: no data-offset and no preceding run in the traf to \
+                 continue from; samples cannot be located"
+                    .to_string(),
+            )
+        })?,
+    };
+    let default_duration = tfhd.duration.unwrap_or(trex.duration);
+    let default_size = tfhd.size.unwrap_or(trex.size);
+    let Some(pending_index) = pending_index else {
+        // Track not being extracted: only its data end and
+        // decode clock matter (implicit-base anchoring).
+        if !has_duration && !has_size {
+            // Uniform defaults: arithmetic, never a
+            // count-sized loop over a corrupt header.
+            let total_duration = count
+                .checked_mul(default_duration as u64)
+                .ok_or_else(|| Mp4Error::Invalid("trun: sample durations overflow".to_string()))?;
+            let total_size = count
+                .checked_mul(default_size as u64)
+                .ok_or_else(|| Mp4Error::Invalid("trun: sample sizes overflow".to_string()))?;
+            *decode_time = decode_time
+                .checked_add(i64::try_from(total_duration).map_err(|_| {
+                    Mp4Error::Invalid("trun: sample durations overflow".to_string())
+                })?)
+                .ok_or_else(|| Mp4Error::Invalid("trun: decode time overflow".to_string()))?;
+            let end = data_start.checked_add(total_size).ok_or_else(|| {
+                Mp4Error::Invalid("trun: sample data offsets overflow".to_string())
+            })?;
+            *data_cursor = Some(end);
+            *traf_data_end = Some(end);
+            return Ok(());
+        }
+        // Per-sample fields present: the count is bounded
+        // by the box size, so walking it is proportional
+        // to the input.
+        let mut offset = data_start;
+        for i in 0..count {
+            let mut field = pos + (i * entry_len) as usize;
+            let mut read = |present: bool| -> u32 {
+                if present {
+                    let value = be32(body, field).unwrap_or(0);
+                    field += 4;
+                    value
+                } else {
+                    0
+                }
+            };
+            let duration = if has_duration {
+                read(true)
+            } else {
+                default_duration
+            };
+            let size = if has_size { read(true) } else { default_size };
+            *decode_time = decode_time
+                .checked_add(duration as i64)
+                .ok_or_else(|| Mp4Error::Invalid("trun: decode time overflow".to_string()))?;
+            offset = offset.checked_add(size as u64).ok_or_else(|| {
+                Mp4Error::Invalid("trun: sample data offsets overflow".to_string())
+            })?;
+        }
+        *data_cursor = Some(offset);
+        *traf_data_end = Some(offset);
+        return Ok(());
+    };
+
+    if pending[pending_index].samples.len() as u64 + count > MAX_SUBTITLE_SAMPLES {
+        return invalid(format!(
+            "trun: subtitle track {} exceeds the {MAX_SUBTITLE_SAMPLES}-sample cap",
+            tfhd.track_id
+        ));
+    }
+    let description = tfhd.description.unwrap_or(trex.description);
+    let description = if description == 0 { 1 } else { description };
+    let entries = pending[pending_index].entries.clone();
+    if description as usize > entries.len() {
+        return invalid(format!(
+            "tfhd/trex: track {} references sample description {description}, \
+             stsd declares {}",
+            tfhd.track_id,
+            entries.len()
+        ));
+    }
+    let entry = entries[(description - 1) as usize].clone();
+    let mut offset = data_start;
+    for i in 0..count {
+        let mut field = pos + (i * entry_len) as usize;
+        let mut read = |present: bool| -> Option<u32> {
+            if present {
+                let value = be32(body, field).unwrap_or(0);
+                field += 4;
+                Some(value)
+            } else {
+                None
+            }
+        };
+        let duration = read(has_duration);
+        let size = read(has_size);
+        let _sample_flags = read(has_flags);
+        let composition_offset = match read(has_composition) {
+            Some(raw) if version == 1 => raw as i32 as i64,
+            Some(raw) => raw as i64,
+            None => 0,
+        };
+        let duration_ticks = duration.unwrap_or(default_duration);
+        if duration.is_none() && default_duration == 0 {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: fragment sample duration is not declared by \
+                     trun/tfhd/trex; cue end unknown",
+                    tfhd.track_id
+                ),
+            );
+        }
+        if size.is_none() && default_size == 0 {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: fragment sample size is not declared by \
+                     trun/tfhd/trex; treated as an empty gap sample",
+                    tfhd.track_id
+                ),
+            );
+        }
+        let size = size.unwrap_or(default_size);
+        if size > 0 {
+            if let Some(payload) =
+                locate_sample_payload(data, offset, size, &entry, tfhd.track_id, extraction)
+            {
+                pending[pending_index].samples.push(RawSample {
+                    entry: entry.clone(),
+                    composition_ticks: decode_time.saturating_add(composition_offset),
+                    delta_ticks: duration_ticks,
+                    payload,
+                });
+            }
+        }
+        *decode_time = decode_time
+            .checked_add(duration_ticks as i64)
+            .ok_or_else(|| Mp4Error::Invalid("trun: decode time overflow".to_string()))?;
+        offset = offset
+            .checked_add(size as u64)
+            .ok_or_else(|| Mp4Error::Invalid("trun: sample data offsets overflow".to_string()))?;
+    }
+    *data_cursor = Some(offset);
+    *traf_data_end = Some(offset);
+    Ok(())
 }
 
 /// A cue decoded from one sample payload, before presentation
@@ -4244,6 +5122,171 @@ pub(crate) mod test_fixtures {
         bx(b"udta", &[meta, chpl()].concat())
     }
 
+    /// `c608`/`clcp` sample: one `cdat` atom of CEA-608
+    /// byte pairs.
+    pub(crate) fn clcp_sample(pairs: &[(u8, u8)]) -> Vec<u8> {
+        let body: Vec<u8> = pairs.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        bx(b"cdat", &body)
+    }
+
+    /// Subtitle track with an empty sample table, as in a
+    /// fragmented file's init segment.
+    pub(crate) fn subtitle_trak_empty(
+        id: u32,
+        entry: &[u8; 4],
+        handler: &[u8; 4],
+        timescale: u32,
+    ) -> Vec<u8> {
+        subtitle_trak_empty_extra(id, entry, handler, timescale, Vec::new())
+    }
+
+    pub(crate) fn subtitle_trak_empty_extra(
+        id: u32,
+        entry: &[u8; 4],
+        handler: &[u8; 4],
+        timescale: u32,
+        extra: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
+        trak_extra(
+            tkhd(id, 0, 0, 0),
+            mdhd(timescale, 0, "eng"),
+            hdlr(handler, "Subtitles"),
+            vec![stsd(bx(entry, &[0u8; 40])), stts(&[]), stsz_list(&[])],
+            extra,
+        )
+    }
+
+    pub(crate) fn trex(track_id: u32, description: u32, duration: u32, size: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        for value in [track_id, description, duration, size, 0] {
+            body.extend_from_slice(&value.to_be_bytes());
+        }
+        full_bx(b"trex", 0, 0, &body)
+    }
+
+    pub(crate) fn mvex(trex_boxes: Vec<Vec<u8>>) -> Vec<u8> {
+        bx(b"mvex", &trex_boxes.concat())
+    }
+
+    pub(crate) fn tfhd(
+        track_id: u32,
+        base_data_offset: Option<u64>,
+        description: Option<u32>,
+        duration: Option<u32>,
+        size: Option<u32>,
+        default_base_is_moof: bool,
+    ) -> Vec<u8> {
+        let mut flags = 0u32;
+        let mut body = track_id.to_be_bytes().to_vec();
+        if let Some(base) = base_data_offset {
+            flags |= 0x00_0001;
+            body.extend_from_slice(&base.to_be_bytes());
+        }
+        if let Some(description) = description {
+            flags |= 0x00_0002;
+            body.extend_from_slice(&description.to_be_bytes());
+        }
+        if let Some(duration) = duration {
+            flags |= 0x00_0008;
+            body.extend_from_slice(&duration.to_be_bytes());
+        }
+        if let Some(size) = size {
+            flags |= 0x00_0010;
+            body.extend_from_slice(&size.to_be_bytes());
+        }
+        if default_base_is_moof {
+            flags |= 0x02_0000;
+        }
+        full_bx(b"tfhd", 0, flags, &body)
+    }
+
+    pub(crate) fn tfdt(ticks: u64, version: u8) -> Vec<u8> {
+        if version == 1 {
+            full_bx(b"tfdt", 1, 0, &ticks.to_be_bytes())
+        } else {
+            full_bx(b"tfdt", 0, 0, &(ticks as u32).to_be_bytes())
+        }
+    }
+
+    /// `trun` run; per-sample `(duration, size,
+    /// composition_offset)`, each present only when the
+    /// first sample states it (fixtures keep runs uniform).
+    pub(crate) fn trun(
+        version: u8,
+        data_offset: Option<i32>,
+        samples: &[(Option<u32>, Option<u32>, Option<i32>)],
+    ) -> Vec<u8> {
+        let mut flags = 0u32;
+        let mut body = (samples.len() as u32).to_be_bytes().to_vec();
+        if let Some(offset) = data_offset {
+            flags |= 0x00_0001;
+            body.extend_from_slice(&offset.to_be_bytes());
+        }
+        let (has_duration, has_size, has_composition) = samples
+            .first()
+            .map(|(d, s, c)| (d.is_some(), s.is_some(), c.is_some()))
+            .unwrap_or((false, false, false));
+        if has_duration {
+            flags |= 0x00_0100;
+        }
+        if has_size {
+            flags |= 0x00_0200;
+        }
+        if has_composition {
+            flags |= 0x00_0800;
+        }
+        for (duration, size, composition) in samples {
+            if has_duration {
+                body.extend_from_slice(&duration.unwrap_or(0).to_be_bytes());
+            }
+            if has_size {
+                body.extend_from_slice(&size.unwrap_or(0).to_be_bytes());
+            }
+            if has_composition {
+                body.extend_from_slice(&composition.unwrap_or(0).to_be_bytes());
+            }
+        }
+        full_bx(b"trun", version, flags, &body)
+    }
+
+    pub(crate) fn traf(children: Vec<Vec<u8>>) -> Vec<u8> {
+        bx(b"traf", &children.concat())
+    }
+
+    /// One `moof` + `mdat` segment. `build_trafs` receives
+    /// the mdat payload's offset relative to the moof start
+    /// (the `trun` data-offset a default-base-is-moof or
+    /// first-traf-implicit fragment states for its first
+    /// sample), measured in a first pass whose box lengths
+    /// do not depend on the offset values.
+    pub(crate) fn moof_mdat(payload: &[u8], build_trafs: impl Fn(u32) -> Vec<Vec<u8>>) -> Vec<u8> {
+        let build = |data_offset: u32| {
+            let mut moof_children = vec![full_bx(b"mfhd", 0, 0, &1u32.to_be_bytes())];
+            moof_children.extend(build_trafs(data_offset));
+            [bx(b"moof", &moof_children.concat()), bx(b"mdat", payload)].concat()
+        };
+        let first = build(0);
+        let payload_offset = (first.len() - payload.len()) as u32;
+        build(payload_offset)
+    }
+
+    /// Fragmented file: ftyp (iso6) + moov (mvhd with no
+    /// stated duration, then the given children: traks and
+    /// mvex) + the given moof/mdat segments.
+    pub(crate) fn fragmented_file(moov_children: Vec<Vec<u8>>, segments: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut ftyp_body = b"isom".to_vec();
+        ftyp_body.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isomiso6");
+        let mut moov_children_all = vec![mvhd(1000, 0)];
+        moov_children_all.extend(moov_children);
+        [
+            bx(b"ftyp", &ftyp_body),
+            bx(b"moov", &moov_children_all.concat()),
+            segments.concat(),
+        ]
+        .concat()
+    }
+
     /// M4A: AAC LC stereo 44.1 kHz, 187 s, full ilst
     /// metadata + chapters, faststart (moov before mdat).
     pub fn sample_m4a() -> Vec<u8> {
@@ -5084,9 +6127,9 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_fragmented_duplicate_and_zero_timescale_skip() {
+    fn unsupported_duplicate_and_zero_timescale_skip() {
         for (entry, needle) in [
-            (b"clcp" as &[u8; 4], "CEA-608"),
+            (b"c708" as &[u8; 4], "CEA-708"),
             (b"sbtl", "generic"),
             (b"subt", "generic"),
         ] {
@@ -5117,13 +6160,12 @@ mod tests {
             ftyp_body.extend_from_slice(b"isomiso6");
             [bx(b"ftyp", &ftyp_body), moov].concat()
         };
+        // An init segment with no fragments yet: a
+        // supported track with zero cues, not a skip.
         let extraction = extract_subtitle_cues(&fragmented).unwrap();
-        assert!(extraction.tracks.is_empty());
-        assert!(
-            extraction.skipped_tracks[0].reason.contains("fragmented"),
-            "{}",
-            extraction.skipped_tracks[0].reason
-        );
+        assert_eq!(extraction.tracks.len(), 1);
+        assert!(extraction.tracks[0].cues.is_empty());
+        assert!(extraction.skipped_tracks.is_empty());
         // Zero timescale.
         let data = subtitle_mp4(b"tx3g", b"sbtl", 0, &[(1000, tx3g_sample("X"))]);
         let extraction = extract_subtitle_cues(&data).unwrap();
@@ -5166,6 +6208,291 @@ mod tests {
         assert_eq!(extraction.tracks.len(), 1);
         assert_eq!(extraction.tracks[0].track_id, 3);
         assert!(extraction.skipped_tracks.is_empty());
+    }
+
+    #[test]
+    fn fragmented_tx3g_moof_trun_extracts() {
+        // Init segment (empty sample table, trex defaults)
+        // plus two moof/mdat segments. Segment 1 states
+        // tfdt and per-sample trun fields; segment 2 has no
+        // tfdt (the decode clock continues) and takes its
+        // duration/size from tfhd defaults.
+        let hello = tx3g_sample("Hello");
+        let gap = tx3g_sample("");
+        let payload1 = [hello.clone(), gap.clone()].concat();
+        let segment1 = moof_mdat(&payload1, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, None, None, true),
+                tfdt(1000, 1),
+                trun(
+                    0,
+                    Some(data_offset as i32),
+                    &[
+                        (Some(2000), Some(hello.len() as u32), None),
+                        (Some(1000), Some(gap.len() as u32), None),
+                    ],
+                ),
+            ])]
+        });
+        let again = tx3g_sample("Again");
+        let segment2 = moof_mdat(&again, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, Some(1500), Some(again.len() as u32), true),
+                trun(0, Some(data_offset as i32), &[(None, None, None)]),
+            ])]
+        });
+        let data = fragmented_file(
+            vec![
+                subtitle_trak_empty(1, b"tx3g", b"sbtl", 1000),
+                mvex(vec![trex(1, 1, 0, 0)]),
+            ],
+            vec![segment1, segment2],
+        );
+        let info = parse_mp4(&data).unwrap();
+        assert!(info.fragmented);
+        assert_eq!(info.subtitle_tracks().next().unwrap().sample_count, 0);
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert!(extraction.skipped_tracks.is_empty(), "{extraction:?}");
+        assert_eq!(extraction.dropped_cues, 0, "{:?}", extraction.warnings);
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![(1.0, Some(3.0), "Hello"), (4.0, Some(5.5), "Again")]
+        );
+        // No stated movie/track duration: the subtitle
+        // samples' presentation end is the bound.
+        assert_eq!(extraction.duration_secs, Some(5.5));
+    }
+
+    #[test]
+    fn fragmented_implicit_base_and_continuation_trun() {
+        // No default-base-is-moof anywhere: the first traf
+        // (an unknown track 99) counts from the moof start,
+        // the subtitle traf from the end of track 99's
+        // data, and its second trun continues after the
+        // first run with no data-offset of its own.
+        let first = tx3g_sample("Implicit");
+        let second = tx3g_sample("Next");
+        let payload = [vec![0xAA; 4], first.clone(), second.clone()].concat();
+        let segment = moof_mdat(&payload, |data_offset| {
+            vec![
+                traf(vec![
+                    tfhd(99, None, None, Some(1000), Some(4), false),
+                    tfdt(0, 0),
+                    trun(0, Some(data_offset as i32), &[(None, None, None)]),
+                ]),
+                traf(vec![
+                    tfhd(1, None, None, None, None, false),
+                    tfdt(2000, 0),
+                    trun(0, Some(0), &[(Some(1000), Some(first.len() as u32), None)]),
+                    trun(0, None, &[(Some(1000), Some(second.len() as u32), None)]),
+                ]),
+            ]
+        });
+        let data = fragmented_file(
+            vec![
+                subtitle_trak_empty(1, b"tx3g", b"sbtl", 1000),
+                mvex(vec![trex(1, 1, 0, 0), trex(99, 1, 0, 0)]),
+            ],
+            vec![segment],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(extraction.dropped_cues, 0, "{:?}", extraction.warnings);
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![(2.0, Some(3.0), "Implicit"), (3.0, Some(4.0), "Next")]
+        );
+    }
+
+    #[test]
+    fn fragmented_explicit_base_and_composition_offset() {
+        // Explicit tfhd base-data-offset (absolute) with a
+        // version-1 trun composition offset of -0.5 s.
+        let sample = tx3g_sample("Shifted");
+        let moov_children = vec![
+            subtitle_trak_empty(1, b"tx3g", b"sbtl", 1000),
+            mvex(vec![trex(1, 1, 0, 0)]),
+        ];
+        let build_segment = |base: u64| {
+            moof_mdat(&sample, |_| {
+                vec![traf(vec![
+                    tfhd(1, Some(base), None, None, None, false),
+                    tfdt(2000, 0),
+                    trun(
+                        1,
+                        Some(0),
+                        &[(Some(2000), Some(sample.len() as u32), Some(-500))],
+                    ),
+                ])]
+            })
+        };
+        // Measure the payload's absolute offset in a first
+        // pass (box lengths do not depend on the base).
+        let probe = fragmented_file(moov_children.clone(), vec![build_segment(0)]);
+        let payload_offset = (probe.len() - sample.len()) as u64;
+        let data = fragmented_file(moov_children, vec![build_segment(payload_offset)]);
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(cue_texts(&extraction), vec![(1.5, Some(3.5), "Shifted")]);
+    }
+
+    #[test]
+    fn fragmented_corrupt_trun_named_other_track_skipped() {
+        let moov_children = || {
+            vec![
+                subtitle_trak_empty(1, b"tx3g", b"sbtl", 1000),
+                mvex(vec![trex(1, 1, 0, 0)]),
+            ]
+        };
+        // A trun in the subtitle track claiming samples
+        // past its own box is refused by name.
+        let mut bad_trun_body = 100u32.to_be_bytes().to_vec();
+        bad_trun_body.extend_from_slice(&0i32.to_be_bytes());
+        let bad_trun = full_bx(b"trun", 0, 0x00_0301, &bad_trun_body);
+        let segment = moof_mdat(&tx3g_sample("X"), |_| {
+            vec![traf(vec![
+                tfhd(1, None, None, None, None, true),
+                tfdt(0, 0),
+                bad_trun.clone(),
+            ])]
+        });
+        let data = fragmented_file(moov_children(), vec![segment]);
+        match extract_subtitle_cues(&data) {
+            Err(Mp4Error::Invalid(m)) => assert!(m.contains("trun"), "{m}"),
+            other => panic!("expected trun error, got {other:?}"),
+        }
+        // The same corruption in a track that is not being
+        // extracted is a warning; the subtitle segment
+        // after it still extracts. A truncated trailing
+        // moof is flagged, not fatal.
+        let bad_segment = moof_mdat(&[0u8; 4], |_| {
+            vec![traf(vec![
+                tfhd(99, None, None, None, None, true),
+                tfdt(0, 0),
+                bad_trun.clone(),
+            ])]
+        });
+        let good = tx3g_sample("Kept");
+        let good_segment = moof_mdat(&good, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, Some(1000), Some(good.len() as u32), true),
+                tfdt(0, 0),
+                trun(0, Some(data_offset as i32), &[(None, None, None)]),
+            ])]
+        });
+        let mut data = fragmented_file(moov_children(), vec![bad_segment, good_segment]);
+        data.extend_from_slice(&10_000u32.to_be_bytes());
+        data.extend_from_slice(b"moof");
+        data.extend_from_slice(&[0u8; 16]);
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(cue_texts(&extraction), vec![(0.0, Some(1.0), "Kept")]);
+        assert!(extraction.truncated);
+        assert!(
+            extraction.warnings.iter().any(|w| w.contains("trun")),
+            "{:?}",
+            extraction.warnings
+        );
+    }
+
+    #[test]
+    fn clcp_c608_pop_on_extracts_from_sample_table() {
+        // Handler clcp, entry c608: the real QuickTime
+        // caption-track shape. Pairs spread evenly across
+        // each sample (one pair per second here).
+        let load = clcp_sample(&[
+            (0x14, 0x20), // RCL
+            (0x14, 0x70), // PAC row 15
+            (b'H', b'i'),
+            (b' ', b't'),
+            (b'h', b'e'),
+            (b'r', b'e'),
+            (0x14, 0x2F), // EOC at 6 s
+        ]);
+        let erase = clcp_sample(&[(0x14, 0x2C), (0x80, 0x80)]); // EDM at 7 s
+        let data = subtitle_mp4(b"c608", b"clcp", 1000, &[(7000, load), (2000, erase)]);
+        let info = parse_mp4(&data).unwrap();
+        let subs: Vec<_> = info.subtitle_tracks().collect();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].kind, TrackKind::Subtitle);
+        assert_eq!(subs[0].codec_label, "CEA-608 closed captions");
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert!(extraction.skipped_tracks.is_empty(), "{extraction:?}");
+        assert_eq!(cue_texts(&extraction), vec![(6.0, Some(7.0), "Hi there")]);
+    }
+
+    #[test]
+    fn clcp_cdt2_only_and_malformed_samples() {
+        // cdt2-only sample (CC3) with an unknown atom
+        // before it decodes; a sample with no caption atom
+        // and a malformed atom walk are dropped + counted.
+        let cdt2_pairs: Vec<u8> = [
+            (0x15, 0x20), // RCL (field 2)
+            (0x14, 0x70), // PAC row 15
+            (b'C', b'C'),
+            (b'3', 0x00),
+            (0x15, 0x2F), // EOC
+        ]
+        .iter()
+        .flat_map(|(a, b)| [*a, *b])
+        .collect();
+        let cdt2_sample = [bx(b"zzzz", &[1, 2, 3]), bx(b"cdt2", &cdt2_pairs)].concat();
+        let no_caption = bx(b"zzzz", &[1, 2, 3]);
+        let mut malformed = 10_000u32.to_be_bytes().to_vec();
+        malformed.extend_from_slice(b"cdat");
+        let data = subtitle_mp4(
+            b"c608",
+            b"clcp",
+            1000,
+            &[(5000, cdt2_sample), (1000, no_caption), (1000, malformed)],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        // EOC is the fifth pair of a 5 s sample: t=4, and
+        // nothing erases it, so the end is unknown.
+        assert_eq!(cue_texts(&extraction), vec![(4.0, None, "CC3")]);
+        assert_eq!(extraction.dropped_cues, 2);
+        assert!(
+            extraction
+                .warnings
+                .iter()
+                .any(|w| w.contains("no cdat/cdt2")),
+            "{:?}",
+            extraction.warnings
+        );
+    }
+
+    #[test]
+    fn clcp_fragmented_with_edit_shift() {
+        // Fragmented c608 track with a 0.5 s empty edit:
+        // the media-time caption (EOC 4 s, EDM 5 s) shifts
+        // to 4.5-5.5 s in presentation time.
+        let sample = clcp_sample(&[
+            (0x14, 0x20),
+            (0x14, 0x70),
+            (b'F', b'r'),
+            (b'a', b'g'),
+            (0x14, 0x2F),
+            (0x14, 0x2C),
+        ]);
+        let segment = moof_mdat(&sample, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, Some(6000), Some(sample.len() as u32), true),
+                tfdt(0, 0),
+                trun(0, Some(data_offset as i32), &[(None, None, None)]),
+            ])]
+        });
+        let data = fragmented_file(
+            vec![
+                subtitle_trak_empty_extra(
+                    1,
+                    b"c608",
+                    b"clcp",
+                    1000,
+                    vec![bx(b"edts", &elst(&[(500, -1, 0), (10_000, 0, 1)]))],
+                ),
+                mvex(vec![trex(1, 1, 0, 0)]),
+            ],
+            vec![segment],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(cue_texts(&extraction), vec![(4.5, Some(5.5), "Frag")]);
     }
 
     #[test]
@@ -5353,6 +6680,41 @@ mod tests {
         };
         for _ in 0..2000 {
             let mut mutated = good.to_vec();
+            for _ in 0..4 {
+                let at = (next() as usize) % mutated.len();
+                mutated[at] = next() as u8;
+            }
+            let _ = extract_subtitle_cues(&mutated);
+        }
+        // Same treatment for a fragmented CEA-608 file:
+        // moof/traf/trun and cdat atom walks must refuse or
+        // skip corruption, never panic.
+        let sample = clcp_sample(&[
+            (0x14, 0x20),
+            (0x14, 0x70),
+            (b'H', b'i'),
+            (0x14, 0x2F),
+            (0x14, 0x2C),
+        ]);
+        let segment = moof_mdat(&sample, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, Some(5000), Some(sample.len() as u32), true),
+                tfdt(0, 0),
+                trun(0, Some(data_offset as i32), &[(None, None, None)]),
+            ])]
+        });
+        let fragmented = fragmented_file(
+            vec![
+                subtitle_trak_empty(1, b"c608", b"clcp", 1000),
+                mvex(vec![trex(1, 1, 0, 0)]),
+            ],
+            vec![segment],
+        );
+        for cut in 0..fragmented.len() {
+            let _ = extract_subtitle_cues(&fragmented[..cut]);
+        }
+        for _ in 0..2000 {
+            let mut mutated = fragmented.clone();
             for _ in 0..4 {
                 let at = (next() as usize) % mutated.len();
                 mutated[at] = next() as u8;

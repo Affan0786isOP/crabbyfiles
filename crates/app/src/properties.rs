@@ -19,9 +19,16 @@
 //!   drops are reported per count, never silently claimed, and
 //!   unreadable items are skipped and counted. On Windows:
 //!   file-attribute checkboxes applied with `SetFileAttributesW`
-//!   for single items (multi-selections show the aggregate
-//!   attributes disabled; ACL editing is not built yet). Other
-//!   platforms say so honestly.
+//!   for single items, plus an NTFS DACL editor (allow/deny
+//!   entries, rights presets, inheritance flags, protected-DACL
+//!   toggle) over the core `ntfs_acl` model: validated before
+//!   Apply, written via `SetNamedSecurityInfoW`, read back after,
+//!   inherited entries shown disabled. Multi-selections show the
+//!   aggregate attributes disabled and ACL editing explained as
+//!   single-item. On other platforms the ACL surface is an
+//!   explained disabled state (the headless `properties-ntfs-acl`
+//!   scene renders it with clearly-labelled sample entries);
+//!   Unix keeps its mode grid and a Windows-only ACL note.
 //! - Hashes: SHA-256 (core) and MD5 (streaming implementation below)
 //!   computed on a background thread with progress + cancel, copy
 //!   buttons, and a verify field that checks a pasted digest.
@@ -428,6 +435,18 @@ pub(crate) struct PropertiesDlg {
     pub orig_win_attrs: u32,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub win_attrs_any: u32,
+    /// NTFS DACL snapshot (single item, Windows; sample data only
+    /// in the headless preview scene elsewhere). `None` when not
+    /// read / not applicable; `acl_read_error` says why.
+    pub acl: Option<crabby_core::Dacl>,
+    pub orig_acl: Option<crabby_core::Dacl>,
+    pub acl_selected: usize,
+    pub acl_read_error: Option<String>,
+    /// Headless-scene sample surface: rendered disabled with an
+    /// explanation, never dirty, never applied.
+    pub acl_preview: bool,
+    pub acl_principal_field: TextField,
+    pub acl_principal_focused: bool,
     pub hash_state: HashState,
     pub hash_done_bytes: u64,
     pub sha256: String,
@@ -485,8 +504,129 @@ impl PropertiesDlg {
     pub fn attrs_dirty(&self) -> bool {
         self.win_attrs != self.orig_win_attrs
     }
+    pub fn acl_dirty(&self) -> bool {
+        !self.acl_preview && self.acl.is_some() && self.acl != self.orig_acl
+    }
+    /// First validation error in the pending DACL, if any. Errors
+    /// block Apply (like invalid octal); warnings render inline.
+    pub fn acl_error(&self) -> Option<String> {
+        self.acl.as_ref().and_then(|dacl| {
+            dacl.validate(self.is_dir)
+                .into_iter()
+                .find(|issue| issue.severity == crabby_core::IssueSeverity::Error)
+                .map(|issue| issue.message)
+        })
+    }
+    pub fn acl_warning(&self) -> Option<String> {
+        self.acl.as_ref().and_then(|dacl| {
+            dacl.validate(self.is_dir)
+                .into_iter()
+                .find(|issue| issue.severity == crabby_core::IssueSeverity::Warning)
+                .map(|issue| issue.message)
+        })
+    }
+    /// Whether ACL editing controls are live: a DACL was read for
+    /// a single item and this is not the disabled sample preview.
+    /// (On non-Windows the DACL is only ever sample data, so this
+    /// is false there by construction.)
+    pub fn acl_editable(&self) -> bool {
+        !self.acl_preview && self.single() && self.acl.is_some()
+    }
+    fn acl_selected_entry(&self) -> Option<&crabby_core::AceEntry> {
+        self.acl.as_ref()?.entries.get(self.acl_selected)
+    }
+    /// Add the principal typed in the field (account name resolved
+    /// on Windows, SID string anywhere) as an explicit Allow /
+    /// Read & execute entry, inheriting to files+folders for a
+    /// folder. Merging duplicates is the core model's job.
+    pub fn acl_add_principal(&mut self) -> Result<(), String> {
+        if !self.acl_editable() {
+            return Err(i18n::t("prop.acl_windows_only"));
+        }
+        let name = self.acl_principal_field.text().trim().to_string();
+        if name.is_empty() {
+            return Err(i18n::t("prop.acl_principal_ph"));
+        }
+        let sid = crabby_core::resolve_principal(&name).map_err(|e| e.to_string())?;
+        let flags = if self.is_dir {
+            crabby_core::ntfs_acl::OBJECT_INHERIT | crabby_core::ntfs_acl::CONTAINER_INHERIT
+        } else {
+            0
+        };
+        let entry = crabby_core::AceEntry::new(
+            sid,
+            crabby_core::AceKind::Allow,
+            crabby_core::RightsPreset::ReadAndExecute.mask(),
+            flags,
+        );
+        let dacl = self.acl.as_mut().expect("acl_editable checked");
+        self.acl_selected = dacl.add_entry(entry).map_err(|e| e.to_string())?;
+        self.acl_principal_field.set_text("");
+        Ok(())
+    }
+    pub fn acl_remove_selected(&mut self) {
+        if !self.acl_editable() {
+            return;
+        }
+        if let Some(dacl) = &mut self.acl {
+            if dacl.remove_entry(self.acl_selected).is_ok() {
+                self.acl_selected = self.acl_selected.min(dacl.entries.len().saturating_sub(1));
+            }
+        }
+    }
+    pub fn acl_cycle_kind(&mut self) {
+        self.acl_update_selected(|entry| {
+            entry.kind = match entry.kind {
+                crabby_core::AceKind::Allow => crabby_core::AceKind::Deny,
+                crabby_core::AceKind::Deny => crabby_core::AceKind::Allow,
+            };
+        });
+    }
+    pub fn acl_cycle_rights(&mut self) {
+        self.acl_update_selected(|entry| {
+            entry.rights = crabby_core::RightsPreset::of(entry.rights).next().mask();
+        });
+    }
+    /// Cycle inheritance for a folder entry: files+folders ->
+    /// folders only -> files only -> inherit-only -> none -> back.
+    /// No-op for files, where inheritance flags are invalid.
+    pub fn acl_cycle_inheritance(&mut self) {
+        if !self.is_dir {
+            return;
+        }
+        use crabby_core::ntfs_acl::{CONTAINER_INHERIT, INHERIT_ONLY, OBJECT_INHERIT};
+        self.acl_update_selected(|entry| {
+            entry.flags = match entry.flags {
+                f if f == OBJECT_INHERIT | CONTAINER_INHERIT => CONTAINER_INHERIT,
+                CONTAINER_INHERIT => OBJECT_INHERIT,
+                OBJECT_INHERIT => OBJECT_INHERIT | CONTAINER_INHERIT | INHERIT_ONLY,
+                f if f == OBJECT_INHERIT | CONTAINER_INHERIT | INHERIT_ONLY => 0,
+                _ => OBJECT_INHERIT | CONTAINER_INHERIT,
+            };
+        });
+    }
+    fn acl_update_selected(&mut self, change: impl FnOnce(&mut crabby_core::AceEntry)) {
+        if !self.acl_editable() {
+            return;
+        }
+        if let Some(dacl) = &mut self.acl {
+            if let Ok(index) = dacl.update_entry(self.acl_selected, change) {
+                self.acl_selected = index;
+            }
+        }
+    }
+    pub fn acl_toggle_protected(&mut self) {
+        if !self.acl_editable() {
+            return;
+        }
+        if let Some(dacl) = &mut self.acl {
+            dacl.protected = !dacl.protected;
+            // A protected DACL is a present DACL by definition.
+            dacl.present = true;
+        }
+    }
     pub fn dirty(&self) -> bool {
-        self.name_dirty() || self.mode_dirty() || self.attrs_dirty()
+        self.name_dirty() || self.mode_dirty() || self.attrs_dirty() || self.acl_dirty()
     }
     /// Hidden state as currently edited (dotfile name on Unix,
     /// FILE_ATTRIBUTE_HIDDEN on Windows).
@@ -858,6 +998,21 @@ impl App {
         #[cfg(not(windows))]
         let (win_attrs, win_attrs_any) = (0u32, 0u32);
 
+        // NTFS DACL: single item on Windows only. A read failure
+        // (including unmodelled ACE types) disables the editor
+        // with the reason shown, never a fabricated empty DACL.
+        #[cfg(windows)]
+        let (acl, acl_read_error) = if single {
+            match crabby_core::read_dacl(&path) {
+                Ok(dacl) => (Some(dacl), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(windows))]
+        let (acl, acl_read_error): (Option<crabby_core::Dacl>, Option<String>) = (None, None);
+
         let owner_name = uid.and_then(|u| {
             std::fs::read_to_string("/etc/passwd")
                 .map(|t| parse_id_names(&t))
@@ -940,6 +1095,16 @@ impl App {
             win_attrs,
             orig_win_attrs: win_attrs,
             win_attrs_any,
+            orig_acl: acl.clone(),
+            acl,
+            acl_selected: 0,
+            acl_read_error,
+            acl_preview: false,
+            acl_principal_field: TextField::new(
+                ui::WidgetId(43),
+                &i18n::t("prop.acl_principal_ph"),
+            ),
+            acl_principal_focused: false,
             hash_state: HashState::Idle,
             hash_done_bytes: 0,
             sha256: String::new(),
@@ -1048,6 +1213,12 @@ impl App {
         if dlg.octal_error() {
             dlg.status = i18n::t("prop.octal_invalid");
             return;
+        }
+        if dlg.acl_dirty() {
+            if let Some(error) = dlg.acl_error() {
+                dlg.status = i18n::tf("prop.acl_invalid", &[("error", &error)]);
+                return;
+            }
         }
         if !dlg.dirty() {
             return;
@@ -1205,6 +1376,29 @@ impl App {
                     }
                 }
             }
+            #[cfg(windows)]
+            if dlg.acl_dirty() {
+                // Core validates again, writes explicit entries in
+                // canonical order, and returns the read-back DACL;
+                // that read-back becomes both pending and original,
+                // so regenerated inherited entries show as they are.
+                let pending = dlg.acl.clone().expect("acl_dirty implies a DACL");
+                match crabby_core::apply_dacl(&dlg.path, &pending, dlg.is_dir) {
+                    Ok(read_back) => {
+                        dlg.acl_selected = dlg
+                            .acl_selected
+                            .min(read_back.entries.len().saturating_sub(1));
+                        dlg.orig_acl = Some(read_back.clone());
+                        dlg.acl = Some(read_back);
+                        notes.push(i18n::t("prop.acl_updated"));
+                    }
+                    Err(e) => {
+                        dlg.status =
+                            i18n::tf("prop.acl_apply_failed", &[("error", &e.to_string())]);
+                        return;
+                    }
+                }
+            }
         }
         if let Some(action) = chmod_undo {
             self.undo_stack.push(action);
@@ -1246,6 +1440,32 @@ fn set_windows_attrs(path: &Path, attrs: u32) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+fn acl_preset_label(rights: u32) -> String {
+    use crabby_core::RightsPreset;
+    match RightsPreset::of(rights) {
+        RightsPreset::FullControl => i18n::t("prop.acl_preset_full"),
+        RightsPreset::Modify => i18n::t("prop.acl_preset_modify"),
+        RightsPreset::ReadAndExecute => i18n::t("prop.acl_preset_read_execute"),
+        RightsPreset::Read => i18n::t("prop.read"),
+        RightsPreset::Write => i18n::t("prop.write"),
+        RightsPreset::Custom => format!("{} {rights:#010x}", i18n::t("common.custom")),
+    }
+}
+
+fn acl_inherits_label(flags: u8) -> String {
+    use crabby_core::ntfs_acl::{CONTAINER_INHERIT, INHERIT_ONLY, OBJECT_INHERIT};
+    let mut label = match (flags & OBJECT_INHERIT != 0, flags & CONTAINER_INHERIT != 0) {
+        (true, true) => "OI+CI".to_string(),
+        (false, true) => "CI".to_string(),
+        (true, false) => "OI".to_string(),
+        (false, false) => "—".to_string(),
+    };
+    if flags & INHERIT_ONLY != 0 {
+        label.push_str("+IO");
+    }
+    format!("{}: {label}", i18n::t("prop.acl_inherits"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,13 +1538,75 @@ fn prop_octal_rect(r: Rect) -> Rect {
 }
 #[cfg(windows)]
 fn prop_win_attr_rect(r: Rect, i: usize) -> Rect {
+    // Compressed rows: the DACL editor lives below the attributes.
     Rect::new(
         r.left() + 24.0 + (i % 2) as f32 * 220.0,
-        prop_content_top(r) + 60.0 + (i / 2) as f32 * 44.0,
+        prop_content_top(r) + 36.0 + (i / 2) as f32 * 36.0,
         200.0,
         32.0,
     )
 }
+
+// NTFS ACL section layout, shared by the live Windows editor and
+// the disabled non-Windows sample preview. `base` is the heading
+// baseline offset from the content top; `rows` entries are visible.
+fn prop_acl_list_rect(r: Rect, base: f32, rows: usize) -> Rect {
+    Rect::new(
+        r.left() + 24.0,
+        prop_content_top(r) + base + 22.0,
+        r.width() - 48.0,
+        rows as f32 * 26.0 + 8.0,
+    )
+}
+fn prop_acl_row_rect(r: Rect, base: f32, row: usize) -> Rect {
+    let list = prop_acl_list_rect(r, base, 1);
+    Rect::new(
+        list.left() + 4.0,
+        list.top() + 4.0 + row as f32 * 26.0,
+        list.width() - 8.0,
+        26.0,
+    )
+}
+/// Visible window start so the selected entry is always shown.
+fn prop_acl_window_start(selected: usize, total: usize, rows: usize) -> usize {
+    if total <= rows {
+        0
+    } else {
+        selected.saturating_sub(rows - 1).min(total - rows)
+    }
+}
+fn prop_acl_principal_rect(r: Rect, base: f32, rows: usize) -> Rect {
+    let list = prop_acl_list_rect(r, base, rows);
+    Rect::new(
+        list.left(),
+        list.bottom() + 8.0,
+        r.width() - 48.0 - 92.0,
+        32.0,
+    )
+}
+fn prop_acl_add_rect(r: Rect, base: f32, rows: usize) -> Rect {
+    let field = prop_acl_principal_rect(r, base, rows);
+    Rect::new(field.right() + 8.0, field.top(), 84.0, 32.0)
+}
+fn prop_acl_action_rect(r: Rect, base: f32, rows: usize, i: usize) -> Rect {
+    // 0 = Allow/Deny, 1 = rights preset, 2 = inheritance, 3 = Remove
+    let field = prop_acl_principal_rect(r, base, rows);
+    let widths = [104.0f32, 148.0, 128.0, 104.0];
+    let x = r.left() + 24.0 + widths[..i].iter().sum::<f32>() + i as f32 * 8.0;
+    Rect::new(x, field.bottom() + 8.0, widths[i], 32.0)
+}
+fn prop_acl_protected_rect(r: Rect, base: f32, rows: usize) -> Rect {
+    let action = prop_acl_action_rect(r, base, rows, 0);
+    Rect::new(r.left() + 24.0, action.bottom() + 6.0, 320.0, 26.0)
+}
+/// Windows editor geometry (below the attribute checkboxes).
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACL_WIN_BASE: f32 = 112.0;
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACL_WIN_ROWS: usize = 3;
+/// Disabled sample preview geometry (full tab, non-Windows scene).
+const ACL_PREVIEW_BASE: f32 = 40.0;
+const ACL_PREVIEW_ROWS: usize = 5;
 fn prop_hash_button_rect(r: Rect) -> Rect {
     Rect::new(r.left() + 24.0, prop_content_top(r) + 40.0, 170.0, 36.0)
 }
@@ -1849,6 +2131,226 @@ impl App {
         );
     }
 
+    /// NTFS DACL editor surface. Live on Windows (`enabled` when a
+    /// DACL was read for a single item); the non-Windows preview
+    /// renders the same surface disabled over sample entries.
+    fn draw_prop_acl(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+        base: f32,
+        rows: usize,
+        enabled: bool,
+    ) {
+        use crabby_core::ntfs_acl::{
+            CONTAINER_INHERIT, INHERITED_ACE, INHERIT_ONLY, NO_PROPAGATE_INHERIT, OBJECT_INHERIT,
+        };
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        text.draw(
+            p,
+            &i18n::t("prop.acl_heading"),
+            r.left() + 24.0,
+            top + base + 14.0,
+            13.5,
+            if enabled { t.text } else { t.text_muted },
+        );
+        let list = prop_acl_list_rect(r, base, rows);
+        p.rounded_rect(list, 8.0, t.background);
+        p.border(list, 8.0, 1.0, t.border);
+        // Column headers inside the list top edge are skipped; the
+        // row format is Principal · Allow/Deny · Rights · Inherits.
+        let Some(dacl) = &dlg.acl else {
+            let message = if !dlg.single() {
+                i18n::t("prop.acl_multi")
+            } else if let Some(error) = &dlg.acl_read_error {
+                i18n::tf("prop.acl_read_failed", &[("error", error)])
+            } else {
+                i18n::t("prop.acl_windows_only")
+            };
+            text.draw(
+                p,
+                &text.fit(&message, 12.5, list.width() - 24.0),
+                list.left() + 12.0,
+                list.top() + 28.0,
+                12.5,
+                t.text_muted,
+            );
+            return;
+        };
+        if !dacl.present || dacl.entries.is_empty() {
+            text.draw(
+                p,
+                &i18n::t(if dacl.present {
+                    "prop.acl_empty"
+                } else {
+                    "prop.acl_null"
+                }),
+                list.left() + 12.0,
+                list.top() + 28.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+        let start = prop_acl_window_start(dlg.acl_selected, dacl.entries.len(), rows);
+        for (visible, entry) in dacl.entries.iter().skip(start).take(rows).enumerate() {
+            let index = start + visible;
+            let row = prop_acl_row_rect(r, base, visible);
+            if index == dlg.acl_selected {
+                p.rounded_rect(
+                    row,
+                    6.0,
+                    if enabled {
+                        t.accent.with_alpha(46)
+                    } else {
+                        t.surface_hover
+                    },
+                );
+            }
+            let ink = if enabled && entry.editable() {
+                t.text
+            } else {
+                t.text_muted
+            };
+            let name = text.fit(entry.display_name(), 13.0, 208.0);
+            text.draw(p, &name, row.left() + 8.0, row.center().y + 4.5, 13.0, ink);
+            let kind = i18n::t(match entry.kind {
+                crabby_core::AceKind::Allow => "prop.acl_allow",
+                crabby_core::AceKind::Deny => "prop.acl_deny",
+            });
+            text.draw(
+                p,
+                &kind,
+                row.left() + 228.0,
+                row.center().y + 4.5,
+                13.0,
+                if entry.kind == crabby_core::AceKind::Deny && enabled {
+                    t.danger
+                } else {
+                    ink
+                },
+            );
+            let preset = acl_preset_label(entry.rights);
+            text.draw(
+                p,
+                &text.fit(&preset, 13.0, 132.0),
+                row.left() + 292.0,
+                row.center().y + 4.5,
+                13.0,
+                ink,
+            );
+            let mut inherits = String::new();
+            if entry.flags & OBJECT_INHERIT != 0 {
+                inherits.push_str("OI");
+            }
+            if entry.flags & CONTAINER_INHERIT != 0 {
+                if !inherits.is_empty() {
+                    inherits.push('+');
+                }
+                inherits.push_str("CI");
+            }
+            if entry.flags & NO_PROPAGATE_INHERIT != 0 {
+                inherits.push_str("+NP");
+            }
+            if entry.flags & INHERIT_ONLY != 0 {
+                inherits.push_str("+IO");
+            }
+            if entry.flags & INHERITED_ACE != 0 {
+                if !inherits.is_empty() {
+                    inherits.push_str(" · ");
+                }
+                inherits.push_str(&i18n::t("prop.acl_inherited"));
+            }
+            if inherits.is_empty() {
+                inherits.push('—');
+            }
+            text.draw(
+                p,
+                &text.fit(&inherits, 12.0, row.width() - 436.0),
+                row.left() + 432.0,
+                row.center().y + 4.5,
+                12.0,
+                t.text_muted,
+            );
+        }
+        // Principal field + Add.
+        self.draw_field(
+            p,
+            text,
+            prop_acl_principal_rect(r, base, rows),
+            &dlg.acl_principal_field,
+            enabled && dlg.acl_principal_focused,
+        );
+        self.prop_button(
+            p,
+            text,
+            prop_acl_add_rect(r, base, rows),
+            &i18n::t("prop.acl_add"),
+            false,
+            enabled,
+        );
+        // Selected-entry actions; inherited entries are disabled.
+        let selected = dlg.acl_selected_entry();
+        let entry_enabled = enabled && selected.map(|e| e.editable()).unwrap_or(false);
+        let kind_label = match selected.map(|e| e.kind) {
+            Some(crabby_core::AceKind::Deny) => i18n::t("prop.acl_deny"),
+            _ => i18n::t("prop.acl_allow"),
+        };
+        let rights_label = selected
+            .map(|e| acl_preset_label(e.rights))
+            .unwrap_or_else(|| i18n::t("prop.acl_rights"));
+        let inherits_label = selected
+            .map(|e| acl_inherits_label(e.flags))
+            .unwrap_or_else(|| i18n::t("prop.acl_inherits"));
+        for (i, label) in [
+            kind_label,
+            rights_label,
+            inherits_label,
+            i18n::t("prop.acl_remove"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.prop_button(
+                p,
+                text,
+                prop_acl_action_rect(r, base, rows, i),
+                label,
+                false,
+                entry_enabled && (i != 2 || dlg.is_dir),
+            );
+        }
+        self.prop_checkbox(
+            p,
+            text,
+            prop_acl_protected_rect(r, base, rows),
+            &i18n::t("prop.acl_protected"),
+            dacl.protected,
+            enabled,
+        );
+        // Validation: first error in danger ink, else first warning.
+        let (message, color) = if let Some(error) = dlg.acl_error() {
+            (Some(error), t.danger)
+        } else if let Some(warning) = dlg.acl_warning() {
+            (Some(warning), t.text_muted)
+        } else {
+            (None, t.text_muted)
+        };
+        if let Some(message) = message {
+            let protected = prop_acl_protected_rect(r, base, rows);
+            text.draw(
+                p,
+                &text.fit(&message, 12.0, r.width() - 48.0),
+                r.left() + 24.0,
+                protected.bottom() + 16.0,
+                12.0,
+                color,
+            );
+        }
+    }
+
     fn draw_prop_permissions(
         &self,
         p: &mut Painter,
@@ -1858,6 +2360,21 @@ impl App {
     ) {
         let t = &self.theme;
         let top = prop_content_top(r);
+        if dlg.acl_preview {
+            // Non-Windows sample surface: same editor, disabled,
+            // labelled as sample data so it can never be mistaken
+            // for this item's real ACL.
+            text.draw(
+                p,
+                &text.fit(&i18n::t("prop.acl_sample_banner"), 13.0, r.width() - 48.0),
+                r.left() + 24.0,
+                top + 22.0,
+                13.0,
+                t.text_muted,
+            );
+            self.draw_prop_acl(p, text, r, dlg, ACL_PREVIEW_BASE, ACL_PREVIEW_ROWS, false);
+            return;
+        }
         #[cfg(unix)]
         {
             let owner = if dlg.multi_owners_vary {
@@ -2071,6 +2588,9 @@ impl App {
             {
                 notes.push(i18n::t("prop.not_owner_note"));
             }
+            // Explained disabled state where it fits: NTFS ACLs
+            // are a Windows surface, Unix modes are edited above.
+            notes.push(i18n::t("prop.acl_windows_only"));
             for (i, note) in notes.iter().take(2).enumerate() {
                 text.draw(
                     p,
@@ -2088,7 +2608,7 @@ impl App {
                 p,
                 &text.fit(&i18n::t("prop.win_attrs_note"), 13.5, r.width() - 48.0),
                 r.left() + 24.0,
-                top + 24.0,
+                top + 22.0,
                 13.5,
                 t.text_muted,
             );
@@ -2120,13 +2640,14 @@ impl App {
                     dlg.single(),
                 );
             }
-            text.draw(
+            self.draw_prop_acl(
                 p,
-                &i18n::t("prop.acl_note"),
-                r.left() + 24.0,
-                top + 180.0,
-                12.0,
-                t.text_muted,
+                text,
+                r,
+                dlg,
+                ACL_WIN_BASE,
+                ACL_WIN_ROWS,
+                dlg.acl_editable(),
             );
         }
         #[cfg(not(any(unix, windows)))]
@@ -2136,6 +2657,14 @@ impl App {
                 &text.fit(&i18n::t("prop.perm_unsupported"), 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
+                13.5,
+                t.text_muted,
+            );
+            text.draw(
+                p,
+                &text.fit(&i18n::t("prop.acl_windows_only"), 13.5, r.width() - 48.0),
+                r.left() + 24.0,
+                top + 48.0,
                 13.5,
                 t.text_muted,
             );
@@ -2455,6 +2984,48 @@ impl App {
                                 }
                             }
                         }
+                        if dlg.acl_editable() {
+                            dlg.acl_principal_focused =
+                                prop_acl_principal_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS).contains(pt);
+                            if prop_acl_add_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS).contains(pt) {
+                                if let Err(error) = dlg.acl_add_principal() {
+                                    dlg.status =
+                                        i18n::tf("prop.acl_add_failed", &[("error", &error)]);
+                                }
+                            } else if prop_acl_protected_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS)
+                                .contains(pt)
+                            {
+                                dlg.acl_toggle_protected();
+                            } else {
+                                for i in 0..4 {
+                                    if prop_acl_action_rect(r, ACL_WIN_BASE, ACL_WIN_ROWS, i)
+                                        .contains(pt)
+                                    {
+                                        match i {
+                                            0 => dlg.acl_cycle_kind(),
+                                            1 => dlg.acl_cycle_rights(),
+                                            2 => dlg.acl_cycle_inheritance(),
+                                            _ => dlg.acl_remove_selected(),
+                                        }
+                                    }
+                                }
+                                if let Some(dacl) = &dlg.acl {
+                                    let start = prop_acl_window_start(
+                                        dlg.acl_selected,
+                                        dacl.entries.len(),
+                                        ACL_WIN_ROWS,
+                                    );
+                                    for visible in 0..ACL_WIN_ROWS {
+                                        if start + visible < dacl.entries.len()
+                                            && prop_acl_row_rect(r, ACL_WIN_BASE, visible)
+                                                .contains(pt)
+                                        {
+                                            dlg.acl_selected = start + visible;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2494,6 +3065,17 @@ impl App {
                 if self
                     .properties
                     .as_ref()
+                    .map(|d| d.tab == 1 && d.acl_principal_focused && d.acl_editable())
+                    .unwrap_or(false)
+                {
+                    if let Some(dlg) = &mut self.properties {
+                        if let Err(error) = dlg.acl_add_principal() {
+                            dlg.status = i18n::tf("prop.acl_add_failed", &[("error", &error)]);
+                        }
+                    }
+                } else if self
+                    .properties
+                    .as_ref()
                     .map(|d| d.octal_error())
                     .unwrap_or(false)
                 {
@@ -2527,10 +3109,25 @@ impl App {
                 if let Some(dlg) = &mut self.properties {
                     match dlg.tab {
                         0 if dlg.single() => Self::edit_field_key(&mut dlg.name_field, key, mods),
+                        1 if dlg.acl_principal_focused && dlg.acl_editable() => {
+                            Self::edit_field_key(&mut dlg.acl_principal_field, key, mods);
+                        }
                         1 if dlg.mode_field_focused => {
                             Self::edit_field_key(&mut dlg.mode_field, key, mods);
                             dlg.apply_mode_field_text();
                         }
+                        1 if dlg.acl_editable() => match key {
+                            Key::Down => {
+                                if let Some(dacl) = &dlg.acl {
+                                    dlg.acl_selected = (dlg.acl_selected + 1)
+                                        .min(dacl.entries.len().saturating_sub(1));
+                                }
+                            }
+                            Key::Up => {
+                                dlg.acl_selected = dlg.acl_selected.saturating_sub(1);
+                            }
+                            _ => {}
+                        },
                         2 => Self::edit_field_key(&mut dlg.verify_field, key, mods),
                         3 => match key {
                             Key::Down => dlg.details_scroll += 30.0,
@@ -2551,6 +3148,9 @@ impl App {
         };
         match dlg.tab {
             0 if dlg.single() => dlg.name_field.insert(s),
+            1 if dlg.acl_principal_focused && dlg.acl_editable() => {
+                dlg.acl_principal_field.insert(s);
+            }
             1 if dlg.mode_field_focused => {
                 dlg.mode_field.insert(s);
                 dlg.apply_mode_field_text();
@@ -2659,6 +3259,13 @@ mod tests {
             win_attrs: 0,
             orig_win_attrs: 0,
             win_attrs_any: 0,
+            acl: None,
+            orig_acl: None,
+            acl_selected: 0,
+            acl_read_error: None,
+            acl_preview: false,
+            acl_principal_field: TextField::new(ui::WidgetId(43), ""),
+            acl_principal_focused: false,
             hash_state: HashState::Idle,
             hash_done_bytes: 0,
             sha256: String::new(),
@@ -2856,6 +3463,106 @@ mod tests {
         dlg.mode_field.set_text("644");
         dlg.apply_mode_field_text();
         assert_eq!(dlg.multi_octal_override, None);
+    }
+
+    fn dlg_with_acl() -> PropertiesDlg {
+        let mut dlg = dlg_with_mode(None);
+        dlg.is_dir = true;
+        let dacl =
+            crabby_core::Dacl::from_sddl("D:(A;OICI;FA;;;BA)(A;OICIID;0x001200a9;;;BU)").unwrap();
+        dlg.orig_acl = Some(dacl.clone());
+        dlg.acl = Some(dacl);
+        dlg
+    }
+
+    #[test]
+    fn acl_editing_cycles_and_dirty() {
+        use crabby_core::{AceKind, RightsPreset};
+        let mut dlg = dlg_with_acl();
+        assert!(dlg.acl_editable());
+        assert!(!dlg.acl_dirty());
+        assert!(dlg.acl_error().is_none());
+        // Rights preset cycle: Full -> Modify.
+        dlg.acl_cycle_rights();
+        assert_eq!(
+            dlg.acl.as_ref().unwrap().entries[0].rights,
+            RightsPreset::Modify.mask()
+        );
+        assert!(dlg.acl_dirty());
+        // Kind flip re-canonicalizes (deny first) and stays selected.
+        dlg.acl_cycle_kind();
+        assert_eq!(dlg.acl_selected, 0);
+        assert_eq!(dlg.acl.as_ref().unwrap().entries[0].kind, AceKind::Deny);
+        // Inheritance cycle OI+CI -> CI -> OI -> OI+CI+IO -> none.
+        for expected in [0x02u8, 0x01, 0x0b, 0x00, 0x03] {
+            dlg.acl_cycle_inheritance();
+            assert_eq!(dlg.acl.as_ref().unwrap().entries[0].flags, expected);
+        }
+        // Protected toggle.
+        dlg.acl_toggle_protected();
+        assert!(dlg.acl.as_ref().unwrap().protected);
+        // Inherited entry (index 1) refuses every edit.
+        dlg.acl_selected = 1;
+        let before = dlg.acl.clone();
+        dlg.acl_cycle_kind();
+        dlg.acl_cycle_rights();
+        dlg.acl_cycle_inheritance();
+        dlg.acl_remove_selected();
+        assert_eq!(dlg.acl, before, "inherited entry is display-only");
+        // Removing the explicit entry leaves only the inherited one.
+        dlg.acl_selected = 0;
+        dlg.acl_remove_selected();
+        assert_eq!(dlg.acl.as_ref().unwrap().entries.len(), 1);
+        assert!(dlg.acl.as_ref().unwrap().entries[0].inherited());
+    }
+
+    #[test]
+    fn acl_add_principal_by_sid_and_preview_disabled() {
+        let mut dlg = dlg_with_acl();
+        dlg.acl_principal_field.set_text("S-1-5-11");
+        dlg.acl_add_principal().unwrap();
+        let dacl = dlg.acl.as_ref().unwrap();
+        assert_eq!(dacl.entries.len(), 3);
+        let added = &dacl.entries[dlg.acl_selected];
+        assert_eq!(added.sid, crabby_core::Sid::authenticated_users());
+        assert_eq!(
+            crabby_core::RightsPreset::of(added.rights),
+            crabby_core::RightsPreset::ReadAndExecute
+        );
+        assert_eq!(added.flags, 0x03, "folder entry inherits OI+CI");
+        assert_eq!(dlg.acl_principal_field.text(), "", "field cleared");
+        // Adding again merges instead of duplicating.
+        dlg.acl_principal_field.set_text("S-1-5-11");
+        dlg.acl_add_principal().unwrap();
+        assert_eq!(dlg.acl.as_ref().unwrap().entries.len(), 3);
+        // Empty principal is an error, not a silent no-op.
+        assert!(dlg.acl_add_principal().is_err());
+        // Preview surface: never editable, never dirty, edits inert.
+        dlg.acl_preview = true;
+        dlg.orig_acl = None;
+        assert!(!dlg.acl_editable());
+        assert!(!dlg.acl_dirty());
+        let before = dlg.acl.clone();
+        dlg.acl_cycle_kind();
+        dlg.acl_remove_selected();
+        dlg.acl_toggle_protected();
+        assert_eq!(dlg.acl, before);
+        dlg.acl_principal_field.set_text("S-1-5-18");
+        assert!(dlg.acl_add_principal().is_err());
+    }
+
+    #[test]
+    fn acl_validation_error_blocks_and_warns() {
+        let mut dlg = dlg_with_acl();
+        dlg.is_dir = false;
+        // Inheritance flags on a file are an Apply-blocking error.
+        assert!(dlg.acl_error().is_some());
+        dlg.is_dir = true;
+        assert!(dlg.acl_error().is_none());
+        // Deny Everyone full control warns but does not error.
+        dlg.acl = crabby_core::Dacl::from_sddl("D:(D;;FA;;;WD)").ok();
+        assert!(dlg.acl_error().is_none());
+        assert!(dlg.acl_warning().is_some());
     }
 
     #[test]

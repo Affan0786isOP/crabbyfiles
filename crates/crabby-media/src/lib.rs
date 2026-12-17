@@ -60,6 +60,7 @@
 
 pub mod agent;
 pub mod analysis;
+pub(crate) mod cea608;
 pub mod celt;
 pub mod celt_synth;
 pub mod decoder;

@@ -9,14 +9,16 @@
 //!   crabby-office --app sheets --render out.png  (headless)
 //! Env equivalents: CRABBY_OFFICE_APP / _THEME / _RENDER / _OPEN.
 //! `--open` imports an Office file read-only (see
-//! `crabby_office::import`); saving still writes Crabby formats.
+//! `crabby_office::import`); saving writes Crabby formats and
+//! Export (Ctrl+E) writes .docx / .xlsx / Slides outline.
 //!
 //! Keyboard: typing edits the current surface, Enter commits /
 //! new paragraph / next slide, arrows move selection,
 //! Ctrl+O opens the in-window path prompt (read-only import),
 //! Ctrl+N new (asks before discarding unsaved edits), Ctrl+F
 //! Find in Writer, Ctrl+B/I/U bold/italic/underline,
-//! Ctrl+Z undo, Ctrl+Y / Ctrl+Shift+Z redo, Ctrl+S saves the
+//! Ctrl+Z undo, Ctrl+Y / Ctrl+Shift+Z redo, Ctrl+E exports,
+//! Ctrl+S saves the
 //! Crabby format file for the current surface into the working
 //! directory, Delete clears a cell / deletes a shape, Home/End
 //! jump to the ends, Tab cycles Writer -> Sheets -> Slides,
@@ -146,9 +148,12 @@ Usage: crabby-office [--app writer|sheets|slides]
 Keyboard: typing edits, Enter commits, arrows move selection,
 Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find
 (Writer), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
-saves the Crabby format file, Delete clears/deletes, Home/End
-jump, Tab cycles the three apps. Honest limits: Office import
-is read-only and partial — see crates/crabby-office/GAPS.md.
+saves the Crabby format file, Ctrl+E exports .docx (Writer) /
+.xlsx (Sheets, all tabs) / outline text (Slides), Delete
+clears/deletes, Home/End jump, Tab cycles the three apps.
+Honest limits: Office import is read-only and partial, and
+.docx/.xlsx export covers only the Crabby models — see
+crates/crabby-office/GAPS.md.
 ";
 
 fn main() {
@@ -220,7 +225,7 @@ fn main() {
         app.add_sheet();
         app.switch_sheet(0);
         app.status =
-            "Demo workbook: two sheets on the bottom tabs; Save/Export write the active sheet."
+            "Demo workbook: two sheets on the bottom tabs; Save writes the active sheet, Export writes all sheets as .xlsx."
                 .into();
     }
     if let Some(initial) = &args.open_prompt {

@@ -11,20 +11,22 @@
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored entries (compressed RAR entries list only).
-//! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, Copy or
-//!   Deflate coder — core has no LZMA encoder yet, so 7z output is
-//!   never claimed to be LZMA; empty files/dirs via the format's
-//!   empty-stream bits, per-file CRCs). Create items carry the
+//! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
+//!   coder when compressing — core's own greedy LZMA1 encoder,
+//!   Copy when that would not shrink it or at Store level; empty
+//!   files/dirs via the format's empty-stream bits, per-file
+//!   CRCs). Create items carry the
 //!   source modification time (`modified_unix`, filled from disk
 //!   by the queue expansion the GUI and agent share) into every
 //!   writer: ZIP DOS date/time plus an Info-ZIP UT extra field,
 //!   TAR/TAR.GZ mtime (pax when out of octal range), and the 7z
 //!   MTime property. RAR writing is not offered: the
 //!   format is proprietary and its compression is unpublished.
-//! - Compression levels map onto the one deflate encoder core has:
-//!   `Store` stores, every other level deflates (and stores when
-//!   deflate would grow the entry). The level is kept in the spec so
-//!   the UI contract is stable when core grows level support.
+//! - Compression levels map onto core's single-speed encoders:
+//!   `Store` stores, every other level compresses (ZIP/TAR.GZ via
+//!   deflate, 7z via LZMA; both store when coding would grow the
+//!   data). The level is kept in the spec so the UI contract is
+//!   stable when core grows level support.
 //! - Passwords: ZIP password decryption (traditional ZipCrypto
 //!   and WinZip AES AE-1/AE-2, AES-128/192/256, stored/deflate)
 //!   is implemented in [`zipcrypto`], and 7z AES-256 decryption
@@ -67,7 +69,7 @@ use crabby_core::archive::{
     contained_join, create_contained_dir, detect_format, list_archive, list_zip, prepare_dest,
     read_archive_entry, safe_join, write_contained_file, ArchiveError, ExtractionBudget, ZipWriter,
 };
-use crabby_core::sevenzip::SevenZipWriter;
+use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
 pub mod agent;
 pub mod analysis;
@@ -1182,8 +1184,8 @@ impl CompressionLevel {
             CompressionLevel::Maximum => CompressionLevel::Store,
         }
     }
-    /// Core's deflate is a single-speed encoder today: Store stores,
-    /// all other levels deflate. Explicit so the UI never promises a
+    /// Core's encoders are single-speed today: Store stores, all
+    /// other levels compress. Explicit so the UI never promises a
     /// ratio difference that does not exist yet.
     pub fn compresses(&self) -> bool {
         !matches!(self, CompressionLevel::Store)
@@ -1278,10 +1280,14 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                     w.add_file_with_mtime(&item.archive_name, &item.data, item.modified_unix);
                 }
             }
-            // Store level = Copy coder; other levels Deflate the
-            // solid folder (falling back to Copy when Deflate
-            // would grow it, inside the writer).
-            Ok(w.finish(spec.level.compresses()))
+            // Store level = Copy coder; other levels LZMA-code the
+            // solid folder (falling back to Copy when LZMA would
+            // grow it, inside the writer).
+            Ok(w.finish_with_coder(if spec.level.compresses() {
+                SevenZipCoder::Lzma
+            } else {
+                SevenZipCoder::Copy
+            }))
         }
         CreateFormat::Tar | CreateFormat::TarGz => {
             let mut w = TarWriter::new();
@@ -1740,7 +1746,7 @@ mod tests {
     #[test]
     fn sevenzip_round_trip_create_open_extract() {
         for (level, method) in [
-            (CompressionLevel::Normal, "Deflate"),
+            (CompressionLevel::Normal, "LZMA"),
             (CompressionLevel::Store, "Copy"),
         ] {
             let spec = CreateSpec {
