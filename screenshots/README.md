@@ -31,6 +31,8 @@ Backup whole-app round (2026-12-17, PR #225) added editor-new/editor-edit/editor
 
 ## Index
 
+Office Leap-1 (2026-12-17) added `apps/office/office-locale-fr-{light,dark,glass}.png` (1886 to 1889; Office 63 to 66); index recounted against disk, refs == disk.
+
 - [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
@@ -54,7 +56,7 @@ Backup whole-app round (2026-12-17, PR #225) added editor-new/editor-edit/editor
 - [apps/media](#appsmedia) — 64 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 84 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 18 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 63 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 66 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 75 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 75 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
@@ -2903,6 +2905,12 @@ Apps Office screenshots.
 ### office-light.png
 <img src="apps/office/office-light.png" width="720" alt="office-light.png">
 
+### office-locale-fr-dark.png
+<img src="apps/office/office-locale-fr-dark.png" width="720" alt="office-locale-fr-dark.png">
+### office-locale-fr-glass.png
+<img src="apps/office/office-locale-fr-glass.png" width="720" alt="office-locale-fr-glass.png">
+### office-locale-fr-light.png
+<img src="apps/office/office-locale-fr-light.png" width="720" alt="office-locale-fr-light.png">
 ### office-open-error-light.png
 <img src="apps/office/office-open-error-light.png" width="720" alt="office-open-error-light.png">
 
