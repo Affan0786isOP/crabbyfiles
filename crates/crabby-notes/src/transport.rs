@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::model::{Attachment, Note, Store};
+use crate::persist::{place_attachment_dest, read_attachment_source, safe_attachment_rel};
 use crate::sync::{
     apply_merge_plan, build_manifest, mint_sync_id, note_content_hash, parse_manifest, plan_merge,
     serialize_manifest, ApplyReport, MergeAction, SyncError, SyncManifest,
@@ -43,6 +44,70 @@ type Result<T> = std::result::Result<T, SyncError>;
 
 fn err(msg: impl Into<String>) -> SyncError {
     SyncError(msg.into())
+}
+
+/// Hostile-folder bounds: a sync folder is untrusted input, so
+/// manifest/blob/state reads and attachment copies are capped
+/// and symlink/non-regular files are refused.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STATE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BLOB_TAGS: usize = 256;
+const MAX_BLOB_ATTACHMENTS: usize = 256;
+const MAX_FIELD_BYTES: usize = 16 * 1024;
+const MAX_KNOWN_IDS: usize = 100_000;
+
+fn read_bounded_text(path: &Path, cap: u64, what: &str) -> Result<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| err(format!("read {what} {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(err(format!(
+            "{what} {} is not a regular file — refusing",
+            path.display()
+        )));
+    }
+    if meta.len() > cap {
+        return Err(err(format!(
+            "{what} {} is {} bytes, over the {cap}-byte cap — refusing",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(cap + 1).read_to_end(&mut buf))
+        .map_err(|e| err(format!("read {what} {}: {e}", path.display())))?;
+    if buf.len() as u64 > cap {
+        return Err(err(format!("{what} {} grew over the cap", path.display())));
+    }
+    String::from_utf8(buf).map_err(|_| err(format!("{what} {} is not UTF-8", path.display())))
+}
+
+/// Copy one attachment file between roots without ever
+/// escaping either root: the recorded relative path must be a
+/// plain relative path (no `..`, no absolute), no symlink
+/// component is followed on either side, the source must match
+/// the recorded size (and SHA-256 when recorded), and an
+/// existing differing destination is never overwritten.
+/// Returns false (caller reports it missing) on any refusal.
+fn copy_attachment(src_root: &Path, dst_root: &Path, att: &Attachment) -> bool {
+    if att.size_bytes > MAX_ATTACHMENT_BYTES {
+        return false;
+    }
+    let Some(rel) = safe_attachment_rel(&att.relative_path) else {
+        return false;
+    };
+    let Some(bytes) = read_attachment_source(src_root, &rel, att.size_bytes) else {
+        return false;
+    };
+    if let Some(expected) = &att.sha256_hex {
+        if !expected.eq_ignore_ascii_case(&crate::attachments::sha256_hex(&bytes)) {
+            return false;
+        }
+    }
+    place_attachment_dest(dst_root, &rel, &bytes)
 }
 
 /// Per-device sync state persisted beside the store file:
@@ -92,6 +157,9 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
         match parts.as_slice() {
             ["device", id] => state.device_id = unesc(id)?,
             ["known", local, sync_id] => {
+                if state.known_ids.len() >= MAX_KNOWN_IDS {
+                    return Err(err("too many known ids in sync state"));
+                }
                 let local: u64 = local.parse().map_err(|_| err("bad known local id"))?;
                 state.known_ids.insert(local, unesc(sync_id)?);
             }
@@ -112,17 +180,24 @@ pub fn state_path_for(store_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-pub fn load_state(store_path: &Path, default_device: &str) -> SyncState {
+/// Load the sync-state sidecar. A missing sidecar is a fresh
+/// device; a present-but-corrupt/unreadable one is an error —
+/// silently resetting the base manifest and known ids would
+/// resurrect deletes and conflict-copy the whole library, so
+/// sync refuses until the user repairs or removes the file.
+pub fn load_state(store_path: &Path, default_device: &str) -> Result<SyncState> {
     let path = state_path_for(store_path);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse_state(&text).unwrap_or_else(|_| SyncState {
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SyncState {
             device_id: default_device.to_string(),
             ..Default::default()
         }),
-        Err(_) => SyncState {
-            device_id: default_device.to_string(),
-            ..Default::default()
-        },
+        Err(e) => Err(err(format!("read sync state {}: {e}", path.display()))),
+        Ok(_) => {
+            let text = read_bounded_text(&path, MAX_STATE_BYTES, "sync state")?;
+            parse_state(&text)
+                .map_err(|e| err(format!("corrupt sync state {}: {}", path.display(), e.0)))
+        }
     }
 }
 
@@ -132,15 +207,53 @@ pub fn save_state(store_path: &Path, state: &SyncState) -> Result<()> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| err(format!("create {}: {e}", parent.display())))?;
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| err(format!("create {}: {e}", parent.display())))?;
+    }
+    // Unique create_new temp (0600 on Unix): a hostile sync
+    // folder cannot pre-plant a symlink at a predictable temp
+    // name and redirect the write, and note bodies in blobs /
+    // manifest / state are owner-only.
+    let dir = parent
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sync".into());
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let tmp = dir.join(format!(".{name}.tmp-sync-{}-{attempt}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut f) => {
+                let write = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err(format!("write {}: {e}", tmp.display())));
+                }
+                return std::fs::rename(&tmp, path)
+                    .map_err(|e| err(format!("rename {}: {e}", path.display())));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(err(format!("create {}: {e}", tmp.display()))),
         }
     }
-    let tmp = path.with_extension("tmp-sync");
-    std::fs::write(&tmp, bytes).map_err(|e| err(format!("write {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, path).map_err(|e| err(format!("rename {}: {e}", path.display())))
+    Err(err(format!(
+        "cannot create temp beside {}: {}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    )))
 }
 
 fn esc(s: &str) -> String {
@@ -230,12 +343,22 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
     for line in lines {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
-            ["title", v] => note.title = unesc(v)?,
+            ["title", v] => {
+                if v.len() > MAX_FIELD_BYTES {
+                    return Err(err("blob title over cap"));
+                }
+                note.title = unesc(v)?;
+            }
             ["notebook", v] => {
                 let v = unesc(v)?;
                 notebook = if v.is_empty() { None } else { Some(v) };
             }
-            ["tag", v] => note.tags.push(unesc(v)?),
+            ["tag", v] => {
+                if note.tags.len() >= MAX_BLOB_TAGS || v.len() > MAX_FIELD_BYTES {
+                    return Err(err("blob tags over cap"));
+                }
+                note.tags.push(unesc(v)?);
+            }
             ["flags", p, a, t] => {
                 note.pinned = *p == "1";
                 note.archived = *a == "1";
@@ -246,6 +369,12 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                 note.updated_at = u.parse().map_err(|_| err("bad blob updated_at"))?;
             }
             ["attachment", name, mime, size, sha, rel] => {
+                if note.attachments.len() >= MAX_BLOB_ATTACHMENTS
+                    || name.len() > MAX_FIELD_BYTES
+                    || rel.len() > MAX_FIELD_BYTES
+                {
+                    return Err(err("blob attachments over cap"));
+                }
                 let sha = unesc(sha)?;
                 note.attachments.push(Attachment {
                     id: 0,
@@ -302,18 +431,7 @@ pub fn publish_folder(
         }
         if let Some(base) = attach_base {
             for att in &note.attachments {
-                let src = base.join(&att.relative_path);
-                let dst = dir.join("attachments").join(&att.relative_path);
-                if src.is_file() {
-                    if !dst.exists() {
-                        if let Some(parent) = dst.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if std::fs::copy(&src, &dst).is_err() {
-                            missing.push(att.relative_path.clone());
-                        }
-                    }
-                } else {
+                if !copy_attachment(base, &dir.join("attachments"), att) {
                     missing.push(att.relative_path.clone());
                 }
             }
@@ -330,8 +448,7 @@ pub fn publish_folder(
 /// does not hash to the manifest record is refused outright.
 fn read_blob(dir: &Path, hash: &str) -> Result<(Note, Option<String>)> {
     let path = blob_path(dir, hash);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| err(format!("read blob {}: {e}", path.display())))?;
+    let text = read_bounded_text(&path, MAX_BLOB_BYTES, "blob")?;
     let (note, notebook) = parse_blob(&text)?;
     let actual = note_content_hash(&note, notebook.as_deref());
     if actual != hash {
@@ -375,9 +492,24 @@ pub fn sync_with_folder(
             .entry(note.id)
             .or_insert_with(|| mint_sync_id(&state.device_id, note.id));
     }
-    let remote = match std::fs::read_to_string(dir.join("manifest.txt")) {
-        Ok(text) => parse_manifest(&text)?,
-        Err(_) => SyncManifest::default(),
+    // Only a genuinely absent manifest means "empty remote".
+    // An unreadable/corrupt one must refuse: treating it as
+    // empty would publish over the other device's records and
+    // its next round could pull-delete its own notes.
+    let manifest_path = dir.join("manifest.txt");
+    let remote = match std::fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SyncManifest::default(),
+        Err(e) => {
+            return Err(err(format!(
+                "read manifest {}: {e}",
+                manifest_path.display()
+            )))
+        }
+        Ok(_) => parse_manifest(&read_bounded_text(
+            &manifest_path,
+            MAX_MANIFEST_BYTES,
+            "manifest",
+        )?)?,
     };
     let base = state.base.clone().unwrap_or_default();
     let local = build_manifest(
@@ -434,16 +566,7 @@ pub fn sync_with_folder(
     if let Some(base_dir) = attach_base {
         for note in remote_notes.values() {
             for att in &note.attachments {
-                let src = dir.join("attachments").join(&att.relative_path);
-                let dst = base_dir.join(&att.relative_path);
-                if src.is_file() && !dst.exists() {
-                    if let Some(parent) = dst.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::copy(&src, &dst).is_err() {
-                        missing.push(att.relative_path.clone());
-                    }
-                } else if !dst.exists() {
+                if !copy_attachment(&dir.join("attachments"), base_dir, att) {
                     missing.push(att.relative_path.clone());
                 }
             }
@@ -618,5 +741,169 @@ mod tests {
         assert!(result.is_err());
         assert!(b.notes.is_empty(), "nothing applied from tampered blob");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn store_with_attachment(rel: &str, bytes: &[u8]) -> Store {
+        let mut store = Store::new();
+        let id = store.create_note("With file", "body", None, 100);
+        store
+            .notes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .unwrap()
+            .attachments
+            .push(Attachment {
+                id: 0,
+                file_name: "pic.bin".into(),
+                mime: "application/octet-stream".into(),
+                size_bytes: bytes.len() as u64,
+                sha256_hex: Some(crate::attachments::sha256_hex(bytes)),
+                relative_path: rel.into(),
+            });
+        store
+    }
+
+    #[test]
+    fn hostile_attachment_path_never_escapes_roots() {
+        let root = temp_dir("traversal");
+        let sync_dir = root.join("sync");
+        let base_a = root.join("a");
+        std::fs::create_dir_all(base_a.join("attachments")).unwrap();
+        std::fs::write(base_a.join("attachments/pic.bin"), b"data").unwrap();
+        let mut a = store_with_attachment("attachments/pic.bin", b"data");
+        let mut state_a = SyncState {
+            device_id: "laptop".into(),
+            ..Default::default()
+        };
+        sync_with_folder(
+            &mut a,
+            &mut state_a,
+            &sync_dir,
+            110,
+            Some(&base_a),
+            "2026-12-17",
+        )
+        .unwrap();
+        // Tamper only the attachment path in the blob. The
+        // content hash covers attachment SHA-256s, not paths,
+        // so the blob still hash-verifies — path safety must
+        // come from the copy itself.
+        let blob = std::fs::read_dir(sync_dir.join("blobs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(&blob).unwrap();
+        std::fs::write(&blob, text.replace("attachments/pic.bin", "../../evil.bin")).unwrap();
+        let base_b = root.join("b");
+        std::fs::create_dir_all(&base_b).unwrap();
+        let mut b = Store::new();
+        let mut state_b = SyncState {
+            device_id: "phone".into(),
+            ..Default::default()
+        };
+        let r = sync_with_folder(
+            &mut b,
+            &mut state_b,
+            &sync_dir,
+            120,
+            Some(&base_b),
+            "2026-12-17",
+        )
+        .unwrap();
+        assert_eq!(b.notes.len(), 1, "note itself still pulls");
+        assert!(r.attachments_missing.iter().any(|m| m == "../../evil.bin"));
+        assert!(
+            !root.join("evil.bin").exists(),
+            "nothing written outside attach base"
+        );
+        assert!(!base_b.join("evil.bin").exists());
+
+        // Publish side: a local record pointing outside the
+        // attach base is refused, not copied into the folder.
+        std::fs::write(root.join("secret.bin"), b"data").unwrap();
+        let store = store_with_attachment("../secret.bin", b"data");
+        let (_m, missing) = publish_folder(
+            &store,
+            &BTreeMap::new(),
+            None,
+            &root.join("sync2"),
+            "laptop",
+            130,
+            Some(&base_a),
+        )
+        .unwrap();
+        assert!(missing.iter().any(|m| m == "../secret.bin"));
+        assert!(!root.join("sync2/secret.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_state_and_unreadable_manifest_refuse() {
+        let root = temp_dir("refuse");
+        let store_path = root.join("store.txt");
+        std::fs::write(state_path_for(&store_path), "garbage\n").unwrap();
+        assert!(
+            load_state(&store_path, "dev").is_err(),
+            "corrupt sidecar refuses"
+        );
+        std::fs::remove_file(state_path_for(&store_path)).unwrap();
+        assert!(
+            load_state(&store_path, "dev").is_ok(),
+            "missing sidecar is fresh"
+        );
+
+        // manifest.txt present but a directory: not "empty remote".
+        let sync_dir = root.join("sync");
+        std::fs::create_dir_all(sync_dir.join("manifest.txt")).unwrap();
+        let mut store = Store::new();
+        store.create_note("Mine", "body", None, 100);
+        let mut state = SyncState {
+            device_id: "laptop".into(),
+            ..Default::default()
+        };
+        assert!(
+            sync_with_folder(&mut store, &mut state, &sync_dir, 110, None, "2026-12-17").is_err()
+        );
+        assert_eq!(store.notes.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_state_ignores_planted_tmp_symlink() {
+        let root = temp_dir("tmp-symlink");
+        let store_path = root.join("store.txt");
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, root.join("store.txt.tmp-sync")).unwrap();
+        let state = SyncState {
+            device_id: "laptop".into(),
+            ..Default::default()
+        };
+        save_state(&store_path, &state).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(load_state(&store_path, "x").unwrap().device_id, "laptop");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state_path_for(&store_path))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blob_field_caps() {
+        let mut text = format!("{BLOB_HEADER}\ntitle\tT\n");
+        for i in 0..=MAX_BLOB_TAGS {
+            text.push_str(&format!("tag\tt{i}\n"));
+        }
+        text.push_str("\nbody");
+        assert!(parse_blob(&text).is_err());
     }
 }

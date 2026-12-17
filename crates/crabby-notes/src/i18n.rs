@@ -2,7 +2,7 @@
 //! chrome (sidebar views, search, panel headings/buttons,
 //! status-ready line). Note titles/bodies/tags are user
 //! content and are never translated. Locale comes from
-//! `--locale`, `CRABBY_NOTES_LOCALE`, or `LANG`; unknown
+//! `--locale`, `CRABBY_NOTES_LOCALE`, `LC_ALL`, or `LANG`; unknown
 //! values fall back to English rather than guessing.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,7 +33,7 @@ impl Locale {
     }
 
     pub fn from_env() -> Self {
-        for key in ["CRABBY_NOTES_LOCALE", "LANG"] {
+        for key in ["CRABBY_NOTES_LOCALE", "LC_ALL", "LANG"] {
             if let Ok(v) = std::env::var(key) {
                 if let Some(locale) = Self::parse(&v) {
                     return locale;

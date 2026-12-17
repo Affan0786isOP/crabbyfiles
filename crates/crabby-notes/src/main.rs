@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crabby_notes::markdown::Block;
@@ -641,6 +641,19 @@ fn editor_action_rect(i: usize, editor: Rect) -> Rect {
         94.0,
         control_h() * 0.94,
     )
+}
+
+/// Expand a leading `~/` (picker presets and typed paths use
+/// it; without this it resolves as a literal `~` folder beside
+/// the store). Bare `~` and `~/...` only — no `~user`.
+fn expand_home(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" || s.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(s[1..].trim_start_matches('/'));
+        }
+    }
+    path.to_path_buf()
 }
 
 struct App {
@@ -1323,7 +1336,7 @@ impl App {
         let dir = if picked.is_empty() {
             base.join("crabby-notes-sync")
         } else {
-            let p = PathBuf::from(picked);
+            let p = expand_home(&PathBuf::from(picked));
             if p.is_absolute() {
                 p
             } else {
@@ -1334,7 +1347,13 @@ impl App {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "this-device".into());
-        let mut state = load_sync_state(&store_path, &device);
+        let mut state = match load_sync_state(&store_path, &device) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = format!("Folder sync refused: {e}");
+                return;
+            }
+        };
         match sync_with_folder(
             &mut self.store,
             &mut state,
@@ -1489,7 +1508,7 @@ impl App {
                 let dir = if picked.is_empty() {
                     base.join("crabby-notes-import")
                 } else {
-                    let p = PathBuf::from(picked);
+                    let p = expand_home(&PathBuf::from(picked));
                     if p.is_absolute() {
                         p
                     } else {
@@ -4483,7 +4502,12 @@ fn main() {
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         if let Some(dir) = &args.import_dir {
-            match import_markdown_dir_with_attachments(&mut store, dir, &base, now_unix()) {
+            match import_markdown_dir_with_attachments(
+                &mut store,
+                &expand_home(dir),
+                &base,
+                now_unix(),
+            ) {
                 Ok(r) => println!(
                     "imported {} notes, {} attachment files from {}",
                     r.note_ids.len(),
@@ -4501,11 +4525,17 @@ fn main() {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| "this-device".into());
-            let mut state = load_sync_state(path, &device);
+            let mut state = match load_sync_state(path, &device) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("crabby-notes: folder sync refused: {e}");
+                    std::process::exit(1);
+                }
+            };
             match sync_with_folder(
                 &mut store,
                 &mut state,
-                dir,
+                &expand_home(dir),
                 now_unix(),
                 Some(&base),
                 &crabby_notes::civil_date(now_unix()),
