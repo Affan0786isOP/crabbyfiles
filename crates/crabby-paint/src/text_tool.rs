@@ -1485,10 +1485,12 @@ mod tests {
         );
         assert_eq!(cands.items, vec!["日本", "二本", "日本語"]);
         assert_eq!(cands.selected, 2);
+        // page_start remaps through the empty-item filter
+        // (1 -> 0), then the off-page selection pulls the
+        // window to its own page.
         let page = cands.page();
-        assert_eq!(page.len(), 2);
-        assert_eq!(page[0], (1, "二本", false));
-        assert_eq!(page[1], (2, "日本語", true));
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0], (2, "日本語", true));
     }
 
     #[test]

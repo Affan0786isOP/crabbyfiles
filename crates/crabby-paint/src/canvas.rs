@@ -2402,7 +2402,7 @@ mod tests {
         // rows shift right, upper rows left.
         let mut c = Canvas::new(20, 20, WHITE);
         c.rect_shape(8, 8, 11, 11, 1.0, RED, true);
-        let sel = Selection {
+        let sel = crate::document::Selection {
             x: 8,
             y: 8,
             width: 4,
@@ -2413,7 +2413,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dest,
-            Selection {
+            crate::document::Selection {
                 x: 7,
                 y: 8,
                 width: 7,
@@ -2432,7 +2432,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dest,
-            Selection {
+            crate::document::Selection {
                 x: 8,
                 y: 7,
                 width: 4,
@@ -2445,6 +2445,12 @@ mod tests {
         // bbox leaving the canvas refuse without mutating.
         let mut c = Canvas::new(8, 8, WHITE);
         c.set(2, 2, RED);
+        let sel = crate::document::Selection {
+            x: 2,
+            y: 2,
+            width: 4,
+            height: 4,
+        };
         let before = c.pixels.clone();
         assert_eq!(
             c.transform_region(sel, SelectionTransform::SkewHorizontal(0.0), WHITE),
@@ -2459,7 +2465,7 @@ mod tests {
         }
         assert_eq!(
             c.transform_region(
-                Selection {
+                crate::document::Selection {
                     x: 0,
                     y: 0,
                     width: 4,

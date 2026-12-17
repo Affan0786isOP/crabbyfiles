@@ -4914,7 +4914,7 @@ fn draw_tools(
         let row = i / 2;
         let r = Rect::new(
             x + 14.0 + col as f32 * (cell_w + 8.0),
-            cy + row as f32 * 44.0,
+            cy + row as f32 * 42.0,
             cell_w,
             40.0,
         );
@@ -4959,7 +4959,7 @@ fn draw_tools(
         }
         app.hits.push_semantic(r, format!("tool:{i}"), meta);
     }
-    cy += 8.0 * 44.0 + 4.0;
+    cy += 8.0 * 42.0 + 4.0;
     // Fill/soft toggles side by side (small_button: chrome
     // button padding would truncate these half-width labels).
     for (i, (label, id, on)) in [
@@ -5069,9 +5069,9 @@ fn draw_tools(
             let cell = (w - 28.0 - 16.0) / 3.0;
             let r = Rect::new(
                 x + 14.0 + col as f32 * (cell + 8.0),
-                cy + row as f32 * 38.0,
+                cy + row as f32 * 33.0,
                 cell,
-                32.0,
+                28.0,
             );
             let enabled = app.selection.is_some() || *id == "sel-paste" && app.clipboard.is_some();
             small_button(
@@ -5091,7 +5091,7 @@ fn draw_tools(
                     .disabled(!enabled),
             );
         }
-        cy += 76.0;
+        cy += 66.0;
     }
     // Transform controls, contextual to the Select tool
     // (they take the brush-size block's space). They act on
@@ -5124,9 +5124,9 @@ fn draw_tools(
             let cell = (w - 28.0 - 16.0) / 3.0;
             let r = Rect::new(
                 x + 14.0 + col as f32 * (cell + 8.0),
-                cy + row as f32 * 38.0,
+                cy + row as f32 * 33.0,
                 cell,
-                32.0,
+                28.0,
             );
             let enabled = app.selection.is_some();
             small_button(
@@ -5146,7 +5146,7 @@ fn draw_tools(
                     .disabled(!enabled),
             );
         }
-        cy += 152.0;
+        cy += 132.0;
         if cy + 28.0 < y + h {
             text.draw(
                 p,
@@ -6419,6 +6419,7 @@ fn unescape_setting(s: &str) -> String {
 /// records. Unknown lines are ignored on load, so settings
 /// stay additive; v1 files (family only) load as v2 with
 /// defaults for the rest.
+#[cfg(test)]
 fn encode_settings(family: &str) -> String {
     format!(
         "crabby-paint settings v1\ntext-family\t{}\n",
@@ -6429,6 +6430,7 @@ fn encode_settings(family: &str) -> String {
 /// The persisted family name, or `None` for a missing,
 /// malformed or implausible record (empty, over-long, or
 /// carrying control characters — never guessed at).
+#[cfg(test)]
 fn decode_settings(text: &str) -> Option<String> {
     decode_settings_full(text).family
 }
@@ -6688,6 +6690,7 @@ fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
     write_atomic(path, encode_settings_full(&st).as_bytes())
 }
 
+#[cfg(test)]
 fn load_settings(path: &std::path::Path) -> Option<String> {
     load_settings_full(path).and_then(|st| st.family)
 }
@@ -8197,7 +8200,6 @@ mod gui_wiring_tests {
     }
 
     #[test]
-    #[test]
     fn font_picker_no_match_enter_refuses_and_stays_open() {
         let mut app = App::new(ThemeKind::Light, false);
         app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
@@ -8286,9 +8288,14 @@ mod gui_wiring_tests {
         assert!(app.path.ends_with(".crabbypaint"), "{}", app.path);
         assert!(app.status.contains("layers"), "{}", app.status);
         let layers_before = app.doc.layers.len();
-        // Wipe and reopen: layers + mask come back.
+        let saved_path = app.path.clone();
+        // Wipe and reopen: layers + mask come back. New
+        // resets the path (Ctrl+S must not overwrite the
+        // project with a blank canvas), so restore it.
         app.activate("new");
         assert_eq!(app.doc.layers.len(), 1);
+        assert_eq!(app.path, "crabby-paint.png");
+        app.path = saved_path;
         app.open_path();
         assert_eq!(app.doc.layers.len(), layers_before);
         assert!(app.doc.layers[1].has_mask());
@@ -8776,13 +8783,22 @@ mod gui_wiring_tests {
         // Text entry refuses to start on the adjustment layer.
         assert!(!app.start_text_entry(50.0, 50.0));
         assert!(app.text_entry.is_none());
-        // Merge down bakes the sepia into Highlights and the
-        // adjustment layer is gone; undo brings it back.
+        // Merge down into Highlights would not be
+        // flatten-equivalent (the adjustment also affects
+        // Background showing through, and Highlights is
+        // masked): refused honestly, nothing changes.
+        app.activate("layer:merge");
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert!(app.status.contains("Cannot merge"), "{}", app.status);
+        // Move it above Background and merge there: bakes
+        // into the bottom layer, adjustment gone, undoable.
+        app.activate("layer:down");
         app.activate("layer:merge");
         assert_eq!(app.doc.layers.len(), layers_before);
         assert!(!app.doc.active_layer().is_adjustment());
         app.activate("undo");
         assert_eq!(app.doc.layers.len(), layers_before + 1);
+        app.activate("layer:up");
         assert!(app.doc.active_layer().is_adjustment());
         // Hue works in both modes through the same math.
         app.activate("adjust-as-layer");

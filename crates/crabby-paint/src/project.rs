@@ -1130,8 +1130,10 @@ mod tests {
         // Crafted header claiming 8193 width is refused at
         // decode with the dimension error, not pixel mismatch.
         let bytes = encode_project(&sample());
-        let patched = patched(bytes, MAGIC.len(), &(MAX_DIM + 1).to_le_bytes());
-        assert!(decode_project(&patched).unwrap_err().contains("dimensions"));
+        let patched1 = patched(bytes, MAGIC.len(), &(MAX_DIM + 1).to_le_bytes());
+        assert!(decode_project(&patched1)
+            .unwrap_err()
+            .contains("dimensions"));
         // Bidi override in a layer name: encoder refuses,
         // decoder sanitizes a crafted file.
         let mut doc = sample();

@@ -99,6 +99,8 @@ pub struct FontFamily {
 /// The grouped family catalog plus the database it came from
 /// (kept so preview rows can borrow loaded faces).
 pub struct FontCatalog {
+    // Kept alive: families borrow face metadata from it.
+    #[allow(dead_code)]
     db: FontDatabase,
     families: Vec<FontFamily>,
     /// Families dropped because every face is colour-bitmap.
