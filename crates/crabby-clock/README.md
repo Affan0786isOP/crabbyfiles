@@ -66,7 +66,9 @@ source was used.
   Zealand/Egypt families; Cairo's last-Friday-of-April to
   last-Thursday-of-October rule is encoded), not a full
   timezone database: historical rule changes are not
-  modelled. The world clock labels this.
+  modelled, so times before a rule change (e.g. Egypt
+  before DST returned in 2023) may differ from a full tz
+  database. The world clock labels this.
 - Alarms ring only while Crabby Clock is running; there is
   no system alarm service wired up yet.
 - The agent API is a library facade with permissions,

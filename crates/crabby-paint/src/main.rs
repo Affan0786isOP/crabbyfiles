@@ -20,7 +20,8 @@
 //! candidate popup where the backend supplies one, commit
 //! inserts and cancel discards only the preedit),
 //! rectangular selection with copy/cut/paste/crop and
-//! content transforms (flip/rotate/scale/nudge on the
+//! content transforms (flip/rotate/scale/nudge and
+//! eight-handle drag scaling, Shift keeps aspect, on the
 //! active layer, refused rather than clipped at the
 //! canvas edge), non-destructive adjustment layers (Adjust
 //! panel "As layer" toggle: invert/gray/sepia/bright/
@@ -73,7 +74,7 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{
     decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas, SelectionTransform,
 };
-use crabby_paint::document::{Adjustment, DocHistory, Document, Selection};
+use crabby_paint::document::{Adjustment, DocHistory, Document, Selection, SelectionHandle};
 use crabby_paint::encode_png_argb;
 use crabby_paint::font_picker::{FontCatalog, FontPicker};
 use crabby_paint::paint_ops::{
@@ -228,6 +229,19 @@ struct TextDrag {
     moved: bool,
 }
 
+/// In-progress selection drag-handle scale. Preview only:
+/// the document is untouched until pointer-up commits the
+/// target rectangle as one undo step (Esc cancels). The
+/// grab offset keeps the handle from jumping to the pointer
+/// when the press lands within the hit tolerance.
+struct SelectionDrag {
+    handle: SelectionHandle,
+    original: Selection,
+    target: Selection,
+    grab_dx: i32,
+    grab_dy: i32,
+}
+
 struct App {
     kind: ThemeKind,
     hover: Point,
@@ -245,6 +259,9 @@ struct App {
     color: u32,
     color2: u32,
     selection: Option<Selection>,
+    /// In-progress drag-handle scale of `selection`
+    /// (preview rectangle only; see `SelectionDrag`).
+    selection_drag: Option<SelectionDrag>,
     clipboard: Option<Canvas>,
     spray_seed: u64,
     recent: Vec<u32>,
@@ -351,6 +368,7 @@ impl App {
             color: 0xfff0_6423,
             color2: 0xff1d_4e89,
             selection: None,
+            selection_drag: None,
             clipboard: None,
             spray_seed: 0x1234_5678_9abc_def0,
             recent: Vec::new(),
@@ -1149,14 +1167,47 @@ impl App {
                         self.refresh();
                     }
                 }
+                Tool::Select => {
+                    // A press on a selection handle starts a
+                    // drag-handle scale (preview only, commit
+                    // on release); anywhere else starts a new
+                    // marquee selection, as before. Tolerance
+                    // is in screen pixels so handles stay
+                    // grabbable at any zoom.
+                    let tol = (5.0 / self.canvas_scale.max(0.01)).ceil() as i32;
+                    let grabbed = self.selection.and_then(|sel| {
+                        SelectionHandle::hit_test(sel, cx as i32, cy as i32, tol)
+                            .map(|handle| (sel, handle))
+                    });
+                    match grabbed {
+                        Some((sel, handle)) => {
+                            let (hx, hy) = handle.position(sel);
+                            self.selection_drag = Some(SelectionDrag {
+                                handle,
+                                original: sel,
+                                target: sel,
+                                grab_dx: cx as i32 - hx,
+                                grab_dy: cy as i32 - hy,
+                            });
+                            self.status = format!(
+                                "Scaling selection {} x {} px: drag, Shift keeps aspect, Esc cancels.",
+                                sel.width, sel.height
+                            );
+                        }
+                        None => {
+                            self.drawing = true;
+                            self.shape_start = Some((cx, cy));
+                            self.shape_end = Some((cx, cy));
+                        }
+                    }
+                }
                 Tool::Line
                 | Tool::Rect
                 | Tool::Rounded
                 | Tool::Ellipse
                 | Tool::Triangle
                 | Tool::Star
-                | Tool::Gradient
-                | Tool::Select => {
+                | Tool::Gradient => {
                     self.drawing = true;
                     self.shape_start = Some((cx, cy));
                     self.shape_end = Some((cx, cy));
@@ -1216,9 +1267,42 @@ impl App {
         }
     }
 
-    fn pointer_move(&mut self, pt: Point) {
+    fn pointer_move(&mut self, pt: Point, modifiers: Modifiers) {
         self.hover = pt;
         self.cursor_canvas = self.to_canvas(pt).map(|(x, y)| (x as i32, y as i32));
+        if self.selection_drag.is_some() {
+            // Drag-handle scale preview: update the target
+            // rectangle only; pixels commit on release, so
+            // there is no cumulative resampling degradation.
+            // Releasing outside the canvas commits the
+            // clamped target (drag_target clamps inside).
+            let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
+                .clamp(0.0, self.doc.width as f32 - 1.0);
+            let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
+                .clamp(0.0, self.doc.height as f32 - 1.0);
+            let (doc_w, doc_h) = (self.doc.width, self.doc.height);
+            let drag = self.selection_drag.as_mut().unwrap();
+            drag.target = drag.handle.drag_target(
+                drag.original,
+                cx as i32 - drag.grab_dx,
+                cy as i32 - drag.grab_dy,
+                doc_w,
+                doc_h,
+                modifiers.shift,
+            );
+            let target = drag.target;
+            self.status = format!(
+                "Scaling selection to {} x {} px{}: release to apply, Esc cancels.",
+                target.width,
+                target.height,
+                if modifiers.shift {
+                    " (aspect kept)"
+                } else {
+                    ""
+                }
+            );
+            return;
+        }
         if self.text_drag.is_some() {
             // Drag-move a selected text object (clamped like
             // drawing, so it cannot be lost off-canvas).
@@ -1318,7 +1402,36 @@ impl App {
         }
     }
 
+    /// Cancel an in-progress drag-handle scale (Esc). The
+    /// document was never touched, so there is nothing to
+    /// roll back. Returns true when a drag was cancelled.
+    fn cancel_selection_drag(&mut self) -> bool {
+        if self.selection_drag.take().is_some() {
+            self.status = "Selection scaling cancelled; nothing changed.".into();
+            true
+        } else {
+            false
+        }
+    }
+
     fn pointer_up(&mut self) {
+        if let Some(drag) = self.selection_drag.take() {
+            if drag.target == drag.original {
+                self.status = format!(
+                    "Selection unchanged ({} x {} px). Drag a handle to scale it.",
+                    drag.original.width, drag.original.height
+                );
+            } else {
+                // One commit, one undo step; a refusal (the
+                // target is clamped inside the canvas, so
+                // this is only a backstop) pushes no history.
+                self.selection_transform(
+                    SelectionTransform::ScaleTo(drag.target),
+                    "Selection scaled by drag handle",
+                );
+            }
+            return;
+        }
         if let Some(drag) = self.text_drag.take() {
             if drag.moved {
                 // One undo step for the whole drag.
@@ -1336,7 +1449,7 @@ impl App {
                     ));
                     let sel = self.selection.unwrap();
                     self.status = format!(
-                        "Selected {} x {} px. Copy, cut, paste, crop or delete from the left panel.",
+                        "Selected {} x {} px. Drag a handle to scale (Shift keeps aspect), or copy, cut, paste, crop or delete from the left panel.",
                         sel.width, sel.height
                     );
                 } else {
@@ -1705,7 +1818,7 @@ impl App {
                             }
                         }
                         Tool::Select => {
-                            "Select: drag a rectangle, then copy, cut, paste, crop or delete."
+                            "Select: drag a rectangle, drag its handles to scale (Shift keeps aspect), then copy, cut, paste, crop or delete."
                                 .into()
                         }
                         Tool::Spray => "Spray: airbrush speckle; drag to build it up.".into(),
@@ -2974,8 +3087,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 );
             }
         }
-        // Selection outline (dashed, with corner handles).
-        if let Some(sel) = app.selection {
+        // Selection outline (dashed, with eight drag
+        // handles). During a drag-handle scale the outline
+        // previews the target rectangle; the pixels commit
+        // on release.
+        if let Some(sel) = app
+            .selection_drag
+            .as_ref()
+            .map(|drag| drag.target)
+            .or(app.selection)
+        {
             let x0 = app.canvas_dest.x() + sel.x as f32 * app.canvas_scale;
             let y0 = app.canvas_dest.y() + sel.y as f32 * app.canvas_scale;
             let x1 = x0 + sel.width as f32 * app.canvas_scale;
@@ -3000,7 +3121,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             dash(&mut p, Point::new(x1, y0), Point::new(x1, y1));
             dash(&mut p, Point::new(x1, y1), Point::new(x0, y1));
             dash(&mut p, Point::new(x0, y1), Point::new(x0, y0));
-            for (hx, hy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            // Eight handles at constant screen size: corners
+            // and edge midpoints, matching SelectionHandle.
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            for (hx, hy) in [
+                (x0, y0),
+                (mx, y0),
+                (x1, y0),
+                (x1, my),
+                (x1, y1),
+                (mx, y1),
+                (x0, y1),
+                (x0, my),
+            ] {
                 p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
                 p.border(
                     Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
@@ -3889,12 +4022,20 @@ fn draw_tools(
             }
         }
         cy += 114.0;
-        if cy + 14.0 < y + h {
+        if cy + 28.0 < y + h {
             text.draw(
                 p,
-                "Arrows nudge, Shift 10px",
+                "Drag handles to scale",
                 x + 14.0,
                 cy + 10.0,
+                10.5,
+                pal.faint,
+            );
+            text.draw(
+                p,
+                "Shift aspect, arrows nudge",
+                x + 14.0,
+                cy + 24.0,
                 10.5,
                 pal.faint,
             );
@@ -5478,8 +5619,8 @@ fn main() {
                 h = height;
                 dirty = true;
             }
-            Some(Event::MouseMove { x, y, .. }) => {
-                app.pointer_move(Point::new(x as f32, y as f32));
+            Some(Event::MouseMove { x, y, modifiers }) => {
+                app.pointer_move(Point::new(x as f32, y as f32), modifiers);
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -5659,18 +5800,25 @@ fn main() {
                             app.open_path();
                         }
                         PKey::Escape => {
-                            // Esc while composing cancels the
-                            // composition only; a second Esc
-                            // cancels the entry.
-                            let cancelled_composition = app
-                                .text_entry
-                                .as_mut()
-                                .is_some_and(|entry| entry.cancel_composition());
-                            if cancelled_composition {
-                                app.status = "IME composition cancelled; typed text kept.".into();
-                            } else if !app.cancel_text_entry() {
-                                app.focus_path = false;
-                                app.focus_hex = false;
+                            // Esc cancels an in-progress
+                            // drag-handle scale first.
+                            if app.cancel_selection_drag() {
+                                // Preview discarded; redraw below.
+                            } else {
+                                // Esc while composing cancels the
+                                // composition only; a second Esc
+                                // cancels the entry.
+                                let cancelled_composition = app
+                                    .text_entry
+                                    .as_mut()
+                                    .is_some_and(|entry| entry.cancel_composition());
+                                if cancelled_composition {
+                                    app.status =
+                                        "IME composition cancelled; typed text kept.".into();
+                                } else if !app.cancel_text_entry() {
+                                    app.focus_path = false;
+                                    app.focus_hex = false;
+                                }
                             }
                         }
                         PKey::Char('[')
@@ -5725,6 +5873,9 @@ fn main() {
                                 app.tool = tool;
                                 app.status = if tool == Tool::Text {
                                     "Text: click and type, or click existing text to select/drag; double-click re-edits."
+                                    .into()
+                                } else if tool == Tool::Select {
+                                    "Select: drag a rectangle, drag its handles to scale (Shift keeps aspect)."
                                     .into()
                                 } else {
                                     format!("{} tool.", tool.label())
@@ -5888,6 +6039,95 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn selection_drag_handle_scales_preview_commit_and_cancel() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.tool = Tool::Select;
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        // Solid 40x20 block selected exactly.
+        app.doc
+            .active_canvas_mut()
+            .rect_shape(100, 100, 139, 119, 1.0, 0xffff_0000, true);
+        app.refresh();
+        app.selection = Some(Selection {
+            x: 100,
+            y: 100,
+            width: 40,
+            height: 20,
+        });
+        let depth = app.history.undo_depth();
+        // Press the SE handle (139,119) and drag to (179,159):
+        // preview only, document and history untouched.
+        app.pointer_down(Point::new(139.0, 119.0));
+        assert!(app.selection_drag.is_some(), "handle press starts drag");
+        app.pointer_move(Point::new(179.0, 159.0), Modifiers::NONE);
+        assert_eq!(
+            app.selection_drag.as_ref().unwrap().target,
+            Selection {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 60
+            }
+        );
+        assert_eq!(app.canvas.get(170, 150), Some(BACKGROUND), "preview only");
+        assert_eq!(app.history.undo_depth(), depth);
+        // Release commits once: contents scaled into the
+        // target, selection follows, one undo step.
+        app.pointer_up();
+        assert!(app.selection_drag.is_none());
+        assert_eq!(
+            app.selection,
+            Some(Selection {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 60
+            })
+        );
+        assert_eq!(app.canvas.get(170, 150), Some(0xffff_0000));
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        assert!(app.status.contains("drag handle"), "{}", app.status);
+        app.activate("undo");
+        assert_eq!(app.canvas.get(170, 150), Some(BACKGROUND));
+        app.activate("redo");
+        assert_eq!(app.canvas.get(170, 150), Some(0xffff_0000));
+
+        // Esc cancels a drag without mutating or recording.
+        let before = app.canvas.pixels.clone();
+        let depth = app.history.undo_depth();
+        app.pointer_down(Point::new(179.0, 159.0));
+        app.pointer_move(Point::new(300.0, 300.0), Modifiers::NONE);
+        assert!(app.cancel_selection_drag());
+        app.pointer_up();
+        assert_eq!(app.canvas.pixels, before);
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Shift keeps the aspect ratio on a corner drag:
+        // 80x60 dragged wider scales uniformly.
+        app.pointer_down(Point::new(179.0, 159.0));
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        app.pointer_move(Point::new(259.0, 169.0), shift);
+        let target = app.selection_drag.as_ref().unwrap().target;
+        assert_eq!((target.width, target.height), (160, 120));
+        assert!(app.cancel_selection_drag());
+
+        // A press away from handles starts a marquee instead.
+        app.pointer_down(Point::new(500.0, 400.0));
+        assert!(app.selection_drag.is_none());
+        assert!(app.drawing);
+        app.pointer_move(Point::new(540.0, 430.0), Modifiers::NONE);
+        app.pointer_up();
+        assert_eq!(
+            app.selection,
+            Some(Selection::from_corners(500, 400, 540, 430))
+        );
+    }
+
+    #[test]
     fn dynamics_panel_and_stroke_drive_paint_ops() {
         let mut app = App::new(ThemeKind::Light, false);
         assert!(!app.dynamics_active());
@@ -5907,7 +6147,7 @@ mod gui_wiring_tests {
         app.brush_radius = 12.0;
         app.pointer_down(Point::new(100.0, 320.0));
         for i in 1..=20 {
-            app.pointer_move(Point::new(100.0 + i as f32 * 20.0, 320.0));
+            app.pointer_move(Point::new(100.0 + i as f32 * 20.0, 320.0), Modifiers::NONE);
         }
         app.pointer_up();
         let mid = app.canvas.get(300, 320).unwrap();
@@ -6112,7 +6352,7 @@ mod gui_wiring_tests {
             app.text_entry.is_none(),
             "click on text must not start an entry"
         );
-        app.pointer_move(Point::new(180.0, 160.0));
+        app.pointer_move(Point::new(180.0, 160.0), Modifiers::NONE);
         app.pointer_up();
         let obj = app.doc.text_object(layer, id).unwrap();
         assert!(

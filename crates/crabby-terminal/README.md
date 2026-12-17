@@ -200,9 +200,12 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   now persisted), packaging/installer entry. Block selection
   is standalone-terminal only; the embedded CrabbyFiles pane
   still selects linearly. Selection uses absolute line
-  coordinates: if scrollback trims at its cap while a selection
-  is held, the highlight can shift — typing or switching tabs
-  clears it.
+  coordinates and re-anchors when scrollback trims at its
+  2,000-line cap: the highlight stays on the same text, a
+  partial trim clamps it to the first retained line (copy then
+  returns the retained suffix; a block keeps its column span),
+  and it clears only when the whole selection was trimmed
+  away. Typing, pasting, or switching tabs still clears it.
 
 ## Agent API
 

@@ -687,6 +687,26 @@ impl Layer {
                     obj.raster_origin_x = dest.x + (orx as f32 * f).round() as i32;
                     obj.raster_origin_y = dest.y + (ory as f32 * f).round() as i32;
                 }
+                SelectionTransform::ScaleTo(_) => {
+                    // Non-uniform drag-handle scale: position
+                    // and bounds scale per axis; the em size
+                    // follows the vertical factor (height is
+                    // what defines it), so glyphs distort
+                    // under a non-uniform drag until re-edit
+                    // re-renders them, honestly.
+                    let fx = dest.width as f32 / sw;
+                    let fy = dest.height as f32 / sh;
+                    obj.x = dest.x as f32 + rx * fx;
+                    obj.y = dest.y as f32 + ry * fy;
+                    obj.width *= fx;
+                    obj.height *= fy;
+                    obj.size *= fy;
+                    let nw = ((rw as f32 * fx).round() as u32).max(1);
+                    let nh = ((rh as f32 * fy).round() as u32).max(1);
+                    obj.raster = obj.raster.scaled(nw, nh);
+                    obj.raster_origin_x = dest.x + (orx as f32 * fx).round() as i32;
+                    obj.raster_origin_y = dest.y + (ory as f32 * fy).round() as i32;
+                }
             }
         }
         Some(dest)
@@ -798,7 +818,7 @@ fn transform_mask_fragment(
                 .collect();
             (values, coverage, rotated.width, rotated.height)
         }
-        SelectionTransform::Scale(_) => {
+        SelectionTransform::Scale(_) | SelectionTransform::ScaleTo(_) => {
             let mut out = vec![255u8; (dest_w * dest_h) as usize];
             for dy in 0..dest_h {
                 let sy =
@@ -871,6 +891,193 @@ impl Selection {
     }
     pub fn area(&self) -> u64 {
         self.width as u64 * self.height as u64
+    }
+}
+
+/// One of the eight drag handles on a selection outline:
+/// four corners and four edge midpoints. Pure geometry, so
+/// the GUI drag and the tests share exactly one definition
+/// of where a handle sits and what dragging it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionHandle {
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+}
+
+impl SelectionHandle {
+    /// All eight handles, corners first (hit-test priority
+    /// order: on a small selection a corner must win over a
+    /// nearby edge midpoint).
+    pub const ALL: [SelectionHandle; 8] = [
+        SelectionHandle::NorthWest,
+        SelectionHandle::NorthEast,
+        SelectionHandle::SouthEast,
+        SelectionHandle::SouthWest,
+        SelectionHandle::North,
+        SelectionHandle::East,
+        SelectionHandle::South,
+        SelectionHandle::West,
+    ];
+
+    fn is_corner(self) -> bool {
+        matches!(
+            self,
+            SelectionHandle::NorthWest
+                | SelectionHandle::NorthEast
+                | SelectionHandle::SouthEast
+                | SelectionHandle::SouthWest
+        )
+    }
+
+    /// Handle centre in canvas coordinates (inclusive pixel
+    /// coordinates, matching [`Selection::from_corners`]).
+    pub fn position(self, sel: Selection) -> (i32, i32) {
+        let left = sel.x;
+        let right = sel.x + sel.width.max(1) as i32 - 1;
+        let top = sel.y;
+        let bottom = sel.y + sel.height.max(1) as i32 - 1;
+        let mid_x = left + (right - left) / 2;
+        let mid_y = top + (bottom - top) / 2;
+        match self {
+            SelectionHandle::NorthWest => (left, top),
+            SelectionHandle::North => (mid_x, top),
+            SelectionHandle::NorthEast => (right, top),
+            SelectionHandle::East => (right, mid_y),
+            SelectionHandle::SouthEast => (right, bottom),
+            SelectionHandle::South => (mid_x, bottom),
+            SelectionHandle::SouthWest => (left, bottom),
+            SelectionHandle::West => (left, mid_y),
+        }
+    }
+
+    /// The handle within `tol` canvas pixels (Chebyshev
+    /// distance) of `(x, y)`, if any. Corners win over edge
+    /// midpoints when both are in range.
+    pub fn hit_test(sel: Selection, x: i32, y: i32, tol: i32) -> Option<Self> {
+        if tol < 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|handle| {
+            let (hx, hy) = handle.position(sel);
+            (x - hx).abs() <= tol && (y - hy).abs() <= tol
+        })
+    }
+
+    /// The selection rectangle that dragging this handle to
+    /// canvas pixel `(px, py)` would produce.
+    ///
+    /// The opposite corner/edge stays anchored; edge handles
+    /// move one edge only. The moving edge clamps so the
+    /// result is at least 1x1 and never flips past its
+    /// anchor, and the whole rectangle stays inside a
+    /// `canvas_w` x `canvas_h` canvas (the preview therefore
+    /// always shows a committable rectangle; the transform's
+    /// refuse-don't-clip rule remains the backstop).
+    /// `keep_aspect` (Shift in the GUI) applies to corner
+    /// handles only: the axis with the larger relative
+    /// change drives a uniform scale about the anchor.
+    pub fn drag_target(
+        self,
+        sel: Selection,
+        px: i32,
+        py: i32,
+        canvas_w: u32,
+        canvas_h: u32,
+        keep_aspect: bool,
+    ) -> Selection {
+        let canvas_w = canvas_w.max(1) as i32;
+        let canvas_h = canvas_h.max(1) as i32;
+        let px = px.clamp(0, canvas_w - 1);
+        let py = py.clamp(0, canvas_h - 1);
+        // Edges as [left, right) x [top, bottom).
+        let (mut left, mut top) = (sel.x, sel.y);
+        let (mut right, mut bottom) = (
+            sel.x + sel.width.max(1) as i32,
+            sel.y + sel.height.max(1) as i32,
+        );
+        let moves_left = matches!(
+            self,
+            SelectionHandle::NorthWest | SelectionHandle::West | SelectionHandle::SouthWest
+        );
+        let moves_right = matches!(
+            self,
+            SelectionHandle::NorthEast | SelectionHandle::East | SelectionHandle::SouthEast
+        );
+        let moves_top = matches!(
+            self,
+            SelectionHandle::NorthWest | SelectionHandle::North | SelectionHandle::NorthEast
+        );
+        let moves_bottom = matches!(
+            self,
+            SelectionHandle::SouthWest | SelectionHandle::South | SelectionHandle::SouthEast
+        );
+        if moves_left {
+            left = px.min(right - 1);
+        }
+        if moves_right {
+            right = (px + 1).max(left + 1);
+        }
+        if moves_top {
+            top = py.min(bottom - 1);
+        }
+        if moves_bottom {
+            bottom = (py + 1).max(top + 1);
+        }
+        if keep_aspect && self.is_corner() {
+            let (sw, sh) = (sel.width.max(1) as f32, sel.height.max(1) as f32);
+            let scale_x = (right - left) as f32 / sw;
+            let scale_y = (bottom - top) as f32 / sh;
+            // Dominant axis: the larger relative change.
+            let mut factor = if (scale_x - 1.0).abs() >= (scale_y - 1.0).abs() {
+                scale_x
+            } else {
+                scale_y
+            };
+            // Room from the anchor corner to the canvas edge
+            // in the drag direction caps the uniform scale.
+            let avail_w = if moves_left {
+                sel.x + sel.width.max(1) as i32
+            } else {
+                canvas_w - sel.x
+            };
+            let avail_h = if moves_top {
+                sel.y + sel.height.max(1) as i32
+            } else {
+                canvas_h - sel.y
+            };
+            factor = factor
+                .min(avail_w.max(1) as f32 / sw)
+                .min(avail_h.max(1) as f32 / sh);
+            let new_w = ((sw * factor).round() as i32).max(1);
+            let new_h = ((sh * factor).round() as i32).max(1);
+            if moves_left {
+                left = right - new_w;
+            } else {
+                right = left + new_w;
+            }
+            if moves_top {
+                top = bottom - new_h;
+            } else {
+                bottom = top + new_h;
+            }
+        }
+        // Final clamp inside the canvas (covers a selection
+        // that started partly off-canvas); size is preserved
+        // where it fits at all.
+        let width = (right - left).clamp(1, canvas_w);
+        let height = (bottom - top).clamp(1, canvas_h);
+        Selection {
+            x: left.clamp(0, canvas_w - width),
+            y: top.clamp(0, canvas_h - height),
+            width: width as u32,
+            height: height as u32,
+        }
     }
 }
 
@@ -1941,6 +2148,87 @@ mod tests {
     }
 
     #[test]
+    fn handle_positions_cover_corners_and_edge_midpoints() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(SelectionHandle::NorthWest.position(sel), (10, 20));
+        assert_eq!(SelectionHandle::North.position(sel), (24, 20));
+        assert_eq!(SelectionHandle::NorthEast.position(sel), (39, 20));
+        assert_eq!(SelectionHandle::East.position(sel), (39, 39));
+        assert_eq!(SelectionHandle::SouthEast.position(sel), (39, 59));
+        assert_eq!(SelectionHandle::South.position(sel), (24, 59));
+        assert_eq!(SelectionHandle::SouthWest.position(sel), (10, 59));
+        assert_eq!(SelectionHandle::West.position(sel), (10, 39));
+    }
+
+    #[test]
+    fn hit_test_prefers_corners_over_edges() {
+        // Small selection: the North midpoint is within
+        // tolerance of NorthWest too; the corner must win.
+        let sel = Selection {
+            x: 10,
+            y: 10,
+            width: 6,
+            height: 6,
+        };
+        assert_eq!(
+            SelectionHandle::hit_test(sel, 12, 10, 3),
+            Some(SelectionHandle::NorthWest)
+        );
+        // Interior and out-of-tolerance points miss; the
+        // tolerance boundary itself hits.
+        assert_eq!(SelectionHandle::hit_test(sel, 13, 13, 1), None);
+        assert_eq!(
+            SelectionHandle::hit_test(sel, 7, 10, 3),
+            Some(SelectionHandle::NorthWest)
+        );
+        assert_eq!(SelectionHandle::hit_test(sel, 6, 10, 3), None);
+        assert_eq!(SelectionHandle::hit_test(sel, 10, 10, -1), None);
+    }
+
+    #[test]
+    fn drag_southeast_anchors_northwest() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(
+            SelectionHandle::SouthEast.drag_target(sel, 59, 79, 200, 200, false),
+            Selection {
+                x: 10,
+                y: 20,
+                width: 50,
+                height: 60
+            }
+        );
+    }
+
+    #[test]
+    fn drag_northwest_anchors_southeast() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(
+            SelectionHandle::NorthWest.drag_target(sel, 0, 10, 200, 200, false),
+            Selection {
+                x: 0,
+                y: 10,
+                width: 40,
+                height: 50
+            }
+        );
+    }
+
+    #[test]
     fn adjustment_layer_flattens_over_beneath_only() {
         let mut doc = Document::new(4, 4, RED);
         assert!(doc.add_adjustment_layer(Adjustment::Invert));
@@ -2028,5 +2316,208 @@ mod tests {
         doc.resize(6, 3, WHITE);
         assert_eq!(doc.layers[1].canvas.width, 6);
         assert!(doc.layers[1].has_mask());
+    }
+
+    #[test]
+    fn drag_east_changes_width_only() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        // Even a wild vertical pointer position is ignored.
+        assert_eq!(
+            SelectionHandle::East.drag_target(sel, 49, 199, 200, 200, false),
+            Selection {
+                x: 10,
+                y: 20,
+                width: 40,
+                height: 40
+            }
+        );
+        assert_eq!(
+            SelectionHandle::North.drag_target(sel, 199, 5, 200, 200, false),
+            Selection {
+                x: 10,
+                y: 5,
+                width: 30,
+                height: 55
+            }
+        );
+    }
+
+    #[test]
+    fn drag_past_anchor_clamps_to_1px_without_flipping() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(
+            SelectionHandle::SouthEast.drag_target(sel, 0, 0, 200, 200, false),
+            Selection {
+                x: 10,
+                y: 20,
+                width: 1,
+                height: 1
+            }
+        );
+        assert_eq!(
+            SelectionHandle::NorthWest.drag_target(sel, 199, 199, 200, 200, false),
+            Selection {
+                x: 39,
+                y: 59,
+                width: 1,
+                height: 1
+            }
+        );
+    }
+
+    #[test]
+    fn drag_target_clamps_inside_canvas() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        let target = SelectionHandle::SouthEast.drag_target(sel, 500, 500, 100, 100, false);
+        assert_eq!(
+            target,
+            Selection {
+                x: 10,
+                y: 20,
+                width: 90,
+                height: 80
+            }
+        );
+        // Aspect-kept drags clamp inside too, anchor intact.
+        let target = SelectionHandle::SouthEast.drag_target(sel, 500, 500, 100, 100, true);
+        assert_eq!((target.x, target.y), (10, 20));
+        assert!(target.x + target.width as i32 <= 100);
+        assert!(target.y + target.height as i32 <= 100);
+    }
+
+    #[test]
+    fn shift_corner_drag_keeps_aspect() {
+        let sel = Selection {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        // Dragging SE to double the width (height barely
+        // moved) scales uniformly about the NW anchor.
+        let target = SelectionHandle::SouthEast.drag_target(sel, 69, 65, 400, 400, true);
+        assert_eq!(
+            target,
+            Selection {
+                x: 10,
+                y: 20,
+                width: 60,
+                height: 80
+            }
+        );
+        let ratio = target.width as f32 / target.height as f32;
+        assert!((ratio - 0.75).abs() < 0.02, "ratio {ratio}");
+        // Shrinking by the dominant (vertical) axis.
+        let target = SelectionHandle::SouthEast.drag_target(sel, 35, 39, 400, 400, true);
+        assert_eq!((target.width, target.height), (15, 20));
+        // Edge handles ignore keep-aspect.
+        let target = SelectionHandle::East.drag_target(sel, 69, 59, 400, 400, true);
+        assert_eq!((target.width, target.height), (60, 40));
+    }
+
+    #[test]
+    fn scale_to_moves_mask_and_fully_inside_text() {
+        // Non-uniform: 4x4 selection at (4,4) scaled into
+        // 8x2 at (2,6): fx = 2, fy = 0.5, em size follows fy.
+        let mut layer = Layer::new("L", Canvas::new(16, 16, WHITE));
+        // 2x2 red block so the dest corner stays pure red
+        // through the vertical half-scale blend.
+        for (x, y) in [(4, 4), (5, 4), (4, 5), (5, 5)] {
+            layer.canvas.set(x, y, RED);
+        }
+        layer.add_mask(255);
+        layer.mask.as_mut().unwrap()[4 * 16 + 4] = 0; // hidden at (4,4)
+        layer.mask.as_mut().unwrap()[5 * 16 + 4] = 0; // and (4,5), same blend reason
+        layer.text_objects.push(text_obj(4.0, 4.0, 4.0, 2.0));
+        let sel = Selection {
+            x: 4,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
+        let dest = Selection {
+            x: 2,
+            y: 6,
+            width: 8,
+            height: 2,
+        };
+        assert_eq!(
+            layer.transform_selection(sel, SelectionTransform::ScaleTo(dest), WHITE),
+            Some(dest)
+        );
+        assert_eq!(layer.canvas.get(2, 6), Some(RED));
+        assert_eq!(layer.canvas.get(4, 4), Some(WHITE), "origin cleared");
+        // Mask hole travelled to the dest corner; the cleared
+        // origin reveals again.
+        assert_eq!(layer.mask_at(2, 6), 0);
+        assert_eq!(layer.mask_at(4, 4), 255);
+        let obj = &layer.text_objects[0];
+        assert_eq!(
+            (obj.x, obj.y, obj.width, obj.height, obj.size),
+            (2.0, 6.0, 8.0, 1.0, 10.0)
+        );
+        assert_eq!((obj.raster.width, obj.raster.height), (8, 1));
+        assert_eq!((obj.raster_origin_x, obj.raster_origin_y), (2, 6));
+    }
+
+    #[test]
+    fn scale_to_leaves_partly_inside_text_untouched() {
+        let mut layer = Layer::new("L", Canvas::new(16, 16, WHITE));
+        // Straddles the selection's right edge.
+        layer.text_objects.push(text_obj(6.0, 4.0, 4.0, 2.0));
+        let sel = Selection {
+            x: 4,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
+        let dest = Selection {
+            x: 2,
+            y: 6,
+            width: 8,
+            height: 2,
+        };
+        assert_eq!(
+            layer.transform_selection(sel, SelectionTransform::ScaleTo(dest), WHITE),
+            Some(dest)
+        );
+        let obj = &layer.text_objects[0];
+        assert_eq!(
+            (obj.x, obj.y, obj.width, obj.height, obj.size),
+            (6.0, 4.0, 4.0, 2.0, 20.0)
+        );
+        assert_eq!((obj.raster.width, obj.raster.height), (4, 2));
+        // A destination leaving the canvas is refused
+        // atomically.
+        let before = layer.clone();
+        assert_eq!(
+            layer.transform_selection(
+                dest,
+                SelectionTransform::ScaleTo(Selection {
+                    x: 12,
+                    y: 6,
+                    width: 8,
+                    height: 2
+                }),
+                WHITE
+            ),
+            None
+        );
+        assert_eq!(layer, before);
     }
 }

@@ -22,6 +22,7 @@ limits: `docs/SEARCH_OVERLAY.md`.
 cargo run --manifest-path crates/crabby-search/Cargo.toml
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --demo
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --store ~/search-history.crabby
+cargo run --manifest-path crates/crabby-search/Cargo.toml -- --clipboard-store ~/clipboard.crabby
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --index-cache ~/crabby-search-index.bin
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --theme glass --query terminal --render out.png
 ```
@@ -45,7 +46,7 @@ pretends to be wired when it is not.
 | Settings | Catalog of settings pages; no shell deep links yet. |
 | Actions | Theme switching and clear-recents work now (clear is undoable). System actions (lock, sleep, empty trash…) are catalog-only. |
 | Calculator | Fully real: own evaluator, Enter copies the result. |
-| Clipboard | Demo entries in `--demo`; otherwise not wired to the Crabby Clipboard store yet and shows no entries. Copy-back works for shown entries. |
+| Clipboard | **Live Crabby Clipboard store** with `--clipboard-store PATH` (loaded once at startup, read-only, never rewritten; body-text matching; copy-back works). Sensitive-looking entries are excluded entirely — never shown, searchable, or copyable from Search. Crabby Clipboard has no default store path, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses labelled demo entries. Restart the overlay to refresh after copying new entries. |
 
 There is no global hotkey or background indexer/watcher yet;
 the scan/index happens once at startup (indexing is
@@ -61,7 +62,7 @@ audit, and undo — not a network endpoint.
   with match highlighting, multi-token AND, frecency history
   with persistence, ranked engine, query prefixes.
 - `providers` — apps/settings/actions catalogs, calculator,
-  clipboard (demo/injected/not-wired), files (live scan or
+  clipboard (live store/demo/injected/not-wired), files (live scan or
   fixture), each with an honest `SourceStatus`.
 - `file_search` — indexed files provider over the persistent
   `crabby-core` index (open-or-build with cache validation,

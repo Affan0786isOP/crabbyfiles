@@ -131,6 +131,12 @@ pub enum SelectionTransform {
     /// alpha, so transparent pixels do not bleed their RGB
     /// into opaque neighbours.
     Scale(f32),
+    /// Resample the contents into exactly this destination
+    /// rectangle (drag-handle scaling; may be non-uniform).
+    /// Same premultiplied-alpha bilinear resampling as
+    /// `Scale`, and the same refusal when the destination
+    /// would leave the canvas.
+    ScaleTo(crate::document::Selection),
     /// Shift the contents by whole pixels (arrow-key nudge).
     Move(i32, i32),
 }
@@ -903,8 +909,9 @@ impl Canvas {
     /// bounding box — it is not alpha-blended over what was
     /// there, so flips/rotations/moves preserve every pixel
     /// exactly, semi-transparent ones included. Rotate and
-    /// scale keep the selection centre (within a pixel);
-    /// move shifts by whole pixels.
+    /// uniform scale keep the selection centre (within a
+    /// pixel); `ScaleTo` lands in its destination rectangle
+    /// (the drag-handle case); move shifts by whole pixels.
     ///
     /// Free-angle rotation is the one exception to replace
     /// semantics: its fragment is composited over the
@@ -973,6 +980,13 @@ impl Canvas {
                 }
                 frag = frag.scaled((nw as u32).max(1), (nh as u32).max(1));
                 centred(sel, frag.width, frag.height)
+            }
+            SelectionTransform::ScaleTo(dest) => {
+                if dest.width == 0 || dest.height == 0 {
+                    return None;
+                }
+                frag = frag.scaled(dest.width, dest.height);
+                dest
             }
             SelectionTransform::Move(dx, dy) => crate::document::Selection {
                 x: sel.x.checked_add(dx)?,
@@ -1642,6 +1656,149 @@ mod tests {
             }
         );
         assert_eq!(c.get(1, 0), Some(RED));
+    }
+
+    #[test]
+    fn scale_to_nonuniform_resamples_and_clears_origin() {
+        use crate::document::Selection;
+        // 4x2 pattern scaled into an offset 8x2 destination:
+        // width doubles, height is unchanged, origin clears.
+        let mut c = Canvas::new(16, 16, WHITE);
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 4,
+            height: 2,
+        };
+        for (x, y, px) in [
+            (2, 2, RED),
+            (5, 2, BLACK),
+            (2, 3, 0xff00_ff00),
+            (5, 3, 0xff00_00ff),
+        ] {
+            c.pixels[(y * 16 + x) as usize] = px;
+        }
+        let dest = Selection {
+            x: 6,
+            y: 8,
+            width: 8,
+            height: 2,
+        };
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::ScaleTo(dest), WHITE),
+            Some(dest)
+        );
+        // Corner pixels survive the resample exactly (opaque).
+        assert_eq!(c.get(6, 8), Some(RED));
+        assert_eq!(c.get(13, 8), Some(BLACK));
+        assert_eq!(c.get(6, 9), Some(0xff00_ff00));
+        assert_eq!(c.get(13, 9), Some(0xff00_00ff));
+        // Origin cleared, outside the destination untouched.
+        assert_eq!(c.get(2, 2), Some(WHITE));
+        assert_eq!(c.get(5, 3), Some(WHITE));
+        assert_eq!(c.get(5, 8), Some(WHITE));
+        assert_eq!(c.get(14, 8), Some(WHITE));
+    }
+
+    #[test]
+    fn scale_to_same_rect_is_identity() {
+        use crate::document::Selection;
+        let mut c = Canvas::new(8, 8, WHITE);
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 3,
+            height: 2,
+        };
+        for (x, y, px) in [(2, 2, RED), (4, 2, BLACK), (3, 3, 0xff12_3456)] {
+            c.pixels[(y * 8 + x) as usize] = px;
+        }
+        let before = c.pixels.clone();
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::ScaleTo(sel), WHITE),
+            Some(sel)
+        );
+        assert_eq!(c.pixels, before, "same-rect scale-to is the identity");
+    }
+
+    #[test]
+    fn scale_to_outside_canvas_refused_without_mutation() {
+        use crate::document::Selection;
+        let mut c = Canvas::new(8, 8, WHITE);
+        c.pixels[2 * 8 + 2] = RED;
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 3,
+            height: 2,
+        };
+        let before = c.pixels.clone();
+        for dest in [
+            Selection {
+                x: 6,
+                y: 2,
+                width: 3,
+                height: 2,
+            },
+            Selection {
+                x: -1,
+                y: 2,
+                width: 3,
+                height: 2,
+            },
+            Selection {
+                x: 2,
+                y: 7,
+                width: 3,
+                height: 2,
+            },
+            Selection {
+                x: 2,
+                y: 2,
+                width: 0,
+                height: 2,
+            },
+            Selection {
+                x: 2,
+                y: 2,
+                width: 3,
+                height: 0,
+            },
+        ] {
+            assert_eq!(
+                c.transform_region(sel, SelectionTransform::ScaleTo(dest), WHITE),
+                None,
+                "dest {dest:?}"
+            );
+        }
+        assert_eq!(c.pixels, before, "refused scale-to does not mutate");
+    }
+
+    #[test]
+    fn scale_to_1x1() {
+        use crate::document::Selection;
+        // Downscaling a solid block to a single pixel keeps
+        // the colour and reports the 1x1 destination.
+        let mut c = Canvas::new(8, 8, WHITE);
+        c.rect_shape(2, 2, 5, 5, 1.0, RED, true);
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 4,
+            height: 4,
+        };
+        let dest = Selection {
+            x: 6,
+            y: 6,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::ScaleTo(dest), WHITE),
+            Some(dest)
+        );
+        assert_eq!(c.get(6, 6), Some(RED));
+        assert_eq!(c.get(2, 2), Some(WHITE), "origin cleared");
     }
 
     #[test]

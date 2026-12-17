@@ -275,6 +275,14 @@ pub(crate) struct TermGrid {
     bold: bool,
     reverse: bool,
     scrollback: VecDeque<Vec<Cell>>,
+    /// Monotonic count of scrollback lines dropped (cap
+    /// eviction in `scroll_up`, ED 3 clear). Absolute line
+    /// indices of retained lines decrease by the delta, so
+    /// holders of absolute coordinates (terminal selection)
+    /// diff this around a feed and re-anchor. `scrollback_len`
+    /// alone cannot report trims: at the cap it stays constant
+    /// while lines drain.
+    dropped_scrollback_lines: usize,
     scroll_top: usize,
     scroll_bottom: usize, // inclusive
     saved_cursor: (usize, usize),
@@ -324,6 +332,7 @@ impl TermGrid {
             bold: false,
             reverse: false,
             scrollback: VecDeque::new(),
+            dropped_scrollback_lines: 0,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             saved_cursor: (0, 0),
@@ -384,6 +393,16 @@ impl TermGrid {
 
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()
+    }
+
+    /// Total scrollback lines dropped since creation (cap
+    /// eviction + ED 3 clear); see the field doc. Diff around
+    /// a feed to learn how far absolute line indices shifted.
+    /// (Standalone terminal selection wiring; the embedded
+    /// pane does not read it yet.)
+    #[allow(dead_code)]
+    pub fn dropped_scrollback_lines(&self) -> usize {
+        self.dropped_scrollback_lines
     }
 
     /// Line `i` of the visible window when scrolled back `offset` lines
@@ -488,6 +507,7 @@ impl TermGrid {
                 let line: Vec<Cell> = self.cells[0..self.cols].to_vec();
                 if self.scrollback.len() >= MAX_SCROLLBACK {
                     self.scrollback.pop_front();
+                    self.dropped_scrollback_lines += 1;
                 }
                 self.scrollback.push_back(line);
             }
@@ -672,6 +692,7 @@ impl TermGrid {
                     // ED 3 also clears scrollback (and its images).
                     let n = self.cells.len();
                     self.erase_cells(0, n);
+                    self.dropped_scrollback_lines += self.scrollback.len();
                     self.scrollback.clear();
                     self.images.clear();
                 }
@@ -3858,6 +3879,31 @@ mod tests {
         assert!(top.starts_with("line0"), "{top}");
         let live: String = g.visible_line(0, 0).unwrap().iter().map(|c| c.ch).collect();
         assert!(live.starts_with("line"), "{live}");
+    }
+
+    #[test]
+    fn dropped_scrollback_lines_counts_cap_eviction_and_ed3() {
+        // Cap eviction: rows=2, each "x\r\n" after the first
+        // scrolls one line into scrollback (2099 pushes for
+        // 2100 lines), so 99 lines drain past the 2000 cap
+        // while scrollback_len stays pinned at the cap.
+        let mut g = TermGrid::new(10, 2);
+        for _ in 0..2100 {
+            g.feed(b"x\r\n");
+        }
+        assert_eq!(g.scrollback_len(), MAX_SCROLLBACK);
+        assert_eq!(g.dropped_scrollback_lines(), 99);
+        // ED 3 clear counts every retained line it drops.
+        let mut g = TermGrid::new(10, 3);
+        for i in 0..6 {
+            g.feed(format!("line{i}\r\n").as_bytes());
+        }
+        let retained = g.scrollback_len();
+        assert!(retained >= 3);
+        assert_eq!(g.dropped_scrollback_lines(), 0);
+        g.feed(b"\x1b[3J");
+        assert_eq!(g.scrollback_len(), 0);
+        assert_eq!(g.dropped_scrollback_lines(), retained);
     }
 
     #[test]

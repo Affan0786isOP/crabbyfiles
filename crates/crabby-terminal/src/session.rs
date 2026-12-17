@@ -168,6 +168,12 @@ impl TabSession {
     pub fn scrollback_len(&self) -> usize {
         self.grid.scrollback_len()
     }
+    /// Total scrollback lines the grid has dropped (cap
+    /// eviction + ED 3 clear). Diff around `poll` to learn how
+    /// far absolute line indices (selection, find) shifted.
+    pub fn dropped_scrollback_lines(&self) -> usize {
+        self.grid.dropped_scrollback_lines()
+    }
     /// Visible row as owned cell views (the grid type itself is
     /// `pub(crate)` in the included module).
     pub fn visible_line(&self, offset: usize, row: usize) -> Option<Vec<CellView>> {
