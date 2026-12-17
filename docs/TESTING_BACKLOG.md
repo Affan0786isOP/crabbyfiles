@@ -237,6 +237,18 @@ app, the testing still owed before the app can be called done.
 
 ## Tejaswi lane
 
+### Services (Tejaswi, system-tools bundle)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real systemd host: start/stop/restart/enable/disable a
+      disposable unit end-to-end (VM has no running systemd;
+      offline unit-file + /proc listing is what ran here)
+- [ ] Windows SCM and macOS launchd on real hardware
+- [ ] Screen-reader semantics proof (Tab focus ring + status
+      announcements are visual/text only so far)
+- [ ] User units (`systemctl --user`), template instances,
+      socket/timer units, journal tail — not covered yet
+
 ### Media (Tejaswi)
 
 - [ ] Standard end gate for the completed app
@@ -340,6 +352,9 @@ app, the testing still owed before the app can be called done.
 
 ### Task Manager (Tejaswi)
 
+- [x] Leap-1 finalization end gate 2026-12-17: i18n depth
+      (actions/confirmations/headers/search/startup labels
+      En/Fr/De/Es), manifest finalized, locale-fr renders
 - [ ] Standard end gate for the completed app
 - [ ] Real-Windows proof: NT process sampler, network/disk I/O
       counters (GetIfTable2 + IOCTL_DISK_PERFORMANCE),
