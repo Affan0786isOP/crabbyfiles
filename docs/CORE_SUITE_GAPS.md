@@ -45,6 +45,16 @@ nothing here claims real-Windows/Mac proof.
   docs/TESTING_BACKLOG.md): production signing key + remote
   catalog server, real Windows/Mac install proof, real screen
   reader pass, suite-app i18n framework + native speakers.
+## Closed 2026-12-17 (Store Leap-1 finalization, chief)
+
+- Store: manifest complete (hand-written long description,
+  honest no-claim associations, generated listing/website
+  JSON, README); chrome i18n depth en/es/fr/de wired painted +
+  semantic; agent `store.catalog`/`store.install_plan`
+  plan-only (catalog 381), install confirmation-gated. Still
+  open (hard walls, TESTING_BACKLOG Store): production signing
+  key + remote catalog, real install/screen-reader/native-
+  speaker proof, catalog-content localization.
 ## Closed 2026-12-17 (Calendar whole-app run, chief)
 
 - Calendar: RECURRENCE-ID overrides linked to series (no

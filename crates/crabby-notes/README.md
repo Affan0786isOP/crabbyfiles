@@ -14,6 +14,8 @@ webview, no new dependencies, no emojis).
 cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --demo
 cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --store ~/notes.crabby
 cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --theme glass --render out.png
+cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --store ~/notes.crabby --import-dir ~/notes-export
+cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --store ~/notes.crabby --sync-folder ~/Sync/crabby-notes
 ```
 
 With no `--store`, seeded demo notes are shown (labelled
@@ -61,9 +63,15 @@ not an image or emoji.
   AT-SPI bridge on Unix (Action / EditableText / Selection
   commands route back through the same activation paths).
   Not yet verified with a real screen reader (Orca).
-- Click the title or body to edit. This P1 editor is
-  append-style (typing adds at the end); full cursor editing is
-  the next slice.
+- Click the title or body to edit with a full cursor
+  (arrows/Home/End, undo/redo, word delete).
+- Library panel is the import picker and folder sync: type
+  any import folder path (empty keeps the historical
+  `crabby-notes-import/` beside the store), and any sync
+  folder path (empty = `crabby-notes-sync/` beside the
+  store). Enter in either field runs it. `--locale
+  en|fr|de|es` localizes the chrome (sidebar, search,
+  Library panel); note content is never translated.
 
 ## Core (`src/lib.rs`)
 
@@ -97,6 +105,14 @@ not an image or emoji.
   also accepts plain markdown (first `# heading` or file name
   as title), single-note and whole-directory, with folder
   entry/file/byte caps and symlinked markdown refused.
+- `transport` — folder sync transport: manifest + content-
+  addressed, hash-verified note blobs + best-effort attachment
+  copies in any directory (local/USB/replicated folder);
+  three-way merge with conflict copies, tombstone deletes,
+  sync-state sidecar beside the store. No network protocol
+  and no app-level encryption of the folder (see
+  `SYNC_DESIGN.md` limits).
+- `i18n` — En/Fr/De/Es chrome catalog, completeness-tested.
 - `agent` — semantic facade: metadata reads, audited body reads
   behind their own permission, create/update/tag/trash/restore
   behind permissions + confirmation, and revision history
@@ -156,9 +172,11 @@ cargo test --manifest-path crates/crabby-notes/Cargo.toml
 
 `SYNC_DESIGN.md` + `src/sync.rs`: local-first manifest/blob sync
 (stable sync ids, SHA-256 content addressing, vector clocks,
-three-way merge with conflict copies, 90-day tombstones). Core
-logic is implemented and unit-tested, with hostile-manifest
+three-way merge with conflict copies, 90-day tombstones). Core logic plus the
+folder transport (`src/transport.rs`) are implemented and
+unit-tested, including a two-store pull/conflict/delete
+round-trip and tampered-blob refusal, with hostile-manifest
 caps, sync-id grammar, remote-note validation and idempotent
-conflict apply; no transport is wired yet in this branch
-(folder transport is PR #254) and no live sync service is
-claimed. Revision snapshots do not carry attachment records.
+conflict apply. No live sync service, network protocol, or
+folder encryption is claimed. Revision snapshots do not carry
+attachment records.

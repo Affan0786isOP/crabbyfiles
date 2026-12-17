@@ -1246,7 +1246,7 @@ pub struct ExportReport {
 /// A recorded attachment path is only ever copied when it is a
 /// plain relative path: no absolute paths, no `..` traversal out
 /// of the attachment folder or the export folder.
-fn safe_attachment_rel(path: &str) -> Option<PathBuf> {
+pub(crate) fn safe_attachment_rel(path: &str) -> Option<PathBuf> {
     let p = Path::new(path);
     if path.is_empty() || p.is_absolute() {
         return None;
@@ -1583,7 +1583,7 @@ pub struct ImportReport {
 /// regular file of exactly `size` bytes. A planted symlink in
 /// an import folder must not pull bytes from outside it, and
 /// the size check runs on metadata before any bytes are read.
-fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Option<Vec<u8>> {
     if size > MAX_IMPORT_ATTACHMENT_BYTES {
         return None; // recorded size itself is over the import cap
     }
@@ -1613,7 +1613,7 @@ fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Option<Vec<u8>>
 /// below `root` or overwriting: an existing regular file is
 /// kept only if byte-identical; a new file is created with
 /// `create_new` under real (non-symlink) parent directories.
-fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bool {
+pub(crate) fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bool {
     // The root itself is the caller's chosen store folder;
     // only components below it are symlink-checked.
     if std::fs::create_dir_all(root).is_err() {
