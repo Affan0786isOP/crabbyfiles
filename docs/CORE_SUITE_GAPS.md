@@ -8,6 +8,30 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-17 (Store whole-app run, chief)
+
+- Store: catalog completed (19 core apps + Shell/Widgets,
+  scrolling grid/list, category filter, multi-token search);
+  strict version/manifest/state/marker parsing; exact-size
+  download caps, streaming verify, symlink-component refusal,
+  expired-cache recovery; agent permission/channel/merge/
+  expiry fixes plus `store.revoked_installed`; GUI
+  single-operation gate and truthful cancel; CLI expiry/
+  channel gates. Still open (hard walls, in
+  docs/TESTING_BACKLOG.md): production signing key + remote
+  catalog server, real Windows/Mac install proof, real screen
+  reader pass, suite-app i18n framework + native speakers.
+## Closed 2026-12-17 (Calendar whole-app run, chief)
+
+- Calendar: RECURRENCE-ID overrides linked to series (no
+  import data loss), ORGANIZER/CATEGORIES/URL/TRANSP/SEQUENCE,
+  CalDAV UID-grouped sync, free/busy + agent action, year
+  view, locale names (en/es/fr/de), full two-page event
+  editor (location/notes/attendees/all-day/timezone/plain
+  recurrence/status; custom rules preserved), calendar
+  management dialog. Still open: VTODO/VJOURNAL, drag
+  move/resize, complex-rule GUI editing, real-server and
+  real-hardware proof (TESTING_BACKLOG Calendar section).
 ## Closed 2026-12-17 (Mail whole-app run, chief)
 
 - Mail: multi-account switching with persisted active
