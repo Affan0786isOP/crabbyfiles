@@ -6,13 +6,15 @@ layers), flood fill, gradient, line/rectangle/rounded/
 ellipse/triangle/star shapes, rectangular selection with
 copy/cut/paste/crop and content transforms (Select tool:
 flip H/V, rotate 90 CW/CCW, free-angle rotate in 15-degree
-steps, scale 50%/200% about the centre, eight-handle drag
+steps, scale 50%/200% about the centre, skew H/V in 15-degree
+steps, eight-handle drag
 scaling — corners and edge midpoints, anchored opposite
 edge, Shift keeps aspect on corners, preview outline with
 a single commit on release, Esc cancels — all with
 premultiplied-alpha bilinear resampling, arrow-key nudge
 1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
-modes/merge, colour palette with hex entry, harmonies and
+modes/merge/rename (Image panel, with canvas resize and
+recent files), colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
 bounded undo/redo, zoom, a Brush dynamics panel (presets plus
@@ -43,7 +45,9 @@ gradient, shapes, layers, selection, picker, adjustment,
 a11y-focus, blank (new blank canvas), rotate (free-angle
 selection rotation), rotate-doc (document rotated 90
 degrees), mask-paint (mask Hide painting
-mode), and zoom (300% canvas clipped to the viewport), each
+mode), skew (selection skew H), image (canvas resize /
+layer rename / recent files panel), i18n-es (Spanish
+chrome), and zoom (300% canvas clipped to the viewport), each
 driven through the same activation paths as the window.
 
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
@@ -110,11 +114,21 @@ tool shortcuts.
   new text persists across sessions (per-OS config dir,
   `crabby-paint/settings.txt`; `CRABBY_PAINT_SETTINGS=<path>`
   relocates it, `=off` disables, demo/render never touch
-  it). Only the family name is stored: it is restored at
-  startup and resolved lazily on first text entry, so
-  launch never waits on the catalog scan; a family that is
-  no longer installed falls back and the status line says
-  so. Adjustments
+  it). Settings v2 also persist tool, colours, brush
+  radius/dynamics, text size/bold, recent colours and
+  recent files (atomic write; v1 files load with defaults).
+  The family name is restored at startup and resolved
+  lazily on first text entry, so launch never waits on the
+  catalog scan; a family that is no longer installed falls
+  back and the status line says so. Unsaved changes are
+  tracked (status bar shows Unsaved); New/Open/recent over
+  a dirty document and PNG/BMP export over an existing
+  file need a confirming second click, and export writes
+  atomically. Open refuses non-regular files and files
+  over 512 MB by metadata size before reading. Chrome
+  labels (toolbar, tools, headings) translate to Spanish,
+  French and German via CRABBY_LANG/LANG; status messages
+  remain English. Adjustments
   apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
@@ -142,9 +156,11 @@ tool shortcuts.
   inside the canvas at a minimum 1x1 and never flip past
   their anchor, edge handles ignore Shift, and text glyphs
   distort under a non-uniform drag (em size follows the
-  vertical factor) until re-edit re-renders them. There is
-  no skew yet, and no angle entry field or
-  drag-to-rotate handle.
+  vertical factor) until re-edit re-renders them. Skew
+  H/V (15-degree panel steps; model refuses |angle| >= 80)
+  shears pixels and mask bilinearly and moves enclosed
+  text centres with glyphs upright. There is still no
+  angle entry field or drag-to-rotate handle.
 - PNG/BMP export flattens layers (text included); use
   Save Project (`.crabbypaint`, uncompressed v3 with
   checksum; v1/v2 files still open) to keep layers/masks/
@@ -216,9 +232,13 @@ tool shortcuts.
   or newer-version files are rejected with the reason;
   checked, atomic save that cannot write an unopenable
   project or truncate the previous one).
-- `agent` — semantic facade: info/pick reads, export/clear/
-  filter/undo/redo control behind permissions + confirmation,
-  bounded sanitised audit, hostile-geometry canvas refused.
+- `agent` — semantic facade: info/pick reads (can_read is
+  full canvas disclosure, unaudited), export/clear/filter/
+  draw-rect/draw-line/flood-fill/resize/undo/redo/host-undo
+  control behind permissions + confirmation, bounded
+  sanitised audit, hostile-geometry canvas refused.
+- `strings` — chrome i18n catalog (en/es/fr/de) over the
+  foundation locale parser; English fallback.
 - `png` — dependency-free PNG writer (screenshot QA + export).
 
 ## Tests

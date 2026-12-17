@@ -6736,13 +6736,20 @@ Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop
 plus transforms of the selection's contents on the active
 layer (Select tool panel: flip H/V, rotate 90 CW/CCW,
-free-angle rotate 15 CW/CCW, scale 50%/200% about the
+free-angle rotate 15 CW/CCW, skew H/V 15 degrees,
+scale 50%/200% about the
 centre, arrow keys nudge 1px, Shift 10px, Ctrl+A selects
 all; a transform whose result would leave the canvas is
 refused, never clipped; the layer mask and text objects
 fully inside the selection transform with the pixels).
 Brush panel (D): dynamics presets/sliders, fill tolerance,
-gradient angle. Save Project writes layered .crabbypaint;
+gradient angle. Image panel: canvas resize (centre/top-left
+anchor), layer rename, recent files. Unsaved changes guard
+New/Open; export over an existing file confirms first.
+Settings (tool/colours/brush/text/recents/font family)
+persist atomically; chrome labels follow CRABBY_LANG/LANG
+(en/es/fr/de, status copy English). Save Project writes
+layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Zoom (+/-/Fit under the canvas) pans with Space+drag,
 middle-drag, the wheel over the canvas, or the edge
