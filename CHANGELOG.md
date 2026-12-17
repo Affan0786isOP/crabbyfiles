@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fixed / Added (Notes display-scale QA, issue #11, 2026-12-16)
+- **Notes**: screenshot refresh at 100%/125%/150% UI scale
+  x Light/Dark/Glass (`screenshots/apps/notes/notes-scale*`,
+  gallery 1048 to 1057) via new
+  `tools/render-scale-screenshots.sh` (CRABBY_UI_SCALE,
+  isolated settings, palette-quantized like the suite set),
+  each shot visually inspected. The round found and fixed
+  real scale bugs: markdown glyphs drawn unscaled while the
+  pen advanced by scaled widths (word spacing stretched at
+  125%/150% — scaling now happens once in `draw_styled`),
+  markdown block line geometry, card meta overlapping the
+  checklist progress bar, "New Note"/"+ Notebook" label
+  clipping, and list heading/count overlap. Other surfaces
+  are not yet scale-refreshed; evidence is headless VM
+  renders only, no real high-DPI hardware claim.
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
