@@ -17,7 +17,10 @@ external dependencies, no telemetry):
   AND, OR, NOT, LEN, UPPER, LOWER, TRIM, CONCAT, LEFT, RIGHT,
   MID, INDEX, PI, COUNTIF, SUMIF, AVERAGEIF, VLOOKUP
   (exact/approximate), MEDIAN, STDEV/STDEVP, VAR/VARP,
-  LARGE/SMALL; cycle detection (`#CYCLE!`), spreadsheet
+  LARGE/SMALL, HLOOKUP (exact/approximate) and XLOOKUP
+  (exact, next smaller/larger, wildcard, reverse/binary
+  search modes, lazy if-not-found; one-dimensional arrays
+  only, no spill return); cycle detection (`#CYCLE!`), spreadsheet
   error codes (incl. `#REF!` literals after deletes), number
   formats (General/0.00/Percent/Currency/thousands),
   merged cells (model + own format + .xlsx `<mergeCells>` and
@@ -66,7 +69,9 @@ external dependencies, no telemetry):
   ranges (.xlsx `<mergeCell>` and .ods spans; invalid/
   overlapping ranges and covered-cell values are reported in
   the warnings, not silently kept), Excel
-  serial dates as ISO text; slide order, shape geometry/fills/
+  serial dates as ISO text; `_xlfn.XLOOKUP` formulas import
+  as live XLOOKUP (other `_xlfn.`/external formulas keep
+  cached values with a warning); slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
   comments, transitions, embedded objects, defined names,
@@ -114,7 +119,8 @@ external dependencies, no telemetry):
   rules), shared strings, deduplicated fonts/fills/number
   formats, column widths, typed cells (number/text/boolean/
   error, apostrophe text preserved), formulas with cached
-  values plus `fullCalcOnLoad`, and merged ranges as
+  values plus `fullCalcOnLoad` (XLOOKUP written with the
+  `_xlfn.` future-function prefix Excel expects), and merged ranges as
   `<mergeCells>` after `<sheetData>` (covered cells style-only,
   dimension spans merges). LibreOffice headless opened a
   Crabby-written merged workbook 2026-12-17, preserved the
@@ -249,7 +255,7 @@ What does **not** exist — no compatibility is claimed:
   cell objects (the inspector chart is derived from D2:D7),
   no pivot tables, conditional formatting, data validation,
   named ranges, array formulas, a date/time cell type
-  (imported dates become ISO text), or XLOOKUP/HLOOKUP.
+  (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists
   (Shift+click / Shift+arrows, with sum/count/average in the
   status line) but only drives Merge/Unmerge so far: no

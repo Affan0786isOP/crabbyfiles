@@ -896,7 +896,10 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             if let Some(t) = t {
                 out.push_str(&format!(" t=\"{t}\""));
             }
-            out.push_str(&format!("><f>{}</f>", esc_text(cell.input[1..].trim())));
+            out.push_str(&format!(
+                "><f>{}</f>",
+                esc_text(&xlsx_formula_text(cell.input[1..].trim()))
+            ));
             if let Some(v) = v {
                 out.push_str(&format!("<v>{v}</v>"));
             }
@@ -935,6 +938,58 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         out.push_str("</mergeCells>");
     }
     out.push_str("</worksheet>");
+    out
+}
+
+/// Formula text for an XLSX `<f>` element. XLOOKUP is a
+/// post-2007 function, so Excel stores (and expects) it with
+/// the `_xlfn.` future-function prefix; writing the bare name
+/// would show `#NAME?` in Excel. The importer strips the
+/// prefix back off. Occurrences inside string literals and
+/// longer identifiers (e.g. `MYXLOOKUP`) are left alone.
+fn xlsx_formula_text(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        i += 1;
+                        if chars.get(i) == Some(&'"') {
+                            out.push('"');
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.'))
+                {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                if ident.eq_ignore_ascii_case("XLOOKUP") && chars.get(i) == Some(&'(') {
+                    out.push_str("_xlfn.XLOOKUP");
+                } else {
+                    out.push_str(&ident);
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
     out
 }
 
@@ -4863,6 +4918,59 @@ mod tests {
             "CONCAT(\"say \"\"hi\"\"\";[.A1])"
         );
     }
+    #[test]
+    fn xlsx_xlookup_written_with_future_prefix_and_round_trips() {
+        // Bare XLOOKUP would be #NAME? in Excel; the file format
+        // spelling is _xlfn.XLOOKUP, and our importer strips it.
+        assert_eq!(
+            xlsx_formula_text("XLOOKUP(A1,B1:B3,C1:C3)"),
+            "_xlfn.XLOOKUP(A1,B1:B3,C1:C3)"
+        );
+        assert_eq!(
+            xlsx_formula_text("xlookup(A1,B1:B3,C1:C3)+SUM(A1:A3)"),
+            "_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+SUM(A1:A3)"
+        );
+        // String literals and longer identifiers are untouched.
+        assert_eq!(
+            xlsx_formula_text("CONCAT(\"XLOOKUP(\",A1)"),
+            "CONCAT(\"XLOOKUP(\",A1)"
+        );
+        assert_eq!(xlsx_formula_text("MYXLOOKUP(A1)"), "MYXLOOKUP(A1)");
+
+        let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");
+        sheet.set(
+            CellAddr::parse("D1").unwrap(),
+            "=XLOOKUP(\"pear\",A1:A2,B1:B2)",
+        );
+        sheet.set(
+            CellAddr::parse("D2").unwrap(),
+            "=HLOOKUP(\"pear\",A1:B2,2,FALSE)",
+        );
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("_xlfn.XLOOKUP("), "{xml}");
+        assert!(xml.contains("HLOOKUP("), "{xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlookup");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D1").unwrap()),
+            "=XLOOKUP(\"pear\",A1:A2,B1:B2)"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D1").unwrap()),
+            CellValue::Number(4.0)
+        );
+        // ODS carries the plain OpenFormula name.
+        assert_eq!(
+            crabby_formula_to_odf("XLOOKUP(A1,B1:B3,C1:C3)"),
+            "XLOOKUP([.A1];[.B1:.B3];[.C1:.C3])"
+        );
+    }
+
     #[test]
     fn pptx_round_trips_through_importer() {
         use crate::import::import_pptx_bytes;
