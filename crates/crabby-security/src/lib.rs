@@ -898,27 +898,68 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             }
         }
     };
+    // Strictness matters for honesty: `crabby-backup` rejects the
+    // whole file on a malformed schedule/enabled/job line, so a
+    // file it would refuse must not read here as "scheduled jobs
+    // configured". Tracked keys are validated with the same
+    // grammar; anything malformed flags the file invalid.
+    fn valid_hm(s: &str) -> bool {
+        let Some((h, m)) = s.split_once(':') else {
+            return false;
+        };
+        matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+    }
     let mut started = false;
+    let mut invalid = false;
     for line in text.lines() {
         let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("job ") {
-            if !rest.trim().is_empty() {
-                flush(
-                    &mut jobs,
-                    &mut enabled,
-                    &mut scheduled,
-                    cur_enabled,
-                    cur_scheduled,
-                    started,
-                );
-                started = true;
-                cur_enabled = true;
-                cur_scheduled = false;
+            let id = rest.trim();
+            if id.is_empty() || id.contains(char::is_whitespace) {
+                invalid = true;
+                continue;
             }
+            flush(
+                &mut jobs,
+                &mut enabled,
+                &mut scheduled,
+                cur_enabled,
+                cur_scheduled,
+                started,
+            );
+            started = true;
+            cur_enabled = true;
+            cur_scheduled = false;
         } else if let Some(rest) = line.strip_prefix("schedule ") {
-            cur_scheduled = rest.trim() != "manual";
+            if !started {
+                invalid = true;
+                continue;
+            }
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            match parts.as_slice() {
+                ["manual"] => cur_scheduled = false,
+                ["hourly"] => cur_scheduled = true,
+                ["daily", hm] if valid_hm(hm) => cur_scheduled = true,
+                ["weekly", d, hm]
+                    if d.parse::<u8>().map(|d| d < 7).unwrap_or(false) && valid_hm(hm) =>
+                {
+                    cur_scheduled = true
+                }
+                _ => invalid = true,
+            }
         } else if let Some(rest) = line.strip_prefix("enabled ") {
-            cur_enabled = rest.trim() == "true";
+            if !started {
+                invalid = true;
+                continue;
+            }
+            match rest.trim() {
+                "true" => cur_enabled = true,
+                "false" => cur_enabled = false,
+                _ => invalid = true,
+            }
         }
     }
     flush(
@@ -929,7 +970,12 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
         cur_scheduled,
         started,
     );
-    if jobs == 0 {
+    if invalid {
+        Check::new("backup", Category::Backup, "Backup", Status::Attention,
+            "The Crabby Backup jobs file contains entries Crabby Backup would reject (malformed job/schedule/enabled line), so no backup schedule is verified from it.",
+            evidence.to_string(),
+            Some("Open Crabby Backup and fix the jobs file, then re-check.".into()))
+    } else if jobs == 0 {
         Check::new("backup", Category::Backup, "Backup", Status::Attention,
             "The Crabby Backup jobs file exists but defines no jobs, so nothing is scheduled to be backed up.",
             evidence.to_string(),
@@ -988,8 +1034,56 @@ fn backup_jobs_path() -> Option<PathBuf> {
 fn probe_backup() -> Check {
     match backup_jobs_path() {
         Some(path) => {
-            let text = std::fs::read_to_string(&path).ok();
-            backup_check_from_jobs(text.as_deref(), &path.display().to_string())
+            // Bounded, regular-file-only read (same 4 MiB cap as
+            // crabby-backup's loader): a hostile/runaway file, a
+            // FIFO/device, or non-UTF8 bytes must neither hang nor
+            // balloon this probe, and "exists but unreadable" must
+            // not be misreported as "no jobs file found".
+            use std::io::Read;
+            const MAX_JOBS_BYTES: u64 = 4 * 1024 * 1024;
+            let evidence = path.display().to_string();
+            let unreadable = |why: &str| {
+                Check::new(
+                    "backup",
+                    Category::Backup,
+                    "Backup",
+                    Status::Unknown,
+                    format!(
+                        "The Crabby Backup jobs file exists but {why}, so no backup schedule is verified here."
+                    ),
+                    evidence.clone(),
+                    Some("Check the jobs file in Crabby Backup, then re-check.".into()),
+                )
+            };
+            match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    backup_check_from_jobs(None, &evidence)
+                }
+                Err(_) => unreadable("could not be inspected"),
+                Ok(m) if !m.is_file() => unreadable("is not a regular file"),
+                Ok(m) if m.len() > MAX_JOBS_BYTES => {
+                    unreadable("is larger than the 4 MiB jobs-file limit")
+                }
+                Ok(_) => match std::fs::File::open(&path) {
+                    Ok(f) => {
+                        let mut buf = Vec::new();
+                        match f.take(MAX_JOBS_BYTES + 1).read_to_end(&mut buf) {
+                            Ok(_) if buf.len() as u64 > MAX_JOBS_BYTES => {
+                                unreadable("is larger than the 4 MiB jobs-file limit")
+                            }
+                            Ok(_) => match String::from_utf8(buf) {
+                                Ok(text) => backup_check_from_jobs(Some(&text), &evidence),
+                                Err(_) => unreadable("is not valid UTF-8 text"),
+                            },
+                            Err(_) => unreadable("could not be read"),
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        backup_check_from_jobs(None, &evidence)
+                    }
+                    Err(_) => unreadable("could not be opened"),
+                },
+            }
         }
         None => backup_check_from_jobs(
             None,
@@ -1012,16 +1106,16 @@ pub fn clamav_freshness_check(age_days: Option<u64>, evidence: &str) -> Check {
             Some("Run freshclam (or your package manager's ClamAV update) so signatures exist and stay current.".into())),
         Some(d) if d <= 2 => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::Protected,
-            format!("The newest ClamAV signature database is {d} day(s) old."),
+            format!("The deciding ClamAV signature database (daily if present, else main) is {d} day(s) old."),
             evidence.to_string(), None),
         Some(d) if d <= 7 => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::Attention,
-            format!("The newest ClamAV signature database is {d} days old; signatures should update daily."),
+            format!("The deciding ClamAV signature database (daily if present, else main) is {d} days old; signatures should update daily."),
             evidence.to_string(),
             Some("Run freshclam to update ClamAV signatures.".into())),
         Some(d) => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::AtRisk,
-            format!("The newest ClamAV signature database is {d} days old; scans are missing weeks of known malware."),
+            format!("The deciding ClamAV signature database (daily if present, else main) is {d} days old; scans are missing weeks of known malware."),
             evidence.to_string(),
             Some("Run freshclam now and check why signature updates stopped.".into())),
     }
@@ -1042,33 +1136,65 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         dirs.push(PathBuf::from(home).join(".clamav"));
     }
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    // Daily database decides freshness when present: a fresh
+    // bytecode/main file must not mask a stale daily database
+    // (bytecode alone proves nothing about signature coverage, so
+    // it is not counted at all). Newest wins within the tier.
+    let mut best: Option<(u8, std::time::SystemTime, PathBuf)> = None;
     for dir in &dirs {
-        for name in [
-            "daily.cld",
-            "daily.cvd",
-            "main.cld",
-            "main.cvd",
-            "bytecode.cld",
-            "bytecode.cvd",
+        for (rank, name) in [
+            (0u8, "daily.cld"),
+            (0, "daily.cvd"),
+            (1, "main.cld"),
+            (1, "main.cvd"),
         ] {
             let path = dir.join(name);
-            if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-                if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                    newest = Some((mtime, path));
+            if let Ok(m) = std::fs::metadata(&path) {
+                if !m.is_file() {
+                    continue;
+                }
+                if let Ok(mtime) = m.modified() {
+                    let better = best
+                        .as_ref()
+                        .map(|(r, t, _)| rank < *r || (rank == *r && mtime > *t))
+                        .unwrap_or(true);
+                    if better {
+                        best = Some((rank, mtime, path));
+                    }
                 }
             }
         }
     }
-    match newest {
-        Some((mtime, path)) => {
-            let age = std::time::SystemTime::now()
+    match best {
+        Some((_, mtime, path)) => {
+            let now = std::time::SystemTime::now();
+            // A database dated well in the future (clock skew or a
+            // planted file) is not evidence of fresh signatures.
+            if mtime
+                .duration_since(now)
+                .map(|d| d.as_secs() > 86_400)
+                .unwrap_or(false)
+            {
+                return Check::new(
+                    "clamav-signatures",
+                    Category::MalwareScan,
+                    "ClamAV signature freshness",
+                    Status::Unknown,
+                    "The newest ClamAV signature database is dated in the future, so signature freshness is not verified.",
+                    path.display().to_string(),
+                    Some("Check the system clock, then run freshclam.".into()),
+                );
+            }
+            let age = now
                 .duration_since(mtime)
                 .map(|d| d.as_secs() / 86_400)
                 .unwrap_or(0);
             clamav_freshness_check(Some(age), &path.display().to_string())
         }
-        None => clamav_freshness_check(None, "/var/lib/clamav, /usr/local/share/clamav, ~/.clamav (no daily/main/bytecode database found)"),
+        None => clamav_freshness_check(
+            None,
+            "/var/lib/clamav, /usr/local/share/clamav, ~/.clamav (no daily/main database found)",
+        ),
     }
 }
 
@@ -3253,6 +3379,22 @@ mod tests {
             "{}",
             c.detail
         );
+        // Malformed entries crabby-backup would reject wholesale
+        // must not read as a configured schedule.
+        for bad in [
+            "job a\nschedule daily 25:00\nenabled true\n",
+            "job a\nschedule monthly\nenabled true\n",
+            "job a\nschedule weekly 9 02:00\nenabled true\n",
+            "job a\nschedule daily 02:00\nenabled yes\n",
+            "schedule daily 02:00\njob a\nenabled true\n",
+            "job a b\nschedule daily 02:00\nenabled true\n",
+        ] {
+            assert_eq!(
+                backup_check_from_jobs(Some(bad), "f").status,
+                Status::Attention,
+                "{bad}"
+            );
+        }
         assert!(Category::ALL.contains(&Category::Backup));
         assert_eq!(Category::Backup.id(), "backup");
     }
