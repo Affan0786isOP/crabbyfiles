@@ -1007,16 +1007,25 @@ impl ExportFormat {
 
 fn csv_escape(s: &str) -> String {
     // Formula-injection guard: log text is attacker-controlled.
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Spreadsheet importers may trim leading whitespace (spaces,
+    // tabs, CR) before deciding a cell is a formula, so the
+    // guard looks past it — `" =cmd"`, `"\t=cmd"` and
+    // `"\r=cmd"` are guarded exactly like `"=cmd"`.
+    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
         format!("'{s}")
     } else {
         s.to_string()
     };
-    let s = &s;
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // RFC 4180 quoting, plus leading/trailing whitespace is
+    // quoted so it survives parsers that trim unquoted fields
+    // (and a bare CR can never split the record).
+    if guarded.contains([',', '"', '\n', '\r'])
+        || s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace)
+    {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
-        s.to_string()
+        guarded
     }
 }
 
@@ -1777,7 +1786,9 @@ Usage: crabby-eventviewer [--theme light|dark|glass] [--render out.png]
   --query <text>   Only events matching this text
   --level <level>  Minimum level: debug|info|warning|error|critical
   --export <fmt>   Export matching events (with --once) as
-                   text, csv or json; --out writes to a file
+                   text, csv or json; --out writes to a new
+                   owner-only file and refuses to overwrite an
+                   existing path (including a symlink)
   --limit <n>      Most recent events to load (default 2000)
   --locale <code>  UI language: en|fr|de|es (env CRABBY_EV_LOCALE)
   --view <name>    Apply a saved view (see --list-views)
@@ -2031,6 +2042,18 @@ mod tests {
         e.message = "=cmd|calc".into();
         let csv = export_events(&[&e], ExportFormat::Csv);
         assert!(csv.contains("'=cmd|calc"), "{csv}");
+        // Whitespace-prefixed formulas: importers that trim
+        // leading space/tab/CR must still see inert text, and
+        // the field stays quoted so the whitespace survives.
+        for evil in [" =cmd", "\t=cmd", "\r=cmd", "  @SUM(A1)", "\t+2+2"] {
+            e.message = evil.into();
+            let csv = export_events(&[&e], ExportFormat::Csv);
+            assert!(csv.contains(&format!("\"'{evil}\"")), "{evil:?} in {csv:?}");
+        }
+        // Embedded CR is quoted, never a bare record split.
+        e.message = "a\rb".into();
+        let csv = export_events(&[&e], ExportFormat::Csv);
+        assert!(csv.contains("\"a\rb\""), "{csv:?}");
     }
 
     #[test]

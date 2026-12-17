@@ -15,8 +15,9 @@
 //! falls back to the first `# heading` / file name as the title,
 //! so plain markdown files from anywhere import cleanly.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::model::{normalize_tag, Attachment, Id, Note, NoteRevision, Notebook, Store};
@@ -46,6 +47,153 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 fn fmt_err(msg: impl Into<String>) -> StoreError {
     StoreError::Format(msg.into())
+}
+
+// Hardening caps. Generous for real vaults; they exist so a
+// hostile or corrupt file/folder cannot force unbounded memory,
+// quadratic scans, or unbounded copies. Anything past a cap is
+// a named error / reported miss, never a partial silent apply.
+pub const MAX_STORE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_STORE_RECORDS: usize = 2_000_000;
+const MAX_NOTEBOOKS: usize = 10_000;
+const MAX_NOTES: usize = 200_000;
+const MAX_REVISIONS: usize = 500_000;
+const MAX_ATTACHMENTS_TOTAL: usize = 200_000;
+const MAX_ATTACHMENTS_PER_NOTE: usize = 1_000;
+const MAX_TAGS_PER_RECORD: usize = 256;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SHORT_FIELD_BYTES: usize = 4_096;
+const MAX_ATTACHMENT_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_IMPORT_FILES: usize = 10_000;
+const MAX_IMPORT_DIR_ENTRIES: usize = 50_000;
+const MAX_IMPORT_MD_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMPORT_MD_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IMPORT_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IMPORT_ATTACHMENTS_TOTAL: usize = 10_000;
+const MAX_IMPORT_ATTACHMENT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_EXPORT_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+fn check_len(what: &str, value: &str, max: usize) -> Result<()> {
+    if value.len() > max {
+        return Err(fmt_err(format!("{what} exceeds {max} bytes")));
+    }
+    Ok(())
+}
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_mime(s: &str) -> bool {
+    s.len() <= 128
+        && s.split_once('/').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && !b.contains('/')
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-/".contains(&c))
+        })
+}
+
+/// A recorded attachment path must be a plain relative path on
+/// every platform: no absolute/drive paths, no `..` component
+/// under either separator, no controls. (The copy helpers also
+/// symlink-check each component on disk.)
+fn valid_recorded_rel_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_SHORT_FIELD_BYTES {
+        return false;
+    }
+    if path.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+        return false;
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false; // Windows drive path
+    }
+    path.split(['/', '\\'])
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SHORT_FIELD_BYTES
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || (c as u32) < 0x20 || c as u32 == 0x7f)
+}
+
+/// Create `path` exclusively with owner-only permissions on Unix
+/// (0600 at creation, never chmod-after-write). A pre-planted
+/// symlink at `path` makes this fail instead of being followed.
+fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(f) = std::fs::File::open(dir) {
+                let _ = f.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Write `bytes` to a brand-new private file at `path` and fsync
+/// it. Fails if anything (including a dangling symlink) already
+/// exists there; removes the partial file on write failure.
+fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = create_new_private(path)?;
+    let result = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// Bounded read of a regular file: metadata size pre-check plus
+/// a `take(cap + 1)` read, so a growing/FIFO/device file cannot
+/// be materialised without bound. Symlinks are followed only
+/// where the caller passes a user-chosen path (store load);
+/// import paths are symlink-checked before calling this.
+fn read_file_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(fmt_err(format!("{what} is not a regular file")));
+    }
+    if meta.len() > cap {
+        return Err(fmt_err(format!("{what} exceeds {cap} bytes")));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(fmt_err(format!("{what} exceeds {cap} bytes")));
+    }
+    Ok(buf)
 }
 
 // ----- field escaping -----
@@ -179,6 +327,9 @@ fn parse_flag(s: &str) -> Result<bool> {
 }
 
 pub fn deserialize_store(text: &str) -> Result<Store> {
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(fmt_err(format!("store exceeds {MAX_STORE_BYTES} bytes")));
+    }
     let mut lines = text.lines();
     let version2 = match lines.next() {
         // v1 files predate revision history; they load with an
@@ -193,39 +344,68 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
     };
     let mut store = Store::new();
     let mut seen_ids: HashSet<Id> = HashSet::new();
-    let mut claim_id = |id: Id| -> Result<()> {
-        if id == 0 || !seen_ids.insert(id) {
-            return Err(fmt_err(format!("duplicate or zero id {id}")));
-        }
-        Ok(())
-    };
     let mut have_next_id = false;
+    let mut seen_body: HashSet<Id> = HashSet::new();
+    let mut seen_revision_meta: HashSet<Id> = HashSet::new();
+    // id -> index maps keep hostile many-record files linear
+    // instead of rescanning notes/revisions for every record.
+    let mut note_index: HashMap<Id, usize> = HashMap::new();
+    let mut revision_index: HashMap<Id, usize> = HashMap::new();
+    let mut attachment_total = 0usize;
+    let mut record_count = 0usize;
 
     for (lineno, line) in lines.enumerate() {
         if line.is_empty() {
             continue;
         }
+        record_count += 1;
+        if record_count > MAX_STORE_RECORDS {
+            return Err(fmt_err(format!(
+                "store exceeds {MAX_STORE_RECORDS} records"
+            )));
+        }
         let fields: Vec<&str> = line.split('\t').collect();
         let at = |msg: String| fmt_err(format!("line {}: {msg}", lineno + 2));
+        let claim_id = |id: Id, seen: &mut HashSet<Id>| -> Result<()> {
+            if id == 0 || id > u64::MAX - 1_000_000 || !seen.insert(id) {
+                return Err(fmt_err(format!("duplicate or out-of-range id {id}")));
+            }
+            Ok(())
+        };
         match fields[0] {
             "next-id" if fields.len() == 2 => {
+                if have_next_id {
+                    return Err(at("duplicate next-id record".into()));
+                }
                 store.next_id = parse_u64(fields[1], "next-id").map_err(|e| at(e.to_string()))?;
+                if store.next_id == 0 || store.next_id > u64::MAX - 1_000_000 {
+                    return Err(at("next-id out of range".into()));
+                }
                 have_next_id = true;
             }
             "notebook" if fields.len() == 4 => {
+                if store.notebooks.len() >= MAX_NOTEBOOKS {
+                    return Err(at(format!("more than {MAX_NOTEBOOKS} notebooks")));
+                }
                 let id = parse_u64(fields[1], "notebook id")?;
-                claim_id(id)?;
+                claim_id(id, &mut seen_ids)?;
                 let color_rgb = u32::from_str_radix(fields[2], 16)
                     .map_err(|_| at(format!("bad color {:?}", fields[2])))?;
+                let name = unescape(fields[3])?;
+                check_len("notebook name", &name, MAX_SHORT_FIELD_BYTES)
+                    .map_err(|e| at(e.to_string()))?;
                 store.notebooks.push(Notebook {
                     id,
-                    name: unescape(fields[3])?,
+                    name,
                     color_rgb,
                 });
             }
             "note" if fields.len() == 10 => {
+                if store.notes.len() >= MAX_NOTES {
+                    return Err(at(format!("more than {MAX_NOTES} notes")));
+                }
                 let id = parse_u64(fields[1], "note id")?;
-                claim_id(id)?;
+                claim_id(id, &mut seen_ids)?;
                 let notebook_id = if fields[2] == "-" {
                     None
                 } else {
@@ -242,8 +422,20 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                         .filter(|t| !t.is_empty())
                         .collect()
                 };
+                if tags.len() > MAX_TAGS_PER_RECORD {
+                    return Err(at(format!(
+                        "more than {MAX_TAGS_PER_RECORD} tags on note {id}"
+                    )));
+                }
+                for tag in &tags {
+                    check_len("tag", tag, MAX_SHORT_FIELD_BYTES).map_err(|e| at(e.to_string()))?;
+                }
                 tags.sort();
                 tags.dedup();
+                let title = unescape(fields[9])?;
+                check_len("note title", &title, MAX_SHORT_FIELD_BYTES)
+                    .map_err(|e| at(e.to_string()))?;
+                note_index.insert(id, store.notes.len());
                 store.notes.push(Note {
                     id,
                     notebook_id,
@@ -253,68 +445,118 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     created_at: parse_i64(fields[6], "created_at")?,
                     updated_at: parse_i64(fields[7], "updated_at")?,
                     tags,
-                    title: unescape(fields[9])?,
+                    title,
                     body: String::new(),
                     attachments: Vec::new(),
                 });
             }
             "body" if fields.len() == 3 => {
                 let id = parse_u64(fields[1], "body note id")?;
-                let note = store
-                    .notes
-                    .iter_mut()
-                    .find(|n| n.id == id)
+                if !seen_body.insert(id) {
+                    return Err(at(format!("duplicate body record for note {id}")));
+                }
+                let body = unescape(fields[2])?;
+                check_len("note body", &body, MAX_BODY_BYTES).map_err(|e| at(e.to_string()))?;
+                let idx = *note_index
+                    .get(&id)
                     .ok_or_else(|| at(format!("body for unknown note {id}")))?;
-                note.body = unescape(fields[2])?;
+                store.notes[idx].body = body;
             }
             "attachment" if fields.len() == 8 => {
+                attachment_total += 1;
+                if attachment_total > MAX_ATTACHMENTS_TOTAL {
+                    return Err(at(format!("more than {MAX_ATTACHMENTS_TOTAL} attachments")));
+                }
                 let note_id = parse_u64(fields[1], "attachment note id")?;
                 let att_id = parse_u64(fields[2], "attachment id")?;
-                claim_id(att_id)?;
+                claim_id(att_id, &mut seen_ids)?;
+                let size_bytes = parse_u64(fields[3], "attachment size")?;
+                if size_bytes > MAX_ATTACHMENT_SIZE_BYTES {
+                    return Err(at(format!(
+                        "attachment size exceeds {MAX_ATTACHMENT_SIZE_BYTES} bytes"
+                    )));
+                }
+                let mime = unescape(fields[4])?;
+                if !valid_mime(&mime) {
+                    return Err(at(format!("bad attachment mime {mime:?}")));
+                }
                 let sha = unescape(fields[5])?;
-                let att = Attachment {
-                    id: att_id,
-                    size_bytes: parse_u64(fields[3], "attachment size")?,
-                    mime: unescape(fields[4])?,
-                    sha256_hex: if sha == "-" { None } else { Some(sha) },
-                    file_name: unescape(fields[6])?,
-                    relative_path: unescape(fields[7])?,
+                let sha256_hex = if sha == "-" {
+                    None
+                } else if valid_sha256_hex(&sha) {
+                    Some(sha)
+                } else {
+                    return Err(at("bad attachment sha256".into()));
                 };
-                let note = store
-                    .notes
-                    .iter_mut()
-                    .find(|n| n.id == note_id)
+                let file_name = unescape(fields[6])?;
+                if !valid_file_name(&file_name) {
+                    return Err(at(format!("bad attachment file name {file_name:?}")));
+                }
+                let relative_path = unescape(fields[7])?;
+                if !valid_recorded_rel_path(&relative_path) {
+                    return Err(at(format!(
+                        "unsafe attachment relative path {relative_path:?}"
+                    )));
+                }
+                let idx = *note_index
+                    .get(&note_id)
                     .ok_or_else(|| at(format!("attachment for unknown note {note_id}")))?;
-                note.attachments.push(att);
+                if store.notes[idx].attachments.len() >= MAX_ATTACHMENTS_PER_NOTE {
+                    return Err(at(format!(
+                        "more than {MAX_ATTACHMENTS_PER_NOTE} attachments on note {note_id}"
+                    )));
+                }
+                store.notes[idx].attachments.push(Attachment {
+                    id: att_id,
+                    size_bytes,
+                    mime,
+                    sha256_hex,
+                    file_name,
+                    relative_path,
+                });
             }
             "note-tag" if fields.len() == 3 => {
                 let id = parse_u64(fields[1], "note-tag note id")?;
                 let tag = unescape(fields[2])?;
-                let note = store
-                    .notes
-                    .iter_mut()
-                    .find(|n| n.id == id)
+                check_len("tag", &tag, MAX_SHORT_FIELD_BYTES).map_err(|e| at(e.to_string()))?;
+                let idx = *note_index
+                    .get(&id)
                     .ok_or_else(|| at(format!("note-tag for unknown note {id}")))?;
+                let note = &mut store.notes[idx];
                 if !note.tags.contains(&tag) {
+                    if note.tags.len() >= MAX_TAGS_PER_RECORD {
+                        return Err(at(format!(
+                            "more than {MAX_TAGS_PER_RECORD} tags on note {id}"
+                        )));
+                    }
                     note.tags.push(tag);
                     note.tags.sort();
                 }
             }
             "revision" if fields.len() == 7 => {
+                if store.revisions.len() >= MAX_REVISIONS {
+                    return Err(at(format!("more than {MAX_REVISIONS} revisions")));
+                }
                 let id = parse_u64(fields[1], "revision id")?;
-                claim_id(id)?;
+                claim_id(id, &mut seen_ids)?;
                 let notebook_id = if fields[4] == "-" {
                     None
                 } else {
                     Some(parse_u64(fields[4], "revision notebook ref")?)
                 };
+                let title = unescape(fields[5])?;
+                check_len("revision title", &title, MAX_SHORT_FIELD_BYTES)
+                    .map_err(|e| at(e.to_string()))?;
+                let body = unescape(fields[6])?;
+                check_len("revision body", &body, MAX_BODY_BYTES).map_err(|e| at(e.to_string()))?;
+                revision_index.insert(id, store.revisions.len());
                 store.revisions.push(NoteRevision {
                     id,
                     note_id: parse_u64(fields[2], "revision note ref")?,
                     saved_at: parse_i64(fields[3], "revision saved_at")?,
                     notebook_id,
-                    title: unescape(fields[5])?,
-                    body: unescape(fields[6])?,
+                    title,
+                    body,
                     tags: Vec::new(),
                     label: None,
                     pinned: false,
@@ -323,22 +565,33 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
             "revision-tag" if fields.len() == 3 => {
                 let id = parse_u64(fields[1], "revision-tag revision id")?;
                 let tag = unescape(fields[2])?;
-                let revision = store
-                    .revisions
-                    .iter_mut()
-                    .find(|r| r.id == id)
+                check_len("tag", &tag, MAX_SHORT_FIELD_BYTES).map_err(|e| at(e.to_string()))?;
+                let idx = *revision_index
+                    .get(&id)
                     .ok_or_else(|| at(format!("revision-tag for unknown revision {id}")))?;
+                let revision = &mut store.revisions[idx];
+                if revision.tags.len() >= MAX_TAGS_PER_RECORD {
+                    return Err(at(format!(
+                        "more than {MAX_TAGS_PER_RECORD} tags on revision {id}"
+                    )));
+                }
                 revision.tags.push(tag);
             }
             "revision-meta" if fields.len() == 4 => {
                 let id = parse_u64(fields[1], "revision-meta revision id")?;
-                let revision = store
-                    .revisions
-                    .iter_mut()
-                    .find(|r| r.id == id)
+                if !seen_revision_meta.insert(id) {
+                    return Err(at(format!(
+                        "duplicate revision-meta record for revision {id}"
+                    )));
+                }
+                let idx = *revision_index
+                    .get(&id)
                     .ok_or_else(|| at(format!("revision-meta for unknown revision {id}")))?;
-                revision.pinned = parse_flag(fields[2])?;
                 let label = unescape(fields[3])?;
+                check_len("revision label", &label, MAX_SHORT_FIELD_BYTES)
+                    .map_err(|e| at(e.to_string()))?;
+                let revision = &mut store.revisions[idx];
+                revision.pinned = parse_flag(fields[2])?;
                 revision.label = (label != "-").then_some(label);
             }
             other => return Err(at(format!("unknown or malformed record {other:?}"))),
@@ -387,21 +640,75 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
     Ok(store)
 }
 
-/// Atomic save: write `<path>.tmp`, fsync-free rename over `<path>`.
+/// Atomic private save: write a uniquely-named temp file in the
+/// same directory with `create_new` + 0600 (Unix), fsync it,
+/// rename over `<path>` (rename replaces a planted symlink at
+/// the destination instead of following it), then fsync the
+/// parent directory. The predictable `<path>.tmp` name is never
+/// used, so a planted temp symlink cannot redirect the write.
 pub fn save_store(store: &Store, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             std::fs::create_dir_all(parent)?;
+            parent.to_path_buf()
+        }
+        _ => PathBuf::from("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".into());
+    let bytes = serialize_store(store);
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(fmt_err(format!(
+            "store exceeds {MAX_STORE_BYTES} bytes; refusing to save"
+        )));
+    }
+    let mut last_err = None;
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{file_name}.tmp-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        match create_new_private(&tmp) {
+            Ok(mut f) => {
+                let result = f.write_all(bytes.as_bytes()).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = result {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                sync_parent_dir(path);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize_store(store))?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    Err(last_err
+        .map(StoreError::Io)
+        .unwrap_or_else(|| fmt_err("could not create a unique temp file")))
 }
 
+/// Bounded load: refuses non-regular files and anything over
+/// [`MAX_STORE_BYTES`] before materialising it.
 pub fn load_store(path: &Path) -> Result<Store> {
-    let text = std::fs::read_to_string(path)?;
+    let bytes = read_file_capped(path, MAX_STORE_BYTES, "store file")?;
+    let text = String::from_utf8(bytes).map_err(|_| fmt_err("store file is not valid UTF-8"))?;
     deserialize_store(&text)
 }
 
@@ -750,12 +1057,18 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                     "created" => created_at = created_at.or_else(|| parse_rfc3339_utc(value)),
                     "updated" => updated_at = updated_at.or_else(|| parse_rfc3339_utc(value)),
                     "attachment" => {
-                        if let Some(att) = parse_attachment_line(value) {
-                            if !attachments
-                                .iter()
-                                .any(|a| a.relative_path == att.relative_path)
-                            {
-                                attachments.push(att);
+                        if attachments.len() < MAX_ATTACHMENTS_PER_NOTE {
+                            if let Some(att) = parse_attachment_line(value) {
+                                // Unsafe/oversized records are kept
+                                // here so import can report them as
+                                // missing; import_into refuses to
+                                // register them in the store.
+                                if !attachments
+                                    .iter()
+                                    .any(|a| a.relative_path == att.relative_path)
+                                {
+                                    attachments.push(att);
+                                }
                             }
                         }
                     }
@@ -788,6 +1101,26 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
 
     tags.sort();
     tags.dedup();
+    tags.truncate(MAX_TAGS_PER_RECORD);
+    // Short fields are capped at deserialize time; truncate on
+    // import (char-boundary safe) so an imported note can always
+    // be saved and reloaded instead of bricking the store.
+    fn trunc_bytes(mut s: String, max: usize) -> String {
+        if s.len() > max {
+            let mut end = max;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+        }
+        s
+    }
+    let title = trunc_bytes(title, MAX_SHORT_FIELD_BYTES);
+    let notebook_name = notebook_name.map(|n| trunc_bytes(n, MAX_SHORT_FIELD_BYTES));
+    let tags: Vec<String> = tags
+        .into_iter()
+        .map(|t| trunc_bytes(t, MAX_SHORT_FIELD_BYTES))
+        .collect();
     ImportedNote {
         title,
         body: body.to_string(),
@@ -823,11 +1156,20 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     // by import_markdown_dir_with_attachments; hash is filled
     // there from the copied bytes).
     for att in &imported.attachments {
+        if !valid_recorded_rel_path(&att.relative_path)
+            || att.size_bytes > MAX_ATTACHMENT_SIZE_BYTES
+            || !valid_mime(&att.mime)
+        {
+            continue; // never register an unsafe attachment record
+        }
         let file_name = att
             .relative_path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&att.relative_path);
+        if !valid_file_name(file_name) {
+            continue;
+        }
         if let Some(att_id) =
             store.add_attachment(id, file_name, att.size_bytes, None, &att.relative_path, now)
         {
@@ -853,6 +1195,50 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     id
 }
 
+/// Write one note's markdown into `dir` as `<slug>.md`,
+/// suffixing `-2`, `-3`, … past both names used in this run and
+/// anything already on disk (including a planted symlink, which
+/// `create_new` refuses rather than follows). Files are private
+/// (0600 on Unix) and fsynced; earlier exports are never
+/// overwritten.
+fn write_markdown_export(
+    store: &Store,
+    dir: &Path,
+    used: &mut HashSet<String>,
+    note: &Note,
+) -> Result<PathBuf> {
+    let base = slugify(note.display_title());
+    let bytes = export_note_markdown(store, note);
+    let mut n = 1u64;
+    loop {
+        let name = if n == 1 {
+            format!("{base}.md")
+        } else {
+            format!("{base}-{n}.md")
+        };
+        n += 1;
+        if !used.insert(name.clone()) {
+            continue;
+        }
+        let path = dir.join(&name);
+        match write_new_private(&path, bytes.as_bytes()) {
+            Ok(()) => return Ok(path),
+            Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Export a single note beside the store (GUI Export action):
+/// same never-overwrite, private-file rules as the bulk export.
+/// Returns the path actually written.
+pub fn export_note_markdown_to_new_file(store: &Store, note: &Note, dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    write_markdown_export(store, dir, &mut HashSet::new(), note)
+}
+
 fn export_notes_markdown<'a>(
     store: &Store,
     dir: &Path,
@@ -862,16 +1248,7 @@ fn export_notes_markdown<'a>(
     let mut used: HashSet<String> = HashSet::new();
     let mut written = Vec::new();
     for note in notes {
-        let base = slugify(note.display_title());
-        let mut name = format!("{base}.md");
-        let mut n = 2;
-        while !used.insert(name.clone()) {
-            name = format!("{base}-{n}.md");
-            n += 1;
-        }
-        let path = dir.join(name);
-        std::fs::write(&path, export_note_markdown(store, note))?;
-        written.push(path);
+        written.push(write_markdown_export(store, dir, &mut used, note)?);
     }
     Ok(written)
 }
@@ -905,6 +1282,83 @@ pub(crate) fn safe_attachment_rel(path: &str) -> Option<PathBuf> {
         }
     }
     (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// Copy `root/rel` to `dir/rel` symlink-safely: every source
+/// component below `root` must be a real dir / regular file,
+/// every destination component below `dir` is created as a real
+/// directory or must already be one, and the destination file
+/// is `create_new` private (0600) — an existing file or planted
+/// symlink is never overwritten or followed. The copy is capped
+/// at [`MAX_EXPORT_ATTACHMENT_BYTES`]; an oversized source is a
+/// reported miss and leaves no partial destination.
+fn copy_attachment_export(root: &Path, dir: &Path, rel: &Path) -> bool {
+    // Validate + open the source without following symlinks.
+    let mut src_path = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        src_path.push(comp.as_os_str());
+        let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if comps.peek().is_some() {
+            if !meta.is_dir() {
+                return false;
+            }
+        } else if !meta.is_file() || meta.len() > MAX_EXPORT_ATTACHMENT_BYTES {
+            return false;
+        }
+    }
+    let Ok(mut src) = std::fs::File::open(&src_path) else {
+        return false;
+    };
+    // Create destination parents as real directories only.
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let mut dest_path = dir.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        dest_path.push(comp.as_os_str());
+        let last = comps.peek().is_none();
+        match std::fs::symlink_metadata(&dest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                if last {
+                    return false; // never overwrite
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(_) if !last => {
+                if std::fs::create_dir(&dest_path).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let Ok(mut dest) = create_new_private(&dest_path) else {
+        return false;
+    };
+    let copied = std::io::copy(
+        &mut std::io::Read::by_ref(&mut src).take(MAX_EXPORT_ATTACHMENT_BYTES + 1),
+        &mut dest,
+    );
+    let ok = matches!(copied, Ok(n) if n <= MAX_EXPORT_ATTACHMENT_BYTES) && dest.sync_all().is_ok();
+    drop(dest);
+    if !ok {
+        let _ = std::fs::remove_file(&dest_path);
+        return false;
+    }
+    sync_parent_dir(&dest_path);
+    true
 }
 
 /// Export every non-trashed note to `<dir>/<slug>.md`, suffixing
@@ -950,15 +1404,7 @@ fn export_notes_with_attachments<'a>(
     let mut used: HashSet<String> = HashSet::new();
     let mut copied: HashSet<PathBuf> = HashSet::new();
     for note in notes {
-        let base = slugify(note.display_title());
-        let mut name = format!("{base}.md");
-        let mut n = 2;
-        while !used.insert(name.clone()) {
-            name = format!("{base}-{n}.md");
-            n += 1;
-        }
-        let path = dir.join(name);
-        std::fs::write(&path, export_note_markdown(store, note))?;
+        let path = write_markdown_export(store, dir, &mut used, note)?;
         report.notes.push(path);
         let Some(root) = source_root else { continue };
         for att in &note.attachments {
@@ -970,14 +1416,7 @@ fn export_notes_with_attachments<'a>(
                 continue; // shared attachment, already copied
             }
             let dest = dir.join(&rel);
-            let src = root.join(&rel);
-            let copied_ok = !dest.exists()
-                && src.is_file()
-                && dest
-                    .parent()
-                    .map(|p| std::fs::create_dir_all(p).is_ok())
-                    .unwrap_or(true)
-                && std::fs::copy(&src, &dest).is_ok();
+            let copied_ok = copy_attachment_export(root, dir, &rel);
             if copied_ok {
                 report.attachments_copied.push(dest);
             } else {
@@ -1049,35 +1488,101 @@ pub fn export_notebook_markdown_with_attachments(
     )
 }
 
-/// Import every `.md` / `.markdown` file directly inside `dir`
-/// (sorted by file name for determinism). Returns imported ids.
-pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Vec<Id>> {
+/// Collect the markdown files directly inside `dir`, sorted by
+/// file name, with hostile-folder bounds enforced *before* any
+/// note is imported (no partial import on a cap error): entry
+/// count, file count, per-file and total bytes are capped, and
+/// symlinked markdown files are refused — an import folder must
+/// not pull note bodies from outside itself.
+fn collect_import_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
     for entry in std::fs::read_dir(dir)? {
+        entries += 1;
+        if entries > MAX_IMPORT_DIR_ENTRIES {
+            return Err(fmt_err(format!(
+                "import folder has more than {MAX_IMPORT_DIR_ENTRIES} entries"
+            )));
+        }
         let path = entry?.path();
         let is_md = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
             .unwrap_or(false);
-        if is_md && path.is_file() {
-            files.push(path);
+        if !is_md {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(fmt_err(format!(
+                "refusing symlinked markdown file {}",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_IMPORT_MD_BYTES {
+            return Err(fmt_err(format!(
+                "markdown file {} exceeds {MAX_IMPORT_MD_BYTES} bytes",
+                path.display()
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_IMPORT_MD_TOTAL_BYTES {
+            return Err(fmt_err(format!(
+                "import markdown exceeds {MAX_IMPORT_MD_TOTAL_BYTES} bytes total"
+            )));
+        }
+        files.push(path);
+        if files.len() > MAX_IMPORT_FILES {
+            return Err(fmt_err(format!(
+                "more than {MAX_IMPORT_FILES} markdown files to import"
+            )));
         }
     }
     files.sort();
+    Ok(files)
+}
+
+fn read_import_markdown(path: &Path) -> Result<String> {
+    // Re-check at read time (the file may have been swapped for
+    // a symlink since collection), then bounded-read.
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(fmt_err(format!(
+            "refusing non-regular markdown file {}",
+            path.display()
+        )));
+    }
+    let bytes = read_file_capped(path, MAX_IMPORT_MD_BYTES, "markdown file")?;
+    String::from_utf8(bytes).map_err(|_| fmt_err("markdown file is not valid UTF-8"))
+}
+
+fn import_fallback_title(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled note")
+        .replace(['-', '_'], " ")
+}
+
+/// Import every `.md` / `.markdown` file directly inside `dir`
+/// (sorted by file name for determinism). Returns imported ids.
+/// Bounded and symlink-refusing: see [`collect_import_files`].
+pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Vec<Id>> {
+    let files = collect_import_files(dir)?;
+    // Read everything before inserting anything, so a read/cap
+    // error cannot leave a half-imported folder behind.
+    let mut parsed = Vec::with_capacity(files.len());
+    for path in &files {
+        let text = read_import_markdown(path)?;
+        parsed.push(parse_imported_markdown(&text, &import_fallback_title(path)));
+    }
     let mut ids = Vec::new();
-    for path in files {
-        let text = std::fs::read_to_string(&path)?;
-        let fallback = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled note")
-            .replace(['-', '_'], " ");
-        ids.push(import_into(
-            store,
-            parse_imported_markdown(&text, &fallback),
-            now,
-        ));
+    for imported in parsed {
+        ids.push(import_into(store, imported, now));
     }
     Ok(ids)
 }
@@ -1101,6 +1606,9 @@ pub struct ImportReport {
 /// an import folder must not pull bytes from outside it, and
 /// the size check runs on metadata before any bytes are read.
 pub(crate) fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Option<Vec<u8>> {
+    if size > MAX_IMPORT_ATTACHMENT_BYTES {
+        return None; // recorded size itself is over the import cap
+    }
     let mut cur = root.to_path_buf();
     let mut comps = rel.components().peekable();
     while let Some(comp) = comps.next() {
@@ -1117,7 +1625,10 @@ pub(crate) fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Opti
             return None;
         }
     }
-    std::fs::read(&cur).ok().filter(|b| b.len() as u64 == size)
+    let file = std::fs::File::open(&cur).ok()?;
+    let mut buf = Vec::new();
+    file.take(size + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 == size).then_some(buf)
 }
 
 /// Place `bytes` at `root/rel` without ever following a symlink
@@ -1125,7 +1636,6 @@ pub(crate) fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Opti
 /// kept only if byte-identical; a new file is created with
 /// `create_new` under real (non-symlink) parent directories.
 pub(crate) fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bool {
-    use std::io::Write;
     // The root itself is the caller's chosen store folder;
     // only components below it are symlink-checked.
     if std::fs::create_dir_all(root).is_err() {
@@ -1156,14 +1666,17 @@ pub(crate) fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bo
                 }
             }
             Err(_) => {
-                let Ok(mut f) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&cur)
-                else {
+                let Ok(mut f) = create_new_private(&cur) else {
                     return false;
                 };
-                return f.write_all(bytes).is_ok();
+                let ok = f.write_all(bytes).and_then(|()| f.sync_all()).is_ok();
+                drop(f);
+                if !ok {
+                    let _ = std::fs::remove_file(&cur);
+                } else {
+                    sync_parent_dir(&cur);
+                }
+                return ok;
             }
         }
     }
@@ -1182,33 +1695,30 @@ pub fn import_markdown_dir_with_attachments(
     dest_root: &Path,
     now: i64,
 ) -> Result<ImportReport> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        let is_md = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
-            .unwrap_or(false);
-        if is_md && path.is_file() {
-            files.push(path);
-        }
+    let files = collect_import_files(dir)?;
+    let mut parsed = Vec::with_capacity(files.len());
+    for path in &files {
+        let text = read_import_markdown(path)?;
+        parsed.push(parse_imported_markdown(&text, &import_fallback_title(path)));
     }
-    files.sort();
     let mut report = ImportReport::default();
     let mut done: HashSet<PathBuf> = HashSet::new();
-    for path in files {
-        let text = std::fs::read_to_string(&path)?;
-        let fallback = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled note")
-            .replace(['-', '_'], " ");
-        let imported = parse_imported_markdown(&text, &fallback);
+    let mut attachment_count = 0usize;
+    let mut attachment_total_bytes = 0u64;
+    for imported in parsed {
         let recorded = imported.attachments.clone();
         let id = import_into(store, imported, now);
         report.note_ids.push(id);
         for att in &recorded {
+            attachment_count += 1;
+            let over_budget = attachment_count > MAX_IMPORT_ATTACHMENTS_TOTAL
+                || att.size_bytes > MAX_IMPORT_ATTACHMENT_BYTES
+                || attachment_total_bytes.saturating_add(att.size_bytes)
+                    > MAX_IMPORT_ATTACHMENT_TOTAL_BYTES;
+            if over_budget {
+                report.attachments_missing.push(att.relative_path.clone());
+                continue;
+            }
             let Some(rel) = safe_attachment_rel(&att.relative_path) else {
                 report.attachments_missing.push(att.relative_path.clone());
                 continue;
@@ -1218,6 +1728,7 @@ pub fn import_markdown_dir_with_attachments(
                 report.attachments_missing.push(att.relative_path.clone());
                 continue;
             };
+            attachment_total_bytes = attachment_total_bytes.saturating_add(att.size_bytes);
             let hash = crate::attachments::sha256_hex(&bytes);
             let dest_ok = place_attachment_dest(dest_root, &rel, &bytes);
             if !dest_ok {
@@ -1649,7 +2160,9 @@ mod tests {
         );
         assert!(!root.join("evil.txt").exists());
         let note = store.note(report.note_ids[0]).unwrap();
-        assert_eq!(note.attachments.len(), 3);
+        // Hardening: the unsafe ../evil.txt record is reported
+        // missing above and is NOT registered in the store.
+        assert_eq!(note.attachments.len(), 2);
         let chart = &note.attachments[0];
         assert_eq!(chart.mime, "image/png");
         assert_eq!(
@@ -1700,6 +2213,201 @@ mod tests {
         assert!(!dest.join("attachments/leak.txt").exists());
         assert!(!root.join("victim.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_rejects_duplicates_and_unsafe_attachments() {
+        // Duplicate next-id and duplicate body are corruption.
+        let dup_next = format!("{HEADER}\nnext-id\t9\nnext-id\t10\n");
+        assert!(deserialize_store(&dup_next).is_err());
+        let dup_body = format!(
+            "{HEADER}\nnext-id\t9\nnote\t1\t-\t0\t0\t0\t1\t1\t\tT\nbody\t1\ta\nbody\t1\tb\n"
+        );
+        assert!(deserialize_store(&dup_body).is_err());
+        // Unsafe attachment records: traversal path, bad hash,
+        // bad mime, oversized recorded size, bad file name.
+        for att in [
+            "attachment\t1\t2\t3\ttext/plain\t-\tok.txt\t../escape.txt",
+            "attachment\t1\t2\t3\ttext/plain\t-\tok.txt\t/abs.txt",
+            "attachment\t1\t2\t3\ttext/plain\t-\tok.txt\tattachments\\..\\escape.txt",
+            "attachment\t1\t2\t3\ttext/plain\tnot-a-hash\tok.txt\tattachments/ok.txt",
+            "attachment\t1\t2\t3\tnot a mime\t-\tok.txt\tattachments/ok.txt",
+            "attachment\t1\t2\t99999999999\ttext/plain\t-\tok.txt\tattachments/ok.txt",
+            "attachment\t1\t2\t3\ttext/plain\t-\t../ok.txt\tattachments/ok.txt",
+        ] {
+            let text = format!(
+                "{HEADER}\nnext-id\t9\nnote\t1\t-\t0\t0\t0\t1\t1\t\tT\nbody\t1\tx\n{att}\n"
+            );
+            assert!(deserialize_store(&text).is_err(), "accepted {att}");
+        }
+        // A well-formed attachment still loads.
+        let ok = format!(
+            "{HEADER}\nnext-id\t9\nnote\t1\t-\t0\t0\t0\t1\t1\t\tT\nbody\t1\tx\nattachment\t1\t2\t3\ttext/plain\t{}\tok.txt\tattachments/ok.txt\n",
+            "a".repeat(64)
+        );
+        assert!(deserialize_store(&ok).is_ok());
+        // Oversized title field is refused.
+        let big_title = format!(
+            "{HEADER}\nnext-id\t9\nnote\t1\t-\t0\t0\t0\t1\t1\t\t{}\nbody\t1\tx\n",
+            "t".repeat(MAX_SHORT_FIELD_BYTES + 1)
+        );
+        assert!(deserialize_store(&big_title).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_store_ignores_planted_tmp_symlink_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-save-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        let path = root.join("store.txt");
+        // Old predictable temp name planted as a symlink, and the
+        // destination itself planted as a symlink: neither may
+        // be followed.
+        std::os::unix::fs::symlink(&victim, root.join("store.tmp")).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let store = demo_store(7);
+        save_store(&store, &path).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "rename replaced the planted link"
+        );
+        assert_eq!(load_store(&path).unwrap(), store);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_store_refuses_oversized_file() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-load-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.txt");
+        // Sparse file past the cap: refused from metadata, not read.
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(load_store(&path).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_symlinked_and_oversized_markdown() {
+        let root = std::env::temp_dir().join(format!("crabby-notes-imp-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("import");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(root.join("outside.md"), "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.md"), src.join("linked.md")).unwrap();
+        let mut store = Store::new();
+        assert!(import_markdown_dir(&mut store, &src, 100).is_err());
+        assert!(store.notes.is_empty(), "no partial import");
+        std::fs::remove_file(src.join("linked.md")).unwrap();
+        let f = std::fs::File::create(src.join("huge.md")).unwrap();
+        f.set_len(MAX_IMPORT_MD_BYTES + 1).unwrap();
+        drop(f);
+        assert!(import_markdown_dir(&mut store, &src, 100).is_err());
+        assert!(store.notes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_attachment_over_cap_is_missing_not_copied() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-imp-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("import");
+        let dest = root.join("store");
+        std::fs::create_dir_all(src.join("attachments")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(
+            src.join("n.md"),
+            format!(
+                "---\ntitle: \"N\"\nattachment: \"attachments/big.bin\" ({} bytes, application/octet-stream)\n---\n\nbody\n",
+                MAX_IMPORT_ATTACHMENT_BYTES + 1
+            ),
+        )
+        .unwrap();
+        let mut store = Store::new();
+        let report = import_markdown_dir_with_attachments(&mut store, &src, &dest, 100).unwrap();
+        assert!(report.attachments_copied.is_empty());
+        assert_eq!(report.attachments_missing.len(), 1);
+        assert!(!dest.join("attachments/big.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_never_follows_symlinks_or_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-exp-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store_root = root.join("store");
+        let out = root.join("export");
+        std::fs::create_dir_all(store_root.join("attachments")).unwrap();
+        std::fs::create_dir_all(out.join("attachments")).unwrap();
+        let mut store = Store::new();
+        let id = store.create_note("Hello", "body\n", None, 100);
+        store.add_attachment(id, "chart.png", 9, None, "attachments/chart.png", 100);
+        std::fs::write(store_root.join("attachments/chart.png"), b"png-bytes").unwrap();
+        // Planted symlinks: markdown destination and attachment
+        // destination both point at a victim file.
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        std::os::unix::fs::symlink(&victim, out.join("hello.md")).unwrap();
+        std::os::unix::fs::symlink(&victim, out.join("attachments/chart.png")).unwrap();
+        let report = export_all_markdown_with_attachments(&store, &out, Some(&store_root)).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        // Markdown landed at the suffixed name, private.
+        assert_eq!(report.notes, vec![out.join("hello-2.md")]);
+        let mode = std::fs::metadata(out.join("hello-2.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        // Attachment reported missing, symlink untouched.
+        assert!(report.attachments_copied.is_empty());
+        assert_eq!(report.attachments_missing.len(), 1);
+        assert!(std::fs::symlink_metadata(out.join("attachments/chart.png"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Symlinked source attachment is refused too.
+        std::fs::remove_file(store_root.join("attachments/chart.png")).unwrap();
+        std::os::unix::fs::symlink(&victim, store_root.join("attachments/chart.png")).unwrap();
+        let out2 = root.join("export2");
+        let report2 =
+            export_all_markdown_with_attachments(&store, &out2, Some(&store_root)).unwrap();
+        assert!(report2.attachments_copied.is_empty());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_long_title_truncates_and_store_reloads() {
+        let long = "t".repeat(MAX_SHORT_FIELD_BYTES + 500);
+        let imported = parse_imported_markdown(&format!("# {long}\n\nbody\n"), "fallback");
+        assert!(imported.title.len() <= MAX_SHORT_FIELD_BYTES);
+        let mut store = Store::new();
+        import_into(&mut store, imported, 100);
+        let text = serialize_store(&store);
+        assert!(
+            deserialize_store(&text).is_ok(),
+            "imported store must reload"
+        );
     }
 
     #[test]
