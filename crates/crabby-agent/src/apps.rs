@@ -1603,10 +1603,7 @@ impl OfficeApp {
         )
     }
 
-    fn run(
-        &mut self,
-        action: crabby_office::OfficeAction,
-    ) -> Result<CallOutcome, BusError> {
+    fn run(&mut self, action: crabby_office::OfficeAction) -> Result<CallOutcome, BusError> {
         let write = action.is_write();
         let mut models = crabby_office::OfficeModels {
             doc: &mut self.doc,
@@ -1665,10 +1662,7 @@ impl SemanticApp for OfficeApp {
                 "Replace all occurrences in the Writer document (in-process state, not undoable)",
                 true,
                 true,
-                schema(&[
-                    ("needle", "string", true),
-                    ("replacement", "string", true),
-                ]),
+                schema(&[("needle", "string", true), ("replacement", "string", true)]),
             ),
             desc(
                 "office",
