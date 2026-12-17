@@ -46,6 +46,19 @@ impl PaneFocus {
     }
 }
 
+/// Directional pane-focus movement (Alt+arrows). Movement only
+/// happens along the split axis: Left/Right in a side-by-side
+/// split, Up/Down in a stacked split. Moving past the edge, or
+/// perpendicular to the axis, is a no-op — it never wraps to the
+/// other pane the way a plain toggle would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// Divider thickness in logical pixels (generous drag target).
 pub const DIVIDER: f32 = 7.0;
 /// A pane never shrinks below this share of the split axis, so both
@@ -70,12 +83,56 @@ impl SplitLayout {
         }
     }
 
+    /// Sanitised ratio: a non-finite stored value (corrupt session
+    /// file, NaN resize delta) reads as an even split instead of
+    /// poisoning the geometry, and finite values clamp to range.
+    pub fn ratio(&self) -> f32 {
+        if self.ratio.is_finite() {
+            self.ratio.clamp(MIN_RATIO, MAX_RATIO)
+        } else {
+            0.5
+        }
+    }
+
+    /// Set the ratio, sanitising non-finite input to an even split.
+    pub fn set_ratio(&mut self, ratio: f32) {
+        self.ratio = if ratio.is_finite() {
+            ratio.clamp(MIN_RATIO, MAX_RATIO)
+        } else {
+            0.5
+        };
+    }
+
+    /// Move focus in `direction` along the split axis. Returns
+    /// true when focus changed; edge/perpendicular moves no-op.
+    pub fn focus_direction(&mut self, direction: PaneDirection) -> bool {
+        let target = match (self.orientation, direction) {
+            (SplitOrientation::SideBySide, PaneDirection::Left)
+            | (SplitOrientation::Stacked, PaneDirection::Up) => PaneFocus::Primary,
+            (SplitOrientation::SideBySide, PaneDirection::Right)
+            | (SplitOrientation::Stacked, PaneDirection::Down) => PaneFocus::Secondary,
+            _ => return false,
+        };
+        let changed = self.focus != target;
+        self.focus = target;
+        changed
+    }
+
+    /// Swap the two panes' positions: the divider mirrors and
+    /// focus follows the session that had it (so the focused
+    /// shell stays focused, now on the other side). The caller
+    /// swaps the session objects to match.
+    pub fn swap_sides(&mut self) {
+        self.ratio = 1.0 - self.ratio();
+        self.focus = self.focus.toggled();
+    }
+
     /// (primary rect, secondary rect, divider rect) inside `area`.
     pub fn rects(&self, area: Rect) -> (Rect, Rect, Rect) {
         match self.orientation {
             SplitOrientation::SideBySide => {
                 let avail = (area.width() - DIVIDER).max(0.0);
-                let pw = (avail * self.ratio).round();
+                let pw = (avail * self.ratio()).round();
                 let primary = Rect::new(area.x(), area.y(), pw, area.height());
                 let divider = Rect::new(area.x() + pw, area.y(), DIVIDER, area.height());
                 let secondary = Rect::new(
@@ -88,7 +145,7 @@ impl SplitLayout {
             }
             SplitOrientation::Stacked => {
                 let avail = (area.height() - DIVIDER).max(0.0);
-                let ph = (avail * self.ratio).round();
+                let ph = (avail * self.ratio()).round();
                 let primary = Rect::new(area.x(), area.y(), area.width(), ph);
                 let divider = Rect::new(area.x(), area.y() + ph, area.width(), DIVIDER);
                 let secondary = Rect::new(
@@ -142,12 +199,12 @@ impl SplitLayout {
                 (pt.y - area.y() - DIVIDER / 2.0) / (area.height() - DIVIDER)
             }
         };
-        self.ratio = frac.clamp(MIN_RATIO, MAX_RATIO);
+        self.set_ratio(frac);
     }
 
     /// Keyboard resize: move the divider by a fraction of the axis.
     pub fn resize_by(&mut self, delta: f32) {
-        self.ratio = (self.ratio + delta).clamp(MIN_RATIO, MAX_RATIO);
+        self.set_ratio(self.ratio() + delta);
     }
 
     pub fn reset_ratio(&mut self) {
@@ -199,6 +256,67 @@ mod tests {
         assert_eq!(l.ratio, MIN_RATIO);
         l.reset_ratio();
         assert_eq!(l.ratio, 0.5);
+    }
+
+    #[test]
+    fn directional_focus_moves_only_along_axis() {
+        let mut l = SplitLayout::new(SplitOrientation::SideBySide);
+        assert_eq!(l.focus, PaneFocus::Secondary);
+        // Right at the right edge and perpendicular moves no-op.
+        assert!(!l.focus_direction(PaneDirection::Right));
+        assert!(!l.focus_direction(PaneDirection::Up));
+        assert!(!l.focus_direction(PaneDirection::Down));
+        assert_eq!(l.focus, PaneFocus::Secondary);
+        assert!(l.focus_direction(PaneDirection::Left));
+        assert_eq!(l.focus, PaneFocus::Primary);
+        assert!(!l.focus_direction(PaneDirection::Left));
+        assert!(l.focus_direction(PaneDirection::Right));
+
+        let mut s = SplitLayout::new(SplitOrientation::Stacked);
+        assert!(!s.focus_direction(PaneDirection::Left));
+        assert!(s.focus_direction(PaneDirection::Up));
+        assert_eq!(s.focus, PaneFocus::Primary);
+        assert!(s.focus_direction(PaneDirection::Down));
+        assert_eq!(s.focus, PaneFocus::Secondary);
+    }
+
+    #[test]
+    fn swap_sides_mirrors_ratio_and_focus_follows_session() {
+        let mut l = SplitLayout::new(SplitOrientation::SideBySide);
+        l.set_ratio(0.3);
+        l.focus = PaneFocus::Primary;
+        l.swap_sides();
+        assert!((l.ratio() - 0.7).abs() < 1e-6);
+        assert_eq!(l.focus, PaneFocus::Secondary);
+        l.swap_sides();
+        assert!((l.ratio() - 0.3).abs() < 1e-6);
+        assert_eq!(l.focus, PaneFocus::Primary);
+    }
+
+    #[test]
+    fn non_finite_ratio_sanitises_instead_of_poisoning_geometry() {
+        let mut l = SplitLayout::new(SplitOrientation::SideBySide);
+        l.set_ratio(f32::NAN);
+        assert_eq!(l.ratio(), 0.5);
+        l.set_ratio(f32::INFINITY);
+        assert_eq!(l.ratio(), 0.5);
+        l.resize_by(f32::NAN);
+        assert_eq!(l.ratio(), 0.5);
+        // Even a directly-written corrupt field reads sanitised.
+        l.ratio = f32::NAN;
+        let (p, s, _) = l.rects(area());
+        assert!(p.width().is_finite() && s.width().is_finite());
+        assert!((p.width() - s.width()).abs() <= 1.0);
+        l.ratio = 5.0;
+        assert_eq!(l.ratio(), MAX_RATIO);
+    }
+
+    #[test]
+    fn tiny_area_rects_stay_finite_and_non_negative() {
+        let l = SplitLayout::new(SplitOrientation::Stacked);
+        let (p, s, _) = l.rects(Rect::new(0.0, 0.0, 10.0, 5.0));
+        assert!(p.height() >= 0.0 && s.height() >= 0.0);
+        assert!(p.width().is_finite() && s.width().is_finite());
     }
 
     #[test]
