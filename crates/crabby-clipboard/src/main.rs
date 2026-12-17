@@ -1633,7 +1633,8 @@ search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform before
 Apply; Insights shows kind breakdown, most-copied entries
 and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
-transform-preview|search|sensitive renders those states.
+transform-preview|search|sensitive|pinned|watch|revealed
+renders those states.
 ";
 
 fn main() {
@@ -1706,6 +1707,22 @@ fn main() {
                 }
                 app.revealed = None;
                 app.status = "Sensitive entry masked, never stored, transform refused.".into();
+            }
+            Ok("pinned") => {
+                app.filter = Filter::Pinned;
+                app.selected = app.visible().first().map(|e| e.id);
+                app.status = "Pinned entries are kept past retention pruning.".into();
+            }
+            Ok("watch") => {
+                app.watch = true;
+                app.status = "Watching: new copies are recorded while this window is open.".into();
+            }
+            Ok("revealed") => {
+                if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
+                    app.selected = Some(e.id);
+                    app.revealed = Some(e.id);
+                }
+                app.status = "Sensitive entry revealed. It stays masked in the list.".into();
             }
             _ => {}
         }
