@@ -1,10 +1,12 @@
 # Crabby Store / Updater
 
 Catalog + install/update state machine + Ed25519-signed update
-manifest for the Crabby suite, on the Crabby UI engine. No
-remote store service, no purchases, no telemetry, and no
-production signing key is pinned yet (see `src/lib.rs` header
-for the honest scope).
+manifest for the Crabby suite, on the Crabby UI engine. The
+local catalog lists all 19 core suite apps plus Shell and
+Widgets (scrollable Home grid, category filter, multi-token
+search). No remote store service, no purchases, no telemetry,
+and no production signing key is pinned yet (see `src/lib.rs`
+header for the honest scope).
 
 ## GUI wiring and persisted state
 
@@ -86,6 +88,12 @@ expected channel, no older than the last accepted manifest
 pinned key, installs are refused outright. Library facade
 only, not a network endpoint/MCP server, until a suite agent
 bus with caller authentication exists.
+
+The bus also exposes `store.revoked_installed` (installed
+builds the verified manifest yanks, with replacement when one
+exists). Manifest loading merges the remote catalog, channel
+acceptance matches the GUI (beta accepts stable), and installs
+re-check publisher expiry.
 
 Update channels and policy (`src/channels.rs`): stable/beta/
 nightly/custom channel acceptance (less-stable devices also accept

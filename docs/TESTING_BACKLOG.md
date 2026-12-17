@@ -127,6 +127,22 @@ app, the testing still owed before the app can be called done.
 - [ ] Install/update/rollback on real Windows (MSIX/Inno),
       macOS, Linux packages; SmartScreen/Gatekeeper behavior
 - [ ] Disk-space preflight and interrupted-install recovery
+      (crash between stage/install/state-save on real hardware;
+      atomic-write + directory-sync is VM-tested only)
+- [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
+      scrolling catalog, category filter, channel dialog and
+      rollback consent; AT-SPI tree is model-tested only
+- [ ] Suite-app i18n: Store strings are English-only like the
+      other suite apps (no suite i18n framework exists yet;
+      Explorer catalogs do not cover suite apps). Needs the
+      framework plus a native-speaker pass per language
+- [ ] Large-artifact behavior: 512 MiB download/stage/install,
+      delta creation index memory on real-size binaries, and
+      library audit over many large artifacts (UI-thread audit
+      may need a worker thread)
+- [ ] Concurrent-operation UX on a real network: cancel during
+      a buffered HTTPS download only takes effect at the next
+      progress callback (no streaming transport yet)
 
 ## Tejaswi lane
 
