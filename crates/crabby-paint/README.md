@@ -5,9 +5,13 @@ pencil, soft/hard brush, spray, eraser (transparency on upper
 layers), flood fill, gradient, line/rectangle/rounded/
 ellipse/triangle/star shapes, rectangular selection with
 copy/cut/paste/crop and content transforms (Select tool:
-flip H/V, rotate 90 CW/CCW, scale 50%/200% about the
-centre with premultiplied-alpha bilinear resampling,
-arrow-key nudge 1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
+flip H/V, rotate 90 CW/CCW, free-angle rotate in 15-degree
+steps, scale 50%/200% about the centre, eight-handle drag
+scaling — corners and edge midpoints, anchored opposite
+edge, Shift keeps aspect on corners, preview outline with
+a single commit on release, Esc cancels — all with
+premultiplied-alpha bilinear resampling, arrow-key nudge
+1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
 modes/merge, colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
@@ -29,6 +33,7 @@ cargo run -p crabby-paint -- --open photo.jpg
 cargo run -p crabby-paint -- --open art.crabbypaint
 cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 cargo run -p crabby-paint -- --view selection --render out.png
+cargo run -p crabby-paint -- --view rotate --render out.png
 ```
 
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
@@ -85,11 +90,24 @@ tool shortcuts.
   clamped again on re-edit). Text only partly inside the
   selection stays put rather than being split. The
   transformed bounding box replaces what was under it
-  (flips/rotations/moves are pixel-exact), and a
+  (flips/90-degree rotations/moves are pixel-exact), and a
   transform whose result would leave the canvas is
   refused outright, mutating nothing, rather than
-  clipped. There is no free-angle rotate, skew, or
-  drag-handle scaling yet.
+  clipped. Free-angle rotation (15-degree panel steps;
+  the model takes any angle, multiples of 90 canonicalise
+  to the exact paths) resamples bilinearly in
+  premultiplied alpha and composites over its bounding
+  box, so anti-aliased edges blend and uncovered corners
+  keep the pixels and mask that were there; enclosed text
+  orbits the centre with glyphs upright. Drag-handle
+  scaling previews the outline only (no live pixel
+  preview) and commits once on release; handles clamp
+  inside the canvas at a minimum 1x1 and never flip past
+  their anchor, edge handles ignore Shift, and text glyphs
+  distort under a non-uniform drag (em size follows the
+  vertical factor) until re-edit re-renders them. There is
+  no skew yet, and no angle entry field or
+  drag-to-rotate handle.
 - PNG/BMP export flattens layers (text included); use
   Save Project (`.crabbypaint`, uncompressed v2 with
   checksum; v1 files still open) to keep layers/masks/

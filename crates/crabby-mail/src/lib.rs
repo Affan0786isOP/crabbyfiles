@@ -43,11 +43,12 @@ pub use protocol::{
     send_message, send_message_auth, send_queued, send_queued_auth, sync_account,
     sync_account_auth, sync_with_client_auth, xtext_encode, AppendResult, AttachmentRefetch,
     AuthCredential, ChangedSinceVanished, ConditionalStoreResult, ConnectionState, DrainReport,
-    DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, IdleEvent, ImapClient, ImapSearch,
-    MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage, PendingMove,
-    QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder,
-    RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient, SmtpReceipt,
-    SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS, MAX_REFETCH_ATTACHMENT_BYTES,
+    DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, FolderStatus, IdleEvent, ImapClient,
+    ImapSearch, MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage,
+    PendingMove, QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef,
+    RemoteFolder, RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient,
+    SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
+    MAX_REFETCH_ATTACHMENT_BYTES,
 };
 
 pub mod keychain;
