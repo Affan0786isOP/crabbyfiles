@@ -26,6 +26,10 @@ pub mod layer_shell;
 // counters): pure model compiled everywhere, Win32/NT FFI only
 // under cfg(windows), honest refusal elsewhere.
 pub mod process_control;
+// Windows process sampler (NtQuerySystemInformation snapshot):
+// pure bounds-checked parser compiled/tested everywhere, FFI
+// only under cfg(windows), honest refusal elsewhere.
+pub mod process_sampler;
 pub mod shell;
 pub mod single_instance;
 pub mod wayland;
