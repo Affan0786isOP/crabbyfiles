@@ -688,6 +688,7 @@ impl App {
                 },
                 pinned_cities: self.pinned_cities.clone(),
                 stopwatch: Some(self.stopwatch.clone()),
+                prefs_present: true,
                 focus_finished_while_closed: None,
                 recovered_from_backup: false,
                 primary_error: None,
