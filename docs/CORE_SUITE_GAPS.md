@@ -987,6 +987,15 @@ nothing here claims real-Windows/Mac proof.
    Manager 30, Paint 30, Text Editor 28; gallery 1126 PNGs,
    index counts verified against disk, all PNGs referenced
    in the index; sha256 audit finds only the round-5
+6. Screenshot coverage: Notes 45 (incl. issue #11 display-
+   scale set: 100%/125%/150% x Light/Dark/Glass via
+   tools/render-scale-screenshots.sh, visually inspected;
+   fixed Notes markdown spacing/card/button clipping at
+   scale), Clock 27, Clipboard 24, Terminal 27, Task
+   Manager 21, Paint 21, Text Editor 19 after round 4 +
+   Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
+   counts verified against disk, all PNGs referenced in
+   the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows

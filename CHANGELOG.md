@@ -96,6 +96,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (Notes screenshot states, 2026-12-17)
+- **Notes**: `CRABBY_NOTES_RENDER_STATE=pinned|trash` QA states
+  (Pinned view; Trash view with permanent-delete confirmation
+  armed) and Light/Dark/Glass screenshots for those plus the
+  existing tag-entry state — Notes 36 to 45 shots, gallery
+  1090 to 1099. Screenshot states only; no behaviour change.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
