@@ -4,7 +4,7 @@
 //! with UID / SUMMARY / DESCRIPTION / LOCATION / STATUS / ATTENDEE,
 //! DTSTART / DTEND / DURATION (date, floating, UTC `Z`, and
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/
-//! BYMONTHDAY/BYMONTH/BYSETPOS — positions within each
+//! BYMONTHDAY/BYMONTH/BYYEARDAY/BYSETPOS — positions within each
 //! period's candidate set, e.g. last weekday of the month), EXDATE / RDATE (multi-value), and `VALARM`
 //! with ACTION + relative (`TRIGGER:-PT15M`, `RELATED=END`) or
 //! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER, plus
@@ -390,6 +390,17 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                     );
                 }
             }
+            "BYYEARDAY" => {
+                for item in v.split(',') {
+                    let day = item
+                        .trim()
+                        .parse::<i16>()
+                        .ok()
+                        .filter(|&d| (-366..=-1).contains(&d) || (1..=366).contains(&d))
+                        .ok_or_else(|| err(line, format!("bad BYYEARDAY entry {item:?}")))?;
+                    r.by_year_day.push(day);
+                }
+            }
             "BYSETPOS" => {
                 for item in v.split(',') {
                     let pos = item
@@ -401,16 +412,22 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                     r.by_set_pos.push(pos);
                 }
             }
-            // WKST/BYYEARDAY/etc: not in the supported subset.
+            // WKST/BYWEEKNO/BYHOUR/etc: not in the supported subset.
             // They are ignored rather than failing the whole import;
             // parse_ics reports them as warnings via this marker.
             other => {
                 return Err(err(
                     line,
-                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS)"),
+                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYSETPOS)"),
                 ));
             }
         }
+    }
+    // RFC 5545 §3.3.10: BYYEARDAY MUST NOT be specified when
+    // FREQ is not YEARLY. Reject rather than guessing an
+    // expansion the RFC does not define.
+    if !r.by_year_day.is_empty() && r.freq != Frequency::Yearly {
+        return Err(err(line, "BYYEARDAY is only valid with FREQ=YEARLY"));
     }
     // RFC 5545 §3.3.10: BYSETPOS MUST NOT be specified unless
     // another BYxxx rule part is present for it to select from.
@@ -418,10 +435,11 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
         && r.by_weekday.is_empty()
         && r.by_month_day.is_empty()
         && r.by_month.is_empty()
+        && r.by_year_day.is_empty()
     {
         return Err(err(
             line,
-            "BYSETPOS without another BYxxx rule part (BYDAY, BYMONTHDAY, or BYMONTH)",
+            "BYSETPOS without another BYxxx rule part (BYDAY, BYMONTHDAY, BYMONTH, or BYYEARDAY)",
         ));
     }
     Ok(r)
@@ -449,6 +467,10 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     if !rule.by_month_day.is_empty() {
         let v: Vec<String> = rule.by_month_day.iter().map(|d| d.to_string()).collect();
         parts.push(format!("BYMONTHDAY={}", v.join(",")));
+    }
+    if !rule.by_year_day.is_empty() {
+        let v: Vec<String> = rule.by_year_day.iter().map(|d| d.to_string()).collect();
+        parts.push(format!("BYYEARDAY={}", v.join(",")));
     }
     if !rule.by_set_pos.is_empty() {
         let v: Vec<String> = rule.by_set_pos.iter().map(|p| p.to_string()).collect();
@@ -1776,6 +1798,74 @@ END:VCALENDAR\r\n";
         let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
         assert!(imp.events[0].recurrence.is_none());
         assert!(imp.warnings.iter().any(|w| w.contains("BYSETPOS")));
+    }
+
+    #[test]
+    fn by_year_day_import_expand_and_round_trip() {
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:yearday\n\
+                   DTSTART:20270101T090000\nDTEND:20270101T100000\nSUMMARY:Markers\n\
+                   RRULE:FREQ=YEARLY;COUNT=4;BYYEARDAY=1,60,-1\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let rule = imp.events[0].recurrence.as_ref().unwrap();
+        assert_eq!(rule.by_year_day, vec![1, 60, -1]);
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2027, 1, 1)),
+                DateTime::midnight(d(2029, 1, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec![
+                "2027-01-01 09:00",
+                "2027-03-01 09:00",
+                "2027-12-31 09:00",
+                "2028-01-01 09:00"
+            ]
+        );
+        // Export writes BYYEARDAY back and re-import is identical.
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("BYYEARDAY=1,60,-1"), "{text}");
+        let imp2 = parse_ics(&text, "c", "X", "#000000").unwrap();
+        assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
+        // format/parse are inverses, including with BYSETPOS
+        // selecting from the year-day set.
+        let r = parse_rrule("FREQ=YEARLY;BYYEARDAY=1,100,200,300;BYSETPOS=2,-1", 1).unwrap();
+        assert_eq!(
+            format_rrule(&r),
+            "FREQ=YEARLY;BYYEARDAY=1,100,200,300;BYSETPOS=2,-1"
+        );
+        // Malformed year days are errors, never silently dropped.
+        for bad in [
+            "FREQ=YEARLY;BYYEARDAY=0",
+            "FREQ=YEARLY;BYYEARDAY=367",
+            "FREQ=YEARLY;BYYEARDAY=-367",
+            "FREQ=YEARLY;BYYEARDAY=last",
+            "FREQ=YEARLY;BYYEARDAY=",
+            "FREQ=YEARLY;BYYEARDAY=1,,2",
+        ] {
+            assert!(parse_rrule(bad, 7).is_err(), "{bad}");
+        }
+        // BYYEARDAY with a non-yearly FREQ is invalid per
+        // RFC 5545: the event imports with a warning and no
+        // recurrence, rather than a guessed expansion.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u10\nDTSTART:20261215T090000\n\
+                   SUMMARY:X\nRRULE:FREQ=MONTHLY;BYYEARDAY=100\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.events[0].recurrence.is_none());
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("BYYEARDAY")),
+            "{:?}",
+            imp.warnings
+        );
     }
 
     #[test]
