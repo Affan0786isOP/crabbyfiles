@@ -20,7 +20,10 @@ external dependencies, no telemetry):
   LARGE/SMALL; cycle detection (`#CYCLE!`), spreadsheet
   error codes (incl. `#REF!` literals after deletes), number
   formats (General/0.00/Percent/Currency/thousands),
-  insert/delete row and column with formula-ref shifting,
+  merged cells (model + own format + .ods span/covered-cell
+  round-trip; no merge/unmerge GUI yet, .xlsx export does not
+  emit merges yet), insert/delete row and column with
+  formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
   own format `CRABSHEET 1` (`.crabsheet`).
 - **Slides**: decks of slides (Title / Title+Content /
@@ -70,9 +73,10 @@ external dependencies, no telemetry):
   imports into the matching surface. Package caps (parts,
   part/total expanded size, XML depth/nodes, blocks/cells/
   slides/shapes) refuse hostile files with honest errors.
-- **OOXML writing (.docx / .xlsx)**: Export (File ribbon /
-  Ctrl+E) writes a real OPC package from the Writer / Sheets
-  models via `src/export.rs` and `crabby-core`'s `ZipWriter`:
+- **OOXML/ODF writing (.docx / .xlsx / .ods)**: Export (File
+  ribbon / Ctrl+E) writes a real OPC package from the Writer /
+  Sheets models via `src/export.rs` and `crabby-core`'s
+  `ZipWriter`:
   content types, relationships, core properties (title),
   `word/document.xml` + `styles.xml` + `numbering.xml`
   (paragraph styles, explicit run bold/italic/strike/
@@ -83,25 +87,43 @@ external dependencies, no telemetry):
   rules), shared strings, deduplicated fonts/fills/number
   formats, column widths, typed cells (number/text/boolean/
   error, apostrophe text preserved) and formulas with cached
-  values plus `fullCalcOnLoad`. Exported files round-trip
-  through the importer above in unit tests.
+  values plus `fullCalcOnLoad`. Sheets Export also writes the
+  workbook as `.ods`: stored-first `mimetype`,
+  `META-INF/manifest.xml`, `content.xml` (automatic cell/column
+  styles, data styles for 0.00/thousands/percent/currency,
+  typed cells incl. boolean/error, formulas converted to
+  OpenFormula `of:=SUM([.A1:.A3])` with `;` separators and
+  `AVG` -> `AVERAGE`, cached values, merged-cell spans with
+  covered cells, column widths in cm, repeated empty
+  rows/columns), `styles.xml`, `meta.xml` (title) and
+  `settings.xml` (active table). The `.ods` importer reads
+  spans back as merges, column widths, right alignment and
+  error cells. Exported files round-trip through the importer
+  above in unit tests, and the `.ods` package is also checked
+  by hand-rolled zip/XML validation in the tests.
 
 What does **not** exist — no compatibility is claimed:
 
-- **No `.pptx` or ODF writing, and no OOXML fidelity claim**:
-  import stays read-only (the imported file is never
-  overwritten); `.pptx` / `.odt` / `.ods` / `.odp` cannot be
-  written, and Slides Export is still an outline text file.
-  `.docx` / `.xlsx` export writes only what the Crabby models
-  hold — no images, headers/footers, footnotes, comments,
-  hyperlinks, merged cells, charts, conditional formatting,
-  defined names or themes — and formula text is written as
-  typed, so Crabby-only aliases (e.g. `AVG`) show `#NAME?` in
-  Excel; cells past the Excel grid are dropped and XML-1.0-
-  illegal characters stripped. The exported packages open and
-  recalculate in LibreOffice (headless conversion checked
-  2026-12-16) and round-trip through the Crabby importer in
-  unit tests, but have not been opened in real Word/Excel. Save (File ribbon / Ctrl+S)
+- **No `.pptx` or `.odt`/`.odp` writing, and no fidelity
+  claim**: import stays read-only (the imported file is never
+  overwritten); `.pptx` / `.odt` / `.odp` cannot be written,
+  and Slides Export is still an outline text file.
+  `.docx` / `.xlsx` / `.ods` export writes only what the
+  Crabby models hold — no images, headers/footers, footnotes,
+  comments, hyperlinks, charts, conditional formatting,
+  defined names or themes; merged cells are written to
+  `.ods` only — and XLSX formula text is written as typed, so
+  Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
+  (ODS formulas are converted to OpenFormula instead); cells
+  past the grid are dropped and XML-1.0-illegal characters
+  stripped. The OOXML packages open and recalculate in
+  LibreOffice (headless conversion checked 2026-12-16) and
+  round-trip through the Crabby importer in unit tests, but
+  have not been opened in real Word/Excel. `.ods` writing is
+  verified by importer round-trip, independent zip/XML checks
+  in unit tests, and LibreOffice headless conversion
+  (2026-12-16: demo workbook recalculated correctly, merged
+  title preserved on re-save). Save (File ribbon / Ctrl+S)
   writes the Crabby own format into the working directory
   (stem taken from the imported file name). Crabby own formats
   and `.md`/`.txt`/`.csv` open back in. There
@@ -116,14 +138,14 @@ What does **not** exist — no compatibility is claimed:
   password-encrypted documents are refused, not opened.
   Import fidelity is partial by design (see the warning list
   above): theme colours/fonts, exact layout/pagination,
-  per-run slide text styling (one style per shape), merged
-  cells (imported unmerged), grouped-shape transforms, and
+  per-run slide text styling (one style per shape),
+  grouped-shape transforms, and
   functions outside the Sheets evaluator (newer/external
   Excel functions and cross-sheet ODS formulas keep their
   cached values) are approximated or reported. Imported
   worksheets all appear on the bottom sheet tabs and are
   editable; Save writes the active sheet only (the status line
-  says so), Export writes all of them as `.xlsx`.
+  says so), Export writes all of them as `.xlsx` and `.ods`.
 - Writer editing is append-oriented in the window: typing goes
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
