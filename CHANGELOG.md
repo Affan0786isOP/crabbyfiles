@@ -24,6 +24,99 @@ version (currently 0.2.0, pre-release; packaging prep on
   passed, crabby-agent check passed, editor/progress
   Light/Dark/Glass trios added (gallery 1675 to 1687).
 
+
+### Remy whole-app integration landing (2026-12-17)
+- **Terminal** (PR #212): theme persisted in the session file
+  with a Settings theme control; Unix spawn rebuilt on
+  `execve` with an explicitly built child environment,
+  absolute-PATH-only program resolution, failed `chdir`
+  exits 126; bounded profile import and strict CLI state;
+  shell-integration scanner/dispatch caps aligned at 16 KiB.
+- **Calculator** (PR #218): complete en/es/fr/de i18n,
+  GUI session persistence (additive v1 `ui-*` records,
+  strict refusal), live-region a11y announcements, engine
+  depth (erf/erfc/sinc/lgamma, compensated statistics) and
+  new agent verbs (convert_typed, stats, graph_roots,
+  graph_integrate, date_diff, programmer).
+- **Paint** (PR #219): selection skew, canvas resize with
+  anchors, layer rename, settings v2 persistence, recent
+  files, unsaved-changes guard, bounded open and atomic
+  export with overwrite confirmation, undoable layer ops,
+  en/es/fr/de chrome i18n, new agent verbs (draw_rect, draw_line,
+  flood_fill, resize).
+- **Clock** (PR #220): 85-city world catalogue with search
+  aliases and paging, Israel/Chile/Cuba DST families, NOAA
+  sunrise/sunset solar module, en/es/de/fr/pt i18n,
+  repeating timers, store v5, stopwatch and further agent
+  verbs (search_world_cities, city_detail, extend_timer,
+  configure_focus, stopwatch family, next_timer).
+- **Text Editor** (PR #223): atomic GUI save/save-as with
+  overwrite confirmation, session 0600 wiring, regex
+  find/replace on the bounded Pike VM, word wrap, command
+  palette, grapheme movement, editing commands, indent
+  detection, and four new agent verbs (replace_all_regex,
+  sort_lines, trim_trailing_whitespace, document_stats).
+  Integration also wired the already-merged PDF
+  list_attachments/extract_attachment, Archive health,
+  Mail accounts/export/import/unsubscribe/invite/RSVP and
+  Media queue/next/previous verbs into the crabby-agent
+  adapter tables (registry build panicked without them);
+  registry catalog is 338 (319 + 4 editor + 2 PDF + 1
+  Archive + 1 Image Viewer read_color_profile + 8 Mail +
+  3 Media), verified by the bus registry test.
+- Gallery 1711 to 1752 PNGs (+41 from the five apps on
+  top of the Office/Mail/Media landings), index recounted
+  refs == disk, no missing/stale/duplicate refs. CI runs
+  once on this landing push; no real-Windows/Mac proof
+  yet.
+
+### Mail whole-app completion (chief, 2026-12-17)
+- **Multi-account**: account switcher (add/edit/switch),
+  persisted active account, per-account credential swap and
+  IDLE stop on switch.
+- **Interop**: .eml export, folder mbox export, .eml/mbox
+  import with Message-ID dedupe; List-Unsubscribe (mailto
+  draft, https shown never fetched); calendar invite card
+  with RSVP reply drafts (`METHOD:REPLY`).
+- **CONDSTORE depth**: per-message modseq persisted;
+  conditional `UNCHANGEDSINCE` flag push with conflict
+  adoption/reporting instead of silent overwrite; IDLE
+  auth-expiry now refreshes via a sync cycle and respawns.
+- **A11y/i18n/agent**: SuiteA11y registry over every
+  control (Tab/Enter, focus ring, announcements, clean
+  semantics publish); chrome catalog en/es/fr/de; agent
+  verbs for accounts, export/import, unsubscribe, invite
+  and RSVP drafts behind the existing permission model.
+- Screenshots: mail inbox/smart recaptured, accounts and
+  invite Light/Dark/Glass trios added (1675 to 1681).
+  Mock/local fixtures only; real-server, real-account,
+  screen-reader and native-speaker proof still owed
+  (docs/TESTING_BACKLOG.md).
+### Office whole-app run (chief, 2026-12-17)
+- **Office completed as one app run**: multi-tab Save now
+  writes the whole workbook (`.crabworkbook`, reopenable;
+  single-sheet keeps `.crabsheet`), Writer Replace-all GUI
+  (Ctrl+H), Slides presenter view (F5, notes hidden),
+  SuiteA11y keyboard focus/semantics/AT commands over every
+  control (Tab focus, Ctrl+Tab app cycle, high-contrast
+  palette), deny-by-default typed agent facade with audit log
+  (no file/network action), and an en/es/de/fr chrome i18n
+  catalog with English fallback. Honest limits in
+  `crates/crabby-office/GAPS.md`; owed real-hardware/screen-
+  reader checks in `docs/TESTING_BACKLOG.md`.
+### Image Viewer whole-app run (2026-12-17)
+- **Image Viewer**: QOI + TGA own decoders (QOI lossless export
+  joins PNG/JPEG/PPM/BMP; SVG/QOI/TGA join the gallery scan),
+  ICC colour management (PNG iCCP / JPEG APP2 / WebP ICCP /
+  TIFF 34675 extraction; matrix/TRC profiles convert to sRGB
+  for display, sRGB passthrough, LUT/non-RGB named and left
+  unconverted; QOI-linear converts), recent-photos persistence
+  with empty-state reopening (`--recent` CLI), and an agent
+  `read_color_profile` verb. Gallery +6
+  (`viewer-{color,recents}-{light,dark,glass}.png`, 1675 to
+  1681). Limits: no AVIF/HEIC decode, no LUT ICC conversion,
+  no real-Windows/Mac colour proof.
+
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator
   percentiles/trimmed mean/MAD/SEM/Spearman) and #113

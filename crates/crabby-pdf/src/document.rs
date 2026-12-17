@@ -244,6 +244,13 @@ impl Document {
         rendered
     }
 
+    /// Embedded-file attachments (catalog name tree), in
+    /// name-tree order. Entries whose stream did not decode
+    /// carry `error` and empty data.
+    pub fn embedded_files(&self) -> &[crate::scan::EmbeddedFile] {
+        &self.scan.embedded_files
+    }
+
     pub fn outline(&self) -> &[OutlineItem] {
         &self.scan.outline
     }
@@ -276,6 +283,30 @@ impl Document {
             .get(index)
             .map(|r| r.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// On-page search match rectangles (page points,
+    /// top-left origin) from the positioned runs. Matches
+    /// split across runs have no rectangle; see
+    /// [`crate::search::match_rects`].
+    pub fn search_match_rects(
+        &self,
+        query: &str,
+        options: crate::search::SearchOptions,
+    ) -> Vec<crate::search::MatchRect> {
+        let heights: Vec<f32> = (0..self.scan.page_runs.len())
+            .map(|i| self.page_size(i).map(|(_, h)| h).unwrap_or(0.0))
+            .collect();
+        // Pages without a known height get no rectangles
+        // rather than a guessed flip.
+        let runs: Vec<Vec<crate::extract::TextRun>> = self
+            .scan
+            .page_runs
+            .iter()
+            .zip(&heights)
+            .map(|(runs, h)| if *h > 0.0 { runs.clone() } else { Vec::new() })
+            .collect();
+        crate::search::match_rects(&runs, &heights, query, options)
     }
 
     /// Reading-order text for a page: positioned runs grouped
@@ -585,6 +616,31 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Filesystem-safe file name for saving an attachment:
+/// path separators, control chars and leading dots are
+/// stripped, so a hostile `/UF (../../etc/passwd)` can
+/// never escape the destination directory. Empty results
+/// become `attachment`.
+pub fn safe_attachment_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,6 +663,11 @@ mod tests {
         let thumb = doc.render_page_fit(1, 120, 160).unwrap();
         assert!(thumb.width <= 120 && thumb.height <= 160);
         assert!(doc.summary().contains("3 pages"));
+        // Search rectangles land on the sample's first page,
+        // inside the page box.
+        let rects = doc.search_match_rects("crabby", crate::search::SearchOptions::default());
+        assert!(!rects.is_empty(), "sample search rects");
+        assert!(rects.iter().all(|r| r.x >= 0.0 && r.y >= 0.0 && r.w > 0.0));
     }
 
     #[test]
@@ -1377,5 +1438,37 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2.0 KB");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn embedded_files_from_name_tree() {
+        let doc = Document::open_bytes(&crate::sample::attachments_sample_pdf()).unwrap();
+        let files = doc.embedded_files();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let notes = files.iter().find(|f| f.name == "notes.txt").unwrap();
+        assert_eq!(notes.description.as_deref(), Some("Release notes"));
+        assert_eq!(notes.mime.as_deref(), Some("text/plain"));
+        assert_eq!(notes.declared_size, Some(notes.data.len()));
+        assert!(String::from_utf8_lossy(&notes.data).contains("attachment notes"));
+        assert!(notes.error.is_none());
+        // Nested /Kids entry, raw (unfiltered) stream.
+        let csv = files.iter().find(|f| f.name == "data.csv").unwrap();
+        assert_eq!(csv.mime.as_deref(), Some("text/csv"));
+        assert_eq!(csv.data, b"item,count\ncrabs,3\n");
+        // Plain sample has none.
+        assert!(Document::sample().embedded_files().is_empty());
+    }
+
+    #[test]
+    fn safe_attachment_names_cannot_escape() {
+        assert_eq!(safe_attachment_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_attachment_name("..\\evil.txt"), "evil.txt");
+        assert_eq!(safe_attachment_name(".hidden"), "hidden");
+        assert_eq!(safe_attachment_name(""), "attachment");
+        assert_eq!(safe_attachment_name("a/b/c.txt"), "c.txt");
+        assert_eq!(
+            safe_attachment_name("report (final).pdf"),
+            "report (final).pdf"
+        );
     }
 }

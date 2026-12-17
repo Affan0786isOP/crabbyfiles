@@ -26,11 +26,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_mail::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::{Theme, ThemeKind};
+use ui::{LiveRegion, Role, Theme, ThemeKind};
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -279,16 +280,37 @@ struct App {
     next_poll_unix: Option<i64>,
     /// Persist mutations to the JSON store (off for --render).
     persist: bool,
+    /// UI locale (CRABBY_LOCALE / LC_ALL / LANG; English
+    /// fallback). Chrome strings come from the i18n catalog.
+    locale: Locale,
+    /// Shared accessibility wiring: focus order, semantics
+    /// tree, focus ring, high-contrast palette source.
+    a11y: SuiteA11y,
+    /// Account switcher panel open.
+    accounts_open: bool,
+    /// Setup dialog is adding a new account (vs editing the
+    /// current one).
+    setup_new_account: bool,
+    /// Import path typed in the smart panel.
+    import_path: String,
+    import_focused: bool,
+    /// Last status announced to assistive technology.
+    announced_status: String,
 }
 
 impl App {
     fn new(theme: Theme, store: MailStore, persist: bool) -> Self {
-        // Prefer a configured account over the demo mailbox so a
+        // The persisted active account wins; otherwise prefer
+        // a configured account over the demo mailbox so a
         // saved account is what opens on the next launch.
         let account_id = store
-            .accounts
-            .iter()
-            .find(|a| account_is_configured(Some(a)))
+            .active_account()
+            .or_else(|| {
+                store
+                    .accounts
+                    .iter()
+                    .find(|a| account_is_configured(Some(a)))
+            })
             .or_else(|| store.accounts.first())
             .map(|a| a.id.clone())
             .unwrap_or_default();
@@ -349,6 +371,25 @@ impl App {
             idle_label: String::new(),
             next_poll_unix: None,
             persist,
+            locale: if persist {
+                Locale::from_env()
+            } else {
+                // Screenshots stay deterministic English unless
+                // the render explicitly asks for a locale.
+                std::env::var("CRABBY_LOCALE")
+                    .map(|v| Locale::from_tag(&v))
+                    .unwrap_or(Locale::En)
+            },
+            a11y: if persist {
+                SuiteA11y::load()
+            } else {
+                SuiteA11y::default()
+            },
+            accounts_open: false,
+            setup_new_account: false,
+            import_path: String::new(),
+            import_focused: false,
+            announced_status: String::new(),
         }
     }
 
@@ -362,6 +403,8 @@ impl App {
     }
 
     fn open_setup(&mut self) {
+        self.accounts_open = false;
+        self.setup_new_account = false;
         let mut form = AccountSetupForm::from_account(self.account());
         if let Some(err) = &self.session.last_error {
             form.notice = err.clone();
@@ -393,18 +436,25 @@ impl App {
     /// not claim Connected.
     fn save_setup(&mut self, sync_after: bool) {
         let existing = self.account_id.clone();
-        let previous_email = self.account().map(|a| a.email.clone());
+        let is_new = self.setup_new_account;
+        let previous_email = if is_new {
+            None
+        } else {
+            self.account().map(|a| a.email.clone())
+        };
         let Some(state) = &mut self.setup else {
             return;
         };
         let remember_keychain = state.remember_keychain;
         match state.form.apply(
             &mut self.store,
-            Some(&existing),
-            self.vault.has_credential(),
+            if is_new { None } else { Some(&existing) },
+            !is_new && self.vault.has_credential(),
         ) {
             Ok((account_id, secret)) => {
                 self.account_id = account_id;
+                self.store.set_active_account(&self.account_id.clone());
+                self.setup_new_account = false;
                 if let Some(password) = secret {
                     // Straight into the session vault; the form
                     // copy was already cleared by apply().
@@ -612,6 +662,10 @@ impl App {
             while !stop_thread.load(Ordering::Relaxed) {
                 let attempt = (|| -> Result<IdleSessionOutcome, MailError> {
                     let mut client = ImapClient::connect(&config)?;
+                    // An expired OAuth token surfaces here as
+                    // AuthFailed; the main thread then runs a
+                    // sync cycle, which refreshes the token and
+                    // respawns this watcher with the new one.
                     auth.authenticate_imap(&mut client, &config.username)?;
                     let tx_round = tx.clone();
                     let outcome = run_idle_session(
@@ -637,6 +691,10 @@ impl App {
                         return;
                     }
                     Ok(IdleSessionOutcome::Stopped) => return,
+                    Err(MailError::AuthFailed(_)) => {
+                        let _ = tx.send("auth-expired");
+                        return;
+                    }
                     Ok(IdleSessionOutcome::Failed(_)) | Err(_) => {
                         let delay = match watch.on_failure("idle connection lost") {
                             IdleAction::Reconnect { delay_secs } => delay_secs,
@@ -723,7 +781,12 @@ impl App {
                 self.oauth_rx = None;
                 self.oauth_cancel = None;
                 let existing = self.account_id.clone();
-                let previous_email = self.account().map(|a| a.email.clone());
+                let is_new = self.setup_new_account;
+                let previous_email = if is_new {
+                    None
+                } else {
+                    self.account().map(|a| a.email.clone())
+                };
                 let remember_keychain = self
                     .setup
                     .as_ref()
@@ -731,13 +794,15 @@ impl App {
                     .unwrap_or(false);
                 match apply_oauth_account(
                     &mut self.store,
-                    Some(&existing),
+                    if is_new { None } else { Some(&existing) },
                     &provider,
                     &email,
                     &display_name,
                 ) {
                     Ok(account_id) => {
                         self.account_id = account_id;
+                        self.store.set_active_account(&self.account_id.clone());
+                        self.setup_new_account = false;
                         self.vault.set_oauth(provider, client_id, tokens, false);
                         // Only store the refresh token when the
                         // user opted in; this used to always
@@ -829,6 +894,16 @@ impl App {
                     "backoff" => {
                         self.idle_label = "IDLE reconnecting".into();
                     }
+                    "auth-expired" => {
+                        // Token expired mid-watch: a sync cycle
+                        // refreshes it (OAuth) and respawns the
+                        // watcher; password auth will surface
+                        // the real error in the cycle status.
+                        self.idle_label = "Sign-in expired - refreshing".into();
+                        if !self.is_syncing() {
+                            self.start_sync_inner(false);
+                        }
+                    }
                     _ => {
                         self.idle_label = "Watching for new mail (IDLE)".into();
                     }
@@ -856,6 +931,270 @@ impl App {
 
     fn account(&self) -> Option<&Account> {
         self.store.account(&self.account_id)
+    }
+
+    fn t(&self, key: &'static str) -> &'static str {
+        tr(self.locale, key)
+    }
+
+    /// Switch the shown account: stop the IDLE watcher, drop
+    /// the previous account's credential, load this account's
+    /// keychain credential when opted in, reset folder /
+    /// selection / filters, persist as the active account.
+    /// The previous account's mail, queue and pending changes
+    /// stay in the store untouched.
+    fn switch_account(&mut self, account_id: &str) {
+        self.accounts_open = false;
+        if self.is_syncing() {
+            // The sync worker holds a store clone + the old
+            // account's vault; switching now would be undone
+            // (or worse, mixed) when it lands.
+            self.status = "Sync in progress - switch accounts when it finishes".into();
+            return;
+        }
+        if account_id == self.account_id {
+            return;
+        }
+        if self.store.account(account_id).is_none() {
+            self.status = "That account no longer exists".into();
+            return;
+        }
+        if let Some(stop) = &self.idle_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.idle_stop = None;
+        self.idle_rx = None;
+        self.idle_label = String::new();
+        self.next_poll_unix = None;
+        self.account_id = account_id.to_string();
+        self.store.set_active_account(account_id);
+        self.vault = SessionVault::empty();
+        if self.persist {
+            if let Some(account) = self.account().cloned() {
+                if account_is_configured(Some(&account)) {
+                    let client_id = match &account.auth_method {
+                        AuthMethod::OAuth(provider_id) => oauth::provider_by_id(provider_id)
+                            .and_then(|p| oauth::client_id_from_env(&p)),
+                        AuthMethod::Password => None,
+                    };
+                    let _ = self.vault.load_from_keychain(
+                        &SystemSecretStore::new(),
+                        &account,
+                        client_id,
+                    );
+                }
+            }
+        }
+        self.folder_id = self
+            .store
+            .system_folder(&self.account_id, FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .unwrap_or_default();
+        self.smart_filter = None;
+        self.filter = Filter::All;
+        self.query.clear();
+        self.search_focused = false;
+        self.confirm_delete = None;
+        self.selected = self.visible_ids().first().cloned();
+        self.session = SyncSession::default();
+        self.refresh_session();
+        self.save();
+        let label = self
+            .account()
+            .map(|a| format!("{} <{}>", a.display_name, a.email))
+            .unwrap_or_default();
+        self.status = format!("Switched to {label} - {}", self.vault.kind().label());
+    }
+
+    /// Open setup for a brand-new account (the current account
+    /// and its mail stay put).
+    fn open_add_account(&mut self) {
+        self.accounts_open = false;
+        self.setup_new_account = true;
+        self.setup = Some(SetupState {
+            form: AccountSetupForm::default(),
+            field: 0,
+            remember_keychain: false,
+        });
+        self.search_focused = false;
+    }
+
+    fn export_selected_eml(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            self.status = "Select a message to export first".into();
+            return;
+        };
+        let stem: String = msg
+            .subject_display()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(48)
+            .collect();
+        let name = if stem.is_empty() {
+            "message.eml".to_string()
+        } else {
+            format!("{stem}.eml")
+        };
+        match Self::write_attachment_file(&name, message_to_eml(&msg).as_bytes()) {
+            Ok(path) => {
+                self.status = format!("Exported .eml to {}", path.display());
+            }
+            Err(e) => self.status = format!("Export failed: {e}"),
+        }
+    }
+
+    fn export_folder_mbox(&mut self) {
+        let folder_name = self
+            .store
+            .folder(&self.folder_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "folder".into());
+        let count = self.store.folder_messages(&self.folder_id).len();
+        let mbox = self.store.export_folder_mbox(&self.folder_id);
+        match Self::write_attachment_file(&format!("{folder_name}.mbox"), mbox.as_bytes()) {
+            Ok(path) => {
+                self.status = format!("Exported {count} message(s) as mbox to {}", path.display());
+            }
+            Err(e) => self.status = format!("Export failed: {e}"),
+        }
+    }
+
+    /// Import the .eml/mbox file named in the smart panel into
+    /// the current folder. Local file only; duplicates by
+    /// Message-ID are skipped and reported.
+    fn import_from_path(&mut self) {
+        if self.is_syncing() {
+            self.status = "Sync in progress - import when it finishes".into();
+            return;
+        }
+        let path = self.import_path.trim().to_string();
+        if path.is_empty() {
+            self.status = "Type a .eml or mbox file path to import".into();
+            return;
+        }
+        // Size-check before reading: reading first would
+        // allocate the whole hostile file before the cap in
+        // import_mail_text ever runs. The bounded take also
+        // covers a file that grows between stat and read.
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_IMPORT_BYTES as u64 => {
+                self.status = format!(
+                    "Import refused: file is {} bytes, limit is {MAX_IMPORT_BYTES}",
+                    meta.len()
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.status = format!("Import failed: cannot read {path}: {e}");
+                return;
+            }
+        }
+        let text = match std::fs::File::open(&path).and_then(|f| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            f.take(MAX_IMPORT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        }) {
+            Ok(bytes) if bytes.len() > MAX_IMPORT_BYTES => {
+                self.status = format!("Import refused: file is over {MAX_IMPORT_BYTES} bytes");
+                return;
+            }
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                self.status = format!("Import failed: cannot read {path}: {e}");
+                return;
+            }
+        };
+        let account_id = self.account_id.clone();
+        let folder_id = self.folder_id.clone();
+        match self
+            .store
+            .import_mail_text(&account_id, &folder_id, &text, now_unix())
+        {
+            Ok(report) => {
+                self.smart_open = false;
+                self.import_focused = false;
+                self.selected = self.visible_ids().first().cloned();
+                self.status = format!(
+                    "Imported {} message(s), {} duplicate(s) skipped, {} unparseable",
+                    report.imported, report.skipped_duplicates, report.skipped_unparseable
+                );
+                self.save();
+            }
+            Err(e) => self.status = format!("Import failed: {e}"),
+        }
+    }
+
+    /// Unsubscribe from the selected message's list. A mailto
+    /// target opens a prefilled compose draft (the user queues
+    /// it); an https link is shown, never fetched - no
+    /// tracking-pixel behaviour, one-click POST included.
+    fn unsubscribe_selected(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let actions = unsubscribe_actions(&msg);
+        for action in &actions {
+            if let UnsubscribeAction::Mailto { address, subject } = action {
+                let mut draft = ComposeDraft::new(
+                    &format!("unsubscribe-{}", now_unix()),
+                    &self.account_id,
+                    now_unix(),
+                );
+                draft.to = vec![address.clone()];
+                draft.subject = subject.clone();
+                draft.body = "Please unsubscribe this address from the list.\n".into();
+                self.open_compose(draft, 4);
+                self.status = "Unsubscribe draft ready - review it, then Queue to send".into();
+                return;
+            }
+        }
+        for action in &actions {
+            if let UnsubscribeAction::Https { url, one_click } = action {
+                self.status = if *one_click {
+                    format!(
+                        "One-click unsubscribe link (not fetched automatically): {url} - open it in the browser to confirm"
+                    )
+                } else {
+                    format!(
+                        "Unsubscribe link (not fetched automatically): {url} - open it in the browser to confirm"
+                    )
+                };
+                return;
+            }
+        }
+        self.status = "This message has no List-Unsubscribe header".into();
+    }
+
+    /// RSVP to the selected message's calendar invite: opens a
+    /// compose draft carrying the METHOD:REPLY calendar part.
+    fn rsvp_selected(&mut self, rsvp: Rsvp) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let Some(invite) = message_invite(&msg) else {
+            self.status = "This message has no calendar invite".into();
+            return;
+        };
+        let attendee = self.from_address();
+        let draft = rsvp_draft(
+            &invite,
+            &msg,
+            &attendee,
+            rsvp,
+            &format!("rsvp-{}", now_unix()),
+            now_unix(),
+        );
+        self.open_compose(draft, 4);
+        self.status = format!(
+            "RSVP draft ready ({}) - review it, then Queue to send",
+            rsvp.label()
+        );
     }
 
     /// Folders in display order: Inbox, custom, Sent, Drafts,
@@ -1717,6 +2056,114 @@ fn action_rects(l: &Layout) -> [Rect; 6] {
     out
 }
 
+/// Reading-pane secondary actions under the main action row:
+/// Export .eml always, Unsubscribe when the message carries a
+/// List-Unsubscribe header, Export folder (mbox) last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondaryAction {
+    ExportEml,
+    Unsubscribe,
+    ExportMbox,
+}
+
+fn secondary_rects(app: &App, l: &Layout) -> Vec<(SecondaryAction, Rect)> {
+    let mut out = Vec::new();
+    let mut x = l.reading.x() + 28.0;
+    let y = l.reading.y() + 210.0;
+    let mut push = |kind: SecondaryAction, w: f32, out: &mut Vec<(SecondaryAction, Rect)>| {
+        out.push((kind, Rect::new(x, y, w, 32.0)));
+        x += w + 8.0;
+    };
+    push(SecondaryAction::ExportEml, 118.0, &mut out);
+    if app
+        .selected_message()
+        .is_some_and(|m| !unsubscribe_actions(m).is_empty())
+    {
+        push(SecondaryAction::Unsubscribe, 132.0, &mut out);
+    }
+    push(SecondaryAction::ExportMbox, 168.0, &mut out);
+    out
+}
+
+/// Calendar invite card under the secondary row, when the
+/// selected message carries a text/calendar part. Returns
+/// (card, [accept, tentative, decline]).
+fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
+    let msg = app.selected_message()?;
+    message_invite(msg)?;
+    let card = Rect::new(
+        l.reading.x() + 28.0,
+        l.reading.y() + 252.0,
+        l.reading.width() - 56.0,
+        98.0,
+    );
+    let mut buttons = [Rect::new(0.0, 0.0, 0.0, 0.0); 3];
+    let mut x = card.x() + 16.0;
+    for (i, w) in [104.0, 118.0, 104.0].iter().enumerate() {
+        buttons[i] = Rect::new(x, card.bottom() - 42.0, *w, 32.0);
+        x += w + 8.0;
+    }
+    Some((card, buttons))
+}
+
+/// Top of the thread strip / body, below actions + secondary
+/// row + invite card when present.
+fn reading_body_top(app: &App, l: &Layout) -> f32 {
+    match invite_rects(app, l) {
+        Some((card, _)) => card.bottom() + 14.0,
+        None => l.reading.y() + 256.0,
+    }
+}
+
+/// Account switcher panel geometry: card, one row per
+/// account, then (add, edit, close) buttons.
+fn accounts_card(app: &App, w: f32, h: f32) -> Rect {
+    let rows = app.store.accounts.len().max(1) as f32;
+    let ch = (150.0 + rows * 62.0 + 64.0).min(h - 64.0);
+    Rect::new((w - 560.0) / 2.0, (h - ch) / 2.0, 560.0, ch)
+}
+
+fn account_row_rects(app: &App, card: Rect) -> Vec<(String, Rect)> {
+    app.store
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            (
+                a.id.clone(),
+                Rect::new(
+                    card.x() + 28.0,
+                    card.y() + 96.0 + i as f32 * 62.0,
+                    card.width() - 56.0,
+                    54.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 3] {
+    let y = card.y() + 96.0 + app.store.accounts.len().max(1) as f32 * 62.0 + 8.0;
+    let x = card.x() + 28.0;
+    [
+        Rect::new(x, y, 160.0, 38.0),
+        Rect::new(x + 172.0, y, 196.0, 38.0),
+        Rect::new(card.right() - 28.0 - 104.0, y, 104.0, 38.0),
+    ]
+}
+
+/// Smart-panel import/export geometry (left column, below the
+/// smart folders): (path field, import button, export button).
+fn smart_import_rects(card: Rect) -> (Rect, Rect, Rect) {
+    let x = card.x() + 28.0;
+    let y = card.y() + 126.0 + 3.0 * 62.0 + 30.0;
+    (
+        Rect::new(x, y, 330.0, 38.0),
+        Rect::new(x, y + 48.0, 160.0, 38.0),
+        Rect::new(x + 170.0, y + 48.0, 160.0, 38.0),
+    )
+}
+
 fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
     let top = l.sidebar.y() + 122.0 + folder_rows(app, l).len() as f32 * 40.0 + 16.0;
     let card = Rect::new(
@@ -2190,6 +2637,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.smart_open {
         draw_smart_panel(app, text, &mut p, w, h);
     }
+    if app.accounts_open {
+        draw_accounts_panel(app, text, &mut p, w, h);
+    }
+    // Keyboard focus ring from the shared a11y wiring (only
+    // visible for keyboard modality / always-visible setting).
+    app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
 }
 
 fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -2215,7 +2668,7 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         pill(
             text,
             p,
-            "Demo data - local only",
+            app.t("demo_data"),
             x,
             30.0,
             BRAND.with_alpha(235),
@@ -2252,7 +2705,7 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if app.query.is_empty() {
         text.draw(
             p,
-            "Search mail",
+            app.t("search_mail"),
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -2279,13 +2732,13 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     // Account setup + manual sync (IMAP + Outbox drain).
     for (r, label) in [
-        (l.account_btn, "Account"),
+        (l.account_btn, app.t("accounts")),
         (
             l.sync_btn,
             if app.is_syncing() {
-                "Syncing..."
+                app.t("syncing")
             } else {
-                "Sync now"
+                app.t("sync_now")
             },
         ),
     ] {
@@ -2305,7 +2758,7 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     icon_pencil(p, nm.x() + 24.0, nm.center().y, Color::WHITE);
     text.draw(
         p,
-        "New mail",
+        app.t("new_mail"),
         nm.x() + 42.0,
         nm.center().y + 5.0,
         14.0,
@@ -2317,9 +2770,9 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.rounded_rect(seg, 10.0, Color::WHITE.with_alpha(24));
     p.border(seg, 10.0, 1.0, Color::WHITE.with_alpha(48));
     for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
+        (app.t("light"), ThemeKind::Light),
+        (app.t("dark"), ThemeKind::Dark),
+        (app.t("glass"), ThemeKind::Glass),
     ]
     .iter()
     .enumerate()
@@ -2403,7 +2856,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     text.draw(
         p,
-        "FOLDERS",
+        app.t("folders"),
         l.sidebar.x() + 24.0,
         l.sidebar.y() + 118.0,
         11.0,
@@ -2427,10 +2880,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let icon_col = if selected { Color::WHITE } else { NAVY_MUTED };
         folder_icon(p, folder.kind, r.x() + 24.0, r.center().y, icon_col);
         let label_col = if selected { Color::WHITE } else { NAVY_TEXT };
+        let folder_name = folder_label(app.locale, folder.kind, &folder.name);
         if selected {
             text.draw_bold(
                 p,
-                &folder.name,
+                &folder_name,
                 r.x() + 46.0,
                 r.center().y + 5.0,
                 14.0,
@@ -2439,7 +2893,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             text.draw(
                 p,
-                &folder.name,
+                &folder_name,
                 r.x() + 46.0,
                 r.center().y + 5.0,
                 14.0,
@@ -2498,7 +2952,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.border(rules_card, 12.0, 1.0, Color::WHITE.with_alpha(28));
         text.draw(
             p,
-            "RULES - CLICK TO TOGGLE",
+            app.t("rules_toggle"),
             rules_card.x() + 14.0,
             rules_card.y() + 22.0,
             11.0,
@@ -2545,7 +2999,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw_bold(
         p,
-        "Smart folders & snooze",
+        app.t("smart_folders"),
         smart_btn.x() + 34.0,
         smart_btn.center().y + 5.0,
         13.0,
@@ -2614,7 +3068,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
         None => app
             .store
             .folder(&app.folder_id)
-            .map(|f| f.name.clone())
+            .map(|f| folder_label(app.locale, f.kind, &f.name))
             .unwrap_or_default(),
     };
     let visible = app.visible_ids();
@@ -2666,10 +3120,10 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
     // Filter chips.
     for (filter, r) in chip_rects(l) {
         let (label, count) = match filter {
-            Filter::All => ("All", total),
-            Filter::Unread => ("Unread", unread),
+            Filter::All => (app.t("all"), total),
+            Filter::Unread => (app.t("unread"), unread),
             Filter::Flagged => (
-                "Flagged",
+                app.t("flagged"),
                 visible
                     .iter()
                     .filter(|id| {
@@ -2842,14 +3296,7 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         let cx = l.reading.center().x;
         let cy = l.reading.y() + 240.0;
         crab_mark(p, cx, cy, 22.0);
-        text.draw_center(
-            p,
-            "Select a message to read it",
-            cx,
-            cy + 58.0,
-            16.0,
-            t.text,
-        );
+        text.draw_center(p, app.t("select_message"), cx, cy + 58.0, 16.0, t.text);
         text.draw_center(
             p,
             "Configure an account via Account, or keep using local demo data.",
@@ -2943,25 +3390,29 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
     let in_drafts = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Drafts);
     let in_archive = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Archive);
     let labels = [
-        "Reply",
-        "Forward",
-        "Flag",
-        if in_archive { "To Inbox" } else { "Archive" },
+        app.t("reply"),
+        app.t("forward"),
+        app.t("flag"),
+        if in_archive {
+            app.t("to_inbox")
+        } else {
+            app.t("archive")
+        },
         if in_trash {
             if app.confirm_delete.as_deref() == Some(msg.id.as_str()) {
-                "Confirm?"
+                app.t("confirm")
             } else {
-                "Delete"
+                app.t("delete")
             }
         } else {
-            "Trash"
+            app.t("trash")
         },
         if in_drafts {
-            "Edit draft"
+            app.t("edit_draft")
         } else if msg.flags.read {
-            "Mark unread"
+            app.t("mark_unread")
         } else {
-            "Mark read"
+            app.t("mark_read")
         },
     ];
     for (i, r) in actions.iter().enumerate() {
@@ -2993,14 +3444,86 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         text.draw(p, labels[i], r.x() + 36.0, r.center().y + 5.0, 13.5, col);
     }
 
+    // Secondary actions: export / unsubscribe / mbox.
+    for (kind, r) in secondary_rects(app, l) {
+        let label = match kind {
+            SecondaryAction::ExportEml => app.t("export_eml"),
+            SecondaryAction::Unsubscribe => app.t("unsubscribe"),
+            SecondaryAction::ExportMbox => app.t("export_mbox"),
+        };
+        let fill = if r.contains(app.hover) {
+            t.control_hover
+        } else {
+            t.control
+        };
+        p.rounded_rect(r, 9.0, fill);
+        p.border(r, 9.0, 1.0, t.border);
+        text.draw_center(p, label, r.center().x, r.center().y + 4.5, 12.5, t.text);
+    }
+
+    // Calendar invite card with RSVP actions.
+    if let (Some(invite), Some((card, buttons))) = (message_invite(&msg), invite_rects(app, l)) {
+        p.rounded_rect(card, 11.0, t.control);
+        p.border(card, 11.0, 1.0, BRAND);
+        p.circle(Point::new(card.x() + 20.0, card.y() + 20.0), 5.0, BRAND);
+        let title = if invite.is_cancel() {
+            format!(
+                "{} (cancelled): {}",
+                app.t("calendar_invite"),
+                invite.summary
+            )
+        } else {
+            format!("{}: {}", app.t("calendar_invite"), invite.summary)
+        };
+        text.draw_bold(
+            p,
+            &text.fit(&title, 13.5, card.width() - 48.0),
+            card.x() + 34.0,
+            card.y() + 25.0,
+            13.5,
+            t.text,
+        );
+        let detail = format!(
+            "{} - {}{}",
+            invite.start_label(),
+            invite.organizer,
+            if invite.location.is_empty() {
+                String::new()
+            } else {
+                format!(" - {}", invite.location)
+            }
+        );
+        text.draw(
+            p,
+            &text.fit(&detail, 12.0, card.width() - 32.0),
+            card.x() + 16.0,
+            card.y() + 42.0,
+            12.0,
+            t.text_muted,
+        );
+        if invite.is_request() {
+            for (r, key) in buttons.iter().zip(["accept", "tentative", "decline"]) {
+                button(
+                    text,
+                    p,
+                    *r,
+                    app.t(key),
+                    suite::Btn::Normal,
+                    app.hover,
+                    app.theme.kind,
+                );
+            }
+        }
+    }
+
     // Thread strip.
     let threads = app.store.threads_in_folder(&app.folder_id);
     let thread = threads
         .iter()
         .find(|th| th.message_ids.contains(&msg.id) && th.count() > 1);
-    let mut body_top = l.reading.y() + 222.0;
+    let mut body_top = reading_body_top(app, l) + 6.0;
     if let Some(thread) = thread {
-        let strip = Rect::new(x, l.reading.y() + 216.0, content_w, 34.0);
+        let strip = Rect::new(x, reading_body_top(app, l), content_w, 34.0);
         p.rounded_rect(strip, 9.0, t.control);
         p.border(strip, 9.0, 1.0, t.border);
         // Stacked-lines thread glyph.
@@ -3168,9 +3691,17 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .sum();
     let right = format!(
         "{} messages - {} unread - {} drafts",
-        app.store.messages.len(),
+        app.store
+            .messages
+            .iter()
+            .filter(|m| m.account_id == app.account_id)
+            .count(),
         unread,
-        app.store.drafts.len()
+        app.store
+            .drafts
+            .iter()
+            .filter(|d| d.account_id == app.account_id)
+            .count()
     );
     text.draw_right(
         p,
@@ -3214,7 +3745,10 @@ fn draw_undo_banner(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.0,
         NAVY_MUTED,
     );
-    for (r, label, accent) in [(undo, "Undo", false), (send, "Send now", true)] {
+    for (r, label, accent) in [
+        (undo, app.t("undo"), false),
+        (send, app.t("send_now"), true),
+    ] {
         p.rounded_rect(
             r,
             9.0,
@@ -3417,7 +3951,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[0],
-        "Discard",
+        app.t("discard"),
         suite::Btn::Danger,
         app.hover,
         app.theme.kind,
@@ -3426,7 +3960,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[1],
-        "Save draft",
+        app.t("save_draft"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -3435,7 +3969,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[2],
-        "Queue to Outbox",
+        app.t("queue_send"),
         suite::Btn::Accent,
         app.hover,
         app.theme.kind,
@@ -3444,7 +3978,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[3],
-        "Attach",
+        app.t("attach"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -3569,7 +4103,7 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     crab_mark(p, card.x() + 40.0, card.y() + 38.0, 14.0);
     text.draw_bold(
         p,
-        "Smart folders & snooze",
+        app.t("smart_folders"),
         card.x() + 70.0,
         card.y() + 36.0,
         20.0,
@@ -3652,49 +4186,65 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             NAVY_TEXT,
         );
     }
+    // Import / export (local files only).
+    let (import_field, import_btn, export_btn) = smart_import_rects(card);
     text.draw(
         p,
-        "Saved searches are plain queries -",
+        "IMPORT / EXPORT - LOCAL FILES",
         lx,
-        card.y() + 126.0 + 3.0 * 62.0 + 18.0,
-        12.5,
-        t.text_muted,
+        import_field.y() - 12.0,
+        11.0,
+        BRAND,
     );
-    text.draw(
-        p,
-        "no hidden ranking, no server round-trip.",
-        lx,
-        card.y() + 126.0 + 3.0 * 62.0 + 38.0,
-        12.5,
-        t.text_muted,
+    p.rounded_rect(import_field, 10.0, t.dialog_card());
+    p.border(
+        import_field,
+        10.0,
+        if app.import_focused { 1.6 } else { 1.0 },
+        if app.import_focused { BRAND } else { t.border },
     );
-    let rules_y = card.y() + 126.0 + 3.0 * 62.0 + 64.0;
-    text.draw(p, "RULES", lx, rules_y, 11.0, BRAND);
-    for (i, rule) in app.store.rules.iter().take(3).enumerate() {
-        let y = rules_y + 24.0 + i as f32 * 24.0;
-        p.circle(
-            Point::new(lx + 5.0, y - 4.0),
-            3.5,
-            if rule.enabled {
-                Color::rgb(0x22, 0xc5, 0x5e)
-            } else {
-                t.text_faint
-            },
-        );
+    if app.import_path.is_empty() {
         text.draw(
             p,
-            &text.fit(&rule.name, 13.0, 300.0),
-            lx + 18.0,
-            y,
-            13.0,
+            "Path to .eml or mbox file",
+            import_field.x() + 14.0,
+            import_field.center().y + 4.5,
+            12.5,
+            t.text_muted,
+        );
+    } else {
+        text.draw(
+            p,
+            &text.fit(&app.import_path, 12.5, import_field.width() - 28.0),
+            import_field.x() + 14.0,
+            import_field.center().y + 4.5,
+            12.5,
             t.text,
         );
     }
+    button(
+        text,
+        p,
+        import_btn,
+        app.t("import_mail"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        export_btn,
+        app.t("export_mbox"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
     text.draw(
         p,
-        "Toggle rules in the sidebar; new mail is filtered on import.",
+        "Duplicates by Message-ID are skipped.",
         lx,
-        rules_y + 24.0 + 3.0 * 24.0 + 6.0,
+        export_btn.bottom() + 22.0,
         12.0,
         t.text_muted,
     );
@@ -3794,6 +4344,131 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         wake,
         &format!("Wake snoozed ({})", app.store.snoozed.len()),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+}
+
+fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = accounts_card(app, w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    p.push_clip(Rect::new(card.x(), card.y(), card.width(), 78.0));
+    p.rounded_rect(
+        Rect::new(card.x(), card.y(), card.width(), 96.0),
+        16.0,
+        NAVY,
+    );
+    p.pop_clip();
+    p.fill_rect(
+        Rect::new(card.x(), card.y() + 78.0, card.width(), 3.0),
+        BRAND,
+    );
+    crab_mark(p, card.x() + 40.0, card.y() + 38.0, 14.0);
+    text.draw_bold(
+        p,
+        app.t("accounts"),
+        card.x() + 70.0,
+        card.y() + 36.0,
+        20.0,
+        NAVY_TEXT,
+    );
+    text.draw(
+        p,
+        "Switch accounts - each keeps its own mail, queue and credential",
+        card.x() + 70.0,
+        card.y() + 58.0,
+        12.5,
+        NAVY_MUTED,
+    );
+    for (account_id, row) in account_row_rects(app, card) {
+        let Some(acc) = app.store.account(&account_id) else {
+            continue;
+        };
+        let current = account_id == app.account_id;
+        p.rounded_rect(
+            row,
+            11.0,
+            if row.contains(app.hover) || current {
+                t.control_hover
+            } else {
+                t.dialog_card()
+            },
+        );
+        p.border(
+            row,
+            11.0,
+            if current { 1.6 } else { 1.0 },
+            if current { BRAND } else { t.border },
+        );
+        let addr = Address::new(Some(&acc.display_name), &acc.email);
+        avatar(text, p, &addr, row.x() + 30.0, row.center().y, 17.0);
+        text.draw_bold(
+            p,
+            &text.fit(&acc.display_name, 14.5, row.width() - 190.0),
+            row.x() + 58.0,
+            row.center().y - 2.0,
+            14.5,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(&acc.email, 12.5, row.width() - 190.0),
+            row.x() + 58.0,
+            row.center().y + 17.0,
+            12.5,
+            t.text_muted,
+        );
+        let badge = if current {
+            app.t("current").to_string()
+        } else if account_is_configured(Some(acc)) {
+            acc.auth_method.label()
+        } else {
+            acc.sync_state.label().to_string()
+        };
+        text.draw_right(
+            p,
+            &badge,
+            row.right() - 16.0,
+            row.center().y + 4.5,
+            12.0,
+            t.text_muted,
+        );
+    }
+    let [add, edit, close] = accounts_footer_rects(app, card);
+    button(
+        text,
+        p,
+        add,
+        app.t("add_account"),
+        suite::Btn::Accent,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        edit,
+        app.t("edit_account"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        close,
+        app.t("close"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -4015,6 +4690,428 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 }
 
 // ---------- input ----------
+/// Accessible hit registry mirroring every clickable control
+/// in the current state, in Tab order. This is the single
+/// source SuiteA11y turns into focus entries + a semantics
+/// tree, so keyboard and assistive technology reach exactly
+/// what the pointer reaches. Ids encode the click target;
+/// activation clicks the rect centre, reusing `click`.
+fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
+    let mut hits = Hits::default();
+    let l = layout(w, h);
+    let btn = |hits: &mut Hits, r: Rect, id: String, label: String| {
+        hits.push_semantic(r, id, HitMeta::button(label));
+    };
+    if app.setup.is_some() {
+        let card = setup_card(w, h);
+        let (fields, tls_btns, buttons, auth_btns) = setup_rects(card);
+        let labels = [
+            "Display name",
+            "Email address",
+            "IMAP server",
+            "IMAP port",
+            "IMAP username",
+            "SMTP server",
+            "SMTP port",
+            "SMTP username",
+            "Password",
+        ];
+        for (i, r) in fields.iter().enumerate() {
+            hits.push_semantic(
+                *r,
+                format!("setup-field-{i}"),
+                HitMeta::button(labels[i]).role(Role::TextField),
+            );
+        }
+        btn(
+            &mut hits,
+            tls_btns[0],
+            "setup-imap-tls".into(),
+            "IMAP TLS mode".into(),
+        );
+        btn(
+            &mut hits,
+            tls_btns[1],
+            "setup-smtp-tls".into(),
+            "SMTP TLS mode".into(),
+        );
+        btn(
+            &mut hits,
+            auth_btns[0],
+            "setup-oauth".into(),
+            "Sign in with OAuth".into(),
+        );
+        btn(
+            &mut hits,
+            auth_btns[1],
+            "setup-remember".into(),
+            "Remember in OS keychain".into(),
+        );
+        for (i, label) in ["Cancel", "Save", "Save and sync"].iter().enumerate() {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("setup-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
+    if app.accounts_open {
+        let card = accounts_card(app, w, h);
+        for (account_id, r) in account_row_rects(app, card) {
+            let label = app
+                .store
+                .account(&account_id)
+                .map(|a| {
+                    format!(
+                        "{} <{}>{}",
+                        a.display_name,
+                        a.email,
+                        if account_id == app.account_id {
+                            " (current)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+                .unwrap_or_default();
+            hits.push_semantic(
+                r,
+                format!("account-{account_id}"),
+                HitMeta::button(label)
+                    .role(Role::ListItem)
+                    .selected(account_id == app.account_id)
+                    .group("accounts"),
+            );
+        }
+        let [add, edit, close] = accounts_footer_rects(app, card);
+        btn(
+            &mut hits,
+            add,
+            "accounts-add".into(),
+            app.t("add_account").into(),
+        );
+        btn(
+            &mut hits,
+            edit,
+            "accounts-edit".into(),
+            app.t("edit_account").into(),
+        );
+        btn(
+            &mut hits,
+            close,
+            "accounts-close".into(),
+            app.t("close").into(),
+        );
+        return hits;
+    }
+    if app.smart_open {
+        let card = smart_card(w, h);
+        for (search, r) in SavedSearch::builtins()
+            .into_iter()
+            .zip(smart_folder_rects(card))
+        {
+            btn(
+                &mut hits,
+                r,
+                format!("smart-{}", search.name),
+                format!("Smart folder {}", search.name),
+            );
+        }
+        for (preset, r) in SnoozePreset::all().iter().zip(snooze_rects(card)) {
+            btn(
+                &mut hits,
+                r,
+                format!("snooze-{}", preset.label()),
+                format!("Snooze {}", preset.label()),
+            );
+        }
+        for (tpl, r) in ReplyTemplate::builtins().iter().zip(template_rects(card)) {
+            btn(
+                &mut hits,
+                r,
+                format!("template-{}", tpl.name),
+                format!("Reply template {}", tpl.name),
+            );
+        }
+        let (import_field, import_btn, export_btn) = smart_import_rects(card);
+        hits.push_semantic(
+            import_field,
+            "import-path",
+            HitMeta::button("Import file path").role(Role::TextField),
+        );
+        btn(
+            &mut hits,
+            import_btn,
+            "import-run".into(),
+            app.t("import_mail").into(),
+        );
+        btn(
+            &mut hits,
+            export_btn,
+            "export-mbox".into(),
+            app.t("export_mbox").into(),
+        );
+        let (run_rules, wake) = smart_footer_rects(card);
+        btn(
+            &mut hits,
+            run_rules,
+            "run-rules".into(),
+            "Run rules on Inbox now".into(),
+        );
+        btn(
+            &mut hits,
+            wake,
+            "wake-snoozed".into(),
+            "Wake snoozed".into(),
+        );
+        return hits;
+    }
+    if app.compose.is_some() {
+        let card = compose_card(w, h);
+        let count = app
+            .compose
+            .as_ref()
+            .map(|c| c.draft.attachments.len())
+            .unwrap_or(0);
+        let (fields, buttons) = compose_rects(card, count);
+        for (i, label) in ["To", "Cc", "Bcc", "Subject", "Body", "Attach file path"]
+            .iter()
+            .enumerate()
+        {
+            hits.push_semantic(
+                fields[i],
+                format!("compose-field-{i}"),
+                HitMeta::button(*label).role(Role::TextField),
+            );
+        }
+        for (i, r) in compose_chip_rects(card, count).iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("compose-chip-{i}"),
+                "Remove attachment".into(),
+            );
+        }
+        for (i, key) in ["discard", "save_draft", "queue_send", "attach"]
+            .iter()
+            .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("compose-btn-{i}"),
+                app.t(key).into(),
+            );
+        }
+        return hits;
+    }
+    // Main three-pane state.
+    hits.push_semantic(
+        l.search,
+        "search",
+        HitMeta::button(app.t("search_mail")).role(Role::TextField),
+    );
+    btn(
+        &mut hits,
+        l.account_btn,
+        "accounts".into(),
+        app.t("accounts").into(),
+    );
+    btn(
+        &mut hits,
+        l.sync_btn,
+        "sync".into(),
+        app.t("sync_now").into(),
+    );
+    btn(
+        &mut hits,
+        l.new_mail,
+        "new-mail".into(),
+        app.t("new_mail").into(),
+    );
+    for (i, key) in ["light", "dark", "glass"].iter().enumerate() {
+        hits.push_semantic(
+            l.theme_btns[i],
+            format!("theme-{key}"),
+            HitMeta::button(app.t(key))
+                .role(Role::Tab)
+                .selected(
+                    app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i],
+                )
+                .group("theme"),
+        );
+    }
+    btn(
+        &mut hits,
+        account_card_rect(&l),
+        "account-card".into(),
+        app.account()
+            .map(|a| format!("{} <{}> - {}", a.display_name, a.email, app.t("accounts")))
+            .unwrap_or_else(|| app.t("accounts").into()),
+    );
+    for (folder_id, r) in folder_rows(app, &l) {
+        let Some(folder) = app.store.folder(&folder_id) else {
+            continue;
+        };
+        let unread = app.store.unread_count_at(&folder_id, now_unix());
+        hits.push_semantic(
+            r,
+            format!("folder-{folder_id}"),
+            HitMeta::button(format!(
+                "{}{}",
+                folder_label(app.locale, folder.kind, &folder.name),
+                if unread > 0 {
+                    format!(", {unread} unread")
+                } else {
+                    String::new()
+                }
+            ))
+            .role(Role::ListItem)
+            .selected(folder_id == app.folder_id)
+            .group("folders"),
+        );
+    }
+    btn(
+        &mut hits,
+        smart_btn_rect(app, &l),
+        "smart".into(),
+        app.t("smart_folders").into(),
+    );
+    if let Some(card) = rules_card_rect(app, &l) {
+        for (i, rule) in app.store.rules.iter().enumerate() {
+            let row = Rect::new(
+                card.x() + 8.0,
+                card.y() + 30.0 + i as f32 * 24.0,
+                card.width() - 16.0,
+                24.0,
+            );
+            hits.push_semantic(
+                row,
+                format!("rule-{i}"),
+                HitMeta::button(format!("Rule {}", rule.name))
+                    .role(Role::CheckBox)
+                    .checked(rule.enabled),
+            );
+        }
+    }
+    for (filter, r) in chip_rects(&l) {
+        let (id, key) = match filter {
+            Filter::All => ("filter-all", "all"),
+            Filter::Unread => ("filter-unread", "unread"),
+            Filter::Flagged => ("filter-flagged", "flagged"),
+        };
+        hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(app.t(key))
+                .role(Role::Tab)
+                .selected(app.filter == filter)
+                .group("filters"),
+        );
+    }
+    for (id, r) in message_rows(app, &l) {
+        let Some(msg) = app.store.message(&id) else {
+            continue;
+        };
+        hits.push_semantic(
+            r,
+            format!("message-{id}"),
+            HitMeta::button(format!(
+                "{}{} - {} - {}",
+                if msg.is_unread() { "Unread: " } else { "" },
+                msg.from.display(),
+                msg.subject_display(),
+                format_date_label(msg.date_unix, now_unix())
+            ))
+            .role(Role::ListItem)
+            .selected(app.selected.as_deref() == Some(id.as_str()))
+            .group("messages"),
+        );
+    }
+    if app.selected_message().is_some() {
+        for (i, key) in ["reply", "forward", "flag", "archive", "trash", "mark_read"]
+            .iter()
+            .enumerate()
+        {
+            btn(
+                &mut hits,
+                action_rects(&l)[i],
+                format!("action-{i}"),
+                app.t(key).into(),
+            );
+        }
+        for (kind, r) in secondary_rects(app, &l) {
+            let (id, key) = match kind {
+                SecondaryAction::ExportEml => ("export-eml", "export_eml"),
+                SecondaryAction::Unsubscribe => ("unsubscribe", "unsubscribe"),
+                SecondaryAction::ExportMbox => ("export-mbox", "export_mbox"),
+            };
+            btn(&mut hits, r, id.into(), app.t(key).into());
+        }
+        if let Some((_, buttons)) = invite_rects(app, &l) {
+            for (i, key) in ["accept", "tentative", "decline"].iter().enumerate() {
+                btn(
+                    &mut hits,
+                    buttons[i],
+                    format!("rsvp-{key}"),
+                    app.t(key).into(),
+                );
+            }
+        }
+        if let Some(msg) = app.selected_message() {
+            for (i, (att, r)) in msg
+                .attachments
+                .iter()
+                .zip(attachment_rects(app, &l))
+                .enumerate()
+            {
+                btn(
+                    &mut hits,
+                    r,
+                    format!("attachment-{i}"),
+                    format!("Attachment {} ({})", att.filename, att.size_label()),
+                );
+            }
+        }
+    }
+    if !app.pending_sends.is_empty() && app.compose.is_none() {
+        let (_card, undo, send) = undo_banner_rects(w, h);
+        btn(&mut hits, undo, "undo-send".into(), app.t("undo").into());
+        btn(&mut hits, send, "send-now".into(), app.t("send_now").into());
+    }
+    hits
+}
+
+impl App {
+    /// Sync the a11y registry for this frame and announce
+    /// status changes to assistive technology.
+    fn sync_a11y(&mut self, w: f32, h: f32) {
+        let hits = a11y_hits(self, w, h);
+        self.a11y.sync_hits(&hits);
+        if self.status != self.announced_status && !self.status.is_empty() {
+            let at_ms = (now_unix().max(0) as u64) * 1000;
+            self.a11y
+                .announce(self.status.clone(), LiveRegion::Polite, at_ms);
+            self.announced_status = self.status.clone();
+        }
+    }
+
+    /// Activate the a11y-focused control by clicking its
+    /// centre, so keyboard/AT and pointer share one path.
+    fn activate_a11y(&mut self, id: &str, w: f32, h: f32) {
+        let hits = a11y_hits(self, w, h);
+        let centre = hits
+            .entries()
+            .find(|(_, hit_id, _)| *hit_id == id)
+            .map(|(r, _, _)| (r.center().x, r.center().y));
+        if let Some((cx, cy)) = centre {
+            click(self, cx, cy, w, h);
+        }
+    }
+}
+
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
@@ -4111,8 +5208,42 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
+    if app.accounts_open {
+        let card = accounts_card(app, w, h);
+        for (account_id, r) in account_row_rects(app, card) {
+            if r.contains(pt) {
+                app.switch_account(&account_id);
+                return;
+            }
+        }
+        let [add, edit, close] = accounts_footer_rects(app, card);
+        if add.contains(pt) {
+            app.open_add_account();
+        } else if edit.contains(pt) {
+            app.open_setup();
+        } else if close.contains(pt) || !card.contains(pt) {
+            app.accounts_open = false;
+        }
+        return;
+    }
+
     if app.smart_open {
         let card = smart_card(w, h);
+        let (import_field, import_btn, export_btn) = smart_import_rects(card);
+        if import_field.contains(pt) {
+            app.import_focused = true;
+            return;
+        }
+        if import_btn.contains(pt) {
+            app.import_from_path();
+            return;
+        }
+        if export_btn.contains(pt) {
+            app.smart_open = false;
+            app.export_folder_mbox();
+            return;
+        }
+        app.import_focused = false;
         for (search, r) in SavedSearch::builtins()
             .into_iter()
             .zip(smart_folder_rects(card))
@@ -4216,7 +5347,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.account_btn.contains(pt) || account_card_rect(&l).contains(pt) {
-        app.open_setup();
+        app.accounts_open = true;
         return;
     }
     if l.sync_btn.contains(pt) {
@@ -4308,6 +5439,33 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        for (kind, r) in secondary_rects(app, &l) {
+            if r.contains(pt) {
+                match kind {
+                    SecondaryAction::ExportEml => app.export_selected_eml(),
+                    SecondaryAction::Unsubscribe => app.unsubscribe_selected(),
+                    SecondaryAction::ExportMbox => app.export_folder_mbox(),
+                }
+                return;
+            }
+        }
+        if let Some((_, buttons)) = invite_rects(app, &l) {
+            let is_request = app
+                .selected_message()
+                .and_then(message_invite)
+                .is_some_and(|i| i.is_request());
+            if is_request {
+                for (r, rsvp) in buttons
+                    .iter()
+                    .zip([Rsvp::Accept, Rsvp::Tentative, Rsvp::Decline])
+                {
+                    if r.contains(pt) {
+                        app.rsvp_selected(rsvp);
+                        return;
+                    }
+                }
+            }
+        }
         for (i, r) in attachment_rects(app, &l).iter().enumerate() {
             if r.contains(pt) {
                 app.save_attachment(i);
@@ -4329,7 +5487,10 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.setup.is_some() {
+    if app.smart_open && app.import_focused {
+        app.import_path
+            .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+    } else if app.setup.is_some() {
         let field = app.setup.as_ref().unwrap().field;
         // Ports accept digits only; other fields reject controls.
         let filtered: String = s
@@ -4380,7 +5541,9 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.setup.is_some() {
+    if app.smart_open && app.import_focused {
+        app.import_path.pop();
+    } else if app.setup.is_some() {
         let field = app.setup.as_ref().unwrap().field;
         if let Some(state) = &mut app.setup {
             setup_field_mut(&mut state.form, field).pop();
@@ -4467,6 +5630,7 @@ fn print_once() {
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
     let (w, h) = (1280u32, 800u32);
+    app.sync_a11y(w as f32, h as f32);
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -4568,6 +5732,31 @@ fn main() {
                 "Folder badges from server-reported counts (LIST-STATUS; screenshot demo, nothing is contacted)."
                     .into();
         }
+        if args.view == ViewChoice::Accounts {
+            // Render-only second demo account so the switcher
+            // shows current + switchable rows. Nothing is
+            // contacted and the demo store is not persisted.
+            let second = app.store.add_account("Work demo", "work@example.com");
+            if let Some(acc) = app.store.accounts.iter_mut().find(|a| a.id == second) {
+                acc.sync_state = SyncState::DemoLocal;
+            }
+            app.accounts_open = true;
+            app.status = "Account switcher - screenshot demo, nothing is contacted.".into();
+        }
+        if args.view == ViewChoice::Invite {
+            // Select the demo calendar invite so the RSVP card
+            // is visible.
+            if let Some(id) = app
+                .store
+                .messages
+                .iter()
+                .find(|m| message_invite(m).is_some())
+                .map(|m| m.id.clone())
+            {
+                app.selected = Some(id);
+            }
+            app.status = "Calendar invite - RSVP opens a reply draft (screenshot demo).".into();
+        }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());
             draft.to = vec!["maya@example.com".into()];
@@ -4601,6 +5790,9 @@ fn main() {
     }
     if args.view == ViewChoice::Smart {
         app.smart_open = true;
+    }
+    if args.view == ViewChoice::Accounts {
+        app.accounts_open = true;
     }
     // An env or keychain credential is an explicit opt-in to
     // live sync at startup; a session password syncs when
@@ -4650,7 +5842,18 @@ fn main() {
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                app.sync_a11y(w as f32, h as f32);
+                let hits = a11y_hits(&app, w as f32, h as f32);
+                if let Some((_, id, _)) = hits
+                    .entries()
+                    .find(|(r, _, _)| r.contains(Point::new(x as f32, y as f32)))
+                {
+                    let id = id.to_string();
+                    app.a11y.pointer_focus(&id);
+                }
+                click(&mut app, x as f32, y as f32, w as f32, h as f32)
+            }
             Some(Event::Wheel { delta_y, .. }) => {
                 if app.compose.is_none() {
                     app.move_selection(if delta_y > 0.0 { 1 } else { -1 });
@@ -4663,7 +5866,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.smart_open {
+                    if app.accounts_open {
+                        app.accounts_open = false;
+                    } else if app.smart_open {
                         app.smart_open = false;
                     } else if app.setup.is_some() {
                         app.setup = None;
@@ -4684,10 +5889,28 @@ fn main() {
                         state.field = (state.field + 1) % 9;
                     } else if let Some(state) = &mut app.compose {
                         state.field = (state.field + 1) % 6;
+                    } else {
+                        app.sync_a11y(w as f32, h as f32);
+                        let key = if modifiers.shift {
+                            A11yKey::ShiftTab
+                        } else {
+                            A11yKey::Tab
+                        };
+                        let _ = app.a11y.handle_key(key);
                     }
                 }
                 Key::Enter => {
-                    if app.setup.is_some() {
+                    if app.smart_open && app.import_focused {
+                        app.import_from_path();
+                    } else if app.setup.is_none()
+                        && app.compose.is_none()
+                        && app.a11y.focused_id().is_some()
+                    {
+                        app.sync_a11y(w as f32, h as f32);
+                        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::Enter) {
+                            app.activate_a11y(&id, w as f32, h as f32);
+                        }
+                    } else if app.setup.is_some() {
                         app.save_setup(true);
                     } else if app.compose.is_some() {
                         let field = app.compose.as_ref().unwrap().field;
@@ -4726,6 +5949,11 @@ fn main() {
                 {
                     app.toggle_read_selected();
                 }
+                Key::Char('e')
+                    if modifiers.primary() && app.compose.is_none() && app.setup.is_none() =>
+                {
+                    app.export_selected_eml();
+                }
                 _ => dirty = false,
             },
             _ => {}
@@ -4741,11 +5969,142 @@ fn main() {
             dirty = true;
         }
         if dirty {
+            app.sync_a11y(w as f32, h as f32);
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(
+            theme_from(ThemeChoice::Light),
+            demo_mailbox(now_unix()),
+            false,
+        )
+    }
+
+    #[test]
+    fn a11y_registry_covers_main_controls_and_publishes_clean() {
+        let mut app = demo_app();
+        app.sync_a11y(1280.0, 800.0);
+        let hits = a11y_hits(&app, 1280.0, 800.0);
+        let ids: Vec<&str> = hits.entries().map(|(_, id, _)| id).collect();
+        for expected in [
+            "search",
+            "accounts",
+            "sync",
+            "new-mail",
+            "smart",
+            "filter-all",
+            "action-0",
+            "export-eml",
+            "export-mbox",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected}: {ids:?}");
+        }
+        assert!(ids.iter().any(|id| id.starts_with("folder-")));
+        assert!(ids.iter().any(|id| id.starts_with("message-")));
+        // Every control has a real label, not its id.
+        for (_, id, meta) in hits.entries() {
+            assert!(!meta.label.is_empty(), "{id}");
+            assert_ne!(meta.label, id, "label is the id for {id}");
+        }
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Mail", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(node.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn a11y_tab_and_activation_switch_folder() {
+        let mut app = demo_app();
+        app.sync_a11y(1280.0, 800.0);
+        // Tab until a folder is focused, then activate it.
+        let mut focused = None;
+        for _ in 0..40 {
+            if let A11yKeyOutcome::Focused(id) = app.a11y.handle_key(A11yKey::Tab) {
+                if id.starts_with("folder-") {
+                    focused = Some(id);
+                    break;
+                }
+            }
+        }
+        let focused = focused.expect("a folder is Tab-reachable");
+        app.activate_a11y(&focused, 1280.0, 800.0);
+        assert_eq!(format!("folder-{}", app.folder_id), focused);
+    }
+
+    #[test]
+    fn switch_account_resets_view_and_persists_active() {
+        let mut app = demo_app();
+        let first = app.account_id.clone();
+        let second = app.store.add_account("Work", "work@example.com");
+        app.switch_account(&second);
+        assert_eq!(app.account_id, second);
+        assert_eq!(
+            app.store.active_account_id.as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(
+            app.store.folder(&app.folder_id).map(|f| f.kind),
+            Some(FolderKind::Inbox)
+        );
+        assert!(app.visible_ids().is_empty());
+        app.switch_account(&first);
+        assert_eq!(app.account_id, first);
+        assert!(!app.visible_ids().is_empty());
+    }
+
+    #[test]
+    fn invite_and_unsubscribe_surfaces_follow_selection() {
+        let mut app = demo_app();
+        let l = layout(1280.0, 800.0);
+        let invite_id = app
+            .store
+            .messages
+            .iter()
+            .find(|m| message_invite(m).is_some())
+            .map(|m| m.id.clone())
+            .unwrap();
+        app.selected = Some(invite_id);
+        assert!(invite_rects(&app, &l).is_some());
+        app.rsvp_selected(Rsvp::Accept);
+        assert!(app.compose.is_some());
+        assert!(app
+            .compose
+            .as_ref()
+            .unwrap()
+            .draft
+            .attachments
+            .iter()
+            .any(|a| a.filename == "invite-reply.ics"));
+        app.compose = None;
+        let news_id = app
+            .store
+            .messages
+            .iter()
+            .find(|m| m.list_unsubscribe.is_some())
+            .map(|m| m.id.clone())
+            .unwrap();
+        app.selected = Some(news_id);
+        assert!(secondary_rects(&app, &l)
+            .iter()
+            .any(|(k, _)| *k == SecondaryAction::Unsubscribe));
+        app.unsubscribe_selected();
+        // mailto preferred: a prefilled draft, nothing fetched.
+        assert!(app.compose.is_some());
+        assert_eq!(
+            app.compose.as_ref().unwrap().draft.to,
+            vec!["leave@lists.example.com".to_string()]
+        );
     }
 }

@@ -419,6 +419,17 @@ impl AgentApi {
                 },
             ),
             mk(
+                "set_job_enabled",
+                "Enable or disable a backup job",
+                self.permissions.can_control && self.permissions.can_manage_jobs,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_manage_jobs {
+                    "permission denied: job management needs can_manage_jobs".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            mk(
                 "delete_job",
                 "Remove a job from the list (snapshots stay on disk)",
                 self.permissions.can_control && self.permissions.can_manage_jobs,

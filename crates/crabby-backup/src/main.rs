@@ -3198,15 +3198,13 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             app.pending_focus = Some("editor-field:name".into());
         }
         RenderState::EditorEdit => {
-            // Edit the selected job; in demo mode show the same
-            // editor over the demo job's values without an id,
-            // so nothing real can be saved from a screenshot.
+            // Edit the selected job. Keep the editing id so the
+            // shot shows the real edit dialog (title + Delete);
+            // point the jobs file at temp so a shot can never
+            // write the real one.
             let job = app.selected_job();
-            let mut editor = EditorState::from_job(&job);
-            if !app.real {
-                editor.editing_id = None;
-            }
-            app.editor = Some(editor);
+            app.editor = Some(EditorState::from_job(&job));
+            app.jobs_path = Some(App::demo_root().join("editor-edit-jobs.txt"));
             app.pending_focus = Some("editor-field:name".into());
         }
         RenderState::EditorError => {
