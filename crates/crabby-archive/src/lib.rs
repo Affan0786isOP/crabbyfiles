@@ -14,7 +14,10 @@
 //!   unpack-version-29 compressed entries, solid chains and
 //!   PPMd blocks included (standard VM delta/E8/E8E9/RGB/audio/
 //!   Itanium filters run natively and custom VM programs run
-//!   through a bounded interpreter subset; older unpack
+//!   through a bounded interpreter subset, including dynamic
+//!   new-block output, print as a no-op, and filter blocks
+//!   overlapping one solid entry boundary (buffered and
+//!   finalized from the next entry); older unpack
 //!   versions list only), RAR5 AES-256 and
 //!   RAR4 AES-128 encrypted entries (stored or compressed,
 //!   solid included, decrypt-then-unpack) and encrypted
