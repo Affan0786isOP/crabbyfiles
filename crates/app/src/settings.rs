@@ -948,10 +948,42 @@ impl AppSettings {
         // Atomic replace: the shell and extension modules share
         // this file via CRABBY_SETTINGS_FILE, so a crash mid-write
         // must not leave a truncated document for them to parse.
-        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        // Exclusive-create unique temp: never write through a
+        // pre-planted file/symlink at a guessed name.
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut tmp = path.clone();
         let written = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
+            let mut file = None;
+            for _ in 0..16 {
+                let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0);
+                tmp = path.with_extension(format!("toml.tmp-{}-{seq}-{nanos}", std::process::id()));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&tmp) {
+                    Ok(f) => {
+                        file = Some(f);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut file = file.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not create a unique temp file",
+                )
+            })?;
             file.write_all(cfg.serialize().as_bytes())?;
             file.sync_all()
         })();

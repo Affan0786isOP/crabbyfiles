@@ -294,11 +294,11 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 325-action catalog stays host-side (registry.descriptors),
+    // 336-action catalog stays host-side (registry.descriptors),
     // and ungranted/sensitive/unavailable verbs are not
     // disclosed to this caller.
-    assert_eq!(reg.descriptors().len(), 325);
-    assert!(list.len() < 325);
+    assert_eq!(reg.descriptors().len(), 336);
+    assert!(list.len() < 336);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -322,7 +322,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (319): auth/login/lock control verbs
+    // Host-side catalog (336): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {

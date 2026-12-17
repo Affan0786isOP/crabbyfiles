@@ -1680,13 +1680,19 @@ impl Agent {
                 })
             }
             Validated::Hash { path } => {
-                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let digest = crate::sha256::hash_file(&path)?;
-                Ok(AgentResponse::Hashed {
-                    path,
-                    sha256_hex: crate::sha256::to_hex(&digest),
-                    size,
-                })
+                // Cap enforced while streaming, not only by the
+                // validate-time stat: the file may grow between
+                // validation and execution.
+                match crate::sha256::hash_file_capped(&path, self.policy.max_copy_bytes)? {
+                    Some((digest, size)) => Ok(AgentResponse::Hashed {
+                        path,
+                        sha256_hex: crate::sha256::to_hex(&digest),
+                        size,
+                    }),
+                    None => Err(AgentError::LimitExceeded {
+                        reason: format!("hash exceeds {} bytes", self.policy.max_copy_bytes),
+                    }),
+                }
             }
             Validated::Usage {
                 path,

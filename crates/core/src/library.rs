@@ -239,10 +239,44 @@ fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-crabby-{}-{seq}", std::process::id()));
+    // Exclusive create with retry: a pre-planted file/symlink
+    // at a guessed temp name must never be written through,
+    // and owner-only on Unix (sidecars can hold paths/tokens).
+    let mut tmp = PathBuf::new();
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        tmp = path.with_extension(format!("tmp-crabby-{}-{seq}-{nanos}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                created = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = match created {
+        Some(file) => file,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique temp file",
+            ))
+        }
+    };
     let result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -291,7 +325,25 @@ pub fn preserve_unreadable(path: &Path) {
             std::process::id()
         ))
     };
-    let _ = fs::copy(path, dest);
+    // Bounded, exclusive copy: preserving must not duplicate a
+    // runaway multi-GB file, nor write through a planted link.
+    let Ok(mut input) = fs::File::open(path) else {
+        return;
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut output) = opts.open(&dest) {
+        use std::io::Read;
+        let _ = io::copy(
+            &mut std::io::Read::by_ref(&mut input).take(MAX_SIDECAR_BYTES * 4),
+            &mut output,
+        );
+    }
 }
 
 /// Read a sidecar with the size cap; on any non-NotFound failure
@@ -316,7 +368,23 @@ fn read_sidecar(path: &Path) -> io::Result<String> {
             return Err(e);
         }
     }
-    match fs::read_to_string(path) {
+    // Bounded read: the length check above is not a guarantee
+    // against a file growing (or a special file reporting 0).
+    let read = (|| -> io::Result<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_SIDECAR_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sidecar {} exceeds cap {MAX_SIDECAR_BYTES}", path.display()),
+            ));
+        }
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    })();
+    match read {
         Ok(text) => Ok(text),
         Err(e) => {
             if e.kind() != io::ErrorKind::NotFound {
@@ -914,6 +982,7 @@ impl Session {
             self.active_tab = active - keep_from;
         }
         self.panes.truncate(2);
+        self.closed_tabs.truncate(64);
         if let Some((w, h)) = self.window_size {
             self.window_size = Some((w.clamp(320, 16384), h.clamp(240, 16384)));
         }

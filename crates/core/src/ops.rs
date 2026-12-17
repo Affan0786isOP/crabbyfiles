@@ -208,11 +208,40 @@ static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// fully written.
 fn partial_path(dest: &Path) -> PathBuf {
     let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".crabby-partial-{}-{seq}", std::process::id());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let name = format!(".crabby-partial-{}-{seq}-{nanos}", std::process::id());
     match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
     }
+}
+
+/// Create the partial-copy temp exclusively (a pre-planted file
+/// or symlink at a guessed name must never be written through)
+/// and owner-only on Unix until the source permissions are
+/// applied, so copied bytes are never briefly world-readable.
+fn create_partial(dest: &Path) -> OpResult<(PathBuf, fs::File)> {
+    for _ in 0..16 {
+        let partial = partial_path(dest);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&partial) {
+            Ok(file) => return Ok((partial, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(OpError::InvalidInput(
+        "could not create a unique partial-copy temp file".into(),
+    ))
 }
 
 struct Totals {
@@ -285,9 +314,8 @@ fn copy_file(src: &Path, dest: &Path, overwrite: bool, state: &mut ProgressState
     }
     let mut input = fs::File::open(src)?;
     let src_meta = fs::metadata(src).ok();
-    let partial = partial_path(dest);
+    let (partial, mut output) = create_partial(dest)?;
     let result = (|| -> OpResult<()> {
-        let mut output = fs::File::create(&partial)?;
         let mut buf = [0u8; 128 * 1024];
         loop {
             check_cancel(state.cancel)?;
@@ -530,6 +558,30 @@ fn remove_any(path: &Path) -> OpResult<()> {
     Ok(())
 }
 
+/// Whether two paths name the same filesystem object (the
+/// case-only-rename occupant check). Identity is (device,
+/// inode) on Unix; elsewhere canonical paths compared
+/// case-insensitively, matching default Windows/macOS volumes.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => {
+                ca.to_string_lossy().to_lowercase() == cb.to_string_lossy().to_lowercase()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Rename in place (same directory). Returns the new path.
 pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
     // Same union of POSIX + Windows/Explorer name rules as batch
@@ -556,7 +608,10 @@ pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase())
         .unwrap_or(false);
-    if !case_only && fs::symlink_metadata(&dest).is_ok() {
+    if fs::symlink_metadata(&dest).is_ok() && !(case_only && same_file(path, &dest)) {
+        // On a case-sensitive filesystem a distinct file that
+        // differs only by case is a real occupant: renaming
+        // onto it would silently destroy it.
         return Err(OpError::Conflict(dest));
     }
     fs::rename(path, &dest)?;
@@ -1236,6 +1291,26 @@ mod tests {
         // Case-only rename succeeds.
         let dest = rename_path(&src, "A.txt").unwrap();
         assert!(dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_only_rename_onto_distinct_file_conflicts() {
+        use std::os::unix::fs::MetadataExt;
+        // On a case-sensitive filesystem a.txt and A.txt are two
+        // files; renaming one onto the other must not destroy it.
+        let dir = TempDir::new("renamecaseclobber");
+        let src = dir.write("a.txt", b"lower");
+        let other = dir.write("A.txt", b"upper");
+        if fs::metadata(&src).unwrap().ino() == fs::metadata(&other).unwrap().ino() {
+            return; // case-insensitive filesystem: same file
+        }
+        assert!(matches!(
+            rename_path(&src, "A.txt"),
+            Err(OpError::Conflict(_))
+        ));
+        assert_eq!(fs::read(&other).unwrap(), b"upper");
+        assert_eq!(fs::read(&src).unwrap(), b"lower");
     }
 
     #[cfg(unix)]
