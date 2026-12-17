@@ -1295,8 +1295,9 @@ fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
     let btn_y = card.y() + 62.0;
     let decrease = Rect::new(card.x() + 16.0, btn_y, 44.0, 36.0);
     let increase = Rect::new(card.x() + 68.0, btn_y, 44.0, 36.0);
-    let reset = Rect::new(card.x() + 120.0, btn_y, 76.0, 36.0);
-    let theme = Rect::new(card.x() + 16.0, card.y() + 108.0, 180.0, 36.0);
+    // Wide enough for fr/de/es reset labels without ellipsis.
+    let reset = Rect::new(card.x() + 120.0, btn_y, 140.0, 36.0);
+    let theme = Rect::new(card.x() + 16.0, card.y() + 108.0, 220.0, 36.0);
     let close = Rect::new(card.right() - 44.0, card.y() + 10.0, 32.0, 32.0);
     (card, decrease, increase, reset, theme, close)
 }
@@ -4211,6 +4212,7 @@ mod tests {
             30,
         ));
         App {
+            locale: Locale::En,
             theme: Theme::dark(),
             tabs,
             split: None,
