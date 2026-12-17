@@ -10,12 +10,13 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5 stored/compressed and RAR4 stored entries (RAR4
-//!   compressed and solid entries list only), including
+//!   RAR5 stored/compressed, RAR4 stored and RAR4
+//!   unpack-version-29 LZSS-compressed entries (solid, PPMd
+//!   and VM-filter entries list only), including
 //!   split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
-//!   expected file), split stored and RAR5-compressed entries
+//!   expected file), split stored and compressed entries
 //!   reassemble and decode with CRC verification, and encrypted
 //!   split entries list merged but stay unreadable.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
