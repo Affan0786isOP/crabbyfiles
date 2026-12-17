@@ -36,6 +36,18 @@
 //! - A destination inside a source (or a source inside the
 //!   destination) is rejected, so a job cannot back itself up.
 //! - Symlinks in sources are skipped and counted, never followed.
+//! - File metadata is part of the snapshot: each file's permission
+//!   mode is recorded in a `mode` manifest record (Unix bits incl.
+//!   the executable bit; on Windows the read-only flag maps to
+//!   `0444`/`0666`) and restore re-applies it together with the
+//!   recorded modification time. Setuid/setgid/sticky bits are
+//!   recorded but never re-applied by an unprivileged restore
+//!   (masked to `0777`). A target file whose bytes already match
+//!   but whose mode/mtime drifted is a metadata-only restore
+//!   action, not a silent skip. Manifests written before `mode`
+//!   records parse unchanged (`mode: None`: mtime still applies,
+//!   permissions are left as the OS default). Directory modes and
+//!   ownership/xattrs are not recorded.
 //! - Mutating operations on one job (backup, chunk-GC execute,
 //!   restore execute, retention) serialize on a per-job
 //!   inter-process lock ([`lock`]): atomic `create_new`, owner
@@ -452,6 +464,11 @@ pub struct FileEntry {
     /// (manifests written before dedup); a chunked empty file has
     /// one zero-length chunk, so the two are never ambiguous.
     pub chunks: Vec<ChunkRef>,
+    /// Recorded permission mode (Unix bits `0o0000..=0o7777`,
+    /// incl. executable and setuid/setgid/sticky; Windows maps
+    /// read-only to `0o444`, writable to `0o666`). `None` on
+    /// manifests written before `mode` records existed.
+    pub mode: Option<u32>,
 }
 
 impl FileEntry {
@@ -541,6 +558,9 @@ impl SnapshotManifest {
                     c.len
                 ));
             }
+            if let Some(mode) = f.mode {
+                s.push_str(&format!("mode\t{}\t{mode:04o}\n", escape(&f.rel_path)));
+            }
         }
         s
     }
@@ -554,6 +574,7 @@ impl SnapshotManifest {
         // their file records after the parse; indices must run
         // 0,1,2,... per file exactly as the writer emits them.
         let mut chunk_records: Vec<(String, usize, ChunkRef)> = Vec::new();
+        let mut mode_records: Vec<(String, u32)> = Vec::new();
         let mut m = SnapshotManifest {
             version: 0,
             snapshot_id: String::new(),
@@ -653,6 +674,7 @@ impl SnapshotManifest {
                         modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
                         sha256_hex: parts[4].to_ascii_lowercase(),
                         chunks: Vec::new(),
+                        mode: None,
                     });
                 }
                 "chunk" => {
@@ -685,6 +707,30 @@ impl SnapshotManifest {
                             len,
                         },
                     ));
+                }
+                "mode" => {
+                    if parts.len() != 3 {
+                        return Err(bad("mode needs rel and octal mode"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    // Strict octal, no sign/prefix, within the
+                    // recorded range: anything else is splicing.
+                    if parts[2].is_empty()
+                        || parts[2].len() > 4
+                        || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    {
+                        return Err(bad("mode is not octal permission bits"));
+                    }
+                    let mode = u32::from_str_radix(parts[2], 8)
+                        .map_err(|_| bad("mode is not octal permission bits"))?;
+                    if mode > 0o7777 {
+                        return Err(bad("mode exceeds 07777"));
+                    }
+                    if mode_records.iter().any(|(rel, _)| *rel == rel_path) {
+                        return Err(bad(&format!("duplicate mode record {rel_path:?}")));
+                    }
+                    mode_records.push((rel_path, mode));
                 }
                 other => return Err(bad(&format!("unknown record {other:?}"))),
             }
@@ -727,6 +773,14 @@ impl SnapshotManifest {
                     f.rel_path
                 ));
             }
+        }
+        for (rel_path, mode) in mode_records {
+            let Some(file) = m.files.iter_mut().find(|f| f.rel_path == rel_path) else {
+                return invalid(format!(
+                    "manifest mode record for unknown file {rel_path:?}"
+                ));
+            };
+            file.mode = Some(mode);
         }
         // An empty-dir record must not contradict the file list: the
         // same path cannot be both, a directory claimed empty cannot
@@ -922,6 +976,31 @@ fn walk_dir(
     Ok(())
 }
 
+/// Permission mode to record for a source file. Unix exposes the
+/// full bits; Windows only a read-only flag, mapped onto the
+/// conventional modes so a cross-OS restore does the sane thing
+/// (executable bits simply do not exist there to record).
+fn recorded_mode(md: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(md.permissions().mode() & 0o7777)
+    }
+    #[cfg(windows)]
+    {
+        Some(if md.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = md;
+        None
+    }
+}
+
 fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<()> {
     check_rel_path(&rel_path)?;
     let md = fs::metadata(&path)?;
@@ -933,6 +1012,7 @@ fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<(
             modified_unix: modified_unix(&md),
             sha256_hex,
             chunks: Vec::new(),
+            mode: recorded_mode(&md),
         },
         path,
     ));
@@ -1011,7 +1091,15 @@ pub fn diff_against_with_empty_dirs(
         seen.push(&f.rel_path);
         match prev.get(f.rel_path.as_str()) {
             None => diff.added.push(f.rel_path.clone()),
-            Some(old) if old.sha256_hex != f.sha256_hex || old.size != f.size => {
+            // A mode-only change (chmod +x a script) is a real
+            // change the new snapshot must record, even though
+            // the bytes (and chunks) are reused. Legacy manifests
+            // have no mode: unknown-vs-known is not a change.
+            Some(old)
+                if old.sha256_hex != f.sha256_hex
+                    || old.size != f.size
+                    || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
+            {
                 diff.changed.push(f.rel_path.clone())
             }
             Some(_) => diff.unchanged.push(f.rel_path.clone()),
@@ -1682,6 +1770,10 @@ pub enum RestoreActionKind {
     Overwrite,
     Skip,
     Rename,
+    /// Bytes already match the manifest; only the recorded
+    /// permission mode and/or modification time drifted, so
+    /// restore re-applies metadata and writes no content.
+    Metadata,
     Fail,
 }
 
@@ -1700,6 +1792,12 @@ pub struct RestoreAction {
     pub sha256_hex: String,
     /// Ordered chunk references; empty for a legacy plain file.
     pub chunks: Vec<ChunkRef>,
+    /// Recorded modification time (unix seconds; 0 = unknown,
+    /// not applied).
+    pub modified_unix: u64,
+    /// Recorded permission mode; `None` on legacy manifests.
+    /// Applied masked to `0o777` (see crate docs).
+    pub mode: Option<u32>,
 }
 
 /// What restore does about one recorded empty directory.
@@ -1743,7 +1841,12 @@ impl RestorePlan {
     pub fn conflicts(&self) -> usize {
         self.actions
             .iter()
-            .filter(|a| a.kind != RestoreActionKind::Copy)
+            .filter(|a| {
+                !matches!(
+                    a.kind,
+                    RestoreActionKind::Copy | RestoreActionKind::Metadata
+                )
+            })
             .count()
             + self
                 .empty_dirs
@@ -1775,6 +1878,12 @@ impl RestorePlan {
             count(RestoreActionKind::Skip),
             count(RestoreActionKind::Fail)
         );
+        if count(RestoreActionKind::Metadata) > 0 {
+            s += &format!(
+                "; {} metadata-only (mode/mtime)",
+                count(RestoreActionKind::Metadata)
+            );
+        }
         if !self.empty_dirs.is_empty() {
             let dirs =
                 |k: RestoreDirActionKind| self.empty_dirs.iter().filter(|d| d.kind == k).count();
@@ -1789,10 +1898,45 @@ impl RestorePlan {
     }
 }
 
+/// True when an existing target file's mode/mtime already match
+/// what restore would apply for `f`, so identical bytes really
+/// mean nothing to do. Mode compares the effective (masked to
+/// `0o777`) recorded bits; mtime compares whole seconds, and a
+/// recorded 0 (unknown) never counts as drift.
+fn metadata_matches(f: &FileEntry, destination: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(destination) else {
+        return false;
+    };
+    if !md.is_file() || md.file_type().is_symlink() {
+        return false;
+    }
+    if let Some(mode) = f.mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o777 != mode & 0o777 {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if md.permissions().readonly() != (mode & 0o222 == 0) {
+                return false;
+            }
+        }
+    }
+    if f.modified_unix != 0 && modified_unix(&md) != f.modified_unix {
+        return false;
+    }
+    true
+}
+
 /// Classify every snapshot file against `target_root` without
-/// writing anything. An existing target file with identical content
-/// (same hash) is a `Skip` under every policy - there is nothing to
-/// restore.
+/// writing anything. An existing target file with identical
+/// content (same hash) and matching mode/mtime is a `Skip` under
+/// every policy; identical bytes with drifted metadata are a
+/// `Metadata` action under every policy (no content is
+/// overwritten either way, so no conflict policy is engaged).
 pub fn plan_restore(
     snapshot_dir: &Path,
     target_root: &Path,
@@ -1823,7 +1967,11 @@ pub fn plan_restore(
             .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
             .unwrap_or(false)
         {
-            RestoreActionKind::Skip
+            if metadata_matches(f, &destination) {
+                RestoreActionKind::Skip
+            } else {
+                RestoreActionKind::Metadata
+            }
         } else {
             match policy {
                 ConflictPolicy::Overwrite => RestoreActionKind::Overwrite,
@@ -1843,6 +1991,8 @@ pub fn plan_restore(
             size: f.size,
             sha256_hex: f.sha256_hex.clone(),
             chunks: f.chunks.clone(),
+            modified_unix: f.modified_unix,
+            mode: f.mode,
         });
     }
     // Empty directories: create what is missing, skip a directory
@@ -1925,6 +2075,8 @@ pub struct RestoreReport {
     pub overwritten: usize,
     pub renamed: usize,
     pub skipped: usize,
+    /// Identical-byte files whose mode/mtime were re-applied.
+    pub metadata_updated: usize,
     pub bytes: u64,
     /// Recorded empty directories created / already present.
     pub empty_dirs_created: usize,
@@ -2033,6 +2185,56 @@ fn restore_job_dir(plan: &RestorePlan) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Re-apply a restored file's recorded mtime and permission
+/// mode. Order matters: mtime first (setting it needs a writable
+/// handle), mode last (it may make the file read-only). A
+/// read-only existing file is temporarily made owner-writable
+/// for the mtime set, then the recorded mode lands. Setuid/
+/// setgid/sticky bits are never applied. On Windows the mode
+/// collapses to the read-only flag (no write bits = read-only).
+fn apply_restored_metadata(a: &RestoreAction) -> Result<()> {
+    if a.modified_unix != 0 {
+        let set = |path: &Path| -> io::Result<()> {
+            let file = fs::OpenOptions::new().write(true).open(path)?;
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(a.modified_unix))
+        };
+        if let Err(_e) = set(&a.destination) {
+            // Read-only target (recorded mode may itself be
+            // read-only): owner-writable just long enough to set
+            // the time; the recorded mode is applied right after.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let md = fs::symlink_metadata(&a.destination)?;
+                let cur = md.permissions().mode() & 0o777;
+                fs::set_permissions(&a.destination, fs::Permissions::from_mode(cur | 0o200))?;
+                if let Err(e2) = set(&a.destination) {
+                    let _ = fs::set_permissions(&a.destination, fs::Permissions::from_mode(cur));
+                    return Err(e2.into());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(_e.into());
+            }
+        }
+    }
+    if let Some(mode) = a.mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&a.destination, fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&a.destination)?.permissions();
+            perms.set_readonly(mode & 0o222 == 0);
+            fs::set_permissions(&a.destination, perms)?;
+        }
+    }
+    Ok(())
 }
 
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
@@ -2175,8 +2377,30 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 ));
             }
         }
+        if a.mode.is_some_and(|m| m > 0o7777) {
+            return invalid(format!(
+                "restore refused: recorded mode for {:?} exceeds 07777",
+                a.rel_path
+            ));
+        }
         let dest_exists = fs::symlink_metadata(&a.destination).is_ok();
         match a.kind {
+            RestoreActionKind::Metadata => {
+                // Metadata-only is only honest while the bytes
+                // still match the manifest; if the target changed
+                // since planning, touching its mode/mtime would
+                // bless content the snapshot does not hold.
+                let identical = dest_exists
+                    && hash_file(&a.destination)
+                        .map(|(size, hash)| size == a.size && hash == a.sha256_hex)
+                        .unwrap_or(false);
+                if !identical {
+                    return invalid(format!(
+                        "restore refused: {} changed since planning; re-plan",
+                        a.destination.display()
+                    ));
+                }
+            }
             RestoreActionKind::Copy | RestoreActionKind::Rename if dest_exists => {
                 return invalid(format!(
                     "restore refused: {} appeared since planning; re-plan",
@@ -2255,16 +2479,51 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     for a in &plan.actions {
         match a.kind {
             RestoreActionKind::Skip => report.skipped += 1,
+            RestoreActionKind::Metadata => {
+                apply_restored_metadata(a)?;
+                report.metadata_updated += 1;
+            }
             RestoreActionKind::Fail => unreachable!("checked above"),
             kind => {
                 if let Some(parent) = a.destination.parent() {
                     fs::create_dir_all(parent)?;
+                }
+                if kind == RestoreActionKind::Overwrite {
+                    // A previous restore may have left the target
+                    // read-only (its recorded mode); Overwrite was
+                    // explicitly planned, so make it writable to
+                    // land the new bytes — the new recorded mode
+                    // is applied immediately after.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(md) = fs::symlink_metadata(&a.destination) {
+                            let cur = md.permissions().mode() & 0o777;
+                            if cur & 0o200 == 0 {
+                                fs::set_permissions(
+                                    &a.destination,
+                                    fs::Permissions::from_mode(cur | 0o200),
+                                )?;
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        if let Ok(md) = fs::metadata(&a.destination) {
+                            let mut perms = md.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                fs::set_permissions(&a.destination, perms)?;
+                            }
+                        }
+                    }
                 }
                 if a.chunks.is_empty() {
                     fs::copy(&a.source, &a.destination)?;
                 } else {
                     restore_chunked_file(a)?;
                 }
+                apply_restored_metadata(a)?;
                 report.bytes += a.size;
                 match kind {
                     RestoreActionKind::Copy => report.copied += 1,
@@ -2902,6 +3161,7 @@ mod tests {
                 modified_unix: 42,
                 sha256_hex: "ab".repeat(32),
                 chunks: Vec::new(),
+                mode: Some(0o755),
             }],
         };
         let parsed = SnapshotManifest::from_text(&m.to_text()).unwrap();
@@ -2966,6 +3226,7 @@ mod tests {
             modified_unix: 1,
             sha256_hex: hex(&foundation::crypto::sha256(body)),
             chunks: Vec::new(),
+            mode: None,
         };
         let legacy = SnapshotManifest {
             version: MANIFEST_VERSION,
@@ -3216,6 +3477,154 @@ mod tests {
         assert!(matches!(run_backup(&job, 1), Err(BackupError::NotFound(_))));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mode_and_mtime_recorded_restored_and_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, job) = fixture();
+        let src = &job.sources[0];
+        let set_meta = |path: &Path, mode: u32, mtime: u64| {
+            let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                .unwrap();
+            drop(f);
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode_of =
+            |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+        // Executable script, private file, read-only file.
+        set_meta(&src.join("a.txt"), 0o751, 1_600_000_001);
+        set_meta(&src.join("sub/b.txt"), 0o600, 1_600_000_002);
+        write(&src.join("ro.txt"), "locked");
+        set_meta(&src.join("ro.txt"), 0o444, 1_600_000_003);
+
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let text = report.manifest.to_text();
+        assert!(text.contains("mode\t0-documents/a.txt\t0751\n"), "{text}");
+        assert!(text.contains("mode\t0-documents/ro.txt\t0444\n"), "{text}");
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), report.manifest);
+        // Pre-mode manifests: stripping the records parses as
+        // mode-unknown and re-emits byte-identically.
+        let legacy: String = text
+            .lines()
+            .filter(|l| !l.starts_with("mode\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let parsed = SnapshotManifest::from_text(&legacy).unwrap();
+        assert!(parsed.files.iter().all(|f| f.mode.is_none()));
+        assert_eq!(parsed.to_text(), legacy);
+
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.copied, 3);
+        assert_eq!(mode_of(&target.join("0-documents/a.txt")), 0o751);
+        assert_eq!(mode_of(&target.join("0-documents/sub/b.txt")), 0o600);
+        assert_eq!(mode_of(&target.join("0-documents/ro.txt")), 0o444);
+        for (rel, mtime) in [
+            ("0-documents/a.txt", 1_600_000_001),
+            ("0-documents/sub/b.txt", 1_600_000_002),
+            ("0-documents/ro.txt", 1_600_000_003),
+        ] {
+            let md = fs::symlink_metadata(target.join(rel)).unwrap();
+            assert_eq!(modified_unix(&md), mtime, "{rel}");
+        }
+        // Fully matching target: nothing to do.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(plan
+            .actions
+            .iter()
+            .all(|a| a.kind == RestoreActionKind::Skip));
+
+        // Drift mode+mtime on identical bytes: metadata-only
+        // repair, no content write, under FailOnConflict too.
+        set_meta(&target.join("0-documents/a.txt"), 0o644, 1_700_000_000);
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        let drifted: Vec<_> = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == RestoreActionKind::Metadata)
+            .collect();
+        assert_eq!(drifted.len(), 1);
+        assert_eq!(drifted[0].rel_path, "0-documents/a.txt");
+        assert_eq!(plan.writable_bytes(), 0);
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.metadata_updated, 1);
+        assert_eq!(done.bytes, 0);
+        assert_eq!(mode_of(&target.join("0-documents/a.txt")), 0o751);
+        let md = fs::symlink_metadata(target.join("0-documents/a.txt")).unwrap();
+        assert_eq!(modified_unix(&md), 1_600_000_001);
+
+        // Content tampered after a Metadata plan: execute must
+        // refuse rather than bless foreign bytes with old metadata.
+        set_meta(&target.join("0-documents/a.txt"), 0o644, 1_700_000_000);
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        fs::write(target.join("0-documents/a.txt"), "tampered!").unwrap();
+        assert!(execute_restore(&plan).is_err());
+
+        // Overwriting a read-only restored file works when the
+        // snapshot content changed (explicit Overwrite policy).
+        fs::set_permissions(src.join("ro.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(src.join("ro.txt"), "unlocked v2").unwrap();
+        set_meta(&src.join("ro.txt"), 0o444, 1_600_000_009);
+        let report2 = run_backup(&job, 1_765_000_100).unwrap();
+        let plan = plan_restore(&report2.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read(target.join("0-documents/ro.txt")).unwrap(),
+            b"unlocked v2"
+        );
+        assert_eq!(mode_of(&target.join("0-documents/ro.txt")), 0o444);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_only_change_is_changed_and_mode_splices_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, job) = fixture();
+        let first = run_backup(&job, 1_765_000_000).unwrap();
+        fs::set_permissions(
+            job.sources[0].join("a.txt"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let second = run_backup(&job, 1_765_000_100).unwrap();
+        assert_eq!(second.diff.changed, vec!["0-documents/a.txt"]);
+        assert_eq!(second.new_chunks, 0, "bytes reused, only mode changed");
+        assert_eq!(
+            second.manifest.get("0-documents/a.txt").unwrap().mode,
+            Some(0o755)
+        );
+        let _ = first;
+        let text = second.manifest.to_text();
+        for evil in [
+            format!("{text}mode\t0-documents/nope.txt\t0644\n"),
+            format!("{text}mode\t0-documents/a.txt\t0644\n"),
+            text.replacen(
+                "mode\t0-documents/a.txt\t0755",
+                "mode\t0-documents/a.txt\t0999",
+                1,
+            ),
+            text.replacen(
+                "mode\t0-documents/a.txt\t0755",
+                "mode\t0-documents/a.txt\t10000",
+                1,
+            ),
+            text.replacen(
+                "mode\t0-documents/a.txt\t0755",
+                "mode\t0-documents/a.txt\t-755",
+                1,
+            ),
+        ] {
+            assert!(SnapshotManifest::from_text(&evil).is_err(), "{evil}");
+        }
+    }
+
     #[test]
     fn diff_and_formatting_helpers() {
         let entry = |rel: &str, hash: &str| FileEntry {
@@ -3224,6 +3633,7 @@ mod tests {
             modified_unix: 0,
             sha256_hex: hash.into(),
             chunks: Vec::new(),
+            mode: None,
         };
         let prev = SnapshotManifest {
             version: 1,
@@ -3329,6 +3739,8 @@ mod agent_audit_tests {
                 size: 5,
                 sha256_hex: "ab".repeat(32),
                 chunks: vec![],
+                modified_unix: 0,
+                mode: None,
             }],
             empty_dirs: vec![],
         };

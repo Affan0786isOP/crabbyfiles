@@ -527,6 +527,7 @@ mod tests {
             modified_unix: 1,
             sha256_hex: hash_byte.repeat(32),
             chunks: Vec::new(),
+            mode: None,
         }
     }
 
@@ -664,6 +665,7 @@ mod tests {
                 modified_unix: 1,
                 sha256_hex: crate::hex(&foundation::crypto::sha256(b"alpha")),
                 chunks: Vec::new(),
+                mode: None,
             }],
         };
         fs::write(

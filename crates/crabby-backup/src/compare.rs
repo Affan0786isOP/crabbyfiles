@@ -112,7 +112,13 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
                 diff.added.push(f.rel_path.clone());
                 diff.added_bytes += f.size;
             }
-            Some(old) if old.sha256_hex != f.sha256_hex || old.size != f.size => {
+            // Mode-only changes count too (both sides known);
+            // legacy manifests without modes invent no diff.
+            Some(old)
+                if old.sha256_hex != f.sha256_hex
+                    || old.size != f.size
+                    || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
+            {
                 diff.changed.push(f.rel_path.clone());
                 diff.changed_bytes += f.size;
             }
@@ -199,6 +205,8 @@ pub struct RestoreEstimate {
     pub overwrites: usize,
     pub renamed: usize,
     pub skipped_identical_or_existing: usize,
+    /// Identical-byte files needing only mode/mtime re-applied.
+    pub metadata_only: usize,
     pub conflicts: usize,
     /// Recorded empty directories the plan would create.
     pub empty_dirs_to_create: usize,
@@ -219,6 +227,9 @@ impl RestoreEstimate {
         }
         if self.renamed > 0 {
             s += &format!(", {} kept-both rename(s)", self.renamed);
+        }
+        if self.metadata_only > 0 {
+            s += &format!(", {} metadata-only", self.metadata_only);
         }
         if self.skipped_identical_or_existing > 0 {
             s += &format!(", {} skipped", self.skipped_identical_or_existing);
@@ -266,6 +277,7 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
                 est.renamed += 1;
             }
             RestoreActionKind::Skip => est.skipped_identical_or_existing += 1,
+            RestoreActionKind::Metadata => est.metadata_only += 1,
             RestoreActionKind::Fail => est.conflicts += 1,
         }
     }
@@ -337,6 +349,7 @@ mod tests {
                     modified_unix: 0,
                     sha256_hex: hash.to_string(),
                     chunks: Vec::new(),
+                    mode: None,
                 })
                 .collect(),
         }
