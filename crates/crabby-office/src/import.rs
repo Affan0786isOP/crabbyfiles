@@ -2144,7 +2144,8 @@ fn xlsx_sheet(
                 match formula {
                     Some(formula) => {
                         let formula = formula.trim().trim_start_matches('=').to_string();
-                        if formula.contains("_xlfn.") || formula.contains('[') {
+                        let normalized = normalize_xlsx_formula(&formula);
+                        if normalized.is_none() {
                             // Future/external functions the Crabby
                             // evaluator cannot run: keep the cached
                             // result, and say so.
@@ -2156,7 +2157,7 @@ fn xlsx_sheet(
                                 xlsx_cached_input(v, cell_type, shared, is_date, date1904, w)
                             });
                         } else {
-                            input = Some(format!("={formula}"));
+                            input = Some(format!("={}", normalized.unwrap()));
                         }
                     }
                     None => {
@@ -2268,6 +2269,68 @@ fn xlsx_sheet(
 }
 
 /// Cached `<v>` of a formula cell, as a literal input.
+/// Normalise an XLSX formula for the Crabby evaluator, or
+/// `None` when it uses a function/reference the evaluator
+/// cannot run (the caller then keeps the cached value and
+/// warns). Excel stores newer functions with the `_xlfn.`
+/// future-function prefix; XLOOKUP is implemented, so its
+/// prefix is stripped (also the `_xlfn._xlws.` dynamic-array
+/// spelling). Any other `_xlfn.` function, or an external
+/// `[Book]` reference outside a string literal, refuses.
+/// Prefix-looking text inside a string literal is data.
+fn normalize_xlsx_formula(formula: &str) -> Option<String> {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let starts_ci = |i: usize, pat: &str| -> bool {
+        let pat: Vec<char> = pat.chars().collect();
+        i + pat.len() <= chars.len()
+            && chars[i..i + pat.len()]
+                .iter()
+                .zip(&pat)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        i += 1;
+                        if chars.get(i) == Some(&'"') {
+                            out.push('"');
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '[' => return None,
+            '_' if starts_ci(i, "_xlfn.") => {
+                let mut j = i + "_xlfn.".len();
+                if starts_ci(j, "_xlws.") {
+                    j += "_xlws.".len();
+                }
+                if starts_ci(j, "XLOOKUP") && chars.get(j + 7) == Some(&'(') {
+                    out.push_str("XLOOKUP");
+                    i = j + 7;
+                } else {
+                    return None;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
 fn xlsx_cached_input(
     v: &str,
     cell_type: &str,
@@ -4115,6 +4178,36 @@ mod tests {
             report.warnings.iter().any(|w| w.contains("hyperlink")),
             "{:?}",
             report.warnings
+        );
+    }
+
+    #[test]
+    fn xlsx_xlookup_future_prefix_normalised_others_refused() {
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)").as_deref(),
+            Some("XLOOKUP(A1,B1:B3,C1:C3)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn._xlws.XLOOKUP(A1,B1:B3,C1:C3)").as_deref(),
+            Some("XLOOKUP(A1,B1:B3,C1:C3)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("SUM(A1:A3)").as_deref(),
+            Some("SUM(A1:A3)")
+        );
+        // Prefix / bracket text inside a string literal is data.
+        assert_eq!(
+            normalize_xlsx_formula("CONCAT(\"_xlfn.XLOOKUP(\",\"[x]\")").as_deref(),
+            Some("CONCAT(\"_xlfn.XLOOKUP(\",\"[x]\")")
+        );
+        // Other future functions and external references refuse
+        // (caller keeps the cached value and warns).
+        assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
+        assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
+        assert_eq!(normalize_xlsx_formula("[Book1]Sheet1!A1"), None);
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn.SORT(A1:A3)"),
+            None
         );
     }
 
