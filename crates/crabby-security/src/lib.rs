@@ -64,6 +64,193 @@ pub fn short_hash(h: &str) -> String {
     format!("{}…{}", &h[..12], &h[h.len() - 8..])
 }
 
+// ------------------------------------------------------------ private file I/O
+//
+// Shared by the vault (`vault::save_sealed`) and durable state
+// (`depth::PersistedState`). The pattern that matters: the temp
+// file name is unpredictable *and* created with `create_new`, so
+// a symlink planted at a guessed temp path is never followed
+// (the old predictable `<name>.tmp` + `File::create` wrote
+// through such a link and then renamed the link itself over the
+// target). Mode is `0600` from creation on unix, not chmodded
+// after the bytes are already on disk.
+
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".{name}.tmp-{}-{n}-{nanos}", std::process::id()))
+}
+
+/// Create `path`'s parent directories if needed. Returns the
+/// parent directory (`.` for a bare file name).
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    Ok(parent)
+}
+
+/// Stage `bytes` in a unique `create_new` temp file beside
+/// `path`, `0600` at creation on unix, written and fsynced.
+/// Nothing at `path` changes until [`commit_staged`]. On error
+/// the temp file is removed.
+pub(crate) fn stage_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    ensure_parent_dir(path)?;
+    let mut last_err = None;
+    for _ in 0..16 {
+        let tmp = unique_temp_path(path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("cannot write {}: {e}", tmp.display()));
+                drop(file);
+                match result {
+                    Ok(()) => return Ok(tmp),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("cannot create {}: {e}", tmp.display()));
+            }
+        }
+    }
+    Err(format!(
+        "cannot create a unique temp file beside {}: {}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = std::fs::File::open(&parent)
+            .map_err(|e| format!("cannot open {} for sync: {e}", parent.display()))?;
+        dir.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Rename a staged temp over `path` (replacing a destination
+/// symlink itself, never following it) and fsync the parent
+/// directory so the rename is durable.
+pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), String> {
+    std::fs::rename(tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    sync_parent_dir(path)
+}
+
+/// Atomically write `bytes` to `path` with private permissions:
+/// unique `create_new` temp (`0600` at creation on unix), fsync,
+/// rename, parent-directory fsync. A crash mid-write leaves the
+/// previous file intact; a planted temp symlink is never
+/// followed because the temp name is unpredictable and
+/// `create_new` refuses any pre-existing path.
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_private_temp(path, bytes)?;
+    if let Err(e) = commit_staged(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Read a whole file with a hard size cap. `Ok(None)` = the file
+/// does not exist. A present file that is a symlink, not a
+/// regular file, larger than `cap`, or unreadable is an error —
+/// callers must not silently fall back to defaults and later
+/// overwrite evidence they could not read.
+pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing to read it as security state",
+            path.display()
+        ));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400_000); // O_NOFOLLOW: no symlink swap after stat
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    // `take(cap + 1)` bounds memory even if the file grows
+    // between the stat above and the read.
+    file.take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > cap {
+        return Err(format!(
+            "{} grew past the {cap}-byte limit while reading; refusing it",
+            path.display()
+        ));
+    }
+    Ok(Some(buf))
+}
+
 // ------------------------------------------------------------------ status
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1614,30 +1801,110 @@ pub struct QuarantineEntry {
     pub state: QuarantineState,
 }
 
-/// Paths we refuse to quarantine: moving system binaries/libraries
-/// breaks the machine and is never what "quarantine this download"
-/// means. Pure, tested.
-pub fn quarantine_guard(path: &Path) -> Result<(), String> {
-    let s = path.to_string_lossy();
-    for prefix in [
-        "/usr/",
-        "/bin/",
-        "/sbin/",
-        "/lib/",
-        "/lib64/",
-        "/etc/",
-        "/boot/",
-        "/System/",
-        "C:\\Windows\\",
-    ] {
-        if s.starts_with(prefix) {
-            return Err(format!(
-                "refusing to quarantine a system path ({s}); use your package manager / system antivirus"
-            ));
+/// System roots we refuse to quarantine from (or restore into):
+/// moving system binaries/libraries breaks the machine and is
+/// never what "quarantine this download" means. Compared
+/// component-wise and case-insensitively, so `/usr` itself,
+/// `/USR/bin/ls` on a case-insensitive filesystem, and
+/// `C:\Windows` with no trailing separator are all caught.
+const SYSTEM_ROOTS: &[&[&str]] = &[
+    &["usr"],
+    &["bin"],
+    &["sbin"],
+    &["lib"],
+    &["lib64"],
+    &["etc"],
+    &["boot"],
+    &["system"],
+];
+
+fn is_system_path(path: &Path) -> bool {
+    // Windows drive paths arrive as one component on unix; check
+    // the string form too.
+    let s = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    // Any drive's \Windows root (SystemRoot is usually C:, but
+    // not always).
+    if s.len() >= 10
+        && s.as_bytes()[1] == b':'
+        && (&s[2..] == "/windows" || s[2..].starts_with("/windows/"))
+    {
+        return true;
+    }
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    // Only rooted paths can be system paths; a relative
+    // `usr/bin/ls` under the user's folder is not `/usr`.
+    if !path.is_absolute() {
+        return false;
+    }
+    SYSTEM_ROOTS
+        .iter()
+        .any(|root| comps.len() >= root.len() && comps[..root.len()] == **root)
+}
+
+/// Lexically absolutize and normalize `.`/`..` without touching
+/// the filesystem, so `Downloads/../../usr/bin/ls` is judged by
+/// where it actually points.
+fn normalize_absolute(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir => out.push("/"),
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(os) => out.push(os),
         }
     }
-    if path.is_dir() {
-        return Err("refusing to quarantine a directory; pick individual files".into());
+    out
+}
+
+/// Refuse system paths, judging the path three ways: lexically
+/// normalized (catches relative traversal and `/usr` itself),
+/// canonicalized when it exists (catches symlinks into system
+/// directories), and via the canonical parent + file name when
+/// only the parent exists (restore destinations, dangling
+/// links). Directories are refused too.
+pub fn quarantine_guard(path: &Path) -> Result<(), String> {
+    let normalized = normalize_absolute(path);
+    // Original form too: a Windows `C:\Windows` path is
+    // "relative" on unix and normalization would bury it under
+    // the cwd before the drive check could see it.
+    let mut candidates = vec![path.to_path_buf(), normalized.clone()];
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        candidates.push(canon);
+    } else if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            candidates.push(canon_parent.join(name));
+        }
+    }
+    if candidates.iter().any(|c| is_system_path(c)) {
+        return Err(format!(
+            "refusing to quarantine a system path ({}); use your package manager / system antivirus",
+            path.display()
+        ));
+    }
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.is_dir() {
+            return Err("refusing to quarantine a directory; pick individual files".into());
+        }
     }
     Ok(())
 }
@@ -1676,6 +1943,13 @@ impl QuarantineVerifyReport {
 #[derive(Clone, Debug, Default)]
 pub struct QuarantineStore {
     pub entries: Vec<QuarantineEntry>,
+    /// Directory held bytes must live in, when known (set by
+    /// `quarantine_file` and by `PersistedState::load`).
+    /// Restore/delete/verify refuse stored paths outside it, so
+    /// a tampered registry cannot turn delete into an
+    /// arbitrary-file-delete primitive. Not serialized: it is
+    /// derived from the state directory.
+    pub quarantine_dir: Option<PathBuf>,
     next_id: u64,
 }
 
@@ -1683,6 +1957,7 @@ impl QuarantineStore {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            quarantine_dir: None,
             next_id: 1,
         }
     }
@@ -1691,6 +1966,26 @@ impl QuarantineStore {
             .iter()
             .filter(|e| e.state == QuarantineState::Held)
             .collect()
+    }
+    fn push_entry(
+        &mut self,
+        hash: &FileHash,
+        stored_path: Option<PathBuf>,
+        reason: impl Into<String>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.entries.push(QuarantineEntry {
+            id,
+            original_path: hash.path.clone(),
+            stored_path,
+            sha256: hash.sha256.clone(),
+            size: hash.size,
+            reason: reason.into(),
+            quarantined_unix: now_unix(),
+            state: QuarantineState::Held,
+        });
+        id
     }
     /// Record a held file (model). Deduplicates a still-held entry
     /// with the same path+hash instead of stacking copies.
@@ -1707,68 +2002,255 @@ impl QuarantineStore {
         }) {
             return e.id;
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        self.entries.push(QuarantineEntry {
-            id,
-            original_path: hash.path.clone(),
-            stored_path,
-            sha256: hash.sha256.clone(),
-            size: hash.size,
-            reason: reason.into(),
-            quarantined_unix: now_unix(),
-            state: QuarantineState::Held,
-        });
-        id
+        self.push_entry(hash, stored_path, reason)
     }
 
-    /// Actually move a file into `dir` under its hash name, strip
-    /// execute bits (unix), and record it. Cross-device safe via
-    /// copy+remove fallback. The original is only removed after the
-    /// copy is verified by re-hashing.
+    /// A stored path is trustworthy only if it looks like one
+    /// this store created: absolute, inside the known quarantine
+    /// directory when one is known, and named
+    /// `<hash…>.quarantined` for the entry's recorded hash (full
+    /// hash in current names, short-hash prefix in older ones).
+    /// Anything else is a tampered/foreign registry entry and
+    /// must not be restored, deleted, or vouched for.
+    fn validate_stored_path(&self, e: &QuarantineEntry, stored: &Path) -> Result<(), String> {
+        let name = stored
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let sha_prefix = e.sha256.get(..12.min(e.sha256.len())).unwrap_or("");
+        let stem_ok = !sha_prefix.is_empty()
+            && name.strip_suffix(".quarantined").is_some_and(|stem| {
+                stem == e.sha256
+                    || stem.starts_with(&format!("{}-", e.sha256))
+                    || stem.starts_with(sha_prefix)
+            });
+        if !stored.is_absolute() || !stem_ok {
+            return Err(format!(
+                "quarantine entry {} has an untrusted stored path ({}); refusing to touch it",
+                e.id,
+                stored.display()
+            ));
+        }
+        if let Some(dir) = &self.quarantine_dir {
+            let parent_ok = stored.parent().is_some_and(|parent| {
+                normalize_absolute(parent) == normalize_absolute(dir)
+                    || std::fs::canonicalize(parent)
+                        .ok()
+                        .zip(std::fs::canonicalize(dir).ok())
+                        .is_some_and(|(a, b)| a == b)
+            });
+            if !parent_ok {
+                return Err(format!(
+                    "quarantine entry {} stored path {} is outside the quarantine directory {}; refusing to touch it",
+                    e.id,
+                    stored.display(),
+                    dir.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Actually move a file into `dir` under a unique hash name,
+    /// strip execute bits (unix), and record it. Symlinks and
+    /// non-regular files are refused (quarantining through a
+    /// link would move/chmod its target). The stored name is
+    /// reserved with `create_new`, so an existing quarantined
+    /// file is never overwritten on a name collision.
+    /// Cross-device safe via copy+remove fallback; the original
+    /// is only removed after the copy's hash is verified.
     pub fn quarantine_file(
         &mut self,
         path: &Path,
         dir: &Path,
         reason: &str,
     ) -> Result<u64, String> {
+        use std::io::{Read, Seek, SeekFrom, Write};
         quarantine_guard(path)?;
-        let hash = hash_file(path)?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("quarantine dir: {e}"))?;
-        let name = format!("{}.quarantined", short_hash(&hash.sha256).replace('…', "-"));
-        let stored = dir.join(name);
-        if std::fs::rename(path, &stored).is_err() {
-            std::fs::copy(path, &stored).map_err(|e| format!("copy to quarantine: {e}"))?;
-            let check = hash_file(&stored)?;
-            if check.sha256 != hash.sha256 {
-                let _ = std::fs::remove_file(&stored);
-                return Err("quarantine copy failed hash verification; original kept".into());
+        let md = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if md.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to quarantine a symlink ({}); quarantine the target file directly if that is what you mean",
+                path.display()
+            ));
+        }
+        if !md.is_file() {
+            return Err(format!(
+                "refusing to quarantine {}: not a regular file",
+                path.display()
+            ));
+        }
+        // Hash through an open handle so the bytes hashed are
+        // the bytes later copied on the cross-device path.
+        let mut source = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        if !source.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err(format!(
+                "refusing to quarantine {}: not a regular file",
+                path.display()
+            ));
+        }
+        let mut hasher = foundation::crypto::Sha256::new();
+        let mut size = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = source
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
             }
-            std::fs::remove_file(path).map_err(|e| format!("remove original: {e}"))?;
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        let hash = FileHash {
+            path: path.to_path_buf(),
+            size,
+            sha256: hex(&hasher.finalize()),
+        };
+
+        std::fs::create_dir_all(dir).map_err(|e| format!("quarantine dir: {e}"))?;
+        let dir_md = std::fs::symlink_metadata(dir).map_err(|e| format!("quarantine dir: {e}"))?;
+        if dir_md.file_type().is_symlink() || !dir_md.is_dir() {
+            return Err(format!(
+                "quarantine directory {} is not a real directory; refusing to store held files through it",
+                dir.display()
+            ));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&stored, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
-        Ok(self.record(&hash, Some(stored), reason))
+        let dir_abs = normalize_absolute(dir);
+
+        // Reserve a unique stored name with create_new: a
+        // collision (same content quarantined twice, or a
+        // planted file) gets a fresh name, never an overwrite.
+        let mut reserved: Option<(PathBuf, std::fs::File)> = None;
+        for _ in 0..16 {
+            let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("{}-{}-{}.quarantined", hash.sha256, std::process::id(), n);
+            let stored = dir_abs.join(name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&stored) {
+                Ok(file) => {
+                    reserved = Some((stored, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot create quarantine file: {e}")),
+            }
+        }
+        let (stored, mut stored_file) =
+            reserved.ok_or("cannot allocate a unique quarantine file name")?;
+
+        // Same-device: rename over our own reserved placeholder.
+        // Cross-device (or any rename failure): stream-copy from
+        // the hashed handle into the reserved file, verifying
+        // the copy hash before removing the original.
+        if std::fs::rename(path, &stored).is_err() {
+            let copy_result = (|| -> Result<(), String> {
+                source
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("rewind {}: {e}", path.display()))?;
+                let mut copy_hasher = foundation::crypto::Sha256::new();
+                let mut copied = 0u64;
+                loop {
+                    let n = source
+                        .read(&mut buf)
+                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    copy_hasher.update(&buf[..n]);
+                    copied += n as u64;
+                    stored_file
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("copy to quarantine: {e}"))?;
+                }
+                stored_file
+                    .sync_all()
+                    .map_err(|e| format!("sync quarantine copy: {e}"))?;
+                if hex(&copy_hasher.finalize()) != hash.sha256 || copied != hash.size {
+                    return Err("quarantine copy failed hash verification; original kept".into());
+                }
+                Ok(())
+            })();
+            if let Err(e) = copy_result {
+                drop(stored_file);
+                let _ = std::fs::remove_file(&stored);
+                return Err(e);
+            }
+            drop(source);
+            if let Err(e) = std::fs::remove_file(path) {
+                // Copy is verified and held; report that the
+                // original could not be removed rather than
+                // pretending the quarantine is clean.
+                self.quarantine_dir = Some(dir_abs);
+                let id = self.push_entry(&hash, Some(stored), reason);
+                return Err(format!(
+                    "quarantined as entry {id} but could not remove the original {}: {e}",
+                    path.display()
+                ));
+            }
+        } else {
+            // Renamed inode keeps the source's permissions;
+            // tighten via a handle, after confirming the stored
+            // path is still a regular non-symlink file.
+            match std::fs::symlink_metadata(&stored) {
+                Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+                    if let Ok(f) = std::fs::File::open(&stored) {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                        }
+                        let _ = f.sync_all();
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "quarantined file {} changed type during move; entry not recorded",
+                        stored.display()
+                    ));
+                }
+            }
+        }
+        drop(stored_file);
+        self.quarantine_dir = Some(dir_abs);
+        // Bypass record()'s dedupe: this physical copy needs its
+        // own entry even if identical content is already held.
+        Ok(self.push_entry(&hash, Some(stored), reason))
     }
 
     pub fn restore(&mut self, id: u64) -> Result<(), String> {
-        let e = self
+        use std::io::{Read, Write};
+        let idx = self
             .entries
-            .iter_mut()
-            .find(|e| e.id == id)
+            .iter()
+            .position(|e| e.id == id)
             .ok_or_else(|| format!("no quarantine entry {id}"))?;
-        if e.state != QuarantineState::Held {
-            return Err(format!("entry {id} is {}, not held", e.state.label()));
+        if self.entries[idx].state != QuarantineState::Held {
+            return Err(format!(
+                "entry {id} is {}, not held",
+                self.entries[idx].state.label()
+            ));
         }
-        if let Some(stored) = &e.stored_path {
+        if let Some(stored) = self.entries[idx].stored_path.clone() {
+            self.validate_stored_path(&self.entries[idx], &stored)?;
             // Never restore bytes that no longer match the hash
             // recorded at quarantine time: a tampered or rotted
             // quarantine file must stay held and be reported, not
             // silently put back where the user will run/open it.
-            match std::fs::symlink_metadata(stored) {
+            match std::fs::symlink_metadata(&stored) {
                 Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
                     return Err(format!(
                         "quarantined file {} is not a regular file; refusing to restore",
@@ -1783,56 +2265,139 @@ impl QuarantineStore {
                     ));
                 }
             }
-            let check = hash_file(stored)?;
-            if check.sha256 != e.sha256 || check.size != e.size {
+            let check = hash_file(&stored)?;
+            if check.sha256 != self.entries[idx].sha256 || check.size != self.entries[idx].size {
                 return Err(format!(
-                    "quarantined file {} no longer matches its recorded hash                      (recorded {}, now {}); refusing to restore, entry stays held",
+                    "quarantined file {} no longer matches its recorded hash (recorded {}, now {}); refusing to restore, entry stays held",
                     stored.display(),
-                    short_hash(&e.sha256),
+                    short_hash(&self.entries[idx].sha256),
                     short_hash(&check.sha256)
                 ));
             }
-            if e.original_path.exists() {
+            let original = self.entries[idx].original_path.clone();
+            // A tampered registry must not restore into a system
+            // directory, and an existing destination — including
+            // a dangling symlink, which `exists()` misses — is
+            // never overwritten.
+            quarantine_guard(&original)?;
+            if std::fs::symlink_metadata(&original).is_ok() {
                 return Err(format!(
                     "{} already exists; not overwriting it",
-                    e.original_path.display()
+                    original.display()
                 ));
             }
-            if let Some(parent) = e.original_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Some(parent) = original.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                }
             }
-            if std::fs::rename(stored, &e.original_path).is_err() {
-                std::fs::copy(stored, &e.original_path)
-                    .map_err(|err| format!("restore copy: {err}"))?;
-                std::fs::remove_file(stored).map_err(|err| format!("restore cleanup: {err}"))?;
+            // Re-check after creating parents (a parent symlink
+            // into a system dir is judged canonically now).
+            quarantine_guard(&original)?;
+            // No-clobber move: hard-link fails if the destination
+            // appeared in the meantime, unlike rename. Fall back
+            // to a create_new copy cross-device.
+            if std::fs::hard_link(&stored, &original).is_ok() {
+                std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
+            } else {
+                if std::fs::symlink_metadata(&original).is_ok() {
+                    return Err(format!(
+                        "{} already exists; not overwriting it",
+                        original.display()
+                    ));
+                }
+                let mut src =
+                    std::fs::File::open(&stored).map_err(|err| format!("restore open: {err}"))?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut dst = opts
+                    .open(&original)
+                    .map_err(|err| format!("restore create: {err}"))?;
+                let copy_result = (|| -> Result<(), String> {
+                    let mut hasher = foundation::crypto::Sha256::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = src
+                            .read(&mut buf)
+                            .map_err(|err| format!("restore read: {err}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        dst.write_all(&buf[..n])
+                            .map_err(|err| format!("restore copy: {err}"))?;
+                    }
+                    dst.sync_all()
+                        .map_err(|err| format!("restore sync: {err}"))?;
+                    if hex(&hasher.finalize()) != self.entries[idx].sha256 {
+                        return Err(
+                            "restored copy failed hash verification; entry stays held".into()
+                        );
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = copy_result {
+                    drop(dst);
+                    // Only the file we just created is removed.
+                    let _ = std::fs::remove_file(&original);
+                    return Err(e);
+                }
+                drop(dst);
+                std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
             }
+            let _ = sync_parent_dir(&original);
         }
-        e.state = QuarantineState::Restored;
+        self.entries[idx].state = QuarantineState::Restored;
         Ok(())
     }
 
     pub fn delete(&mut self, id: u64) -> Result<(), String> {
-        let e = self
+        let idx = self
             .entries
-            .iter_mut()
-            .find(|e| e.id == id)
+            .iter()
+            .position(|e| e.id == id)
             .ok_or_else(|| format!("no quarantine entry {id}"))?;
-        if e.state != QuarantineState::Held {
-            return Err(format!("entry {id} is {}, not held", e.state.label()));
+        if self.entries[idx].state != QuarantineState::Held {
+            return Err(format!(
+                "entry {id} is {}, not held",
+                self.entries[idx].state.label()
+            ));
         }
-        if let Some(stored) = &e.stored_path {
-            if stored.exists() {
-                std::fs::remove_file(stored).map_err(|err| format!("delete: {err}"))?;
+        if let Some(stored) = self.entries[idx].stored_path.clone() {
+            // A tampered registry entry pointing outside the
+            // quarantine directory (or at a non-quarantine name)
+            // is refused, not deleted: delete must never become
+            // an arbitrary-file-delete primitive.
+            self.validate_stored_path(&self.entries[idx], &stored)?;
+            match std::fs::symlink_metadata(&stored) {
+                Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+                    return Err(format!(
+                        "quarantined file {} is not a regular file; refusing to delete through it",
+                        stored.display()
+                    ));
+                }
+                Ok(_) => {
+                    std::fs::remove_file(&stored).map_err(|err| format!("delete: {err}"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("delete: {e}")),
             }
         }
-        e.state = QuarantineState::Deleted;
+        self.entries[idx].state = QuarantineState::Deleted;
         Ok(())
     }
 
     /// Re-hash every held file and compare with the hash recorded
-    /// at quarantine time. Model-only entries (no stored path) are
-    /// reported `unverifiable`, never counted as ok: nobody can
-    /// vouch for bytes this store does not hold.
+    /// at quarantine time. Model-only entries (no stored bytes)
+    /// are reported `unverifiable`, never counted as ok: nobody
+    /// can vouch for bytes this store does not hold. Entries
+    /// whose stored path fails validation count as tampered.
     pub fn verify_held(&self) -> QuarantineVerifyReport {
         let mut report = QuarantineVerifyReport::default();
         for e in self
@@ -1844,6 +2409,10 @@ impl QuarantineStore {
                 report.unverifiable.push(e.id);
                 continue;
             };
+            if self.validate_stored_path(e, stored).is_err() {
+                report.tampered.push(e.id);
+                continue;
+            }
             match std::fs::symlink_metadata(stored) {
                 Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
                     report.tampered.push(e.id)
@@ -1882,18 +2451,34 @@ impl QuarantineStore {
         out
     }
     pub fn parse(text: &str) -> Result<Self, String> {
+        // Hostile-registry bounds, independent of the caller's
+        // file-size cap: entry count and per-field length.
+        const MAX_ENTRIES: usize = 100_000;
+        const MAX_FIELD_LEN: usize = 16 * 1024;
         let mut store = Self::new();
         for (i, line) in text.lines().enumerate() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if store.entries.len() >= MAX_ENTRIES {
+                return Err(format!("quarantine registry exceeds {MAX_ENTRIES} entries"));
+            }
             let f: Vec<&str> = line.split('\t').collect();
             if f.len() != 8 {
                 return Err(format!("quarantine line {}: expected 8 fields", i + 1));
             }
+            if f.iter().any(|field| field.len() > MAX_FIELD_LEN) {
+                return Err(format!(
+                    "line {}: field exceeds {MAX_FIELD_LEN} bytes",
+                    i + 1
+                ));
+            }
             let id: u64 = f[0]
                 .parse()
                 .map_err(|_| format!("line {}: bad id", i + 1))?;
+            if id == 0 || id == u64::MAX {
+                return Err(format!("line {}: bad id", i + 1));
+            }
             let state = match f[1] {
                 "Held" => QuarantineState::Held,
                 "Restored" => QuarantineState::Restored,
@@ -3052,6 +3637,139 @@ mod tests {
         assert!(QuarantineStore::parse(&format!("{good}{line}\n")).is_err());
         let bad_hash = good.replacen(&store.entries[0].sha256, "xyz", 1);
         assert!(QuarantineStore::parse(&bad_hash).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_guard_canonical_and_case_variants() {
+        for bad in [
+            "/usr",
+            "/USR/bin/ls",
+            "/etc",
+            "/home/u/../../usr/bin/ls",
+            "C:\\Windows",
+            "C:\\Windows\\System32\\evil.exe",
+            "c:\\windows\\evil.exe",
+        ] {
+            assert!(quarantine_guard(Path::new(bad)).is_err(), "{bad}");
+        }
+        assert!(quarantine_guard(Path::new("/home/u/Downloads/x.bin")).is_ok());
+        assert!(quarantine_guard(Path::new("/home/u/usr/bin/ls")).is_ok());
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("crabby-sec-guard-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let link = dir.join("passwd-link");
+            std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+            assert!(
+                quarantine_guard(&link).is_err(),
+                "symlink into /etc refused"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn quarantine_symlink_source_and_collision_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-qc-{}", std::process::id()));
+        let qdir = dir.join("quarantine");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&qdir).unwrap();
+        // A pre-existing file in the quarantine dir (e.g. an
+        // older held file under the old short-hash name) must
+        // never be overwritten.
+        let planted = qdir.join("pre-existing.quarantined");
+        std::fs::write(&planted, b"keep me").unwrap();
+
+        let f = dir.join("suspect.bin");
+        std::fs::write(&f, b"payload").unwrap();
+        let mut store = QuarantineStore::new();
+        let id1 = store.quarantine_file(&f, &qdir, "one").unwrap();
+        // Same path + same content again: a second physical copy
+        // gets its own entry and stored file.
+        std::fs::write(&f, b"payload").unwrap();
+        let id2 = store.quarantine_file(&f, &qdir, "two").unwrap();
+        assert_ne!(id1, id2);
+        let stored: Vec<_> = store
+            .entries
+            .iter()
+            .map(|e| e.stored_path.clone().unwrap())
+            .collect();
+        assert_ne!(stored[0], stored[1]);
+        for p in &stored {
+            assert_eq!(std::fs::read(p).unwrap(), b"payload");
+        }
+        assert_eq!(std::fs::read(&planted).unwrap(), b"keep me");
+        assert_eq!(store.verify_held().ok.len(), 2);
+
+        #[cfg(unix)]
+        {
+            // Symlink source refused; target untouched.
+            let target = dir.join("target.bin");
+            std::fs::write(&target, b"real").unwrap();
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(store.quarantine_file(&link, &qdir, "link").is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"real");
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_tampered_registry_cannot_delete_or_restore_outside() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-qt-{}", std::process::id()));
+        let qdir = dir.join("quarantine");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&qdir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        let hash = hash_file(&victim).unwrap();
+
+        // Registry entry pointing straight at the victim.
+        let mut store = QuarantineStore::new();
+        store.quarantine_dir = Some(qdir.clone());
+        let id = store.record(&hash, Some(victim.clone()), "tampered");
+        assert!(store.delete(id).is_err());
+        assert!(store.restore(id).is_err());
+        assert_eq!(store.verify_held().tampered, vec![id]);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        assert_eq!(store.entries[0].state, QuarantineState::Held);
+
+        // Even a quarantine-shaped name outside the quarantine
+        // directory is refused when the directory is known.
+        let outside = dir.join(format!("{}-1.quarantined", hash.sha256));
+        std::fs::write(&outside, b"important").unwrap();
+        let mut store2 = QuarantineStore::new();
+        store2.quarantine_dir = Some(qdir);
+        let id2 = store2.record(&hash, Some(outside.clone()), "tampered");
+        assert!(store2.delete(id2).is_err());
+        assert!(store2.restore(id2).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"important");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_restore_refuses_dangling_symlink_destination() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-qd-{}", std::process::id()));
+        let qdir = dir.join("quarantine");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("suspect.bin");
+        std::fs::write(&f, b"payload").unwrap();
+        let mut store = QuarantineStore::new();
+        let id = store.quarantine_file(&f, &qdir, "test").unwrap();
+        // Dangling symlink at the destination: `exists()` says
+        // false, but restore must not write through it.
+        std::os::unix::fs::symlink(dir.join("nowhere"), &f).unwrap();
+        assert!(store.restore(id).is_err());
+        assert!(f.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(store.entries[0].state, QuarantineState::Held);
+        std::fs::remove_file(&f).unwrap();
+        store.restore(id).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"payload");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
