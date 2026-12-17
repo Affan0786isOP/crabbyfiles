@@ -408,13 +408,34 @@ impl PdfDocument {
         }
         if !ok {
             doc.scan_objects();
+            doc.expand_object_streams_fallback();
         }
         if dict_get(&doc.trailer, "Encrypt").is_some() {
             return Err(unsupported("encrypted pdf"));
         }
-        doc.collect_pages()?;
-        if doc.pages.is_empty() {
-            return Err(corrupt("pdf has no pages"));
+        let first_collect = doc.collect_pages();
+        if first_collect.is_err() || doc.pages.is_empty() {
+            // Partial xref that cannot reach the catalog — the
+            // classic case is a hybrid file whose /XRefStm
+            // companion is corrupt: the table half read fine
+            // but the catalog/pages live in an object stream
+            // only the companion locates. Recover the way the
+            // scan layer does (plain-object scan + object-stream
+            // expansion, filling only numbers the xref does not
+            // claim, so Free/stale entries are never resurrected)
+            // and retry once. The scan layer still reports the
+            // defect; rendering recovers instead of refusing a
+            // document whose objects are all present.
+            if ok {
+                doc.scan_objects();
+                doc.expand_object_streams_fallback();
+                doc.collect_pages()?;
+            } else if let Err(e) = first_collect {
+                return Err(e);
+            }
+            if doc.pages.is_empty() {
+                return Err(corrupt("pdf has no pages"));
+            }
         }
         Ok(doc)
     }
@@ -538,8 +559,24 @@ impl PdfDocument {
         let prev = dict_get(&trailer, "Prev").and_then(|o| o.as_i64());
         let mut companion_prev = None;
         while let Some(at) = xref_stm.take() {
+            // A negative offset, a self-pointer/cycle (already
+            // visited), or a pointer at a classic table instead
+            // of a stream is a corrupt hybrid pointer: ignore
+            // the companion rather than merging a stale table
+            // with stream-wins precedence. The scan layer
+            // reports the defect; rendering stays lenient.
+            if at < 0 {
+                break;
+            }
             let at = at as usize;
             if visited.contains(&at) || visited.len() > 32 {
+                break;
+            }
+            let mut pos = at;
+            while pos < self.data.len() && self.data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if self.data[pos.min(self.data.len())..].starts_with(b"xref") {
                 break;
             }
             visited.push(at);
@@ -711,8 +748,15 @@ impl PdfDocument {
 
     /// Fallback: scan for `n g obj` and take the last occurrence of each,
     /// plus the last trailer/catalog we can find.
+    /// Plain-object scan fallback. Fills only numbers the xref
+    /// does not claim — a claimed entry (including `Free`)
+    /// always wins over a plain copy found in the bytes, so a
+    /// deleted or superseded object is never resurrected.
+    /// Among unclaimed plain copies, the later one wins (the
+    /// newest incremental revision sits last in the file).
     fn scan_objects(&mut self) {
         let data = &self.data;
+        let mut scanned: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut i = 0usize;
         while i + 4 < data.len() {
             if &data[i..i + 4] == b" obj" || &data[i..i + 4] == b"\nobj" {
@@ -743,7 +787,10 @@ impl PdfDocument {
                 }
                 if parts.len() == 2 {
                     let num = parts[1] as u32;
-                    self.xref.insert(num, XrefEntry::Normal(end));
+                    if !self.xref.contains_key(&num) || scanned.contains(&num) {
+                        self.xref.insert(num, XrefEntry::Normal(end));
+                        scanned.insert(num);
+                    }
                 }
                 i += 4;
             } else {
@@ -769,6 +816,60 @@ impl PdfDocument {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// Object-stream expansion for the scan fallback: every
+    /// `/ObjStm` the xref/plain scan can see contributes its
+    /// contained objects as compressed entries, filling only
+    /// numbers not already claimed. This is what recovers a
+    /// hybrid file whose `/XRefStm` companion is corrupt — the
+    /// table locates the object stream itself, and the stream
+    /// header names the catalog/pages inside it.
+    fn expand_object_streams_fallback(&mut self) {
+        let mut stm_nums: Vec<u32> = self
+            .xref
+            .iter()
+            .filter(|(_, e)| matches!(e, XrefEntry::Normal(_)))
+            .map(|(n, _)| *n)
+            .collect();
+        stm_nums.sort_unstable();
+        for stm in stm_nums {
+            let (dict, raw) = match self.get_object(stm) {
+                Obj::Stream(d, r)
+                    if dict_get(&d, "Type").and_then(|o| o.as_name()) == Some("ObjStm") =>
+                {
+                    (d, r)
+                }
+                _ => continue,
+            };
+            let (Some(count), Some(first)) = (
+                dict_get(&dict, "N").and_then(|o| o.as_i64()),
+                dict_get(&dict, "First").and_then(|o| o.as_i64()),
+            ) else {
+                continue;
+            };
+            if !(0..=1_000_000).contains(&count) || first < 0 {
+                continue;
+            }
+            let Ok(decoded) = self.decode_stream(&dict, &raw) else {
+                continue;
+            };
+            if (first as usize) > decoded.len() {
+                continue;
+            }
+            let mut lex = Lexer::new(&decoded, 0);
+            for index in 0..count {
+                let (Some(num), Some(_off)) = (
+                    lex.keyword().and_then(|t| t.parse::<u32>().ok()),
+                    lex.keyword().and_then(|t| t.parse::<usize>().ok()),
+                ) else {
+                    break;
+                };
+                self.xref
+                    .entry(num)
+                    .or_insert(XrefEntry::Compressed(stm, index as u32));
             }
         }
     }
@@ -4121,6 +4222,59 @@ mod tests {
             dark_count(&img, 50, 92, 250, 192) > 1000,
             "black rect rendered"
         );
+    }
+
+    #[test]
+    fn hybrid_corrupt_xref_stm_recovers_via_object_stream_scan() {
+        // Corrupt companion pointers (past EOF, negative, at a
+        // stale classic table appended after %%EOF): the table
+        // half alone cannot reach the compressed catalog, so
+        // open must recover via plain scan + object-stream
+        // expansion instead of refusing — and the stale table
+        // must not merge with stream-wins precedence (its
+        // free entry for the object stream would lose the
+        // catalog again). The crabby-pdf scan layer reports
+        // the defect; rendering recovers.
+        let (data, table_at) = hybrid_fixture();
+        let with_value = |bytes: &[u8], value: &str| -> Vec<u8> {
+            let at = bytes.windows(9).position(|w| w == b"/XRefStm ").unwrap() + 9;
+            let digits = bytes[at..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let mut out = bytes[..at].to_vec();
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(&bytes[at + digits..]);
+            out
+        };
+        let mut stale = data.clone();
+        let stale_at = stale.len();
+        stale.extend_from_slice(
+            b"xref\n11 1\n0000000000 65535 f \n\
+              trailer\n<< /Size 14 /Root 1 0 R /Info 10 0 R >>\n",
+        );
+        let stale = with_value(&stale, &stale_at.to_string());
+
+        for (name, bytes) in [
+            ("past end of file", with_value(&data, "999999")),
+            ("negative offset", with_value(&data, "-5")),
+            ("self-pointer", with_value(&data, &table_at.to_string())),
+            ("stale classic table", stale),
+        ] {
+            let doc = PdfDocument::open(&bytes)
+                .unwrap_or_else(|e| panic!("{name}: corrupt /XRefStm must recover: {e:?}"));
+            assert_eq!(doc.page_count(), 1, "{name}");
+            assert!(
+                matches!(doc.xref.get(&1), Some(XrefEntry::Compressed(11, _))),
+                "{name}: catalog recovered from object stream: {:?}",
+                doc.xref.get(&1)
+            );
+            assert!(
+                matches!(doc.xref.get(&11), Some(XrefEntry::Normal(_))),
+                "{name}: object stream itself not freed by stale table: {:?}",
+                doc.xref.get(&11)
+            );
+        }
     }
 
     #[test]

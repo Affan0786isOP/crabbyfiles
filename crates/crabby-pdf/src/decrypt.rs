@@ -564,6 +564,14 @@ fn startxref_candidates(data: &[u8]) -> Vec<usize> {
 /// buffered entries only fill gaps. The companion's own
 /// `/Prev` is an older revision and is followed after the
 /// merge, alongside this section's `/Prev`.
+///
+/// Corrupt hybrid pointers are errors naming `/XRefStm`, same
+/// as the scan layer: a non-integer/negative value, a
+/// self-pointer/cycle, a pointer at a classic table instead
+/// of a stream (merging it would let stale entries beat this
+/// revision's), or an unreadable companion. The buffered
+/// table entries still merge before the error returns, so a
+/// caller recovering a partial chain keeps this revision.
 fn read_xref_chain(
     data: &[u8],
     offset: usize,
@@ -576,28 +584,88 @@ fn read_xref_chain(
     }
     let mut local: BTreeMap<u32, Entry> = BTreeMap::new();
     let trailer = read_xref_section(data, offset, &mut local)?;
-    let trailer_number = |dict: &Vec<(Vec<u8>, Value)>, key: &[u8]| {
-        dict_get(dict, key)
-            .and_then(Value::as_int)
-            .and_then(|n| usize::try_from(n).ok())
+    // `Ok(None)` = key absent; present-but-not-a-non-negative-
+    // integer (negative, fractional, name, `12 0 R`) is corrupt,
+    // not silently absent.
+    let trailer_offset = |dict: &Vec<(Vec<u8>, Value)>, key: &[u8]| -> Result<Option<usize>> {
+        match dict_get(dict, key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "trailer /{} is not a non-negative integer byte offset",
+                        String::from_utf8_lossy(key)
+                    ))
+                }),
+        }
     };
-    let mut xref_stm = trailer_number(&trailer, b"XRefStm");
-    let prev = trailer_number(&trailer, b"Prev");
+    let mut first_error: Option<DecryptError> = None;
+    let mut xref_stm = match trailer_offset(&trailer, b"XRefStm") {
+        Ok(v) => v,
+        Err(e) => {
+            first_error.get_or_insert(e);
+            None
+        }
+    };
+    let prev = match trailer_offset(&trailer, b"Prev") {
+        Ok(v) => v,
+        Err(e) => {
+            first_error.get_or_insert(e);
+            None
+        }
+    };
     trailers.push(trailer);
-    let mut first_error = None;
     let mut companion_prev = None;
+    let mut companion_seen: HashSet<usize> = HashSet::from([offset]);
     while let Some(at) = xref_stm.take() {
-        if !visited.insert(at) || visited.len() > 64 {
+        if companion_seen.contains(&at) {
+            first_error.get_or_insert(corrupt(format!(
+                "hybrid /XRefStm at byte {at} points back at a section \
+                 already in this revision (self-pointer or cycle)"
+            )));
+            break;
+        }
+        if visited.contains(&at) || visited.len() > 64 {
+            break;
+        }
+        companion_seen.insert(at);
+        visited.insert(at);
+        let mut pos = at;
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if data[pos.min(data.len())..].starts_with(b"xref") {
+            first_error.get_or_insert(corrupt(format!(
+                "hybrid /XRefStm at byte {at} points at a classic \
+                 cross-reference table, not a cross-reference stream"
+            )));
             break;
         }
         match read_xref_section(data, at, entries) {
             Ok(companion) => {
-                xref_stm = trailer_number(&companion, b"XRefStm");
-                companion_prev = companion_prev.or_else(|| trailer_number(&companion, b"Prev"));
+                match trailer_offset(&companion, b"XRefStm") {
+                    Ok(v) => xref_stm = v,
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+                match trailer_offset(&companion, b"Prev") {
+                    Ok(v) => companion_prev = companion_prev.or(v),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
                 trailers.push(companion);
             }
             Err(e) => {
-                first_error.get_or_insert(e);
+                let msg = match e {
+                    DecryptError::Corrupt(m) => m,
+                    other => other.to_string(),
+                };
+                first_error.get_or_insert(corrupt(format!("hybrid /XRefStm at byte {at}: {msg}")));
                 break;
             }
         }
@@ -2334,6 +2402,81 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&stream)
         );
+    }
+
+    #[test]
+    fn hybrid_corrupt_xref_stm_pointers_error_not_silent() {
+        // Same corrupt-pointer contract as the scan layer: the
+        // decrypt chain must name /XRefStm in an error instead
+        // of silently dropping the companion (which, on an
+        // encrypted hybrid file, would lose every compressed
+        // object without a word), and a pointer at a classic
+        // table must not merge that table with stream-wins
+        // precedence. The current revision's table entries
+        // still merge before the error returns.
+        let pdf = crate::sample::hybrid_sample_pdf();
+        let table_at = {
+            let text = String::from_utf8_lossy(&pdf);
+            text.rfind("startxref")
+                .and_then(|at| {
+                    text[at + 9..]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                })
+                .unwrap()
+        };
+        let with_value = |value: &str| -> Vec<u8> {
+            let at = pdf.windows(9).position(|w| w == b"/XRefStm ").unwrap() + 9;
+            let digits = pdf[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let mut out = pdf[..at].to_vec();
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(&pdf[at + digits..]);
+            out
+        };
+        // Stale table appended after %%EOF freeing object 5,
+        // which this revision's table marks in use.
+        let mut stale = pdf.clone();
+        let stale_at = stale.len();
+        stale.extend_from_slice(
+            b"xref\n5 1\n0000000000 65535 f \n\
+              trailer\n<< /Size 13 /Root 1 0 R /Info 10 0 R >>\n",
+        );
+        let stale = {
+            let at = stale.windows(9).position(|w| w == b"/XRefStm ").unwrap() + 9;
+            let digits = stale[at..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let mut out = stale[..at].to_vec();
+            out.extend_from_slice(stale_at.to_string().as_bytes());
+            out.extend_from_slice(&stale[at + digits..]);
+            out
+        };
+
+        for (name, bytes) in [
+            ("past end of file", with_value("999999")),
+            ("negative offset", with_value("-5")),
+            ("name value", with_value("/Nowhere")),
+            ("indirect reference", with_value("12 0 R")),
+            ("self-pointer", with_value(&table_at.to_string())),
+            ("classic table, not stream", stale),
+        ] {
+            let mut entries = BTreeMap::new();
+            let mut trailers = Vec::new();
+            let mut visited = HashSet::new();
+            let err = read_xref_chain(&bytes, table_at, &mut entries, &mut trailers, &mut visited)
+                .expect_err(name);
+            assert!(
+                err.to_string().contains("XRefStm"),
+                "{name}: error must name /XRefStm, got {err}"
+            );
+            assert!(
+                matches!(entries.get(&5), Some(Entry::Normal { .. })),
+                "{name}: this revision's table entry for 5 survives: {:?}",
+                entries.get(&5)
+            );
+        }
     }
 
     #[test]
