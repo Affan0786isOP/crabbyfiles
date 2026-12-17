@@ -81,7 +81,9 @@ Real today:
   2 MiB body cap, 12 s fetch timeout, 5 redirects.
   External stylesheets load as subresources in document order,
   and `gzip`/`deflate` content-encoding is decoded by the own
-  DEFLATE inflate (`src/gzip.rs`, checksums verified).
+  DEFLATE inflate (`src/gzip.rs`, checksums verified;
+  multi-member gzip streams decode as concatenated members,
+  FHCRC verified, trailing garbage refused).
 - **JavaScript subset** (`src/js.rs`, own lexer/parser/tree-walking
   interpreter, no new dependencies): inline and external scripts
   in document order with per-script error isolation; variables,
@@ -280,7 +282,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/service_worker.rs` -- service worker registry/lifecycle/
   cache model (design slice, not wired).
 - `SERVICE_WORKER.md` -- service worker wiring plan.
-- `src/gzip.rs` -- own DEFLATE inflate, gzip/zlib wrappers.
+- `src/gzip.rs` -- own DEFLATE inflate, multi-member gzip and
+  zlib (incl. preset-dictionary) wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).
 - `src/url.rs` -- address parsing/normalization, internal pages.
 - `src/session.rs` -- tabs and session restore format.

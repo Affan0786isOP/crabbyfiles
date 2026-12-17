@@ -3,9 +3,15 @@
 //! send `Accept-Encoding: gzip, deflate` and decode what real
 //! servers return. No external crate, no C library.
 //!
-//! Honest limits: single-member gzip only (multi-member streams
-//! are refused, not silently truncated), output is capped by the
-//! caller (zip-bomb guard), and there is no compressor here --
+//! A gzip stream is a series of members (RFC 1952 section 2.2):
+//! concatenated members -- as produced by appending gzip files,
+//! log rotation, proxies that re-gzip, and blocked formats such
+//! as BGZF -- decode as the concatenation of their plaintexts,
+//! each member's header CRC (FHCRC, when present), CRC32 and
+//! ISIZE verified, trailing garbage after the last member
+//! refused rather than ignored. Output is capped by the caller
+//! across all members together (zip-bomb guard), and there is
+//! no compressor here --
 //! the browser only ever inflates response bodies. zlib preset
 //! dictionaries (RFC 1950 FDICT) decode when the caller supplies
 //! the dictionary the stream's DICTID names; the HTTP layer has
@@ -30,6 +36,19 @@ pub fn inflate_with_dictionary(
     max_output: usize,
     dictionary: &[u8],
 ) -> Result<Vec<u8>, String> {
+    Ok(inflate_with_dictionary_consumed(data, max_output, dictionary)?.0)
+}
+
+/// [`inflate_with_dictionary`] plus the number of input bytes
+/// the DEFLATE stream occupied, rounded up to the byte boundary
+/// where the stream ended. Wrapper formats (gzip members) need
+/// this to find their trailer and whatever follows it; bytes
+/// past the final block are not consumed or validated here.
+fn inflate_with_dictionary_consumed(
+    data: &[u8],
+    max_output: usize,
+    dictionary: &[u8],
+) -> Result<(Vec<u8>, usize), String> {
     let history = &dictionary[dictionary.len().saturating_sub(32 * 1024)..];
     let mut reader = BitReader::new(data);
     let mut out: Vec<u8> = history.to_vec();
@@ -64,15 +83,76 @@ pub fn inflate_with_dictionary(
             break;
         }
     }
-    // The seeded dictionary is history, not output.
-    Ok(out.split_off(base_len))
+    // The seeded dictionary is history, not output. The bit
+    // reader never prefetches past the byte holding the final
+    // block's last bit (its buffered remainder is that byte's
+    // padding), so `pos` is exactly the stream's byte length.
+    let consumed = reader.pos - (reader.bit_len as usize / 8);
+    Ok((out.split_off(base_len), consumed))
 }
 
-/// Decode a gzip member: header (with optional FEXTRA/FNAME/
-/// FCOMMENT/FHCRC fields), DEFLATE body, CRC32 + ISIZE trailer
-/// verified.
+/// Decode a gzip stream: one or more concatenated members
+/// (RFC 1952), each with optional FEXTRA/FNAME/FCOMMENT/FHCRC
+/// header fields and a CRC32 + ISIZE trailer, all verified.
+/// The plaintext is the concatenation of the members' plaintexts
+/// and `max_output` caps that total, enforced during inflate so
+/// a later member cannot push the sum past the cap. Anything
+/// after the final member that is not another member is an
+/// error, never silently ignored or truncated away.
 pub fn gunzip(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
-    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b {
+    if data.is_empty() {
+        return Err("not a gzip stream".into());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    let mut member = 0usize;
+    while pos < data.len() {
+        member += 1;
+        // A member boundary is exact: what follows a member is
+        // either the next member's magic or garbage. Naming the
+        // garbage case separately keeps a truncated or padded
+        // body from reading as a fresh stream that merely has a
+        // bad header.
+        if member > 1 && !data[pos..].starts_with(&[0x1f, 0x8b]) {
+            return Err(format!("trailing garbage after gzip member {}", member - 1));
+        }
+        let header_len = parse_gzip_header(&data[pos..])
+            .map_err(|err| format!("gzip member {member}: {err}"))?;
+        let body_start = pos + header_len;
+        let remaining = max_output.saturating_sub(out.len());
+        let (chunk, consumed) =
+            inflate_with_dictionary_consumed(&data[body_start..], remaining, &[])
+                .map_err(|err| format!("gzip member {member}: {err}"))?;
+        let trailer_start = body_start + consumed;
+        let trailer = data
+            .get(trailer_start..trailer_start + 8)
+            .ok_or_else(|| format!("gzip member {member}: truncated gzip trailer"))?;
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_len = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        if crc32(&chunk) != expected_crc {
+            return Err(format!("gzip member {member}: gzip CRC32 mismatch"));
+        }
+        if chunk.len() as u64 & 0xffff_ffff != expected_len as u64 {
+            return Err(format!("gzip member {member}: gzip ISIZE mismatch"));
+        }
+        out.extend_from_slice(&chunk);
+        // header_len >= 10 and the trailer is 8 bytes, so this
+        // always advances even for an empty member: the loop is
+        // bounded by the input length however many members a
+        // hostile body concatenates.
+        pos = trailer_start + 8;
+    }
+    Ok(out)
+}
+
+/// Parse one gzip member header at the start of `data`,
+/// returning its length in bytes. FEXTRA/FNAME/FCOMMENT are
+/// skipped with bounds checks and FHCRC, when present, is
+/// verified against the header bytes it covers (RFC 1952
+/// section 2.3.1: the two least significant bytes of the
+/// header's CRC32) instead of being trusted.
+fn parse_gzip_header(data: &[u8]) -> Result<usize, String> {
+    if data.len() < 10 || data[0] != 0x1f || data[1] != 0x8b {
         return Err("not a gzip stream".into());
     }
     if data[2] != 8 {
@@ -85,41 +165,37 @@ pub fn gunzip(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     if flags & 0xe0 != 0 {
         return Err("gzip header has reserved flag bits set".into());
     }
+    // MTIME (4 bytes), XFL and OS carry nothing decoding needs.
     let mut pos = 10usize;
     if flags & 0x04 != 0 {
-        // FEXTRA
-        if pos + 2 > data.len() {
+        // FEXTRA: XLEN little-endian, then that many bytes.
+        let xlen_bytes = data.get(pos..pos + 2).ok_or("truncated gzip FEXTRA")?;
+        let xlen = u16::from_le_bytes([xlen_bytes[0], xlen_bytes[1]]) as usize;
+        pos += 2;
+        if pos + xlen > data.len() {
             return Err("truncated gzip FEXTRA".into());
         }
-        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += 2 + xlen;
+        pos += xlen;
     }
     for flag in [0x08u8, 0x10] {
-        // FNAME, FCOMMENT: NUL-terminated.
+        // FNAME, FCOMMENT: NUL-terminated, in that order.
         if flags & flag != 0 {
-            match data[pos.min(data.len())..].iter().position(|&b| b == 0) {
+            match data[pos..].iter().position(|&b| b == 0) {
                 Some(end) => pos += end + 1,
                 None => return Err("truncated gzip header string".into()),
             }
         }
     }
     if flags & 0x02 != 0 {
-        pos += 2; // FHCRC (not verified; CRC32 trailer is)
+        // FHCRC covers every header byte before it.
+        let hcrc_bytes = data.get(pos..pos + 2).ok_or("truncated gzip FHCRC")?;
+        let expected = u16::from_le_bytes([hcrc_bytes[0], hcrc_bytes[1]]);
+        if crc32(&data[..pos]) as u16 != expected {
+            return Err("gzip header CRC (FHCRC) mismatch".into());
+        }
+        pos += 2;
     }
-    if pos + 8 > data.len() {
-        return Err("truncated gzip stream".into());
-    }
-    let trailer = &data[data.len() - 8..];
-    let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let expected_len = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    let out = inflate(&data[pos..data.len() - 8], max_output)?;
-    if crc32(&out) != expected_crc {
-        return Err("gzip CRC32 mismatch".into());
-    }
-    if out.len() as u64 & 0xffff_ffff != expected_len as u64 {
-        return Err("gzip ISIZE mismatch".into());
-    }
-    Ok(out)
+    Ok(pos)
 }
 
 /// Parsed zlib header (RFC 1950): where the DEFLATE body starts,
@@ -648,6 +724,174 @@ mod tests {
         Crabby Browser preset dictionary: the quick brown crab jumps over the lazy \
         tide pool again and again.";
     const DICT_ZLIB: &str = "78f954461f730ba189a925249baa90989e9899a79098970261e90100d6f237be";
+
+    // Multi-member fixtures built with Python zlib raw DEFLATE
+    // (compressobj(wbits=-15)) wrapped by hand per RFC 1952, and
+    // cross-checked with gzip.decompress over the concatenation:
+    // member 1 carries FEXTRA (a BGZF-style BC subfield) +
+    // FNAME + FCOMMENT + FHCRC, member 2 is empty, member 3 is
+    // a stored (level 0) block. Plaintexts: "first member:
+    // hello crabby. " x4, "", "second real member!" x10.
+    const MEMBER1: &str = "1f8b081e0000000000ff080042430400ffff0000706167652e68746d6c00\
+        726f756e642074656e0007764bcb2c2a2e51c84dcd4d4a2db252c848cdc9c957482e4a4c4aaad45348a3811c0051975b5d70000000";
+    const MEMBER_EMPTY: &str = "1f8b08000000000000ff03000000000000000000";
+    const MEMBER3: &str = "1f8b08000000000000ff01be0041ff7365636f6e64207265616c206d656d62657221\
+        7365636f6e64207265616c206d656d626572217365636f6e64207265616c206d656d62657221\
+        7365636f6e64207265616c206d656d626572217365636f6e64207265616c206d656d62657221\
+        7365636f6e64207265616c206d656d626572217365636f6e64207265616c206d656d62657221\
+        7365636f6e64207265616c206d656d626572217365636f6e64207265616c206d656d62657221\
+        7365636f6e64207265616c206d656d62657221e74b60bfbe000000";
+
+    fn multi_member() -> Vec<u8> {
+        let mut gz = unhex(MEMBER1);
+        gz.extend_from_slice(&unhex(MEMBER_EMPTY));
+        gz.extend_from_slice(&unhex(MEMBER3));
+        gz
+    }
+
+    fn multi_plain() -> Vec<u8> {
+        let mut plain = b"first member: hello crabby. ".repeat(4);
+        plain.extend_from_slice(&b"second real member!".repeat(10));
+        plain
+    }
+
+    #[test]
+    fn gunzip_multi_member_concatenation() {
+        let gz = multi_member();
+        let plain = multi_plain();
+        assert_eq!(plain.len(), 302);
+        assert_eq!(gunzip(&gz, 1 << 20).unwrap(), plain);
+        // The Content-Encoding path the engine fetch uses.
+        assert_eq!(
+            decode_content_encoding("gzip", &gz, 1 << 20).unwrap(),
+            plain
+        );
+        // Each member also stands alone, empty one included.
+        assert_eq!(gunzip(&unhex(MEMBER_EMPTY), 0).unwrap(), b"");
+        assert_eq!(
+            gunzip(&unhex(MEMBER3), 1 << 20).unwrap(),
+            b"second real member!".repeat(10)
+        );
+        // Order is the stream order, not sorted or deduplicated.
+        let mut swapped = unhex(MEMBER3);
+        swapped.extend_from_slice(&unhex(MEMBER1));
+        let mut swapped_plain = b"second real member!".repeat(10);
+        swapped_plain.extend_from_slice(&b"first member: hello crabby. ".repeat(4));
+        assert_eq!(gunzip(&swapped, 1 << 20).unwrap(), swapped_plain);
+    }
+
+    #[test]
+    fn gunzip_multi_member_cap_is_across_members() {
+        let gz = multi_member();
+        // Exactly the total passes; one byte under refuses even
+        // though every single member fits under that cap alone
+        // (largest member is 190 bytes), so the cap is enforced
+        // on the running total during inflate, not per member.
+        assert_eq!(gunzip(&gz, 302).unwrap(), multi_plain());
+        let err = gunzip(&gz, 301).unwrap_err();
+        assert!(err.contains("member 3") && err.contains("cap"), "{err}");
+        assert!(gunzip(&gz, 112).is_err(), "first member alone is 112");
+    }
+
+    #[test]
+    fn gunzip_multi_member_malformed() {
+        let gz = multi_member();
+        // Trailing garbage after the final member, including a
+        // lone magic prefix and zero padding, is refused.
+        for tail in [&b"garbage"[..], &[0x1f][..], &[0u8; 8][..]] {
+            let mut bad = gz.clone();
+            bad.extend_from_slice(tail);
+            let err = gunzip(&bad, 1 << 20).unwrap_err();
+            assert!(err.contains("trailing garbage"), "{err}");
+        }
+        // Second member truncated at every stage: header, body
+        // and trailer cuts all refuse instead of returning the
+        // first member's plaintext as if complete.
+        let first = unhex(MEMBER1);
+        let third = unhex(MEMBER3);
+        for cut in [1, 9, 10, 15, third.len() - 8, third.len() - 1] {
+            let mut bad = first.clone();
+            bad.extend_from_slice(&third[..cut]);
+            assert!(
+                gunzip(&bad, 1 << 20).is_err(),
+                "second member cut at {cut} must refuse"
+            );
+        }
+        // Corrupt CRC32 / ISIZE in the last member names it.
+        let mut bad_crc = gz.clone();
+        let n = bad_crc.len();
+        bad_crc[n - 8] ^= 0xff;
+        let err = gunzip(&bad_crc, 1 << 20).unwrap_err();
+        assert!(err.contains("member 3") && err.contains("CRC32"), "{err}");
+        let mut bad_isize = gz.clone();
+        bad_isize[n - 1] ^= 0xff;
+        let err = gunzip(&bad_isize, 1 << 20).unwrap_err();
+        assert!(err.contains("member 3") && err.contains("ISIZE"), "{err}");
+        // Reserved flag bits in a later member refuse.
+        let mut bad_flags = first.clone();
+        let mut reserved = third.clone();
+        reserved[3] = 0xe0;
+        bad_flags.extend_from_slice(&reserved);
+        let err = gunzip(&bad_flags, 1 << 20).unwrap_err();
+        assert!(
+            err.contains("member 2") && err.contains("reserved"),
+            "{err}"
+        );
+        // Empty input is not a zero-member stream.
+        assert!(gunzip(&[], 1024).is_err());
+    }
+
+    #[test]
+    fn gunzip_fhcrc_is_verified() {
+        // MEMBER1's FHCRC sits right after the FCOMMENT NUL;
+        // flipping a covered header byte (the filename) or the
+        // FHCRC itself must refuse, where the old decoder
+        // skipped the field unverified.
+        let member = unhex(MEMBER1);
+        assert!(gunzip(&member, 1 << 20).is_ok());
+        // "page.html" starts at offset 20 (10 header + 2 XLEN +
+        // 8 FEXTRA); its bytes are covered by FHCRC.
+        let mut bad_name = member.clone();
+        bad_name[20] ^= 0x01;
+        let err = gunzip(&bad_name, 1 << 20).unwrap_err();
+        assert!(err.contains("FHCRC"), "{err}");
+        // FHCRC itself: header is 10 + 2 + 8 + 10 + 10 = 40
+        // bytes before it (FNAME/FCOMMENT include their NULs).
+        let mut bad_hcrc = member;
+        bad_hcrc[40] ^= 0xff;
+        let err = gunzip(&bad_hcrc, 1 << 20).unwrap_err();
+        assert!(err.contains("FHCRC"), "{err}");
+    }
+
+    #[test]
+    fn gunzip_truncation_prefixes_never_panic_or_partially_succeed() {
+        // Every proper prefix of a multi-member stream either
+        // ends exactly on a member boundary (and then decodes
+        // to that prefix of the plaintext) or is refused; it
+        // must never panic or return a partial member.
+        let gz = multi_member();
+        let boundaries = [
+            (unhex(MEMBER1).len(), 112usize),
+            (unhex(MEMBER1).len() + unhex(MEMBER_EMPTY).len(), 112),
+            (gz.len(), 302),
+        ];
+        for cut in 0..gz.len() {
+            match gunzip(&gz[..cut], 1 << 20) {
+                Ok(out) => {
+                    let want = boundaries
+                        .iter()
+                        .find(|(at, _)| *at == cut)
+                        .unwrap_or_else(|| panic!("prefix {cut} decoded off-boundary"));
+                    assert_eq!(out.len(), want.1, "prefix {cut}");
+                    assert_eq!(out, multi_plain()[..want.1], "prefix {cut}");
+                }
+                Err(_) => assert!(
+                    !boundaries.iter().any(|(at, _)| *at == cut),
+                    "boundary prefix {cut} must decode"
+                ),
+            }
+        }
+    }
 
     #[test]
     fn zlib_preset_dictionary_round_trip() {
