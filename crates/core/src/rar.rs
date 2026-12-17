@@ -101,10 +101,20 @@
 //! VM-filter (257) / repeat-last-match (258) / repeat-distance
 //! (259-262) / short-match (263-270, length 2) / long-match
 //! (>=271) commands, a 4-entry distance cache, and the
-//! low-distance repeat-16 mechanism. This follows the behaviour
-//! of libarchive's BSD-licensed RAR reader; the UnRAR source was
-//! not used. Split compressed entries decode once their
-//! fragments are merged from a complete volume set.
+//! low-distance repeat-16 mechanism. PPMd blocks decode through
+//! the variant-H context model (suffix contexts, SEE escape
+//! estimation, binary contexts, masking, rescale, and the unit
+//! sub-allocator whose layout decides model restarts) driven
+//! by RAR's carry-less range decoder, with the escape symbol
+//! dispatching literal-escape, new-block (switching between
+//! PPMd and LZ mid-file), end-of-file, match and run codes; a
+//! VM filter reached through an escape still refuses by name.
+//! This follows the behaviour of libarchive's BSD-licensed RAR
+//! reader and Shkarin's/Pavlov's public-domain PPMd variant H;
+//! the UnRAR source was not used. PPMd fixtures are spec-built
+//! (an independent encoder), so no WinRAR interop is claimed.
+//! Split compressed entries decode once their fragments are
+//! merged from a complete volume set.
 //!
 //! Encrypted RAR4 entries (stored, and non-solid
 //! unpack-version-29 compressed via decrypt-then-unpack) and
@@ -125,16 +135,15 @@
 //! unpack versions (15/20/26) stay `Unsupported` even with the
 //! password. A wrong password on a compressed entry surfaces as
 //! wrong-password-or-corrupt (the decrypted stream fails to
-//! unpack or its CRC fails), except that a PPMd block or VM
-//! filter inside a correctly decrypted stream still reports
-//! `Unsupported`.
+//! unpack or its CRC fails), except that a VM filter inside a
+//! correctly decrypted stream still reports `Unsupported`.
 
 //!
 //! Header-detectable refusals (solid, unknown/reserved
 //! compression method or algorithm/unpack version, reserved
 //! compression-information flags) are reported up front by
 //! [`RarEntry::unsupported_reason`] before any decoding, in the
-//! list, read, integrity-test and extract paths alike; PPMd and
+//! list, read, integrity-test and extract paths alike;
 //! VM-filter commands are only detectable inside the packed
 //! stream, so those refuse by name when reached and no partial
 //! output is returned or written. An archive-level solid flag
@@ -142,12 +151,8 @@
 //! after the first data entry solid, even if a writer omitted
 //! the per-file solid flag there.
 //!
-//! Honest limits: RAR4 PPMd blocks (stage 1: the block header
-//! -- model order, memory, escape symbol -- is parsed and
-//! validated and the variant-H range decoder and
-//! escape-estimation primitives are in place, but context-model
-//! symbol decoding is not implemented yet, so a PPMd block
-//! still refuses by name) and VM-filter programs, RAR4 compressed
+//! Honest limits: VM-filter programs (including one reached
+//! through a PPMd escape), RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
 //! 1.5/2.x algorithms), RAR 7.0 algorithm-version-1 entries,
 //! solid compressed entries, encrypted or not (their dictionary
@@ -367,8 +372,8 @@ impl RarEntry {
     /// salt), named distinctly for stored vs compressed and
     /// split-volume vs unsplit entries in both generations.
     /// `None` does not promise the packed stream decodes: a
-    /// RAR4 PPMd block or VM-filter command is only visible
-    /// inside the stream and refuses by name at read time, and
+    /// RAR4 VM-filter command is only visible inside the
+    /// stream and refuses by name at read time, and
     /// a decryptable encrypted entry still needs its password
     /// (password-required is not unsupported). Stored entries
     /// at recognized old unpack versions have no reason
@@ -597,8 +602,8 @@ impl RarEntry {
     /// True when this entry's bytes can be read: stored, a
     /// non-solid RAR5 algorithm-version-0 compressed entry, or a
     /// non-solid RAR4 unpack-version-29 compressed entry (a
-    /// PPMd block or VM filter inside such an entry still
-    /// refuses at read time); unencrypted, not a link, and every
+    /// VM filter inside such an entry still refuses at read
+    /// time); unencrypted, not a link, and every
     /// fragment present (use [`read_rar_entry`] for a
     /// single-volume listing, [`read_rar_entry_volumes`] /
     /// [`RarVolumeSet::read_entry`] for a merged multi-volume
@@ -622,7 +627,7 @@ impl RarEntry {
     /// versions used other ciphers — compressed entries exactly
     /// unpack version 29, the only compressed algorithm the
     /// reader decodes). Solid encrypted entries stay list-only,
-    /// as do RAR4 PPMd/VM-filter streams (only detectable after
+    /// as do RAR4 VM-filter streams (only detectable after
     /// decryption). The password-aware readers still verify the
     /// RAR5 password check value (when present) and the data
     /// CRC before returning bytes.
@@ -2597,12 +2602,9 @@ fn copy_match(
 // a PPMd/LZ flag, delta-coded Huffman table lengths, command
 // codes, distance cache and low-distance repeats. Written from
 // that behaviour, not from UnRAR. VM-filter programs are
-// `Unsupported`, as they are there. PPMd stage 1 (below) parses
-// and validates the PPMd block header and lands the variant-H
-// range decoder and escape-estimation primitives; the context
-// model that drives them to symbols is the next stage, so a
-// PPMd block still refuses by name, now after its header has
-// been checked rather than at the flag bit.
+// `Unsupported`, as they are there. PPMd blocks (below) decode
+// through the variant-H context model; only a VM filter
+// reached through a PPMd escape refuses.
 
 // ---------- PPMd variant H, stage 1: block header + coder ----------
 //
@@ -2637,7 +2639,6 @@ fn copy_match(
 /// Parsed PPMd block header. `order`/`memory_bytes` are present
 /// only on a model-reset block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // stage 1: parsed/validated; model stage consumes it
 struct PpmdBlockHeader {
     reset: bool,
     order: Option<u8>,
@@ -2693,7 +2694,6 @@ fn parse_ppmd_block_header(reader: &mut BitReader) -> Result<PpmdBlockHeader> {
 /// next byte to shift into `code`; the model stage reads symbols
 /// through `threshold`/`decode`/`decode_bit` exactly as the
 /// encoder wrote them.
-#[allow(dead_code)] // stage 1 primitive; symbol decode is the next stage
 struct PpmdRangeDecoder<'a> {
     data: &'a [u8],
     pos: usize,
@@ -2702,7 +2702,6 @@ struct PpmdRangeDecoder<'a> {
     range: u32,
 }
 
-#[allow(dead_code)]
 impl<'a> PpmdRangeDecoder<'a> {
     /// Start at byte `pos`, loading the 4-byte code register.
     fn new(data: &'a [u8], pos: usize) -> Result<Self> {
@@ -2784,14 +2783,12 @@ impl<'a> PpmdRangeDecoder<'a> {
 /// a 25 x 16 table of these, indexed by the non-excluded symbol
 /// count and context shape; stage 1 lands the cell arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 struct PpmdSee {
     summ: u16,
     shift: u8,
     count: u8,
 }
 
-#[allow(dead_code)]
 impl PpmdSee {
     /// Initial cell for table row `index` (0..25).
     fn new(index: u32) -> Self {
@@ -2803,12 +2800,12 @@ impl PpmdSee {
     }
 
     /// Escape frequency estimate; consumes it from the sum, as
-    /// the encoder's identical computation does. The `r == 1`
-    /// bump keeps a barely-seen context's escape at 2.
+    /// the encoder's identical computation does. The `r == 0`
+    /// bump keeps a drained cell's escape at 1, never 0.
     fn escape_freq(&mut self) -> u32 {
         let r = u32::from(self.summ >> self.shift);
         self.summ -= r as u16;
-        r + u32::from(r == 1)
+        r + u32::from(r == 0)
     }
 
     /// Age the cell after a symbol is found through it: the sum
@@ -2828,19 +2825,1060 @@ impl PpmdSee {
 
 /// Expected escape frequency by the top 4 bits of the binary
 /// probability that just escaped (prob >> 10 on the 2^14 scale).
-#[allow(dead_code)]
 const PPMD_EXP_ESCAPE: [u8; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2];
 
 /// Adapt a binary-context probability (2^14 scale) after its
 /// outcome: toward the outcome by the PPMd mean step. `escaped`
 /// is outcome 1 (the context's one symbol was not the byte).
-#[allow(dead_code)]
 fn ppmd_bin_prob_update(prob: u16, escaped: bool) -> u16 {
     let mean = (u32::from(prob) + 32) >> 7;
     if escaped {
         (u32::from(prob) - mean) as u16
     } else {
         (u32::from(prob) + 128 - mean) as u16
+    }
+}
+
+// ---------- PPMd variant H, stage 2: context model ----------
+//
+// The model is Shkarin's variant H as Pavlov's public-domain
+// Ppmd7 restates it, written here from those rules (no UnRAR
+// source). Layout is part of the format: the encoder's model
+// lives in one block of the declared size, text growing up from
+// the start, state blocks allocated upward and contexts downward
+// from the end, through a unit sub-allocator (12-byte units,
+// free lists by size class, adjacent free blocks glued when the
+// gap runs out). When text meets the units or allocation fails,
+// the model restarts empty -- at exactly the symbol the
+// encoder's did, which is why offsets, not just statistics,
+// must match. The backing store here is sparse (16 KiB pages
+// made on first write) so a header declaring 256 MiB does not
+// allocate 256 MiB for a short file; every offset and restart
+// point is the declared layout's.
+//
+// A context is 12 bytes in that block: symbol count, frequency
+// sum (including the escape share), state-list offset, suffix
+// context offset (the context without its oldest byte). A
+// one-symbol context keeps its state inline where the sum and
+// list offset would be. A state is 6 bytes: symbol, frequency
+// (1..=124, 128 in a binary context), successor -- either the
+// longer context this symbol leads to, or a text offset while
+// that context is still to be created.
+
+const PPMD_UNIT: u32 = 12;
+const PPMD_MAX_FREQ: u32 = 124;
+const PPMD_NUM_INDEXES: usize = 38;
+const PPMD_INIT_BIN_ESC: [u32; 8] = [
+    0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051,
+];
+
+struct PpmdModel {
+    size: u32,
+    align: u32,
+    pages: Vec<Option<Box<[u8; 1 << 14]>>>,
+    text: u32,
+    units_start: u32,
+    lo_unit: u32,
+    hi_unit: u32,
+    top: u32,
+    glue_count: u32,
+    free_list: [u32; PPMD_NUM_INDEXES],
+    indx2units: [u8; PPMD_NUM_INDEXES],
+    units2indx: [u8; 128],
+    ns2indx: [u8; 256],
+    ns2bsindx: [u8; 256],
+    hb2flag: [u8; 256],
+    see: [[PpmdSee; 16]; 25],
+    dummy_see: PpmdSee,
+    bin_summ: [[u16; 64]; 128],
+    min_context: u32,
+    max_context: u32,
+    found_state: u32,
+    order_fall: u32,
+    init_esc: u32,
+    prev_success: u32,
+    max_order: u32,
+    hi_bits_flag: u32,
+    run_length: i32,
+    init_rl: i32,
+}
+
+impl PpmdModel {
+    fn new(size: u32, order: u32) -> Self {
+        let align = 4 - (size & 3);
+        let total = (align + size + PPMD_UNIT) as usize;
+        let mut model = Self {
+            size,
+            align,
+            pages: (0..total.div_ceil(1 << 14)).map(|_| None).collect(),
+            text: 0,
+            units_start: 0,
+            lo_unit: 0,
+            hi_unit: 0,
+            top: 0,
+            glue_count: 0,
+            free_list: [0; PPMD_NUM_INDEXES],
+            indx2units: [0; PPMD_NUM_INDEXES],
+            units2indx: [0; 128],
+            ns2indx: [0; 256],
+            ns2bsindx: [0; 256],
+            hb2flag: [0; 256],
+            see: [[PpmdSee {
+                summ: 0,
+                shift: 3,
+                count: 4,
+            }; 16]; 25],
+            dummy_see: PpmdSee {
+                summ: 0,
+                shift: 7,
+                count: 64,
+            },
+            bin_summ: [[0; 64]; 128],
+            min_context: 0,
+            max_context: 0,
+            found_state: 0,
+            order_fall: 0,
+            init_esc: 0,
+            prev_success: 0,
+            max_order: order,
+            hi_bits_flag: 0,
+            run_length: 0,
+            init_rl: 0,
+        };
+        // Size classes: 1,2,3,4 units four times over in steps
+        // of 1..4, then 4-unit steps to 128.
+        let mut k = 0usize;
+        for index in 0..PPMD_NUM_INDEXES {
+            let step = if index < 12 { index / 4 + 1 } else { 4 };
+            for _ in 0..step {
+                model.units2indx[k] = index as u8;
+                k += 1;
+            }
+            model.indx2units[index] = k as u8;
+        }
+        model.ns2bsindx[1] = 2;
+        for slot in &mut model.ns2bsindx[2..11] {
+            *slot = 4;
+        }
+        for slot in &mut model.ns2bsindx[11..] {
+            *slot = 6;
+        }
+        for i in 0..3 {
+            model.ns2indx[i] = i as u8;
+        }
+        let (mut m, mut left) = (3u8, 1i32);
+        for slot in &mut model.ns2indx[3..] {
+            *slot = m;
+            left -= 1;
+            if left == 0 {
+                m += 1;
+                left = i32::from(m) - 2;
+            }
+        }
+        for slot in &mut model.hb2flag[0x40..] {
+            *slot = 8;
+        }
+        model.restart();
+        model
+    }
+
+    // Sparse backing store. Out-of-range reads return 0 and
+    // writes are dropped: offsets come only from the allocator
+    // and from fields this code wrote, so reaching either means
+    // a corrupt stream has already diverged, and the decode
+    // bounds checks name it Invalid rather than panicking.
+    fn byte(&self, at: u32) -> u8 {
+        match self.pages.get((at >> 14) as usize) {
+            Some(Some(page)) => page[(at & 0x3fff) as usize],
+            _ => 0,
+        }
+    }
+    fn set_byte(&mut self, at: u32, value: u8) {
+        if let Some(slot) = self.pages.get_mut((at >> 14) as usize) {
+            let page = slot.get_or_insert_with(|| Box::new([0; 1 << 14]));
+            page[(at & 0x3fff) as usize] = value;
+        }
+    }
+    fn u16_at(&self, at: u32) -> u32 {
+        u32::from(self.byte(at)) | (u32::from(self.byte(at + 1)) << 8)
+    }
+    fn put16(&mut self, at: u32, value: u32) {
+        self.set_byte(at, value as u8);
+        self.set_byte(at + 1, (value >> 8) as u8);
+    }
+    fn u32_at(&self, at: u32) -> u32 {
+        self.u16_at(at) | (self.u16_at(at + 2) << 16)
+    }
+    fn put32(&mut self, at: u32, value: u32) {
+        self.put16(at, value);
+        self.put16(at + 2, value >> 16);
+    }
+    fn num_stats(&self, ctx: u32) -> u32 {
+        self.u16_at(ctx)
+    }
+    fn set_num_stats(&mut self, ctx: u32, value: u32) {
+        self.put16(ctx, value);
+    }
+    fn summ_freq(&self, ctx: u32) -> u32 {
+        self.u16_at(ctx + 2)
+    }
+    fn set_summ_freq(&mut self, ctx: u32, value: u32) {
+        self.put16(ctx + 2, value);
+    }
+    fn stats(&self, ctx: u32) -> u32 {
+        self.u32_at(ctx + 4)
+    }
+    fn set_stats(&mut self, ctx: u32, value: u32) {
+        self.put32(ctx + 4, value);
+    }
+    fn suffix(&self, ctx: u32) -> u32 {
+        self.u32_at(ctx + 8)
+    }
+    fn set_suffix(&mut self, ctx: u32, value: u32) {
+        self.put32(ctx + 8, value);
+    }
+    fn symbol(&self, state: u32) -> u8 {
+        self.byte(state)
+    }
+    fn freq(&self, state: u32) -> u32 {
+        u32::from(self.byte(state + 1))
+    }
+    fn set_freq(&mut self, state: u32, value: u32) {
+        self.set_byte(state + 1, value as u8);
+    }
+    fn successor(&self, state: u32) -> u32 {
+        self.u32_at(state + 2)
+    }
+    fn set_successor(&mut self, state: u32, value: u32) {
+        self.put32(state + 2, value);
+    }
+    fn copy_state(&mut self, to: u32, from: u32) {
+        for i in 0..6 {
+            let value = self.byte(from + i);
+            self.set_byte(to + i, value);
+        }
+    }
+    fn swap_states(&mut self, a: u32, b: u32) {
+        for i in 0..6 {
+            let (x, y) = (self.byte(a + i), self.byte(b + i));
+            self.set_byte(a + i, y);
+            self.set_byte(b + i, x);
+        }
+    }
+    fn index_of(&self, units: u32) -> usize {
+        self.units2indx[(units - 1) as usize] as usize
+    }
+    fn units_of(&self, index: usize) -> u32 {
+        u32::from(self.indx2units[index])
+    }
+
+    // ---- sub-allocator ----
+    fn insert_node(&mut self, node: u32, index: usize) {
+        let head = self.free_list[index];
+        self.put32(node, head);
+        self.free_list[index] = node;
+    }
+    fn remove_node(&mut self, index: usize) -> u32 {
+        let node = self.free_list[index];
+        self.free_list[index] = self.u32_at(node);
+        node
+    }
+    fn split_block(&mut self, mut block: u32, old_index: usize, new_index: usize) {
+        let count = self.units_of(old_index) - self.units_of(new_index);
+        block += self.units_of(new_index) * PPMD_UNIT;
+        let mut index = self.index_of(count);
+        if self.units_of(index) != count {
+            index -= 1;
+            let k = self.units_of(index);
+            self.insert_node(block + k * PPMD_UNIT, (count - k - 1) as usize);
+        }
+        self.insert_node(block, index);
+    }
+    /// Join adjacent free blocks. Free blocks are threaded
+    /// through a sentinel unit above the model block; a stamp
+    /// of 0 in the first word marks a free block (a live
+    /// context's symbol count is never 0).
+    fn glue_free_blocks(&mut self) {
+        let head = self.top;
+        let mut n = head;
+        self.glue_count = 255;
+        for index in 0..PPMD_NUM_INDEXES {
+            let nu = self.units_of(index);
+            let mut next = self.free_list[index];
+            self.free_list[index] = 0;
+            while next != 0 {
+                let node = next;
+                self.put32(node + 4, n);
+                self.put32(n + 8, next);
+                n = next;
+                next = self.u32_at(node);
+                self.put16(node, 0);
+                self.put16(node + 2, nu);
+            }
+        }
+        self.put16(head, 1);
+        self.put32(head + 4, n);
+        self.put32(n + 8, head);
+        if self.lo_unit != self.hi_unit {
+            self.put16(self.lo_unit, 1);
+        }
+        while n != head {
+            let node = n;
+            let mut nu = self.u16_at(node + 2);
+            loop {
+                let node2 = node + nu * PPMD_UNIT;
+                nu += self.u16_at(node2 + 2);
+                if self.u16_at(node2) != 0 || nu >= 0x1_0000 {
+                    break;
+                }
+                let (prev, next) = (self.u32_at(node2 + 8), self.u32_at(node2 + 4));
+                self.put32(prev + 4, next);
+                self.put32(next + 8, prev);
+                self.put16(node + 2, nu);
+            }
+            n = self.u32_at(node + 4);
+        }
+        n = self.u32_at(head + 4);
+        while n != head {
+            let mut node = n;
+            let next = self.u32_at(node + 4);
+            let mut nu = self.u16_at(node + 2);
+            while nu > 128 {
+                self.insert_node(node, PPMD_NUM_INDEXES - 1);
+                nu -= 128;
+                node += 128 * PPMD_UNIT;
+            }
+            let mut index = self.index_of(nu);
+            if self.units_of(index) != nu {
+                index -= 1;
+                let k = self.units_of(index);
+                self.insert_node(node + k * PPMD_UNIT, (nu - k - 1) as usize);
+            }
+            self.insert_node(node, index);
+            n = next;
+        }
+    }
+    /// Allocate when the free list and the unit gap are empty;
+    /// 0 when the model memory is out (the caller restarts).
+    fn alloc_units_rare(&mut self, index: usize) -> u32 {
+        if self.glue_count == 0 {
+            self.glue_free_blocks();
+            if self.free_list[index] != 0 {
+                return self.remove_node(index);
+            }
+        }
+        let mut at = index;
+        loop {
+            at += 1;
+            if at == PPMD_NUM_INDEXES {
+                let bytes = self.units_of(index) * PPMD_UNIT;
+                self.glue_count -= 1;
+                if self.units_start - self.text > bytes {
+                    self.units_start -= bytes;
+                    return self.units_start;
+                }
+                return 0;
+            }
+            if self.free_list[at] != 0 {
+                break;
+            }
+        }
+        let block = self.remove_node(at);
+        self.split_block(block, at, index);
+        block
+    }
+    fn alloc_units(&mut self, index: usize) -> u32 {
+        if self.free_list[index] != 0 {
+            return self.remove_node(index);
+        }
+        let bytes = self.units_of(index) * PPMD_UNIT;
+        if bytes <= self.hi_unit - self.lo_unit {
+            let block = self.lo_unit;
+            self.lo_unit += bytes;
+            return block;
+        }
+        self.alloc_units_rare(index)
+    }
+    fn shrink_units(&mut self, old: u32, old_nu: u32, new_nu: u32) -> u32 {
+        let (i0, i1) = (self.index_of(old_nu), self.index_of(new_nu));
+        if i0 == i1 {
+            return old;
+        }
+        if self.free_list[i1] != 0 {
+            let block = self.remove_node(i1);
+            for i in 0..new_nu * PPMD_UNIT {
+                let value = self.byte(old + i);
+                self.set_byte(block + i, value);
+            }
+            self.insert_node(old, i0);
+            return block;
+        }
+        self.split_block(old, i0, i1);
+        old
+    }
+
+    /// Empty the model: a root context holding all 256 symbols
+    /// at frequency 1. Units take seven eighths of the declared
+    /// memory from its end down; text takes the rest. The
+    /// expected-escape seed and high-bits flag carry over a
+    /// restart, as in the reference model.
+    fn restart(&mut self) {
+        self.free_list = [0; PPMD_NUM_INDEXES];
+        self.text = self.align;
+        let units = self.size / 8 / PPMD_UNIT * 7 * PPMD_UNIT;
+        self.lo_unit = self.align + self.size - units;
+        self.hi_unit = self.align + self.size;
+        self.top = self.hi_unit;
+        self.units_start = self.lo_unit;
+        self.glue_count = 0;
+        self.order_fall = self.max_order;
+        self.init_rl = -(self.max_order.min(12) as i32) - 1;
+        self.run_length = self.init_rl;
+        self.prev_success = 0;
+        self.hi_unit -= PPMD_UNIT;
+        self.min_context = self.hi_unit;
+        self.max_context = self.hi_unit;
+        self.set_suffix(self.min_context, 0);
+        self.set_num_stats(self.min_context, 256);
+        self.set_summ_freq(self.min_context, 257);
+        self.found_state = self.lo_unit;
+        self.set_stats(self.min_context, self.lo_unit);
+        for i in 0..256u32 {
+            let state = self.lo_unit + i * 6;
+            self.set_byte(state, i as u8);
+            self.set_byte(state + 1, 1);
+            self.set_successor(state, 0);
+        }
+        self.lo_unit += 128 * PPMD_UNIT;
+        for index in 0..128usize {
+            for k in 0..8usize {
+                let value = ((1 << 14) - PPMD_INIT_BIN_ESC[k] / (index as u32 + 2)) as u16;
+                for m in (0..64).step_by(8) {
+                    self.bin_summ[index][k + m] = value;
+                }
+            }
+        }
+        for (index, row) in self.see.iter_mut().enumerate() {
+            for cell in row.iter_mut() {
+                *cell = PpmdSee::new(index as u32);
+            }
+        }
+    }
+
+    /// Find a symbol's state in a context. The reference model
+    /// searches without a bound: when a successor already
+    /// points at a context, the byte read as the following
+    /// symbol is that context's symbol-count low byte, which
+    /// need not be in the list, and the search runs into the
+    /// adjacent model memory -- deterministic because the
+    /// layout and contents match the encoder's exactly; the
+    /// scan stops at the top of the model block.
+    fn find_state(&self, context: u32, symbol: u8) -> Option<u32> {
+        // Page-wise scan: a valid search can run from the state
+        // blocks through the (zero) gap to the contexts at the
+        // top of the model, and must find the same state the
+        // encoder's scan found.
+        let start = self.stats(context);
+        let mut state = start;
+        while state < self.top {
+            let page_index = (state >> 14) as usize;
+            let page_end = ((page_index as u32 + 1) << 14).min(self.top);
+            match self.pages.get(page_index) {
+                Some(Some(page)) => {
+                    let mut at = state;
+                    while at < page_end {
+                        if page[(at & 0x3fff) as usize] == symbol {
+                            return Some(at);
+                        }
+                        at += 6;
+                    }
+                    state = at;
+                }
+                _ => {
+                    if symbol == 0 {
+                        return Some(state);
+                    }
+                    // Skip the zero page, keeping the 6-byte stride.
+                    let skip = page_end - state;
+                    state += skip.div_ceil(6) * 6;
+                }
+            }
+        }
+        None
+    }
+
+    /// Create the successor contexts the found state leads to,
+    /// walking suffixes until a state whose successor is not
+    /// the shared text branch. 0 when memory is out.
+    fn create_successors(&mut self, skip: bool) -> u32 {
+        let mut context = self.min_context;
+        let up_branch = self.successor(self.found_state);
+        if up_branch == 0 {
+            return 0;
+        }
+        let mut states: Vec<u32> = Vec::new();
+        if !skip {
+            states.push(self.found_state);
+        }
+        let symbol = self.symbol(self.found_state);
+        while self.suffix(context) != 0 {
+            context = self.suffix(context);
+            let state = if self.num_stats(context) != 1 {
+                match self.find_state(context, symbol) {
+                    Some(state) => state,
+                    None => return 0,
+                }
+            } else {
+                context + 2
+            };
+            if self.successor(state) != up_branch {
+                context = self.successor(state);
+                if states.is_empty() {
+                    return context;
+                }
+                break;
+            }
+            states.push(state);
+            if states.len() > 64 {
+                return 0;
+            }
+        }
+        let up_symbol = self.byte(up_branch);
+        let up_freq = if self.num_stats(context) == 1 {
+            self.freq(context + 2)
+        } else {
+            let state = match self.find_state(context, up_symbol) {
+                Some(state) => state,
+                None => return 0,
+            };
+            let cf = self.freq(state).saturating_sub(1);
+            let s0 = self
+                .summ_freq(context)
+                .saturating_sub(self.num_stats(context) + cf);
+            if s0 == 0 {
+                // Only reachable on a diverged corrupt stream
+                // (the searched state lies past the list); the
+                // reference model divides by zero here.
+                1
+            } else if 2 * cf <= s0 {
+                if 5 * cf > s0 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1 + (2 * cf + 3 * s0 - 1) / (2 * s0)
+            }
+        };
+        while let Some(state) = states.pop() {
+            let child = if self.hi_unit != self.lo_unit {
+                self.hi_unit -= PPMD_UNIT;
+                self.hi_unit
+            } else if self.free_list[0] != 0 {
+                self.remove_node(0)
+            } else {
+                let child = self.alloc_units_rare(0);
+                if child == 0 {
+                    return 0;
+                }
+                child
+            };
+            self.set_num_stats(child, 1);
+            let one = child + 2;
+            self.set_byte(one, up_symbol);
+            self.set_byte(one + 1, up_freq as u8);
+            self.set_successor(one, up_branch + 1);
+            self.set_suffix(child, context);
+            self.set_successor(state, child);
+            context = child;
+        }
+        context
+    }
+
+    /// Learn the found symbol in every context above the one it
+    /// was found in (they escaped, so they lack it), then move
+    /// to the successor context. Memory exhaustion restarts.
+    fn update_model(&mut self) {
+        let found = self.found_state;
+        let symbol = self.symbol(found);
+        let found_freq = self.freq(found);
+        let mut f_successor = self.successor(found);
+        if found_freq < PPMD_MAX_FREQ / 4 && self.suffix(self.min_context) != 0 {
+            let context = self.suffix(self.min_context);
+            if self.num_stats(context) == 1 {
+                let state = context + 2;
+                if self.freq(state) < 32 {
+                    self.set_freq(state, self.freq(state) + 1);
+                }
+            } else {
+                let mut state = self.stats(context);
+                if self.symbol(state) != symbol {
+                    if let Some(found_state) = self.find_state(context, symbol) {
+                        state = found_state;
+                        if self.freq(state) >= self.freq(state - 6) {
+                            self.swap_states(state, state - 6);
+                            state -= 6;
+                        }
+                    }
+                }
+                if self.freq(state) < PPMD_MAX_FREQ - 9 {
+                    self.set_freq(state, self.freq(state) + 2);
+                    let summ = self.summ_freq(context) + 2;
+                    self.set_summ_freq(context, summ);
+                }
+            }
+        }
+        if self.order_fall == 0 {
+            self.min_context = self.create_successors(true);
+            self.max_context = self.min_context;
+            if self.min_context == 0 {
+                self.restart();
+                return;
+            }
+            let min_context = self.min_context;
+            self.set_successor(self.found_state, min_context);
+            return;
+        }
+        self.set_byte(self.text, symbol);
+        self.text += 1;
+        let mut successor = self.text;
+        if self.text >= self.units_start {
+            self.restart();
+            return;
+        }
+        if f_successor != 0 {
+            if f_successor <= successor {
+                let created = self.create_successors(false);
+                if created == 0 {
+                    self.restart();
+                    return;
+                }
+                f_successor = created;
+            }
+            self.order_fall -= 1;
+            if self.order_fall == 0 {
+                successor = f_successor;
+                if self.max_context != self.min_context {
+                    self.text -= 1;
+                }
+            }
+        } else {
+            self.set_successor(self.found_state, successor);
+            f_successor = self.min_context;
+        }
+        let ns = self.num_stats(self.min_context);
+        let s0 = self
+            .summ_freq(self.min_context)
+            .saturating_sub(ns + found_freq.saturating_sub(1));
+        let mut context = self.max_context;
+        let mut steps = 0;
+        while context != self.min_context {
+            steps += 1;
+            if steps > 256 || context == 0 {
+                self.restart();
+                return;
+            }
+            let ns1 = self.num_stats(context);
+            if ns1 != 1 {
+                if ns1 % 2 == 0 {
+                    let old_nu = ns1 / 2;
+                    let index = self.index_of(old_nu);
+                    if index != self.index_of(old_nu + 1) {
+                        let block = self.alloc_units(index + 1);
+                        if block == 0 {
+                            self.restart();
+                            return;
+                        }
+                        let old = self.stats(context);
+                        for i in 0..old_nu * PPMD_UNIT {
+                            let value = self.byte(old + i);
+                            self.set_byte(block + i, value);
+                        }
+                        self.insert_node(old, index);
+                        self.set_stats(context, block);
+                    }
+                }
+                let mut summ = self.summ_freq(context);
+                if 2 * ns1 < ns {
+                    summ += 1;
+                }
+                if 4 * ns1 <= ns && self.summ_freq(context) <= 8 * ns1 {
+                    summ += 2;
+                }
+                self.set_summ_freq(context, summ);
+            } else {
+                let state = self.alloc_units(0);
+                if state == 0 {
+                    self.restart();
+                    return;
+                }
+                self.copy_state(state, context + 2);
+                self.set_stats(context, state);
+                let freq = self.freq(state);
+                let freq = if freq < PPMD_MAX_FREQ / 4 - 1 {
+                    freq << 1
+                } else {
+                    PPMD_MAX_FREQ - 4
+                };
+                self.set_freq(state, freq);
+                let summ = freq + self.init_esc + u32::from(ns > 3);
+                self.set_summ_freq(context, summ);
+            }
+            let cf_raw = 2 * found_freq * (self.summ_freq(context) + 6);
+            let sf = s0 + self.summ_freq(context);
+            let cf = if cf_raw < 6 * sf {
+                let value = 1 + u32::from(cf_raw > sf) + u32::from(cf_raw >= 4 * sf);
+                let summ = self.summ_freq(context) + 3;
+                self.set_summ_freq(context, summ);
+                value
+            } else {
+                let value = 4 + [9, 12, 15]
+                    .iter()
+                    .filter(|&&times| cf_raw >= times * sf)
+                    .count() as u32;
+                let summ = self.summ_freq(context) + value;
+                self.set_summ_freq(context, summ);
+                value
+            };
+            let state = self.stats(context) + ns1 * 6;
+            self.set_successor(state, successor);
+            self.set_byte(state, symbol);
+            self.set_byte(state + 1, cf as u8);
+            self.set_num_stats(context, ns1 + 1);
+            context = self.suffix(context);
+        }
+        self.min_context = f_successor;
+        self.max_context = f_successor;
+    }
+
+    /// Halve the found context's frequencies (the found state
+    /// first, re-sorted), dropping states that reach 0 below
+    /// the highest order; a context left with one symbol goes
+    /// back to inline binary form.
+    fn rescale(&mut self) {
+        let context = self.min_context;
+        let stats = self.stats(context);
+        let mut state = self.found_state;
+        let held: [u8; 6] = std::array::from_fn(|i| self.byte(state + i as u32));
+        while state != stats {
+            self.copy_state(state, state - 6);
+            state -= 6;
+        }
+        for (i, value) in held.iter().enumerate() {
+            self.set_byte(state + i as u32, *value);
+        }
+        let mut esc_freq = self.summ_freq(context) - self.freq(state);
+        let adder = u32::from(self.order_fall != 0);
+        self.set_freq(state, (self.freq(state) + 4 + adder) >> 1);
+        let mut sum_freq = self.freq(state);
+        let mut count = self.num_stats(context) - 1;
+        while count > 0 {
+            count -= 1;
+            state += 6;
+            esc_freq -= self.freq(state);
+            self.set_freq(state, (self.freq(state) + adder) >> 1);
+            sum_freq += self.freq(state);
+            if self.freq(state) > self.freq(state - 6) {
+                let held: [u8; 6] = std::array::from_fn(|i| self.byte(state + i as u32));
+                let mut moved = state;
+                loop {
+                    self.copy_state(moved, moved - 6);
+                    moved -= 6;
+                    if moved == stats || u32::from(held[1]) <= self.freq(moved - 6) {
+                        break;
+                    }
+                }
+                for (i, value) in held.iter().enumerate() {
+                    self.set_byte(moved + i as u32, *value);
+                }
+            }
+        }
+        if self.freq(state) == 0 {
+            let num_stats = self.num_stats(context);
+            let mut zeros = 0;
+            loop {
+                zeros += 1;
+                state -= 6;
+                if self.freq(state) != 0 {
+                    break;
+                }
+            }
+            esc_freq += zeros;
+            self.set_num_stats(context, num_stats - zeros);
+            if self.num_stats(context) == 1 {
+                let mut held: [u8; 6] = std::array::from_fn(|i| self.byte(stats + i as u32));
+                loop {
+                    held[1] -= held[1] >> 1;
+                    esc_freq >>= 1;
+                    if esc_freq <= 1 {
+                        break;
+                    }
+                }
+                self.insert_node(stats, self.index_of((num_stats + 1) >> 1));
+                self.found_state = context + 2;
+                for (i, value) in held.iter().enumerate() {
+                    self.set_byte(self.found_state + i as u32, *value);
+                }
+                return;
+            }
+            let (n0, n1) = ((num_stats + 1) >> 1, (self.num_stats(context) + 1) >> 1);
+            if n0 != n1 {
+                let shrunk = self.shrink_units(stats, n0, n1);
+                self.set_stats(context, shrunk);
+            }
+        }
+        self.set_summ_freq(context, sum_freq + esc_freq - (esc_freq >> 1));
+        self.found_state = self.stats(context);
+    }
+
+    /// Escape frequency for the current context after
+    /// `num_masked` symbols were excluded above it, with the
+    /// SEE cell it came from (`None` = the dummy cell used at
+    /// the 256-symbol root, escape frequency 1).
+    fn make_esc_freq(&mut self, num_masked: u32) -> (Option<(usize, usize)>, u32) {
+        let context = self.min_context;
+        let num_stats = self.num_stats(context);
+        if num_stats == 256 {
+            return (None, 1);
+        }
+        let non_masked = num_stats - num_masked;
+        let suffix = self.suffix(context);
+        let suffix_stats = if suffix == 0 {
+            256
+        } else {
+            self.num_stats(suffix)
+        };
+        let mut index = 0usize;
+        if non_masked + num_stats < suffix_stats {
+            index += 1;
+        }
+        if self.summ_freq(context) < 11 * num_stats {
+            index += 2;
+        }
+        if num_masked > non_masked {
+            index += 4;
+        }
+        index += self.hi_bits_flag as usize;
+        let row = self.ns2indx[(non_masked - 1) as usize] as usize;
+        let freq = self.see[row][index].escape_freq();
+        (Some((row, index)), freq)
+    }
+
+    fn update1_0(&mut self) {
+        let freq = self.freq(self.found_state) + 4;
+        self.set_freq(self.found_state, freq);
+        let summ = self.summ_freq(self.min_context) + 4;
+        self.set_summ_freq(self.min_context, summ);
+        if freq > PPMD_MAX_FREQ {
+            self.rescale();
+        }
+        self.prev_success = 1;
+        self.run_length += 1;
+        self.update_model();
+    }
+    fn update1(&mut self) {
+        let state = self.found_state;
+        let freq = self.freq(state) + 4;
+        self.set_freq(state, freq);
+        let summ = self.summ_freq(self.min_context) + 4;
+        self.set_summ_freq(self.min_context, summ);
+        if freq > PPMD_MAX_FREQ {
+            self.rescale();
+        } else if freq > self.freq(state - 6) {
+            self.swap_states(state, state - 6);
+            self.found_state = state - 6;
+        }
+        self.run_length = self.init_rl;
+        self.update_model();
+    }
+    fn update_bin(&mut self) {
+        if self.freq(self.found_state) < 128 {
+            let freq = self.freq(self.found_state) + 1;
+            self.set_freq(self.found_state, freq);
+        }
+        self.prev_success = 1;
+        self.run_length += 1;
+        self.update_model();
+    }
+    fn update2(&mut self) {
+        let freq = self.freq(self.found_state) + 4;
+        self.set_freq(self.found_state, freq);
+        let summ = self.summ_freq(self.min_context) + 4;
+        self.set_summ_freq(self.min_context, summ);
+        if freq > PPMD_MAX_FREQ {
+            self.rescale();
+        }
+        self.run_length = self.init_rl;
+        self.update_model();
+    }
+
+    /// Decode one symbol. `Ok(None)` is an escape from the
+    /// root context, which no RAR stream may contain.
+    fn decode_symbol(&mut self, rc: &mut PpmdRangeDecoder) -> Result<Option<u8>> {
+        let invalid = ArchiveError::Invalid("rar4 PPMd symbol out of range");
+        let mut masked = [false; 256];
+        let mut num_masked;
+        if self.num_stats(self.min_context) != 1 {
+            let context = self.min_context;
+            let num_stats = self.num_stats(context);
+            let summ = self.summ_freq(context);
+            if !(2..=256).contains(&num_stats) || summ == 0 {
+                return Err(invalid);
+            }
+            let stats = self.stats(context);
+            let count = rc.threshold(summ);
+            if count >= summ {
+                return Err(invalid);
+            }
+            let mut start = 0;
+            let mut found = None;
+            for i in 0..num_stats {
+                let state = stats + i * 6;
+                let freq = self.freq(state);
+                if count < start + freq {
+                    found = Some((state, start, freq, i));
+                    break;
+                }
+                start += freq;
+            }
+            match found {
+                Some((state, start, freq, 0)) => {
+                    rc.decode(start, freq)?;
+                    self.found_state = state;
+                    let symbol = self.symbol(state);
+                    self.update1_0();
+                    return Ok(Some(symbol));
+                }
+                Some((state, start, freq, _)) => {
+                    rc.decode(start, freq)?;
+                    self.prev_success = 0;
+                    self.found_state = state;
+                    let symbol = self.symbol(state);
+                    self.update1();
+                    return Ok(Some(symbol));
+                }
+                None => {
+                    // The escape share is the remainder of the
+                    // frequency sum.
+                    rc.decode(start, summ - start)?;
+                    self.prev_success = 0;
+                    for i in 0..num_stats {
+                        masked[self.symbol(stats + i * 6) as usize] = true;
+                    }
+                    num_masked = num_stats;
+                }
+            }
+        } else {
+            let context = self.min_context;
+            let one = context + 2;
+            let freq = self.freq(one);
+            if freq == 0 || freq > 128 {
+                return Err(invalid);
+            }
+            self.hi_bits_flag = u32::from(self.hb2flag[self.symbol(self.found_state) as usize]);
+            let suffix = self.suffix(context);
+            let suffix_stats = if suffix == 0 {
+                256
+            } else {
+                self.num_stats(suffix)
+            };
+            if suffix_stats == 0 {
+                return Err(invalid);
+            }
+            let column = self.prev_success as usize
+                + self.ns2bsindx[(suffix_stats - 1) as usize] as usize
+                + self.hi_bits_flag as usize
+                + 2 * self.hb2flag[self.symbol(one) as usize] as usize
+                + ((self.run_length >> 26) & 0x20) as usize;
+            let prob = self.bin_summ[(freq - 1) as usize][column];
+            if !rc.decode_bit(u32::from(prob))? {
+                self.bin_summ[(freq - 1) as usize][column] = ppmd_bin_prob_update(prob, false);
+                self.found_state = one;
+                let symbol = self.symbol(one);
+                self.update_bin();
+                return Ok(Some(symbol));
+            }
+            let prob = ppmd_bin_prob_update(prob, true);
+            self.bin_summ[(freq - 1) as usize][column] = prob;
+            self.init_esc = u32::from(PPMD_EXP_ESCAPE[(prob >> 10) as usize]);
+            masked[self.symbol(one) as usize] = true;
+            self.prev_success = 0;
+            num_masked = 1;
+        }
+        // Escape: fall to shorter contexts, excluding every
+        // symbol a longer context already ruled out, until one
+        // yields the symbol or the root itself escapes.
+        loop {
+            loop {
+                self.order_fall += 1;
+                if self.suffix(self.min_context) == 0 {
+                    return Ok(None);
+                }
+                self.min_context = self.suffix(self.min_context);
+                if self.num_stats(self.min_context) != num_masked {
+                    break;
+                }
+            }
+            let context = self.min_context;
+            let num_stats = self.num_stats(context);
+            if !(2..=256).contains(&num_stats) || num_stats <= num_masked {
+                return Err(invalid);
+            }
+            let (see, esc_freq) = self.make_esc_freq(num_masked);
+            let stats = self.stats(context);
+            let mut sum = 0;
+            for i in 0..num_stats {
+                let state = stats + i * 6;
+                if !masked[self.symbol(state) as usize] {
+                    sum += self.freq(state);
+                }
+            }
+            let count = rc.threshold(sum + esc_freq);
+            if count >= sum + esc_freq {
+                return Err(invalid);
+            }
+            if count < sum {
+                let mut start = 0;
+                let mut found = None;
+                for i in 0..num_stats {
+                    let state = stats + i * 6;
+                    if masked[self.symbol(state) as usize] {
+                        continue;
+                    }
+                    let freq = self.freq(state);
+                    if count < start + freq {
+                        found = Some((state, start, freq));
+                        break;
+                    }
+                    start += freq;
+                }
+                let (state, start, freq) = found.ok_or(invalid)?;
+                rc.decode(start, freq)?;
+                match see {
+                    Some((row, index)) => self.see[row][index].update(),
+                    None => self.dummy_see.update(),
+                }
+                self.found_state = state;
+                let symbol = self.symbol(state);
+                self.update2();
+                return Ok(Some(symbol));
+            }
+            rc.decode(sum, esc_freq)?;
+            match see {
+                Some((row, index)) => {
+                    self.see[row][index].summ = self.see[row][index]
+                        .summ
+                        .wrapping_add((sum + esc_freq) as u16);
+                }
+                None => {
+                    self.dummy_see.summ = self.dummy_see.summ.wrapping_add((sum + esc_freq) as u16);
+                }
+            }
+            for i in 0..num_stats {
+                masked[self.symbol(stats + i * 6) as usize] = true;
+            }
+            num_masked = num_stats;
+        }
     }
 }
 
@@ -2885,14 +3923,21 @@ struct Rar4Tables {
     length: Huffman,
 }
 
-/// Parse one block's Huffman tables at a byte boundary, updating
-/// `length_table` in place (it is the delta base when the block's
-/// keep-table flag is set, and is zeroed first when it is not).
-/// Leaves `reader` at the first command bit.
-fn parse_rar4_tables(
+enum Rar4Block {
+    Lz(Rar4Tables),
+    Ppmd(PpmdBlockHeader),
+}
+
+/// Parse one block header at a byte boundary: either PPMd
+/// (model order/memory/escape) or LZ Huffman tables, updating
+/// `length_table` in place for the latter (it is the delta base
+/// when the block's keep-table flag is set, and is zeroed first
+/// when it is not). Leaves `reader` at the first command bit
+/// (LZ) or at the range-coded symbol stream (PPMd).
+fn parse_rar4_block(
     reader: &mut BitReader,
     length_table: &mut [u8; RAR4_TABLE_SIZE],
-) -> Result<Rar4Tables> {
+) -> Result<Rar4Block> {
     let total_bits = reader.data.len() * 8;
     // Blocks start byte-aligned; the previous block's last byte
     // is padded.
@@ -2903,14 +3948,7 @@ fn parse_rar4_tables(
         ));
     }
     if reader.bits(1) != 0 {
-        // PPMd block: parse and validate its header (order,
-        // memory, escape symbol) so a corrupt header is named
-        // as such; symbol decoding through the variant-H
-        // context model is the next stage.
-        let _header = parse_ppmd_block_header(reader)?;
-        return Err(ArchiveError::Unsupported(
-            "rar4 PPMd compressed block (PPMd variant H context-model symbol decoding is not implemented; only LZSS/Huffman blocks can be extracted)",
-        ));
+        return Ok(Rar4Block::Ppmd(parse_ppmd_block_header(reader)?));
     }
     if reader.bits(1) == 0 {
         length_table.fill(0);
@@ -3021,12 +4059,12 @@ fn parse_rar4_tables(
         at += n;
         Ok(table)
     };
-    Ok(Rar4Tables {
+    Ok(Rar4Block::Lz(Rar4Tables {
         main: take(RAR4_MAIN)?,
         offset: take(RAR4_OFFSET)?,
         low_offset: take(RAR4_LOW_OFFSET)?,
         length: take(RAR4_LENGTH)?,
-    })
+    }))
 }
 
 /// Decode a whole RAR4 unpack-version-29 compressed entry's
@@ -3034,15 +4072,10 @@ fn parse_rar4_tables(
 /// header's dictionary size (0 = no stated limit beyond the
 /// format's 4 MiB maximum distance).
 fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u8>> {
-    if expected == 0 {
-        // A PPMd block flag is still a named refusal even though
-        // it could only decode to nothing; an LZ end marker or
-        // padding for an empty file is accepted as empty.
-        if packed.first().is_some_and(|byte| byte & 0x80 != 0) {
-            return Err(ArchiveError::Unsupported(
-                "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
-            ));
-        }
+    if expected == 0 && !packed.first().is_some_and(|byte| byte & 0x80 != 0) {
+        // An LZ end marker or padding for an empty file is
+        // accepted as empty; a PPMd empty file still has to
+        // carry its escape end-of-file marker, checked below.
         return Ok(Vec::new());
     }
     let total_bits = packed.len() * 8;
@@ -3052,7 +4085,40 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
         pos: 0,
     };
     let mut length_table = [0u8; RAR4_TABLE_SIZE];
-    let mut tables = parse_rar4_tables(&mut reader, &mut length_table)?;
+    // Current block: LZ tables, or PPMd (tables None) with the
+    // model and range decoder below. The model outlives a
+    // block switch, so a later non-reset PPMd block continues
+    // it; a reset block replaces it.
+    let mut tables: Option<Rar4Tables>;
+    let mut ppmd_model: Option<Box<PpmdModel>> = None;
+    let mut ppmd_rc: Option<PpmdRangeDecoder>;
+    let mut ppmd_escape = 2u8;
+    macro_rules! set_block {
+        ($block:expr) => {
+            match $block {
+                Rar4Block::Lz(new_tables) => {
+                    tables = Some(new_tables);
+                    ppmd_rc = None;
+                }
+                Rar4Block::Ppmd(header) => {
+                    if header.reset {
+                        ppmd_model = Some(Box::new(PpmdModel::new(
+                            header.memory_bytes.unwrap_or(1 << 20),
+                            u32::from(header.order.unwrap_or(2)),
+                        )));
+                    } else if ppmd_model.is_none() {
+                        return Err(ArchiveError::Invalid(
+                            "rar4 PPMd block continues a model that was never reset",
+                        ));
+                    }
+                    ppmd_escape = header.escape;
+                    ppmd_rc = Some(PpmdRangeDecoder::new(packed, reader.pos / 8)?);
+                    tables = None;
+                }
+            }
+        };
+    }
+    set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
     let mut dist_cache = [0usize; 4];
     let mut last_len = 0usize;
     let mut last_dist = 0usize;
@@ -3083,11 +4149,101 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
         }};
     }
 
+    if expected == 0 {
+        // PPMd empty file: the first symbols must be the escape
+        // end-of-file marker.
+        let model = ppmd_model.as_mut().expect("PPMd block has a model");
+        let rc = ppmd_rc.as_mut().expect("PPMd block has a range decoder");
+        let symbol = model.decode_symbol(rc)?;
+        let code = if symbol == Some(ppmd_escape) {
+            model.decode_symbol(rc)?
+        } else {
+            None
+        };
+        if code != Some(2) {
+            return Err(ArchiveError::Invalid(
+                "rar4 PPMd empty entry without an end-of-file marker",
+            ));
+        }
+        return Ok(Vec::new());
+    }
     while (out.len() as u64) < expected {
+        if tables.is_none() {
+            // PPMd block: symbols are bytes, except the escape
+            // symbol, which introduces a control code.
+            let model = ppmd_model.as_mut().expect("PPMd block has a model");
+            let rc = ppmd_rc.as_mut().expect("PPMd block has a range decoder");
+            let symbol = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                "rar4 PPMd escape from the root context",
+            ))?;
+            if symbol != ppmd_escape {
+                check_room(&out, 1)?;
+                out.push(symbol);
+                continue;
+            }
+            let code = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                "rar4 PPMd escape from the root context",
+            ))?;
+            match code {
+                // New block follows (LZ or PPMd) at the byte the
+                // range decoder has reached: its read-ahead is
+                // exactly the encoder's flush, so no bytes are
+                // pushed back.
+                0 => {
+                    reader.pos = rc.pos * 8;
+                    set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
+                }
+                // End of file, valid only once every byte is out
+                // (the loop condition excludes that here).
+                2 => {
+                    return Err(ArchiveError::Invalid(
+                        "rar4 compressed stream ends before the unpacked size",
+                    ));
+                }
+                // VM filter program carried in the symbol stream.
+                3 => {
+                    return Err(ArchiveError::Unsupported(
+                        "rar4 VM filter in PPMd block (VM filters are not implemented)",
+                    ));
+                }
+                // Match: 3 offset bytes big-endian, then a
+                // length byte; distance offset+2, length+32.
+                4 => {
+                    let mut offset = 0usize;
+                    for _ in 0..3 {
+                        let byte = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                            "rar4 PPMd escape from the root context",
+                        ))?;
+                        offset = (offset << 8) | usize::from(byte);
+                    }
+                    let length = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                        "rar4 PPMd escape from the root context",
+                    ))?;
+                    emit_match!(usize::from(length) + 32, offset + 2);
+                }
+                // Run: distance 1, length byte + 4.
+                5 => {
+                    let length = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                        "rar4 PPMd escape from the root context",
+                    ))?;
+                    emit_match!(usize::from(length) + 4, 1);
+                }
+                // 1 (and anything above 5) is a literal escape byte.
+                _ => {
+                    check_room(&out, 1)?;
+                    out.push(ppmd_escape);
+                }
+            }
+            continue;
+        }
         if reader.pos >= total_bits {
             return Err(ArchiveError::Invalid("rar4 compressed stream truncated"));
         }
-        let symbol = tables.main.decode(&mut reader)?;
+        let symbol = tables
+            .as_ref()
+            .expect("LZ block")
+            .main
+            .decode(&mut reader)?;
         match symbol {
             0..=255 => {
                 check_room(&out, 1)?;
@@ -3107,7 +4263,7 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
                         "rar4 compressed stream ends before the unpacked size",
                     ));
                 }
-                tables = parse_rar4_tables(&mut reader, &mut length_table)?;
+                set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
             }
             257 => {
                 return Err(ArchiveError::Unsupported(
@@ -3124,7 +4280,11 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
             259..=262 => {
                 let idx = (symbol - 259) as usize;
                 let dist = dist_cache[idx];
-                let len_slot = tables.length.decode(&mut reader)? as usize;
+                let len_slot = tables
+                    .as_ref()
+                    .expect("LZ block")
+                    .length
+                    .decode(&mut reader)? as usize;
                 let len = RAR4_LENGTH_BASES[len_slot]
                     + 2
                     + reader.bits(RAR4_LENGTH_BITS[len_slot]) as usize;
@@ -3145,7 +4305,11 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
                 let mut len = RAR4_LENGTH_BASES[len_slot]
                     + 3
                     + reader.bits(RAR4_LENGTH_BITS[len_slot]) as usize;
-                let dist_slot = tables.offset.decode(&mut reader)? as usize;
+                let dist_slot = tables
+                    .as_ref()
+                    .expect("LZ block")
+                    .offset
+                    .decode(&mut reader)? as usize;
                 let dist_bits = RAR4_OFFSET_BITS[dist_slot];
                 let mut dist = RAR4_OFFSET_BASES[dist_slot] + 1;
                 if dist_bits > 0 {
@@ -3162,7 +4326,12 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
                             low_offset_repeats -= 1;
                             dist += last_low_offset;
                         } else {
-                            let low = tables.low_offset.decode(&mut reader)? as usize;
+                            let low = tables
+                                .as_ref()
+                                .expect("LZ block")
+                                .low_offset
+                                .decode(&mut reader)?
+                                as usize;
                             if low == 16 {
                                 low_offset_repeats = 15;
                                 dist += last_low_offset;
@@ -3310,7 +4479,7 @@ fn read_entry_fragments(
                 // unpacker never reads (it stops at the unpacked
                 // size). No password-check value exists, so an
                 // unpack failure is wrong-password-or-corrupt;
-                // PPMd/VM refusals stay Unsupported.
+                // A VM-filter refusal stays Unsupported.
                 decompress_rar4(&decrypted, entry.size, entry.dict_size).map_err(|e| match e {
                     ArchiveError::Invalid(_) => {
                         ArchiveError::Invalid("wrong password or corrupt encrypted rar4 entry")
@@ -3804,7 +4973,7 @@ fn extract_entries(
 /// Extract a single-volume RAR5 or RAR4 archive under `dest`
 /// (zip-slip safe via [`safe_join`]). Fails before writing
 /// anything if any entry cannot be extracted
-/// (solid/encrypted/split/PPMd/VM-filter); link entries are
+/// (solid/encrypted/split/VM-filter); link entries are
 /// skipped, never created. Returns paths of files written.
 pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     extract_rar_with_password(data, dest, None)
@@ -4081,7 +5250,7 @@ impl RarVolumeSet {
 
     /// Read the entry at `index` (as in [`RarVolumeSet::entries`]),
     /// reassembling split data across volumes with CRC-32
-    /// verification. Solid/PPMd/VM-filter entries are
+    /// verification. Solid/VM-filter entries are
     /// `Unsupported`; encrypted entries need
     /// [`RarVolumeSet::read_entry_with_password`].
     pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
@@ -7147,19 +8316,16 @@ mod tests {
                 Err(ArchiveError::Unsupported(_))
             ));
         }
-        // A PPMd block inside a correctly decrypted stream still
-        // reports Unsupported, not wrong-password-or-corrupt.
-        let mut w = BitWriter::default();
-        w.bits(1, 1); // PPMd flag
-        w.bits(0, 7);
-        w.align();
-        let (data, _) = rar4_encrypted_compressed(&w.bytes, b"some text");
+        // A PPMd block inside a correctly decrypted stream
+        // decodes (spec-built "ab" + EOF stream).
+        let packed = hex_bytes("a30061030a7723f100");
+        let (data, _) = rar4_encrypted_compressed(&packed, b"ab");
         let entries = list_rar(&data).unwrap();
         assert!(entries[0].is_decryptable());
-        assert!(matches!(
-            read_rar_entry_with_password(&data, &entries[0], Some(RAR4_PW)),
-            Err(ArchiveError::Unsupported(_))
-        ));
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(RAR4_PW)).unwrap(),
+            b"ab"
+        );
     }
 
     #[test]
@@ -7264,7 +8430,8 @@ mod tests {
             ));
         }
 
-        // PPMd block: honest Unsupported, nothing extracted.
+        // A PPMd flag with no model reset is corrupt, not a
+        // refusal: PPMd blocks themselves decode.
         let mut w = BitWriter::default();
         w.bits(1, 1); // PPMd flag
         w.bits(0, 7);
@@ -7278,7 +8445,7 @@ mod tests {
         assert!(entries[0].is_readable());
         assert!(matches!(
             read_rar_entry(&data, &entries[0]),
-            Err(ArchiveError::Unsupported(_))
+            Err(ArchiveError::Invalid(_))
         ));
 
         // VM filter symbol: honest Unsupported.
@@ -7354,7 +8521,7 @@ mod tests {
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
     }
 
-    // ---- honest-refusal depth (solid / PPMd / VM / unknown
+    // ---- honest-refusal depth (solid / VM / unknown
     // compression features) ----
     // All fixtures below are synthetic: hand-built headers over
     // the spec-crafted streams above, plus a hand-built minimal
@@ -7611,10 +8778,12 @@ mod tests {
         let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"ab");
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(
+        // A non-reset PPMd block with no model to continue is
+        // corrupt, and the literal before it is not returned.
+        assert!(matches!(
             read_rar_entry(&data, &entries[0]),
-            "rar4 PPMd compressed block",
-        );
+            Err(ArchiveError::Invalid(_))
+        ));
 
         // VM-filter command after a literal: refused by name,
         // the literal is never returned as partial output.
@@ -7630,16 +8799,537 @@ mod tests {
         assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
         assert_extract_writes_nothing(&data, "rar4-vm", "rar4 VM filter");
 
-        // PPMd-flagged empty entry refuses; an LZ-marked empty
+        // A PPMd empty entry carrying its escape EOF marker
+        // (order 2, 1 MiB) decodes to empty; a bare PPMd flag
+        // byte with no stream is corrupt. An LZ-marked empty
         // entry is accepted as empty.
+        let packed = hex_bytes("a10001fefc1c");
+        let spec = rar4_compressed_spec(b"empty.txt", &packed, b"");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
         let spec = rar4_compressed_spec(b"empty.txt", &[0x80], b"");
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(read_rar_entry(&data, &entries[0]), "rar4 PPMd");
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Invalid(_))
+        ));
         let spec = rar4_compressed_spec(b"empty.txt", &[0x00], b"");
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
+    }
+
+    const PPMD_PLAIN_HEX: &str = concat!(
+        "74686520717569636b2062726f776e20666f78206a756d7073206f7665722074",
+        "6865206c617a7920646f672e2074686520717569636b2062726f776e20666f78",
+        "206a756d7073206f76657220746865206c617a7920646f672e20746865207175",
+        "69636b2062726f776e20666f78206a756d7073206f76657220746865206c617a",
+        "7920646f672e2074686520717569636b2062726f776e20666f78206a756d7073",
+        "206f76657220746865206c617a7920646f672e2074686520717569636b206272",
+        "6f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e",
+        "2074686520717569636b2062726f776e20666f78206a756d7073206f76657220",
+        "746865206c617a7920646f672e2074686520717569636b2062726f776e20666f",
+        "78206a756d7073206f76657220746865206c617a7920646f672e207468652071",
+        "7569636b2062726f776e20666f78206a756d7073206f76657220746865206c61",
+        "7a7920646f672e20616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616200010203",
+        "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00010203",
+        "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f02706163",
+        "6b206d7920626f782077697468206669766520646f7a656e206c6971756f7220",
+        "6a75677321207061636b206d7920626f782077697468206669766520646f7a65",
+        "6e206c6971756f72206a75677321207061636b206d7920626f78207769746820",
+        "6669766520646f7a656e206c6971756f72206a75677321207061636b206d7920",
+        "626f782077697468206669766520646f7a656e206c6971756f72206a75677321",
+        "20"
+    );
+    const PPMD_PACKED_HEX: &str = concat!(
+        "a30073f26f2ce2d39ab06a90381d103f89d90bbb3c35e6c8d65be96e9dda860a",
+        "a4b1a44aa28b347eae4995b3167be4367126ad131c4db2fd528a5bc791ef7910",
+        "bab0ce3242edff5130baa0f8cf301f4f080dcd4ab88ed8b521360df399dd3c84",
+        "d62a225778fff6feb33cdce928cbff2c00b558528d4c7159a50f6c3d519b3992",
+        "424ef2beb049a2f2a58760726b5113e766ca5e06f76e4ce87f460e073b3cae1b",
+        "1c914ee5f6bb5b105a6c9004131e5506faa9ba9533b7f2b077d79d3bdceb553c",
+        "eae87812b26aaa9bcf541b97bbf531f252c7417ad0d0f215e84f34a393c63499",
+        "68dd8bde8e6964a2c3f34f6ca4cd8505cb87012fec4b405dc60107b9596bff6e",
+        "c5ba07ae64ce1062097881ba286216c30ac65e79d9aea63f2ad7f26d9616a7ea",
+        "536be6ed74c19d609e3b8f85e3cf914085ee9f5200"
+    );
+    const PPMD_SMALL_SYMS_HEX: &str = concat!(
+        "6761656664656a67636662676569636a6963666269676a696363646264666661",
+        "68666169676161636a63656267626a636764696a6661646268646963656a6769",
+        "63616365616364666966636766616161686267636166646962686a616168666a",
+        "676964666269636268636664646363656369626961636168636a626569676268",
+        "67636463616666636763636a696467696766626268646a6a64636964666a6563",
+        "6969616567616669696a62626366616568666765686a65656868616568616466",
+        "63616261626a64676863656664656667626a6566616764636263656466676461",
+        "6362696166676661646268636a64656a69666365616262696469696769616963",
+        "6a69666a636867686166616766696a61666868616666676563676a6a616a6268",
+        "62626a63616165646962686868616764646663676a6964686364696a69646368",
+        "61646262696262656a6464656468666867696468696269616969666467686267",
+        "686266646865676a6263646a67656a6361696561686664656167666469656462",
+        "6465696161636a6a636664636a6a656965616467676a67686a69656965696268",
+        "686367616262656667676862676267646a6168636166636563676365666a6667",
+        "6166646a6861666768636a666a6569636868616866646768646a696668656a64",
+        "6766626363696162676366626464616266656a64696a656a6a65666667616a62",
+        "6a68686664656263656169636369646564656661626364616361616367676a67",
+        "6163636969636862666263616266636666646564696667626663656869636963",
+        "67616863656363696a65656561696a666769646762626963686963626a626267",
+        "6361686267656563696964636267636564626667696a656466676561656a6768",
+        "6768626868646a616663696464626a696463636361626361616562696561686a",
+        "6a64666261616762656862626763686668636967646763676664676168666268",
+        "66626a656269646162676669686364656761636263676462646761646a686769",
+        "666a6767656761636266686165616869626968676361626363686a6861666766",
+        "666769696865666762636468686a696266656966686669656966636662626867",
+        "68686a646764646668666767696261666861646163666a616461656769636466",
+        "6666676464686164646a646863616863636869666a6466616263636262666a67",
+        "6a666966646762676468646263636966626265636664696a6861656568666166",
+        "696961666a6461626a636466656868616169626a6a6266646a676669616a6269",
+        "646a656363676a64686663676663666468676865646762646763696a69616a66",
+        "65686166676568626566646961616663636365676962686a626667626a6a6762",
+        "626963616366616464696a646a62676366676562616666686265616465666165",
+        "66616867696861696262696a626765626667626a6667626669616a6966616467",
+        "69626669656665616863616765636a6262646965676167696765626162626264",
+        "6361646463666662646167666268646569686467626467686a65686467666965",
+        "6a6767696261666265656965636967686562676565676169696966676563666a",
+        "6364636662666464676a636661686a6662696168686263656a64696564656369",
+        "686362666261636a6361626963666a6662616265676368656867656863636267",
+        "69676667676161656a656561636767676361616669676868646469656a676965",
+        "626762666a626963676265636663616962656564676a6165666a636465696863",
+        "6669696664696961676161696163656765656562686764646365616963666867",
+        "69616164626a6a696a65686961636861626a6a62646167626566626661646162",
+        "69676763616a616a69686168666a666a63616865676168626969696a65646662",
+        "63676362686666686a6865666362646365666163646569676368666269696a61",
+        "61626765616765616a636a6a626a6a6769666261656164646564686169676369",
+        "63666a61646a6763646464696a6167646763646262676a656663646a64686865",
+        "6866686166696563656466686468626366636464676165616366636765686265",
+        "6769676468696568616a6161626663626662676a636162636368696363656663",
+        "61616669646765676369646a6168666a6a636867656363676a66686562656964",
+        "6661616268666461626468696a6768626669626465646868636665696a676165",
+        "6a626562686864696a6465626562656466616569626565686661686962616568",
+        "6169616268676664676467656a646869656269686261666763626a6265696362",
+        "65686269686768686a69616763626a6564696264666768626868626967626764",
+        "6168646a6a6a6468626668626161676a6665696a61656366656a656363616a65",
+        "6768626663666968646563626a66616968616966646165616a626963696a6962",
+        "6861626468686665616862696561626567666468666a696a6964656864666a64",
+        "6661646569656665696669686567666a61616a69686668656464696568626367",
+        "6764636968636765696164626168666667616667676366626465676663646468",
+        "656a616562686269676265626168626769626a61666a676867646a6363666865",
+        "646a61626368616163666a666a6962616363656a626662656265616162656767",
+        "6162616168656565636465696a686564616665646a626a686269696667616768",
+        "6666636a66666661636863696962686365636762676a6269636a686566626568",
+        "646169676262626a68656862636667666a6968686861636663616a6261646265",
+        "646164626464636a69686a626a62696a68686567616a6369646a686368686363",
+        "6465656266626166686561656562656a66636168666964676964676861626965",
+        "666461656a6969616a6968696567626a646664676a6363636362626168626265",
+        "616161686468626469636863686869656666656365676362626a6a6a68676468",
+        "696867666967696162696869616366686167616a646369636a62646765636168",
+        "676a6a6766636768646969646964676669646a62626462616166696869666363",
+        "636863616962636565626967626a6a646962616a66616463696768626a666a67",
+        "686a6a686562686468696661616261616861646867656a61696a636967646265",
+        "6461686a66626868686a63646a656a6769686662696a67616168666765646562",
+        "686a65656a65616362666368656a6a616a6561666166646169686169666a6a62",
+        "63646a6563696662636867696361656566626663646765686562616666696864",
+        "6564666769666767696462666862686263666a65636765636165656767626165",
+        "6168656a6867646265636169626565666a6267646264626963686763656a6867",
+        "62636564626663646969626562686561686567616269696867616a6265676763",
+        "62666169676a6663616664636866636661626562616162696a616863636a6a68",
+        "6366696966676a6869616762696a676567626a67626665656a63686a61626462",
+        "646566676a62646861636763626a6864686667636461676463616267616a6665",
+        "6a65696561656a656365626665696a6a69646563676969666a6462686362636a",
+        "646663666462626961646a6769686a676a6a6461696169646263686763676566",
+        "686665626a6865636568696a6761666761646767676a6361646666656269656a",
+        "666966686964636463666166666a62616163656a666567636a6a6561686a6a65",
+        "616266646a686a62636966676261616469646666656a61696a63686863636a69",
+        "666765676165666367696369686261626367626662646162666a616a646a616a",
+        "69646965626969666762656967656766646a6366676569656168646263646a68",
+        "61636763696363636a616168666a6866636a64686165616761666a6662656a62",
+        "6469636264646165616166646364676468686367686665626364636568666165",
+        "6962646a65696666626967636266666461686161686668656963656562696364",
+        "66696a6863616a6567696466646a6765646164656765676767646569676a6967",
+        "63656462656963646863666561656a64676a6567626164616767666362616163",
+        "6563686566636668626a6a616562626463616769626863666164666565696669",
+        "6a666668646368616a616a6468696767686367686969636a666a656969616368",
+        "65646664686663636365636464696965616a636a656262656a69686567636965",
+        "68636a64686768616962696961666867666968656a676263656861616a646562",
+        "686661676462666768646261636869626369696a636761696362696968686a68",
+        "68666264696761616963686664666a636366676a676366696962666666636a64",
+        "696864646a656866626861626462626162646564626162616367656967686566",
+        "666a62636964646761656a6763646967656a63626a66616966696163646a6261",
+        "6a68656464666264676565646661676866636667626965696963666366656764",
+        "63696a65676a6265616663636465696962626762686767676267686469656163",
+        "6664666863616963686368666a686561676a6364686766676762676362666161",
+        "636966636462656667686a6a6566656967676361646464686161626565636769",
+        "66616567646a6868696761636962636768676a656162666261686a616a696a67",
+        "686468666867676467616364666565676a676864616a686a6262626a65686264",
+        "626964626566686264656a6165646565666667616661676769616666686a6768",
+        "676369656563616a696a6466636a676765666367666766696868656a66626963",
+        "646a6a6a696a686163666565636164646265616569686767626a6267666a6969",
+        "64676465696669696466656963676a6a6666636364626a69696a646968676166",
+        "636567676a666a65656865686868616a6261676467616868696a666768646767",
+        "636765626665626a6a6361686665666468626566646361666a6368686468696a",
+        "6966626a68676269626a6a61656163676169616468646263696a616666636765",
+        "646765696169676a666866686964686663616263696863626166616567626a63",
+        "646267616a6861636568656a6a6a67666567666365656461676a6a6a6262686a",
+        "64646961686a6769616869696664666869686563676865636361686869696465",
+        "66636565666a656361676a696965656664696562616564656167676a62666669",
+        "6961656a6265646563646a6663696668616865676a646a65636a666167676468",
+        "636165616763636a66696967686769676762666a6563636a6a6a616563636567",
+        "6468676568696a6761656963616a666364686a6a696666636562656667636369",
+        "626961646a616668616463656964696a67656567656a69646168636366616469",
+        "62626562616a67666a67656a6464676466626767616464626862686661696367",
+        "6a6363676562626a636464626365656266686363656864696568626963626a61",
+        "666361676865656a6767616466646866666966666268646167666a636a66656a",
+        "676666686869626a616964616363646367646366696668696363656a65646869",
+        "64616a65646266666468626163686764616566636761646768626464696a6a64",
+        "6267656869666261626966696361676a67656269616968656461626568686164",
+        "646a6664686764646769616a686763626665616861636766656a656764636861",
+        "68676a69656163666567676663616667666468676866626865646563686a6a67",
+        "666664656268646164666765696965696a656163696767666467666967626464",
+        "6a6261626a68696762676661666562666664686969656a6a656465626a666666",
+        "6a61696162656a676169666161666a666163636a68646663656a686266666962",
+        "6561676661666668696567666367666965676563616764696366656961656164",
+        "64666467636166616a6569686863666762616968636263676264636962656166",
+        "6368666961656862646569696a62636a656a6161666767626a63626167616963",
+        "67666962676767636168626961646a6466686865636761656a65686964626269",
+        "6167626168646a68686365696469676a6a696366696769696661676a62646364",
+        "63656266686a66676261676363696266686a686a69696a6a6864616562696a61",
+        "676a696566646266696a676a61636664686462676a676365646a636662696864",
+        "63666762656663646a6263666762656564666463696a66636267676268636169",
+        "6568636369686369686868696a67666667616469616963616862696665626a63",
+        "63616166696a69616a616168626662656967636764686366626464676664686a",
+        "6667646a686a6666666966696168686862636761686568646262666967656668",
+        "676664636365626a6a6a6565686168656a6862666265636a6263626162686268",
+        "656a66646168616a62676866646164636466636a616a61626a6361696264656a",
+        "686466626664666a626462686368636761666965686164666369626966676868",
+        "656362696366656a64676a6563696566616766646567686169616266666a6267",
+        "67676a656765676164626a656866646864666965626667656862616a6862616a",
+        "6468656a65676763626369636662636869636964656468636a66646461676267",
+        "65666465636964676361636265616a676166636a636167686a62686a66646263",
+        "686a61666969666665636569666668676462666966676a6963696a6166616665",
+        "6361646a616361656369616768626867696967646462646966626a6267646169",
+        "6762626761636367696968686a616461646a6169656563686265666467646168",
+        "64646a62646867666365646561676267696967626463696461636a636368686a",
+        "68646668626462696569666269646466696a6465636a6a636a65686767696863",
+        "626a6468646669636a65636369676768626264676667656465646864656a6762",
+        "666969686a626964646a61656361636566676466656a696a6261626963656763",
+        "696a6763666568656867676a656969656161686461656662686a646263636469",
+        "6463676367676566656563666165666563686167626867646365646661646963",
+        "6769626a68666961646463636965646468646269676162646863626367646a61",
+        "63686565686a626a6a6362616467646a62656367696864666266696a67666168",
+        "666365626464646162666364696567676a6767666a6a676862616a6367696265",
+        "656a646a6a6a68666a6867696668646469666964686a61616465656161646161",
+        "686a656662676a68636561616464656563676467696761646765626163666363",
+        "616a66646862686964626a6363686a64696269666366666a6769636165666161",
+        "6a62626463616a64686a656a6465656965666167686462676a67646468696365",
+        "6a61626866686a686a646966616963626265676a6a6761656169676a68616262",
+        "67616267616362656a64636a6a676665696361666763656162676a6966676863",
+        "686a626a63616264656165646862696562686666646565696461626168636369",
+        "64656a66626a666565696968656269616468676a67696a63696a6763676a6968",
+        "6a6166676a6a6a63646a616163676a6764636464696769696569666561656163",
+        "69626361656965636867616269626165686264626962616a63696364636a6162",
+        "6161696969636668626964616564666267626663696264666669626467656965",
+        "6563696369646a6766656863656462646162686366636a6269696161636a6365",
+        "6966656a656a6869696468666968656463686964676962636565696665616766",
+        "656367696a6a696a6a626a6667696962666a6764616364626969646567666268",
+        "6667696a676a6961616962646365686464636669636a62636467616462686763",
+        "6a6467636a61686a686a6a6265636a6666676664656166696661696a6a616a61",
+        "646665616667696466626a63676466646665666a61636a626261676865686764",
+        "6462616767656569656769636461686769636364626766676769636566666262",
+        "6662676763636961636666656269636661656666616662626567666261686769",
+        "66686869616761656369656a6a68616861686862666661666665676468616361",
+        "6a6a696462626168646369626367666664626969676563646a63686669636a68",
+        "68666162646561686167656362636965696a626168686a656a61666a666a666a",
+        "616961646763646364686867636a696561686562626967676262656164636967",
+        "666162676a63616a646566666469656468696168616661696662666466676765",
+        "6764626a6467656461656661646365646262626766656464686163656a616264",
+        "6668656964646a6a6a68636562636667"
+    );
+    const PPMD_SMALL_STREAM_HEX: &str = concat!(
+        "66f88f78de64d9e31777d0b74cbd263f47293d57a0d63de38c96b9df70e81e10",
+        "e1ddeb9de0f2ff78d12bfbee8594a83f152aaad7c5be3a1d42ac5ff4548c3a50",
+        "4e80bcfde58b4387ceaaaef952bb876af11d9632861f8bf6746c49d2a01ea4ca",
+        "4fad7e211580877cf05591cbb78c47f42ba6893cc250fa200a09291176eb0a9f",
+        "2ec793a5f44b3d5772efed20209b60ceadd996d8efeed7724995559591e04294",
+        "8f3e003efa0caa8fa9bfdf7265f51225ec793d64474310bd7ebbc14b7645cdc6",
+        "f8edfaab2c5a64920689d18a13bb407e4116fa6c6877eead4d821654a2575cd0",
+        "14c80c3c333469c0a343f21a5acf20971368319dd3e9caa3e49844b76ee18f0d",
+        "b7012135e170ea76c9b895e44300cc9ce06acd0f5c854b885243187c3a3d6fbd",
+        "7a6b2d48f470ba7a900647abae6bf559b66e9073159fd369d808f6f2fc1d1256",
+        "02eb761675e720381e4044c096845010f0ec40aa8436054e06b451881c1880c8",
+        "fd03c7eb8265a0a4d4a7f4c482dc5f7b3e14703c921688f46cec6a7c6bc16989",
+        "fc0f90b2ce2fbba1a369600d6b8d70e697d0d598eba4a4373845418fb83d8dee",
+        "bfb272dd1e4ef196de97a2181599e387d2a93b4144e5b3ece130ca65992e305f",
+        "0cf9088426e826b8ae129ab87f69ecc45027b0208d879af54d85bd71d0c315d0",
+        "bab41d64090391efd53f730a733f90603a6d614a7df6a4db43d37636f3c834bc",
+        "29afed2c26681fdba434c5e0164b67a1d82551021f0202a96bba4e7f9d0e34f3",
+        "0cd9bfd62479123aa35d2a5d859e135004e40a0511ca2c1af12daca95e293ea2",
+        "594d8cb421627c3862c42534e157485b109b376ed939139035030c0a8592db60",
+        "292558f1e7b8b540d65cbd09b8fe59bd7113737cc64392e22a6c53862e2c41d9",
+        "5e595144d65a325a7b23e5d22ec7ca30a666410ef984c579ef110e511e13b4fc",
+        "af5ec770b429a074bce95e5d39b78e80e8b2bdce87a63eaaf802cc5e32864901",
+        "16a1a2f170ccb8b25885c4c5e5602406a1c9a75db9f70775d40775db806541e5",
+        "21cec6b1e24fe51dcc8fedfd3532883c5906722c69a0ee2ae4e191b2b1d8c204",
+        "dd5a078e6af38949b47c4670fd48ae44a758d9354fe1af91191b8eea7a81e402",
+        "cf48ab11b18dcae48d558091e856813c9aff4de4604e396ab0d240803752eeb9",
+        "b573abfba8a98abf4af1c6ce90a10bcfe136c8587133203ca861ba3a79926f3f",
+        "751bfb96223c3d13ed92e4e5896ec854ed413894b58f77ef0ca71ae8690ecfdc",
+        "d3bef8c2bd0e1f55fcbcd474d994c01eb64d6bcb29bed33eaaa9715020493a3c",
+        "a72509e1259c05162794d4da3389768d26598267703ae72538f57348807e23cc",
+        "ece8d3b3dab43bae2fe1fb30ecd0a09743bd78e22da6b7378533e81313a6d9a7",
+        "55bc56356cef25a5f4fd4d2c593a4f7d8a69db5daf1d230a5b3fbf2336f0295d",
+        "cf71ad0e721a2db62f08d7d277926d419ecae6b4bea941204def7aa13aea2da4",
+        "2c8aa4dc580a3e96b66f8c6fa427dd1a21a7e767289ba981e54b8ce41836f64e",
+        "22345c2e1fd6e1d5ed614b6f1650434bb5f248abf48f5d1e7b57fbdb4b20f3bc",
+        "b0d81baba0a60de76188d570446d8ddc4ecdb2b71edc2d5875b8a16abba318a2",
+        "b8a878b22d18941b8e0fd5ff8cb51a1a8cf5a3c658c5e64234d71bd8c04d8036",
+        "341b07c63f61fc19d955fee7be8699ea89011a76f4d6ea7d324e0491d59f2680",
+        "aeb4f4e00ec154bdd6bb2c7a97862c2957b09b7dd864178aca6895c0d47acd8b",
+        "64e2ffab0ac74f4191391219b904ce6acc2d2f5eb3663605a4c52d45828e826b",
+        "147e77028da3bc3bbf8ad680b9c5b6bf3584bf1f71f1ae0d86088aecc00099cd",
+        "b768d614d5cdeecd2ef5ed80c5d18654a4a554d86497c4e36777563102be8c81",
+        "60fc3efa35d3e4a157de731f36a5dbf6c35af372703a1871ca0f5d726a9398d7",
+        "70246572e39fb2edb175de9fd68fe4248f7e2eaa65278aebfff71bdd4c14bd54",
+        "cf3f5e4fa479c1a714f1066ba10cad7e5f2e936d923bd091235af32c32e8703e",
+        "b99f61dc314963bf9004ada8835ace615f22429d1914f74be2ffd58c16bd13d6",
+        "84ac62c882e63b0a4b0ea0e37c416c02cf8f81620928727d62b7a6ca4d82dd2c",
+        "0730a99fea64d7a2c48c905be382aa65e33978a902102243501b9349681c821a",
+        "34a15381d964f3a71765e7c2f3b3909ec39656bd0f2f1065442e0d0e31f9a033",
+        "444be35ef69f7ca99d1c887eb2971687d026663860c99c5e9d9cc027fc7502e4",
+        "d31dd3f505109b31ae7986068943ebbeb561e722a2de400df59b58e877d04c65",
+        "c50e86af5f6b7aafb201fdf62338f8605798df12c469f60ce7152f31901ea82d",
+        "a58bac0b734d7fe291d21dff04042ffc7221bf62efbdbb18a01d5f833c7ee2ad",
+        "dbf3a9ba07b2f7501389c8c4988d9794f94e705d597328e631f5dbbde42c8a21",
+        "fa4103809ca85315d89b51a4fa28238eee693bf313ca1d75907087f13fd750e6",
+        "48e1eb8441ce2a3b07edd39b4fb2997ba8bfc6cac8bc203ed3ce6be9354cf424",
+        "6cbb479994c8b12f6750a482ec0af8c2317929526e4e134ad51beac42bcaf59a",
+        "f6d45e66dbe2936d8d72385378736d1d541d7182c602ac5a0a422d9c8b2fd666",
+        "8447f9f6303995a2d4ef02bb16c0ffe7cd9ce2c6adbb3fde284cf79b95cf700f",
+        "db7720f440afda6ab05f1052593c79e2144ef1e4029347e8bf5d96f3a7234066",
+        "bab3e512b5928774efe2cecb3b8577741bce693fdc9eb1f09ca3e1ca98bc59f1",
+        "eb42582388fabc67d7cb1e25e11b03cea31d2f0f30522da569e1d82aa3fe6a9f",
+        "81cc484971d6348e09b65a4420fa1ff60ea8115d3299aec8d776ff7df21f6daa",
+        "e18f28af76517f25fb0c0af145746a62ef61e5078390baeda3e9923dd6f04332",
+        "a9b38e50582ea21d5a80926904ff16ab61e66d7fe6ded20516160d4cb08effe7",
+        "d01f69a1813837f9c6895524283290bbf5ce66b32dbd8f642162cbcd3f4f2ea3",
+        "4ec9256f88c1fde5b532a5de1fd48e0947c36836605764f071172416362a05a4",
+        "56705ae163bd79d51c7afe8b53171a4686af82b6586280ce334a5d70bb6ad591",
+        "0f115e19019deabb216827087146a18a329807ef1cfe863ac44d923a6cf65926",
+        "41716bfd3143f8a88fd4ef081468f11e3a7207428f99f55ed1c1d0ba2015d5cb",
+        "1fb0324a57eec7d94a951412db8ef26b395dbfa290f946246eda200e2351e2a9",
+        "b35ffc289532a09950107dfbcacee274fcaf7de217ca6b73f75f055408e710b3",
+        "1ed5040f5f388679b24716d8d14085a14cadbf07ce5fa7a91f8ab622b5966ee8",
+        "3d0df797dbcd925b0ba2aea81aeda6d08843cea831ec6b2d5c5d6ed4cb71239c",
+        "6572ebe65316617ea894366651f5e397db9dd719b23c69c18aa18cb741e62f80",
+        "40e5ff65286e054c66088881a2b6de6acaca8e4a39a1128f66b6ed9d3c8cb2d1",
+        "69429bd7f098ff586188eb5abbf65d67ad26a709e105174f5aa0bfbc7f96e39f",
+        "6a4b4bbf96b1d66fd6523882a0b541671a7d648dfffb9ca505b41851995abed2",
+        "4265220defb6bf959f1a2f5e8977233f0c16b16af518574e580bb0abae3781b2",
+        "ed0f0ffc015597eb2561b03df45eddf51760bf768d0089a1aa065b82089142ea",
+        "3407124422251b3e0bd0892b21082eb29c3e9824e68b1b4d41bbd7517091175d",
+        "8b7cf9693bfafe3db20efd13234be85151060751361ffc1d382e1875bf160f75",
+        "5f7e23496316558200297e1f53a08b52f90ebd2daea41d3468b0b848f2e99e71",
+        "67cb87b9f0f73be9f21a776b37f21901be29bc08854ddb6213413625512f9521",
+        "6f44b8d8e8f0d6b15f7455bc4eb412f6a9f225fb40f14e3bf70d6166d83a451b",
+        "319621b7c8c293487a504483fee037db730fe645d63329536dea6d0d0d112edb",
+        "cebd6f384dcbc0314b79681aef7f0c038bfff81901178f112a5ea22f41948535",
+        "eaded8efc1fe3035104ebe3620df5283d60c12dead6e3f8c96193821913447ea",
+        "bae10c7ddcc00aed7de8176bd14247c0c6ff88eb51ffcd73ea02399403d79c6e",
+        "95ebe6b94834a2ac8db0f478899a5bd8ef43e789d87ab3ccccd6e308c9e81933",
+        "0564d3026a35756a16bc352528b37cf8ad4209561c7ab7e7d782e8b621212720",
+        "bec7ce24484b4d72533272c17f0f42821d279c3c0801032e828c11a4bc453e55",
+        "454bdb2a3820"
+    );
+
+    // ---- PPMd variant H stage 2 (context model + dispatch) ----
+    //
+    // Packed fixtures below were produced by an independent
+    // spec-built PPMd encoder (a separate Python implementation
+    // of the published variant-H model and RAR range coder,
+    // written for these tests), never captured from this code
+    // and not from WinRAR/7-Zip, neither of which exists on
+    // this VM: they verify the model, masking, rescale,
+    // allocator/restart and escape dispatch against that
+    // encoder, and claim no real-archiver interop.
+
+    #[test]
+    fn rar4_ppmd_text_decodes() {
+        // Order 4, 1 MiB model. 1153 bytes: repeated prose,
+        // a 300-byte run and an alternating run (binary
+        // contexts, frequency rescale), bytes 0..64 twice
+        // (escapes to shorter contexts, masking; the escape
+        // byte itself as a literal via code 1), then prose.
+        let packed = hex_bytes(PPMD_PACKED_HEX);
+        let plain = hex_bytes(PPMD_PLAIN_HEX);
+        assert_eq!(
+            decompress_rar4(&packed, plain.len() as u64, 0).unwrap(),
+            plain
+        );
+        // Through a whole archive, CRC-verified.
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"ppm.txt", &packed, &plain,
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), plain);
+    }
+
+    #[test]
+    fn rar4_ppmd_escape_dispatch() {
+        // "abcd", escape-4 match (offset 2 -> distance 4,
+        // length 0+32), "x", escape-5 run (length 10+4),
+        // escape-1 literal escape byte, "end", escape-2 EOF.
+        let packed = hex_bytes("a30061036df51025790887e6c71d824a58755366cbb47a00");
+        let mut expected = b"abcd".to_vec();
+        expected.extend_from_slice(&b"abcd".repeat(8));
+        expected.extend_from_slice(&[b'x'; 15]);
+        expected.push(2);
+        expected.extend_from_slice(b"end");
+        assert_eq!(
+            decompress_rar4(&packed, expected.len() as u64, 0).unwrap(),
+            expected
+        );
+        // A match distance past the dictionary size is Invalid.
+        assert!(matches!(
+            decompress_rar4(&packed, expected.len() as u64, 2),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // Explicit escape byte 200, order 6: byte 2 is an
+        // ordinary literal, 200 is escaped with code 1.
+        let packed =
+            hex_bytes("e500c86510065506173c11aa8befe0a3d54f3791d684629a833442a66dbad487740300");
+        let plain = b"escape test \xc8 and \x02 bytes \xc8\xc8 end";
+        assert_eq!(
+            decompress_rar4(&packed, plain.len() as u64, 0).unwrap(),
+            plain
+        );
+
+        // Escape-3 VM filter refuses by name, no partial output.
+        let packed = hex_bytes("a30061030a7c879700");
+        assert_unsupported(
+            decompress_rar4(&packed, 10, 0),
+            "rar4 VM filter in PPMd block",
+        );
+
+        // EOF before the unpacked size, a non-reset first block
+        // (no model to continue), and a truncated range stream
+        // are all Invalid, distinctly.
+        let packed = hex_bytes("a30061030a7723f100"); // "ab" + EOF
+        assert_eq!(decompress_rar4(&packed, 2, 0).unwrap(), b"ab");
+        assert!(matches!(
+            decompress_rar4(&packed, 3, 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+        assert!(matches!(
+            decompress_rar4(&[0x80, 0, 0, 0, 0], 1, 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+        assert!(matches!(
+            decompress_rar4(&[0xa3, 0, 0x40], 1, 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rar4_ppmd_block_switching() {
+        // PPMd "hello " + escape-0, then an LZ block of 'a's:
+        // the LZ block starts at the byte the range decoder
+        // reached (its read-ahead is the encoder's flush).
+        let mut packed = hex_bytes("a30067fb8354d74c7f6d940000");
+        let mut writer = rar4_minimal_lz_block();
+        for _ in 0..3 {
+            writer.bits(0b00, 2); // literal 'a'
+        }
+        packed.extend_from_slice(&writer.bytes);
+        assert_eq!(decompress_rar4(&packed, 9, 0).unwrap(), b"hello aaa");
+
+        // LZ 'a', end-of-block with a fresh block following,
+        // byte-aligned PPMd "bc" + EOF.
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b00, 2); // literal 'a'
+        writer.bits(0b01, 2); // end of block
+        writer.bits(1, 1); // a fresh block follows
+        while writer.nbits % 8 != 0 {
+            writer.bits(0, 1);
+        }
+        let mut packed = writer.bytes;
+        packed.extend_from_slice(&hex_bytes("a3006203059424bc00"));
+        assert_eq!(decompress_rar4(&packed, 3, 0).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn rar4_ppmd_continuation_and_large_declared_model() {
+        // Escape-0 into a non-reset PPMd block: the model
+        // continues across the block switch, only the range
+        // coder restarts.
+        let packed = hex_bytes("a30067fb8354d74c7f6d94000080862fe37c5c00aea000");
+        assert_eq!(decompress_rar4(&packed, 11, 0).unwrap(), b"hello world");
+        // Order 64 with a 256 MiB declared model on a 21-byte
+        // file: the sparse backing store decodes it without
+        // allocating the declared size.
+        let packed = hex_bytes("bfff6209457e9ccee8b0ebe5ba3c56b89f7396d7f8ab57422a3c00");
+        assert_eq!(
+            decompress_rar4(&packed, 21, 0).unwrap(),
+            b"big model, small file"
+        );
+    }
+
+    #[test]
+    fn rar4_ppmd_corruption_never_panics() {
+        // Every truncation and single-byte corruption of the
+        // text fixture: an error, or (only where the output
+        // was already complete / the mutation landed in flush
+        // bytes) the exact output -- never a panic, a hang, or
+        // a wrong-length success.
+        let packed = hex_bytes(PPMD_PACKED_HEX);
+        let plain = hex_bytes(PPMD_PLAIN_HEX);
+        for cut in 0..packed.len() {
+            if let Ok(out) = decompress_rar4(&packed[..cut], plain.len() as u64, 0) {
+                assert_eq!(out, plain, "truncation at {cut}");
+            }
+        }
+        for i in 0..packed.len() {
+            let mut mutated = packed.clone();
+            mutated[i] ^= 0xff;
+            if let Ok(out) = decompress_rar4(&mutated, plain.len() as u64, 0) {
+                assert_eq!(out.len(), plain.len(), "mutation at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn rar4_ppmd_small_model_restart_and_allocator() {
+        // A 16 KiB model (below the 1 MiB header minimum, so
+        // driven directly) over 6000 symbols from a 10-symbol
+        // alphabet: text meets the units and the model
+        // restarts, free blocks glue and split, and every
+        // symbol still matches the independent encoder's.
+        let stream = hex_bytes(PPMD_SMALL_STREAM_HEX);
+        let expected = hex_bytes(PPMD_SMALL_SYMS_HEX);
+        let mut model = PpmdModel::new(16 << 10, 4);
+        let mut rc = PpmdRangeDecoder::new(&stream, 0).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..expected.len() {
+            out.push(model.decode_symbol(&mut rc).unwrap().unwrap());
+        }
+        assert_eq!(out, expected);
     }
 
     // ---- PPMd variant H stage 1 (header + coder primitives) ----
@@ -7647,9 +9337,7 @@ mod tests {
     // Fixtures are spec-built bit streams; the range-decoder and
     // SEE expected values were computed independently of this
     // code (hand arithmetic on the published coder rules), not
-    // captured from it. No WinRAR/7-Zip PPMd stream exists on
-    // this VM, so nothing here claims interop: symbol decoding
-    // through the context model is the next stage.
+    // captured from it.
 
     #[test]
     fn rar4_ppmd_block_header_parsing() {
@@ -7854,13 +9542,21 @@ mod tests {
         assert_eq!(see.escape_freq(), 130);
         assert_eq!(see.summ, 910);
 
-        // The r == 1 bump: a drained cell still escapes at 2.
+        // No bump at r == 1; the r == 0 bump keeps a drained
+        // cell's escape at 1, never 0.
         let mut see = PpmdSee {
             summ: 8,
             shift: 3,
             count: 4,
         };
-        assert_eq!(see.escape_freq(), 2);
+        assert_eq!(see.escape_freq(), 1);
+        assert_eq!(see.summ, 7);
+        let mut see = PpmdSee {
+            summ: 7,
+            shift: 3,
+            count: 4,
+        };
+        assert_eq!(see.escape_freq(), 1);
         assert_eq!(see.summ, 7);
 
         // Binary probability adaptation, mean step (8192+32)>>7=64.
@@ -7873,26 +9569,10 @@ mod tests {
     }
 
     #[test]
-    fn rar4_ppmd_wellformed_header_still_refuses_by_name() {
-        // Reset/order-6/16 MiB header plus range-coder bytes: the
-        // header validates, then the block refuses naming the
-        // unimplemented context-model symbol decoding, and
-        // extraction writes nothing.
-        let packed = [0xa5, 15, 0x40, 0, 0, 0, 0x80];
-        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
-            b"ppm.txt",
-            &packed,
-            b"some text",
-        ))]);
-        let entries = list_rar(&data).unwrap();
-        assert_unsupported(
-            read_rar_entry(&data, &entries[0]),
-            "context-model symbol decoding is not implemented",
-        );
-        assert_extract_writes_nothing(&data, "rar4-ppmd", "rar4 PPMd");
-
+    fn rar4_ppmd_truncated_header_is_invalid() {
         // A truncated PPMd header (reset flag, memory byte
-        // missing) is corrupt data, not Unsupported.
+        // missing) is corrupt data, and extraction writes
+        // nothing.
         let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
             b"ppm.txt",
             &[0xa5],
