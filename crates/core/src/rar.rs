@@ -265,6 +265,10 @@ pub struct RarEntry {
     dict_size: u32,
     /// RAR4 per-file encryption salt (LHD_SALT), when present.
     salt: Option<[u8; 8]>,
+    /// RAR5 compression information carried reserved bits above
+    /// the dictionary-size field: an unknown compression feature
+    /// this reader must not guess at.
+    reserved_compression_flags: bool,
 }
 
 /// RAR5 file encryption record (extra record type 1), also the
@@ -283,10 +287,6 @@ struct Rar5Encryption {
     /// 8-byte password check value plus its 4-byte checksum,
     /// when flag 0x0001 is set.
     check_value: Option<[u8; 12]>,
-    /// RAR5 compression information carried reserved bits above
-    /// the dictionary-size field: an unknown compression feature
-    /// this reader must not guess at.
-    reserved_compression_flags: bool,
 }
 
 /// Cap on the PBKDF2 log2 iteration count we will run. WinRAR's
@@ -2376,7 +2376,7 @@ fn parse_rar4_tables(
     }
     if reader.bits(1) != 0 {
         return Err(ArchiveError::Unsupported(
-            "rar4 PPMd block (only LZSS+Huffman blocks can be extracted)",
+            "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
         ));
     }
     if reader.bits(1) == 0 {
@@ -3983,11 +3983,14 @@ mod tests {
         // Compressed+encrypted now decrypts then unpacks; this
         // fixture's payload is not a real compressed stream, so
         // with the password proven by the check value it fails
-        // as corrupt (Invalid), never as fake extracted bytes.
-        assert!(matches!(
+        // as a named refusal, never as fake extracted bytes.
+        // The decrypted payload's first block header carries a
+        // reserved size, named Unsupported by the PR #67
+        // stream-refusal depth (previously a generic Invalid).
+        assert_unsupported(
             read_rar_entry_with_password(&data, &entries[2], Some(RAR5_PASSWORD)),
-            Err(ArchiveError::Invalid(_))
-        ));
+            "rar5 reserved compressed block header size",
+        );
         // Extract with the password aborts unwritten on the
         // corrupt compressed entry (pre-check), so nothing is
         // written.
@@ -6528,6 +6531,9 @@ mod tests {
     // All fixtures below are synthetic: hand-built headers over
     // the spec-crafted streams above, plus a hand-built minimal
     // RAR4 LZ block. No WinRAR/rar-produced archive is claimed.
+    const RAR4_LZ_PACKED_1: &str = "11111111111113c911237fee4e701011c23c3c718eeba53c8a68304d0be0551a19481c5d5a58dac8189c9bdddb88199bde081a9d5b5c1cc81bdd995c881d1a19481b185e9e48191bd9cb883fd2b0c0c4c8ccd0d4d8dce0e7f4fbfe5a3fe5affc822a72210fd0";
+    const RAR4_LZ_PLAIN_1: &[u8] = b"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. 01234567895678quick brown fox jumps over the lazy dog. The quickEND!";
+
     fn assert_unsupported<T: std::fmt::Debug>(result: Result<T>, needle: &str) {
         match result {
             Err(ArchiveError::Unsupported(message)) => {
