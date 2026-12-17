@@ -119,6 +119,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+### Security Center bundle (2026-12-17)
+- **Backup signal**: new Backup category aggregated from the
+  Crabby Backup jobs file (none = not verified, empty/disabled/
+  manual-only = needs attention, enabled+scheduled = still not
+  verified — configuration is not proof of a successful run).
+- **ClamAV signature freshness** probed from signature-database
+  mtime (fresh/attention/at-risk bands, none found = not verified).
+- **Agent verbs**: `security.health` and
+  `security.recommendations` dispatched on the bus behind the
+  existing read scopes; health is never true while anything is
+  unverified.
+- **i18n**: En/Es/Fr/De window chrome (`--locale`/`CRABBY_LOCALE`);
+  probe evidence stays English verbatim.
+- **Accessibility**: SuiteA11y semantic hits for nav/theme/
+  refresh/about and page controls, keyboard focus/activation
+  through the pointer click path, modal focus containment,
+  live-region status announcements.
 
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
