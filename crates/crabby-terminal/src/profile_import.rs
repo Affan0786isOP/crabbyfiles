@@ -19,6 +19,17 @@
 //! (hidden profiles, WSL/source-generated entries without a
 //! command line, etc.) instead of silently dropping them.
 
+/// Import bounds. The config file is untrusted input (synced,
+/// downloaded, hand-edited): cap the input, the profile count
+/// and every field so a hostile file cannot exhaust memory or
+/// the stack, and refuse rather than truncate a command.
+pub const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PROFILES: usize = 256;
+pub const MAX_NAME_CHARS: usize = 128;
+pub const MAX_COMMAND_TOKENS: usize = 64;
+pub const MAX_FIELD_BYTES: usize = 4096;
+const MAX_JSON_DEPTH: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedProfile {
     pub name: String,
@@ -248,6 +259,14 @@ impl JsonParser {
         self.chars.get(self.pos).copied()
     }
     fn value(&mut self) -> Option<Json> {
+        self.value_at(0)
+    }
+    fn value_at(&mut self, depth: usize) -> Option<Json> {
+        // Hostile nesting ([[[[...]]]]) must not overflow the
+        // stack; real settings files nest a handful of levels.
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
         match self.peek()? {
             '{' => {
                 self.pos += 1;
@@ -265,7 +284,7 @@ impl JsonParser {
                                 return None;
                             }
                             self.pos += 1;
-                            let val = self.value()?;
+                            let val = self.value_at(depth + 1)?;
                             pairs.push((key, val));
                         }
                         _ => return None,
@@ -282,7 +301,7 @@ impl JsonParser {
                             return Some(Json::Arr(items));
                         }
                         ',' => self.pos += 1,
-                        _ => items.push(self.value()?),
+                        _ => items.push(self.value_at(depth + 1)?),
                     }
                 }
             }
@@ -813,6 +832,15 @@ pub fn detect_format(path_hint: &str, content: &str) -> Option<ProfileFormat> {
 /// Unrecognised input yields an empty report whose `skipped`
 /// explains that, instead of a wrong-format parse.
 pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
+    if content.len() > MAX_IMPORT_BYTES {
+        return ImportReport {
+            profiles: Vec::new(),
+            skipped: vec![format!(
+                "{path_hint}: file is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+            )],
+            default_profile: None,
+        };
+    }
     match detect_format(path_hint, content) {
         Some(ProfileFormat::WindowsTerminal) => import_windows_terminal(content),
         Some(ProfileFormat::VsCode) => import_vscode(content),
@@ -838,6 +866,12 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
     for mut p in report.profiles {
+        if kept.len() >= MAX_PROFILES {
+            report.skipped.push(format!(
+                "profile limit reached ({MAX_PROFILES}); remaining profiles not imported"
+            ));
+            break;
+        }
         p.name = p.name.trim().to_string();
         p.command.retain(|t| !t.trim().is_empty());
         if let Some(cwd) = &p.cwd {
@@ -850,9 +884,13 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
             || p.cwd
                 .as_deref()
                 .is_some_and(|c| c.chars().any(|ch| ch.is_control()));
-        if p.name.is_empty() || p.command.is_empty() || has_control {
+        let over_cap = p.name.chars().count() > MAX_NAME_CHARS
+            || p.command.len() > MAX_COMMAND_TOKENS
+            || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
+            || p.cwd.as_deref().is_some_and(|c| c.len() > MAX_FIELD_BYTES);
+        if p.name.is_empty() || p.command.is_empty() || has_control || over_cap {
             report.skipped.push(format!(
-                "{}: invalid profile (empty name/command or control characters)",
+                "{}: invalid profile (empty name/command, control characters, or over size caps)",
                 if p.name.is_empty() {
                     "(unnamed)"
                 } else {
@@ -916,6 +954,52 @@ mod tests {
             }),
             r"C:\Users\r\dev /home/r/x /home/r/y $NOPE"
         );
+    }
+
+    #[test]
+    fn hostile_input_is_bounded() {
+        // Deep nesting refuses instead of overflowing the stack.
+        let deep = "[".repeat(100_000);
+        assert!(import_windows_terminal(&deep).profiles.is_empty());
+        // Oversized input refuses in import_any.
+        let huge = "x".repeat(MAX_IMPORT_BYTES + 1);
+        let report = import_any("kitty.conf", &huge);
+        assert!(report.profiles.is_empty());
+        assert!(report.skipped[0].contains("larger"), "{:?}", report.skipped);
+        // Profile/field caps in validate_report.
+        let many = ImportReport {
+            profiles: (0..MAX_PROFILES + 10)
+                .map(|i| ImportedProfile {
+                    name: format!("p{i}"),
+                    command: vec!["bash".into()],
+                    cwd: None,
+                    source: "test",
+                })
+                .collect(),
+            skipped: Vec::new(),
+            default_profile: None,
+        };
+        let report = validate_report(many);
+        assert_eq!(report.profiles.len(), MAX_PROFILES);
+        let over = ImportReport {
+            profiles: vec![
+                ImportedProfile {
+                    name: "x".repeat(MAX_NAME_CHARS + 1),
+                    command: vec!["bash".into()],
+                    cwd: None,
+                    source: "test",
+                },
+                ImportedProfile {
+                    name: "ok".into(),
+                    command: vec!["bash".into(); MAX_COMMAND_TOKENS + 1],
+                    cwd: None,
+                    source: "test",
+                },
+            ],
+            skipped: Vec::new(),
+            default_profile: None,
+        };
+        assert!(validate_report(over).profiles.is_empty());
     }
 
     #[test]

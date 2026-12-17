@@ -11,6 +11,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 
  Notes whole-app round (2026-12-17, PR #214) added Notes import/search-filters Light/Dark/Glass trios (1681 to 1687; Notes 78 to 84); index recounted against disk, refs == disk.
 
+ Terminal whole-app run (2026-12-17, remy/terminal-whole) recaptured the settings Light/Dark/Glass trio in place (theme control) and completed the split-down trio with Light/Glass; index recounted against disk, refs == disk, TOC per-app counts made exact.
+
 ## Index
 
 - [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
@@ -48,7 +50,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/store](#appsstore) — 36 shots. Crabby Store
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
 - [apps/task-manager](#appstaskmanager) — 66 shots. Crabby Task Manager
-- [apps/terminal](#appsterminal) — 66 shots. Crabby Terminal
+- [apps/terminal](#appsterminal) — 68 shots. Crabby Terminal
 - [apps/text-editor](#appstexteditor) — 52 shots. Crabby Text Editor
 - [apps/widgets](#appswidgets) — 12 shots. Crabby Widgets board
 - [apps/wm](#appswm) — 3 shots. Crabby Window Management
@@ -3734,6 +3736,12 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 
 ### terminal-split-down-dark.png
 <img src="apps/terminal/terminal-split-down-dark.png" width="720" alt="terminal-split-down-dark.png">
+
+### terminal-split-down-glass.png
+<img src="apps/terminal/terminal-split-down-glass.png" width="720" alt="terminal-split-down-glass.png">
+
+### terminal-split-down-light.png
+<img src="apps/terminal/terminal-split-down-light.png" width="720" alt="terminal-split-down-light.png">
 
 ### terminal-split-right-dark.png
 <img src="apps/terminal/terminal-split-right-dark.png" width="720" alt="terminal-split-right-dark.png">
