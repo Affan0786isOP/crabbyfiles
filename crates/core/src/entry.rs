@@ -55,18 +55,29 @@ impl Kind {
         buf[..ext.len()].make_ascii_lowercase();
         match std::str::from_utf8(&buf[..ext.len()]).unwrap_or("") {
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff"
-            | "avif" | "heic" => Kind::Image,
-            "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => Kind::Video,
-            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => Kind::Audio,
-            "pdf" | "doc" | "docx" | "odt" | "rtf" | "epub" => Kind::Document,
-            "xls" | "xlsx" | "ods" | "csv" | "tsv" => Kind::Spreadsheet,
-            "ppt" | "pptx" | "odp" | "key" => Kind::Presentation,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" => Kind::Archive,
-            "rs" | "c" | "h" | "cpp" | "hpp" | "py" | "js" | "ts" | "tsx" | "jsx" | "go"
-            | "java" | "kt" | "swift" | "rb" | "php" | "html" | "css" | "sh" | "toml" | "yaml"
-            | "yml" | "json" | "xml" => Kind::Code,
-            "txt" | "md" | "log" | "ini" | "cfg" => Kind::Text,
-            "exe" | "msi" | "dll" | "so" | "dylib" | "appimage" | "deb" | "rpm" => Kind::Executable,
+            | "avif" | "heic" | "heif" | "jxl" | "qoi" | "tga" | "psd" | "xcf" => Kind::Image,
+            "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg"
+            | "3gp" | "mts" => Kind::Video,
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "m4b" | "aiff" | "wma"
+            | "mid" | "midi" => Kind::Audio,
+            "pdf" | "doc" | "docx" | "docm" | "odt" | "rtf" | "epub" | "mobi" | "azw3" | "tex"
+            | "pages" => Kind::Document,
+            "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "csv" | "tsv" | "numbers" => {
+                Kind::Spreadsheet
+            }
+            "ppt" | "pptx" | "pptm" | "odp" | "key" => Kind::Presentation,
+            "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "lz4" | "cab"
+            | "dmg" | "img" | "tgz" | "tbz2" | "txz" => Kind::Archive,
+            "rs" | "c" | "h" | "cpp" | "hpp" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx"
+            | "jsx" | "go" | "java" | "kt" | "kts" | "swift" | "rb" | "php" | "html" | "htm"
+            | "css" | "scss" | "sass" | "less" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat"
+            | "cmd" | "toml" | "yaml" | "yml" | "json" | "jsonc" | "xml" | "sql" | "lua" | "pl"
+            | "r" | "scala" | "hs" | "ml" | "clj" | "ex" | "exs" | "erl" | "dart" | "vue"
+            | "svelte" | "ipynb" | "lock" => Kind::Code,
+            "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "env" | "gitignore"
+            | "license" | "rst" | "org" => Kind::Text,
+            "exe" | "msi" | "dll" | "so" | "dylib" | "appimage" | "deb" | "rpm" | "apk" | "com"
+            | "scr" | "flatpak" => Kind::Executable,
             "lnk" | "url" => Kind::Link,
             _ => Kind::Other,
         }
@@ -123,11 +134,16 @@ impl Entry {
         } else {
             Kind::from_extension(&extension)
         };
+        // Signed: pre-1970 files (archives, scans, preserved
+        // timestamps) sort and display by their real date, not
+        // as 1970.
         let modified_unix = meta
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
+            .map(|t| match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_secs() as i64,
+                Err(e) => -(e.duration().as_secs() as i64),
+            })
             .unwrap_or(0);
         Entry {
             is_hidden: is_hidden(&path, &name, meta),
@@ -291,7 +307,7 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
             _ => {}
         }
         let ord = match key {
-            SortKey::Name => natural_cmp(&a.name, &b.name),
+            SortKey::Name => natural_cmp(&a.name, &b.name).then_with(|| a.name.cmp(&b.name)),
             SortKey::Type => a
                 .kind
                 .label()
@@ -333,9 +349,52 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// One XDG user directory (`XDG_DOCUMENTS_DIR` etc.) from the
+/// environment or `~/.config/user-dirs.dirs`, expanding `$HOME`.
+/// Localized/relocated folders (e.g. `~/Dokumente`) are found
+/// this way; the English subfolder name is only a fallback.
+#[cfg(not(windows))]
+fn xdg_user_dir(home: &Path, key: &str) -> Option<PathBuf> {
+    let expand = |value: &str| -> Option<PathBuf> {
+        let value = value.trim().trim_matches('"');
+        if value.is_empty() {
+            return None;
+        }
+        let expanded = value
+            .replace("$HOME", &home.to_string_lossy())
+            .replace("${HOME}", &home.to_string_lossy());
+        let path = PathBuf::from(expanded);
+        // A user dir pointing at home itself means "unset" in
+        // xdg-user-dirs convention; ignore it.
+        (path != home).then_some(path)
+    };
+    if let Ok(value) = std::env::var(key) {
+        if let Some(path) = expand(&value) {
+            return Some(path);
+        }
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let text = fs::read_to_string(config.join("user-dirs.dirs")).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            if name.trim() == key {
+                return expand(value);
+            }
+        }
+    }
+    None
+}
+
 /// Standard places: Home, Documents, Downloads, Pictures, Music, Videos,
 /// Desktop, and the filesystem root / system drive. Only places that exist
-/// are returned (root always does).
+/// are returned (root always does). On Linux the XDG user directories
+/// win over the English folder names.
 pub fn places() -> Vec<Place> {
     let mut out = Vec::new();
     if let Some(home) = home_dir() {
@@ -344,15 +403,23 @@ pub fn places() -> Vec<Place> {
             path: home.clone(),
             icon: "home",
         });
-        for (label, sub, icon) in [
-            ("Desktop", "Desktop", "desktop"),
-            ("Documents", "Documents", "documents"),
-            ("Downloads", "Downloads", "downloads"),
-            ("Pictures", "Pictures", "pictures"),
-            ("Music", "Music", "music"),
-            ("Videos", "Videos", "videos"),
+        for (label, sub, icon, xdg_key) in [
+            ("Desktop", "Desktop", "desktop", "XDG_DESKTOP_DIR"),
+            ("Documents", "Documents", "documents", "XDG_DOCUMENTS_DIR"),
+            ("Downloads", "Downloads", "downloads", "XDG_DOWNLOAD_DIR"),
+            ("Pictures", "Pictures", "pictures", "XDG_PICTURES_DIR"),
+            ("Music", "Music", "music", "XDG_MUSIC_DIR"),
+            ("Videos", "Videos", "videos", "XDG_VIDEOS_DIR"),
         ] {
-            let path = home.join(sub);
+            #[cfg(not(windows))]
+            let path = xdg_user_dir(&home, xdg_key)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| home.join(sub));
+            #[cfg(windows)]
+            let path = {
+                let _ = xdg_key;
+                home.join(sub)
+            };
             if path.is_dir() {
                 out.push(Place {
                     label: label.into(),
@@ -657,12 +724,53 @@ mod tests {
         assert_eq!(Kind::from_extension("JPG"), Kind::Image);
         assert_eq!(Kind::from_extension("unknownext"), Kind::Other);
     }
+
+    #[test]
+    fn kind_modern_extensions_and_signed_mtime() {
+        assert_eq!(Kind::from_extension("HEIC"), Kind::Image);
+        assert_eq!(Kind::from_extension("docx"), Kind::Document);
+        assert_eq!(Kind::from_extension("xlsm"), Kind::Spreadsheet);
+        assert_eq!(Kind::from_extension("mjs"), Kind::Code);
+        assert_eq!(Kind::from_extension("opus"), Kind::Audio);
+        let dir = testutil::TempDir::new("entry-mtime");
+        let file = dir.write("old.txt", b"x");
+        let when = UNIX_EPOCH - std::time::Duration::from_secs(86_400 * 365);
+        fs::File::open(&file).unwrap().set_modified(when).unwrap();
+        let entry = Entry::from_path(&file).unwrap();
+        assert_eq!(entry.modified_unix, -86_400 * 365);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xdg_user_dir_expands_home_and_ignores_unset() {
+        let dir = testutil::TempDir::new("entry-xdg");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::write(
+            home.join(".config/user-dirs.dirs"),
+            "# comment\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nXDG_MUSIC_DIR=\"$HOME/\"\n",
+        )
+        .unwrap();
+        // Env may carry XDG_* on the test machine; only assert
+        // when it does not override the file.
+        if std::env::var_os("XDG_DOCUMENTS_DIR").is_none() {
+            assert_eq!(
+                xdg_user_dir(home, "XDG_DOCUMENTS_DIR"),
+                Some(home.join("Dokumente"))
+            );
+        }
+        if std::env::var_os("XDG_MUSIC_DIR").is_none() {
+            assert_eq!(xdg_user_dir(home, "XDG_MUSIC_DIR"), None);
+        }
+    }
 }
 
 /// Format Unix seconds as `YYYY-MM-DD` (UTC). Civil-date conversion after
 /// Howard Hinnant's algorithm; no date/time dependency.
 pub fn format_date(unix_seconds: i64) -> String {
-    if unix_seconds <= 0 {
+    // 0 is the unavailable sentinel; negative is a real
+    // pre-1970 date and displays as one.
+    if unix_seconds == 0 {
         return "—".to_string();
     }
     let days = unix_seconds.div_euclid(86_400);

@@ -536,14 +536,57 @@ fn string_array(cfg: &Config, path: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Read the settings file, preserving a corrupt/unreadable/
+/// oversized original as `<name>.corrupt-backup` before defaults
+/// are used and a later save overwrites it. A missing file is a
+/// first run, not corruption. Returns the parsed config (empty
+/// on any failure, so startup never bricks on settings).
+fn read_settings_config(path: &Path) -> Config {
+    let text = match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > crabby_core::library::MAX_SIDECAR_BYTES => {
+            crabby_core::library::preserve_unreadable(path);
+            return Config::default();
+        }
+        Ok(_) => match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(_) => {
+                crabby_core::library::preserve_unreadable(path);
+                return Config::default();
+            }
+        },
+        Err(_) => return Config::default(),
+    };
+    match Config::parse(&text) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            crabby_core::library::preserve_unreadable(path);
+            Config::default()
+        }
+    }
+}
+
+/// Trim, drop empties/duplicates, and cap a persisted string
+/// list (index roots/exclusions from a hand-edited file).
+fn clean_string_list(items: Vec<String>, cap: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let item = item.trim().to_string();
+        if item.is_empty() || out.contains(&item) {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
+}
+
 impl AppSettings {
     pub(crate) fn load() -> Self {
         let path = settings_path();
         let first_run = !path.exists();
-        let cfg = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| Config::parse(&s).ok())
-            .unwrap_or_default();
+        let cfg = read_settings_config(&path);
         let mut settings = Self::from_config(&cfg);
         settings.first_run = first_run;
         settings
@@ -610,7 +653,10 @@ impl AppSettings {
             device_name: cfg
                 .get_string("nearby.device_name")
                 .unwrap_or_default()
-                .to_string(),
+                .trim()
+                .chars()
+                .take(64)
+                .collect(),
             visibility: cfg
                 .get_string("nearby.visibility")
                 .and_then(Visibility::from_id)
@@ -618,9 +664,10 @@ impl AppSettings {
             receive_folder: cfg
                 .get_string("nearby.receive_folder")
                 .unwrap_or_default()
+                .trim()
                 .to_string(),
-            index_roots: string_array(cfg, "index.roots"),
-            index_exclusions: string_array(cfg, "index.exclusions"),
+            index_roots: clean_string_list(string_array(cfg, "index.roots"), 64),
+            index_exclusions: clean_string_list(string_array(cfg, "index.exclusions"), 256),
             language: cfg
                 .get_string("appearance.language")
                 .filter(|v| !v.trim().is_empty())
@@ -632,7 +679,10 @@ impl AppSettings {
             update_manifest_url: cfg
                 .get_string("updates.manifest_url")
                 .unwrap_or_default()
-                .to_string(),
+                .trim()
+                .chars()
+                .take(2048)
+                .collect(),
             shell_default: cfg.get_bool("shell.default_file_manager").unwrap_or(false),
             shell_context_menus: cfg.get_bool("shell.context_menus").unwrap_or(false),
             shell_handlers: cfg
@@ -664,10 +714,15 @@ impl AppSettings {
                 .unwrap_or(d.battery_saver_pct)
                 .clamp(5, 95),
             battery_saver_on: cfg.get_bool("power.battery_saver").unwrap_or(true),
+            // 0 = never; negative or absurd hand-edited values clamp.
             screen_off_min: cfg
                 .get_int("power.screen_off_min")
-                .unwrap_or(d.screen_off_min),
-            sleep_min: cfg.get_int("power.sleep_min").unwrap_or(d.sleep_min),
+                .unwrap_or(d.screen_off_min)
+                .clamp(0, 240),
+            sleep_min: cfg
+                .get_int("power.sleep_min")
+                .unwrap_or(d.sleep_min)
+                .clamp(0, 480),
             diagnostics: cfg.get_bool("privacy.diagnostics").unwrap_or(false),
             activity_history: cfg.get_bool("privacy.activity_history").unwrap_or(true),
             perm_camera: cfg
@@ -885,10 +940,7 @@ impl AppSettings {
     /// Persist, preserving unknown keys already in the file.
     pub(crate) fn save(&self) {
         let path = settings_path();
-        let mut cfg = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| Config::parse(&s).ok())
-            .unwrap_or_default();
+        let mut cfg = read_settings_config(&path);
         self.apply_to_config(&mut cfg);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -896,8 +948,46 @@ impl AppSettings {
         // Atomic replace: the shell and extension modules share
         // this file via CRABBY_SETTINGS_FILE, so a crash mid-write
         // must not leave a truncated document for them to parse.
-        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, cfg.serialize()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        // Exclusive-create unique temp: never write through a
+        // pre-planted file/symlink at a guessed name.
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut tmp = path.clone();
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = None;
+            for _ in 0..16 {
+                let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0);
+                tmp = path.with_extension(format!("toml.tmp-{}-{seq}-{nanos}", std::process::id()));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&tmp) {
+                    Ok(f) => {
+                        file = Some(f);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut file = file.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not create a unique temp file",
+                )
+            })?;
+            file.write_all(cfg.serialize().as_bytes())?;
+            file.sync_all()
+        })();
+        if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -4037,5 +4127,36 @@ mod tests {
         assert_ne!(light.background, dark.background);
         assert!(dark.background.b > dark.background.r + 20);
         assert!(light.background.r > light.background.b);
+    }
+
+    #[test]
+    fn corrupt_settings_preserved_and_defaults_used() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-settings-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "this is [not toml").unwrap();
+        let cfg = read_settings_config(&path);
+        let settings = AppSettings::from_config(&cfg);
+        assert_eq!(
+            settings.screen_off_min,
+            AppSettings::default().screen_off_min
+        );
+        assert!(dir.join("settings.toml.corrupt-backup").exists());
+        assert!(path.exists(), "original kept until a save replaces it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_from_config_clamps_and_cleans() {
+        let cfg = Config::parse(
+            "[power]\nscreen_off_min = -5\nsleep_min = 99999\n[index]\nroots = [\" /a \", \"/a\", \"\", \"/b\"]\n",
+        )
+        .unwrap();
+        let settings = AppSettings::from_config(&cfg);
+        assert_eq!(settings.screen_off_min, 0);
+        assert_eq!(settings.sleep_min, 480);
+        assert_eq!(settings.index_roots, ["/a", "/b"]);
     }
 }
