@@ -29,8 +29,9 @@
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
 //! CRABBY_PDF_THEME=light|dark|glass;
-//! CRABBY_PDF_SAMPLE=objstm|encrypted|locked|linearized opens
-//! the object-stream/xref-stream, owner-restricted encrypted,
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized
+//! opens the object-stream/xref-stream, hybrid-reference
+//! (table + /XRefStm stream), owner-restricted encrypted,
 //! password-protected (prompt), or linearized sample instead
 //! of the plain one.
 
@@ -2731,6 +2732,7 @@ fn main() {
     if file.is_none() {
         let sample = match std::env::var("CRABBY_PDF_SAMPLE").as_deref() {
             Ok("objstm") => Some(("sample.pdf", crabby_pdf::sample::compressed_sample_pdf())),
+            Ok("hybrid") => Some(("sample.pdf", crabby_pdf::sample::hybrid_sample_pdf())),
             Ok("encrypted") => Some(("sample.pdf", crabby_pdf::sample::encrypted_sample_pdf())),
             Ok("locked") => Some((
                 "locked-sample.pdf",

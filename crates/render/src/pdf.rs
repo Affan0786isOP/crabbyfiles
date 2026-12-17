@@ -4,9 +4,12 @@
 //!
 //! Implemented:
 //! - File structure: header, cross-reference **tables and streams**
-//!   (including `/Prev` chains and hybrid `/XRefStm`), **object streams**,
-//!   trailer, linearized files, and a scan-for-objects fallback when the
-//!   xref is broken.
+//!   (including `/Prev` chains and hybrid `/XRefStm`, where the stream
+//!   entries win over the classic table inside one revision per
+//!   §7.5.8.4, and free entries shadow older revisions), **object
+//!   streams**, trailer, linearized files (including first-page
+//!   section recovery when the main chain never reaches it), and a
+//!   scan-for-objects fallback when the xref is broken.
 //! - Stream filters: FlateDecode (with PNG/TIFF predictors), LZWDecode,
 //!   ASCIIHexDecode, ASCII85Decode, RunLengthDecode; DCTDecode images via
 //!   the JPEG decoder. CCITT/JBIG2/JPX are reported unsupported (the image
@@ -339,8 +342,12 @@ impl<'a> Lexer<'a> {
 
 // ---------------------------------------------------------------- document
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum XrefEntry {
+    /// Free/deleted in this revision: shadows any older entry
+    /// for the same number (a newer `f`/type-0 must not let a
+    /// `/Prev` section resurrect the object).
+    Free,
     Normal(usize),
     Compressed(u32, u32), // object stream number, index within it
 }
@@ -380,10 +387,23 @@ impl PdfDocument {
             version,
         };
         let mut ok = false;
+        let mut visited = Vec::new();
         if let Some(startxref) = parse_startxref(data) {
-            let mut visited = Vec::new();
             if doc.read_xref_chain(startxref, &mut visited).is_ok() && !doc.xref.is_empty() {
                 ok = true;
+            }
+        }
+        // Linearized file whose xref chain never reached one
+        // of its two sections (missing/broken /Prev): read the
+        // missing section directly, as an older section
+        // filling only unclaimed numbers. The crabby-pdf scan
+        // layer reports this as a warning; rendering recovers.
+        for section in linearized_sections(data).into_iter().flatten() {
+            if !visited.contains(&section) {
+                let _ = doc.read_xref_chain(section, &mut visited);
+                if !doc.xref.is_empty() && dict_get(&doc.trailer, "Root").is_some() {
+                    ok = true;
+                }
             }
         }
         if !ok {
@@ -489,18 +509,98 @@ impl PdfDocument {
 
     // ---- xref -----------------------------------------------------------
 
+    /// Read one xref section plus its `/XRefStm` hybrid
+    /// companion and `/Prev` chain. Newer revisions win.
+    ///
+    /// Hybrid merge rule (ISO 32000 §7.5.8.4): inside one
+    /// revision the `/XRefStm` stream entries win over the
+    /// classic table, which omits compressed objects (or marks
+    /// them free) for pre-1.5 readers. This section's entries are therefore
+    /// buffered, the companion stream merges into the shared
+    /// map first (still losing to newer revisions), and the
+    /// buffered entries only fill gaps. The companion's own
+    /// `/Prev` is an older revision, followed after the merge.
+    /// Companion/`/Prev` failures are lenient here (the scan
+    /// layer reports them); a section that cannot be read at
+    /// all still errors to the caller.
     fn read_xref_chain(&mut self, offset: usize, visited: &mut Vec<usize>) -> Result<()> {
         if visited.contains(&offset) || visited.len() > 32 {
             return Ok(());
         }
+        if offset >= self.data.len() {
+            return Err(corrupt("cross-reference offset past end of file"));
+        }
         visited.push(offset);
+        let mut local: HashMap<u32, XrefEntry> = HashMap::new();
+        let trailer = self.read_xref_section(offset, &mut local)?;
+        self.merge_trailer(&trailer);
+        let mut xref_stm = dict_get(&trailer, "XRefStm").and_then(|o| o.as_i64());
+        let prev = dict_get(&trailer, "Prev").and_then(|o| o.as_i64());
+        let mut companion_prev = None;
+        while let Some(at) = xref_stm.take() {
+            let at = at as usize;
+            if visited.contains(&at) || visited.len() > 32 {
+                break;
+            }
+            visited.push(at);
+            // Companion entries merge into the shared map
+            // before the buffered table entries below (so they
+            // beat the table) but with first-wins semantics
+            // (so a newer revision already in the map beats
+            // them).
+            let mut companion_entries: HashMap<u32, XrefEntry> = HashMap::new();
+            let companion = self.read_xref_section(at, &mut companion_entries);
+            match companion {
+                Ok(companion) => {
+                    for (num, entry) in companion_entries {
+                        self.xref.entry(num).or_insert(entry);
+                    }
+                    self.merge_trailer(&companion);
+                    xref_stm = dict_get(&companion, "XRefStm").and_then(|o| o.as_i64());
+                    companion_prev = companion_prev
+                        .or_else(|| dict_get(&companion, "Prev").and_then(|o| o.as_i64()));
+                }
+                Err(_) => break,
+            }
+        }
+        for (num, entry) in local {
+            self.xref.entry(num).or_insert(entry);
+        }
+        for next in [prev, companion_prev].into_iter().flatten() {
+            let _ = self.read_xref_chain(next as usize, visited);
+        }
+        Ok(())
+    }
+
+    /// Newest trailer wins for keys it defines.
+    fn merge_trailer(&mut self, trailer: &[(String, Obj)]) {
+        for (k, v) in trailer {
+            if dict_get(&self.trailer, k).is_none() {
+                self.trailer.push((k.clone(), v.clone()));
+            }
+        }
+    }
+
+    /// Read a single xref section (table or stream) at
+    /// `offset` into `entries` (first entry for a number
+    /// wins) and return its trailer dictionary.
+    fn read_xref_section(
+        &mut self,
+        offset: usize,
+        entries: &mut HashMap<u32, XrefEntry>,
+    ) -> Result<Vec<(String, Obj)>> {
+        if offset >= self.data.len() {
+            return Err(corrupt("cross-reference offset past end of file"));
+        }
         let mut lex = Lexer::new(&self.data, offset);
         lex.skip_ws();
-        let trailer;
-        if self.data[lex.pos..].starts_with(b"xref") {
+        let trailer = if self.data[lex.pos..].starts_with(b"xref") {
             lex.pos += 4;
             loop {
                 lex.skip_ws();
+                if lex.pos >= self.data.len() {
+                    return Err(corrupt("xref table truncated"));
+                }
                 if self.data[lex.pos..].starts_with(b"trailer") {
                     lex.pos += 7;
                     break;
@@ -519,18 +619,28 @@ impl PdfDocument {
                     let off_tok = lex.keyword().unwrap_or_default();
                     let _gen = lex.keyword().unwrap_or_default();
                     let kind = lex.keyword().unwrap_or_default();
-                    if kind == "n" {
-                        if let Ok(off) = off_tok.parse::<usize>() {
-                            let num = (first + i) as u32;
-                            self.xref.entry(num).or_insert(XrefEntry::Normal(off));
+                    let num = (first + i) as u32;
+                    match kind.as_str() {
+                        "n" => {
+                            if let Ok(off) = off_tok.parse::<usize>() {
+                                entries.entry(num).or_insert(XrefEntry::Normal(off));
+                            }
                         }
+                        // Free entries are recorded, not skipped:
+                        // they shadow older revisions (and, in a
+                        // hybrid table, are themselves shadowed
+                        // by the companion stream's entries).
+                        "f" => {
+                            entries.entry(num).or_insert(XrefEntry::Free);
+                        }
+                        _ => {}
                     }
                 }
             }
-            trailer = match lex.parse_object(0)? {
+            match lex.parse_object(0)? {
                 Obj::Dict(d) => d,
                 _ => return Err(corrupt("bad trailer")),
-            };
+            }
         } else {
             // Cross-reference stream: an indirect stream object.
             let obj = self
@@ -585,36 +695,18 @@ impl PdfDocument {
                     let f2 = read_field(&e[w[0]..], w[1], 0);
                     let f3 = read_field(&e[w[0] + w[1]..], w[2], 0);
                     let num = (first + i) as u32;
-                    match kind {
-                        1 => {
-                            self.xref
-                                .entry(num)
-                                .or_insert(XrefEntry::Normal(f2 as usize));
-                        }
-                        2 => {
-                            self.xref
-                                .entry(num)
-                                .or_insert(XrefEntry::Compressed(f2 as u32, f3 as u32));
-                        }
-                        _ => {}
-                    }
+                    let entry = match kind {
+                        0 => XrefEntry::Free,
+                        1 => XrefEntry::Normal(f2 as usize),
+                        2 => XrefEntry::Compressed(f2 as u32, f3 as u32),
+                        _ => return Err(corrupt("xref stream entry has unknown type")),
+                    };
+                    entries.entry(num).or_insert(entry);
                 }
             }
-            trailer = dict;
-        }
-        // Newest trailer wins for keys it defines.
-        for (k, v) in &trailer {
-            if dict_get(&self.trailer, k).is_none() {
-                self.trailer.push((k.clone(), v.clone()));
-            }
-        }
-        if let Some(xref_stm) = dict_get(&trailer, "XRefStm").and_then(|o| o.as_i64()) {
-            let _ = self.read_xref_chain(xref_stm as usize, visited);
-        }
-        if let Some(prev) = dict_get(&trailer, "Prev").and_then(|o| o.as_i64()) {
-            let _ = self.read_xref_chain(prev as usize, visited);
-        }
-        Ok(())
+            dict
+        };
+        Ok(trailer)
     }
 
     /// Fallback: scan for `n g obj` and take the last occurrence of each,
@@ -745,6 +837,7 @@ impl PdfDocument {
 
     fn get_object(&self, num: u32) -> Obj {
         match self.xref.get(&num) {
+            Some(XrefEntry::Free) => Obj::Null,
             Some(XrefEntry::Normal(off)) => self.parse_indirect_at(*off).unwrap_or(Obj::Null),
             Some(XrefEntry::Compressed(stm, index)) => {
                 let (stm, index) = (*stm, *index);
@@ -946,6 +1039,90 @@ fn parse_startxref(data: &[u8]) -> Option<usize> {
     let pos = rfind_subslice(&data[tail_start..], b"startxref")? + tail_start;
     let mut lex = Lexer::new(data, pos + 9);
     lex.keyword()?.parse().ok()
+}
+
+/// Cross-reference section offsets of a linearized file
+/// (Annex F): [first-page section, main section]. The
+/// linearization dictionary is the first indirect object and
+/// the first-page section immediately follows it; `/T` in the
+/// dictionary locates the main table's first entry (or the
+/// main xref stream object). `None` entries when the first
+/// object carries no `/Linearized` entry or a section cannot
+/// be located. Validation of the dictionary itself lives in
+/// crabby-pdf's `linearized` module; these are only the
+/// recovery offsets.
+fn linearized_sections(data: &[u8]) -> [Option<usize>; 2] {
+    let window = data.len().min(4096);
+    let mut i = 0;
+    while i < window {
+        if data[i].is_ascii_digit() && (i == 0 || matches!(data[i - 1], b'\n' | b'\r')) {
+            let mut lex = Lexer::new(data, i);
+            let is_object = lex.keyword().and_then(|t| t.parse::<u32>().ok()).is_some()
+                && lex.keyword().and_then(|t| t.parse::<u32>().ok()).is_some()
+                && lex.keyword().as_deref() == Some("obj");
+            if is_object {
+                let Some(end) = find_subslice(&data[i..], b"endobj").map(|e| e + i) else {
+                    return [None, None];
+                };
+                let dict = &data[i..end];
+                if find_subslice(dict, b"/Linearized").is_none() {
+                    return [None, None];
+                }
+                let mut pos = end + "endobj".len();
+                while pos < data.len() && data[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                let first = if pos < data.len()
+                    && (data[pos..].starts_with(b"xref") || data[pos].is_ascii_digit())
+                {
+                    Some(pos)
+                } else {
+                    None
+                };
+                // /T value: first integer after the /T name.
+                let main = find_subslice(dict, b"/T ").and_then(|at| {
+                    let mut lex = Lexer::new(dict, at + 3);
+                    let t: usize = lex.keyword()?.parse().ok()?;
+                    if t >= data.len() {
+                        return None;
+                    }
+                    if data[t..].starts_with(b"xref")
+                        || data[t].is_ascii_digit() && {
+                            // Entry offset: an `xref` keyword with
+                            // only a subsection header before it.
+                            let window_start = t.saturating_sub(64);
+                            match rfind_subslice(&data[window_start..t], b"xref") {
+                                Some(rel) => {
+                                    let between = &data[window_start + rel + 4..t];
+                                    between
+                                        .iter()
+                                        .all(|b| b.is_ascii_whitespace() || b.is_ascii_digit())
+                                }
+                                None => false,
+                            }
+                        }
+                    {
+                        // Normalize an entry offset back to its
+                        // section keyword; a stream object or
+                        // keyword offset stands as-is.
+                        let window_start = t.saturating_sub(64);
+                        if data[t..].starts_with(b"xref") {
+                            Some(t)
+                        } else if let Some(rel) = rfind_subslice(&data[window_start..t], b"xref") {
+                            Some(window_start + rel)
+                        } else {
+                            Some(t)
+                        }
+                    } else {
+                        None
+                    }
+                });
+                return [first, main];
+            }
+        }
+        i += 1;
+    }
+    [None, None]
 }
 
 fn apply_filter(filter: &str, data: &[u8], parms: Option<&[(String, Obj)]>) -> Result<Vec<u8>> {
@@ -3782,6 +3959,195 @@ mod tests {
             }
         }
         assert!(white > 200, "white glyph pixels: {white}");
+    }
+
+    /// zlib stream of stored DEFLATE blocks (test fixture
+    /// FlateDecode payload without a compressor).
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        for (idx, chunk) in data.chunks(65535).enumerate() {
+            let last = (idx + 1) * 65535 >= data.len();
+            out.push(u8::from(last));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    /// Hybrid-reference fixture (ISO 32000 §7.5.8.4) with
+    /// conflicting entries: the classic table covers only
+    /// plain objects, points object 5 at a stale decoy content
+    /// stream and object 13 at a plain dict; the `/XRefStm`
+    /// stream locates the compressed objects, points 5 at the
+    /// real content and frees 13. Returns the bytes and the
+    /// table offset (for incremental updates).
+    fn hybrid_fixture() -> (Vec<u8>, usize) {
+        let contained: Vec<(u32, &str)> = vec![
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>"),
+            (7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+            (10, "<< /Title (Hybrid) >>"),
+        ];
+        let mut header = String::new();
+        let mut bodies = String::new();
+        for (num, body) in &contained {
+            header.push_str(&format!("{num} {} ", bodies.len()));
+            bodies.push_str(body);
+            bodies.push('\n');
+        }
+        let objstm_data = zlib_stored(format!("{header}{bodies}").as_bytes());
+        let mut pdf: Vec<u8> = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets: HashMap<u32, usize> = HashMap::new();
+        let stale = "BT /F1 24 Tf 56 700 Td (Stale) Tj ET\n";
+        let decoy5 = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{stale}endstream\nendobj\n",
+                stale.len()
+            )
+            .as_bytes(),
+        );
+        let content =
+            "0 0 0 rg 50 600 200 100 re f\nBT /F1 24 Tf 1 1 1 rg 56 640 Td (Hybrid) Tj ET\n";
+        offsets.insert(5, pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+                content.len()
+            )
+            .as_bytes(),
+        );
+        offsets.insert(11, pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "11 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} /Filter /FlateDecode >>\nstream\n",
+                contained.len(),
+                header.len(),
+                objstm_data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&objstm_data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let extra13 = pdf.len();
+        pdf.extend_from_slice(b"13 0 obj\n<< /Title (Deleted by stream) >>\nendobj\n");
+        offsets.insert(12, pdf.len());
+        let contained_index: HashMap<u32, u32> = contained
+            .iter()
+            .enumerate()
+            .map(|(i, (num, _))| (*num, i as u32))
+            .collect();
+        let mut rows: Vec<u8> = Vec::new();
+        for num in 0..14u32 {
+            match (contained_index.get(&num), offsets.get(&num)) {
+                (Some(index), _) => {
+                    rows.push(2);
+                    rows.extend_from_slice(&11u32.to_be_bytes());
+                    rows.extend_from_slice(&(*index as u16).to_be_bytes());
+                }
+                // Plain objects, except 13 which the stream
+                // frees while the table marks it in use.
+                (None, Some(offset)) if num != 13 => {
+                    rows.push(1);
+                    rows.extend_from_slice(&(*offset as u32).to_be_bytes());
+                    rows.extend_from_slice(&0u16.to_be_bytes());
+                }
+                _ => rows.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]),
+            }
+        }
+        let xref_data = zlib_stored(&rows);
+        pdf.extend_from_slice(
+            format!(
+                "12 0 obj\n<< /Type /XRef /Size 14 /Root 1 0 R /Info 10 0 R \
+                 /W [1 4 2] /Index [0 14] /Length {} /Filter /FlateDecode >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&xref_data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        // Table subsections cover only plain objects (the
+        // canonical hybrid split); 5 and 13 are the conflicts.
+        let table_at = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n5 1\n");
+        pdf.extend_from_slice(format!("{decoy5:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(b"11 3\n");
+        for num in [11u32, 12] {
+            pdf.extend_from_slice(format!("{:010} 00000 n \n", offsets[&num]).as_bytes());
+        }
+        pdf.extend_from_slice(format!("{extra13:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 14 /Root 1 0 R /Info 10 0 R /XRefStm {} >>\n\
+                 startxref\n{table_at}\n%%EOF\n",
+                offsets[&12]
+            )
+            .as_bytes(),
+        );
+        (pdf, table_at)
+    }
+
+    #[test]
+    fn hybrid_reference_stream_wins_over_table() {
+        let (data, _) = hybrid_fixture();
+        let doc = PdfDocument::open(&data).unwrap();
+        assert_eq!(doc.page_count(), 1);
+        assert!(
+            matches!(doc.xref.get(&1), Some(XrefEntry::Compressed(11, _))),
+            "catalog must resolve through the stream: {:?}",
+            doc.xref.get(&1)
+        );
+        assert_eq!(doc.xref.get(&13), Some(&XrefEntry::Free));
+        assert!(matches!(doc.get_object(13), Obj::Null));
+        match doc.get_object(5) {
+            Obj::Stream(_, raw) => {
+                let text = String::from_utf8_lossy(&raw);
+                assert!(text.contains("Hybrid"), "{text}");
+                assert!(!text.contains("Stale"), "table decoy won: {text}");
+            }
+            other => panic!("content object is not a stream: {other:?}"),
+        }
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert!(
+            dark_count(&img, 50, 92, 250, 192) > 1000,
+            "black rect rendered"
+        );
+    }
+
+    #[test]
+    fn incremental_free_entry_shadows_older_revision() {
+        // Update section frees the content object (5): the
+        // hybrid stream's type-1 entry in the older revision
+        // must not resurrect it.
+        let (mut data, table_at) = hybrid_fixture();
+        let xref_at = data.len();
+        data.extend_from_slice(
+            format!(
+                "xref\n5 1\n0000000000 65535 f \n\
+                 trailer\n<< /Size 14 /Root 1 0 R /Info 10 0 R /Prev {table_at} >>\n\
+                 startxref\n{xref_at}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let doc = PdfDocument::open(&data).unwrap();
+        assert_eq!(doc.page_count(), 1);
+        assert_eq!(doc.xref.get(&5), Some(&XrefEntry::Free));
+        assert!(matches!(doc.get_object(5), Obj::Null));
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(
+            dark_count(&img, 50, 92, 250, 192),
+            0,
+            "freed content not drawn"
+        );
     }
 
     #[test]
