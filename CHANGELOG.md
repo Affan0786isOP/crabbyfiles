@@ -7,6 +7,17 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Archive Leap 1 bundle (2026-12-17)
+- **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
+  `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model
+  errors verbatim), manifest finalized (associations aligned
+  with packaging catalog incl. tgz/cbz + full MIME set,
+  honest limits: RAR extraction-only, no encrypted writer,
+  interop unproven, unsigned) with generated
+  `apps/archive/generated/{website-page,listing-metadata}.json`,
+  Linux desktop entry aligned with suite catalog
+  (MimeType, `Exec %F`, Crabby Archive name).
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
