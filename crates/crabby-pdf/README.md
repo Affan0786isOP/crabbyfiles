@@ -57,6 +57,22 @@ the plain one.
   Ctrl+wheel, scroll clamping, view rotation (image + annotation
   rects rotate together).
 - Outline/bookmarks sidebar with page numbers and depth indent.
+- Layers (optional content, ISO 32000 §8.11): `/Order` display
+  tree with collapsible headings, session toggles (locked and
+  intent-exempt groups refuse honestly), alternate `/Configs`
+  selection with `/Creator` disambiguation, and `/AS` usage
+  applications for View/Print/Export plus Zoom, Language and
+  User categories. The Language/User context rows accept
+  free-text entry (any locale tag such as `fr-CA`, any
+  `Ind:`/`Title:`/`Org:` identity; Tab cycles the document's
+  own choices as suggestions, invalid input is rejected with
+  the reason shown), not only the values the document names.
+  The Language context defaults to the detected OS locale
+  (POSIX `LC_ALL`/`LANGUAGE`/`LC_MESSAGES`/`LANG`, shown as
+  e.g. `fr-CA (OS)` in the panel) until the reader enters a
+  locale by hand; a hand-entered locale (including clearing
+  to document default) wins over detection and carries
+  across documents in the session.
 - Text search: find all, next/prev with wrap, case/whole-word
   options in the model, snippets, status count. Extraction
   applies each font's `/ToUnicode` CMap (bfchar/bfrange,
@@ -121,6 +137,12 @@ the plain one.
   yet (model is shaped for baking real `/Annots` later).
 - Print is a validated setup model; OS spooler output (GDI/CUPS/
   macOS) is a later platform slice.
+- Layer visibility is cross-checked against Poppler 24.02
+  on committed fixtures (`tests/fixtures/crabby-layers*.pdf`):
+  BaseState/ON/OFF agrees; Poppler ignores `/Intent` and
+  does not evaluate Zoom/Language/User `/AS` in `pdftotext`,
+  where Crabby follows ISO 32000. Acrobat is not available
+  on the QA VM, so no Acrobat layers result is claimed.
 - No text editing; form filling is model + XFDF/FDF
   hand-off until appearance-stream write-back lands.
   Signatures are Ed25519 detached CMS (RFC 8419): real and

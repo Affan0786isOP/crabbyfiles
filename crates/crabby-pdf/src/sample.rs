@@ -699,12 +699,28 @@ fn stream(content: &str) -> String {
 /// and a Review subgroup (Annotations, Draft watermark)
 /// under an Artwork heading, lists Locked frame at the top
 /// level, and omits Print marks entirely -- the panel must
-/// append it after the ordered rows.
+/// append it after the ordered rows. Two alternate
+/// `/Configs` configurations exercise the selector:
+/// "Print proof" (`/BaseState /OFF`, Base/Locked/Print
+/// marks ON, `/Intent [/View /Design]` so Print marks
+/// becomes toggleable, its own `/Order`) and "Review only"
+/// (`/BaseState /Unchanged`, Draft ON, a View `/AS`
+/// application turning Base artwork OFF through its
+/// `/Usage` recommendation, no `/Locked`). The default
+/// configuration also carries Print/Export `/AS`
+/// applications: Annotations neither print nor export,
+/// Print marks print, and the Draft watermark exports
+/// even though it is hidden on screen. A second
+/// "Print proof" configuration from another `/Creator`
+/// exercises duplicate-name disambiguation in the
+/// selector.
 /// Each layer draws its own labelled text through
 /// `/OC /name BDC ... EMC` marked content, so extraction,
 /// rendering and the Layers panel toggles can be checked
 /// against each other. Used by tests and screenshot QA
-/// (`CRABBY_PDF_SAMPLE=layers`).
+/// (`CRABBY_PDF_SAMPLE=layers`); committed byte-for-byte as
+/// `tests/fixtures/crabby-layers.pdf` for the Poppler
+/// cross-check (see that directory's README).
 pub fn layered_sample_pdf() -> Vec<u8> {
     let content = concat!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n",
@@ -744,18 +760,18 @@ pub fn layered_sample_pdf() -> Vec<u8> {
         "EMC\n",
     );
     let objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /BaseState /ON /OFF [8 0 R 10 0 R] /Locked [9 0 R]          /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >> >> >>"
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /Name (Working view) /Creator (Crabby suite) /BaseState /ON /OFF [8 0 R 10 0 R]          /Locked [9 0 R]          /AS [<< /Event /Print /Category [/Print] /OCGs [7 0 R 10 0 R] >>          << /Event /Export /Category [/Export] /OCGs [8 0 R 7 0 R] >>]          /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >>          /Configs [<< /Name (Print proof) /Creator (Crabby suite) /BaseState /OFF          /ON [6 0 R 9 0 R 10 0 R] /Locked [9 0 R]          /Intent [/View /Design]          /Order [[(Proof) 10 0 R 6 0 R] 9 0 R 7 0 R 8 0 R] >>          << /Name (Review only) /Creator (Crabby suite) /BaseState /Unchanged /ON [6 0 R 8 0 R]          /AS [<< /Event /View /Category [/View] /OCGs [6 0 R] >>]          /Order [7 0 R 8 0 R 6 0 R 9 0 R] >>          << /Name (Print proof) /Creator (Acme CAD) /BaseState /ON          /OFF [7 0 R] /Locked [9 0 R] >>] >> >>"
             .into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]          /Resources << /Font << /F1 5 0 R >> /Properties <<          /OCBase 6 0 R /OCNotes 7 0 R /OCDraft 8 0 R          /OCFrame 9 0 R /OCMarks 10 0 R >> >> /Contents 4 0 R >>"
             .into(),
         stream(content),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
-        "<< /Type /OCG /Name (Base artwork) >>".into(),
-        "<< /Type /OCG /Name (Annotations) >>".into(),
-        "<< /Type /OCG /Name (Draft watermark) >>".into(),
+        "<< /Type /OCG /Name (Base artwork)          /Usage << /View << /ViewState /OFF >> >> >>".into(),
+        "<< /Type /OCG /Name (Annotations)          /Usage << /Print << /PrintState /OFF >>          /Export << /ExportState /OFF >> >> >>".into(),
+        "<< /Type /OCG /Name (Draft watermark)          /Usage << /Export << /ExportState /ON >> >> >>".into(),
         "<< /Type /OCG /Name (Locked frame) >>".into(),
-        "<< /Type /OCG /Name (Print marks) /Intent /Design >>".into(),
+        "<< /Type /OCG /Name (Print marks) /Intent /Design          /Usage << /Print << /PrintState /ON >> >> >>".into(),
         "<< /Title (Layered Crabby PDF) /Author (Crabby suite) >>".into(),
     ];
     let mut pdf = String::from("%PDF-1.5\n");
@@ -772,6 +788,79 @@ pub fn layered_sample_pdf() -> Vec<u8> {
     }
     pdf.push_str(&format!(
         "trailer\n<< /Size {} /Root 1 0 R /Info 11 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    pdf.into_bytes()
+}
+
+/// A layered document whose groups are managed by `/AS`
+/// usage applications against the reader context: "Zoom
+/// detail" shows only between 150% and 400% zoom
+/// (`/Usage /Zoom << /min 1.5 /max 4 >>`, View event,
+/// `/Category [/Zoom]`), and "French text" shows when the
+/// reader locale is French (`/Usage /Language << /Lang
+/// (fr) /Preferred false >>`, `/Category [/Language]`),
+/// and "Reviewer notes" show for a named individual
+/// (`/Usage /User << /Type /Ind /Name [(Ada Lovelace)
+/// (Grace Hopper)] >>`, `/Category [/User]`). Used by
+/// tests and screenshot QA
+/// (`CRABBY_PDF_SAMPLE=context`); committed byte-for-byte
+/// as `tests/fixtures/crabby-layers-context.pdf` for the
+/// Poppler cross-check (see that directory's README).
+pub fn context_sample_pdf() -> Vec<u8> {
+    let content = concat!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n",
+        "0.94 0.39 0.14 rg 0 692 612 8 re f\n",
+        "BT /F1 28 Tf 1 1 1 rg 56 738 Td (Context layers) Tj ET\n",
+        "BT /F1 14 Tf 0.85 0.90 0.97 rg 56 714 Td (Layers managed by zoom, language and user) Tj ET\n",
+        "/OC /OCBase BDC\n",
+        "BT /F1 18 Tf 0.07 0.13 0.24 rg 56 640 Td (Base layer) Tj ET\n",
+        "BT /F1 13 Tf 0.07 0.13 0.24 rg 56 612 Td (Always visible base artwork.) Tj ET\n",
+        "EMC\n",
+        "/OC /OCZoom BDC\n",
+        "0.85 0.90 0.97 rg 56 470 500 64 re f\n",
+        "BT /F1 14 Tf 0.07 0.13 0.24 rg 76 508 Td (Zoom detail layer) Tj ET\n",
+        "BT /F1 12 Tf 0.07 0.13 0.24 rg 76 486 Td (Fine detail shown from 150% to 400% zoom.) Tj ET\n",
+        "EMC\n",
+        "/OC /OCFr BDC\n",
+        "0.98 0.85 0.55 rg 56 380 500 64 re f\n",
+        "BT /F1 14 Tf 0.07 0.13 0.24 rg 76 418 Td (French layer) Tj ET\n",
+        "BT /F1 12 Tf 0.07 0.13 0.24 rg 76 396 Td (Texte en francais, visible en locale fr.) Tj ET\n",
+        "EMC\n",
+        "/OC /OCUser BDC\n",
+        "0.85 0.90 0.97 rg 56 290 500 64 re f\n",
+        "BT /F1 14 Tf 0.07 0.13 0.24 rg 76 328 Td (Reviewer layer) Tj ET\n",
+        "BT /F1 12 Tf 0.07 0.13 0.24 rg 76 306 Td (Notes for the named reviewer identity.) Tj ET\n",
+        "EMC\n",
+    );
+    let objects: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R]          /D << /Name (Context view) /Creator (Crabby suite) /BaseState /ON          /AS [<< /Event /View /Category [/Zoom] /OCGs [7 0 R] >>          << /Event /View /Category [/Language] /OCGs [8 0 R] >>          << /Event /View /Category [/User] /OCGs [9 0 R] >>]          /Order [[(Context) 6 0 R 7 0 R 8 0 R 9 0 R]] >> >> >>"
+            .into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]          /Resources << /Font << /F1 5 0 R >> /Properties <<          /OCBase 6 0 R /OCZoom 7 0 R /OCFr 8 0 R /OCUser 9 0 R >> >> /Contents 4 0 R >>"
+            .into(),
+        stream(content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        "<< /Type /OCG /Name (Base artwork) >>".into(),
+        "<< /Type /OCG /Name (Zoom detail)          /Usage << /Zoom << /min 1.5 /max 4 >> >> >>".into(),
+        "<< /Type /OCG /Name (French text)          /Usage << /Language << /Lang (fr) /Preferred false >> >> >>".into(),
+        "<< /Type /OCG /Name (Reviewer notes)          /Usage << /User << /Type /Ind /Name [(Ada Lovelace) (Grace Hopper)] >> >> >>".into(),
+        "<< /Title (Context Crabby PDF) /Author (Crabby suite) >>".into(),
+    ];
+    let mut pdf = String::from("%PDF-1.5\n");
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+    }
+    let xref = pdf.len();
+    pdf.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+    pdf.push_str("0000000000 65535 f \n");
+    for off in &offsets {
+        pdf.push_str(&format!("{off:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R /Info 10 0 R >>\nstartxref\n{xref}\n%%EOF\n",
         objects.len() + 1
     ));
     pdf.into_bytes()

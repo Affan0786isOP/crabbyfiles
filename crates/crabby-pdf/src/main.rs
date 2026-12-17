@@ -13,10 +13,14 @@
 //! the PDF (<name>.annotated.pdf, original untouched),
 //! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate, Ctrl+L
 //! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
-//! move between layer toggles in the document's /Order
-//! display-tree order -- headings shown indented, unlisted
-//! layers appended -- and Space/Enter flips the focused
-//! layer for this session only). The sidebar
+//! move between layer toggles in the selected
+//! configuration's /Order display-tree order -- headings
+//! shown indented and collapse/expand with Space/Enter or
+//! Left/Right when focused, unlisted layers appended --
+//! Space/Enter flips the focused layer for this session
+//! only, and Left/Right on a layer switch between the
+//! default configuration and any alternate /Configs
+//! configurations). The sidebar
 //! Document tools card wires Forms (fill + XFDF export), text
 //! and notes export, rotate and undo/redo.
 //! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
@@ -57,15 +61,35 @@
 //! CRABBY_PDF_THEME=light|dark|glass;
 //! CRABBY_PDF_RENDER_STATE=a11y-focus renders the keyboard-
 //! focus state for screenshots;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
-//! password-protected (prompt), linearized, or layered
-//! (optional-content) sample instead of the plain one;
+//! password-protected (prompt), linearized, layered
+//! (optional-content), or context-managed-layers sample
+//! instead of the plain one;
+//! CRABBY_PDF_LAYER_ZOOM=<factor> sets the Zoom /AS context
+//! (and view zoom) through the real panel path;
+//! CRABBY_PDF_LAYER_LANG=<tag> selects the Language /AS
+//! locale through the real panel path (the Language context
+//! otherwise defaults to the detected OS locale -- POSIX
+//! LC_ALL/LANGUAGE/LC_MESSAGES/LANG -- until the reader
+//! enters one by hand; CRABBY_PDF_OS_LOCALE=<posix value>
+//! overrides the detected value for screenshot QA, parsed
+//! through the same POSIX conversion);
+//! CRABBY_PDF_LAYER_USER=<name> or <Ind|Title|Org>:<name>
+//! selects the User /AS identity through the real path;
+//! CRABBY_PDF_LAYER_EDIT=language|user[:<draft>] opens the
+//! free-text locale/identity editor in the Layers panel
+//! (clicking the Language/User row does the same: type any
+//! locale tag or identity, Tab cycles the document's own
+//! choices into the draft, Enter applies, Esc cancels,
+//! empty clears to document default / no identity);
 //! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
 //! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
 //! sample with the Layers tab up and the draft layer toggled
-//! on through the real toggle path, for screenshot QA.
+//! on through the real toggle path, for screenshot QA;
+//! CRABBY_PDF_LAYERS_CONFIG=<index|name> selects that layer
+//! configuration through the real selector path.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -294,6 +318,27 @@ struct App {
     sidebar_scroll: f32,
     /// Focused row in the Layers tab (keyboard toggle target).
     layer_focus: usize,
+    /// Focused /Order heading (collapse target), when the
+    /// keyboard focus is on a heading rather than a layer.
+    layer_heading_focus: Option<String>,
+    /// Collapsed /Order headings by heading key (session
+    /// only; cleared on open/configuration switch/reset).
+    collapsed_layer_headings: std::collections::HashSet<String>,
+    /// Inline free-text editor for the Language/User
+    /// runtime-context row, while it is being typed into.
+    /// Owns Text/keyboard input until Enter/Esc.
+    layer_context_edit: Option<LayerContextEdit>,
+    /// Detected OS locale for Language `/AS` context, when
+    /// the environment publishes one. Applied to each opened
+    /// document until the reader enters a locale by hand.
+    os_layer_language: Option<String>,
+    /// Hand-entered Language context (`Some(None)` = reader
+    /// explicitly cleared to document default). Wins over OS
+    /// detection and carries across documents.
+    layer_language_choice: Option<Option<String>>,
+    /// True while the live Language value came from OS
+    /// detection (the panel row shows an `(OS)` suffix).
+    layer_language_from_os: bool,
     drag_start: Option<Point>,
     drag_now: Option<Point>,
     page_cache: Option<(usize, i32, u16, Image)>,
@@ -360,6 +405,12 @@ impl App {
             prompt: None,
             sidebar_scroll: 0.0,
             layer_focus,
+            layer_heading_focus: None,
+            collapsed_layer_headings: std::collections::HashSet::new(),
+            layer_context_edit: None,
+            os_layer_language: None,
+            layer_language_choice: None,
+            layer_language_from_os: false,
             drag_start: None,
             drag_now: None,
             page_cache: None,
@@ -404,6 +455,24 @@ impl App {
         self.history = EditHistory::new();
         self.form_selected = 0;
         self.sidebar_scroll = 0.0;
+        self.layer_heading_focus = None;
+        self.collapsed_layer_headings.clear();
+        self.layer_context_edit = None;
+        // Reader language state carries across documents: a
+        // hand-entered locale wins, else the detected OS
+        // locale applies to the newly opened document.
+        match &self.layer_language_choice {
+            Some(choice) => {
+                let choice = choice.clone();
+                self.doc.set_layer_language(choice.as_deref());
+                self.layer_language_from_os = false;
+            }
+            None => {
+                let os = self.os_layer_language.clone();
+                self.doc.set_layer_language(os.as_deref());
+                self.layer_language_from_os = os.is_some();
+            }
+        }
         self.layer_focus = self
             .doc
             .optional_content()
@@ -760,6 +829,7 @@ impl App {
             return;
         };
         self.layer_focus = index;
+        self.layer_heading_focus = None;
         let name = layer_display_name(&group);
         if group.locked {
             self.status =
@@ -787,7 +857,23 @@ impl App {
         }
     }
 
+    /// Collapse/expand one /Order heading (session only):
+    /// its descendant rows leave the panel until expanded;
+    /// layer visibility itself is untouched.
+    fn toggle_layer_heading(&mut self, key: &str, label: &str) {
+        self.layer_heading_focus = Some(key.to_string());
+        if self.collapsed_layer_headings.remove(key) {
+            self.status = format!("Layer group '{label}' expanded.");
+        } else {
+            self.collapsed_layer_headings.insert(key.to_string());
+            self.status =
+                format!("Layer group '{label}' collapsed (layers unchanged; expand to show them).");
+        }
+    }
+
     fn reset_layers(&mut self) {
+        self.collapsed_layer_headings.clear();
+        self.layer_heading_focus = None;
         if self.doc.reset_layers() {
             self.page_cache = None;
             self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
@@ -795,6 +881,310 @@ impl App {
                 self.run_search();
             }
             self.status = "Layers reset to the document's default configuration.".into();
+        }
+    }
+
+    /// Refresh everything derived from layer visibility
+    /// after a context change that flipped a group.
+    fn refresh_layer_context(&mut self) {
+        self.page_cache = None;
+        self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+        if self.search_open {
+            self.run_search();
+        }
+    }
+
+    /// Report the effective view scale as the Zoom /AS
+    /// context, so zoom-managed layers follow the reader's
+    /// actual zoom (toolbar, keys and fit modes alike).
+    fn sync_layer_zoom(&mut self, w: f32, h: f32) {
+        if !self.doc.optional_content().has_zoom_applications() {
+            return;
+        }
+        let canvas = canvas_rect(w, h);
+        let (pw, ph) = self.doc.page_size(self.view.page).unwrap_or((612.0, 792.0));
+        let eff = self
+            .view
+            .effective_scale(canvas.width(), canvas.height(), pw, ph, 56.0);
+        if self.doc.set_layer_zoom(eff as f64) {
+            self.refresh_layer_context();
+            self.status = format!(
+                "Zoom {}%: zoom-managed layers re-evaluated ({} visible)",
+                (eff * 100.0).round() as i32,
+                self.doc
+                    .optional_content()
+                    .groups()
+                    .iter()
+                    .filter(|g| self.doc.optional_content().effective_visible(g))
+                    .count()
+            );
+        }
+    }
+
+    /// Layers-panel zoom input: cycle the view zoom through
+    /// preset levels (the same Custom zoom the toolbar
+    /// ladder uses), re-evaluating zoom-managed layers.
+    fn cycle_layer_zoom(&mut self) {
+        const PRESETS: [f64; 8] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+        let current = self.doc.optional_content().usage_context().zoom;
+        let next = PRESETS
+            .iter()
+            .copied()
+            .find(|preset| *preset > current + 0.01)
+            .unwrap_or(PRESETS[0]);
+        self.set_layer_zoom_preset(next);
+    }
+
+    fn set_layer_zoom_preset(&mut self, zoom: f64) {
+        self.view.zoom = ZoomMode::Custom(zoom as f32);
+        self.view.scroll_x = 0.0;
+        self.view.scroll_y = 0.0;
+        let changed = self.doc.set_layer_zoom(zoom);
+        if changed {
+            self.refresh_layer_context();
+        }
+        self.status = format!(
+            "Zoom {}%{}",
+            (zoom * 100.0).round() as i64,
+            if changed {
+                ": zoom-managed layers re-evaluated"
+            } else {
+                ""
+            }
+        );
+    }
+
+    /// Begin free-text editing of the Language or User
+    /// runtime-context row, seeded with the current value
+    /// (empty for document default / no identity). Any value
+    /// may be typed -- the document's own choices are Tab
+    /// suggestions, not a closed list -- and is validated on
+    /// Enter; Esc cancels without touching the context.
+    fn begin_layer_context_edit(&mut self, kind: LayerContextKind) {
+        let context = self.doc.optional_content().usage_context();
+        let draft = match kind {
+            LayerContextKind::Language => context.language.unwrap_or_default(),
+            LayerContextKind::User => context
+                .user
+                .map(|u| format!("{}:{}", u.user_type.name(), u.name))
+                .unwrap_or_default(),
+            LayerContextKind::Zoom => return,
+        };
+        self.begin_layer_context_edit_with(kind, draft);
+    }
+
+    fn begin_layer_context_edit_with(&mut self, kind: LayerContextKind, draft: String) {
+        self.layer_context_edit = Some(LayerContextEdit { kind, draft });
+        self.status = match kind {
+            LayerContextKind::Language => "Layer language: type a locale tag (e.g. fr-CA),                  Tab cycles document choices, Enter applies, Esc cancels, empty = document default"
+                .into(),
+            LayerContextKind::User => "Layer user: type a name or Ind:/Title:/Org: name,                  Tab cycles document choices, Enter applies, Esc cancels, empty = no identity"
+                .into(),
+            LayerContextKind::Zoom => return,
+        };
+    }
+
+    /// Append typed text to the context-editor draft
+    /// (control characters dropped, draft capped).
+    fn push_layer_context_text(&mut self, text: &str) {
+        if let Some(edit) = &mut self.layer_context_edit {
+            for ch in text.chars() {
+                if !ch.is_control() && edit.draft.chars().count() < 160 {
+                    edit.draft.push(ch);
+                }
+            }
+        }
+    }
+
+    /// Tab while editing: cycle the draft through the
+    /// choices the document itself names (plus empty =
+    /// default/none), so the old click-to-cycle behaviour
+    /// survives as suggestions inside free-text entry.
+    fn cycle_layer_context_suggestion(&mut self, backwards: bool) {
+        let Some(edit) = &self.layer_context_edit else {
+            return;
+        };
+        let mut choices: Vec<String> = vec![String::new()];
+        match edit.kind {
+            LayerContextKind::Language => {
+                choices.extend(self.doc.optional_content().available_languages());
+            }
+            LayerContextKind::User => {
+                choices.extend(
+                    self.doc
+                        .optional_content()
+                        .available_users()
+                        .iter()
+                        .map(|u| format!("{}:{}", u.user_type.name(), u.name)),
+                );
+            }
+            LayerContextKind::Zoom => return,
+        }
+        if choices.len() < 2 {
+            return;
+        }
+        let current = edit.draft.trim().to_string();
+        let pos = choices
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&current));
+        let next = match pos {
+            Some(i) if backwards => choices[(i + choices.len() - 1) % choices.len()].clone(),
+            Some(i) => choices[(i + 1) % choices.len()].clone(),
+            None if backwards => choices[choices.len() - 1].clone(),
+            None => choices[1].clone(),
+        };
+        if let Some(edit) = &mut self.layer_context_edit {
+            edit.draft = next;
+        }
+    }
+
+    /// Enter while editing: validate and apply the draft.
+    /// An invalid draft stays in the editor with the reason
+    /// in the status line; the live context is untouched.
+    /// Returns true when the editor closed.
+    fn commit_layer_context_edit(&mut self) -> bool {
+        let Some(edit) = self.layer_context_edit.clone() else {
+            return true;
+        };
+        match edit.kind {
+            LayerContextKind::Language => {
+                match crabby_pdf::parse_layer_language_input(&edit.draft) {
+                    Ok(language) => {
+                        self.layer_context_edit = None;
+                        self.set_layer_language(language.as_deref());
+                        true
+                    }
+                    Err(reason) => {
+                        self.status = format!("Layer language not applied: {reason}");
+                        false
+                    }
+                }
+            }
+            LayerContextKind::User => match crabby_pdf::parse_layer_identity_input(&edit.draft) {
+                Ok(user) => {
+                    self.layer_context_edit = None;
+                    self.set_layer_user(user);
+                    true
+                }
+                Err(reason) => {
+                    self.status = format!("Layer user not applied: {reason}");
+                    false
+                }
+            },
+            LayerContextKind::Zoom => {
+                self.layer_context_edit = None;
+                true
+            }
+        }
+    }
+
+    fn cancel_layer_context_edit(&mut self) {
+        if self.layer_context_edit.take().is_some() {
+            self.status = "Layer context edit cancelled; value unchanged.".into();
+        }
+    }
+
+    /// Record the detected OS locale and apply it to the
+    /// current document, unless the reader has already
+    /// entered a locale by hand (hand entry always wins).
+    fn apply_os_layer_language(&mut self, locale: Option<String>) {
+        self.os_layer_language = locale;
+        if self.layer_language_choice.is_some() {
+            return;
+        }
+        let changed = self
+            .doc
+            .set_layer_language(self.os_layer_language.as_deref());
+        self.layer_language_from_os = self.os_layer_language.is_some();
+        if changed {
+            self.refresh_layer_context();
+        }
+        if let Some(tag) = &self.os_layer_language {
+            if self.doc.optional_content().has_language_applications() {
+                self.status =
+                    format!("Layer language: {tag} (OS locale; click Language to enter another)");
+            }
+        }
+    }
+
+    fn set_layer_language(&mut self, language: Option<&str>) {
+        // Hand entry (panel editor or QA hook): wins over OS
+        // detection for the rest of the session, including
+        // an explicit clear to document default.
+        self.layer_language_choice = Some(language.map(str::to_string));
+        self.layer_language_from_os = false;
+        let changed = self.doc.set_layer_language(language);
+        if changed {
+            self.refresh_layer_context();
+        }
+        self.status = format!(
+            "Layer language: {}{}",
+            language.unwrap_or("document default"),
+            if changed {
+                " (language-managed layers re-evaluated)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    fn set_layer_user(&mut self, user: Option<crabby_pdf::LayerUser>) {
+        let label = user
+            .as_ref()
+            .map(|u| u.display())
+            .unwrap_or_else(|| "none".into());
+        let changed = self.doc.set_layer_user(user);
+        if changed {
+            self.refresh_layer_context();
+        }
+        self.status = format!(
+            "Layer user: {label}{}",
+            if changed {
+                " (user-managed layers re-evaluated)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    /// Switch the layer configuration (default or an
+    /// alternate `/Configs` entry) through the document
+    /// model and refresh everything derived from visibility.
+    fn select_layer_configuration(&mut self, index: usize) {
+        let Some(config) = self
+            .doc
+            .optional_content()
+            .configurations()
+            .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        if self.doc.select_layer_configuration(index) {
+            self.collapsed_layer_headings.clear();
+            self.layer_heading_focus = None;
+            self.page_cache = None;
+            self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+            if self.search_open {
+                self.run_search();
+            }
+            // Keep focus on a group the new /Order lists
+            // (every registered group is listed exactly
+            // once, so the focused index stays valid).
+            if self.layer_focus >= self.doc.optional_content().groups().len() {
+                self.layer_focus = self
+                    .doc
+                    .optional_content()
+                    .display_group_order()
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+            }
+            self.status = format!(
+                "Layer configuration '{}'{} applied (this session only; Reset restores the document default)",
+                config.display_name,
+                if config.is_default { " (default)" } else { "" }
+            );
         }
     }
 
@@ -977,27 +1367,199 @@ struct LayerRow {
     /// first, for accessible names.
     path: Vec<String>,
     visible: bool,
+    /// Heading identity for collapse state; `None` on
+    /// toggle rows.
+    heading_key: Option<String>,
+    collapsed: bool,
+    /// Descendant group count under a heading.
+    child_count: usize,
     toggleable: bool,
     locked: bool,
     intents: Vec<String>,
     modified: bool,
 }
 
+/// Configuration selector rows at the top of the Layers
+/// tab, present only when the document carries alternate
+/// `/Configs` configurations: one radio row per
+/// configuration (default first), shared by drawing,
+/// pointer clicks and the semantic registry. Returns
+/// (rect, configuration index, name, is_default, selected).
+fn layer_config_rows(app: &App) -> Vec<(Rect, usize, String, bool, bool)> {
+    let oc = app.doc.optional_content();
+    let configs = oc.configurations();
+    if configs.len() < 2 {
+        return Vec::new();
+    }
+    let top = toolbar_h() + 50.0;
+    // Below the "CONFIGURATION" label.
+    let mut y = top + 48.0 - app.sidebar_scroll;
+    let mut rows = Vec::new();
+    for (index, config) in configs.into_iter().enumerate() {
+        rows.push((
+            Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            index,
+            config.display_name,
+            config.is_default,
+            index == oc.selected_configuration(),
+        ));
+        y += 32.0;
+    }
+    rows
+}
+
+/// Vertical space the configuration selector occupies above
+/// the layer rows (label + radio rows), 0 without alternates.
+fn layer_config_block_h(app: &App) -> f32 {
+    let rows = layer_config_rows(app).len();
+    if rows == 0 {
+        0.0
+    } else {
+        18.0 + rows as f32 * 32.0 + 6.0
+    }
+}
+
+/// Which runtime-context control a Layers-panel row is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayerContextKind {
+    Zoom,
+    Language,
+    User,
+}
+
+struct LayerContextRow {
+    rect: Rect,
+    kind: LayerContextKind,
+    label: String,
+    value: String,
+    /// True while this row is the free-text editor target;
+    /// `value` then shows the draft plus a caret.
+    editing: bool,
+}
+
+/// Inline free-text draft for a Language/User context row.
+#[derive(Clone)]
+struct LayerContextEdit {
+    kind: LayerContextKind,
+    draft: String,
+}
+
+/// Runtime-context controls above the layer rows, present
+/// only when the selected configuration actually carries
+/// that kind of `/AS` application: clicking Zoom cycles
+/// presets; clicking Language/User opens free-text entry.
+/// Shared by drawing, pointer and semantics.
+fn layer_context_rows(app: &App) -> Vec<LayerContextRow> {
+    let oc = app.doc.optional_content();
+    let top = toolbar_h() + 50.0;
+    // Below the "AUTOMATIC (DOCUMENT-MANAGED)" label.
+    let mut y = top + 48.0 + layer_config_block_h(app) - app.sidebar_scroll;
+    let mut rows = Vec::new();
+    if oc.has_zoom_applications() {
+        rows.push(LayerContextRow {
+            rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            kind: LayerContextKind::Zoom,
+            label: "Zoom".into(),
+            value: format!("{}%", (oc.usage_context().zoom * 100.0).round() as i64),
+            editing: false,
+        });
+        y += 32.0;
+    }
+    if oc.has_language_applications() {
+        let edit = app
+            .layer_context_edit
+            .as_ref()
+            .filter(|e| e.kind == LayerContextKind::Language);
+        rows.push(LayerContextRow {
+            rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            kind: LayerContextKind::Language,
+            label: "Language".into(),
+            value: match edit {
+                Some(edit) => format!("{}|", edit.draft),
+                None => match oc.usage_context().language {
+                    Some(tag) if app.layer_language_from_os => format!("{tag} (OS)"),
+                    Some(tag) => tag,
+                    None => "Default".into(),
+                },
+            },
+            editing: edit.is_some(),
+        });
+        y += 32.0;
+    }
+    if oc.has_user_applications() {
+        let edit = app
+            .layer_context_edit
+            .as_ref()
+            .filter(|e| e.kind == LayerContextKind::User);
+        rows.push(LayerContextRow {
+            rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            kind: LayerContextKind::User,
+            label: "User".into(),
+            value: match edit {
+                Some(edit) => format!("{}|", edit.draft),
+                None => oc
+                    .usage_context()
+                    .user
+                    .map(|u| u.display())
+                    .unwrap_or_else(|| "None".into()),
+            },
+            editing: edit.is_some(),
+        });
+        y += 32.0;
+    }
+    let _ = y;
+    rows
+}
+
+fn layer_context_block_h(app: &App) -> f32 {
+    let rows = layer_context_rows(app).len();
+    if rows == 0 {
+        0.0
+    } else {
+        18.0 + rows as f32 * 32.0 + 2.0
+    }
+}
+
+/// Stable identity of an /Order heading within one
+/// configuration's display tree.
+fn layer_heading_key(depth: usize, path: &[String], label: &str) -> String {
+    format!("{depth}|{}|{label}", path.join(" > "))
+}
+
 /// Layers-tab row geometry + state, shared by drawing,
 /// pointer clicks, keyboard focus and the semantic registry
 /// so all four see the same controls. Rows follow the
-/// `/Order` display tree: headings are short label rows,
-/// groups are toggle rows indented by nesting depth, and
-/// groups `/Order` omitted trail in registration order.
+/// selected configuration's `/Order` display tree: headings
+/// are short label rows, groups are toggle rows indented by
+/// nesting depth, and groups `/Order` omitted trail in
+/// registration order.
 fn layer_rows(app: &App) -> Vec<LayerRow> {
     let oc = app.doc.optional_content();
     let top = toolbar_h() + 50.0;
-    let mut y = top + 30.0 - app.sidebar_scroll;
+    let mut y =
+        top + 30.0 + layer_config_block_h(app) + layer_context_block_h(app) - app.sidebar_scroll;
     let mut rows = Vec::new();
-    for row in oc.display_rows() {
+    let display = oc.display_rows();
+    // Depth of a collapsed heading whose descendants are
+    // being skipped, until a row at or above it appears.
+    let mut skip_below: Option<usize> = None;
+    for (position, row) in display.iter().enumerate() {
+        if let Some(depth) = skip_below {
+            if row.depth() > depth {
+                continue;
+            }
+            skip_below = None;
+        }
         let indent = row.depth().min(6) as f32 * 14.0;
         match row {
             crabby_pdf::LayerDisplayRow::Heading { label, depth, path } => {
+                let key = layer_heading_key(*depth, path, label);
+                let collapsed = app.collapsed_layer_headings.contains(&key);
+                let child_count = display[position + 1..]
+                    .iter()
+                    .take_while(|next| next.depth() > *depth)
+                    .filter(|next| next.group_index().is_some())
+                    .count();
                 rows.push(LayerRow {
                     rect: Rect::new(8.0 + indent, y, SIDEBAR_W - 16.0 - indent, 24.0),
                     index: None,
@@ -1005,12 +1567,18 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
                     depth: *depth,
                     path: path.clone(),
                     visible: false,
+                    heading_key: Some(key),
+                    collapsed,
+                    child_count,
                     toggleable: false,
                     locked: false,
                     intents: Vec::new(),
                     modified: false,
                 });
                 y += 28.0;
+                if collapsed {
+                    skip_below = Some(*depth);
+                }
             }
             crabby_pdf::LayerDisplayRow::Group { index, depth, path } => {
                 let group = &oc.groups()[*index];
@@ -1021,6 +1589,9 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
                     depth: *depth,
                     path: path.clone(),
                     visible: oc.effective_visible(group),
+                    heading_key: None,
+                    collapsed: false,
+                    child_count: 0,
                     toggleable: oc.is_toggleable(group),
                     locked: group.locked,
                     intents: group.intents.clone(),
@@ -1034,9 +1605,11 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
 }
 
 /// "Reset to document defaults" button under the layer rows,
-/// present only while a session toggle is in effect.
+/// present while a session toggle or an alternate
+/// configuration is in effect.
 fn layer_reset_rect(app: &App) -> Option<Rect> {
-    if !app.doc.optional_content().has_overrides() {
+    let oc = app.doc.optional_content();
+    if !oc.has_overrides() && oc.selected_configuration() == 0 {
         return None;
     }
     let rows = layer_rows(app);
@@ -1047,7 +1620,9 @@ fn layer_reset_rect(app: &App) -> Option<Rect> {
     Some(Rect::new(8.0, bottom + 8.0, SIDEBAR_W - 16.0, 32.0))
 }
 
-/// Semantic registry entries for the Layers tab: each toggle
+/// Semantic registry entries for the Layers tab: each
+/// configuration is a RadioButton (checked = in effect) in
+/// one "Layer configurations" group, and each toggle
 /// is a CheckBox (checked = visible, disabled = locked or
 /// intent-exempt) in one roving "Layers" group, so keyboard
 /// and assistive technology see the same controls the
@@ -1057,43 +1632,124 @@ fn layer_reset_rect(app: &App) -> Option<Rect> {
 /// (App-wide AT-SPI publishing is a separate slice; these
 /// entries are registry-ready.)
 fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
-    let mut out: Vec<(Rect, String, suite::HitMeta)> = layer_rows(app)
+    let mut out: Vec<(Rect, String, suite::HitMeta)> = layer_config_rows(app)
         .into_iter()
-        .enumerate()
-        .map(|(position, row)| match row.index {
-            None => {
-                let label = if row.path.is_empty() {
-                    format!("Layer group {}", row.name)
-                } else {
-                    format!("Layer group {}, in {}", row.name, row.path.join(" > "))
-                };
-                let meta = suite::HitMeta::button(label).role(Role::Group);
-                (row.rect, format!("layer-heading-{position}"), meta)
-            }
-            Some(index) => {
-                let state = if row.locked {
-                    "locked by the document"
-                } else if !row.toggleable {
-                    "always visible in the viewing context"
-                } else if row.visible {
-                    "visible"
-                } else {
-                    "hidden"
-                };
-                let label = if row.path.is_empty() {
-                    format!("Layer {}, {state}", row.name)
-                } else {
-                    format!("Layer {}, in {}, {state}", row.name, row.path.join(" > "))
-                };
-                let meta = suite::HitMeta::button(label)
-                    .role(Role::CheckBox)
-                    .checked(row.visible)
-                    .disabled(!row.toggleable)
-                    .group("Layers");
-                (row.rect, format!("layer-{index}"), meta)
-            }
+        .map(|(rect, index, name, is_default, selected)| {
+            let label = if is_default {
+                format!("Layer configuration {name} (default)")
+            } else {
+                format!("Layer configuration {name}")
+            };
+            let meta = suite::HitMeta::button(label)
+                .role(Role::RadioButton)
+                .checked(selected)
+                .group("Layer configurations");
+            (rect, format!("layer-config-{index}"), meta)
         })
         .collect();
+    out.extend(layer_context_rows(app).into_iter().map(|row| {
+        let (id, label) = match row.kind {
+            LayerContextKind::Zoom => (
+                "layer-context-zoom",
+                format!(
+                    "Zoom for zoom-managed layers, currently {}; activate to change zoom",
+                    row.value
+                ),
+            ),
+            LayerContextKind::Language if row.editing => (
+                "layer-context-language",
+                format!(
+                    "Editing language for language-managed layers, draft {}; type a locale tag, Tab cycles document choices, Enter applies, Escape cancels",
+                    row.value.trim_end_matches('|')
+                ),
+            ),
+            LayerContextKind::Language => (
+                "layer-context-language",
+                format!(
+                    "Language for language-managed layers, currently {}{}; activate to type a locale tag",
+                    row.value,
+                    if row.value.ends_with("(OS)") {
+                        ", from the operating system locale"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+            LayerContextKind::User if row.editing => (
+                "layer-context-user",
+                format!(
+                    "Editing user identity for user-managed layers, draft {}; type a name or Ind, Title or Org prefixed name, Tab cycles document choices, Enter applies, Escape cancels",
+                    row.value.trim_end_matches('|')
+                ),
+            ),
+            LayerContextKind::User => (
+                "layer-context-user",
+                format!(
+                    "User identity for user-managed layers, currently {}; activate to type an identity",
+                    row.value
+                ),
+            ),
+        };
+        (
+            row.rect,
+            id.into(),
+            suite::HitMeta::button(label).group("Layer context"),
+        )
+    }));
+    out.extend(
+        layer_rows(app)
+            .into_iter()
+            .enumerate()
+            .map(|(position, row)| match row.index {
+                None => {
+                    let state = if row.collapsed {
+                        "collapsed"
+                    } else {
+                        "expanded"
+                    };
+                    let label = if row.path.is_empty() {
+                        format!(
+                            "Layer group {}, {state}, {} layers",
+                            row.name, row.child_count
+                        )
+                    } else {
+                        format!(
+                            "Layer group {}, in {}, {state}, {} layers",
+                            row.name,
+                            row.path.join(" > "),
+                            row.child_count
+                        )
+                    };
+                    let meta = suite::HitMeta::button(label)
+                        .role(Role::ToggleButton)
+                        .checked(!row.collapsed)
+                        .group("Layers");
+                    (row.rect, format!("layer-heading-{position}"), meta)
+                }
+                Some(index) => {
+                    let state = if row.locked {
+                        "locked by the document"
+                    } else if !row.toggleable {
+                        "always visible in the viewing context"
+                    } else if row.visible {
+                        "visible"
+                    } else {
+                        "hidden"
+                    };
+                    let label = if row.path.is_empty() {
+                        format!("Layer {}, {state}", row.name)
+                    } else {
+                        format!("Layer {}, in {}, {state}", row.name, row.path.join(" > "))
+                    };
+                    let meta = suite::HitMeta::button(label)
+                        .role(Role::CheckBox)
+                        .checked(row.visible)
+                        .disabled(!row.toggleable)
+                        .group("Layers");
+                    (row.rect, format!("layer-{index}"), meta)
+                }
+            }),
+    );
     if let Some(rect) = layer_reset_rect(app) {
         out.push((
             rect,
@@ -2639,6 +3295,105 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     12.5,
                     t.text_muted,
                 );
+                let config_rows = layer_config_rows(app);
+                if !config_rows.is_empty() {
+                    text.draw(
+                        p,
+                        "CONFIGURATION",
+                        16.0,
+                        top + 44.0 - app.sidebar_scroll,
+                        11.0,
+                        t.text_muted,
+                    );
+                    for (rect, _index, name, is_default, selected) in &config_rows {
+                        let rect = *rect;
+                        suite::list_row(
+                            p,
+                            rect,
+                            &suite::palette(t.kind),
+                            rect.contains(app.hover),
+                            *selected,
+                        );
+                        // Radio: ring, filled centre when in
+                        // effect.
+                        let centre = Point::new(rect.x() + 21.0, rect.center().y);
+                        p.circle(centre, 9.0, t.control);
+                        p.border(
+                            Rect::new(centre.x - 9.0, centre.y - 9.0, 18.0, 18.0),
+                            9.0,
+                            1.5,
+                            if *selected { CRAB } else { t.text_faint },
+                        );
+                        if *selected {
+                            p.circle(centre, 5.0, CRAB);
+                        }
+                        let label = if *is_default {
+                            format!("{name} (default)")
+                        } else {
+                            name.clone()
+                        };
+                        let label = text.fit(&label, 13.0, rect.width() - 52.0);
+                        text.draw(
+                            p,
+                            &label,
+                            rect.x() + 40.0,
+                            rect.y() + 19.0,
+                            13.0,
+                            if *selected { t.text } else { t.text_muted },
+                        );
+                    }
+                }
+                let context_rows = layer_context_rows(app);
+                if !context_rows.is_empty() {
+                    text.draw(
+                        p,
+                        "AUTOMATIC (DOCUMENT-MANAGED)",
+                        16.0,
+                        top + 44.0 + layer_config_block_h(app) - app.sidebar_scroll,
+                        11.0,
+                        t.text_muted,
+                    );
+                    for row in &context_rows {
+                        suite::list_row(
+                            p,
+                            row.rect,
+                            &suite::palette(t.kind),
+                            row.rect.contains(app.hover),
+                            row.editing,
+                        );
+                        if row.editing {
+                            p.border(row.rect, 6.0, 2.0, CRAB);
+                        }
+                        text.draw(
+                            p,
+                            &row.label,
+                            row.rect.x() + 12.0,
+                            row.rect.y() + 19.0,
+                            13.0,
+                            t.text,
+                        );
+                        let value = text.fit(&row.value, 13.0, row.rect.width() - 110.0);
+                        let vw = text.width(&value, 13.0);
+                        text.draw(
+                            p,
+                            &value,
+                            row.rect.right() - 28.0 - vw,
+                            row.rect.y() + 19.0,
+                            13.0,
+                            if row.editing { t.text } else { t.text_muted },
+                        );
+                        if !row.editing {
+                            text.draw(
+                                p,
+                                ">",
+                                row.rect.right() - 20.0,
+                                row.rect.y() + 19.0,
+                                13.0,
+                                t.text_faint,
+                            );
+                        }
+                    }
+                }
                 for row in layer_rows(app) {
                     if row.depth > 0 {
                         // Faint tree guide at the parent
@@ -2652,20 +3407,36 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         );
                     }
                     if row.index.is_none() {
-                        // /Order heading: a small-caps label
-                        // with a rule, indented by depth. Not
-                        // a control -- no checkbox, no focus.
-                        let label =
-                            text.fit(&row.name.to_uppercase(), 11.0, row.rect.width() - 24.0);
+                        // /Order heading: collapse triangle +
+                        // small-caps label with a rule,
+                        // indented by depth; collapsed shows
+                        // the hidden layer count.
+                        if app.layer_heading_focus.as_deref() == row.heading_key.as_deref() {
+                            p.border(row.rect, 6.0, 2.0, CRAB);
+                        }
                         text.draw(
                             p,
-                            &label,
-                            row.rect.x() + 12.0,
+                            if row.collapsed { ">" } else { "v" },
+                            row.rect.x() + 2.0,
                             row.rect.y() + 16.0,
                             11.0,
                             t.text_muted,
                         );
-                        let rule_x = row.rect.x() + 20.0 + text.width(&label, 11.0);
+                        let heading = if row.collapsed {
+                            format!("{} ({})", row.name.to_uppercase(), row.child_count)
+                        } else {
+                            row.name.to_uppercase()
+                        };
+                        let label = text.fit(&heading, 11.0, row.rect.width() - 36.0);
+                        text.draw(
+                            p,
+                            &label,
+                            row.rect.x() + 16.0,
+                            row.rect.y() + 16.0,
+                            11.0,
+                            t.text_muted,
+                        );
+                        let rule_x = row.rect.x() + 24.0 + text.width(&label, 11.0);
                         if rule_x < row.rect.right() - 8.0 {
                             p.line(
                                 Point::new(rule_x, row.rect.y() + 12.0),
@@ -3171,7 +3942,15 @@ fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     y += 52.0;
     let summary = app.print.summary(app.doc.page_count());
     text.draw(p, &summary, x, y, 13.0, t.text);
-    let note = "P1 prepares print setup; OS spooler output lands in a later platform slice.";
+    let note = if app
+        .doc
+        .optional_content()
+        .event_changes_states(crabby_pdf::LayerEvent::Print)
+    {
+        "Layers: Print /AS states apply when printing (screen toggles do not carry over). OS spooler output lands in a later platform slice."
+    } else {
+        "P1 prepares print setup; OS spooler output lands in a later platform slice."
+    };
     wrap_text(
         text,
         p,
@@ -3587,6 +4366,7 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
         Action::Print => app.dialog = Dialog::Print,
         Action::ThemeCycle => app.cycle_theme(),
     }
+    app.sync_layer_zoom(w, h);
 }
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
@@ -3838,8 +4618,49 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
             // keyboard/AT see, never a parallel geometry.
             for (rect, id, _meta) in layer_semantics(app) {
                 if rect.contains(pt) {
-                    if id == "layer-reset" {
+                    if id == "layer-context-zoom" {
+                        if app.commit_layer_context_edit() {
+                            app.cycle_layer_zoom();
+                        }
+                    } else if id == "layer-context-language" {
+                        // Click opens free-text entry; clicking
+                        // the row again applies the draft.
+                        if app
+                            .layer_context_edit
+                            .as_ref()
+                            .is_some_and(|e| e.kind == LayerContextKind::Language)
+                        {
+                            app.commit_layer_context_edit();
+                        } else if app.commit_layer_context_edit() {
+                            app.begin_layer_context_edit(LayerContextKind::Language);
+                        }
+                    } else if id == "layer-context-user" {
+                        if app
+                            .layer_context_edit
+                            .as_ref()
+                            .is_some_and(|e| e.kind == LayerContextKind::User)
+                        {
+                            app.commit_layer_context_edit();
+                        } else if app.commit_layer_context_edit() {
+                            app.begin_layer_context_edit(LayerContextKind::User);
+                        }
+                    } else if id == "layer-reset" {
                         app.reset_layers();
+                    } else if let Some(position) = id
+                        .strip_prefix("layer-heading-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        if let Some(row) = layer_rows(app).get(position) {
+                            if let Some(key) = row.heading_key.clone() {
+                                let label = row.name.clone();
+                                app.toggle_layer_heading(&key, &label);
+                            }
+                        }
+                    } else if let Some(index) = id
+                        .strip_prefix("layer-config-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        app.select_layer_configuration(index);
                     } else if let Some(index) = id
                         .strip_prefix("layer-")
                         .and_then(|n| n.parse::<usize>().ok())
@@ -4081,6 +4902,14 @@ fn main() {
     let (file, theme) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme, Document::sample());
+    // Language /AS context defaults to the OS locale until
+    // the reader enters one by hand. The QA override feeds a
+    // POSIX value through the same conversion detection uses.
+    let os_locale = match std::env::var("CRABBY_PDF_OS_LOCALE") {
+        Ok(value) => crabby_pdf::parse_posix_locale(&value),
+        Err(_) => crabby_pdf::detect_os_locale(),
+    };
+    app.apply_os_layer_language(os_locale);
     let mut sample_attempted = false;
     if file.is_none() {
         let sample = match std::env::var("CRABBY_PDF_SAMPLE").as_deref() {
@@ -4095,6 +4924,10 @@ fn main() {
             Ok("layers") => Some((
                 "layers-sample.pdf",
                 crabby_pdf::sample::layered_sample_pdf(),
+            )),
+            Ok("context") => Some((
+                "context-sample.pdf",
+                crabby_pdf::sample::context_sample_pdf(),
             )),
             _ => None,
         };
@@ -4157,6 +4990,126 @@ fn main() {
             .position(|g| g.name == "Draft watermark")
         {
             app.toggle_layer(index);
+        }
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYERS_CONFIG") {
+        // Screenshot QA: select a layer configuration by
+        // index or name through the real selector path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "layers-sample.pdf".into(),
+                crabby_pdf::sample::layered_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        let configs = app.doc.optional_content().configurations();
+        let index = want
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < configs.len())
+            .or_else(|| {
+                configs.iter().position(|c| {
+                    c.display_name.eq_ignore_ascii_case(want.trim())
+                        || c.name.eq_ignore_ascii_case(want.trim())
+                })
+            });
+        if let Some(index) = index {
+            app.select_layer_configuration(index);
+        }
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYERS_COLLAPSE") {
+        // Screenshot QA: collapse an /Order heading by label
+        // through the real toggle path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "layers-sample.pdf".into(),
+                crabby_pdf::sample::layered_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        if let Some(row) = layer_rows(&app)
+            .into_iter()
+            .find(|r| r.heading_key.is_some() && r.name.eq_ignore_ascii_case(want.trim()))
+        {
+            if let Some(key) = row.heading_key.clone() {
+                let label = row.name.clone();
+                app.toggle_layer_heading(&key, &label);
+            }
+        }
+    }
+    if let Ok(zoom) = std::env::var("CRABBY_PDF_LAYER_ZOOM") {
+        // Screenshot QA: set the Zoom /AS context through
+        // the real panel preset path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        if let Ok(zoom) = zoom.parse::<f64>() {
+            app.set_layer_zoom_preset(zoom);
+        }
+    }
+    if let Ok(lang) = std::env::var("CRABBY_PDF_LAYER_LANG") {
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        app.set_layer_language(Some(lang.trim()));
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYER_USER") {
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        let (user_type, name) = match want.split_once(':') {
+            Some((kind, name)) => (
+                match kind.trim() {
+                    "Title" => crabby_pdf::LayerUserType::Title,
+                    "Org" => crabby_pdf::LayerUserType::Organization,
+                    _ => crabby_pdf::LayerUserType::Individual,
+                },
+                name.trim().to_string(),
+            ),
+            None => (
+                crabby_pdf::LayerUserType::Individual,
+                want.trim().to_string(),
+            ),
+        };
+        app.set_layer_user(Some(crabby_pdf::LayerUser { user_type, name }));
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYER_EDIT") {
+        // Screenshot QA: open the free-text locale/identity
+        // editor through the real begin-edit path, optionally
+        // with a draft (`language:fr-CA`, `user:Title:Manager`).
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        let (kind, draft) = match want.split_once(':') {
+            Some((kind, draft)) => (kind.trim().to_ascii_lowercase(), Some(draft.to_string())),
+            None => (want.trim().to_ascii_lowercase(), None),
+        };
+        let kind = match kind.as_str() {
+            "language" | "lang" => Some(LayerContextKind::Language),
+            "user" | "identity" => Some(LayerContextKind::User),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            match draft {
+                Some(draft) => app.begin_layer_context_edit_with(kind, draft),
+                None => app.begin_layer_context_edit(kind),
+            }
         }
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
@@ -4330,6 +5283,8 @@ fn main() {
                             prompt.push_str(&s);
                         }
                     }
+                } else if app.layer_context_edit.is_some() {
+                    app.push_layer_context_text(&s);
                 } else {
                     match &app.dialog {
                         Dialog::Note(_) if field_focused("note-field") => {
@@ -4491,6 +5446,27 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
         }
         return;
     }
+    // Free-text layer-context editor owns the keyboard:
+    // Enter applies (invalid drafts stay open with the
+    // reason in the status line), Esc cancels, Tab cycles
+    // the document's own choices into the draft.
+    if app.layer_context_edit.is_some() {
+        match key {
+            Key::Escape => app.cancel_layer_context_edit(),
+            Key::Enter => {
+                app.commit_layer_context_edit();
+            }
+            Key::Backspace => {
+                if let Some(edit) = &mut app.layer_context_edit {
+                    edit.draft.pop();
+                }
+            }
+            Key::Tab => app.cycle_layer_context_suggestion(shift),
+            _ => {}
+        }
+        return;
+    }
+    // Dialog text editing first.
     // Dialogs are modal in the registry: Tab/arrows traverse
     // only dialog controls, Enter/Space activates the focused
     // one, Esc closes, text editing stays focus-aware.
@@ -4641,7 +5617,10 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
             Key::Char(c) if c.eq_ignore_ascii_case(&'y') => app.redo_annotations(),
             Key::Char('+') | Key::Char('=') => handle_action(app, Action::ZoomIn, w, h),
             Key::Char('-') => handle_action(app, Action::ZoomOut, w, h),
-            Key::Char('0') => app.view.zoom = ZoomMode::ActualSize,
+            Key::Char('0') => {
+                app.view.zoom = ZoomMode::ActualSize;
+                app.sync_layer_zoom(w, h);
+            }
             _ => {}
         }
         return;
@@ -4718,27 +5697,76 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
     }
 
     if app.tab == SidebarTab::Layers && !app.search_open {
-        // Traversal follows the /Order display tree
-        // (headings skipped), not registration order.
-        let order = app.doc.optional_content().display_group_order();
-        let position = order.iter().position(|index| *index == app.layer_focus);
-        match key {
-            Key::Down if !order.is_empty() => {
-                let next = position.map_or(0, |pos| (pos + 1).min(order.len() - 1));
-                app.layer_focus = order[next];
-                return;
+        // Traversal follows the visible /Order rows
+        // (headings included, collapsed descendants hidden).
+        let rows = layer_rows(app);
+        if !rows.is_empty() {
+            let position = rows.iter().position(|row| match &row.heading_key {
+                Some(key) => app.layer_heading_focus.as_deref() == Some(key.as_str()),
+                None => app.layer_heading_focus.is_none() && row.index == Some(app.layer_focus),
+            });
+            let focus_row = |app: &mut App, row: &LayerRow| match (&row.heading_key, row.index) {
+                (Some(key), _) => app.layer_heading_focus = Some(key.clone()),
+                (None, Some(index)) => {
+                    app.layer_heading_focus = None;
+                    app.layer_focus = index;
+                }
+                _ => {}
+            };
+            match key {
+                Key::Down => {
+                    let next = position.map_or(0, |pos| (pos + 1).min(rows.len() - 1));
+                    focus_row(app, &rows[next]);
+                    return;
+                }
+                Key::Up => {
+                    let prev = position.map_or(0, |pos| pos.saturating_sub(1));
+                    focus_row(app, &rows[prev]);
+                    return;
+                }
+                Key::Space | Key::Enter => {
+                    if let Some(row) = position.map(|pos| &rows[pos]) {
+                        match (&row.heading_key, row.index) {
+                            (Some(key), _) => {
+                                let (key, label) = (key.clone(), row.name.clone());
+                                app.toggle_layer_heading(&key, &label);
+                            }
+                            (None, Some(index)) => app.toggle_layer(index),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                Key::Left | Key::Right => {
+                    // On a heading: Left collapses, Right
+                    // expands. On a layer: cycle
+                    // configurations (wrapping); without
+                    // alternates Left/Right keep paging.
+                    if let Some(row) = position.map(|pos| &rows[pos]) {
+                        if let Some(hkey) = &row.heading_key {
+                            let collapsed = app.collapsed_layer_headings.contains(hkey);
+                            if (key == Key::Left && !collapsed) || (key == Key::Right && collapsed)
+                            {
+                                let (hkey, label) = (hkey.clone(), row.name.clone());
+                                app.toggle_layer_heading(&hkey, &label);
+                            }
+                            return;
+                        }
+                    }
+                    if app.doc.optional_content().configurations().len() > 1 {
+                        let count = app.doc.optional_content().configurations().len();
+                        let selected = app.doc.optional_content().selected_configuration();
+                        let next = if key == Key::Right {
+                            (selected + 1) % count
+                        } else {
+                            (selected + count - 1) % count
+                        };
+                        app.select_layer_configuration(next);
+                        return;
+                    }
+                }
+                _ => {}
             }
-            Key::Up if !order.is_empty() => {
-                let prev = position.map_or(0, |pos| pos.saturating_sub(1));
-                app.layer_focus = order[prev];
-                return;
-            }
-            Key::Space | Key::Enter if !order.is_empty() => {
-                let index = position.map_or(order[0], |pos| order[pos]);
-                app.toggle_layer(index);
-                return;
-            }
-            _ => {}
         }
     }
 
@@ -5044,6 +6072,180 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn layers_context_zoom_row_cycles_and_syncs_view_zoom() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        let rows = layer_context_rows(&app);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].label, "Zoom");
+        assert_eq!(rows[0].value, "100%");
+        assert_eq!(rows[1].label, "Language");
+        assert_eq!(rows[1].value, "Default");
+        assert_eq!(rows[2].label, "User");
+        assert_eq!(rows[2].value, "None");
+        assert!(!app.doc.page_text(0).contains("Zoom detail"));
+        let sem = layer_semantics(&app);
+        assert!(sem.iter().any(|(_, id, meta)| {
+            id == "layer-context-zoom" && meta.label.contains("currently 100%")
+        }));
+        // Clicking the row cycles presets: 100 -> 125 -> 150,
+        // where the detail layer appears.
+        let rect = rows[0].rect;
+        sidebar_click(&mut app, rect.center(), 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().zoom, 1.25);
+        assert!(!app.doc.page_text(0).contains("Zoom detail"));
+        sidebar_click(&mut app, rect.center(), 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().zoom, 1.5);
+        assert!(app.doc.page_text(0).contains("Zoom detail"));
+        assert_eq!(app.view.zoom, ZoomMode::Custom(1.5));
+        // Toolbar zoom-out syncs the context back below the
+        // range and the layer hides again.
+        handle_action(&mut app, Action::ZoomOut, 1280.0, 800.0);
+        assert!(app.doc.optional_content().usage_context().zoom < 1.5);
+        assert!(!app.doc.page_text(0).contains("Zoom detail"));
+        // Language row opens free-text entry: Tab cycles the
+        // document's own choices (empty -> fr), Enter applies.
+        let lang_rect = layer_context_rows(&app)[1].rect;
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        assert!(layer_context_rows(&app)[1].editing);
+        assert_eq!(layer_context_rows(&app)[1].value, "|");
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_context_rows(&app)[1].value, "fr|");
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .language
+                .as_deref(),
+            Some("fr")
+        );
+        assert!(app.doc.page_text(0).contains("French layer"));
+        // Free text the document does not name: fr-CA is
+        // normalised and still matches the fr group by
+        // primary subtag; de matches nothing and hides it.
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        assert_eq!(layer_context_rows(&app)[1].value, "fr|");
+        app.layer_context_edit.as_mut().unwrap().draft.clear();
+        app.push_layer_context_text("fr_ca");
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .language
+                .as_deref(),
+            Some("fr-CA")
+        );
+        assert!(app.doc.page_text(0).contains("French layer"));
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "de".into();
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(!app.doc.page_text(0).contains("French layer"));
+        // An invalid tag stays in the editor, context
+        // untouched; Esc cancels back to the live value.
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "not a locale".into();
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(app.layer_context_edit.is_some(), "invalid draft stays open");
+        assert!(app.status.contains("not applied"), "{}", app.status);
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .language
+                .as_deref(),
+            Some("de")
+        );
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
+        assert!(app.layer_context_edit.is_none());
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        // Empty draft clears to the document default.
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft.clear();
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().language, None);
+
+        // User row: Tab suggestions are the named identities;
+        // free text can enter an unnamed identity (matches
+        // nothing) or the same name under the wrong /Type.
+        let user_rect = layer_context_rows(&app)[2].rect;
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_context_rows(&app)[2].value, "Ind:Ada Lovelace|");
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(app.doc.page_text(0).contains("Reviewer layer"));
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .user
+                .map(|u| u.display()),
+            Some("Ada Lovelace (Ind)".into())
+        );
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "Title:Grace Hopper".into();
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(
+            !app.doc.page_text(0).contains("Reviewer layer"),
+            "right name, wrong type hides"
+        );
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "Grace Hopper".into();
+        // Clicking the row again applies the draft.
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        assert!(app.layer_context_edit.is_none());
+        assert!(app.doc.page_text(0).contains("Reviewer layer"));
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "Robot:R2".into();
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(app.layer_context_edit.is_some());
+        assert!(app.status.contains("Ind, Title or Org"), "{}", app.status);
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
+        assert!(app.doc.page_text(0).contains("Reviewer layer"));
+    }
+
+    #[test]
+    fn os_locale_defaults_language_context_until_hand_entry() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        assert!(!app.doc.page_text(0).contains("French layer"));
+        // Detected OS locale applies and is labelled as such.
+        app.apply_os_layer_language(crabby_pdf::parse_posix_locale("fr_CA.UTF-8"));
+        assert_eq!(layer_context_rows(&app)[1].value, "fr-CA (OS)");
+        assert!(app.doc.page_text(0).contains("French layer"));
+        assert!(app.status.contains("OS locale"), "{}", app.status);
+        let sem = layer_semantics(&app);
+        assert!(sem.iter().any(|(_, id, meta)| {
+            id == "layer-context-language" && meta.label.contains("operating system locale")
+        }));
+        // Reopening a document reapplies the OS locale.
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        app.open_document(doc);
+        assert_eq!(layer_context_rows(&app)[1].value, "fr-CA (OS)");
+        assert!(app.doc.page_text(0).contains("French layer"));
+        // Hand entry wins over detection, carries across
+        // documents, and a later detection does not override.
+        app.set_layer_language(Some("de"));
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        assert!(!app.doc.page_text(0).contains("French layer"));
+        app.apply_os_layer_language(Some("fr".into()));
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        app.open_document(doc);
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        // Explicitly clearing to document default also wins:
+        // the OS locale does not come back on reopen.
+        app.set_layer_language(None);
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        app.open_document(doc);
+        assert_eq!(layer_context_rows(&app)[1].value, "Default");
+        assert!(!app.doc.page_text(0).contains("French layer"));
+    }
+
+    #[test]
     fn layers_tab_toggles_click_keyboard_and_semantics() {
         let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
         let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
@@ -5080,13 +6282,26 @@ mod gui_wiring_tests {
 
         // Semantics: CheckBox role, checked/disabled honest.
         let sem = layer_semantics(&app);
-        assert_eq!(sem.len(), 7, "5 toggles + 2 headings, no reset yet");
+        assert_eq!(
+            sem.len(),
+            11,
+            "4 configuration radios + 5 toggles + 2 headings, no reset yet"
+        );
+        let config = sem
+            .iter()
+            .find(|(_, id, _)| id == "layer-config-0")
+            .unwrap();
+        assert_eq!(config.2.role, Role::RadioButton);
+        assert!(config.2.checked);
+        assert_eq!(config.2.group.as_deref(), Some("Layer configurations"));
+        assert_eq!(config.2.label, "Layer configuration Working view (default)");
         let heading = sem
             .iter()
             .find(|(_, id, _)| id.starts_with("layer-heading-"))
             .unwrap();
-        assert_eq!(heading.2.role, Role::Group);
-        assert_eq!(heading.2.label, "Layer group Artwork");
+        assert_eq!(heading.2.role, Role::ToggleButton);
+        assert!(heading.2.checked, "expanded");
+        assert_eq!(heading.2.label, "Layer group Artwork, expanded, 3 layers");
         let draft = sem.iter().find(|(_, id, _)| id == "layer-2").unwrap();
         assert_eq!(draft.2.role, Role::CheckBox);
         assert!(!draft.2.checked && !draft.2.disabled);
@@ -5100,7 +6315,8 @@ mod gui_wiring_tests {
         let marks = sem.iter().find(|(_, id, _)| id == "layer-4").unwrap();
         assert!(marks.2.checked && marks.2.disabled, "intent-exempt");
 
-        // Clicking a heading toggles nothing.
+        // Clicking a heading collapses it: descendants
+        // leave the panel, visibility is untouched.
         let rows = layer_rows(&app);
         click(
             &mut app,
@@ -5110,6 +6326,23 @@ mod gui_wiring_tests {
             800.0,
         );
         assert!(!app.doc.optional_content().has_overrides());
+        let rows = layer_rows(&app);
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Artwork", "Locked frame", "Print marks"],
+            "collapsed Artwork hides Base/Review/Annotations/Draft"
+        );
+        assert!(rows[0].collapsed && rows[0].child_count == 3);
+        assert!(app.status.contains("collapsed"), "{}", app.status);
+        // Click again expands back to the full tree.
+        click(
+            &mut app,
+            rows[0].rect.center().x,
+            rows[0].rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert_eq!(layer_rows(&app).len(), 7);
 
         // Click the draft row: layer shows, text follows,
         // reset entry appears in the registry.
@@ -5142,8 +6375,8 @@ mod gui_wiring_tests {
         assert!(app.status.contains("locked"), "{}", app.status);
         assert!(app.doc.page_text(0).contains("Locked frame"));
 
-        // Keyboard: Up to Annotations, Space hides it; Down
-        // back to Draft, Enter hides the draft again.
+        // Keyboard: Up to Draft, Up to Annotations, Space
+        // hides it; Down back to Draft, Enter hides it.
         handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
         assert_eq!(app.layer_focus, 2, "focus was on locked row 3");
         handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
@@ -5160,13 +6393,93 @@ mod gui_wiring_tests {
         click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
         assert!(app.doc.page_text(0).contains("Annotation layer"));
         assert!(!app.doc.optional_content().has_overrides());
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
         assert!(layer_reset_rect(&app).is_none());
+
+        // Keyboard heading collapse: Up from Base reaches
+        // the Artwork heading; Left collapses, Right
+        // expands, Space toggles.
+        app.layer_focus = 0;
+        app.layer_heading_focus = None;
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        assert!(app.layer_heading_focus.is_some(), "heading focused");
+        handle_key(&mut app, Key::Left, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 3, "collapsed via Left");
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 7, "expanded via Right");
+        handle_key(&mut app, Key::Space, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 3, "collapsed via Space");
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 7, "expanded via Enter");
 
         // Ctrl+L lands on Layers. (Tab is a11y traversal on
         // current main, not tab cycling.)
         app.tab = SidebarTab::Outline;
         handle_key(&mut app, Key::Char('l'), true, false, false, 1280.0, 800.0);
         assert!(app.tab == SidebarTab::Layers);
+    }
+
+    #[test]
+    fn layers_tab_configuration_selector_click_keyboard_and_semantics() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        let config_rows = layer_config_rows(&app);
+        assert_eq!(config_rows.len(), 4);
+        assert!(config_rows[0].4 && !config_rows[1].4, "default selected");
+        // Selector sits above the layer rows without overlap.
+        let rows = layer_rows(&app);
+        assert!(config_rows[3].0.bottom() <= rows[0].rect.y());
+
+        // Click "Print proof": annotations hide, status and
+        // semantics follow, reset is offered.
+        let rect = config_rows[1].0;
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 1);
+        assert!(!app.doc.page_text(0).contains("Annotation layer"));
+        assert!(app.status.contains("Print proof"), "{}", app.status);
+        let sem = layer_semantics(&app);
+        let proof = sem
+            .iter()
+            .find(|(_, id, _)| id == "layer-config-1")
+            .unwrap();
+        assert_eq!(proof.2.role, Role::RadioButton);
+        assert!(proof.2.checked);
+        assert_eq!(
+            proof.2.label,
+            "Layer configuration Print proof \u{2014} Crabby suite"
+        );
+        // /Order follows the configuration: Proof heading,
+        // Print marks first.
+        let rows = layer_rows(&app);
+        assert_eq!(rows[0].name, "Proof");
+        assert_eq!(rows[1].name, "Print marks");
+        assert!(
+            layer_reset_rect(&app).is_some(),
+            "reset offered under alternate"
+        );
+
+        // Right cycles to Review only (draft shows), Right
+        // to the duplicate Print proof, Right wraps to the
+        // default, Left wraps back to the duplicate.
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 2);
+        assert!(app.doc.page_text(0).contains("Draft layer secret"));
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 3);
+        assert!(app.status.contains("Acme CAD"), "{}", app.status);
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
+        assert!(app.doc.page_text(0).contains("Annotation layer"));
+        assert_eq!(app.view.page, 0, "Left/Right switch configs, never page");
+        handle_key(&mut app, Key::Left, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 3);
+
+        // Reset button returns to the default configuration.
+        let rect = layer_reset_rect(&app).expect("reset offered");
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
+        assert!(layer_reset_rect(&app).is_none());
     }
 
     #[test]
