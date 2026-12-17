@@ -47,12 +47,22 @@ Rejected alternatives:
   namespace. Relative/absolute/data: specifiers only.
 - **Regex**: own backtracking engine (`src/regex.rs`): literals
   (division-vs-regex by previous token), `RegExp` constructor,
-  classes, quantifiers (greedy/lazy/`{n,m}`), groups,
-  alternation, backreferences, `\d\w\s\b`, anchors, flags
-  `i m s g y` with `lastIndex` semantics, `test`/`exec`, and
-  string `match`/`matchAll`/`search`/`replace`/`replaceAll`/
-  `split` with `$`-expansion and function replacers. A step
-  budget bounds catastrophic backtracking (ReDoS guard).
+  classes, quantifiers (greedy/lazy/`{n,m}`), capturing/
+  non-capturing/named groups (`(?<name>...)`, `match.groups`,
+  `$<name>` and `$n` replacement, groups argument to function
+  replacers), alternation, backreferences (`\1`..`\9`,
+  `\k<name>`, Annex B literal-`\k` reading when the pattern has
+  no named groups), lookbehind (`(?<=...)`/`(?<!...)`,
+  variable length, atomic, body evaluated backwards as in JS),
+  `\d\w\s\b`, anchors, flags `i m s g y` with `lastIndex`
+  semantics, `test`/`exec`, and string
+  `match`/`matchAll`/`search`/`replace`/`replaceAll`/`split`
+  with `$`-expansion and function replacers. Duplicate/invalid
+  group names and unknown `\k<name>` are SyntaxErrors; group
+  names approximate Unicode IdentifierName (see `src/regex.rs`
+  module docs for the exact subset). A step budget bounds
+  catastrophic backtracking, including inside lookbehind
+  (ReDoS guard).
 - **Async**: `async` functions/arrows/methods always return a
   promise (throws become rejections); `await` unwraps settled
   promises and pumps the microtask/timer drain until a pending
@@ -102,8 +112,8 @@ Rejected alternatives:
 ## Honest limits (labeled in UI/banner)
 
 - Not spec-complete: no generators, proxies, symbols, BigInt,
-  private `#fields`, static blocks, lookahead/
-  lookbehind/named regex groups, unicode property escapes,
+  private `#fields`, static blocks, regex lookahead,
+  unicode property escapes,
   import maps (bare specifiers are a labeled error), live module
   bindings (imports are value snapshots), or JIT.
 - `await` on a promise that never settles during the drain is a

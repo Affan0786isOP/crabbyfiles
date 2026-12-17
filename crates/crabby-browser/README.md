@@ -88,7 +88,8 @@ Real today:
   `fetch()`. Second slice: **classes** (extends/super/statics/
   fields/accessors), **ES modules** (`type=module`, import/
   export, dynamic `import()`, top-level await), a real **regex**
-  engine (`src/regex.rs`; literals, `RegExp`, string
+  engine (`src/regex.rs`; literals, `RegExp`, named groups
+  with `match.groups`/`$<name>`/`\k<name>`, lookbehind, string
   match/replace/split/search, ReDoS step cap), and
   **async/await** over the synchronous drain. Bounded by
   step/depth/size caps. Architecture and limits:

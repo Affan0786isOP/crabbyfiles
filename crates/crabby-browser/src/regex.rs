@@ -4,14 +4,33 @@
 //! Supported subset (labeled in `JS_ARCHITECTURE.md`): literals,
 //! `.`, character classes (`[a-z]`, `[^...]`, escapes inside),
 //! `\d \D \w \W \s \S`, `\b \B`, anchors `^ $`, greedy and lazy
-//! quantifiers (`* + ? {n} {n,} {n,m}`), capturing and
-//! non-capturing groups, alternation `|`, backreferences `\1`..`\9`,
-//! and flags `i` (case-insensitive), `m` (multiline anchors),
-//! `s` (dot matches newline). Flags `g`/`y` are state on the JS
-//! `RegExp` object (`lastIndex`), handled by the caller in `js.rs`.
-//! Lookahead/lookbehind, named groups, unicode property escapes
-//! (`\p{...}`) and the `u`/`v` flags are rejected with a
-//! SyntaxError-shaped message instead of being silently mis-matched.
+//! quantifiers (`* + ? {n} {n,} {n,m}`), capturing, non-capturing
+//! and named groups (`(?<name>...)`), alternation `|`,
+//! backreferences `\1`..`\9` and `\k<name>`, lookbehind
+//! (`(?<=...)` / `(?<!...)`, variable length, evaluated backwards
+//! like JS so greedy/lazy and capture order inside match the
+//! spec's direction reversal), and flags `i` (case-insensitive),
+//! `m` (multiline anchors), `s` (dot matches newline). Flags
+//! `g`/`y` are state on the JS `RegExp` object (`lastIndex`),
+//! handled by the caller in `js.rs`, which also builds the
+//! `match.groups` object and expands `$<name>` replacements.
+//! Lookahead, unicode property escapes (`\p{...}`) and the
+//! `u`/`v` flags are rejected with a SyntaxError-shaped message
+//! instead of being silently mis-matched.
+//!
+//! Group names are JS `IdentifierName`s (reserved words allowed,
+//! `\uXXXX` / `\u{...}` escapes decoded, duplicate names --
+//! including in disjoint alternatives, unlike ES2025 -- and
+//! unknown `\k<name>` references are SyntaxErrors). The
+//! identifier check approximates Unicode `ID_Start`/`ID_Continue`
+//! with Rust's `char::is_alphabetic` plus `$`/`_` for the start
+//! and, for continuation, decimal-digit blocks, common combining
+//! mark (Mn/Mc) blocks, connector punctuation, and ZWNJ/ZWJ;
+//! exotic ID_Continue code points outside those blocks are
+//! rejected. As in JS Annex B, `\k` is only a named reference
+//! when the pattern contains a named group; otherwise it is the
+//! literal letter `k` (and `\k` inside a class is an error when
+//! the pattern has named groups).
 //!
 //! Matching is over Unicode scalar values (`char`s); reported
 //! indices are char indices, which equal JS UTF-16 indices for
@@ -38,6 +57,11 @@ pub struct Match {
     /// Capture groups 1..=n as (start, end) char ranges, `None`
     /// when the group did not participate.
     pub groups: Vec<Option<(usize, usize)>>,
+    /// Named capture groups in definition order as
+    /// (name, range); empty when the pattern has no named groups
+    /// (JS then reports `match.groups === undefined`). A named
+    /// group that did not participate has range `None`.
+    pub named_groups: Vec<(String, Option<(usize, usize)>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +146,15 @@ enum Node {
         greedy: bool,
     },
     Backref(usize),
+    /// `\k<name>` before resolution to a group index (forward
+    /// references are legal, so this is resolved after parsing).
+    NamedBackref(String),
+    /// Zero-width lookbehind; `positive` distinguishes
+    /// `(?<=...)` from `(?<!...)`.
+    Lookbehind {
+        positive: bool,
+        inner: Box<Node>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,12 +186,21 @@ pub struct Regex {
     pub flags: Flags,
     root: Node,
     group_count: usize,
+    /// Named groups as (name, 1-based group index), definition
+    /// order.
+    group_names: Vec<(String, usize)>,
 }
 
 struct PatternParser {
     chars: Vec<char>,
     pos: usize,
     groups: usize,
+    group_names: Vec<(String, usize)>,
+    /// Whether the pattern contains any named group (pre-scanned,
+    /// because it decides whether `\k` is a named reference or a
+    /// literal `k`, including before the named group appears).
+    has_named_groups: bool,
+    in_class: bool,
 }
 
 impl PatternParser {
@@ -237,7 +279,7 @@ impl PatternParser {
         };
         if matches!(
             atom,
-            Node::StartText | Node::EndText | Node::WordBoundary(_)
+            Node::StartText | Node::EndText | Node::WordBoundary(_) | Node::Lookbehind { .. }
         ) {
             return Err("quantifier on a zero-width assertion".into());
         }
@@ -304,18 +346,39 @@ impl PatternParser {
             '^' => Node::StartText,
             '$' => Node::EndText,
             '(' => {
-                let capture = if self.eat('?') {
+                enum GroupKind {
+                    Capture(usize),
+                    NonCapture,
+                    Lookbehind(bool),
+                }
+                let kind = if self.eat('?') {
                     match self.next() {
-                        Some(':') => None,
+                        Some(':') => GroupKind::NonCapture,
                         Some('=') | Some('!') => {
                             return Err("lookahead is not in the Crabby JS regex subset".into())
                         }
-                        Some('<') => {
-                            return Err(
-                                "lookbehind/named groups are not in the Crabby JS regex subset"
-                                    .into(),
-                            )
-                        }
+                        Some('<') => match self.peek() {
+                            Some('=') => {
+                                self.pos += 1;
+                                GroupKind::Lookbehind(true)
+                            }
+                            Some('!') => {
+                                self.pos += 1;
+                                GroupKind::Lookbehind(false)
+                            }
+                            _ => {
+                                let name = self.parse_group_name()?;
+                                if self.group_names.iter().any(|(n, _)| *n == name) {
+                                    return Err(format!("duplicate capture group name '{name}'"));
+                                }
+                                self.groups += 1;
+                                if self.groups > MAX_GROUPS {
+                                    return Err("too many capture groups in pattern".into());
+                                }
+                                self.group_names.push((name, self.groups));
+                                GroupKind::Capture(self.groups)
+                            }
+                        },
                         other => {
                             return Err(format!(
                                 "unsupported group syntax (?{}",
@@ -328,15 +391,19 @@ impl PatternParser {
                     if self.groups > MAX_GROUPS {
                         return Err("too many capture groups in pattern".into());
                     }
-                    Some(self.groups)
+                    GroupKind::Capture(self.groups)
                 };
                 let inner = self.parse_alt()?;
                 if !self.eat(')') {
                     return Err("unterminated group in pattern".into());
                 }
-                match capture {
-                    Some(index) => Node::Group(index, Box::new(inner)),
-                    None => inner,
+                match kind {
+                    GroupKind::Capture(index) => Node::Group(index, Box::new(inner)),
+                    GroupKind::NonCapture => inner,
+                    GroupKind::Lookbehind(positive) => Node::Lookbehind {
+                        positive,
+                        inner: Box::new(inner),
+                    },
                 }
             }
             '[' => self.parse_class()?,
@@ -346,6 +413,89 @@ impl PatternParser {
             }
             other => Node::Char(other),
         })
+    }
+
+    /// Parse a group name up to and including the closing `>`
+    /// (the opening `<` is already consumed), decoding
+    /// `\uXXXX` / `\u{...}` escapes, and validate it as a JS
+    /// IdentifierName (see module docs for the approximated
+    /// Unicode identifier subset).
+    fn parse_group_name(&mut self) -> Result<String, String> {
+        let mut name = String::new();
+        loop {
+            let ch = self
+                .next()
+                .ok_or("unterminated capture group name in pattern")?;
+            match ch {
+                '>' => break,
+                '\\' => {
+                    if !self.eat('u') {
+                        return Err("invalid escape in capture group name".into());
+                    }
+                    let decoded = if self.eat('{') {
+                        let mut value: u32 = 0;
+                        let mut digits = 0;
+                        while let Some(c) = self.peek() {
+                            if c == '}' {
+                                break;
+                            }
+                            let digit =
+                                c.to_digit(16).ok_or("bad \\u{...} in capture group name")?;
+                            value = value.saturating_mul(16).saturating_add(digit);
+                            digits += 1;
+                            self.pos += 1;
+                        }
+                        if digits == 0 || !self.eat('}') {
+                            return Err("bad \\u{...} in capture group name".into());
+                        }
+                        char::from_u32(value)
+                            .ok_or("bad \\u{...} code point in capture group name")?
+                    } else {
+                        let first = self.read_hex_value(4)?;
+                        if (0xD800..0xDC00).contains(&first) {
+                            // High surrogate: only valid paired
+                            // with a following \uDC00-\uDFFF escape.
+                            if !(self.eat('\\') && self.eat('u')) {
+                                return Err("lone surrogate in capture group name".into());
+                            }
+                            let second = self.read_hex_value(4)?;
+                            if !(0xDC00..0xE000).contains(&second) {
+                                return Err("lone surrogate in capture group name".into());
+                            }
+                            let value = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+                            char::from_u32(value)
+                                .ok_or("bad surrogate pair in capture group name")?
+                        } else {
+                            char::from_u32(first).ok_or("lone surrogate in capture group name")?
+                        }
+                    };
+                    name.push(decoded);
+                }
+                _ => name.push(ch),
+            }
+        }
+        let mut chars = name.chars();
+        match chars.next() {
+            None => return Err("empty capture group name".into()),
+            Some(first) if !is_identifier_start(first) => {
+                return Err(format!("invalid capture group name '{name}'"));
+            }
+            _ => {}
+        }
+        if !chars.all(is_identifier_continue) {
+            return Err(format!("invalid capture group name '{name}'"));
+        }
+        Ok(name)
+    }
+
+    fn read_hex_value(&mut self, count: usize) -> Result<u32, String> {
+        let mut value: u32 = 0;
+        for _ in 0..count {
+            let ch = self.next().ok_or("bad hex escape in pattern")?;
+            let digit = ch.to_digit(16).ok_or("bad hex escape in pattern")?;
+            value = value * 16 + digit;
+        }
+        Ok(value)
     }
 
     fn parse_escape(&mut self) -> Result<Node, String> {
@@ -393,6 +543,31 @@ impl PatternParser {
                         .into(),
                 )
             }
+            'k' => {
+                if self.in_class {
+                    // No named references inside a class; JS
+                    // rejects `\k` there when the pattern has
+                    // named groups, else it is the letter `k`.
+                    if self.has_named_groups {
+                        return Err(
+                            "invalid escape \\k in character class (pattern has named groups)"
+                                .into(),
+                        );
+                    }
+                    Node::Char('k')
+                } else if self.has_named_groups {
+                    if !self.eat('<') {
+                        return Err("invalid named reference \\k (expected \\k<name>)".into());
+                    }
+                    Node::NamedBackref(self.parse_group_name()?)
+                } else {
+                    // Annex B: without named groups `\k<name>`
+                    // is the literal text `k<name>`; returning
+                    // just `k` lets the rest parse as literals
+                    // (so a quantifier binds to `>`, as in JS).
+                    Node::Char('k')
+                }
+            }
             '1'..='9' => Node::Backref(ch as usize - '0' as usize),
             other => Node::Char(other),
         })
@@ -409,6 +584,7 @@ impl PatternParser {
     }
 
     fn parse_class(&mut self) -> Result<Node, String> {
+        self.in_class = true;
         let negated = self.eat('^');
         let mut ranges: Vec<(char, char)> = Vec::new();
         let mut kinds: Vec<ClassKind> = Vec::new();
@@ -458,12 +634,139 @@ impl PatternParser {
                 ranges.push((low, low));
             }
         }
+        self.in_class = false;
         Ok(Node::Class {
             negated,
             ranges,
             kinds,
         })
     }
+}
+
+/// JS IdentifierName start, approximated (see module docs):
+/// `$`, `_`, or a Unicode alphabetic character (covers ID_Start
+/// letters and letter numbers, incl. Other_ID_Start samples).
+fn is_identifier_start(ch: char) -> bool {
+    ch == '$' || ch == '_' || ch.is_alphabetic()
+}
+
+/// JS IdentifierName continuation, approximated (see module
+/// docs): identifier-start characters, decimal digits (ASCII
+/// plus the main Nd blocks), common combining-mark (Mn/Mc)
+/// blocks, connector punctuation (Pc), and ZWNJ/ZWJ. Other
+/// numeric characters (e.g. superscript two, category No) are
+/// not ID_Continue and are rejected, as in JS.
+fn is_identifier_continue(ch: char) -> bool {
+    if is_identifier_start(ch) || ch == '\u{200c}' || ch == '\u{200d}' {
+        return true;
+    }
+    let cp = ch as u32;
+    const RANGES: &[(u32, u32)] = &[
+        // Decimal digits (Nd) beyond ASCII.
+        (0x0030, 0x0039),
+        (0x0660, 0x0669),
+        (0x06F0, 0x06F9),
+        (0x07C0, 0x07C9),
+        (0x0966, 0x096F),
+        (0x09E6, 0x09EF),
+        (0x0A66, 0x0A6F),
+        (0x0AE6, 0x0AEF),
+        (0x0B66, 0x0B6F),
+        (0x0BE6, 0x0BEF),
+        (0x0C66, 0x0C6F),
+        (0x0CE6, 0x0CEF),
+        (0x0D66, 0x0D6F),
+        (0x0DE6, 0x0DEF),
+        (0x0E50, 0x0E59),
+        (0x0ED0, 0x0ED9),
+        (0x0F20, 0x0F29),
+        (0x1040, 0x1049),
+        (0x1090, 0x1099),
+        (0x17E0, 0x17E9),
+        (0x1810, 0x1819),
+        (0x1946, 0x194F),
+        (0x19D0, 0x19D9),
+        (0x1A80, 0x1A89),
+        (0x1A90, 0x1A99),
+        (0x1B50, 0x1B59),
+        (0x1BB0, 0x1BB9),
+        (0x1C40, 0x1C49),
+        (0x1C50, 0x1C59),
+        (0xA620, 0xA629),
+        (0xA8D0, 0xA8D9),
+        (0xA900, 0xA909),
+        (0xA9D0, 0xA9D9),
+        (0xA9F0, 0xA9F9),
+        (0xAA50, 0xAA59),
+        (0xABF0, 0xABF9),
+        (0xFF10, 0xFF19),
+        // Combining marks (Mn/Mc), common blocks.
+        (0x0300, 0x036F),
+        (0x0483, 0x0489),
+        (0x0591, 0x05BD),
+        (0x05BF, 0x05BF),
+        (0x05C1, 0x05C2),
+        (0x05C4, 0x05C7),
+        (0x0610, 0x061A),
+        (0x064B, 0x065F),
+        (0x0670, 0x0670),
+        (0x06D6, 0x06DC),
+        (0x0E31, 0x0E31),
+        (0x0E34, 0x0E3A),
+        (0x0E47, 0x0E4E),
+        (0x1AB0, 0x1AFF),
+        (0x1DC0, 0x1DFF),
+        (0x20D0, 0x20FF),
+        (0x3099, 0x309A),
+        (0xFE00, 0xFE0F),
+        (0xFE20, 0xFE2F),
+        // Connector punctuation (Pc) beyond `_`.
+        (0x203F, 0x2040),
+        (0x2054, 0x2054),
+        (0xFE33, 0xFE34),
+        (0xFE4D, 0xFE4F),
+        (0xFF3F, 0xFF3F),
+        (0xFF65, 0xFF65),
+    ];
+    RANGES.iter().any(|(lo, hi)| *lo <= cp && cp <= *hi)
+}
+
+/// Whether the pattern contains a named group `(?<name>...)`
+/// (not lookbehind), skipping escapes and character classes.
+/// This decides the Annex B `\k` reading before parsing starts,
+/// since `\k<name>` may precede the group it references.
+fn pattern_has_named_groups(chars: &[char]) -> bool {
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '[' => {
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    i += 1;
+                }
+                // A `]` immediately after `[`/`[^` is a literal.
+                if chars.get(i) == Some(&']') {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != ']' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1; // past ']' (or end)
+            }
+            '(' if chars.get(i + 1) == Some(&'?')
+                && chars.get(i + 2) == Some(&'<')
+                && !matches!(chars.get(i + 3), Some('=') | Some('!')) =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn class_node(kind: ClassKind) -> Node {
@@ -480,19 +783,24 @@ impl Regex {
         if source.chars().count() > MAX_PATTERN_CHARS {
             return Err("pattern exceeds the Crabby JS regex subset cap".into());
         }
+        let chars: Vec<char> = source.chars().collect();
+        let has_named_groups = pattern_has_named_groups(&chars);
         let mut parser = PatternParser {
-            chars: source.chars().collect(),
+            chars,
             pos: 0,
             groups: 0,
+            group_names: Vec::new(),
+            has_named_groups,
+            in_class: false,
         };
-        let root = parser.parse_alt()?;
+        let mut root = parser.parse_alt()?;
         if parser.pos != parser.chars.len() {
             return Err(format!(
                 "unexpected '{}' in pattern",
                 parser.chars[parser.pos]
             ));
         }
-        validate(&root, parser.groups)?;
+        validate_and_resolve(&mut root, parser.groups, &parser.group_names)?;
         Ok(Regex {
             source: if source.is_empty() {
                 "(?:)".into()
@@ -502,11 +810,18 @@ impl Regex {
             flags,
             root,
             group_count: parser.groups,
+            group_names: parser.group_names,
         })
     }
 
     pub fn group_count(&self) -> usize {
         self.group_count
+    }
+
+    /// Named groups as (name, 1-based group index), definition
+    /// order; empty when the pattern has no named groups.
+    pub fn group_names(&self) -> &[(String, usize)] {
+        &self.group_names
     }
 
     /// Leftmost match at or after char index `from`. With the
@@ -532,6 +847,7 @@ impl Regex {
             let matcher = Matcher {
                 text: chars,
                 flags: self.flags,
+                backward: false,
             };
             let ok = matcher.run(
                 &self.root,
@@ -550,6 +866,11 @@ impl Regex {
                     start,
                     end,
                     groups: captures[1..].to_vec(),
+                    named_groups: self
+                        .group_names
+                        .iter()
+                        .map(|(name, index)| (name.clone(), captures[*index]))
+                        .collect(),
                 }));
             }
             if start >= start_limit {
@@ -564,7 +885,14 @@ impl Regex {
     }
 }
 
-fn validate(node: &Node, groups: usize) -> Result<(), String> {
+/// Validate backreferences/quantifiers and resolve
+/// `\k<name>` nodes to numbered backreferences (forward
+/// references to later named groups are legal in JS).
+fn validate_and_resolve(
+    node: &mut Node,
+    groups: usize,
+    group_names: &[(String, usize)],
+) -> Result<(), String> {
     match node {
         Node::Backref(index) => {
             if *index > groups {
@@ -573,10 +901,20 @@ fn validate(node: &Node, groups: usize) -> Result<(), String> {
                 Ok(())
             }
         }
-        Node::Group(_, inner) => validate(inner, groups),
+        Node::NamedBackref(name) => {
+            let index = group_names
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, index)| *index)
+                .ok_or_else(|| format!("invalid named capture referenced \\k<{name}>"))?;
+            *node = Node::Backref(index);
+            Ok(())
+        }
+        Node::Group(_, inner) => validate_and_resolve(inner, groups, group_names),
+        Node::Lookbehind { inner, .. } => validate_and_resolve(inner, groups, group_names),
         Node::Concat(nodes) | Node::Alt(nodes) => {
             for node in nodes {
-                validate(node, groups)?;
+                validate_and_resolve(node, groups, group_names)?;
             }
             Ok(())
         }
@@ -586,7 +924,7 @@ fn validate(node: &Node, groups: usize) -> Result<(), String> {
                     return Err("quantifier {n,m} with m < n".into());
                 }
             }
-            validate(node, groups)
+            validate_and_resolve(node, groups, group_names)
         }
         _ => Ok(()),
     }
@@ -616,6 +954,12 @@ type Cont<'a> = std::rc::Rc<
 struct Matcher<'a> {
     text: &'a [char],
     flags: Flags,
+    /// Matching direction: `false` consumes forwards from `pos`,
+    /// `true` consumes backwards ending at `pos` (lookbehind
+    /// bodies, evaluated right-to-left exactly as JS specifies:
+    /// concatenations run in reverse, quantifiers extend
+    /// leftwards, captures record (min, max) of entry/exit).
+    backward: bool,
 }
 
 impl<'a> Matcher<'a> {
@@ -633,27 +977,38 @@ impl<'a> Matcher<'a> {
         }
         let text = self.text;
         let flags = self.flags;
+        let backward = self.backward;
+        // The char this node would consume and the position after
+        // consuming it, in the current direction.
+        let consume = |pos: usize| -> Option<(char, usize)> {
+            if backward {
+                pos.checked_sub(1).map(|at| (text[at], at))
+            } else if pos < text.len() {
+                Some((text[pos], pos + 1))
+            } else {
+                None
+            }
+        };
         Ok(match node {
             Node::Empty => cont(pos, captures, steps)?,
-            Node::Char(expected) => {
-                pos < text.len()
-                    && chars_equal(text[pos], *expected, flags.ignore_case)
-                    && cont(pos + 1, captures, steps)?
-            }
-            Node::AnyChar => {
-                pos < text.len()
-                    && (flags.dot_all || text[pos] != '\n')
-                    && cont(pos + 1, captures, steps)?
-            }
+            Node::Char(expected) => match consume(pos) {
+                Some((ch, next)) => {
+                    chars_equal(ch, *expected, flags.ignore_case) && cont(next, captures, steps)?
+                }
+                None => false,
+            },
+            Node::AnyChar => match consume(pos) {
+                Some((ch, next)) => (flags.dot_all || ch != '\n') && cont(next, captures, steps)?,
+                None => false,
+            },
             Node::Class {
                 negated,
                 ranges,
                 kinds,
             } => {
-                if pos >= text.len() {
+                let Some((ch, next)) = consume(pos) else {
                     return Ok(false);
-                }
-                let ch = text[pos];
+                };
                 let mut inside = kinds.iter().any(|kind| kind.matches(ch));
                 if !inside {
                     inside = ranges.iter().any(|(lo, hi)| {
@@ -670,7 +1025,7 @@ impl<'a> Matcher<'a> {
                                     .is_some_and(|upper| *lo <= upper && upper <= *hi))
                     });
                 }
-                (inside != *negated) && cont(pos + 1, captures, steps)?
+                (inside != *negated) && cont(next, captures, steps)?
             }
             Node::StartText => {
                 (pos == 0 || (flags.multiline && text[pos - 1] == '\n'))
@@ -694,7 +1049,9 @@ impl<'a> Matcher<'a> {
                 let outer = cont.clone();
                 let inner_cont: Cont<'a> = std::rc::Rc::new(move |end, caps, steps| {
                     let previous = caps[index];
-                    caps[index] = Some((start, end));
+                    // Backwards (lookbehind) entry is the capture
+                    // end and exit its start.
+                    caps[index] = Some((start.min(end), start.max(end)));
                     let matched = outer(end, caps, steps)?;
                     if !matched {
                         caps[index] = previous;
@@ -707,7 +1064,10 @@ impl<'a> Matcher<'a> {
                 }
                 result
             }
-            Node::Concat(nodes) => self.run_concat(nodes, 0, pos, captures, steps, cont)?,
+            Node::Concat(nodes) => {
+                let first = if backward { nodes.len() } else { 0 };
+                self.run_concat(nodes, first, pos, captures, steps, cont)?
+            }
             Node::Alt(branches) => {
                 let mut result = false;
                 for branch in branches {
@@ -729,16 +1089,69 @@ impl<'a> Matcher<'a> {
             Node::Backref(index) => match captures[*index] {
                 Some((start, end)) => {
                     let len = end - start;
-                    if pos + len > text.len() {
+                    // The captured text, in forward order, must
+                    // sit immediately after `pos` (forward) or
+                    // immediately before it (lookbehind).
+                    let at = if backward {
+                        match pos.checked_sub(len) {
+                            Some(at) => at,
+                            None => return Ok(false),
+                        }
+                    } else if pos + len > text.len() {
                         return Ok(false);
-                    }
+                    } else {
+                        pos
+                    };
                     let equal = (0..len)
-                        .all(|i| chars_equal(text[pos + i], text[start + i], flags.ignore_case));
-                    equal && cont(pos + len, captures, steps)?
+                        .all(|i| chars_equal(text[at + i], text[start + i], flags.ignore_case));
+                    let next = if backward { at } else { pos + len };
+                    equal && cont(next, captures, steps)?
                 }
                 // Unmatched group backreference matches empty (JS).
                 None => cont(pos, captures, steps)?,
             },
+            // Resolved to `Backref` at compile time; unreachable
+            // in a compiled pattern, treated as no-match rather
+            // than panicking if that invariant ever breaks.
+            Node::NamedBackref(_) => false,
+            Node::Lookbehind { positive, inner } => {
+                // The body always evaluates backwards from `pos`
+                // (even nested inside another lookbehind), under
+                // the same shared step budget.
+                let behind = Matcher {
+                    text,
+                    flags,
+                    backward: true,
+                };
+                if *positive {
+                    // Assertions are atomic in JS: the body's
+                    // first (greedy/lazy-ordered) success commits
+                    // its captures, and failure of the rest of
+                    // the pattern does not backtrack into the
+                    // body for another way of matching.
+                    let mut probe = captures.clone();
+                    let probe_cont: Cont<'a> = std::rc::Rc::new(|_end, _caps, _steps| Ok(true));
+                    if !behind.run(inner, pos, &mut probe, steps, probe_cont)? {
+                        return Ok(false);
+                    }
+                    let saved = captures.clone();
+                    *captures = probe;
+                    let result = cont(pos, captures, steps)?;
+                    if !result {
+                        *captures = saved;
+                    }
+                    result
+                } else {
+                    // Probe on a capture clone: captures inside a
+                    // negative assertion never persist, and a
+                    // budget error propagates instead of reading
+                    // as "no match".
+                    let mut probe = captures.clone();
+                    let probe_cont: Cont<'a> = std::rc::Rc::new(|_end, _caps, _steps| Ok(true));
+                    let found = behind.run(inner, pos, &mut probe, steps, probe_cont)?;
+                    !found && cont(pos, captures, steps)?
+                }
+            }
         })
     }
 
@@ -751,17 +1164,35 @@ impl<'a> Matcher<'a> {
         steps: &mut u64,
         cont: Cont<'a>,
     ) -> Result<bool, String> {
-        if index >= nodes.len() {
-            return cont(pos, captures, steps);
-        }
+        // Forward: `index` is the next node to match. Backward
+        // (lookbehind): nodes run right-to-left, so `index` is
+        // how many leading nodes remain and the next node is
+        // `nodes[index - 1]`.
+        let (node_index, next_index) = if self.backward {
+            if index == 0 {
+                return cont(pos, captures, steps);
+            }
+            (index - 1, index - 1)
+        } else {
+            if index >= nodes.len() {
+                return cont(pos, captures, steps);
+            }
+            (index, index + 1)
+        };
         // Rebuild a matcher view inside the continuation: it only
-        // needs text+flags, both Copy-sized references.
+        // needs text+flags+direction, all Copy-sized.
         let text = self.text;
         let flags = self.flags;
+        let backward = self.backward;
         let rest: Cont<'a> = std::rc::Rc::new(move |end, caps, steps| {
-            Matcher { text, flags }.run_concat(nodes, index + 1, end, caps, steps, cont.clone())
+            Matcher {
+                text,
+                flags,
+                backward,
+            }
+            .run_concat(nodes, next_index, end, caps, steps, cont.clone())
         });
-        self.run(&nodes[index], pos, captures, steps, rest)
+        self.run(&nodes[node_index], pos, captures, steps, rest)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -784,6 +1215,7 @@ impl<'a> Matcher<'a> {
         let can_more = max.is_none_or(|max| count < max);
         let text = self.text;
         let flags = self.flags;
+        let backward = self.backward;
         let try_more =
             |captures: &mut Vec<Option<(usize, usize)>>, steps: &mut u64| -> Result<bool, String> {
                 if !can_more {
@@ -797,7 +1229,12 @@ impl<'a> Matcher<'a> {
                         // `min` and then proceeds.
                         return outer(end, caps, steps);
                     }
-                    Matcher { text, flags }.run_repeat(
+                    Matcher {
+                        text,
+                        flags,
+                        backward,
+                    }
+                    .run_repeat(
                         node,
                         min,
                         max,
@@ -809,7 +1246,12 @@ impl<'a> Matcher<'a> {
                         outer.clone(),
                     )
                 });
-                Matcher { text, flags }.run(node, pos, captures, steps, again)
+                Matcher {
+                    text,
+                    flags,
+                    backward,
+                }
+                .run(node, pos, captures, steps, again)
             };
         if count < min {
             return try_more(captures, steps);
@@ -913,6 +1355,195 @@ mod tests {
     fn catastrophic_pattern_hits_step_budget() {
         let re = Regex::compile(r"(a+)+$", "").unwrap();
         let text = format!("{}b", "a".repeat(40));
+        assert!(re.find_from(&text, 0).is_err());
+    }
+
+    fn named(m: &Match, text: &str, name: &str) -> Option<String> {
+        m.named_groups
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, range)| range.map(|range| slice(text, range)))
+    }
+
+    #[test]
+    fn named_groups_and_named_backrefs() {
+        let text = "2026-12-16";
+        let m = find(r"(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})", "", text).unwrap();
+        assert_eq!(named(&m, text, "year").as_deref(), Some("2026"));
+        assert_eq!(named(&m, text, "month").as_deref(), Some("12"));
+        assert_eq!(named(&m, text, "day").as_deref(), Some("16"));
+        // Named groups are also numbered groups, in order.
+        assert_eq!(slice(text, m.groups[0].unwrap()), "2026");
+        let re = Regex::compile(r"(?<y>\d+)-(?<m>\d+)", "").unwrap();
+        assert_eq!(
+            re.group_names(),
+            &[("y".to_string(), 1), ("m".to_string(), 2)]
+        );
+        // Backreference, including case-insensitive and forward.
+        assert!(find(r#"(?<q>['"]).*?\k<q>"#, "", "say 'hi' yo").is_some());
+        assert!(find(r#"(?<q>['"]).*?\k<q>"#, "", "say 'hi\" yo").is_none());
+        assert!(find(r"(?<w>ab)\k<w>", "i", "ABab").is_some());
+        // Forward reference compiles; the backreference is
+        // still unmatched when reached, so it matches empty
+        // (JS: /\k<a>(?<a>b)/ matches "b" in "bb").
+        let m = find(r"\k<a>(?<a>b)", "", "bb").unwrap();
+        assert_eq!(slice("bb", (m.start, m.end)), "b");
+        // A named group in a non-taken alternative is present
+        // with no range; no named groups means an empty list.
+        let m = find(r"(?<x>a)|b", "", "b").unwrap();
+        assert_eq!(m.named_groups, vec![("x".to_string(), None)]);
+        assert!(find(r"(a)", "", "a").unwrap().named_groups.is_empty());
+        // Mixed named/unnamed numbering follows opening parens.
+        let m = find(r"(a)(?<b>b)(c)", "", "abc").unwrap();
+        assert_eq!(named(&m, "abc", "b").as_deref(), Some("b"));
+        assert_eq!(slice("abc", m.groups[2].unwrap()), "c");
+    }
+
+    #[test]
+    fn named_group_name_validation_and_annex_b_k() {
+        for bad in [
+            r"(?<a>x)(?<a>y)",  // duplicate
+            r"(?<a>x)|(?<a>y)", // duplicate, disjoint alternatives
+            r"(?<>x)",          // empty name
+            r"(?<1a>x)",        // starts with a digit
+            r"(?<a-b>x)",       // hyphen not identifier-continue
+            r"(?<a b>x)",       // space
+            r"(?<a",            // unterminated
+            r"(?<a>x)\k<b>",    // unknown named reference
+            r"(?<a>x)\k",       // bare \k with named groups
+            r"(?<a>x)[\k]",     // \k in class with named groups
+            r"[\k](?<a>x)",     // ... even before the group
+            r"(?<\u0031a>x)",   // escaped digit start
+            r"(?<a²>x)",        // superscript two is not ID_Continue
+        ] {
+            assert!(Regex::compile(bad, "").is_err(), "should reject {bad}");
+        }
+        // Annex B: no named groups, so \k<name> is literal text
+        // and a quantifier binds to the closing `>`.
+        let m = find(r"\k<a>+", "", "k<a>>").unwrap();
+        assert_eq!(slice("k<a>>", (m.start, m.end)), "k<a>>");
+        assert!(find(r"\k", "", "k").is_some());
+        assert!(find(r"[\k]", "", "k").is_some());
+        // A `(?<` inside a class or escaped is not a named group.
+        assert!(find(r"[(?<a>]\k<b>", "", "ak<b>").is_some());
+        assert!(find(r"\(\?<a>x\k<b>", "", "(?<a>xk<b>").is_some());
+    }
+
+    #[test]
+    fn unicode_group_names() {
+        for (pattern, name) in [
+            (r"(?<café>x)", "café"),
+            (r"(?<αβ>x)", "αβ"),
+            (r"(?<变量>x)", "变量"),
+            (r"(?<$_1>x)", "$_1"),
+            (r"(?<if>x)", "if"), // reserved words are IdentifierNames
+            (r"(?<\u0061>x)", "a"),
+            (r"(?<a\u0301>x)", "a\u{301}"), // combining acute
+            ("(?<a\u{301}>x)", "a\u{301}"),
+            ("(?<a\u{200d}b>x)", "a\u{200d}b"), // ZWJ continuation
+            (r"(?<\u{1D4B3}>x)", "\u{1D4B3}"),  // astral escape
+            (r"(?<a\u0661>x)", "a\u{661}"),     // Arabic-Indic digit
+            ("(?<a\u{203f}b>x)", "a\u{203f}b"), // connector punctuation
+        ] {
+            let m = find(pattern, "", "x").unwrap_or_else(|| panic!("should match {pattern}"));
+            assert_eq!(named(&m, "x", name).as_deref(), Some("x"), "{pattern}");
+        }
+        // Escaped and literal spellings of one name collide.
+        assert!(Regex::compile(r"(?<a>x)(?<\u0061>y)", "").is_err());
+        // \k accepts the escaped spelling too.
+        assert!(find(r"(?<a>x)\k<\u0061>", "", "xx").is_some());
+    }
+
+    #[test]
+    fn lookbehind_positive_negative_and_variable_length() {
+        let m = find(r"(?<=\$)\d+", "", "price $42 and 7").unwrap();
+        assert_eq!(slice("price $42 and 7", (m.start, m.end)), "42");
+        assert!(find(r"(?<=\$)\d+", "", "price 42").is_none());
+        // Variable length is legal in JS lookbehind.
+        let m = find(r"(?<=\d+)px", "", "width 128px").unwrap();
+        assert_eq!(slice("width 128px", (m.start, m.end)), "px");
+        let m = find(r"(?<!\d)\d", "", "a1").unwrap();
+        assert_eq!(m.start, 1);
+        // The first digit has no digit before it, so it matches.
+        assert_eq!(find(r"(?<!\d)\d", "", "12").unwrap().start, 0);
+        assert!(find(r"(?<!\d+)x", "", "1x").is_none());
+        assert!(find(r"(?<!\d+)x", "", "ax").is_some());
+        // At the very start there is nothing behind.
+        assert!(find(r"(?<=a)b", "", "b").is_none());
+        assert!(find(r"(?<!a)b", "", "b").is_some());
+        // Classes, anchors and boundaries inside lookbehind.
+        assert!(find(r"(?<=[A-Z])x", "", "Ax").is_some());
+        assert!(find(r"(?<=^a)b", "", "ab").is_some());
+        assert!(find(r"(?<=a$)b", "", "ab").is_none());
+        assert!(find(r"(?<=\ba)b", "", "ab").is_some());
+        // Nested lookbehind.
+        assert!(find(r"(?<=(?<=a)b)c", "", "abc").is_some());
+        assert!(find(r"(?<=(?<=x)b)c", "", "abc").is_none());
+        // Quantifying an assertion is a SyntaxError, as in JS.
+        assert!(Regex::compile(r"(?<=a)+b", "").is_err());
+        assert!(Regex::compile(r"(?<!a)*b", "").is_err());
+        // Lookbehind sees text before the search start offset
+        // (e.g. a global/sticky lastIndex), as in JS.
+        let re = Regex::compile(r"(?<=\d)\d", "y").unwrap();
+        assert_eq!(re.find_from("a12", 2).unwrap().unwrap().start, 2);
+    }
+
+    #[test]
+    fn lookbehind_captures_match_js_direction() {
+        // Greedy extends leftwards, lazy stays closest, exactly
+        // like a JS engine evaluating the body backwards.
+        let m = find(r"(?<=(a+))b", "", "aaab").unwrap();
+        assert_eq!(slice("aaab", m.groups[0].unwrap()), "aaa");
+        let m = find(r"(?<=(a+?))b", "", "aaab").unwrap();
+        assert_eq!(slice("aaab", m.groups[0].unwrap()), "a");
+        // Concatenation captures in textual order.
+        let m = find(r"(?<=(a)(b))c", "", "abc").unwrap();
+        assert_eq!(slice("abc", m.groups[0].unwrap()), "a");
+        assert_eq!(slice("abc", m.groups[1].unwrap()), "b");
+        // Reversed evaluation order: (a*) is tried before (a+)
+        // when scanning backwards, so it takes the larger share.
+        let m = find(r"(?<=(a+)(a*))b", "", "aaab").unwrap();
+        assert_eq!(slice("aaab", m.groups[0].unwrap()), "a");
+        assert_eq!(slice("aaab", m.groups[1].unwrap()), "aa");
+        // Alternation with a capture that must span both chars.
+        let m = find(r"(?<=(a|ab))c", "", "abc").unwrap();
+        assert_eq!(slice("abc", m.groups[0].unwrap()), "ab");
+        // Named group inside lookbehind lands in named_groups.
+        let m = find(r"(?<=(?<n>\d+))px", "", "12px").unwrap();
+        assert_eq!(named(&m, "12px", "n").as_deref(), Some("12"));
+        // Backreference inside lookbehind is evaluated in
+        // reverse order too (JS: this matches "ab" because \1
+        // is tried before (a) captures, so it matches empty).
+        assert!(find(r"(?<=(a)\1)b", "", "ab").is_some());
+        assert!(find(r"(?<=(?<x>a)\k<x>)b", "", "ab").is_some());
+        // A capture made inside lookbehind can be referenced
+        // by a named backreference after it.
+        let m = find(r"(?<=(?<n>\d))\k<n>", "", "11").unwrap();
+        assert_eq!((m.start, m.end), (1, 2));
+        // Captures inside a negative lookbehind do not persist.
+        let m = find(r"(?<!(a))b", "", "xb").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        // Assertions are atomic: the body commits to its first
+        // success and the rest failing does not backtrack into
+        // it (JS: /(?<=(a+))\1b/ does not match "aaab").
+        assert!(find(r"(?<=(a+))\1b", "", "aaab").is_none());
+        let m = find(r"(?<=(a+))ab", "", "aaab").unwrap();
+        assert_eq!(slice("aaab", (m.start, m.end)), "ab");
+        assert_eq!(m.start, 2);
+        assert_eq!(slice("aaab", m.groups[0].unwrap()), "aa");
+    }
+
+    #[test]
+    fn lookbehind_and_named_backref_step_budget() {
+        // Catastrophic lookbehind body hits the same budget
+        // instead of hanging (positive and negative probes).
+        let text = format!("{}b", "a".repeat(40));
+        let re = Regex::compile(r"(?<=c(a+)+)b", "").unwrap();
+        assert!(re.find_from(&text, 0).is_err());
+        let re = Regex::compile(r"(?<!c(a+)+)b", "").unwrap();
+        assert!(re.find_from(&text, 0).is_err());
+        let text = format!("{}c", "a".repeat(40));
+        let re = Regex::compile(r"(?<x>a+)+\k<x>$", "").unwrap();
         assert!(re.find_from(&text, 0).is_err());
     }
 
