@@ -190,6 +190,27 @@ pub fn unescape_text(s: &str) -> String {
     out
 }
 
+/// Split a comma list honouring `\,` escapes (CATEGORIES).
+fn split_unescaped_commas(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b',' => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
 /// RFC 5545 text escaping.
 pub fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -718,7 +739,7 @@ fn build_observance(
     }
     for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
         for p in props.iter().filter(|p| p.name == name) {
-            for item in p.value.split(',') {
+            for item in split_unescaped_commas(&p.value) {
                 let item = item.trim();
                 if item.is_empty() {
                     continue;
@@ -957,6 +978,43 @@ pub fn parse_ics(
     if !saw_calendar {
         return Err(err(0, "no BEGIN:VCALENDAR found; not an ICS document"));
     }
+    // Duplicate override components for one occurrence (same
+    // UID + RECURRENCE-ID, hence same internal id) would collide
+    // in the store and double-show before it: keep the highest
+    // SEQUENCE revision and say so.
+    {
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut keep = vec![true; events.len()];
+        for (idx, event) in events.iter().enumerate() {
+            if !event.is_override() {
+                continue;
+            }
+            match seen.get(&event.id) {
+                Some(&prev) => {
+                    let (drop, kept) = if event.sequence >= events[prev].sequence {
+                        (prev, idx)
+                    } else {
+                        (idx, prev)
+                    };
+                    keep[drop] = false;
+                    seen.insert(event.id.clone(), kept);
+                    warnings.push(format!(
+                        "duplicate override {:?} for one occurrence; kept the highest SEQUENCE revision",
+                        event.title
+                    ));
+                }
+                None => {
+                    seen.insert(event.id.clone(), idx);
+                }
+            }
+        }
+        let mut i = 0;
+        events.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
+    }
     // Link RECURRENCE-ID overrides to their master: exclude the
     // overridden occurrence on the series so it is not shown
     // both as the series occurrence and as the override.
@@ -1044,6 +1102,14 @@ fn build_event(
     event.timezone = start.zone;
     event.uid = event.id.clone();
     if let Some(p) = get("RECURRENCE-ID") {
+        if let Some(range) = p.param("RANGE") {
+            if !range.eq_ignore_ascii_case("THISANDPRIOR") {
+                warnings.push(format!(
+                    "line {}: RECURRENCE-ID;RANGE={range} is not supported; imported as a single-occurrence override, later occurrences keep the series fields",
+                    p.line
+                ));
+            }
+        }
         let decoded = decode_time_prop(p, definitions, warnings)?;
         event.recurrence_id = Some(decoded.wall);
         event.recurrence_id_timezone = decoded.zone;
@@ -1065,7 +1131,7 @@ fn build_event(
         };
     }
     for p in props.iter().filter(|p| p.name == "CATEGORIES") {
-        for item in p.value.split(',') {
+        for item in split_unescaped_commas(&p.value) {
             let item = unescape_text(item.trim());
             if !item.is_empty() && !event.categories.contains(&item) {
                 event.categories.push(item);
@@ -3204,5 +3270,41 @@ TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let re = parse_ics(&out, "work", "Work", "#1E3A5F").unwrap();
         assert_eq!(re.events.len(), 2);
         assert_eq!(re.events.iter().filter(|e| e.is_override()).count(), 1);
+    }
+
+    #[test]
+    fn duplicate_override_keeps_highest_sequence_and_range_warns() {
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261214T093000Z\r\nDTEND:20261214T100000Z\r\n\
+SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nCATEGORIES:Work\\, Ops,Team\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261221T093000Z\r\n\
+DTSTART:20261221T110000Z\r\nDTEND:20261221T113000Z\r\nSUMMARY:Old revision\r\nSEQUENCE:1\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID:20261221T093000Z\r\n\
+DTSTART:20261221T120000Z\r\nDTEND:20261221T123000Z\r\nSUMMARY:New revision\r\nSEQUENCE:2\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
+        assert_eq!(imp.events.len(), 2, "one master + one override");
+        let over = imp.events.iter().find(|e| e.is_override()).unwrap();
+        assert_eq!(over.title, "New revision");
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("RANGE=THISANDFUTURE")),
+            "{:?}",
+            imp.warnings
+        );
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("duplicate override")),
+            "{:?}",
+            imp.warnings
+        );
+        let master = imp.events.iter().find(|e| !e.is_override()).unwrap();
+        assert_eq!(
+            master.categories,
+            vec!["Work, Ops".to_string(), "Team".to_string()],
+            "escaped comma stays inside one category"
+        );
     }
 }

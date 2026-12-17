@@ -1534,7 +1534,7 @@ impl App {
             event.status = form_status;
             event.busy = form_busy;
             event.sequence = event.sequence.saturating_add(1);
-            event.calendar_id = calendar_id;
+            event.calendar_id = calendar_id.clone();
             event.start = start;
             event.end = start.add_minutes(duration);
             // Replace the first relative and first absolute
@@ -1545,7 +1545,29 @@ impl App {
             // the event start moves. Further reminders of
             // either kind are preserved untouched.
             event.reminders = merge_form_reminders(&event.reminders, reminder, absolute_reminder);
-            self.store.add_event(event)
+            let series_uid = event.uid().to_string();
+            let is_master = !event.is_override();
+            let problems = self.store.add_event(event);
+            if is_master {
+                // Keep overrides linked to the edited series:
+                // their RECURRENCE-ID shifts with the series
+                // start (matching the shifted EXDATE, so restore
+                // still finds them) and they move calendars with
+                // the master instead of being left behind. The
+                // override's own start/end are its edited times
+                // and stay put.
+                for other in self.store.events.iter_mut() {
+                    if other.is_override() && other.uid() == series_uid {
+                        if delta != 0 {
+                            if let Some(rid) = other.recurrence_id {
+                                other.recurrence_id = Some(rid.add_seconds(delta));
+                            }
+                        }
+                        other.calendar_id = calendar_id.clone();
+                    }
+                }
+            }
+            problems
         } else {
             self.next_id += 1;
             let mut event = Event::new(
