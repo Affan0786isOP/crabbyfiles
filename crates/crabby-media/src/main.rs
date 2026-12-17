@@ -238,6 +238,11 @@ struct App {
     search_focus: bool,
     /// Local session state file (real folders only).
     state_path: Option<PathBuf>,
+    /// The saved session existed but was unreadable at
+    /// startup: saves are refused for the whole session so
+    /// the original file is never clobbered by a fresh
+    /// empty session (it stays for manual recovery).
+    state_load_failed: bool,
     state_dirty_since: Option<Instant>,
     last_click: Option<(u64, Instant)>,
     /// Open video decoder for the current track, cached by id.
@@ -305,6 +310,7 @@ impl App {
             playlist_selected: 0,
             search_focus: false,
             state_path: if demo { None } else { state_path },
+            state_load_failed: false,
             state_dirty_since: None,
             last_click: None,
             video_dec: RefCell::new(None),
@@ -388,7 +394,15 @@ impl App {
                             restored = true;
                         }
                         Err(e) => {
-                            app.status = format!("{} - saved session unreadable: {e}", app.status);
+                            // Remember for the whole session:
+                            // debounced and exit saves must
+                            // not overwrite the unreadable
+                            // file with a fresh empty session.
+                            app.state_load_failed = true;
+                            app.status = format!(
+                                "{} - saved session unreadable: {e}; session saving disabled so the original file is not overwritten",
+                                app.status
+                            );
                         }
                     }
                 }
@@ -415,8 +429,17 @@ impl App {
         if let Some(path) = &self.state_path {
             let state =
                 persist::capture(&self.library, &self.playlists, &self.recent, &self.player);
-            if let Err(e) = persist::save(&state, path) {
-                self.status = format!("Session save failed: {e}");
+            match persist::save_after_load(&state, path, self.state_load_failed) {
+                Ok(persist::SaveOutcome::Saved) => {}
+                Ok(persist::SaveOutcome::SkippedLoadFailed) => {
+                    self.status = format!(
+                        "Session not saved: {} was unreadable at startup and is left untouched for recovery",
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("Session save failed: {e}");
+                }
             }
         }
     }
@@ -723,10 +746,9 @@ impl App {
             let mut cache = self.cue_sheet.borrow_mut();
             if cache.as_ref().map(|(id, idx, _)| (*id, *idx)) != Some(key) {
                 let sheet = match &sub.path {
-                    Some(path) => {
-                        let text = std::fs::read_to_string(path).ok()?;
-                        CueSheet::parse(sub.format, &text)
-                    }
+                    // Capped sidecar read (16 MiB, regular
+                    // files only) inside CueSheet::load.
+                    Some(_) => CueSheet::load(sub)?,
                     None => load_embedded_cues(&track.path, sub)?,
                 };
                 *cache = Some((key.0, key.1, sheet));
@@ -2971,7 +2993,7 @@ fn probe(
     // Video containers probe as video first (frames + audio
     // track), so an AVI/MP4 reports its codec honestly instead
     // of only its sound.
-    let head = std::fs::File::open(path).and_then(|mut f| {
+    let head = crabby_media::bounded::open_regular_file(path).and_then(|mut f| {
         use std::io::Read;
         let mut buf = vec![0u8; 16];
         let n = f.read(&mut buf)?;
@@ -2990,7 +3012,7 @@ fn probe(
                 // Embedded text-subtitle cues extract from the
                 // sample tables even though A/V does not decode.
                 if info.subtitle_tracks().next().is_some() {
-                    match std::fs::read(path)
+                    match crabby_media::read_file_capped(path, crabby_media::MAX_VIDEO_FILE_BYTES)
                         .map_err(|e| e.to_string())
                         .and_then(|data| {
                             crabby_media::extract_mp4_subtitle_cues(&data)
@@ -3043,7 +3065,7 @@ fn probe(
                     }
                     // Embedded text-subtitle cues are extracted
                     // from Clusters even though frames do not decode.
-                    match std::fs::read(path)
+                    match crabby_media::read_file_capped(path, crabby_media::MAX_VIDEO_FILE_BYTES)
                         .map_err(|e| e.to_string())
                         .and_then(|data| {
                             crabby_media::extract_subtitle_cues(&data).map_err(|e| e.to_string())

@@ -263,9 +263,12 @@ impl VideoDecoder {
 }
 
 /// Sniff and open a video file (AVI, MP4/MOV, Matroska/WebM)
-/// from disk.
+/// from disk. The whole file is demuxed from memory, capped
+/// at [`crate::bounded::MAX_VIDEO_FILE_BYTES`] and refusing
+/// non-regular files; over-cap is an honest too-large error,
+/// never a truncated demux.
 pub fn open_video(path: &Path) -> DecodeResult<VideoDecoder> {
-    let data = std::fs::read(path)?;
+    let data = crate::bounded::read_file_capped(path, crate::bounded::MAX_VIDEO_FILE_BYTES)?;
     VideoDecoder::new(data)
 }
 
@@ -1644,6 +1647,26 @@ mod tests {
             }
             other => panic!("expected audio-only error, got {:?}", other.map(|_| ())),
         }
+    }
+
+    #[test]
+    fn oversized_video_file_is_refused_before_demux() {
+        let dir = std::env::temp_dir().join(format!("crabby-video-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sparse file one byte over the 4 GiB cap.
+        let path = dir.join("huge.mp4");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(crate::bounded::MAX_VIDEO_FILE_BYTES + 1).unwrap();
+        drop(f);
+        match open_video(&path) {
+            Err(DecodeError::Io(e)) => {
+                assert!(e.to_string().contains("too large"), "{e}");
+            }
+            other => panic!("expected too-large Io error, got {:?}", other.map(|_| ())),
+        }
+        assert!(open_video(&dir).is_err(), "directory refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
