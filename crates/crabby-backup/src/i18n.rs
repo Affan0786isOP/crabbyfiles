@@ -156,7 +156,7 @@ const EN: &[(&str, &str)] = &[
         "editor.schedule_hint",
         "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
     ),
-    ("editor.retention", "Rétention"),
+    ("editor.retention", "Retention"),
     ("editor.retention_hint", "keep-last or keep-last/keep-days"),
     ("editor.enabled", "Enabled"),
     ("editor.delete", "Delete job..."),

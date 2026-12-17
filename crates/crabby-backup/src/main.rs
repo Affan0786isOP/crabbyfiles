@@ -1973,7 +1973,7 @@ fn policy_rows(w: f32, h: f32) -> [Rect; 4] {
 
 fn editor_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(720.0);
-    let dh = (h - 80.0).min(660.0);
+    let dh = (h - 80.0).min(580.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -2259,23 +2259,25 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     draw_history(app, text, &mut p, &l);
 
-    // Footer status.
-    text.draw(
-        &mut p,
-        &text.fit(&app.status, 12.5, w - 360.0),
-        24.0,
-        h - 18.0,
-        12.5,
-        pal.muted,
-    );
-    text.draw_right(
-        &mut p,
-        "Exports seal as .crabenc (ChaCha20-Poly1305)",
-        w - 24.0,
-        h - 18.0,
-        12.5,
-        pal.faint,
-    );
+    // Footer status (the progress bar replaces it mid-backup).
+    if app.backup_task.is_none() {
+        text.draw(
+            &mut p,
+            &text.fit(&app.status, 12.5, w - 360.0),
+            24.0,
+            h - 18.0,
+            12.5,
+            pal.muted,
+        );
+        text.draw_right(
+            &mut p,
+            "Exports seal as .crabenc (ChaCha20-Poly1305)",
+            w - 24.0,
+            h - 18.0,
+            12.5,
+            pal.faint,
+        );
+    }
 
     if let Some(task) = &app.backup_task {
         // Progress bar + cancel over the footer while a backup
@@ -2638,7 +2640,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         entries.reverse();
         entries
             .into_iter()
-            .take(6)
+            .take(4)
             .map(|e| {
                 (
                     format_unix(e.unix),
@@ -2663,7 +2665,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             pal.muted,
         );
     }
-    for (i, (when, job, event)) in history_rows.iter().enumerate() {
+    for (i, (when, job, event)) in history_rows.iter().take(4).enumerate() {
         let y = r.y() + 72.0 + i as f32 * 31.0;
         if i % 2 == 0 {
             p.rounded_rect(
