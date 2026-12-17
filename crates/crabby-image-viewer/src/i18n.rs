@@ -26,7 +26,7 @@ impl Locale {
         }
     }
     pub fn from_env() -> Self {
-        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE", "LANG"] {
+        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE", "LC_ALL", "LANG"] {
             if let Ok(v) = std::env::var(key) {
                 if let Some(l) = Self::parse(&v) {
                     return l;

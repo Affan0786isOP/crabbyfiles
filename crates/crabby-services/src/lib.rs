@@ -28,7 +28,13 @@
 
 use std::collections::HashMap;
 
+pub mod bundle;
 pub mod lifecycle;
+pub mod unitfiles;
+pub use bundle::{
+    export_csv, health, labels, load_prefs, parse_locale, save_prefs, Health, Labels, Locale, Prefs,
+};
+pub use unitfiles::{discover_offline, enumerate_unit_files, parse_unit_file, UnitFile};
 mod winmac;
 pub use winmac::{
     launchd_state, parse_launchctl_print, parse_sc_qc, sc_state_from_code, sc_state_name,
@@ -185,6 +191,11 @@ pub struct ServiceDetail {
     pub memory_current: Option<u64>,
     pub tasks_current: Option<u64>,
     pub active_since: String,
+    pub requires: Vec<String>,
+    pub wants: Vec<String>,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -346,6 +357,46 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
             "TasksCurrent" => d.tasks_current = value.parse().ok(),
             "ActiveEnterTimestamp" => d.active_since = value.into(),
             "ExecStart" => d.exec_start = parse_exec_start(value),
+            "Requires" => {
+                d.requires = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "Wants" => {
+                d.wants = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "After" => {
+                d.after = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "Before" => {
+                d.before = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "Conflicts" => {
+                d.conflicts = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
             _ => {}
         }
     }
@@ -357,14 +408,14 @@ fn parse_exec_start(value: &str) -> String {
     if let Some(start) = value.find("argv[]=") {
         let rest = &value[start + "argv[]=".len()..];
         let end = rest.find(';').unwrap_or(rest.len());
-        return rest[..end].trim().to_string();
+        return unitfiles::redact_exec(rest[..end].trim());
     }
     if let Some(start) = value.find("path=") {
         let rest = &value[start + "path=".len()..];
         let end = rest.find(|c| c == ';' || c == ' ').unwrap_or(rest.len());
-        return rest[..end].trim().to_string();
+        return unitfiles::redact_exec(rest[..end].trim());
     }
-    value.to_string()
+    unitfiles::redact_exec(value)
 }
 
 // ---------- SysV init fallback ----------
@@ -1064,6 +1115,15 @@ pub fn discover() -> Discovery {
                 };
             }
         }
+        // Offline: unit files on disk + /proc evidence.
+        let (offline, note) = unitfiles::discover_offline();
+        if !offline.is_empty() {
+            return Discovery {
+                services: offline,
+                backend: Backend::Systemd,
+                source_note: note,
+            };
+        }
         // Fallback: SysV init scripts.
         let mut names: Vec<String> = std::fs::read_dir("/etc/init.d")
             .map(|rd| {
@@ -1150,6 +1210,9 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
             .output()
             .map_err(|e| format!("could not run systemctl: {e}"))?;
         if !out.status.success() {
+            if let Some(d) = unitfiles::unit_file_detail(id) {
+                return Ok(d);
+            }
             return Err(describe_action_error(
                 Action::Start,
                 id,
@@ -1391,6 +1454,18 @@ impl AgentApi {
         self.request_action_with(id, action, confirmed, |a, i| run_action(backend, a, i))
     }
 
+    pub fn health(&self) -> Result<Health, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read services".into());
+        }
+        Ok(health(&self.services))
+    }
+    pub fn export_csv(&self) -> Result<String, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read services".into());
+        }
+        Ok(export_csv(&self.services))
+    }
     pub fn audit(&self) -> &[AuditEntry] {
         &self.gate.audit
     }
@@ -1454,6 +1529,10 @@ pub struct Args {
     /// Clearly-labelled demo services (screenshots); never real state.
     pub demo: bool,
     pub help: bool,
+    pub locale: Option<Locale>,
+    pub export_csv: bool,
+    pub detail: Option<String>,
+    pub state: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -1474,6 +1553,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--json" => a.json = true,
             "--confirm-dialog" => a.confirm_dialog = true,
             "--demo" => a.demo = true,
+            "--export-csv" => a.export_csv = true,
+            "--locale" => {
+                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                a.locale = Some(parse_locale(&v).ok_or(format!("unknown locale {v:?}"))?);
+            }
+            "--detail" => a.detail = Some(it.next().ok_or("--detail needs a service id")?),
+            "--state" => a.state = Some(it.next().ok_or("--state needs a name")?),
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -1507,6 +1593,10 @@ Usage: crabby-services [--theme light|dark|glass] [--render out.png] [--once] [-
   --demo            Use clearly-labelled demo services (screenshots)
   --once            Print a one-shot service table to stdout and exit
   --json            Print services as JSON (agent API shape) and exit
+  --export-csv      Print services as CSV and exit
+  --detail <id>     Print one service detail incl. dependencies
+  --locale <code>   UI labels en|fr|de|es (env CRABBY_SERVICES_LOCALE)
+  --state <name>    With --render/--demo: dependencies|no-matches|failed|offline
   --help            This text
 
 In the window: type to search, use the filter chips, Up/Down to

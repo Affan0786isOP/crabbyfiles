@@ -85,7 +85,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             | ("wm", "list_windows")
             | ("search", "search")
             | ("eventviewer", "load" | "query" | "export")
-            | ("settings", "get" | "audit" | "list")
+            | (
+                "settings",
+                "get" | "audit" | "list" | "history" | "export" | "search" | "plan_import"
+            )
             | ("security", "audit")
             | ("devmgr", "audit")
     )
@@ -107,6 +110,7 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | ("shell", "launch_app")
             | ("launcher", "launch")
             | ("wm", "close")
+            | ("settings", "import")
     )
 }
 
@@ -614,6 +618,11 @@ impl SemanticApp for SettingsApp {
             desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating", false, false, schema(&[("target", "string", false)])),
             desc("settings", "reset", "Reset one setting, a category, or all; sensitive/category/all resets need host confirmation", true, true, schema(&[("target", "string", false)])),
             desc("settings", "audit", "Recent settings agent audit entries, including denials", false, false, schema(&[])),
+            desc("settings", "search", "Ranked multi-token search over core + extension settings (keywords, accent-folded); returns deep-links", false, false, schema(&[("query", "string", true)])),
+            desc("settings", "history", "Recent local settings changes (sensitive values redacted at write time)", false, false, schema(&[("limit", "integer", false)])),
+            desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
+            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys) without writing", false, false, schema(&[("text", "string", true)])),
+            desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; host confirmation required", true, true, schema(&[("text", "string", true)])),
         ]
     }
 
@@ -625,6 +634,18 @@ impl SemanticApp for SettingsApp {
                 .plan_set(arg_str(args, "id")?, arg_str(args, "value")?)
                 .map_err(err),
             "reset" => self.api.plan_reset(opt_str(args, "target")).map_err(err),
+            "import" => {
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                let preview =
+                    crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                Ok(format!(
+                    "import {} changed, {} unchanged, {} refused",
+                    preview.changed.len(),
+                    preview.unchanged,
+                    preview.refused.len()
+                ))
+            }
             other => Ok(format!("settings.{other}")),
         }
     }
@@ -701,6 +722,104 @@ impl SemanticApp for SettingsApp {
                 mutated(
                     Json::obj(vec![("status", Json::s(status))]),
                     "no undo for reset",
+                )
+            }
+            "search" => {
+                let query = arg_str(args, "query")?;
+                let snapshot = crabby_shell::settings::snapshot();
+                let mut all = Vec::new();
+                for cat in crabby_shell::settings::Category::ALL {
+                    for row in crabby_shell::settings::rows(cat, &self.api.settings, &snapshot) {
+                        all.push((cat, row));
+                    }
+                    for row in crabby_shell::settings_registry::category_rows(cat) {
+                        all.push((cat, row));
+                    }
+                }
+                let hits = crabby_shell::settings_registry::search(query, &all);
+                read(Json::obj(vec![(
+                    "hits",
+                    Json::Arr(
+                        hits.iter()
+                            .take(50)
+                            .map(|h| {
+                                Json::obj(vec![
+                                    (
+                                        "link",
+                                        Json::s(crabby_shell::settings_registry::deep_link(
+                                            h.category, &h.row.id,
+                                        )),
+                                    ),
+                                    ("label", Json::s(&h.row.label)),
+                                    ("score", Json::Num(h.score as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "history" => {
+                let limit = opt_u64(args, "limit").unwrap_or(20).min(200) as usize;
+                read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(
+                        crabby_shell::settings_bundle::recent_history(limit)
+                            .iter()
+                            .map(|e| {
+                                Json::obj(vec![
+                                    ("unix_secs", Json::Num(e.unix_secs as f64)),
+                                    ("id", Json::s(&e.id)),
+                                    ("value", Json::s(&e.value)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "export" => {
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                read(Json::obj(vec![(
+                    "text",
+                    Json::s(crabby_shell::settings_bundle::export_text(&current)),
+                )]))
+            }
+            "plan_import" => {
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                let preview =
+                    crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "changed",
+                        Json::Arr(preview.changed.iter().map(Json::s).collect()),
+                    ),
+                    ("unchanged", Json::Num(preview.unchanged as f64)),
+                    (
+                        "refused",
+                        Json::Arr(preview.refused.iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "import" => {
+                if !confirmed {
+                    return Err(err("settings.import requires host confirmation".to_string()));
+                }
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                let (merged, preview) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                crabby_shell::settings::write_config_document(&merged)
+                    .map_err(|e| err(format!("save settings: {e}")))?;
+                let _ = crabby_shell::settings_bundle::record_history(
+                    "settings.import",
+                    &format!("{} keys (agent)", preview.changed.len()),
+                );
+                mutated(
+                    Json::obj(vec![
+                        ("changed", Json::Num(preview.changed.len() as f64)),
+                        ("refused", Json::Num(preview.refused.len() as f64)),
+                    ]),
+                    "no undo for import; re-import the previous export",
                 )
             }
             "audit" => read(Json::obj(vec![(
@@ -3033,6 +3152,8 @@ impl SemanticApp for DiskmgrApp {
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
+            desc("diskmgr", "health", "Disk/partition/volume counts and attention summary", false, false, schema(&[])),
+            desc("diskmgr", "fstab", "Parsed /etc/fstab entries (read-only model)", false, false, schema(&[])),
             desc("diskmgr", "list", "List disks and volumes from the live snapshot", false, false, schema(&[])),
             desc("diskmgr", "actions_for", "Actions for a disk/partition/mount id with permission and risk", false, false, schema(&[("id", "string", true)])),
             desc("diskmgr", "plan", "Plan a disk action without executing; destructive kinds are disabled in the facade", false, false, schema(&[("kind", "string", true), ("id", "string", true)])),
@@ -3064,6 +3185,25 @@ impl SemanticApp for DiskmgrApp {
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
         match action {
+            "health" => read(Json::obj(vec![(
+                "summary",
+                Json::s(self.manager.health_summary()),
+            )])),
+            "fstab" => read(Json::obj(vec![(
+                "entries",
+                Json::Arr(
+                    crabby_diskmgr::read_fstab()
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("spec", Json::s(&e.spec)),
+                                ("mount_point", Json::s(&e.mount_point)),
+                                ("fs_type", Json::s(&e.fs_type)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
             "list" => read(Json::obj(vec![
                 (
                     "disks",
@@ -3471,6 +3611,9 @@ impl SemanticApp for ServicesApp {
             desc("services", "list", "List discovered services", false, false, schema(&[("query", "string", false)])),
             desc("services", "get", "Get one service by id or name", false, false, schema(&[("id", "string", true)])),
             desc("services", "actions_for", "Per-action availability, command preview and undo note for a service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "health", "Service health summary: counts, unknown/masked, verdict", false, false, schema(&[])),
+            desc("services", "dependencies", "Requires/Wants/After/Before/Conflicts for one service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "export", "Export discovered services as CSV", false, false, schema(&[])),
             desc("services", "request_action", "Start/stop/restart/enable/disable a service (system services usually need privilege; the facade reports it)", true, true, schema(&[("id", "string", true), ("action", "string", true)])),
         ]
     }
@@ -3543,6 +3686,36 @@ impl SemanticApp for ServicesApp {
                     ),
                 )]))
             }
+            "health" => {
+                let h = self.api.health().map_err(err)?;
+                read(Json::obj(vec![
+                    ("total", Json::Num(h.counts.total as f64)),
+                    ("running", Json::Num(h.counts.running as f64)),
+                    ("stopped", Json::Num(h.counts.stopped as f64)),
+                    ("failed", Json::Num(h.counts.failed as f64)),
+                    ("unknown", Json::Num(h.unknown as f64)),
+                    ("masked", Json::Num(h.masked as f64)),
+                    ("verdict", Json::s(h.verdict)),
+                ]))
+            }
+            "dependencies" => {
+                let id = arg_str(args, "id")?;
+                let svc = self.api.get(id).map_err(err)?;
+                let det = crabby_services::service_detail(svc.backend, &svc.id).map_err(err)?;
+                let arr = |v: &[String]| Json::Arr(v.iter().map(|x| Json::s(x)).collect());
+                read(Json::obj(vec![
+                    ("id", Json::s(det.id)),
+                    ("requires", arr(&det.requires)),
+                    ("wants", arr(&det.wants)),
+                    ("after", arr(&det.after)),
+                    ("before", arr(&det.before)),
+                    ("conflicts", arr(&det.conflicts)),
+                ]))
+            }
+            "export" => read(Json::obj(vec![(
+                "csv",
+                Json::s(self.api.export_csv().map_err(err)?),
+            )])),
             "request_action" => {
                 let verb = arg_str(args, "action")?;
                 let act = crabby_services::Action::ALL
@@ -4057,7 +4230,11 @@ impl SemanticApp for RecoveryApp {
             "health" => read(self.dispatch("recovery.health", "", "")?),
             "export" => read(self.dispatch("recovery.export", "", "")?),
             "plan_retention" => {
-                let keep = args.get("keep_last").and_then(|v| v.as_f64()).map(|n| (n as i64).to_string()).unwrap_or_default();
+                let keep = args
+                    .get("keep_last")
+                    .and_then(|v| v.as_f64())
+                    .map(|n| (n as i64).to_string())
+                    .unwrap_or_default();
                 let result = self.dispatch("recovery.plan_retention", "", &keep)?;
                 mutated(result, "plan only; nothing pruned, nothing to undo")
             }

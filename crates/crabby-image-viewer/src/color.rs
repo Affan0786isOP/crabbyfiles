@@ -329,6 +329,13 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
         return None;
     }
     let read = |t: &[u8], pos: &mut usize, n: usize| -> Option<Vec<f64>> {
+        // Refuse truncated tables before allocating for them: a
+        // hostile grid/entry count must not force a large alloc
+        // for data the tag does not contain.
+        let need = n.checked_mul(if sixteen { 2 } else { 1 })?;
+        if pos.checked_add(need)? > t.len() {
+            return None;
+        }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             if sixteen {
@@ -688,9 +695,20 @@ fn xyz50_to_pixel(xyz50: [f64; 3]) -> u32 {
 fn convert_lut(img: &mut Image, lut: &Lut) {
     // Cache per distinct colour: photos repeat colours, CLUT
     // trilinear per pixel is the expensive path.
+    // Bounded cache: a hostile photo can carry millions of
+    // distinct colours; past the cap, convert uncached.
     let mut cache = std::collections::HashMap::new();
     for p in &mut img.pixels {
         let rgb = *p & 0x00FF_FFFF;
+        if cache.len() >= 1 << 16 && !cache.contains_key(&rgb) {
+            let v = lut.eval([
+                ((rgb >> 16) & 0xFF) as f64 / 255.0,
+                ((rgb >> 8) & 0xFF) as f64 / 255.0,
+                (rgb & 0xFF) as f64 / 255.0,
+            ]);
+            *p = (*p & 0xFF00_0000) | xyz50_to_pixel(lut.to_xyz50(v));
+            continue;
+        }
         let out = *cache.entry(rgb).or_insert_with(|| {
             let v = lut.eval([
                 ((rgb >> 16) & 0xFF) as f64 / 255.0,

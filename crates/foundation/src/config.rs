@@ -207,6 +207,52 @@ impl Config {
         merge_into(&mut self.root, &other.root);
     }
 
+    /// All leaf (non-table) entries as dotted keys, sorted.
+    /// Used by settings export/import/reset to diff and redact
+    /// whole documents without reaching into the table tree.
+    pub fn flatten(&self) -> Vec<(String, Value)> {
+        fn walk(path: &str, table: &BTreeMap<String, Value>, out: &mut Vec<(String, Value)>) {
+            for (key, value) in table {
+                let full = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match value {
+                    Value::Table(inner) => walk(&full, inner, out),
+                    leaf => out.push((full, leaf.clone())),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk("", &self.root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Remove the leaf (or table) at a dotted path. Returns true
+    /// when something was removed. Empty parent tables are pruned
+    /// so serialization never leaves hollow sections behind.
+    pub fn remove(&mut self, path: &str) -> bool {
+        fn remove_from(table: &mut BTreeMap<String, Value>, parts: &[&str]) -> bool {
+            if parts.len() == 1 {
+                return table.remove(parts[0]).is_some();
+            }
+            let removed = match table.get_mut(parts[0]) {
+                Some(Value::Table(inner)) => remove_from(inner, &parts[1..]),
+                _ => false,
+            };
+            if removed {
+                if matches!(table.get(parts[0]), Some(Value::Table(inner)) if inner.is_empty()) {
+                    table.remove(parts[0]);
+                }
+            }
+            removed
+        }
+        let parts: Vec<&str> = path.split('.').collect();
+        !parts.is_empty() && remove_from(&mut self.root, &parts)
+    }
+
     /// Deterministic serialization: root scalars first, then sections
     /// sorted by name (BTreeMap order), nested sections flattened to
     /// dotted headers.
@@ -620,6 +666,19 @@ mod tests {
         other.set("appearance", Value::String("flat".into()));
         disk.merge(&other);
         assert_eq!(disk.get_string("appearance"), Some("flat"));
+    }
+
+    #[test]
+    fn flatten_and_remove_round_trip() {
+        let mut c = Config::parse("[a.b]\nx = 1\ny = \"s\"\n[a]\nz = true\n").unwrap();
+        let keys: Vec<String> = c.flatten().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["a.b.x", "a.b.y", "a.z"]);
+        assert!(c.remove("a.b.x"));
+        assert!(!c.remove("a.b.x"));
+        assert!(c.remove("a.b.y"));
+        // Hollow [a.b] section pruned; sibling survives.
+        assert_eq!(c.get_bool("a.z"), Some(true));
+        assert!(!c.serialize().contains("[a.b]"));
     }
 
     #[test]
