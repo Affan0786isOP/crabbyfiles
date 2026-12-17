@@ -461,11 +461,10 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
     let mut registry = registry_with_demo_state(&opts);
     registry.grant("*");
     registry.set_trust_client_confirmation(true);
+    // browser.start_download is a real verb now (covered by
+    // crabby-browser agent tests with a file:// fixture); it
+    // always requires confirmation and is not in this list.
     for (id, args) in [
-        (
-            "browser.start_download",
-            obj(vec![("url", Json::s("https://x"))]),
-        ),
         ("browser.set_privacy_settings", obj(vec![])),
         ("mail.delete_permanently", obj(vec![("id", Json::s("m1"))])),
         ("mail.sync_account", obj(vec![])),
@@ -516,8 +515,7 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
         // refuse permission_denied until the host opts in.
         let expected = if matches!(
             id,
-            "browser.start_download"
-                | "browser.set_privacy_settings"
+            "browser.set_privacy_settings"
                 | "mail.delete_permanently"
                 | "mail.sync_account"
                 | "notes.purge_note"

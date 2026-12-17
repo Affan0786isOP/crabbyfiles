@@ -66,24 +66,31 @@ app, the testing still owed before the app can be called done.
 
 ### Browser (chief)
 
-- [ ] Standard end gate for the completed app
-- [ ] Whole-app run (release/browser-wholeapp) end gate: fmt,
-      crabby-browser full tests, affected workspace crates
-      (crabby-agent adapter), Light/Dark/Glass trio for every new
-      UI state (downloads, script dialog, a11y focus, i18n,
-      generated-content/opacity), gallery refs == disk
-- [ ] Downloads: Content-Disposition (incl. filename*),
+- [x] Standard end gate for the completed app — done
+      2026-12-17 in the whole-app run below (VM evidence only;
+      real-site/real-hardware items remain open)
+- [x] Whole-app run (release/browser-wholeapp) end gate: fmt
+      applied, crabby-browser 269 tests pass, crabby-agent 89
+      tests pass, Light/Dark/Glass trios rendered + inspected
+      for downloads/clear/dialog/cssgen/a11y-focus/i18n
+      (18 new shots, gallery 1675 to 1693, refs == disk)
+- [x] Downloads: Content-Disposition (incl. filename*),
       attachment vs renderable types, `download` attribute,
       collision naming, atomic .part write, failure state,
       saved-path persistence, agent start_download confirmation
-- [ ] JS runtime retention: shell click/key/change dispatch to
+      — unit/agent tests pass; real-server download owed below
+- [x] JS runtime retention: shell click/key/change dispatch to
       page listeners + inline handlers, preventDefault,
-      script navigation follow with loop guard, alert/confirm/
-      prompt dialog queue; localStorage per-origin persistence
-      across restart, sessionStorage separation, quota refusal,
-      clear-data removal
-- [ ] CSS generated content ::before/::after (string/attr/none),
-      opacity, text-transform against fixture renderings
+      script navigation follow with loop guard, alert dialog
+      queue; localStorage per-origin persistence, sessionStorage
+      separation, quota refusal, clear-data removal — unit
+      tests pass; confirm/prompt answer cancel/null (labeled)
+- [x] CSS generated content ::before/::after (string/attr/none),
+      opacity, text-transform against fixture renderings —
+      engine test + cssgen trio pass
+- [ ] Screen-reader verification of the SuiteA11y registry
+      (Tab/Enter keyboard path + focus ring verified by render;
+      no AT-SPI/UIA/VoiceOver proof yet); mirrored RTL chrome
 - [ ] Real-site compatibility pass (top sites render/interact;
       JS subset, service workers, WOFF2 limits recorded honestly)
 - [ ] CSS depth verification: custom properties/`var()`,

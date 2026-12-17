@@ -806,10 +806,7 @@ impl SemanticApp for BrowserApp {
                         ("state", Json::s(done.state.label())),
                         (
                             "saved_path",
-                            done.saved_path
-                                .as_ref()
-                                .map(Json::s)
-                                .unwrap_or(Json::Null),
+                            done.saved_path.as_ref().map(Json::s).unwrap_or(Json::Null),
                         ),
                         (
                             "error",

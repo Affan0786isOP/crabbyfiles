@@ -22,40 +22,160 @@ pub const LANGUAGES: [(&str, &str); 5] = [
 
 /// key -> [en, es, fr, de, ar]
 const STRINGS: &[(&str, [&str; 5])] = &[
-    ("new_tab", ["New tab", "Nueva pestaña", "Nouvel onglet", "Neuer Tab", "علامة تبويب جديدة"]),
+    (
+        "new_tab",
+        [
+            "New tab",
+            "Nueva pestaña",
+            "Nouvel onglet",
+            "Neuer Tab",
+            "علامة تبويب جديدة",
+        ],
+    ),
     ("back", ["Back", "Atrás", "Précédent", "Zurück", "رجوع"]),
-    ("forward", ["Forward", "Adelante", "Suivant", "Vorwärts", "تقدم"]),
-    ("reload", ["Reload", "Recargar", "Actualiser", "Neu laden", "إعادة تحميل"]),
-    ("home", ["Home", "Inicio", "Accueil", "Startseite", "الصفحة الرئيسية"]),
-    ("address_placeholder", [
-        "Search or enter web address",
-        "Buscar o escribir una dirección web",
-        "Rechercher ou saisir une adresse web",
-        "Suchen oder Webadresse eingeben",
-        "ابحث أو أدخل عنوان ويب",
-    ]),
-    ("history", ["History", "Historial", "Historique", "Verlauf", "السجل"]),
-    ("bookmarks", ["Bookmarks", "Marcadores", "Signets", "Lesezeichen", "الإشارات المرجعية"]),
-    ("downloads", ["Downloads", "Descargas", "Téléchargements", "Downloads", "التنزيلات"]),
-    ("settings", ["Settings", "Configuración", "Paramètres", "Einstellungen", "الإعدادات"]),
-    ("about", ["About Crabby Browser", "Acerca de Crabby Browser", "À propos de Crabby Browser", "Über Crabby Browser", "حول متصفح كرابي"]),
+    (
+        "forward",
+        ["Forward", "Adelante", "Suivant", "Vorwärts", "تقدم"],
+    ),
+    (
+        "reload",
+        [
+            "Reload",
+            "Recargar",
+            "Actualiser",
+            "Neu laden",
+            "إعادة تحميل",
+        ],
+    ),
+    (
+        "home",
+        ["Home", "Inicio", "Accueil", "Startseite", "الصفحة الرئيسية"],
+    ),
+    (
+        "address_placeholder",
+        [
+            "Search or enter web address",
+            "Buscar o escribir una dirección web",
+            "Rechercher ou saisir une adresse web",
+            "Suchen oder Webadresse eingeben",
+            "ابحث أو أدخل عنوان ويب",
+        ],
+    ),
+    (
+        "history",
+        ["History", "Historial", "Historique", "Verlauf", "السجل"],
+    ),
+    (
+        "bookmarks",
+        [
+            "Bookmarks",
+            "Marcadores",
+            "Signets",
+            "Lesezeichen",
+            "الإشارات المرجعية",
+        ],
+    ),
+    (
+        "downloads",
+        [
+            "Downloads",
+            "Descargas",
+            "Téléchargements",
+            "Downloads",
+            "التنزيلات",
+        ],
+    ),
+    (
+        "settings",
+        [
+            "Settings",
+            "Configuración",
+            "Paramètres",
+            "Einstellungen",
+            "الإعدادات",
+        ],
+    ),
+    (
+        "about",
+        [
+            "About Crabby Browser",
+            "Acerca de Crabby Browser",
+            "À propos de Crabby Browser",
+            "Über Crabby Browser",
+            "حول متصفح كرابي",
+        ],
+    ),
     ("menu", ["Menu", "Menú", "Menu", "Menü", "القائمة"]),
-    ("find", ["Find in page", "Buscar en la página", "Rechercher dans la page", "Auf der Seite suchen", "بحث في الصفحة"]),
-    ("clear_data", ["Clear browsing data", "Borrar datos de navegación", "Effacer les données de navigation", "Browserdaten löschen", "محو بيانات التصفح"]),
-    ("clear_now", ["Clear now", "Borrar ahora", "Effacer", "Jetzt löschen", "محو الآن"]),
-    ("cancel", ["Cancel", "Cancelar", "Annuler", "Abbrechen", "إلغاء"]),
+    (
+        "find",
+        [
+            "Find in page",
+            "Buscar en la página",
+            "Rechercher dans la page",
+            "Auf der Seite suchen",
+            "بحث في الصفحة",
+        ],
+    ),
+    (
+        "clear_data",
+        [
+            "Clear browsing data",
+            "Borrar datos de navegación",
+            "Effacer les données de navigation",
+            "Browserdaten löschen",
+            "محو بيانات التصفح",
+        ],
+    ),
+    (
+        "clear_now",
+        [
+            "Clear now",
+            "Borrar ahora",
+            "Effacer",
+            "Jetzt löschen",
+            "محو الآن",
+        ],
+    ),
+    (
+        "cancel",
+        ["Cancel", "Cancelar", "Annuler", "Abbrechen", "إلغاء"],
+    ),
     ("ok", ["OK", "Aceptar", "OK", "OK", "حسنًا"]),
-    ("page_dialog", ["Page dialog", "Diálogo de la página", "Boîte de dialogue de la page", "Seitendialog", "حوار الصفحة"]),
+    (
+        "page_dialog",
+        [
+            "Page dialog",
+            "Diálogo de la página",
+            "Boîte de dialogue de la page",
+            "Seitendialog",
+            "حوار الصفحة",
+        ],
+    ),
     ("ready", ["Ready", "Listo", "Prêt", "Bereit", "جاهز"]),
-    ("language", ["Language", "Idioma", "Langue", "Sprache", "اللغة"]),
-    ("language_note", [
-        "Main chrome is translated; deeper text falls back to English",
-        "La interfaz principal está traducida; el resto vuelve al inglés",
-        "L'interface principale est traduite ; le reste revient à l'anglais",
-        "Die Hauptoberfläche ist übersetzt; Tieferes fällt auf Englisch zurück",
-        "الواجهة الرئيسية مترجمة؛ والنصوص الأعمق تعود إلى الإنجليزية",
-    ]),
-    ("start_title", ["New tab", "Nueva pestaña", "Nouvel onglet", "Neuer Tab", "علامة تبويب جديدة"]),
+    (
+        "language",
+        ["Language", "Idioma", "Langue", "Sprache", "اللغة"],
+    ),
+    (
+        "language_note",
+        [
+            "Main chrome is translated; deeper text falls back to English",
+            "La interfaz principal está traducida; el resto vuelve al inglés",
+            "L'interface principale est traduite ; le reste revient à l'anglais",
+            "Die Hauptoberfläche ist übersetzt; Tieferes fällt auf Englisch zurück",
+            "الواجهة الرئيسية مترجمة؛ والنصوص الأعمق تعود إلى الإنجليزية",
+        ],
+    ),
+    (
+        "start_title",
+        [
+            "New tab",
+            "Nueva pestaña",
+            "Nouvel onglet",
+            "Neuer Tab",
+            "علامة تبويب جديدة",
+        ],
+    ),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -102,7 +222,11 @@ pub fn detect_locale(explicit: Option<&str>) -> Locale {
     }
     for var in ["CRABBY_LANG", "LANG"] {
         if let Ok(value) = std::env::var(var) {
-            let tag = value.split(['.', '@']).next().unwrap_or("").replace('_', "-");
+            let tag = value
+                .split(['.', '@'])
+                .next()
+                .unwrap_or("")
+                .replace('_', "-");
             if !tag.is_empty() && tag != "C" && tag != "POSIX" {
                 return Locale::parse(&tag);
             }

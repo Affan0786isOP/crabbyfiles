@@ -4516,9 +4516,7 @@ impl TextTransform {
             TextTransform::Capitalize => {
                 let mut chars = word.chars();
                 match chars.next() {
-                    Some(first) => {
-                        first.to_uppercase().collect::<String>() + chars.as_str()
-                    }
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
                     None => String::new(),
                 }
             }
@@ -6858,10 +6856,7 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
                 .media
                 .as_ref()
                 .is_none_or(|media| media.matches(&doc.media_env));
-            if media_ok
-                && rule.selector.pseudo_element().is_none()
-                && rule.selector.matches(path)
-            {
+            if media_ok && rule.selector.pseudo_element().is_none() && rule.selector.matches(path) {
                 matched.push((rule.selector.specificity, order, &rule.declarations));
             }
             order += 1;
@@ -6990,9 +6985,7 @@ fn resolve_content(raw: &str, el: &Element) -> Option<String> {
         } else {
             // Unsupported token (counter(), url(), quotes...):
             // skip one token, contribute nothing.
-            let end = rest
-                .find(|c: char| c.is_whitespace())
-                .unwrap_or(rest.len());
+            let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
             // A function token may contain spaces; skip to ')'.
             let end = if rest[..end].contains('(') {
                 rest.find(')').map(|i| i + 1).unwrap_or(rest.len())
@@ -12140,7 +12133,10 @@ impl fmt::Display for FetchError {
             FetchError::Http { status, reason } => {
                 write!(f, "server returned {status} {reason}")
             }
-            FetchError::TooLarge => write!(f, "response is larger than the engine limit (2 MiB page / 32 MiB download)"),
+            FetchError::TooLarge => write!(
+                f,
+                "response is larger than the engine limit (2 MiB page / 32 MiB download)"
+            ),
         }
     }
 }
@@ -12540,7 +12536,10 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         },
         body: if kind == FetchKind::Binary
             || (kind == FetchKind::Document
-                && !matches!(mime, "" | "text/plain" | "text/html" | "application/xhtml+xml"))
+                && !matches!(
+                    mime,
+                    "" | "text/plain" | "text/html" | "application/xhtml+xml"
+                ))
         {
             String::new()
         } else {
@@ -12641,8 +12640,8 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
     let truncated = bytes.len() > cap;
     let bytes = &bytes[..bytes.len().min(cap)];
     let sniffed_html = sniff_html(bytes);
-    let is_html = (matches!(ext_mime, Some("text/html")) || sniffed_html)
-        && kind == FetchKind::Document;
+    let is_html =
+        (matches!(ext_mime, Some("text/html")) || sniffed_html) && kind == FetchKind::Document;
     if kind == FetchKind::Subresource && bytes.contains(&0) {
         return Err(FetchError::Unsupported(format!(
             "{path} is not a text subresource"
@@ -13826,7 +13825,11 @@ mod tests {
         assert_eq!(plain.body, "hello world");
         let b64 = fetch("data:text/html;base64,PGgxPkJhc2U2NDwvaDE+").unwrap();
         assert_eq!(b64.body, "<h1>Base64</h1>");
-        assert!(fetch("data:image/png;base64,iVBORw==").is_err());
+        // Binary data: documents fetch as bytes; the shell
+        // renders top-level images and downloads the rest.
+        let png = fetch("data:image/png;base64,iVBORw==").unwrap();
+        assert_eq!(png.content_type, "image/png");
+        assert!(!png.bytes.is_empty());
         assert!(fetch("data:text/html").is_err());
     }
 
@@ -17535,7 +17538,10 @@ mod tests {
         assert!(texts.contains(&"Note:"), "{texts:?}");
         assert!(texts.contains(&"(done)"), "{texts:?}");
         assert!(texts.contains(&"[news]"), "{texts:?}");
-        assert!(texts.contains(&"QUIET") && texts.contains(&"WORDS"), "{texts:?}");
+        assert!(
+            texts.contains(&"QUIET") && texts.contains(&"WORDS"),
+            "{texts:?}"
+        );
         // Opacity fades text alpha and background alpha.
         assert_eq!(text_color(&layout, "FadedText").a, 127);
         assert!(layout.items.iter().any(|p| matches!(
