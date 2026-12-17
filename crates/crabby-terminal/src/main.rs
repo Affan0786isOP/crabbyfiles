@@ -54,7 +54,7 @@
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
 //! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|
-//! shell-exited|truecolor|block-selection seeds chrome focus / those
+//! shell-exited|truecolor|block-selection|xtwinops seeds chrome focus / those
 //! screenshot-QA states (issue #11);
 
 //! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
@@ -412,6 +412,35 @@ impl App {
                 self.blink_on = true;
                 true
             }
+            "xtwinops" => {
+                // Real XTWINOPS queries through the grid; the
+                // replies are captured (probe_responses) and
+                // shown escaped, exactly as a graphics client
+                // (kitty sizing) would receive them.
+                if let Some(tab) = self.tabs.active_mut() {
+                    let raw = tab.probe_responses(b"\x1b[11t\x1b[14t\x1b[16t\x1b[18t");
+                    let shown = String::from_utf8_lossy(&raw).replace('\x1b', "ESC");
+                    let mut parts = shown.split_inclusive('t');
+                    let (state, area, cell, grid) = (
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or(""),
+                    );
+                    tab.feed_output(
+                        format!(
+                            "\x1b[2J\x1b[H$ xtwinops-probe\r\nCSI 11t  window state   -> {state}\r\nCSI 14t  text area px   -> {area}\r\nCSI 16t  cell size px   -> {cell}\r\nCSI 18t  text area cells -> {grid}\r\nkitty/sixel clients size images from the cell reply;\r\nwindow manipulation from output is not honoured.\r\n$ "
+                        )
+                        .as_bytes(),
+                    );
+                }
+                self.notice = Some(
+                    "XTWINOPS reports \u{b7} cell pixels follow font zoom \u{b7} winsize carries pixels too"
+                        .into(),
+                );
+                self.blink_on = true;
+                true
+            }
             _ => false,
         }
     }
@@ -702,6 +731,20 @@ impl App {
             );
             (split.layout, session)
         });
+    }
+
+    /// Push the renderer's current cell size (font zoom
+    /// included) into every pane, so XTWINOPS 14/16 answers
+    /// and PTY winsize pixel fields match what is drawn.
+    fn sync_cell_px(&mut self, text: &Text) {
+        let w = text.mono_cell_w(self.font_size).round().max(1.0) as usize;
+        let h = cell_h(self.font_size).round().max(1.0) as usize;
+        for tab in self.tabs.iter_mut() {
+            tab.set_cell_pixel_size(w, h);
+        }
+        if let Some((_, session)) = &mut self.split {
+            session.set_cell_pixel_size(w, h);
+        }
     }
 
     fn poll_all(&mut self, primary: (usize, usize), secondary: Option<(usize, usize)>) -> bool {
@@ -2644,6 +2687,7 @@ fn main() {
         app.tabs.activate(last);
         app.blink_on = true;
     }
+    app.sync_cell_px(&text);
     if let Ok(state) = std::env::var("CRABBY_TERMINAL_RENDER_STATE") {
         app.apply_render_state(&state);
     }
@@ -2651,6 +2695,13 @@ fn main() {
         let (w, h) = (1280u32, 800u32);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
         app.poll_all(primary, secondary);
+        // XTWINOPS numbers must match the final render
+        // geometry, not the startup size: re-seed (the state
+        // clears the screen first, so this is idempotent).
+        if std::env::var("CRABBY_TERMINAL_RENDER_STATE").as_deref() == Ok("xtwinops") {
+            app.sync_cell_px(&text);
+            app.apply_render_state("xtwinops");
+        }
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_TERMINAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             // Warm draw registers controls; F6 into chrome focus
@@ -2705,6 +2756,7 @@ fn main() {
     loop {
         let (cols, rows) = grid_size(&text, w as f32, h as f32, app.font_size);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
+        app.sync_cell_px(&text);
         let mut dirty = app.poll_all(primary, secondary);
         if app.poll_a11y_commands(cols, rows) {
             dirty = true;
@@ -3198,6 +3250,24 @@ mod tests {
             Some(" 4096\n  512\n65536\n 8192")
         );
         assert!(app.notice.as_deref().unwrap().contains("Copied block"));
+    }
+
+    #[test]
+    fn xtwinops_render_state_shows_real_replies() {
+        let mut app = test_app();
+        assert!(app.apply_render_state("xtwinops"));
+        let tab = app.tabs.active().unwrap();
+        let lines = tab.search_lines().join("\n");
+        let (cols, rows) = (tab.cols(), tab.rows());
+        let (cw, ch) = tab.cell_pixel_size();
+        assert!(lines.contains("CSI 11t"), "{lines}");
+        assert!(
+            lines.contains(&format!("ESC[4;{};{}t", rows * ch, cols * cw)),
+            "{lines}"
+        );
+        assert!(lines.contains(&format!("ESC[6;{ch};{cw}t")), "{lines}");
+        assert!(lines.contains(&format!("ESC[8;{rows};{cols}t")), "{lines}");
+        assert!(app.notice.as_deref().unwrap().contains("XTWINOPS"));
     }
 
     #[test]

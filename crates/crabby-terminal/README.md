@@ -144,9 +144,20 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   reply, never silence): file/temp-file/shared-memory
   transmission (`t=f/t/s` — terminal output must not name
   local files to read), Unicode placeholders (`U=1`),
-  relative placements, animation (`a=f/a/c`). No XTWINOPS
-  pixel-size replies yet, so clients that size images from
-  the window pixel size may fall back.
+  relative placements, animation (`a=f/a/c`).
+- **XTWINOPS reports** (`CSI Ps t`, shared grid): 11 window
+  state (not iconified), 14 text-area size in pixels, 16
+  cell size in pixels, 18 text-area size in cells, 20/21
+  icon label / window title (OSC title, controls stripped).
+  Cell pixels are renderer-reported and follow font zoom in
+  the standalone terminal (fixed metrics in the embedded
+  pane); the PTY winsize pixel fields carry the same
+  geometry on Unix (ConPTY has no pixel fields, XTWINOPS
+  still answers). Window *manipulation* from program output
+  (iconify/move/resize/raise/maximize, title stack) is not
+  honoured, and position/whole-screen queries (13/15/19)
+  stay silent rather than inventing numbers the grid does
+  not know.
 - **iTerm2 inline images** (OSC 1337, same shared grid):
   `File=<args>:<base64>` (BEL or ST terminated) and the
   multipart `MultipartFile=` / `FilePart=` / `FileEnd` form

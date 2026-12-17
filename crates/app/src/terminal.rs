@@ -1,7 +1,8 @@
 //! Embedded terminal: a real PTY running the user's shell (Linux/
 //! macOS `forkpty`, Windows ConPTY), an ANSI/VT parser (SGR colors
 //! incl. 256/RGB, cursor movement, erase, scroll regions, alternate
-//! screen, OSC title, DECSET 2004 bracketed-paste mode), sixel
+//! screen, OSC title, DECSET 2004 bracketed-paste mode, XTWINOPS
+//! size/state/title reports), sixel
 //! graphics (DCS ... q, see `SixelImage`), kitty graphics
 //! (APC _ G, see `kitty_dispatch`), iTerm2 inline images
 //! (OSC 1337 `File=`/`MultipartFile=`, see `iterm2_file`), and
@@ -262,6 +263,13 @@ pub(crate) struct TermGrid {
     /// bracketed paste, so pastes are wrapped in ESC[200~..ESC[201~
     /// (see `prepare_paste`) instead of arriving as typed input.
     pub bracketed_paste: bool,
+    /// Cell size in pixels as last reported by the renderer
+    /// (zoom-aware in the standalone terminal; the embedded
+    /// pane's fixed metrics otherwise). XTWINOPS 14/16 answers
+    /// and the PTY winsize pixel fields derive from this, so
+    /// graphics clients can size images to real cells.
+    cell_px_w: usize,
+    cell_px_h: usize,
     fg: Color,
     bg: Color,
     bold: bool,
@@ -309,6 +317,8 @@ impl TermGrid {
             cursor_y: 0,
             cursor_visible: true,
             bracketed_paste: false,
+            cell_px_w: CELL_W.round() as usize,
+            cell_px_h: CELL_H as usize,
             fg: DEFAULT_FG,
             bg: DEFAULT_BG,
             bold: false,
@@ -358,6 +368,18 @@ impl TermGrid {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
+    }
+
+    /// Renderer-reported cell size in pixels (clamped to a
+    /// sane range; zero/oversized reports cannot make XTWINOPS
+    /// answers or winsize fields absurd).
+    pub fn set_cell_pixel_size(&mut self, w: usize, h: usize) {
+        self.cell_px_w = w.clamp(1, 512);
+        self.cell_px_h = h.clamp(1, 512);
+    }
+
+    pub fn cell_pixel_size(&self) -> (usize, usize) {
+        (self.cell_px_w, self.cell_px_h)
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -736,6 +758,7 @@ impl TermGrid {
                     self.respond(b"\x1b[?62;4;22c");
                 }
             }
+            b't' => self.xtwinops(&raw, &params),
             b'n' => match params.first().copied().unwrap_or(0) {
                 5 => self.respond(b"\x1b[0n"),
                 6 => {
@@ -778,6 +801,48 @@ impl TermGrid {
         if !matches!(final_byte, b'm') {
             self.wrap_pending = false;
         }
+    }
+
+    /// XTWINOPS (`CSI Ps t`): report queries only. Window
+    /// *manipulation* from program output (iconify, move,
+    /// resize, raise/lower, maximize, title stack push/pop)
+    /// is deliberately not honoured — output must not move
+    /// the user's window — and queries this grid cannot
+    /// answer honestly (window position 13, whole-screen
+    /// size 15/19: the grid knows its text area, not the
+    /// display) stay silent rather than inventing numbers.
+    /// Answered: 11 state (not iconified), 14 text-area
+    /// pixels, 16 cell pixels, 18 text-area cells, 20 icon
+    /// label / 21 window title (both the OSC title, control
+    /// characters stripped so a crafted title cannot inject
+    /// escape sequences into the reply). Unknown sub-parameter
+    /// forms (e.g. `14;2`) stay silent.
+    fn xtwinops(&mut self, raw: &str, params: &[i64]) {
+        if !raw.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return; // private / > / = forms are not XTWINOPS
+        }
+        if params.len() > 1 && params[1..].iter().any(|v| *v != 0) {
+            return;
+        }
+        let (cw, ch) = (self.cell_px_w, self.cell_px_h);
+        let reply = match params.first().copied().unwrap_or(0) {
+            11 => "\x1b[1t".to_string(),
+            14 => format!("\x1b[4;{};{}t", self.rows * ch, self.cols * cw),
+            16 => format!("\x1b[6;{ch};{cw}t"),
+            18 => format!("\x1b[8;{};{}t", self.rows, self.cols),
+            20 | 21 => {
+                let kind = if params[0] == 20 { 'L' } else { 'l' };
+                let title: String = self
+                    .title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect();
+                format!("\x1b]{kind}{title}\x1b\\")
+            }
+            _ => return,
+        };
+        self.respond(reply.as_bytes());
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -1000,8 +1065,12 @@ impl TermGrid {
                 self.state = ParseState::Ground;
             }
             b'c' => {
+                // RIS resets the screen, not the renderer's
+                // cell geometry.
                 let (cols, rows) = (self.cols, self.rows);
+                let (cw, ch) = (self.cell_px_w, self.cell_px_h);
                 *self = TermGrid::new(cols, rows);
+                self.set_cell_pixel_size(cw, ch);
             }
             _ => self.state = ParseState::Ground,
         }
@@ -2833,8 +2902,10 @@ mod pty {
             let winsize = Winsize {
                 ws_row: rows.clamp(1, u16::MAX as usize) as u16,
                 ws_col: cols.clamp(1, u16::MAX as usize) as u16,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
+                // Embedded pane's fixed cell metrics; poll()
+                // keeps these current on resize.
+                ws_xpixel: (cols * super::CELL_W.round() as usize).min(u16::MAX as usize) as u16,
+                ws_ypixel: (rows * super::CELL_H as usize).min(u16::MAX as usize) as u16,
             };
             let mut master: i32 = -1;
             // SAFETY: forkpty with valid out-pointer and winsize; the
@@ -2912,12 +2983,12 @@ mod pty {
             }
         }
 
-        pub fn resize(&self, cols: usize, rows: usize) {
+        pub fn resize(&self, cols: usize, rows: usize, xpixel: usize, ypixel: usize) {
             let winsize = Winsize {
                 ws_row: rows.clamp(1, u16::MAX as usize) as u16,
                 ws_col: cols.clamp(1, u16::MAX as usize) as u16,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
+                ws_xpixel: xpixel.min(u16::MAX as usize) as u16,
+                ws_ypixel: ypixel.min(u16::MAX as usize) as u16,
             };
             // SAFETY: TIOCSWINSZ with a valid winsize pointer.
             unsafe {
@@ -3428,7 +3499,9 @@ mod pty {
             }
         }
 
-        pub fn resize(&self, cols: usize, rows: usize) {
+        pub fn resize(&self, cols: usize, rows: usize, _xpixel: usize, _ypixel: usize) {
+            // ConPTY COORD carries cells only; pixel size is
+            // still reported via XTWINOPS 14/16.
             let (x, y) = clamp_coord(cols, rows);
             // SAFETY: hpc is our live pseudoconsole handle.
             unsafe { (self.fns.resize)(self.hpc, Coord { x, y }) };
@@ -3481,7 +3554,7 @@ mod pty {
             ))
         }
         pub fn write(&self, _bytes: &[u8]) {}
-        pub fn resize(&self, _cols: usize, _rows: usize) {}
+        pub fn resize(&self, _cols: usize, _rows: usize, _xpixel: usize, _ypixel: usize) {}
         pub fn poll_exited(&mut self) -> bool {
             true
         }
@@ -3581,11 +3654,16 @@ impl TerminalPane {
             return false;
         }
         let mut dirty = false;
+        // Fixed embedded metrics, kept in the grid so
+        // XTWINOPS answers match what views.rs draws.
+        self.grid
+            .set_cell_pixel_size(CELL_W.round() as usize, CELL_H as usize);
         if (cols, rows) != self.last_size && cols > 0 && rows > 0 {
             self.last_size = (cols, rows);
             self.grid.resize(cols, rows);
             if let Some(session) = &self.session {
-                session.resize(cols, rows);
+                let (cw, ch) = self.grid.cell_pixel_size();
+                session.resize(cols, rows, cols * cw, rows * ch);
             }
             dirty = true;
         }
@@ -4405,6 +4483,53 @@ mod tests {
         assert_eq!(replies(&mut g), "\x1b[0n");
         g.feed(b"\x1b[3;7H\x1b[6n");
         assert_eq!(replies(&mut g), "\x1b[3;7R");
+    }
+
+    #[test]
+    fn xtwinops_reports_size_state_and_title() {
+        let mut g = TermGrid::new(80, 24);
+        // Default 13pt metrics: 8x17 cell.
+        assert_eq!(g.cell_pixel_size(), (8, 17));
+        g.feed(b"\x1b[11t\x1b[14t\x1b[16t\x1b[18t");
+        assert_eq!(
+            replies(&mut g),
+            "\x1b[1t\x1b[4;408;640t\x1b[6;17;8t\x1b[8;24;80t"
+        );
+        // Renderer-reported (zoomed) metrics drive the answers,
+        // and resize is reflected immediately.
+        g.set_cell_pixel_size(12, 26);
+        g.resize(100, 30);
+        g.feed(b"\x1b[14t\x1b[16t\x1b[18t");
+        assert_eq!(
+            replies(&mut g),
+            "\x1b[4;780;1200t\x1b[6;26;12t\x1b[8;30;100t"
+        );
+        // Title reports carry the OSC title; a crafted title
+        // cannot smuggle escape sequences into the reply.
+        g.feed(b"\x1b]2;my \x01term\x02\x07");
+        g.feed(b"\x1b[20t\x1b[21t");
+        let r = replies(&mut g);
+        assert_eq!(r, "\x1b]Lmy term\x1b\\\x1b]lmy term\x1b\\");
+        // RIS keeps the renderer's cell geometry.
+        g.feed(b"\x1bc\x1b[16t");
+        assert_eq!(replies(&mut g), "\x1b[6;26;12t");
+        // Clamped metrics: zero/huge reports stay sane.
+        g.set_cell_pixel_size(0, usize::MAX);
+        assert_eq!(g.cell_pixel_size(), (1, 512));
+    }
+
+    #[test]
+    fn xtwinops_manipulation_and_unknown_queries_stay_silent() {
+        let mut g = TermGrid::new(80, 24);
+        // Manipulation (iconify/move/resize/raise/maximize,
+        // title stack), position/screen queries the grid
+        // cannot answer honestly, sub-parameter and private
+        // forms: no reply, no state change, nothing printed.
+        g.feed(b"\x1b[2t\x1b[3;100;100t\x1b[4;600;800t\x1b[5t\x1b[6t\x1b[8;40;120t\x1b[9;1t\x1b[22;2t\x1b[23;2t");
+        g.feed(b"\x1b[13t\x1b[15t\x1b[19t\x1b[14;2t\x1b[?14t\x1b[>14t\x1b[99t");
+        assert_eq!(replies(&mut g), "");
+        assert_eq!((g.cols, g.rows), (80, 24));
+        assert!(g.screen_text().iter().all(|l| l.is_empty()));
     }
 
     #[test]
