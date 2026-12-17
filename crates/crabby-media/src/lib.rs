@@ -121,9 +121,9 @@ pub use aac::{
 };
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
-    aac_tns_reflection_coefficients, decode_raw_data_block,
-    decode_raw_data_block_with_state, decode_spectral_tuple, AacChannel, AacIcsInfo,
-    AacRawDataBlock, AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools,
+    aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
+    decode_spectral_tuple, AacChannel, AacIcsInfo, AacRawDataBlock, AacTnsFilter, AacTools,
+    AacToolsState, AacUnappliedTools,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,

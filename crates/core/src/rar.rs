@@ -322,10 +322,7 @@ impl RarEntry {
                     .as_ref()
                     .is_some_and(|e| e.version == 0 && e.kdf_count <= MAX_KDF_COUNT)
         } else {
-            self.encrypted
-                && !self.solid
-                && self.algorithm_version >= 29
-                && self.salt.is_some()
+            self.encrypted && !self.solid && self.algorithm_version >= 29 && self.salt.is_some()
         }
     }
 
@@ -337,7 +334,6 @@ impl RarEntry {
             .as_ref()
             .is_some_and(|e| e.tweaked_checksums)
     }
-
 
     /// Number of volume fragments this entry's data spans in the
     /// listing it came from (1 for an unsplit entry).
