@@ -70,16 +70,41 @@ external dependencies, no telemetry):
   imports into the matching surface. Package caps (parts,
   part/total expanded size, XML depth/nodes, blocks/cells/
   slides/shapes) refuse hostile files with honest errors.
+- **OOXML writing (.docx / .xlsx)**: Export (File ribbon /
+  Ctrl+E) writes a real OPC package from the Writer / Sheets
+  models via `src/export.rs` and `crabby-core`'s `ZipWriter`:
+  content types, relationships, core properties (title),
+  `word/document.xml` + `styles.xml` + `numbering.xml`
+  (paragraph styles, explicit run bold/italic/strike/
+  underline/size/colour, alignment, spacing, bullet and
+  restarting numbered lists, tables with header row and
+  column weights), and `xl/workbook.xml` with every worksheet
+  tab (active tab preserved, sheet names sanitised to Excel's
+  rules), shared strings, deduplicated fonts/fills/number
+  formats, column widths, typed cells (number/text/boolean/
+  error, apostrophe text preserved) and formulas with cached
+  values plus `fullCalcOnLoad`. Exported files round-trip
+  through the importer above in unit tests.
 
 What does **not** exist — no compatibility is claimed:
 
-- **No OOXML/ODF writing**: import is read-only; `.docx` /
-  `.xlsx` / `.pptx` / `.odt` / `.ods` / `.odp` cannot be saved.
-  Save (File ribbon / Ctrl+S) writes the Crabby own format
-  into the working directory (stem taken from the imported
-  file name); Export (Ctrl+E) writes Writer Markdown, Sheets
-  CSV or a Slides outline. Crabby own formats and
-  `.md`/`.txt`/`.csv` open back in. There
+- **No `.pptx` or ODF writing, and no OOXML fidelity claim**:
+  import stays read-only (the imported file is never
+  overwritten); `.pptx` / `.odt` / `.ods` / `.odp` cannot be
+  written, and Slides Export is still an outline text file.
+  `.docx` / `.xlsx` export writes only what the Crabby models
+  hold — no images, headers/footers, footnotes, comments,
+  hyperlinks, merged cells, charts, conditional formatting,
+  defined names or themes — and formula text is written as
+  typed, so Crabby-only aliases (e.g. `AVG`) show `#NAME?` in
+  Excel; cells past the Excel grid are dropped and XML-1.0-
+  illegal characters stripped. The exported packages open and
+  recalculate in LibreOffice (headless conversion checked
+  2026-12-16) and round-trip through the Crabby importer in
+  unit tests, but have not been opened in real Word/Excel. Save (File ribbon / Ctrl+S)
+  writes the Crabby own format into the working directory
+  (stem taken from the imported file name). Crabby own formats
+  and `.md`/`.txt`/`.csv` open back in. There
   is no native file dialog yet: opening is via `--open`, a
   positional file argument (`.desktop %F`), or the in-window
   File > Open / Ctrl+O path prompt; a failed import shows an
@@ -97,8 +122,8 @@ What does **not** exist — no compatibility is claimed:
   Excel functions and cross-sheet ODS formulas keep their
   cached values) are approximated or reported. Imported
   worksheets all appear on the bottom sheet tabs and are
-  editable; Save/Export write the active sheet only (the
-  status line says so).
+  editable; Save writes the active sheet only (the status line
+  says so), Export writes all of them as `.xlsx`.
 - Writer editing is append-oriented in the window: typing goes
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
@@ -108,8 +133,9 @@ What does **not** exist — no compatibility is claimed:
   flow), no print/PDF export, no track changes or comments.
   Find is wired; replace-all exists in the model but has no
   GUI yet.
-- Sheets has no cross-sheet formulas and Save/Export write
-  the active sheet only; no charts as
+- Sheets has no cross-sheet formulas and Save writes the
+  active sheet only (Export writes the whole workbook); no
+  charts as
   cell objects (the inspector chart is derived from D2:D7),
   no pivot tables, conditional formatting, data validation,
   named ranges, array formulas, a date/time cell type

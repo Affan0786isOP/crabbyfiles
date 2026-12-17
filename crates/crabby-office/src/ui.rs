@@ -9,6 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::export::{export_docx, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
@@ -47,8 +48,9 @@ pub struct OfficeApp {
     pub sheet: Sheet,
     /// Other worksheets of the workbook, each with its original
     /// tab index. The bottom sheet tabs switch the active sheet
-    /// in place (edits are kept); Save/Export write the active
-    /// sheet only, which the status line states honestly.
+    /// in place (edits are kept); Save writes the active sheet
+    /// only (stated honestly in the status line), while Export
+    /// writes the whole workbook as .xlsx.
     pub extra_sheets: Vec<(usize, Sheet)>,
     /// Tab index of the active sheet within the workbook.
     pub sheet_index: usize,
@@ -173,7 +175,7 @@ impl OfficeApp {
         } else {
             format!(
                 "{source_name}: {summary} {} sheet(s) on the bottom tabs; \
-                 Save/Export write the active sheet.",
+                 Save writes the active sheet; Export writes all sheets as .xlsx.",
                 self.extra_sheets.len() + 1
             )
         };
@@ -298,7 +300,7 @@ impl OfficeApp {
         self.sheet_index = index;
         self.sheet_edit = None;
         self.status = format!(
-            "Sheet {} of {}: {}. Save/Export write this sheet.",
+            "Sheet {} of {}: {}. Save writes this sheet; Export writes all sheets as .xlsx.",
             index + 1,
             self.extra_sheets.len() + 1,
             self.sheet.name
@@ -344,15 +346,29 @@ impl OfficeApp {
         };
     }
 
-    /// Interchange export payload: Writer Markdown, Sheets CSV,
-    /// Slides outline text (all engine serializers).
-    pub fn export_payload(&self) -> (String, String) {
+    /// Interchange export payload: Writer `.docx`, Sheets
+    /// `.xlsx` (every worksheet tab, active tab preserved),
+    /// Slides outline text (no `.pptx` writer yet).
+    pub fn export_payload(&self) -> (String, Vec<u8>) {
         let (name, _) = self.save_payload();
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
         match self.mode {
-            AppMode::Writer => (format!("{stem}.md"), self.doc.to_markdown()),
-            AppMode::Sheets => (format!("{stem}.csv"), self.sheet.to_csv()),
-            AppMode::Slides => (format!("{stem}-outline.txt"), self.deck.outline()),
+            AppMode::Writer => (format!("{stem}.docx"), export_docx(&self.doc)),
+            AppMode::Sheets => {
+                let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
+                ordered.push((self.sheet_index, self.sheet.clone()));
+                ordered.sort_by_key(|(i, _)| *i);
+                let active = ordered
+                    .iter()
+                    .position(|(i, _)| *i == self.sheet_index)
+                    .unwrap_or(0);
+                let sheets: Vec<Sheet> = ordered.into_iter().map(|(_, sh)| sh).collect();
+                (format!("{stem}.xlsx"), export_xlsx(&sheets, active))
+            }
+            AppMode::Slides => (
+                format!("{stem}-outline.txt"),
+                self.deck.outline().into_bytes(),
+            ),
         }
     }
 
@@ -1309,9 +1325,9 @@ const fn b(id: &'static str, label: &'static str, glyph: &'static str) -> Ribbon
 fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
-    // (File > Open is the in-window path prompt; Save/Export
-    // really write Crabby/interchange files to the working
-    // directory; there is no native file dialog yet.)
+    // (File > Open is the in-window path prompt; Save writes
+    // the Crabby format and Export writes .docx/.xlsx/outline
+    // to the working directory; no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
             label: "File",
@@ -2686,7 +2702,7 @@ fn draw_writer(
     p.border(note, 10.0, 1.0, CRAB.with_alpha(110));
     for (i, line) in text
         .wrap(
-            "Exports: plain text + Markdown subset. Import is read-only.",
+            "Export writes .docx (Ctrl+E). Import is read-only.",
             11.5,
             insp_w - 48.0,
             3,
@@ -2958,7 +2974,7 @@ fn draw_sheets(
     // are drawn just below).
     text.draw_right(
         p,
-        "CSV + .crabsheet export",
+        "Export .xlsx (all tabs)",
         grid.right() - 16.0,
         grid.bottom() - 16.0,
         11.0,
@@ -4189,13 +4205,18 @@ mod gui_wiring_tests {
         assert!(app.switch_sheet(0));
         assert_eq!(app.sheet.name, "Harbor Budget");
         assert!(!app.switch_sheet(99));
-        let (name, csv) = app.export_payload();
-        assert!(name.ends_with(".csv"), "{name}");
-        assert!(!csv.is_empty());
+        let (name, xlsx) = app.export_payload();
+        assert!(name.ends_with(".xlsx"), "{name}");
+        // Both worksheet tabs are in the workbook, active kept.
+        let (sheets, report) =
+            crate::import::import_xlsx_bytes(&xlsx).expect("exported xlsx reimports");
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(report.active_sheet, 0);
         app.mode = AppMode::Writer;
-        let (name, md) = app.export_payload();
-        assert!(name.ends_with(".md"), "{name}");
-        assert!(!md.is_empty());
+        let (name, docx) = app.export_payload();
+        assert!(name.ends_with(".docx"), "{name}");
+        let (doc, _) = crate::import::import_docx_bytes(&docx).expect("exported docx reimports");
+        assert_eq!(doc.title, app.doc.title);
         app.mode = AppMode::Slides;
         let (name, outline) = app.export_payload();
         assert!(name.ends_with("-outline.txt"), "{name}");

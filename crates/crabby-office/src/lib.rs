@@ -23,17 +23,21 @@
 //!
 //! [`import`] is read-only OOXML/ODF import (.docx/.xlsx/.pptx
 //! and .odt/.ods/.odp) into the three models, with unsupported
-//! features reported as warnings rather than faked. There is
-//! no OOXML/ODF *writing*: saving uses the Crabby own formats.
+//! features reported as warnings rather than faked. [`export`]
+//! writes Writer documents as `.docx` and Sheets workbooks as
+//! `.xlsx` (no `.pptx` or ODF writing yet); saving still uses
+//! the Crabby own formats.
 //!
 //! Honest limits live in `GAPS.md` in this crate.
 
+pub mod export;
 pub mod import;
 pub mod sheet;
 pub mod slides;
 pub mod ui;
 pub mod writer;
 
+pub use export::{export_docx, export_xlsx};
 pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
 pub use sheet::{CellAddr, CellValue, Sheet};
 pub use slides::{Deck, Shape, ShapeKind, Slide};
