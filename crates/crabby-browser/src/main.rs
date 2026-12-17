@@ -1099,7 +1099,7 @@ impl App {
                         "Loaded {}; following script navigation to {target}",
                         fetched.final_url
                     )
-                } else if fetched.truncated {
+                } else if fetched.body_truncated {
                     format!(
                         "Loaded {} (truncated at 2 MiB engine limit)",
                         fetched.final_url
@@ -1123,7 +1123,7 @@ impl App {
                 self.page = Some(LoadedPage {
                     url: fetched.final_url,
                     doc,
-                    truncated: fetched.truncated,
+                    truncated: fetched.body_truncated,
                     runtime,
                 });
                 Some((final_url, title))

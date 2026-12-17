@@ -20,7 +20,12 @@
 //! facade does not fetch or render pages). `start_download`
 //! is real: it fetches through the engine (32 MiB cap) and
 //! saves atomically to the Downloads folder, always with
-//! explicit confirmation. There is no bookmark import (bulk
+//! explicit confirmation. Agent downloads are public
+//! http/https only: `file:`/`data:` and loopback/private/
+//! link-local hosts are refused even with confirmation, so
+//! an agent call can never copy a local file (e.g. a private
+//! key) into Downloads or reach an internal service; the
+//! GUI's user-initiated file downloads are unaffected. There is no bookmark import (bulk
 //! state replacement), and no way to read cookie/cache/storage
 //! contents (counts only; values are never exposed).
 //! Library facade only, not a network service or MCP endpoint;
@@ -690,20 +695,42 @@ impl AgentApi {
         now: i64,
         dest_dir: Option<&std::path::Path>,
     ) -> Result<Download, String> {
+        self.start_download_with(url, confirmed, now, dest_dir, crate::engine::fetch_download)
+    }
+
+    fn start_download_with(
+        &mut self,
+        url: &str,
+        confirmed: bool,
+        now: i64,
+        dest_dir: Option<&std::path::Path>,
+        fetch: impl FnOnce(&str) -> Result<crate::engine::Fetched, crate::engine::FetchError>,
+    ) -> Result<Download, String> {
         self.gate_destructive("start_download", confirmed, now)?;
-        let scheme_ok =
-            url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://");
-        if !scheme_ok || crate::engine::is_blocked_link(url) {
-            self.log(
-                now,
-                "start_download",
-                format!("refused scheme for {url:?}"),
-                false,
-                "no state changed",
-            );
-            return Err(format!("download refused for non-http(s)/file URL: {url}"));
+        // Public http/https only, checked before any fetch:
+        // file:/data: would copy local files into Downloads,
+        // loopback/private/link-local would reach internal
+        // services. Confirmation does not override this.
+        let mut url = match crate::engine::validate_download_url(url) {
+            Ok(url) => url,
+            Err(reason) => {
+                self.log(
+                    now,
+                    "start_download",
+                    format!("refused download URL {url:?}: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+        };
+        // HTTPS-only applies to agent downloads too (public
+        // hosts only reach this point, so no local exemption).
+        if self.privacy.https_only && url.starts_with("http://") {
+            url = format!("https://{}", &url["http://".len()..]);
         }
-        let fetched = match crate::engine::fetch(url) {
+        let url = url.as_str();
+        let fetched = match fetch(url) {
             Ok(fetched) => fetched,
             Err(e) => {
                 let id = self.downloads.start(url, None, now.max(0) as u64);
@@ -996,9 +1023,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("report.txt");
-        std::fs::write(&source, b"hello download").unwrap();
-        let url = format!("file://{}", source.display());
         let mut api = demo_api(AgentPermissions {
             can_read: true,
             can_read_history: false,
@@ -1008,11 +1032,55 @@ mod tests {
         let now = 1_700_000_200;
         // Confirmation always required, even with it disabled
         // for ordinary control.
-        assert!(api.start_download(&url, false, now, Some(&dir)).is_err());
         assert!(api
-            .start_download("javascript:alert(1)", true, now, Some(&dir))
+            .start_download("https://example.com/report.txt", false, now, Some(&dir))
             .is_err());
-        let done = api.start_download(&url, true, now, Some(&dir)).unwrap();
+        // Local/private targets are refused even confirmed:
+        // an agent download must never copy a local file or
+        // reach an internal service into Downloads.
+        for url in [
+            "javascript:alert(1)",
+            "file:///home/user/.ssh/id_rsa",
+            "FILE:///etc/passwd",
+            "data:text/plain,hello",
+            "http://127.0.0.1:8080/admin",
+            "http://2130706433/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/router",
+            "https://localhost/secret",
+        ] {
+            assert!(
+                api.start_download(url, true, now, Some(&dir)).is_err(),
+                "{url}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // Success path via injected fetch (public hosts only
+        // reach the fetcher; https-only upgrades http first).
+        let done = api
+            .start_download_with(
+                "http://example.com/report.txt",
+                true,
+                now,
+                Some(&dir),
+                |url| {
+                    assert_eq!(url, "https://example.com/report.txt");
+                    Ok(crate::engine::Fetched {
+                        final_url: url.to_string(),
+                        status: 200,
+                        content_type: "text/plain".into(),
+                        body: "hello download".into(),
+                        bytes: b"hello download".to_vec(),
+                        is_html: false,
+                        headers: vec![("content-type".into(), "text/plain".into())],
+                        status_text: "OK".into(),
+                        truncated: false,
+                        body_truncated: false,
+                        from_cache: false,
+                    })
+                },
+            )
+            .unwrap();
         assert_eq!(done.state, crate::library::DownloadState::Complete);
         let saved = done.saved_path.expect("saved path");
         assert_eq!(std::fs::read(&saved).unwrap(), b"hello download");
