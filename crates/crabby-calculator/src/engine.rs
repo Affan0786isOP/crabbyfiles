@@ -10,10 +10,16 @@
 //!   primary := number | constant | func '(' expr ')' | '(' expr ')'
 //!            | multifunc '(' expr (',' expr)* ')'
 //!
-//! Multi-argument functions: `min`/`max`/`gcd`/`lcm`/`hypot`
-//! (variadic), `ncr`/`npr`/`atan2`/`logb`/`nthroot`/`pow`
-//! (exactly two). Inside a multi-argument call a comma is the
-//! argument separator, so thousands grouping is not recognised
+//! Multi-argument functions: `min`/`max`/`gcd`/`lcm`/`hypot`/
+//! `sum`/`mean`/`avg`/`product`/`median` (variadic),
+//! `ncr`/`npr`/`atan2`/`logb`/`nthroot`/`pow` (exactly two) and
+//! `clamp` (exactly three). Single-argument functions include
+//! reciprocal trig/hyperbolic (`sec`/`csc`/`cot`, `sech`/`csch`/
+//! `coth`) and their inverses, `log10`, `exp2`, `expm1`, `log1p`,
+//! and angle conversion `deg` (radians to degrees) / `rad`
+//! (degrees to radians), independent of the angle mode.
+//! Constants: `pi`, `e`, `tau`, `phi`, `egamma` (Euler-Mascheroni).
+//! Inside a multi-argument call a comma is the argument separator, so thousands grouping is not recognised
 //! there (`min(1,234)` is the smaller of 1 and 234; write
 //! `min(1234, 5)` for a grouped value). Everywhere else commas
 //! keep grouping thousands (`1,234+1`, `sqrt(1,234)`).
@@ -26,7 +32,9 @@
 //!
 //! Trig functions honour the angle mode; inverse trig returns in
 //! the angle mode. All domain errors are typed, never NaN leaks:
-//! a non-finite or NaN result is an error, not a display value.
+//! a non-finite or NaN result is an error, not a display value,
+//! including intermediate overflow (`min(10^400, 5)` is Overflow,
+//! not 5) and out-of-range literals (`1e400`).
 
 use std::fmt;
 
@@ -95,6 +103,19 @@ impl fmt::Display for CalcError {
 }
 
 impl std::error::Error for CalcError {}
+
+/// Every intermediate value must stay finite: overflow is a
+/// typed error at the operation that produces it, so it cannot
+/// be laundered back into range by an enclosing call.
+fn checked(v: f64) -> Result<f64, CalcError> {
+    if v.is_nan() {
+        Err(CalcError::Domain("result is not a real number".into()))
+    } else if v.is_infinite() {
+        Err(CalcError::Overflow)
+    } else {
+        Ok(v)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -228,6 +249,9 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                 let value: f64 = text
                     .parse()
                     .map_err(|_| CalcError::UnexpectedChar(c, start))?;
+                if !value.is_finite() {
+                    return Err(CalcError::Overflow);
+                }
                 toks.push(Tok::Num(value));
             }
             _ if c.is_ascii_alphabetic() || c == '_' => {
@@ -276,11 +300,11 @@ impl Parser {
             match self.peek() {
                 Some(Tok::Plus) => {
                     self.bump();
-                    v += self.term()?;
+                    v = checked(v + self.term()?)?;
                 }
                 Some(Tok::Minus) => {
                     self.bump();
-                    v -= self.term()?;
+                    v = checked(v - self.term()?)?;
                 }
                 _ => return Ok(v),
             }
@@ -293,7 +317,7 @@ impl Parser {
             match self.peek() {
                 Some(Tok::Star) => {
                     self.bump();
-                    v *= self.unary()?;
+                    v = checked(v * self.unary()?)?;
                 }
                 Some(Tok::Slash) => {
                     self.bump();
@@ -301,7 +325,7 @@ impl Parser {
                     if d == 0.0 {
                         return Err(CalcError::DivideByZero);
                     }
-                    v /= d;
+                    v = checked(v / d)?;
                 }
                 Some(Tok::Ident(name)) if name == "mod" => {
                     self.bump();
@@ -309,7 +333,7 @@ impl Parser {
                     if d == 0.0 {
                         return Err(CalcError::DivideByZero);
                     }
-                    v %= d;
+                    v = checked(v % d)?;
                 }
                 Some(Tok::Percent) if starts_operand(self.peek2()) => {
                     // Binary modulo: 10 % 3.
@@ -318,11 +342,11 @@ impl Parser {
                     if d == 0.0 {
                         return Err(CalcError::DivideByZero);
                     }
-                    v %= d;
+                    v = checked(v % d)?;
                 }
                 Some(Tok::LParen) | Some(Tok::Ident(_)) => {
                     // Implicit multiplication: 2(3+1), 2pi, 3sin(30).
-                    v *= self.unary()?;
+                    v = checked(v * self.unary()?)?;
                 }
                 _ => return Ok(v),
             }
@@ -354,7 +378,7 @@ impl Parser {
                     "{base} raised to {exp} is not a real number"
                 )));
             }
-            Ok(v)
+            checked(v)
         } else {
             Ok(base)
         }
@@ -399,6 +423,7 @@ impl Parser {
             "e" => return Ok(std::f64::consts::E),
             "tau" => return Ok(std::f64::consts::TAU),
             "phi" => return Ok(std::f64::consts::GOLDEN_RATIO),
+            "egamma" => return Ok(std::f64::consts::EULER_GAMMA),
             "x" => {
                 if let Some(v) = self.var_x {
                     return Ok(v);
@@ -505,6 +530,12 @@ pub fn is_multi_arg_function(name: &str) -> bool {
             | "logb"
             | "nthroot"
             | "pow"
+            | "sum"
+            | "mean"
+            | "avg"
+            | "product"
+            | "median"
+            | "clamp"
     )
 }
 
@@ -538,6 +569,21 @@ pub fn is_function(name: &str) -> bool {
                 | "asinh"
                 | "acosh"
                 | "atanh"
+                | "sec"
+                | "csc"
+                | "cot"
+                | "asec"
+                | "acsc"
+                | "acot"
+                | "sech"
+                | "csch"
+                | "coth"
+                | "log10"
+                | "exp2"
+                | "expm1"
+                | "log1p"
+                | "deg"
+                | "rad"
         )
 }
 
@@ -625,12 +671,80 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             }
             x.atanh()
         }
+        "sec" => {
+            let c = mode.to_rad(x).cos();
+            if c.abs() < 1e-15 {
+                return Err(CalcError::Domain("sec is undefined there".into()));
+            }
+            1.0 / c
+        }
+        "csc" => {
+            let s = mode.to_rad(x).sin();
+            if s.abs() < 1e-15 {
+                return Err(CalcError::Domain("csc is undefined there".into()));
+            }
+            1.0 / s
+        }
+        "cot" => {
+            let r = mode.to_rad(x);
+            if r.sin().abs() < 1e-15 {
+                return Err(CalcError::Domain("cot is undefined there".into()));
+            }
+            r.cos() / r.sin()
+        }
+        "asec" => {
+            if x.abs() < 1.0 {
+                return Err(CalcError::Domain("asec needs |x| >= 1".into()));
+            }
+            mode.from_rad((1.0 / x).acos())
+        }
+        "acsc" => {
+            if x.abs() < 1.0 {
+                return Err(CalcError::Domain("acsc needs |x| >= 1".into()));
+            }
+            mode.from_rad((1.0 / x).asin())
+        }
+        "acot" => {
+            // Range (0, pi), matching atan2(1, x); acot(0) = pi/2.
+            mode.from_rad(1.0f64.atan2(x))
+        }
+        "sech" => 1.0 / x.cosh(),
+        "csch" => {
+            if x == 0.0 {
+                return Err(CalcError::Domain("csch(0) is undefined".into()));
+            }
+            1.0 / x.sinh()
+        }
+        "coth" => {
+            if x == 0.0 {
+                return Err(CalcError::Domain("coth(0) is undefined".into()));
+            }
+            x.cosh() / x.sinh()
+        }
+        "log10" => {
+            if x <= 0.0 {
+                return Err(CalcError::Domain("log10 needs a positive value".into()));
+            }
+            x.log10()
+        }
+        "exp2" => x.exp2(),
+        "expm1" => x.exp_m1(),
+        "log1p" => {
+            if x <= -1.0 {
+                return Err(CalcError::Domain("log1p needs a value > -1".into()));
+            }
+            x.ln_1p()
+        }
+        "deg" => x * 180.0 / std::f64::consts::PI,
+        "rad" => x * std::f64::consts::PI / 180.0,
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
         Err(CalcError::Domain(format!(
             "{name}({x}) is not a real number"
         )))
+    } else if v.is_infinite() {
+        Err(CalcError::Overflow)
     } else {
         Ok(v)
     }
@@ -781,6 +895,58 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             }
             v
         }
+        "sum" | "mean" | "avg" => {
+            // Scale by the largest magnitude first, so a sum that
+            // cancels back into range (1e308 + 1e308 - 1e308)
+            // is computed instead of overflowing midway, and
+            // mean(1e308, 1e308) is 1e308, not Overflow.
+            let scale = args.iter().fold(0.0f64, |m, a| m.max(a.abs()));
+            if scale == 0.0 {
+                0.0
+            } else {
+                let scaled: f64 = args.iter().map(|a| a / scale).sum();
+                if name == "sum" {
+                    scaled * scale
+                } else {
+                    scaled / args.len() as f64 * scale
+                }
+            }
+        }
+        "product" => {
+            if args.contains(&0.0) {
+                0.0
+            } else {
+                args.iter().product()
+            }
+        }
+        "median" => {
+            let mut sorted = args.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mid = sorted.len() / 2;
+            if sorted.len() % 2 == 1 {
+                sorted[mid]
+            } else {
+                // Halve before adding: median(1e308, 1e308)
+                // must not overflow through the sum.
+                sorted[mid - 1] / 2.0 + sorted[mid] / 2.0
+            }
+        }
+        "clamp" => match args {
+            [x, lo, hi] => {
+                if lo > hi {
+                    return Err(CalcError::Domain(
+                        "clamp needs lower bound <= upper bound".into(),
+                    ));
+                }
+                x.clamp(*lo, *hi)
+            }
+            _ => {
+                return Err(CalcError::WrongArity(format!(
+                    "clamp takes exactly 3 arguments, got {}",
+                    args.len()
+                )))
+            }
+        },
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
@@ -1259,6 +1425,126 @@ mod tests {
             evaluate("pow(10,400)", AngleMode::Deg),
             Err(CalcError::Overflow)
         );
+    }
+
+    #[test]
+    fn reciprocal_trig_and_hyperbolic() {
+        close(ev("sec(60)"), 2.0);
+        close(ev("csc(30)"), 2.0);
+        close(ev("cot(45)"), 1.0);
+        close(ev("asec(2)"), 60.0);
+        close(ev("acsc(2)"), 30.0);
+        close(ev("acot(1)"), 45.0);
+        close(ev("acot(0)"), 90.0);
+        close(ev("acot(-1)"), 135.0);
+        close(
+            evaluate("asec(2)", AngleMode::Rad).unwrap(),
+            std::f64::consts::FRAC_PI_3,
+        );
+        close(ev("sech(0)"), 1.0);
+        assert!((ev("csch(1)") - 1.0 / 1.0f64.sinh()).abs() < 1e-12);
+        assert!((ev("coth(1)") - 1.0 / 1.0f64.tanh()).abs() < 1e-12);
+        for expr in [
+            "sec(90)",
+            "csc(0)",
+            "cot(0)",
+            "cot(180)",
+            "asec(0.5)",
+            "acsc(0)",
+            "csch(0)",
+            "coth(0)",
+        ] {
+            assert!(
+                matches!(evaluate(expr, AngleMode::Deg), Err(CalcError::Domain(_))),
+                "{expr}: {:?}",
+                evaluate(expr, AngleMode::Deg)
+            );
+        }
+    }
+
+    #[test]
+    fn aliases_conversions_and_constant() {
+        close(ev("log10(1000)"), 3.0);
+        close(ev("exp2(10)"), 1024.0);
+        assert!((ev("expm1(1)") - (std::f64::consts::E - 1.0)).abs() < 1e-12);
+        assert!((ev("log1p(e-1)") - 1.0).abs() < 1e-12);
+        // Small-argument precision the naive forms lose.
+        assert!((ev("expm1(1e-12)") - 1e-12).abs() < 1e-24);
+        assert!((ev("log1p(1e-12)") - 1e-12).abs() < 1e-24);
+        close(ev("deg(pi)"), 180.0);
+        close(ev("rad(180)"), std::f64::consts::PI);
+        // Conversion ignores the angle mode by definition.
+        close(evaluate("deg(pi)", AngleMode::Rad).unwrap(), 180.0);
+        assert!((ev("egamma") - 0.577_215_664_901_532_9).abs() < 1e-15);
+        assert!(matches!(
+            evaluate("log1p(-1)", AngleMode::Deg),
+            Err(CalcError::Domain(_))
+        ));
+        assert!(matches!(
+            evaluate("log10(0)", AngleMode::Deg),
+            Err(CalcError::Domain(_))
+        ));
+    }
+
+    #[test]
+    fn aggregate_multi_arg_functions() {
+        close(ev("sum(1,2,3,4)"), 10.0);
+        close(ev("sum(7)"), 7.0);
+        close(ev("mean(2,4,9)"), 5.0);
+        close(ev("avg(2,4,9)"), 5.0);
+        close(ev("product(2,3,4)"), 24.0);
+        close(ev("median(9,1,5)"), 5.0);
+        close(ev("median(4,1,3,2)"), 2.5);
+        close(ev("median(7)"), 7.0);
+        close(ev("clamp(15,0,10)"), 10.0);
+        close(ev("clamp(-3,0,10)"), 0.0);
+        close(ev("clamp(5,0,10)"), 5.0);
+        close(ev("2sum(1,2)"), 6.0);
+        // Overflow-safe aggregates: cancellation and huge means.
+        close(ev("sum(1e308,1e308,-1e308)"), 1e308);
+        close(ev("mean(1e308,1e308)"), 1e308);
+        close(ev("median(1e308,1e308)"), 1e308);
+        close(ev("product(1e308,10,0)"), 0.0);
+        assert_eq!(
+            evaluate("sum(1e308,1e308)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
+        assert_eq!(
+            evaluate("product(1e308,10)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
+        assert!(matches!(
+            evaluate("clamp(1,10,0)", AngleMode::Deg),
+            Err(CalcError::Domain(_))
+        ));
+        assert!(matches!(
+            evaluate("clamp(1,2)", AngleMode::Deg),
+            Err(CalcError::WrongArity(_))
+        ));
+        assert!(matches!(
+            evaluate("sum()", AngleMode::Deg),
+            Err(CalcError::WrongArity(_))
+        ));
+    }
+
+    #[test]
+    fn intermediate_overflow_is_not_laundered() {
+        for expr in [
+            "min(10^400,5)",
+            "min(exp(1000),5)",
+            "min(1e400,5)",
+            "1e308*10/10",
+            "1e308+1e308-1e308",
+            "pow(0,-1)",
+            "0^-1",
+            "sqrt(exp(1000))",
+        ] {
+            assert_eq!(
+                evaluate(expr, AngleMode::Deg),
+                Err(CalcError::Overflow),
+                "{expr}"
+            );
+        }
     }
 
     #[test]

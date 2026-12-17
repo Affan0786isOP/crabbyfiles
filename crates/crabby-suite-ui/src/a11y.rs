@@ -341,9 +341,13 @@ impl SuiteA11y {
                     focused: self.is_focused(id),
                     checked: meta.checked,
                     selected: meta.selected,
+                    expanded: meta.expanded.unwrap_or(false),
                     disabled: meta.disabled,
                     ..Default::default()
                 });
+            if let Some(level) = meta.level {
+                node = node.level(level);
+            }
             if let Some(shortcut) = &meta.shortcut {
                 node = node.shortcut(shortcut.clone());
             }
@@ -355,7 +359,8 @@ impl SuiteA11y {
                         let role = match meta.role {
                             Role::Tab => Role::TabList,
                             Role::MenuItem => Role::Menu,
-                            Role::ListItem | Role::TreeItem => Role::List,
+                            Role::ListItem => Role::List,
+                            Role::TreeItem => Role::Tree,
                             _ => Role::Toolbar,
                         };
                         let g = SemanticNode::new(role, group.clone(), *rect)
@@ -502,6 +507,43 @@ mod tests {
             HitMeta::button("Delete").disabled(true),
         );
         h
+    }
+
+    #[test]
+    fn tree_item_expanded_and_level_reach_semantic_tree() {
+        let mut h = Hits::default();
+        h.push_semantic(
+            Rect::new(16.0, 70.0, 300.0, 30.0),
+            "proc:10",
+            HitMeta::button("shell, level 2, 2 children, expanded")
+                .role(Role::TreeItem)
+                .group("Processes")
+                .expanded(Some(true))
+                .level(Some(2)),
+        );
+        h.push_semantic(
+            Rect::new(16.0, 100.0, 300.0, 30.0),
+            "proc:11",
+            HitMeta::button("editor, level 3")
+                .role(Role::TreeItem)
+                .group("Processes")
+                .level(Some(3)),
+        );
+        let mut a = SuiteA11y::default();
+        a.sync_hits(&h);
+        let tree = a.semantic_tree("Task Manager", Rect::new(0.0, 0.0, 800.0, 600.0));
+        let group = tree
+            .children
+            .iter()
+            .find(|n| n.action_id.as_deref() == Some("group:Processes"))
+            .expect("processes group");
+        assert_eq!(group.role, Role::Tree);
+        let shell = &group.children[0];
+        assert!(shell.state.expanded);
+        assert_eq!(shell.level, Some(2));
+        let leaf = &group.children[1];
+        assert!(!leaf.state.expanded);
+        assert_eq!(leaf.level, Some(3));
     }
 
     #[test]

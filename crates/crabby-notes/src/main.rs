@@ -47,8 +47,12 @@ use std::time::{Duration, Instant};
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
+    export_all_markdown, export_note_markdown, export_notebook_markdown, link_summary, load_store,
+    now_unix, orphan_notes, outgoing_links, parse_markdown, related_notes, relative_date,
+    rename_note, restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify,
+    EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
+    export_all_markdown_with_attachments, export_note_markdown, link_summary, load_store, now_unix,
+    orphan_notes, outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
     restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
     Resolution, SearchIndex, Span, Store, View,
 };
@@ -1025,6 +1029,47 @@ impl App {
                 self.panel = Some(Panel::Library);
                 self.status = "Library totals, attachment audit and markdown export.".into();
             }
+            Some("export-notebook") => {
+                // Work notebook view + Library panel, so the
+                // notebook-export button names its target. No
+                // files are written for a screenshot state.
+                let notebook = self
+                    .store
+                    .notebooks
+                    .iter()
+                    .find(|nb| nb.name == "Work")
+                    .or_else(|| self.store.notebooks.first())
+                    .map(|nb| (nb.id, nb.name.clone()));
+                if let Some((id, name)) = notebook {
+                    self.view = View::Notebook(id);
+                    self.query.clear();
+                    self.selected = self.visible_ids().first().copied();
+                    self.sync_buffers();
+                    self.panel = Some(Panel::Library);
+                    self.status = format!(
+                        "Export the {name} notebook's live notes as markdown from Library."
+                    );
+                }
+            }
+            Some("export") => {
+                // Library panel with the attachment-bearing demo
+                // note selected: export-all copies attachment
+                // files alongside the markdown.
+                self.panel = Some(Panel::Library);
+                if let Some(id) = self
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| !n.attachments.is_empty() && !n.trashed)
+                    .map(|n| n.id)
+                {
+                    self.selected = Some(id);
+                    self.sync_buffers();
+                }
+                self.status =
+                    "Export all writes markdown plus attachment files; import keeps timestamps."
+                        .into();
+            }
             Some("search") => {
                 self.query = "markdown #demo".into();
                 self.focus = Focus::Search;
@@ -1101,6 +1146,38 @@ impl App {
                 self.sync_buffers();
                 self.status = "No notes match that search. Clear it to see every note.".into();
             }
+            Some("tag-view") => {
+                // The sidebar tag slice (distinct from the "+ Tag"
+                // input state): every live demo note carries #demo,
+                // archived/trashed ones stay out.
+                self.view = View::Tag("demo".into());
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.status = "#demo tag: every live note carrying that tag.".into();
+            }
+            Some("unfiled") => {
+                // Real unfiled note on the demo store (the seeded
+                // unfiled note is trashed, so Unfiled starts empty):
+                // quick capture with no notebook and no tags.
+                let id = self.store.create_note(
+                    "Quick capture (demo)",
+                    "# Quick capture\n\nJotted down before filing:\n\n- [ ] File this under a notebook\n- [x] Captured without choosing one first\n",
+                    None,
+                    now_unix(),
+                );
+                self.view = View::Unfiled;
+                self.query.clear();
+                self.selected = Some(id);
+                self.after_change("Unfiled: notes not in any notebook yet.");
+                self.selected = Some(id);
+                self.sync_buffers();
+            }
+            Some("new-note") => {
+                // The real "+ Note" action: an Untitled note with
+                // the title field focused for typing.
+                self.new_note();
+            }
             _ => {}
         }
     }
@@ -1169,6 +1246,23 @@ impl App {
         }
     }
 
+    /// A fresh export folder beside the store file (cwd in demo
+    /// mode); earlier exports are never overwritten.
+    fn unique_export_dir(&self, name: &str) -> PathBuf {
+        let base = self
+            .store_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut dir = base.join(name);
+        let mut n = 2;
+        while dir.exists() {
+            dir = base.join(format!("{name}-{n}"));
+            n += 1;
+        }
+        dir
+    }
+
     /// Inspector-panel actions (also used by the GUI tests).
     fn panel_action(&mut self, id: &str) {
         let now = now_unix();
@@ -1187,6 +1281,10 @@ impl App {
                 }
             }
             "export-all" => {
+                let dir = self.unique_export_dir("crabby-notes-export");
+                match export_all_markdown(&self.store, &dir) {
+                    Ok(paths) => {
+                        self.status = format!("Exported {} notes to {}", paths.len(), dir.display())
                 let base = self
                     .store_path
                     .as_ref()
@@ -1199,11 +1297,58 @@ impl App {
                     dir = base.join(format!("crabby-notes-export-{n}"));
                     n += 1;
                 }
-                match export_all_markdown(&self.store, &dir) {
-                    Ok(paths) => {
-                        self.status = format!("Exported {} notes to {}", paths.len(), dir.display())
+                // Attachment files copy alongside the notes from
+                // the store folder, so embeds still resolve.
+                match export_all_markdown_with_attachments(&self.store, &dir, Some(&base)) {
+                    Ok(report) => {
+                        self.status = format!(
+                            "Exported {} notes and {} attachment files to {}{}",
+                            report.notes.len(),
+                            report.attachments_copied.len(),
+                            dir.display(),
+                            if report.attachments_missing.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " ({} attachment files missing on disk)",
+                                    report.attachments_missing.len()
+                                )
+                            }
+                        )
                     }
                     Err(e) => self.status = format!("Export all failed: {e}"),
+                }
+            }
+            "export-notebook" => {
+                // Target: the notebook being viewed, else the
+                // selected note's notebook.
+                let target = match self.view {
+                    View::Notebook(id) => Some(id),
+                    _ => self
+                        .selected
+                        .and_then(|id| self.store.note(id))
+                        .and_then(|n| n.notebook_id),
+                };
+                match target.and_then(|id| self.store.notebook(id).map(|nb| (id, nb.name.clone())))
+                {
+                    Some((id, name)) => {
+                        let dir =
+                            self.unique_export_dir(&format!("crabby-notes-{}", slugify(&name)));
+                        match export_notebook_markdown(&self.store, id, &dir) {
+                            Ok(paths) => {
+                                self.status = format!(
+                                    "Exported {} live {name} notes to {}",
+                                    paths.len(),
+                                    dir.display()
+                                )
+                            }
+                            Err(e) => self.status = format!("Export notebook failed: {e}"),
+                        }
+                    }
+                    None => {
+                        self.status =
+                            "Open a notebook (or select a filed note) to export it.".into()
+                    }
                 }
             }
             _ => {
@@ -1631,6 +1776,7 @@ impl App {
                             || id.starts_with("rev")
                             || id.starts_with("goto:")
                             || id == "export-all"
+                            || id == "export-notebook"
                     })
                     .unwrap_or(false);
                 if bg.contains(pt) && !on_panel_control {
@@ -1817,6 +1963,7 @@ fn panel_label(app: &App, id: &str) -> String {
         "panel:close" => "Close inspector panel".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
+        "export-notebook" => "Export notebook live notes as markdown".into(),
         _ => {
             if let Some(rest) = id.strip_prefix("rev-") {
                 if let Some((action, n)) = rest.split_once(':') {
@@ -3486,7 +3633,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             text.draw(
                 p,
                 &text.fit(
-                    "Plain markdown files; earlier exports are never overwritten.",
+                    "Markdown files plus attachment copies; earlier exports are never overwritten.",
                     11.5,
                     inner_w,
                 ),
@@ -3507,9 +3654,32 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 true,
             );
             y += 50.0;
+            let notebook_label = match app.view {
+                View::Notebook(id) => app
+                    .store
+                    .notebook(id)
+                    .map(|nb| format!("Export {} notebook (.md)", nb.name))
+                    .unwrap_or_else(|| "Export notebook (.md)".into()),
+                _ => "Export notebook (.md)".into(),
+            };
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 38.0),
+                &notebook_label,
+                "export-notebook".into(),
+                pal,
+                false,
+            );
+            y += 50.0;
             text.draw(
                 p,
-                "Single-note export stays in the editor toolbar.",
+                &text.fit(
+                    "Notebook export: live notes only; single-note export is in the toolbar.",
+                    11.5,
+                    inner_w,
+                ),
                 x,
                 y + 12.0,
                 11.5,
@@ -3926,7 +4096,8 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
-library|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
+ library|export|export-notebook|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
+tag-view|unfiled|new-note
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
@@ -4686,6 +4857,35 @@ mod gui_wiring_tests {
         assert_eq!(app.panel, Some(Panel::Library));
     }
     #[test]
+    fn export_notebook_action_writes_live_notes_beside_store() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-gui-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = demo_app();
+        app.store_path = Some(dir.join("store.txt"));
+        app.apply_render_state(Some("export-notebook"));
+        app.panel_action("export-notebook");
+        assert!(
+            app.status.starts_with("Exported 1 live Work notes to "),
+            "{}",
+            app.status
+        );
+        let exported = dir.join("crabby-notes-work/release-checklist-demo.md");
+        let text = std::fs::read_to_string(&exported).unwrap();
+        assert!(text.contains("notebook: \"Work\""), "{text}");
+        // Second export never overwrites the first folder.
+        app.panel_action("export-notebook");
+        assert!(dir.join("crabby-notes-work-2").is_dir(), "{}", app.status);
+        // No notebook context: honest prompt, no folder.
+        app.view = View::All;
+        app.selected = None;
+        app.panel_action("export-notebook");
+        assert!(app.status.contains("Open a notebook"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn render_states_drive_real_views() {
         // Archived: the demo packing list, out of All Notes.
         let mut app = demo_app();
@@ -4714,6 +4914,14 @@ mod gui_wiring_tests {
             "Release checklist (demo)"
         );
 
+        // Export-notebook: Work view + Library panel, no files
+        // written by the render state itself.
+        let mut app = demo_app();
+        app.apply_render_state(Some("export-notebook"));
+        assert_eq!(app.view, View::Notebook(work));
+        assert_eq!(app.panel, Some(Panel::Library));
+        assert!(app.status.contains("Work"), "{}", app.status);
+
         // No-matches: honest empty search, nothing selected.
         let mut app = demo_app();
         app.apply_render_state(Some("no-matches"));
@@ -4735,13 +4943,67 @@ mod gui_wiring_tests {
             "Welcome to Crabby Notes (demo)"
         );
 
+        // Tag view: the #demo slice holds the four live demo
+        // notes; the archived and trashed #demo notes stay out.
+        let mut app = demo_app();
+        app.apply_render_state(Some("tag-view"));
+        assert_eq!(app.view, View::Tag("demo".into()));
+        assert!(app.query.is_empty());
+        assert_eq!(app.visible_ids().len(), 4);
+        assert!(app.visible_ids().iter().all(|id| app
+            .store
+            .note(*id)
+            .unwrap()
+            .tags
+            .contains(&"demo".to_string())));
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Welcome to Crabby Notes (demo)"
+        );
+
+        // Unfiled: a real quick-capture note with no notebook is
+        // the only live unfiled note (the seeded one is trashed).
+        let mut app = demo_app();
+        assert_eq!(app.store.count(&View::Unfiled), 0);
+        app.apply_render_state(Some("unfiled"));
+        assert_eq!(app.view, View::Unfiled);
+        assert_eq!(app.visible_ids().len(), 1);
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert_eq!(selected.title, "Quick capture (demo)");
+        assert_eq!(selected.notebook_id, None);
+        assert!(selected.tags.is_empty());
+
+        // New note: the real "+ Note" action leaves an Untitled
+        // note selected with the title field focused.
+        let mut app = demo_app();
+        let notes_before = app.store.notes.len();
+        app.apply_render_state(Some("new-note"));
+        assert_eq!(app.store.notes.len(), notes_before + 1);
+        assert_eq!(app.focus, Focus::Title);
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Untitled note"
+        );
+        assert!(app.status.contains("New note created"));
+        // Export: Library panel, attachment-bearing note selected.
+        let mut app = demo_app();
+        app.apply_render_state(Some("export"));
+        assert_eq!(app.panel, Some(Panel::Library));
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert!(!selected.attachments.is_empty());
+        assert!(app.status.contains("attachment files"));
+
         // Unknown / absent states change nothing.
         let mut app = demo_app();
         let before = app.selected;
+        let status_before = app.status.clone();
+        let notes_before = app.store.notes.len();
         app.apply_render_state(Some("bogus"));
         app.apply_render_state(None);
         assert_eq!(app.view, View::All);
         assert!(app.query.is_empty());
         assert_eq!(app.selected, before);
+        assert_eq!(app.status, status_before);
+        assert_eq!(app.store.notes.len(), notes_before);
     }
 }

@@ -4,7 +4,8 @@
 //! with UID / SUMMARY / DESCRIPTION / LOCATION / STATUS / ATTENDEE,
 //! DTSTART / DTEND / DURATION (date, floating, UTC `Z`, and
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/WKST/BYDAY/
-//! BYMONTHDAY/BYMONTH/BYYEARDAY/BYWEEKNO — yearly week numbers,
+//! BYMONTHDAY/BYMONTH/BYYEARDAY/BYWEEKNO/BYHOUR/BYMINUTE/
+//! BYSECOND — yearly week numbers,
 //! week 1 is the first WKST-aligned week with at least four days
 //! in the year — and BYSETPOS, positions within each period's
 //! candidate set, e.g. last weekday of the month), EXDATE /
@@ -426,19 +427,35 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                     r.by_set_pos.push(pos);
                 }
             }
+            "BYHOUR" | "BYMINUTE" | "BYSECOND" => {
+                let max: u8 = if k == "BYHOUR" { 23 } else { 59 };
+                for item in v.split(',') {
+                    let n = item
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&n| n <= max)
+                        .ok_or_else(|| err(line, format!("bad {k} entry {item:?}")))?;
+                    match k.as_str() {
+                        "BYHOUR" => r.by_hour.push(n),
+                        "BYMINUTE" => r.by_minute.push(n),
+                        _ => r.by_second.push(n),
+                    }
+                }
+            }
             "WKST" => {
                 r.week_start = Some(
                     Weekday::from_ics_code(&v.trim().to_ascii_uppercase())
                         .ok_or_else(|| err(line, format!("bad WKST entry {v:?}")))?,
                 );
             }
-            // BYHOUR/BYMINUTE/BYSECOND/etc: not in the supported subset.
+            // BYEASTER and friends: not in the supported subset.
             // They are ignored rather than failing the whole import;
             // parse_ics reports them as warnings via this marker.
             other => {
                 return Err(err(
                     line,
-                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, WKST, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYWEEKNO, BYSETPOS)"),
+                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, WKST, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYWEEKNO, BYHOUR, BYMINUTE, BYSECOND, BYSETPOS)"),
                 ));
             }
         }
@@ -466,10 +483,13 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
         && r.by_month.is_empty()
         && r.by_year_day.is_empty()
         && r.by_week_no.is_empty()
+        && r.by_hour.is_empty()
+        && r.by_minute.is_empty()
+        && r.by_second.is_empty()
     {
         return Err(err(
             line,
-            "BYSETPOS without another BYxxx rule part (BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, or BYWEEKNO)",
+            "BYSETPOS without another BYxxx rule part (BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYWEEKNO, BYHOUR, BYMINUTE, or BYSECOND)",
         ));
     }
     Ok(r)
@@ -508,6 +528,18 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     if !rule.by_year_day.is_empty() {
         let v: Vec<String> = rule.by_year_day.iter().map(|d| d.to_string()).collect();
         parts.push(format!("BYYEARDAY={}", v.join(",")));
+    }
+    if !rule.by_hour.is_empty() {
+        let v: Vec<String> = rule.by_hour.iter().map(|h| h.to_string()).collect();
+        parts.push(format!("BYHOUR={}", v.join(",")));
+    }
+    if !rule.by_minute.is_empty() {
+        let v: Vec<String> = rule.by_minute.iter().map(|m| m.to_string()).collect();
+        parts.push(format!("BYMINUTE={}", v.join(",")));
+    }
+    if !rule.by_second.is_empty() {
+        let v: Vec<String> = rule.by_second.iter().map(|sec| sec.to_string()).collect();
+        parts.push(format!("BYSECOND={}", v.join(",")));
     }
     if !rule.by_set_pos.is_empty() {
         let v: Vec<String> = rule.by_set_pos.iter().map(|p| p.to_string()).collect();
@@ -1774,11 +1806,11 @@ END:VCALENDAR\r\n";
         assert_eq!(format_ics_duration(5400), "PT1H30M");
         assert!(parse_ics("not a calendar", "c", "X", "#000000").is_err());
         // Unsupported RRULE part: event still imports, with a warning.
-        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nDTSTART:20261215T090000\nSUMMARY:X\nRRULE:FREQ=DAILY;BYHOUR=9\nEND:VEVENT\nEND:VCALENDAR\n";
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nDTSTART:20261215T090000\nSUMMARY:X\nRRULE:FREQ=YEARLY;BYEASTER=1\nEND:VEVENT\nEND:VCALENDAR\n";
         let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
         assert_eq!(imp.events.len(), 1);
         assert!(imp.events[0].recurrence.is_none());
-        assert!(imp.warnings.iter().any(|w| w.contains("BYHOUR")));
+        assert!(imp.warnings.iter().any(|w| w.contains("BYEASTER")));
     }
 
     #[test]
@@ -1968,6 +2000,53 @@ END:VCALENDAR\r\n";
             "FREQ=WEEKLY;WKST=1SU",
         ] {
             assert!(parse_rrule(bad, 7).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn by_hour_import_expand_and_round_trip() {
+        // Twice-daily checks, as Google/Outlook export them.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:checks\n\
+                   DTSTART:20261215T090000\nDTEND:20261215T093000\nSUMMARY:Checks\n\
+                   RRULE:FREQ=DAILY;COUNT=4;BYHOUR=9,17;BYMINUTE=0,30;BYSETPOS=1,-1\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let rule = imp.events[0].recurrence.as_ref().unwrap();
+        assert_eq!(rule.by_hour, vec![9, 17]);
+        assert_eq!(rule.by_minute, vec![0, 30]);
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 1, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec![
+                "2026-12-15 09:00",
+                "2026-12-15 17:30",
+                "2026-12-16 09:00",
+                "2026-12-16 17:30"
+            ]
+        );
+        // Export writes the parts back and re-import is identical.
+        let text = format_rrule(rule);
+        assert!(text.contains("BYHOUR=9,17"), "{text}");
+        assert!(text.contains("BYMINUTE=0,30"), "{text}");
+        assert_eq!(parse_rrule(&text, 1).unwrap(), *rule);
+        // Out-of-range components (incl. leap-second BYSECOND=60,
+        // which the wall-time model cannot land on) are rejected.
+        for bad in [
+            "FREQ=DAILY;BYHOUR=24",
+            "FREQ=DAILY;BYMINUTE=60",
+            "FREQ=DAILY;BYSECOND=60",
+            "FREQ=DAILY;BYHOUR=-1",
+            "FREQ=DAILY;BYHOUR=",
+        ] {
+            assert!(parse_rrule(bad, 1).is_err(), "{bad}");
         }
     }
 

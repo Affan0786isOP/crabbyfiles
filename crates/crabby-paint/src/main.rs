@@ -7,6 +7,11 @@
 //!                [--open PATH]
 //!   crabby-paint --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
+//! The chosen text font family persists across sessions in
+//! the per-OS config dir (crabby-paint/settings.txt);
+//! CRABBY_PAINT_SETTINGS=<path> relocates it and
+//! CRABBY_PAINT_SETTINGS=off disables persistence. Demo and
+//! render modes never read or write it.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
 //! a text tool (click, type, Ctrl+Enter commits a retained,
@@ -81,7 +86,7 @@ use crabby_paint::paint_ops::{
     gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer, StrokePoint,
 };
 use crabby_paint::png::encode_png_rgba;
-use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+use crabby_paint::project::{decode_project, is_project, save_project_file, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
     clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, CandidateList,
     CompositionState, TextEntry, TEXT_MAX_CHARS, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
@@ -289,6 +294,11 @@ struct App {
     cursor_canvas: Option<(i32, i32)>,
     // Last drawn canvas destination, for pointer mapping.
     canvas_dest: Rect,
+    /// Visible part of the canvas card above the zoom
+    /// controls. Zoomed canvas/selection rendering and
+    /// pointer mapping are clipped to this rect so they
+    /// never paint over (or hit through) the chrome.
+    canvas_viewport: Rect,
     canvas_scale: f32,
     /// Brush dynamics panel (paint_ops) + live stroke state.
     dynamics_open: bool,
@@ -317,10 +327,17 @@ struct App {
     /// Font picker: chosen family (`None` = suite UI font,
     /// the pre-picker default) and its loaded face, cached so
     /// preview/commit rasterize with exactly that face. The
-    /// choice persists for the session across entries and
-    /// tool switches; Paint has no on-disk settings yet.
+    /// choice persists across entries, tool switches and
+    /// sessions: confirming the picker writes the family name
+    /// to `settings_path`, and startup restores the name
+    /// (face resolved lazily on first text entry, so launch
+    /// never waits on the catalog scan; a family that is no
+    /// longer installed falls back with a status message).
     text_family: Option<String>,
     text_font: Option<Font>,
+    /// Settings file for the persisted font family; `None`
+    /// in demo/render/tests and when persistence is off.
+    settings_path: Option<PathBuf>,
     /// System family catalog, scanned lazily on first picker
     /// open (probing thousands of faces takes seconds) and
     /// cached for the session.
@@ -345,6 +362,88 @@ struct App {
     /// preview, keyed by (family index or `usize::MAX` for
     /// the chosen face, char, scaled size bucket).
     glyph_cache: GlyphCache,
+}
+
+/// Bound + de-control text interpolated into the status line
+/// or picker chrome (family names and search queries come
+/// from font files / paste / AT SetText, so they can carry
+/// bidi overrides, zero-width marks and control characters
+/// that would spoof the status text). UNION with
+/// remy/paint-font-picker-depth: the catalog sanitizes family
+/// names there; this display-side guard stays harmless.
+fn status_safe(text: &str, max_chars: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}')
+        })
+        .take(max_chars)
+        .collect();
+    if text.chars().count() > max_chars {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Picker-open status: family/face counts plus what was left
+/// out, so omission is never silent. UNION with
+/// remy/paint-font-picker-depth: add `catalog.dropped_faces`
+/// here (and in the picker footer note) alongside
+/// `omitted_color_families`, e.g. "N faces dropped
+/// (unreadable or over the catalog cap)".
+fn font_catalog_status(families: usize, faces: usize, omitted_color: usize) -> String {
+    let mut status = format!(
+        "Font: {} from {}.",
+        plural(families, "family", "families"),
+        plural(faces, "face", "faces")
+    );
+    if omitted_color > 0 {
+        status.push_str(&format!(
+            " {} omitted (colour-bitmap only, rasterize empty).",
+            plural(omitted_color, "family", "families")
+        ));
+    }
+    status.push_str(" Type to search, arrows to browse, Enter to use.");
+    status
+}
+
+/// Search status after a query edit: match count, or an
+/// explicit no-match line naming the (de-controlled) query.
+fn font_match_status(query: &str, matches: usize, total: usize) -> String {
+    let query = query.trim();
+    if query.is_empty() {
+        return format!(
+            "Font: {} to browse. Enter to use, Esc cancels.",
+            plural(total, "family", "families")
+        );
+    }
+    if matches == 0 {
+        format!(
+            "No families match \"{}\". Backspace edits the search, Esc cancels.",
+            status_safe(query, 48)
+        )
+    } else {
+        format!(
+            "{} match \"{}\". Enter to use, Esc cancels.",
+            plural(matches, "family", "families"),
+            status_safe(query, 48)
+        )
+    }
 }
 
 impl App {
@@ -390,6 +489,7 @@ impl App {
             shape_end: None,
             cursor_canvas: None,
             canvas_dest: Rect::ZERO,
+            canvas_viewport: Rect::ZERO,
             canvas_scale: 1.0,
             dynamics_open: false,
             dynamics: BrushDynamics::default(),
@@ -409,6 +509,7 @@ impl App {
             ime_anchor: None,
             text_family: None,
             text_font: None,
+            settings_path: None,
             font_catalog: None,
             font_picker: FontPicker::default(),
             font_picker_open: false,
@@ -479,7 +580,10 @@ impl App {
     }
 
     fn to_canvas(&self, pt: Point) -> Option<(f32, f32)> {
-        if !self.canvas_dest.contains(pt) || self.canvas_scale <= 0.0 {
+        if !self.canvas_viewport.contains(pt)
+            || !self.canvas_dest.contains(pt)
+            || self.canvas_scale <= 0.0
+        {
             return None;
         }
         Some((
@@ -651,11 +755,34 @@ impl App {
         self.focus_hex = false;
         self.selected_text = None;
         self.editing_text = None;
+        // A family restored from settings has no face loaded
+        // yet (startup must not scan the catalog); resolve it
+        // now so preview/commit use the real face, and say so
+        // when it is no longer installed.
+        let mut note = String::new();
+        if self.text_font.is_none() {
+            if let Some(family) = self.text_family.clone() {
+                match self.resolve_text_family(&family) {
+                    Some(true) => {
+                        note = format!(
+                            "{family} is not installed here, using {} instead. ",
+                            self.text_family_label()
+                        );
+                    }
+                    None => {
+                        note = "No font could be loaded; using the UI font. ".into();
+                        self.text_family = None;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
         let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
         entry.family = self.text_family.clone().unwrap_or_default();
         self.text_entry = Some(entry);
-        self.status =
-            "Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels.".into();
+        self.status = format!(
+            "{note}Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels."
+        );
         true
     }
 
@@ -898,10 +1025,7 @@ impl App {
                     query.push(c);
                 }
             }
-            if let Some(catalog) = &self.font_catalog {
-                let families = catalog.families().to_vec();
-                self.font_picker.set_query(&families, query);
-            }
+            self.set_font_query(query);
         } else if let Some(entry) = &mut self.text_entry {
             entry.commit_text(s);
         } else if self.focus_path {
@@ -971,6 +1095,36 @@ impl App {
         }
     }
 
+    /// True when the highlighted family is among the current
+    /// search matches. False covers the no-match search (the
+    /// model keeps a stale selection there) and, after union
+    /// with remy/paint-font-picker-depth, its NO_SELECTION
+    /// sentinel — either way Enter must not confirm a family
+    /// the user cannot see in the list.
+    fn font_picker_has_match(&self) -> bool {
+        self.font_catalog.as_ref().is_some_and(|catalog| {
+            self.font_picker
+                .visible(catalog.families())
+                .contains(&self.font_picker.selected)
+        })
+    }
+
+    /// Set the picker search query (typing, Backspace, AT
+    /// SetText) and report the match count honestly. Query is
+    /// capped so a pasted/AT-supplied string cannot grow the
+    /// status line or the search field without bound.
+    fn set_font_query(&mut self, query: String) {
+        let query: String = query.chars().take(128).collect();
+        if let Some(catalog) = &self.font_catalog {
+            let families = catalog.families().to_vec();
+            self.font_picker.set_query(&families, query);
+            let matches = self.font_picker.visible(&families).len();
+            self.status = font_match_status(&self.font_picker.query, matches, families.len());
+        } else {
+            self.font_picker.query = query;
+        }
+    }
+
     fn open_font_picker(&mut self) {
         self.ensure_font_catalog();
         if let Some(catalog) = &self.font_catalog {
@@ -982,9 +1136,10 @@ impl App {
                 .unwrap_or_else(|| catalog.default_family());
             let families = catalog.families();
             self.font_picker.ensure_visible(families, FONT_PICKER_ROWS);
-            self.status = format!(
-                "Font: {} families. Type to search, arrows to browse, Enter to use.",
-                families.len()
+            self.status = font_catalog_status(
+                families.len(),
+                catalog.face_total,
+                catalog.omitted_color_families,
             );
         }
         self.font_picker_open = true;
@@ -995,15 +1150,44 @@ impl App {
     /// face that fails to load falls back to the UI font and
     /// the status line says so rather than mislabelling.
     fn close_font_picker(&mut self, confirm: bool) {
-        self.font_picker_open = false;
         if !confirm {
+            self.font_picker_open = false;
             self.status = format!("Font unchanged: {}.", self.text_family_label());
             return;
         }
+        // No matching family (or a stale selection outside the
+        // matches): confirming would silently apply a hidden
+        // family, and closing silently would look like the
+        // keypress was swallowed. Stay open and say so.
+        if !self.font_picker_has_match() {
+            let query = self.font_picker.query.trim().to_string();
+            self.status = if query.is_empty() {
+                format!(
+                    "No family is selected; font unchanged: {}. Esc cancels.",
+                    self.text_family_label()
+                )
+            } else {
+                format!(
+                    "No families match \"{}\"; font unchanged: {}. Backspace edits the search, Esc cancels.",
+                    status_safe(&query, 48),
+                    self.text_family_label()
+                )
+            };
+            return;
+        }
+        self.font_picker_open = false;
         let Some(catalog) = &self.font_catalog else {
+            self.status = format!(
+                "Font catalog unavailable; font unchanged: {}.",
+                self.text_family_label()
+            );
             return;
         };
         let Some(family) = catalog.families().get(self.font_picker.selected) else {
+            self.status = format!(
+                "Selected family is no longer in the catalog; font unchanged: {}.",
+                self.text_family_label()
+            );
             return;
         };
         let requested = family.name.clone();
@@ -1014,18 +1198,31 @@ impl App {
                 self.glyph_cache.retain(|(key, _, _), _| *key != usize::MAX);
                 self.status = if resolved.fell_back {
                     format!(
-                        "{requested} could not be loaded; using {} instead.",
-                        resolved.family
+                        "{} could not be loaded; using {} instead.",
+                        status_safe(&requested, 64),
+                        status_safe(&resolved.family, 64)
                     )
                 } else {
                     format!(
                         "Font: {}. Preview and commit use this face; bold is synthetic.",
-                        resolved.family
+                        status_safe(&resolved.family, 64)
                     )
                 };
+                // Persist the explicit choice for next session;
+                // a failed write is reported, not hidden.
+                if let Some(path) = self.settings_path.clone() {
+                    if let Err(e) = save_settings(&path, &resolved.family) {
+                        self.status.push_str(&format!(
+                            " (Could not save the font choice for next time: {e}.)"
+                        ));
+                    }
+                }
             }
             None => {
-                self.status = "No font could be loaded; keeping the UI font.".into();
+                self.status = format!(
+                    "No font could be loaded; font unchanged: {}.",
+                    self.text_family_label()
+                );
             }
         }
     }
@@ -1306,6 +1503,7 @@ impl App {
         if self.text_drag.is_some() {
             // Drag-move a selected text object (clamped like
             // drawing, so it cannot be lost off-canvas).
+            let pt = self.canvas_viewport.clamp_point(pt);
             let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
                 .clamp(0.0, self.doc.width as f32 - 1.0);
             let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -1329,6 +1527,7 @@ impl App {
             return;
         }
         // Allow drawing slightly outside the dest rect by clamping.
+        let pt = self.canvas_viewport.clamp_point(pt);
         let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
             .clamp(0.0, self.doc.width as f32 - 1.0);
         let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -1664,10 +1863,7 @@ impl App {
                         self.apply_hex();
                     }
                     "font-search" if self.font_picker_open => {
-                        if let Some(catalog) = &self.font_catalog {
-                            let families = catalog.families().to_vec();
-                            self.font_picker.set_query(&families, text);
-                        }
+                        self.set_font_query(text);
                     }
                     _ => {}
                 },
@@ -1869,18 +2065,27 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("font:") {
             if let Ok(i) = n.parse::<usize>() {
-                if self
+                // Only families in the current match list can be
+                // highlighted; a stale id must not select a
+                // family the search is hiding.
+                let visible = self
                     .font_catalog
                     .as_ref()
-                    .is_some_and(|c| i < c.families().len())
-                {
+                    .is_some_and(|c| self.font_picker.visible(c.families()).contains(&i));
+                if visible {
                     self.font_picker.selected = i;
                     if let Some(family) =
                         self.font_catalog.as_ref().and_then(|c| c.families().get(i))
                     {
-                        self.status =
-                            format!("Previewing {}. Enter or Use font to apply.", family.name);
+                        self.status = format!(
+                            "Previewing {}. Enter or Use font to apply.",
+                            status_safe(&family.name, 64)
+                        );
                     }
+                } else if self.font_picker_open {
+                    self.status =
+                        "That family is not in the current search matches; selection unchanged."
+                            .into();
                 }
             }
             return;
@@ -1974,6 +2179,8 @@ impl App {
                     self.selected_text = None;
                     self.refresh();
                     self.status = "Undone.".into();
+                } else {
+                    self.status = "Nothing to undo.".into();
                 }
             }
             "redo" => {
@@ -1983,6 +2190,8 @@ impl App {
                     self.selected_text = None;
                     self.refresh();
                     self.status = "Redone.".into();
+                } else {
+                    self.status = "Nothing to redo.".into();
                 }
             }
             "new" => {
@@ -2547,6 +2756,10 @@ impl App {
     }
 
     fn save_project(&mut self) {
+        if self.path.trim().is_empty() {
+            self.status = "Type a file path first; nothing saved.".into();
+            return;
+        }
         // Typed-but-uncommitted text is part of what the user
         // sees; commit it so the project contains it.
         if self.text_entry.is_some() && !self.commit_text_entry() {
@@ -2554,25 +2767,30 @@ impl App {
         }
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(PROJECT_EXTENSION);
-        let bytes = encode_project(&self.doc);
-        match std::fs::write(&path, &bytes) {
-            Ok(()) => {
+        // Checked + atomic: an unsavable document or a failed
+        // write leaves any previous project file untouched.
+        match save_project_file(&path, &self.doc) {
+            Ok(bytes) => {
                 self.path = path.display().to_string();
                 self.status = format!(
                     "Saved project {} ({} layers, {} editable text, masks/blend preserved, {} KB)",
                     path.display(),
                     self.doc.layers.len(),
                     self.doc.text_object_count(),
-                    bytes.len() / 1024
+                    bytes / 1024
                 );
             }
             Err(e) => {
-                self.status = format!("Save project failed: cannot write {}: {e}", path.display())
+                self.status = format!("Save project failed: {e}");
             }
         }
     }
 
     fn open_path(&mut self) {
+        if self.path.trim().is_empty() {
+            self.status = "Type a file path first; nothing opened.".into();
+            return;
+        }
         self.cancel_text_entry();
         self.selected_text = None;
         let path = PathBuf::from(self.path.trim());
@@ -2616,6 +2834,10 @@ impl App {
     }
 
     fn save_path(&mut self, ext: &str) {
+        if self.path.trim().is_empty() {
+            self.status = "Type a file path first; nothing saved.".into();
+            return;
+        }
         if self.text_entry.is_some() && !self.commit_text_entry() {
             return; // status already explains; do not export without the text
         }
@@ -2889,6 +3111,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w - 32.0 - tools_w - palette_w - 24.0,
         content_h,
     );
+    // Canvas viewport: inside the card, above the zoom
+    // controls row (40px tall at the card bottom).
+    let canvas_viewport = Rect::new(
+        canvas_area.x() + 1.0,
+        canvas_area.y() + 1.0,
+        (canvas_area.width() - 2.0).max(0.0),
+        (canvas_area.height() - 50.0).max(0.0),
+    );
+    app.canvas_viewport = canvas_viewport;
 
     {
         let mut p = Painter::new(fb);
@@ -2906,7 +3137,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         draw_toolbar(app, text, &mut p, toolbar_y, w, &pal);
         app.hits.push_semantic(
-            canvas_area,
+            canvas_viewport,
             "canvas",
             HitMeta::button(format!(
                 "Canvas {} by {} pixels, {} tool, layer {}",
@@ -2946,6 +3177,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         app.canvas_dest = dest;
         app.canvas_scale = cs;
+        p.push_clip(canvas_viewport);
         p.shadow(
             dest,
             4.0,
@@ -2981,6 +3213,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             yy += cell;
             row += 1;
         }
+        p.pop_clip();
     }
 
     // Blit canvas pixels (nearest neighbour, alpha over checker).
@@ -2989,6 +3222,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
+        // Canvas overlays (border, shape preview, brush ring,
+        // selection/text handles, text entry) clip to the
+        // viewport; the IME candidate popup and everything
+        // after it draw unclipped.
+        p.push_clip(canvas_viewport);
+        let mut canvas_clipped = true;
         p.border(app.canvas_dest, 2.0, 1.0, pal.border);
         // Shape preview.
         if app.drawing && app.tool.is_shape() {
@@ -3369,6 +3608,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                         py = (by - popup_h - 6.0).max(8.0);
                     }
                     let popup = Rect::new(px, py, popup_w, popup_h);
+                    if canvas_clipped {
+                        p.pop_clip();
+                        canvas_clipped = false;
+                    }
                     p.shadow(
                         popup,
                         8.0,
@@ -3424,6 +3667,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     }
                 }
             }
+        }
+        if canvas_clipped {
+            p.pop_clip();
         }
         // Zoom controls under the canvas.
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
@@ -3519,11 +3765,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
 fn blit_canvas(app: &App, fb: &mut Framebuffer, scale: f32) {
     let dest = app.canvas_dest;
+    // Only the part inside the canvas viewport is visible;
+    // a zoomed dest rect extends past the chrome.
+    let Some(visible) = dest.intersect(app.canvas_viewport) else {
+        return;
+    };
     let (fb_w, fb_h) = (fb.width() as i32, fb.height() as i32);
-    let x0 = (dest.x() * scale).round() as i32;
-    let y0 = (dest.y() * scale).round() as i32;
-    let x1 = ((dest.x() + dest.width()) * scale).round() as i32;
-    let y1 = ((dest.y() + dest.height()) * scale).round() as i32;
+    let x0 = (visible.x() * scale).ceil() as i32;
+    let y0 = (visible.y() * scale).ceil() as i32;
+    let x1 = ((visible.x() + visible.width()) * scale).floor() as i32;
+    let y1 = ((visible.y() + visible.height()) * scale).floor() as i32;
     let pixels = fb.pixels_mut();
     for dy in y0.max(0)..y1.min(fb_h) {
         let cy = (((dy as f32 / scale) - dest.y()) / app.canvas_scale) as i32;
@@ -4293,6 +4544,9 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     let visible = app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
     let scroll = app.font_picker.scroll;
     let selected = app.font_picker.selected;
+    // A stale selection outside the matches (no-match search)
+    // must not preview as if it were chosen.
+    let has_match = visible.contains(&selected);
     let query = app.font_picker.query.clone();
     let confirmed = app.text_family.clone();
     let hover = app.hover;
@@ -4329,9 +4583,9 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     text.draw(
         p,
         &format!(
-            "Text tool typeface · {} families from {} faces",
-            families.len(),
-            face_total
+            "Text tool typeface · {} from {}",
+            plural(families.len(), "family", "families"),
+            plural(face_total, "face", "faces")
         ),
         ix + 36.0,
         d.y() + 57.0,
@@ -4399,7 +4653,7 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     if visible.is_empty() {
         text.draw_center(
             p,
-            &format!("No families match \"{}\"", query.trim()),
+            &format!("No families match \"{}\"", status_safe(query.trim(), 48)),
             list_r.center().x,
             list_r.center().y,
             13.0,
@@ -4568,7 +4822,16 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     p.rounded_rect(sample_r, 12.0, pal.field);
     p.border(sample_r, 12.0, 1.0, pal.border);
     text.draw(p, "PREVIEW", ix + 14.0, sample_y + 20.0, 10.0, pal.faint);
-    if let Some(family) = families.get(selected) {
+    if !has_match {
+        text.draw(
+            p,
+            "No family selected. Edit the search or press Esc to cancel.",
+            ix + 14.0,
+            sample_y + 58.0,
+            14.5,
+            pal.muted,
+        );
+    } else if let Some(family) = families.get(selected) {
         text.draw_right(
             p,
             &text.fit(&family.name, 11.5, iw * 0.55),
@@ -4682,12 +4945,24 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         p,
         use_r,
         "Use font",
-        Btn::Accent,
+        if has_match {
+            Btn::Accent
+        } else {
+            Btn::Disabled
+        },
         pal,
-        use_r.contains(hover),
+        has_match && use_r.contains(hover),
     );
-    app.hits
-        .push_semantic(use_r, "font-use", HitMeta::button("Use selected font"));
+    app.hits.push_semantic(
+        use_r,
+        "font-use",
+        HitMeta::button(if has_match {
+            "Use selected font"
+        } else {
+            "Use selected font (no matching family)"
+        })
+        .disabled(!has_match),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5179,6 +5454,121 @@ fn draw_palette(
     }
 }
 
+// ---------- settings (persisted font family) ----------
+
+/// Default settings-file location (per-OS config dir, same
+/// pattern as crabby-terminal / crabby-text-editor). The GUI
+/// honours `CRABBY_PAINT_SETTINGS=<path>` over this, and
+/// `CRABBY_PAINT_SETTINGS=off` disables persistence.
+fn default_settings_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby-paint/settings.txt"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyPaint/settings.txt"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/CrabbyPaint/settings.txt"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/crabby-paint/settings.txt"))
+    }
+}
+
+fn escape_setting(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape_setting(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Settings file body: header plus one escaped
+/// `text-family<TAB>name` record. Unknown lines are ignored
+/// on load, so future settings stay additive.
+fn encode_settings(family: &str) -> String {
+    format!(
+        "crabby-paint settings v1\ntext-family\t{}\n",
+        escape_setting(family)
+    )
+}
+
+/// The persisted family name, or `None` for a missing,
+/// malformed or implausible record (empty, over-long, or
+/// carrying control characters — never guessed at).
+fn decode_settings(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("text-family\t") {
+            let family = unescape_setting(value).trim().to_string();
+            if family.is_empty()
+                || family.chars().count() > 256
+                || family.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            return Some(family);
+        }
+    }
+    None
+}
+
+fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, encode_settings(family))
+}
+
+fn load_settings(path: &std::path::Path) -> Option<String> {
+    // A settings file is tiny; refuse to slurp anything huge.
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    decode_settings(&std::fs::read_to_string(path).ok()?)
+}
+
+impl App {
+    /// Restore the persisted font family name at startup.
+    /// Only the name is restored — the face resolves lazily
+    /// on first text entry (catalog scan) or picker open, and
+    /// a family that is no longer installed falls back with
+    /// the existing status message at that point.
+    fn restore_settings(&mut self, path: Option<PathBuf>) {
+        self.settings_path = path;
+        if let Some(family) = self.settings_path.as_deref().and_then(load_settings) {
+            self.text_family = Some(family);
+            self.text_font = None;
+        }
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -5235,8 +5625,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|rotate|a11y-focus]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
+                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|blank|rotate-doc|mask-paint|zoom]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5247,6 +5637,11 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
   --help           This text
+
+The chosen text font family persists across sessions
+(per-OS config dir, crabby-paint/settings.txt;
+CRABBY_PAINT_SETTINGS=<path> relocates it, =off disables;
+demo/render never read or write it).
 
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
@@ -5336,10 +5731,53 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.activate("sel-rot-cw15");
             true
         }
+        "zoom" => {
+            app.tool = Tool::Select;
+            app.zoom = 3.0;
+            app.selection = Some(Selection::from_corners(300, 200, 660, 440));
+            app.status = "Zoom 300%: canvas and selection clipped to the canvas viewport.".into();
+            true
+        }
+        "font-no-match" => {
+            // Picker with a search that matches nothing, after
+            // an Enter that must refuse honestly and stay open.
+            // Embedded-only catalog: deterministic everywhere.
+            app.tool = Tool::Text;
+            app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+            app.open_font_picker();
+            app.set_font_query("zzzz-no-match".into());
+            app.close_font_picker(true);
+            true
+        }
         "picker" => {
             app.tool = Tool::Picker;
             app.set_color(0xfff7_c948);
             app.status = "Picker: sampled the demo star colour; recent colours updated.".into();
+            true
+        }
+        "blank" => {
+            // New blank canvas through the same New-button path
+            // a user takes (size cycles, undo restores demo).
+            // The blank canvas is not demo artwork, so the demo
+            // label is dropped for this state.
+            app.activate("new");
+            app.demo = false;
+            true
+        }
+        "rotate-doc" => {
+            // Document rotated 90 degrees via the real Rotate
+            // control (portrait canvas, text glyphs upright).
+            // Named rotate-doc because "rotate" is main's
+            // free-angle selection-rotation state.
+            app.activate("rotate");
+            true
+        }
+        "mask-paint" => {
+            // Mask painting in Hide mode via the real M-cycle
+            // control; the demo Highlights layer already
+            // carries a mask, so strokes would fade it out.
+            app.tool = Tool::Brush;
+            app.activate("layer:mask-paint");
             true
         }
         _ => false,
@@ -5373,6 +5811,14 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    if !demo && render.is_none() {
+        let settings = match std::env::var("CRABBY_PAINT_SETTINGS").as_deref() {
+            Ok("off") => None,
+            Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            _ => default_settings_path(),
+        };
+        app.restore_settings(settings);
+    }
     apply_screenshot_view(&mut app, &args.view);
     if args.view == "dynamics" {
         // Brush panel open with the Ink preset and a real dynamic
@@ -5679,10 +6125,7 @@ fn main() {
                         PKey::Backspace => {
                             let mut query = app.font_picker.query.clone();
                             query.pop();
-                            if let Some(catalog) = &app.font_catalog {
-                                let families = catalog.families().to_vec();
-                                app.font_picker.set_query(&families, query);
-                            }
+                            app.set_font_query(query);
                         }
                         PKey::Up | PKey::Down | PKey::PageUp | PKey::PageDown => {
                             let delta = match key {
@@ -6043,6 +6486,7 @@ mod gui_wiring_tests {
         let mut app = App::new(ThemeKind::Light, false);
         app.tool = Tool::Select;
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Solid 40x20 block selected exactly.
         app.doc
@@ -6143,6 +6587,7 @@ mod gui_wiring_tests {
         assert!((app.gradient_angle - 90.0).abs() < 0.01);
         // A dynamic stroke really paints, tapered at the ends.
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.brush_radius = 12.0;
         app.pointer_down(Point::new(100.0, 320.0));
@@ -6159,6 +6604,7 @@ mod gui_wiring_tests {
     fn text_tool_commit_undo_cancel_and_empty() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Select Text via the same hit id the grid pushes.
         let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
@@ -6228,6 +6674,7 @@ mod gui_wiring_tests {
     fn font_picker_select_confirm_cancel_and_commit() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Inject an embedded-only catalog so the test never
         // scans the host's font directories.
@@ -6241,7 +6688,7 @@ mod gui_wiring_tests {
         // select the only family, confirm with Use font.
         app.activate("font-open");
         assert!(app.font_picker_open);
-        assert!(app.status.contains("1 families"), "{}", app.status);
+        assert!(app.status.contains("1 family from"), "{}", app.status);
         app.activate("font:0");
         assert_eq!(app.font_picker.selected, 0);
         app.activate("font-use");
@@ -6282,6 +6729,162 @@ mod gui_wiring_tests {
         assert!(!app.font_picker_open);
         assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
         assert!(app.status.contains("unchanged"), "{}", app.status);
+    }
+
+    #[test]
+    fn settings_encode_decode_round_trip_and_refusals() {
+        assert_eq!(
+            decode_settings(&encode_settings("DejaVu Serif")).as_deref(),
+            Some("DejaVu Serif")
+        );
+        // Escaped separators survive the round trip.
+        let odd = "Odd\\Family Name";
+        assert_eq!(decode_settings(&encode_settings(odd)).as_deref(), Some(odd));
+        // Unknown/future lines are ignored, not fatal.
+        assert_eq!(
+            decode_settings("crabby-paint settings v1\nfuture-key\tx\ntext-family\tSerif\n")
+                .as_deref(),
+            Some("Serif")
+        );
+        // Malformed/implausible records are refused whole.
+        assert_eq!(decode_settings(""), None);
+        assert_eq!(decode_settings("text-family\t\n"), None);
+        assert_eq!(decode_settings("text-family\t   \n"), None);
+        assert_eq!(
+            decode_settings(&format!("text-family\t{}\n", "x".repeat(257))),
+            None
+        );
+        assert_eq!(decode_settings("text-family\tBad\u{7}Name\n"), None);
+    }
+
+    #[test]
+    fn font_family_persists_across_sessions_via_settings_file() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/crabby-paint-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/settings.txt");
+
+        // Session 1: confirm a family in the picker; the
+        // choice is written to the settings file.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family, None, "no file yet, UI font default");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        app.activate("font-open");
+        app.activate("font:0");
+        app.activate("font-use");
+        assert_eq!(load_settings(&path).as_deref(), Some(embedded.as_str()));
+
+        // Session 2: a fresh App restores the name only (no
+        // catalog scan, no face loaded yet), then first text
+        // entry resolves it and carries it into the entry.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.text_font.is_none(), "face resolves lazily");
+        assert!(app.font_catalog.is_none(), "startup does not scan");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        assert!(app.text_font.is_some(), "resolved on first entry");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, embedded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_missing_family_falls_back_with_status_on_first_entry() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        // As restored from settings on a machine without it.
+        app.text_family = Some("No Such Family XYZ".into());
+        app.text_font = None;
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        // Falls back to the UI font when one loads, else the
+        // embedded face — either way not the missing name,
+        // and the status says which face is in use.
+        let label = app.text_family_label().to_string();
+        assert_ne!(label, "No Such Family XYZ");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, label);
+        assert!(
+            app.status
+                .contains("No Such Family XYZ is not installed here"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains(&label), "{}", app.status);
+        let _ = embedded;
+    }
+
+    #[test]
+
+    #[test]
+    fn font_picker_no_match_enter_refuses_and_stays_open() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        app.activate("font-open");
+        assert!(app.status.contains("1 family from"), "{}", app.status);
+        // Search that matches nothing: status says so, Enter /
+        // Use font refuse instead of confirming the hidden
+        // stale selection or closing silently.
+        app.set_font_query("zzzz-no-match".into());
+        assert!(app.status.contains("No families match"), "{}", app.status);
+        assert!(!app.font_picker_has_match());
+        app.activate("font-use");
+        assert!(app.font_picker_open, "picker stays open on no-match Enter");
+        assert!(app.text_family.is_none(), "hidden family not applied");
+        assert!(app.status.contains("font unchanged"), "{}", app.status);
+        // A stale row id cannot select outside the matches.
+        app.activate("font:0");
+        assert!(
+            app.status.contains("not in the current search matches"),
+            "{}",
+            app.status
+        );
+        // Clearing the search restores a confirmable selection.
+        app.set_font_query(String::new());
+        assert!(app.font_picker_has_match());
+        app.activate("font-use");
+        assert!(!app.font_picker_open);
+        assert!(app.text_family.is_some());
+    }
+
+    #[test]
+    fn status_helpers_are_honest_and_de_controlled() {
+        assert_eq!(
+            font_catalog_status(3, 9, 2),
+            "Font: 3 families from 9 faces. 2 families omitted \
+             (colour-bitmap only, rasterize empty). Type to search, \
+             arrows to browse, Enter to use."
+        );
+        assert!(font_catalog_status(1, 1, 0).starts_with("Font: 1 family from 1 face."));
+        assert!(font_match_status("serif", 2, 10).contains("2 families match"));
+        assert!(font_match_status("serif", 0, 10).contains("No families match"));
+        // Bidi/control spoofing is stripped, length bounded.
+        let spoof = status_safe("a\u{202e}b\u{200b}c\u{0007}", 48);
+        assert_eq!(spoof, "abc");
+        assert_eq!(status_safe(&"x".repeat(100), 10).chars().count(), 11);
+    }
+
+    #[test]
+    fn empty_undo_redo_and_empty_path_say_so() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.activate("undo");
+        assert_eq!(app.status, "Nothing to undo.");
+        app.activate("redo");
+        assert_eq!(app.status, "Nothing to redo.");
+        app.path = "  ".into();
+        app.activate("save-png");
+        assert!(app.status.contains("nothing saved"), "{}", app.status);
+        app.open_path();
+        assert!(app.status.contains("nothing opened"), "{}", app.status);
     }
 
     #[test]
@@ -6326,6 +6929,7 @@ mod gui_wiring_tests {
     fn editable_text_select_drag_double_click_edit_and_delete() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.tool = Tool::Text;
         // Commit creates a retained object, not layer pixels.
@@ -6649,7 +7253,48 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn zoomed_canvas_clips_to_viewport_and_hit_testing() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        assert!(apply_screenshot_view(&mut app, "zoom"));
+        // Solid canvas so overflow pixels are unmistakable.
+        for px in app.canvas.pixels.iter_mut() {
+            *px = 0xffff00ff;
+        }
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        let vp = app.canvas_viewport;
+        // Zoomed dest extends well past the viewport...
+        assert!(app.canvas_dest.x() < vp.x());
+        assert!(app.canvas_dest.right() > vp.right());
+        assert!(app.canvas_dest.y() < vp.y());
+        assert!(app.canvas_dest.bottom() > vp.bottom());
+        // ...but magenta only paints inside it.
+        let magenta = 0xff00ff;
+        let inside = fb.pixels()[(vp.center().y as usize) * 1280 + vp.center().x as usize];
+        assert_eq!(inside & 0xffffff, magenta);
+        for (x, y) in [(8usize, 400usize), (1200, 400), (640, 30), (640, 800)] {
+            assert_ne!(
+                fb.pixels()[y * 1280 + x] & 0xffffff,
+                magenta,
+                "canvas leaked to ({x},{y})"
+            );
+        }
+        // Hit-testing matches: chrome points inside the dest
+        // rect but outside the viewport are not canvas.
+        assert!(app.to_canvas(Point::new(60.0, 400.0)).is_none());
+        assert!(app.to_canvas(Point::new(1200.0, 400.0)).is_none());
+        assert!(app.to_canvas(Point::new(640.0, 30.0)).is_none());
+        assert!(app.to_canvas(vp.center()).is_some());
+    }
+
+    #[test]
     fn screenshot_views_drive_real_state() {
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "zoom"));
+        assert_eq!(app.zoom, 3.0);
+        assert_eq!(app.tool, Tool::Select);
+        assert!(app.selection.is_some());
         let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "layers"));
         assert_eq!(app.doc.layers.len(), 3);
@@ -6668,6 +7313,8 @@ mod gui_wiring_tests {
         assert!(matches!(app.tool, Tool::Picker));
         assert_eq!(app.recent.first(), Some(&0xfff7_c948));
         assert!(!apply_screenshot_view(&mut app, "nope"));
+        assert!(apply_screenshot_view(&mut app, "font-no-match"));
+        assert!(app.font_picker_open && !app.font_picker_has_match());
 
         let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "rotate"));
@@ -6689,6 +7336,25 @@ mod gui_wiring_tests {
         assert!(app.adjust_as_layer);
         assert!(app.doc.active_layer().is_adjustment());
         assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "blank"));
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.demo);
+        assert!(app.status.contains("New blank canvas"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        let (w, h) = (app.doc.width, app.doc.height);
+        assert!(apply_screenshot_view(&mut app, "rotate-doc"));
+        assert_eq!((app.doc.width, app.doc.height), (h, w));
+        assert!(app.status.contains("Rotated"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "mask-paint"));
+        assert!(matches!(app.tool, Tool::Brush));
+        assert_eq!(app.mask_paint, Some(0));
+        assert!(app.doc.active_layer().has_mask());
+        assert!(app.status.contains("Paint mask: Hide"), "{}", app.status);
     }
 
     #[test]

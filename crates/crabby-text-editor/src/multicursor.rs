@@ -7,14 +7,19 @@
 //! each operation. Invariants, re-established by `normalize` after
 //! every mutation:
 //! - selections are sorted by start offset, non-overlapping
-//!   (overlapping or touching-empty selections merge),
+//!   (overlapping selections merge, and an empty caret touching a
+//!   selection edge is absorbed into it; two non-empty selections
+//!   that merely touch — adjacent occurrences — stay separate),
 //! - every offset sits on a char boundary inside the text,
-//! - `primary` indexes a live selection.
+//! - `primary` indexes a live selection, tracked by identity
+//!   through sorting/merging/edits, never re-guessed from offsets.
 //!
 //! A multi-cursor edit is ONE undo step: the document snapshot is
-//! taken once, before any of the per-cursor edits.
+//! taken once, before any of the per-cursor edits. Single typed
+//! characters coalesce across keystrokes like single-cursor
+//! typing; any cursor movement breaks the coalescing.
 
-use crate::{Document, EditKind};
+use crate::{compute_folds, Document, EditKind};
 
 /// One cursor + its selection anchor (byte offsets, char boundaries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +47,12 @@ impl Selection {
 pub struct MultiCursor {
     sels: Vec<Selection>,
     primary: usize,
+    /// Per-cursor goal column (chars) for vertical movement,
+    /// parallel to `sels`: a cursor clamped by a short line
+    /// returns to its column on the next long line, like the
+    /// single-cursor `goal_col`. Reset by horizontal movement
+    /// and edits.
+    goal_cols: Vec<Option<usize>>,
 }
 
 impl MultiCursor {
@@ -49,6 +60,7 @@ impl MultiCursor {
         MultiCursor {
             sels: vec![Selection { anchor, head }],
             primary: 0,
+            goal_cols: vec![None],
         }
     }
 
@@ -60,6 +72,7 @@ impl MultiCursor {
                 head: doc.cursor,
             }],
             primary: 0,
+            goal_cols: vec![None],
         }
     }
 
@@ -83,11 +96,15 @@ impl MultiCursor {
         self.primary
     }
 
-    /// Drop every cursor except the primary (Esc).
+    /// Drop every cursor except the primary (Esc). The primary
+    /// selection itself (not just a caret) survives.
     pub fn collapse(&mut self, doc: &mut Document) {
         let p = self.primary();
+        let goal = self.goal_cols.get(self.primary).copied().flatten();
         self.sels = vec![p];
+        self.goal_cols = vec![goal];
         self.primary = 0;
+        doc.break_coalesce();
         self.sync(doc);
     }
 
@@ -103,62 +120,101 @@ impl MultiCursor {
         doc.anchor = p.anchor.min(doc.text.len());
     }
 
-    /// Sort, clamp to char boundaries, merge overlaps. Keeps the
-    /// primary selection identifiable by its head offset.
+    /// Sort, clamp to char boundaries, merge overlaps. The
+    /// primary selection and each goal column are carried by
+    /// identity through the sort/merge (a merged selection is
+    /// primary if any constituent was), so an edit that shifts
+    /// every offset cannot silently move the primary to a
+    /// different cursor.
     fn normalize(&mut self, doc: &Document) {
-        let primary_head = self.primary().head;
-        let mut sels: Vec<Selection> = self
+        // (selection, is_primary, goal_col)
+        let mut sels: Vec<(Selection, bool, Option<usize>)> = self
             .sels
             .iter()
-            .map(|s| Selection {
-                anchor: clamp_boundary(&doc.text, s.anchor),
-                head: clamp_boundary(&doc.text, s.head),
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    Selection {
+                        anchor: clamp_boundary(&doc.text, s.anchor),
+                        head: clamp_boundary(&doc.text, s.head),
+                    },
+                    i == self.primary,
+                    self.goal_cols.get(i).copied().flatten(),
+                )
             })
             .collect();
-        sels.sort_by_key(|s| (s.range().0, s.range().1));
-        let mut merged: Vec<Selection> = Vec::with_capacity(sels.len());
-        for sel in sels {
+        sels.sort_by_key(|(s, _, _)| (s.range().0, s.range().1));
+        let mut merged: Vec<(Selection, bool, Option<usize>)> = Vec::with_capacity(sels.len());
+        for (sel, is_primary, goal) in sels {
             match merged.last_mut() {
-                Some(last) if sel.range().0 < last.range().1 => {
-                    // Overlap: extend to cover both, head at the end.
-                    let end = last.range().1.max(sel.range().1);
-                    let start = last.range().0;
-                    *last = Selection {
-                        anchor: start,
-                        head: end,
-                    };
+                Some((last, last_primary, last_goal))
+                    if sel.range().0 < last.range().1
+                        || (sel.range().0 == last.range().1
+                            && (sel.is_empty() || last.is_empty())) =>
+                {
+                    // Overlap, duplicate caret, or a caret touching
+                    // a selection edge: absorb. A caret absorbed
+                    // into a selection keeps the selection (and its
+                    // direction) so typing replaces it exactly
+                    // once; two non-empty selections that merely
+                    // touch stay separate (adjacent occurrences).
+                    if last.is_empty() && !sel.is_empty() {
+                        *last = sel;
+                    } else if !sel.is_empty() {
+                        let start = last.range().0;
+                        let end = last.range().1.max(sel.range().1);
+                        *last = Selection {
+                            anchor: start,
+                            head: end,
+                        };
+                    }
+                    if is_primary {
+                        *last_primary = true;
+                        *last_goal = goal.or(*last_goal);
+                    }
                 }
-                Some(last) if sel.is_empty() && last.is_empty() && sel.head == last.head => {
-                    // Duplicate caret: drop.
-                }
-                _ => merged.push(sel),
+                _ => merged.push((sel, is_primary, goal)),
             }
         }
         if merged.is_empty() {
-            merged.push(Selection::caret(doc.cursor.min(doc.text.len())));
+            merged.push((Selection::caret(doc.cursor.min(doc.text.len())), true, None));
         }
         self.primary = merged
             .iter()
-            .position(|s| s.range().0 <= primary_head && primary_head <= s.range().1)
-            .unwrap_or(merged.len() - 1);
-        self.sels = merged;
+            .position(|(_, is_primary, _)| *is_primary)
+            .unwrap_or(0);
+        self.goal_cols = merged.iter().map(|(_, _, goal)| *goal).collect();
+        self.sels = merged.into_iter().map(|(s, _, _)| s).collect();
     }
 
-    /// Add a caret at `offset` (Alt+click). Returns the new count.
+    /// Add a caret at `offset` (Alt+click), clamped to a char
+    /// boundary inside the text. The new caret becomes primary;
+    /// adding one on an existing caret or on a selection edge
+    /// merges instead of duplicating. Returns the new count.
     pub fn add_caret(&mut self, doc: &mut Document, offset: usize) -> usize {
         self.sels
             .push(Selection::caret(clamp_boundary(&doc.text, offset)));
+        self.goal_cols.push(None);
         self.primary = self.sels.len() - 1;
         self.normalize(doc);
+        doc.break_coalesce();
         self.sync(doc);
         self.count()
     }
 
-    /// Add a cursor one line above (`delta = -1`) or below (`+1`)
-    /// the extreme cursor in that direction, same column (clamped
-    /// to the target line). This is Ctrl+Alt+Up/Down. Returns false
-    /// at the first/last line.
+    /// Add a cursor one line above (`delta < 0`) or below
+    /// (`delta > 0`; only the sign matters) the extreme cursor in
+    /// that direction, same column (clamped to the target line,
+    /// remembered as the goal column). This is Ctrl+Alt+Up/Down.
+    /// Returns false for `delta == 0` and at the first/last line.
+    /// A single-line base selection spawns a selection over the
+    /// same columns (direction preserved, clamped per column);
+    /// a multi-line base spawns a caret at its head column.
     pub fn add_cursor_vertical(&mut self, doc: &mut Document, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let delta = delta.signum();
         let base = if delta < 0 {
             *self.sels.first().unwrap()
         } else {
@@ -169,35 +225,43 @@ impl MultiCursor {
         if target < 0 || target as usize >= doc.line_count() {
             return false;
         }
-        let offset = doc.offset_of(target as usize, col);
-        // Preserve selection width when the base selection is
-        // single-line (columnar-ish behaviour).
+        let target = target as usize;
         let (s, e) = base.range();
-        let (sl, _) = doc.line_col(s);
-        let (el, _) = doc.line_col(e);
+        let (sl, start_col) = doc.line_col(s);
+        let (el, end_col) = doc.line_col(e);
         let sel = if !base.is_empty() && sl == el {
-            let width = e - s;
-            let end = clamp_boundary(&doc.text, offset + width);
-            // Do not spill past the target line end.
-            let (_, line_end) = doc.line_range(target as usize);
-            Selection {
-                anchor: offset,
-                head: end.min(line_end),
+            let start = doc.offset_of(target, start_col);
+            let end = doc.offset_of(target, end_col);
+            if base.anchor <= base.head {
+                Selection {
+                    anchor: start,
+                    head: end,
+                }
+            } else {
+                Selection {
+                    anchor: end,
+                    head: start,
+                }
             }
         } else {
-            Selection::caret(offset)
+            Selection::caret(doc.offset_of(target, col))
         };
         self.sels.push(sel);
+        self.goal_cols.push(Some(col));
         self.primary = self.sels.len() - 1;
         self.normalize(doc);
+        doc.break_coalesce();
         self.sync(doc);
         true
     }
 
     /// Ctrl+D: select the word under the primary cursor if nothing
     /// is selected, else add the next occurrence of the selected
-    /// text (wrapping) as a new selection. Returns false when every
-    /// occurrence is already selected.
+    /// text (wrapping) as a new selection. Occurrences overlapping
+    /// an existing selection are skipped, so `"aa"` in `"aaa"` has
+    /// no second occurrence to add. Returns false when every
+    /// occurrence is already selected, and for a multi-line
+    /// selection (occurrence search is single-line only).
     pub fn add_next_occurrence(&mut self, doc: &mut Document) -> bool {
         let p = self.primary();
         if p.is_empty() {
@@ -219,34 +283,43 @@ impl MultiCursor {
             return false;
         }
         let taken: Vec<(usize, usize)> = self.sels.iter().map(|s| s.range()).collect();
-        // Search after the last selection first, then wrap.
         let last_end = taken.iter().map(|&(_, e)| e).max().unwrap_or(e);
-        for start in [last_end, 0] {
-            let mut from = start;
-            while let Some(rel) = doc.text[from..].find(&needle) {
-                let a = from + rel;
-                let b = a + needle.len();
-                if !taken.contains(&(a, b)) {
-                    self.sels.push(Selection { anchor: a, head: b });
-                    self.primary = self.sels.len() - 1;
-                    self.normalize(doc);
-                    self.sync(doc);
-                    return true;
-                }
-                from = a + 1;
-                if start != 0 && from >= doc.text.len() {
-                    break;
-                }
-                if start == 0 && a >= s {
-                    break;
-                }
+        // Every candidate start in document order (stepping one
+        // char at a time so overlapping candidates are enumerated
+        // and then skipped, and a multibyte needle never slices
+        // mid-char), visited after the last selection first, then
+        // wrapping to the top — including any untaken occurrence
+        // sitting between existing selections.
+        let mut candidates = Vec::new();
+        let mut from = 0;
+        while let Some(rel) = doc.text[from..].find(&needle) {
+            let a = from + rel;
+            candidates.push(a);
+            from = next_boundary(&doc.text, a);
+        }
+        candidates.sort_by_key(|&a| (a < last_end, a));
+        for a in candidates {
+            let b = a + needle.len();
+            if taken.iter().any(|&(ts, te)| a < te && ts < b) {
+                continue;
             }
+            self.sels.push(Selection { anchor: a, head: b });
+            self.goal_cols.push(None);
+            self.primary = self.sels.len() - 1;
+            self.normalize(doc);
+            doc.break_coalesce();
+            self.sync(doc);
+            return true;
         }
         false
     }
 
     /// Ctrl+Shift+L: select every occurrence of the primary
-    /// selection (or word under cursor). Returns the total count.
+    /// selection (or word under cursor), replacing any existing
+    /// cursor set; the original selection stays primary.
+    /// Occurrences are non-overlapping, left to right; adjacent
+    /// occurrences stay separate selections. A multi-line
+    /// selection is left untouched. Returns the total count.
     pub fn select_all_occurrences(&mut self, doc: &mut Document) -> usize {
         let p = self.primary();
         if p.is_empty() {
@@ -276,20 +349,30 @@ impl MultiCursor {
         }
         if !sels.is_empty() {
             self.primary = sels.iter().position(|x| x.range() == (s, e)).unwrap_or(0);
+            self.goal_cols = vec![None; sels.len()];
             self.sels = sels;
             self.normalize(doc);
+            doc.break_coalesce();
             self.sync(doc);
         }
         self.count()
     }
 
     /// Insert `text` at every cursor, replacing selections. One
-    /// undo step. Cursors land after the inserted text.
+    /// undo step (single typed characters coalesce with the
+    /// previous keystroke, like single-cursor typing). Cursors
+    /// land after the inserted text. Empty text is a no-op that
+    /// keeps the selections.
     pub fn insert(&mut self, doc: &mut Document, text: &str) {
         if text.is_empty() {
             return;
         }
-        self.edit_all(doc, |_, _| text.to_string());
+        let kind = if !text.contains('\n') && text.chars().count() == 1 {
+            EditKind::Typing
+        } else {
+            EditKind::Other
+        };
+        self.edit_all(doc, kind, |_, _| text.to_string());
     }
 
     /// Backspace at every cursor: delete the selection, or the char
@@ -304,7 +387,7 @@ impl MultiCursor {
             }
         }
         self.normalize(doc);
-        self.edit_all(doc, |_, _| String::new());
+        self.edit_all(doc, EditKind::Other, |_, _| String::new());
     }
 
     /// Delete-forward at every cursor. One undo step.
@@ -315,14 +398,19 @@ impl MultiCursor {
             }
         }
         self.normalize(doc);
-        self.edit_all(doc, |_, _| String::new());
+        self.edit_all(doc, EditKind::Other, |_, _| String::new());
     }
 
     /// Shared multi-edit: `replacement(index, selected_text)` per
     /// selection, applied in one rebuild so offsets never drift.
+    /// A rebuild that changes nothing and replaces no selection
+    /// (backspace with every caret at offset 0, delete-forward
+    /// with every caret at EOF) takes no snapshot and leaves the
+    /// dirty flag alone.
     fn edit_all<F: FnMut(usize, &str) -> String>(
         &mut self,
         doc: &mut Document,
+        kind: EditKind,
         mut replacement: F,
     ) {
         self.normalize(doc);
@@ -346,10 +434,11 @@ impl MultiCursor {
             self.sync(doc);
             return;
         }
-        doc.snapshot(EditKind::Other);
+        doc.snapshot(kind);
         doc.text = out;
         doc.dirty = true;
         doc.goal_col = None;
+        self.goal_cols = vec![None; new_sels.len()];
         self.sels = new_sels;
         self.normalize(doc);
         self.sync(doc);
@@ -357,6 +446,9 @@ impl MultiCursor {
 
     /// Move every cursor left/right by one char, collapsing
     /// selections to their edge first (like single-cursor arrows).
+    /// Extending a head into a neighbouring selection merges the
+    /// two; collapsing two selections onto one caret merges them.
+    /// Movement is char-wise, not grapheme-cluster-wise.
     pub fn move_horizontal(&mut self, doc: &mut Document, delta: isize, extend: bool) {
         for sel in &mut self.sels {
             if extend {
@@ -368,7 +460,47 @@ impl MultiCursor {
                 *sel = Selection::caret(step_boundary(&doc.text, sel.head, delta));
             }
         }
+        self.goal_cols.iter_mut().for_each(|g| *g = None);
         self.normalize(doc);
+        doc.break_coalesce();
+        doc.goal_col = None;
+        self.sync(doc);
+    }
+
+    /// Move every cursor up/down by `delta` lines, mirroring
+    /// single-cursor vertical movement: each head keeps its goal
+    /// column (clamped to short lines, restored on long ones),
+    /// collapsed folds are stepped over so no cursor lands on a
+    /// hidden line, and without `extend` each selection collapses
+    /// to its moved head. Cursors converging on one offset merge.
+    pub fn move_vertical(&mut self, doc: &mut Document, delta: isize, extend: bool) {
+        if delta == 0 {
+            return;
+        }
+        let folds = if doc.folds.collapsed_count() > 0 {
+            Some(compute_folds(doc))
+        } else {
+            None
+        };
+        for (i, sel) in self.sels.iter_mut().enumerate() {
+            let (line, col) = doc.line_col(sel.head);
+            let goal = self.goal_cols.get(i).copied().flatten().unwrap_or(col);
+            let target = match &folds {
+                Some(folds) => doc.folds.visible_step(folds, doc.line_count(), line, delta),
+                None => (line as isize + delta).clamp(0, doc.line_count() as isize - 1) as usize,
+            };
+            let offset = doc.offset_of(target, goal);
+            sel.head = offset;
+            if !extend {
+                sel.anchor = offset;
+            }
+            if let Some(slot) = self.goal_cols.get_mut(i) {
+                *slot = Some(goal);
+            }
+        }
+        self.normalize(doc);
+        doc.break_coalesce();
+        doc.goal_col = self.goal_cols.get(self.primary).copied().flatten();
         self.sync(doc);
     }
 }
@@ -519,16 +651,379 @@ mod tests {
         mc.backspace(&mut d);
         assert_eq!(d.text, "🦀x🦀x\n");
     }
+
+    #[test]
+    fn primary_identity_survives_offset_shifting_edit() {
+        let mut d = doc("abcd efgh");
+        d.move_to(0, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.add_caret(&mut d, 5);
+        mc.add_caret(&mut d, 0); // duplicate: primary back to first
+        assert_eq!(mc.primary_index(), 0);
+        mc.insert(&mut d, "XYZ");
+        assert_eq!(d.text, "XYZabcd XYZefgh");
+        // Primary is still the first cursor, not re-guessed from
+        // its old offset (0, which no new caret contains).
+        assert_eq!(mc.primary_index(), 0);
+        assert_eq!(mc.primary().head, 3);
+        assert_eq!(d.cursor, 3);
+        mc.backspace(&mut d);
+        assert_eq!(d.text, "XYabcd XYefgh");
+        assert_eq!(mc.primary().head, 2);
+        assert_eq!(d.cursor, 2);
+    }
+
+    #[test]
+    fn caret_on_selection_edge_is_absorbed_not_duplicated() {
+        // Alt+click at either edge of a selection merges into it;
+        // typing then replaces the selection exactly once.
+        for edge in [2, 6] {
+            let mut d = doc("abcdefghij");
+            d.move_to(2, false);
+            d.move_to(6, true);
+            let mut mc = MultiCursor::from_doc(&d);
+            assert_eq!(mc.add_caret(&mut d, edge), 1);
+            assert_eq!(mc.primary().range(), (2, 6));
+            mc.insert(&mut d, "X");
+            assert_eq!(d.text, "abXghij");
+        }
+        // Reversed selection keeps its direction when absorbing.
+        let mut d = doc("abcdefghij");
+        d.move_to(6, false);
+        d.move_to(2, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.add_caret(&mut d, 2), 1);
+        assert_eq!((mc.primary().anchor, mc.primary().head), (6, 2));
+        // But adjacent non-empty selections stay separate:
+        // select-all on "foofoo" is two selections, typing gives
+        // one replacement each, and backspace merges the carets
+        // that land on the same offset.
+        let mut d = doc("foofoo");
+        d.move_to(0, false);
+        d.move_to(3, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), 2);
+        mc.insert(&mut d, "X");
+        assert_eq!(d.text, "XX");
+        assert_eq!(mc.count(), 2);
+        let mut d = doc("foofoo");
+        d.move_to(0, false);
+        d.move_to(3, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), 2);
+        mc.backspace(&mut d);
+        assert_eq!(d.text, "");
+        assert_eq!(mc.count(), 1);
+    }
+
+    #[test]
+    fn add_next_occurrence_multibyte_exhaustion_does_not_panic() {
+        let mut d = doc("é é");
+        d.move_to(0, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_next_occurrence(&mut d)); // selects first é
+        assert!(mc.add_next_occurrence(&mut d)); // adds second é
+        assert_eq!(mc.count(), 2);
+        // Wrap-around scan must step char-wise, not byte-wise.
+        assert!(!mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.count(), 2);
+    }
+
+    #[test]
+    fn add_next_occurrence_skips_overlaps_and_wraps_to_gaps() {
+        // "aa" in "aaa": the only other candidate overlaps.
+        let mut d = doc("aaa");
+        d.move_to(0, false);
+        d.move_to(2, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(!mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.count(), 1);
+        assert_eq!(mc.primary().range(), (0, 2));
+        // "aa" in "aaaa": adjacent occurrence is fine, then done.
+        let mut d = doc("aaaa");
+        d.move_to(0, false);
+        d.move_to(2, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.count(), 2);
+        assert!(!mc.add_next_occurrence(&mut d));
+        // Untaken occurrence between selections, primary first:
+        // wrap-around must still find it.
+        let mut d = doc("x x x x");
+        d.move_to(0, false);
+        d.move_to(1, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.sels.push(Selection { anchor: 6, head: 7 });
+        mc.goal_cols.push(None);
+        mc.normalize(&d);
+        assert_eq!(mc.primary_index(), 0);
+        assert!(mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.count(), 3);
+        assert_eq!(mc.primary().range(), (2, 3));
+    }
+
+    #[test]
+    fn occurrence_search_refuses_multiline_selection() {
+        let mut d = doc("ab\nab\n");
+        d.move_to(0, false);
+        d.move_to(4, true); // "ab\na"
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(!mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.select_all_occurrences(&mut d), 1);
+        assert_eq!(mc.primary().range(), (0, 4));
+    }
+
+    #[test]
+    fn add_cursor_vertical_preserves_selection_columns() {
+        // Cols 2..5 selected: the spawned selection covers cols
+        // 2..5 on the next line, not head-col..head-col+width.
+        let mut d = doc("abcdef\nabcdef\n");
+        d.move_to(2, false);
+        d.move_to(5, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1));
+        assert_eq!(mc.primary().range(), (9, 12));
+        // Direction preserved for a reversed selection.
+        let mut d = doc("abcdef\nabcdef\n");
+        d.move_to(5, false);
+        d.move_to(2, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1));
+        assert_eq!((mc.primary().anchor, mc.primary().head), (12, 9));
+        // Columns are char columns, clamped per column on a short
+        // line: cols 1..4 of "éééé" onto "xy" selects just "y".
+        let mut d = doc("éééé\nxy\n");
+        d.move_to(2, false);
+        d.move_to(8, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1));
+        assert_eq!(mc.primary().range(), (10, 11));
+        // delta == 0 adds nothing; only the sign matters.
+        let mut d = doc("a\nb\nc\n");
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(!mc.add_cursor_vertical(&mut d, 0));
+        assert_eq!(mc.count(), 1);
+        assert!(mc.add_cursor_vertical(&mut d, 5));
+        assert_eq!(d.line_col(mc.primary().head), (1, 0));
+    }
+
+    #[test]
+    fn move_vertical_moves_all_and_keeps_goal_columns() {
+        let mut d = doc("abcdef\nx\nabcdef\n");
+        d.move_to(5, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1)); // clamped to "x" end
+        assert_eq!(d.line_col(mc.primary().head), (1, 1));
+        mc.move_vertical(&mut d, 1, false);
+        // First cursor clamped on the short line, second restored
+        // to column 5 from its goal column.
+        let heads: Vec<(usize, usize)> =
+            mc.selections().iter().map(|s| d.line_col(s.head)).collect();
+        assert_eq!(heads, vec![(1, 1), (2, 5)]);
+        mc.move_vertical(&mut d, -1, false);
+        let heads: Vec<(usize, usize)> =
+            mc.selections().iter().map(|s| d.line_col(s.head)).collect();
+        assert_eq!(heads, vec![(0, 5), (1, 1)]);
+        // Extending moves heads only; anchors stay.
+        mc.move_vertical(&mut d, 1, true);
+        assert!(mc.selections().iter().all(|s| !s.is_empty()));
+        assert_eq!(d.line_col(mc.selections()[0].anchor), (0, 5));
+        // Converging on the last line merges cursors.
+        let mut d = doc("a\nb\n");
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1));
+        mc.move_vertical(&mut d, 1, false);
+        mc.move_vertical(&mut d, 1, false);
+        assert_eq!(mc.count(), 1);
+        assert_eq!(d.line_col(mc.primary().head), (2, 0));
+    }
+
+    #[test]
+    fn move_vertical_steps_over_collapsed_folds() {
+        let mut d = doc("fn f() {\n    a();\n    b();\n}\nlast\n");
+        let folds = crate::compute_folds(&d);
+        let fold = *folds.iter().find(|f| f.start_line == 0).unwrap();
+        assert!(d.folds.toggle_range(&fold));
+        d.move_to(0, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        let last = d.text.find("last").unwrap();
+        mc.add_caret(&mut d, last);
+        mc.move_vertical(&mut d, -1, false);
+        // Top cursor already on the first visible line; the
+        // "last" cursor steps to the fold's closing line, never
+        // onto a hidden line.
+        let lines: Vec<usize> = mc
+            .selections()
+            .iter()
+            .map(|s| d.line_col(s.head).0)
+            .collect();
+        assert_eq!(lines, vec![0, 3]);
+    }
+
+    #[test]
+    fn extend_into_neighbour_merges() {
+        let mut d = doc("abcd");
+        d.move_to(1, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.add_caret(&mut d, 3);
+        mc.move_horizontal(&mut d, 1, true); // (1,2) (3,4)
+        assert_eq!(mc.count(), 2);
+        mc.move_horizontal(&mut d, 1, true); // (1,3) (3,4): touching, separate
+        assert_eq!(mc.count(), 2);
+        mc.move_horizontal(&mut d, 1, true); // (1,4) (3,4): overlap, merge
+        assert_eq!(mc.count(), 1);
+        assert_eq!(mc.primary().range(), (1, 4));
+    }
+
+    #[test]
+    fn noop_backspace_and_delete_take_no_snapshot() {
+        let mut d = doc("ab");
+        let mut mc = MultiCursor::from_doc(&d); // caret at 0
+        mc.backspace(&mut d);
+        assert_eq!(d.text, "ab");
+        assert!(!d.dirty);
+        assert!(!d.undo());
+        // Mixed no-op + real caret: one snapshot for the real edit.
+        mc.add_caret(&mut d, 2);
+        mc.backspace(&mut d);
+        assert_eq!(d.text, "a");
+        assert!(d.undo());
+        assert_eq!(d.text, "ab");
+        assert!(!d.undo());
+        // Delete-forward with every caret at EOF.
+        let mut d = doc("ab");
+        d.move_to(2, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.delete_forward(&mut d);
+        assert_eq!(d.text, "ab");
+        assert!(!d.dirty);
+        assert!(!d.undo());
+        // Empty insert keeps selections, takes no snapshot.
+        let mut d = doc("foo foo");
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), 2);
+        mc.insert(&mut d, "");
+        assert_eq!(mc.count(), 2);
+        assert!(!d.dirty);
+        assert!(!d.undo());
+    }
+
+    #[test]
+    fn multiline_insert_replaces_unequal_selections() {
+        let mut d = doc("a bcdef");
+        d.move_to(0, false);
+        d.move_to(1, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.sels.push(Selection { anchor: 3, head: 6 });
+        mc.goal_cols.push(None);
+        mc.normalize(&d);
+        mc.insert(&mut d, "x\ny");
+        assert_eq!(d.text, "x\ny bx\nyf");
+        let heads: Vec<usize> = mc.selections().iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![3, 8]);
+        assert_eq!(mc.primary_index(), 0);
+        assert!(d.undo());
+        assert_eq!(d.text, "a bcdef");
+    }
+
+    #[test]
+    fn typed_characters_coalesce_into_one_undo() {
+        let mut d = doc("a\nb\n");
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1));
+        mc.insert(&mut d, "x");
+        mc.insert(&mut d, "y");
+        assert_eq!(d.text, "xya\nxyb\n");
+        assert!(d.undo()); // both keystrokes, both cursors
+        assert_eq!(d.text, "a\nb\n");
+        assert!(!d.undo());
+        // Cursor movement breaks coalescing. (Undo restores text
+        // only; main reseeds the cursor set, mirrored here.)
+        d.move_to(0, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_cursor_vertical(&mut d, 1));
+        mc.insert(&mut d, "x");
+        mc.move_horizontal(&mut d, 1, false);
+        mc.insert(&mut d, "y");
+        assert_eq!(d.text, "xay\nxby\n");
+        assert!(d.undo());
+        assert_eq!(d.text, "xa\nxb\n");
+    }
+
+    #[test]
+    fn add_caret_clamps_and_tracks_primary_index() {
+        let mut d = doc("éx");
+        d.move_to(2, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        // Mid-char offset clamps down to the char boundary.
+        assert_eq!(mc.add_caret(&mut d, 1), 2);
+        assert_eq!(mc.primary_index(), 0);
+        assert_eq!(d.cursor, 0);
+        // Past EOF clamps to EOF.
+        assert_eq!(mc.add_caret(&mut d, 999), 3);
+        assert_eq!(mc.primary().head, 3);
+        assert_eq!(d.cursor, 3);
+        // Collapse keeps the primary selection, not just a caret.
+        let mut d = doc("foo bar foo");
+        d.move_to(8, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), 2);
+        mc.collapse(&mut d);
+        assert_eq!(mc.count(), 1);
+        assert_eq!(mc.primary().range(), (8, 11));
+        assert_eq!(d.selection(), (8, 11));
+    }
+
+    #[test]
+    fn outside_single_cursor_action_drops_stale_cursors() {
+        // Home/click/jump without an explicit reseed: the next
+        // multi edit must act only at the moved primary.
+        let mut d = doc("abcd efgh");
+        d.move_to(0, false);
+        assert_eq!(d.add_caret_at(5), 2);
+        d.move_to(2, false);
+        d.multi_insert("X");
+        assert_eq!(d.text, "abXcd efgh");
+        assert_eq!(d.multi.count(), 1);
+        // Ctrl+A then typing replaces everything, not the stale set.
+        assert_eq!(d.add_caret_at(6), 2);
+        d.select_all();
+        d.multi_insert("X");
+        assert_eq!(d.text, "X");
+        // Document-level vertical move: multi moves all cursors,
+        // single keeps its goal column across a short line.
+        let mut d = doc("abcdef\nx\nabcdef\n");
+        d.move_to(5, false);
+        d.multi_move_vertical(1, false);
+        assert_eq!(d.line_col(d.cursor), (1, 1));
+        d.multi_move_vertical(1, false);
+        assert_eq!(d.line_col(d.cursor), (2, 5));
+        d.move_to(0, false);
+        assert_eq!(d.add_caret_at(8), 2);
+        d.multi_move_vertical(1, false);
+        assert_eq!(d.multi.count(), 2);
+    }
 }
 
 impl Document {
     /// Run `f` with the document's multi-cursor set taken out
-    /// (borrow-safe) and put back afterwards. When the set is not
-    /// multi it is first re-seeded from the single cursor, so
-    /// stale state from earlier single-cursor edits never leaks in.
+    /// (borrow-safe) and put back afterwards. The set is first
+    /// re-seeded from the single cursor when it is not multi, or
+    /// when the document's cursor/anchor no longer mirror the
+    /// primary selection — an outside single-cursor action (Home,
+    /// End, word move, Ctrl+A, shift-click, undo, a jump) moved
+    /// the primary without going through the multi-cursor model,
+    /// so the extra cursors are stale and must not be edited at.
+    /// Every multi-cursor operation syncs the primary back into
+    /// the document, so a mismatch can only come from outside.
     fn with_multi<R>(&mut self, f: impl FnOnce(&mut MultiCursor, &mut Document) -> R) -> R {
         let mut mc = std::mem::replace(&mut self.multi, MultiCursor::single(0, 0));
-        if !mc.is_multi() {
+        let mirrored = mc.primary()
+            == Selection {
+                anchor: self.anchor,
+                head: self.cursor,
+            };
+        if !mc.is_multi() || !mirrored {
             mc.reseed(self);
         }
         let r = f(&mut mc, self);
@@ -557,6 +1052,18 @@ impl Document {
             self.with_multi(|mc, doc| mc.delete_forward(doc));
         } else {
             self.delete_forward();
+        }
+    }
+
+    /// Up/Down: every cursor moves when multi (fold-aware, goal
+    /// columns kept); otherwise the single-cursor path, with its
+    /// own goal column and fold stepping.
+    pub fn multi_move_vertical(&mut self, delta: isize, extend: bool) {
+        if self.multi.is_multi() {
+            self.with_multi(|mc, doc| mc.move_vertical(doc, delta, extend));
+        } else {
+            self.move_vertical(delta, extend);
+            self.reseed_multi();
         }
     }
 
