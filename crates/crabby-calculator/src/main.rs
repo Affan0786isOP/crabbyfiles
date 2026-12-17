@@ -406,16 +406,8 @@ impl App {
             )),
             stats: Some(self.stats_text.clone()),
             date: Some((
-                (
-                    self.date_a.year as i32,
-                    self.date_a.month,
-                    self.date_a.day,
-                ),
-                (
-                    self.date_b.year as i32,
-                    self.date_b.month,
-                    self.date_b.day,
-                ),
+                (self.date_a.year as i32, self.date_a.month, self.date_a.day),
+                (self.date_b.year as i32, self.date_b.month, self.date_b.day),
                 self.add_days,
             )),
             loan: Some((self.loan_principal, self.loan_rate, self.loan_years)),
@@ -1325,9 +1317,16 @@ impl App {
 /// and confirmations queue politely.
 fn announcement_for(status: &str) -> LiveRegion {
     let lower = status.to_ascii_lowercase();
-    if ["error", "refused", "could not", "invalid", "undefined", "division by zero"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    if [
+        "error",
+        "refused",
+        "could not",
+        "invalid",
+        "undefined",
+        "division by zero",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
         LiveRegion::Assertive
     } else {
@@ -1858,7 +1857,8 @@ fn draw_keypad_tab(
                 r.contains(app.hover),
                 if digit { 20.0 } else { 15.0 },
             );
-            let mut meta = HitMeta::button(key_label(id, app.calc.angle.label(), app.lang)).group("Keypad");
+            let mut meta =
+                HitMeta::button(key_label(id, app.calc.angle.label(), app.lang)).group("Keypad");
             if id == "angle" {
                 meta = meta
                     .role(ui::Role::ToggleButton)
@@ -3370,7 +3370,14 @@ fn draw_history(
 ) {
     let r = Rect::new(x, y, w, h);
     chrome::card(p, r, pal, glass);
-    chrome::heading(text, p, app.lang.tr("history.title"), x + 16.0, y + 28.0, pal);
+    chrome::heading(
+        text,
+        p,
+        app.lang.tr("history.title"),
+        x + 16.0,
+        y + 28.0,
+        pal,
+    );
     if !app.calc.history.is_empty() {
         let clear_r = Rect::new(x + w - 82.0, y + 12.0, 66.0, 26.0);
         chrome::button(
@@ -3383,16 +3390,14 @@ fn draw_history(
             clear_r.contains(app.hover),
             12.5,
         );
-        app.hits
-            .push_semantic(clear_r, "hist-clear", HitMeta::button(app.lang.tr("history.clear")));
+        app.hits.push_semantic(
+            clear_r,
+            "hist-clear",
+            HitMeta::button(app.lang.tr("history.clear")),
+        );
     }
     if app.calc.history.is_empty() {
-        let lines = text.wrap(
-            app.lang.tr("history.empty"),
-            13.0,
-            w - 32.0,
-            4,
-        );
+        let lines = text.wrap(app.lang.tr("history.empty"), 13.0, w - 32.0, 4);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
                 p,
@@ -3688,9 +3693,19 @@ fn main() {
         )
     };
     let lang_explicit = args.lang.is_some()
-        || ["CRABBY_CALCULATOR_LANG", "CRABBY_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .any(|v| std::env::var(v).map(|s| !s.trim().is_empty()).unwrap_or(false));
+        || [
+            "CRABBY_CALCULATOR_LANG",
+            "CRABBY_LANG",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "LANG",
+        ]
+        .iter()
+        .any(|v| {
+            std::env::var(v)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        });
     let lang = args
         .lang
         .unwrap_or_else(|| Lang::from_env(|name| std::env::var(name).ok()));

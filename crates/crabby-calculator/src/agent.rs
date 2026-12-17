@@ -182,7 +182,13 @@ impl AgentApi {
 
     fn read_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
         if !self.permissions.can_read {
-            self.log(now, action, "refused: read denied".into(), false, "no state changed");
+            self.log(
+                now,
+                action,
+                "refused: read denied".into(),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read the calculator".into());
         }
         Ok(())
@@ -190,7 +196,13 @@ impl AgentApi {
 
     fn bounded_expr(&mut self, action: &str, expr: &str, now: i64) -> Result<(), String> {
         if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
-            self.log(now, action, "expression too large/deep".into(), false, "no state changed");
+            self.log(
+                now,
+                action,
+                "expression too large/deep".into(),
+                false,
+                "no state changed",
+            );
             return Err("expression too large or too deeply nested".into());
         }
         Ok(())
@@ -201,12 +213,18 @@ impl AgentApi {
     pub fn convert_typed(&mut self, text: &str, to: &str, now: i64) -> Result<f64, String> {
         self.read_gate("convert_typed", now)?;
         if text.len() > MAX_EXPRESSION_BYTES || to.len() > MAX_CONVERT_NAME_BYTES {
-            self.log(now, "convert_typed", "refused: input too long".into(), false, "no state changed");
+            self.log(
+                now,
+                "convert_typed",
+                "refused: input too long".into(),
+                false,
+                "no state changed",
+            );
             return Err("input too long".into());
         }
         let result = parse_quantity(text).and_then(|(value, cat, from)| {
-            let to_idx = find_unit(cat, to)
-                .ok_or_else(|| format!("unknown unit {to:?} in {}", cat.name))?;
+            let to_idx =
+                find_unit(cat, to).ok_or_else(|| format!("unknown unit {to:?} in {}", cat.name))?;
             convert(cat, value, from, to_idx)
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| "conversion undefined or out of range".to_string())
@@ -214,7 +232,13 @@ impl AgentApi {
         self.log(
             now,
             "convert_typed",
-            format!("{text} -> {to}: {:?}", result.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| e.clone())),
+            format!(
+                "{text} -> {to}: {:?}",
+                result
+                    .as_ref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|e| e.clone())
+            ),
             result.is_ok(),
             "no state changed",
         );
@@ -226,11 +250,18 @@ impl AgentApi {
     pub fn stats(&mut self, dataset: &str, now: i64) -> Result<Summary, String> {
         self.read_gate("stats", now)?;
         if dataset.len() > 64 * 1024 {
-            self.log(now, "stats", "refused: dataset too long".into(), false, "no state changed");
+            self.log(
+                now,
+                "stats",
+                "refused: dataset too long".into(),
+                false,
+                "no state changed",
+            );
             return Err("dataset too long".into());
         }
-        let result = parse_dataset(dataset)
-            .and_then(|values| summarize(&values).ok_or_else(|| "dataset not summarisable".to_string()));
+        let result = parse_dataset(dataset).and_then(|values| {
+            summarize(&values).ok_or_else(|| "dataset not summarisable".to_string())
+        });
         self.log(
             now,
             "stats",
@@ -256,7 +287,13 @@ impl AgentApi {
         self.read_gate("graph_roots", now)?;
         self.bounded_expr("graph_roots", expr, now)?;
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            self.log(now, "graph_roots", "refused: bad range".into(), false, "no state changed");
+            self.log(
+                now,
+                "graph_roots",
+                "refused: bad range".into(),
+                false,
+                "no state changed",
+            );
             return Err("range must be finite with lo < hi".into());
         }
         let roots = find_roots(expr, lo, hi);
@@ -334,7 +371,13 @@ impl AgentApi {
             32 => WordSize::Bits32,
             64 => WordSize::Bits64,
             _ => {
-                self.log(now, "programmer", format!("refused: word size {bits}"), false, "no state changed");
+                self.log(
+                    now,
+                    "programmer",
+                    format!("refused: word size {bits}"),
+                    false,
+                    "no state changed",
+                );
                 return Err("word size must be 8, 16, 32 or 64".into());
             }
         };
@@ -353,7 +396,13 @@ impl AgentApi {
             "XNOR" => BitOp::Xnor,
             "BSWAP" => BitOp::ByteSwap,
             _ => {
-                self.log(now, "programmer", format!("refused: unknown op {op:?}"), false, "no state changed");
+                self.log(
+                    now,
+                    "programmer",
+                    format!("refused: unknown op {op:?}"),
+                    false,
+                    "no state changed",
+                );
                 return Err(format!("unknown programmer op {op:?}"));
             }
         };
@@ -442,42 +491,66 @@ impl AgentApi {
                 "Convert a typed quantity to a named unit",
                 self.permissions.can_read,
                 false,
-                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
             ),
             ActionInfo::new(
                 "stats",
                 "Summary statistics for a typed dataset",
                 self.permissions.can_read,
                 false,
-                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
             ),
             ActionInfo::new(
                 "graph_roots",
                 "Roots of an expression in x over a range",
                 self.permissions.can_read,
                 false,
-                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
             ),
             ActionInfo::new(
                 "graph_integrate",
                 "Definite integral of an expression in x",
                 self.permissions.can_read,
                 false,
-                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
             ),
             ActionInfo::new(
                 "date_diff",
                 "Days, business days and breakdown between dates",
                 self.permissions.can_read,
                 false,
-                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
             ),
             ActionInfo::new(
                 "programmer",
                 "Bitwise operation within a word size",
                 self.permissions.can_read,
                 false,
-                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
             ),
             ActionInfo::new(
                 "clear_history",
@@ -896,7 +969,14 @@ mod tests {
         assert!(api.programmer("AND", 1, 1, 24, 8).is_err());
         assert!(api.audit().len() >= 8);
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
-        for want in ["convert_typed", "stats", "graph_roots", "graph_integrate", "date_diff", "programmer"] {
+        for want in [
+            "convert_typed",
+            "stats",
+            "graph_roots",
+            "graph_integrate",
+            "date_diff",
+            "programmer",
+        ] {
             assert!(names.contains(&want), "{want} in {names:?}");
         }
         // No-read permission refuses every extended action.

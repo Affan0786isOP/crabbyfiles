@@ -725,7 +725,9 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             if x == 0.0 {
                 return Err(CalcError::Domain("coth(0) is undefined".into()));
             }
-            x.cosh() / x.sinh()
+            // 1/tanh: cosh/sinh overflows to inf/inf = NaN
+            // for |x| >~ 710, where coth is exactly +-1.
+            1.0 / x.tanh()
         }
         "log10" => {
             if x <= 0.0 {
@@ -816,6 +818,27 @@ fn choose(name: &str, n: i64, r: i64, permute: bool) -> Result<f64, CalcError> {
         }
     }
     Ok(acc)
+}
+
+/// Neumaier-compensated sum with halving on overflow
+/// (mirrors analysis): cancellation back into range is exact
+/// where a naive sum overflows or loses small terms.
+fn compensated_sum(values: &[f64]) -> f64 {
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    for v in values {
+        let t = sum + v;
+        if !t.is_finite() && sum.is_finite() && v.is_finite() {
+            let halved: Vec<f64> = values.iter().map(|x| x / 2.0).collect();
+            return compensated_sum(&halved) * 2.0;
+        }
+        if sum.abs() >= v.abs() {
+            comp += (sum - t) + v;
+        } else {
+            comp += (v - t) + sum;
+        }
+        sum = t;
+    }
+    sum + comp
 }
 
 fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64, CalcError> {
@@ -914,27 +937,34 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             v
         }
         "sum" | "mean" | "avg" => {
-            // Scale by the largest magnitude first, so a sum that
-            // cancels back into range (1e308 + 1e308 - 1e308)
-            // is computed instead of overflowing midway, and
-            // mean(1e308, 1e308) is 1e308, not Overflow.
-            let scale = args.iter().fold(0.0f64, |m, a| m.max(a.abs()));
-            if scale == 0.0 {
-                0.0
+            // Neumaier-compensated summation: cancelling huge
+            // terms do not swallow small ones
+            // (sum(1e308,-1e308,1) is 1), and mean divides
+            // first so mean(1e308,1e308) is 1e308.
+            if name == "sum" {
+                compensated_sum(args)
             } else {
-                let scaled: f64 = args.iter().map(|a| a / scale).sum();
-                if name == "sum" {
-                    scaled * scale
-                } else {
-                    scaled / args.len() as f64 * scale
-                }
+                let n = args.len() as f64;
+                compensated_sum(&args.iter().map(|a| a / n).collect::<Vec<_>>())
             }
         }
         "product" => {
             if args.contains(&0.0) {
                 0.0
             } else {
-                args.iter().product()
+                // Log-space magnitude: intermediate overflow /
+                // underflow that cancels back into range
+                // (product(1e308,10,1e-308) = 10) is computed.
+                let sign = if args.iter().filter(|a| **a < 0.0).count() % 2 == 1 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let ln_mag: f64 = args.iter().map(|a| a.abs().ln()).sum();
+                if ln_mag > f64::MAX.ln() {
+                    return Err(CalcError::Overflow);
+                }
+                sign * ln_mag.exp()
             }
         }
         "median" => {
@@ -998,8 +1028,7 @@ fn erf(x: f64) -> f64 {
     let x = x.abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * x);
     let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736)
-            * t
+        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
             + 0.254_829_592)
             * t
             * (-x * x).exp();
@@ -1043,38 +1072,28 @@ pub fn lgamma(x: f64) -> Result<f64, CalcError> {
 /// 9 coefficients; reflection for x < 0.5). Poles at
 /// non-positive integers are a domain error.
 pub fn gamma(x: f64) -> Result<f64, CalcError> {
-    const C: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
     if x <= 0.0 && x.fract() == 0.0 {
         return Err(CalcError::Domain(
             "gamma has poles at non-positive integers".into(),
         ));
     }
-    if x > 171.0 {
+    // Magnitude in log space (reflection for x < 0.5), so
+    // finite boundary values (gamma(171.5), gamma(-170.5))
+    // are computed instead of rejected by a threshold, and
+    // only a truly out-of-range magnitude is Overflow.
+    let (ln_mag, sign) = if x < 0.5 {
+        let s = (std::f64::consts::PI * x).sin();
+        (
+            std::f64::consts::PI.ln() - s.abs().ln() - lgamma(1.0 - x)?,
+            if s < 0.0 { -1.0 } else { 1.0 },
+        )
+    } else {
+        (lgamma(x)?, 1.0)
+    };
+    if ln_mag > f64::MAX.ln() {
         return Err(CalcError::Overflow);
     }
-    let v = if x < 0.5 {
-        // Reflection: Gamma(x) = pi / (sin(pi x) Gamma(1 - x)).
-        let g = gamma(1.0 - x)?;
-        std::f64::consts::PI / ((std::f64::consts::PI * x).sin() * g)
-    } else {
-        let z = x - 1.0;
-        let mut acc = C[0];
-        for (i, c) in C.iter().enumerate().skip(1) {
-            acc += c / (z + i as f64);
-        }
-        let t = z + 7.5;
-        (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * acc
-    };
+    let v = sign * ln_mag.exp();
     if v.is_nan() {
         Err(CalcError::Domain("gamma is not real there".into()))
     } else if v.is_infinite() {
@@ -1093,10 +1112,7 @@ pub fn factorial(v: f64) -> Result<f64, CalcError> {
             "factorial of a negative integer is undefined".into(),
         ));
     }
-    if v > 170.0 {
-        return Err(CalcError::Overflow);
-    }
-    if v >= 0.0 && v.fract() == 0.0 {
+    if v >= 0.0 && v.fract() == 0.0 && v <= 170.0 {
         let mut acc = 1.0f64;
         let mut n = 2.0;
         while n <= v {
@@ -1208,12 +1224,15 @@ pub fn plain_number(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
+    // Shortest round-trip form: chaining a result or recalling
+    // memory preserves the full f64, never a 12-decimal-place
+    // truncation that drifts from the history value.
     let a = v.abs();
-    if a >= 1e16 || a < 1e-9 {
-        return format!("{v:.12e}");
+    if a >= 1e16 || a < 1e-4 {
+        format!("{v:e}")
+    } else {
+        format!("{v}")
     }
-    let s = format!("{v:.12}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Pretty display form of an ASCII expression: × ÷ − with spaces
@@ -1225,13 +1244,21 @@ pub fn prettify(expr: &str) -> String {
         match c {
             '*' => out.push_str(" × "),
             '/' => out.push_str(" ÷ "),
-            '+' => out.push_str(" + "),
+            '+' => {
+                // Exponent sign hugs (1e+16 is one number).
+                if i > 0 && matches!(chars[i - 1], 'e' | 'E') {
+                    out.push('+');
+                } else {
+                    out.push_str(" + ");
+                }
+            }
             '-' => {
-                // Unary minus (start, or after '(' / operator) hugs.
+                // Unary minus (start, after '(' / ',' / operator,
+                // or exponent sign) hugs.
                 let prev = chars[..i].iter().rev().find(|p| **p != ' ');
                 match prev {
-                    None | Some('(') | Some('+') | Some('-') | Some('*') | Some('/')
-                    | Some('^') => out.push('-'),
+                    None | Some('(') | Some(',') | Some('+') | Some('-') | Some('*')
+                    | Some('/') | Some('^') | Some('e') | Some('E') => out.push('-'),
                     _ => out.push_str(" - "),
                 }
             }
@@ -1650,5 +1677,23 @@ mod tests {
         assert_eq!(ev("mod(-7, 3)"), 2.0);
         assert_eq!(ev("rem(-7, 3)"), -1.0);
         assert!(evaluate("mod(7, 0)", AngleMode::Rad).is_err());
+    }
+    #[test]
+    fn audit_boundary_fixes() {
+        close(ev("coth(1000)"), 1.0);
+        close(ev("coth(-1000)"), -1.0);
+        assert!(ev("gamma(171.5)").is_finite());
+        assert!(ev("170.5!").is_finite());
+        let g = ev("gamma(-170.5)");
+        assert!(g != 0.0 && g.abs() < 1e-300, "{g}");
+        close(ev("product(1e308,10,1e-308)"), 10.0);
+        close(ev("sum(1e308,-1e308,1)"), 1.0);
+        close(ev("mean(1e308,1e308)"), 1e308);
+        // plain_number round-trips exactly.
+        for v in [std::f64::consts::PI, 1.2345e-9, 1e20, -42.5, 1e-300] {
+            assert_eq!(plain_number(v).parse::<f64>().unwrap(), v);
+        }
+        assert_eq!(prettify("1.5e-5"), "1.5e-5");
+        assert_eq!(prettify("min(2,-3)"), "min(2,-3)");
     }
 }

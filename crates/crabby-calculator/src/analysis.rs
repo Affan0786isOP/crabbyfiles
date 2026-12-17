@@ -407,10 +407,9 @@ impl Date {
     /// range instead of overflowing.
     pub fn add_months(self, months: i64) -> Date {
         let total = (self.year as i128) * 12 + (self.month as i128 - 1) + months as i128;
-        let year = total.div_euclid(12).clamp(
-            -(MAX_DATE_YEAR as i128),
-            MAX_DATE_YEAR as i128,
-        ) as i64;
+        let year = total
+            .div_euclid(12)
+            .clamp(-(MAX_DATE_YEAR as i128), MAX_DATE_YEAR as i128) as i64;
         let month = total.rem_euclid(12) as u32 + 1;
         let day = self.day.min(days_in_month(year, month)).max(1);
         Date { year, month, day }
@@ -435,7 +434,7 @@ impl Date {
     /// year's first Thursday.
     pub fn iso_week(self) -> (i64, u32, u32) {
         let weekday = (self.weekday() + 6) % 7 + 1; // Mon=1..Sun=7
-        // Thursday of this week determines the ISO year.
+                                                    // Thursday of this week determines the ISO year.
         let thursday = self.add_days(4 - weekday as i64);
         let iso_year = thursday.year;
         let jan1 = Date {
@@ -959,7 +958,10 @@ pub fn median_absolute_deviation(values: &[f64]) -> Option<f64> {
     // Halved deviations cannot overflow (v - median can, for
     // opposite-signed extremes, even when the median deviation
     // itself is small); MAD is twice their median.
-    let deviations: Vec<f64> = values.iter().map(|v| (v / 2.0 - median / 2.0).abs()).collect();
+    let deviations: Vec<f64> = values
+        .iter()
+        .map(|v| (v / 2.0 - median / 2.0).abs())
+        .collect();
     let deviations = sorted_finite(&deviations)?;
     let mad = quantile_sorted(&deviations, 0.5) * 2.0;
     mad.is_finite().then_some(mad)
@@ -1787,9 +1789,15 @@ mod hardening_tests {
         assert_eq!(rows.len(), 360);
         close(rows[359].balance, 0.0);
         assert!(rows[0].interest > 999.0 && rows[0].interest < 1001.0);
-        close(npv(0.1, &[-1000.0, 500.0, 600.0]).unwrap(), -49.5867768595042);
+        close(
+            npv(0.1, &[-1000.0, 500.0, 600.0]).unwrap(),
+            -49.5867768595042,
+        );
         let r = irr(&[-1000.0, 500.0, 600.0]).unwrap();
-        assert!((npv(r, &[-1000.0, 500.0, 600.0]).unwrap()).abs() < 1e-6, "{r}");
+        assert!(
+            (npv(r, &[-1000.0, 500.0, 600.0]).unwrap()).abs() < 1e-6,
+            "{r}"
+        );
         assert!(irr(&[100.0, 200.0]).is_none());
         close(effective_annual_rate(12.0, 12).unwrap(), 12.682503013196978);
         close(normal_pdf(0.0), 0.3989422804014327);

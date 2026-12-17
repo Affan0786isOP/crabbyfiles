@@ -1176,7 +1176,10 @@ mod tests {
         );
         close(convert_named("Time", 2.0, "h", "min").unwrap(), 120.0);
         assert!(convert_named("Currency", 1.0, "USD", "EUR").is_err());
-        close(convert_named("Length", 1.0, "pc", "ly").unwrap(), 3.261563777);
+        close(
+            convert_named("Length", 1.0, "pc", "ly").unwrap(),
+            3.261563777,
+        );
     }
 
     #[test]
@@ -1600,14 +1603,35 @@ mod tests {
     }
     #[test]
     fn new_categories_and_units() {
-        close(convert_named("Torque", 1.0, "lbf·ft", "N·m").unwrap(), 1.3558179483314004);
-        close(convert_named("Acceleration", 1.0, "g0", "m/s²").unwrap(), 9.80665);
-        close(convert_named("Density", 1.0, "g/cm³", "kg/m³").unwrap(), 1000.0);
-        close(convert_named("Data rate", 1.0, "Gbit/s", "MB/s").unwrap(), 125.0);
-        close(convert_named("Voltage", 1.0, "kV", "mV").unwrap(), 1_000_000.0);
+        close(
+            convert_named("Torque", 1.0, "lbf·ft", "N·m").unwrap(),
+            1.3558179483314004,
+        );
+        close(
+            convert_named("Acceleration", 1.0, "g0", "m/s²").unwrap(),
+            9.80665,
+        );
+        close(
+            convert_named("Density", 1.0, "g/cm³", "kg/m³").unwrap(),
+            1000.0,
+        );
+        close(
+            convert_named("Data rate", 1.0, "Gbit/s", "MB/s").unwrap(),
+            125.0,
+        );
+        close(
+            convert_named("Voltage", 1.0, "kV", "mV").unwrap(),
+            1_000_000.0,
+        );
         close(convert_named("Resistance", 1.0, "kΩ", "Ω").unwrap(), 1000.0);
-        close(convert_named("Capacitance", 1.0, "µF", "nF").unwrap(), 1000.0);
-        close(convert_named("Pressure", 1013.25, "hPa", "atm").unwrap(), 1.0);
+        close(
+            convert_named("Capacitance", 1.0, "µF", "nF").unwrap(),
+            1000.0,
+        );
+        close(
+            convert_named("Pressure", 1013.25, "hPa", "atm").unwrap(),
+            1.0,
+        );
         close(convert_named("Data", 1.0, "EB", "PB").unwrap(), 1000.0);
         // Category/unit indices of the original table are stable.
         assert_eq!(CATEGORIES[0].name, "Length");
@@ -1617,8 +1641,14 @@ mod tests {
 
     #[test]
     fn temperature_difference_is_scale_only() {
-        close(convert_temperature_difference(10.0, "°C", "°F").unwrap(), 18.0);
-        close(convert_temperature_difference(-18.0, "°F", "°C").unwrap(), -10.0);
+        close(
+            convert_temperature_difference(10.0, "°C", "°F").unwrap(),
+            18.0,
+        );
+        close(
+            convert_temperature_difference(-18.0, "°F", "°C").unwrap(),
+            -10.0,
+        );
         close(convert_temperature_difference(5.0, "K", "°R").unwrap(), 9.0);
         assert!(convert_temperature_difference(1.0, "°C", "m").is_none());
         assert!(convert_temperature_difference(f64::NAN, "°C", "°F").is_none());
@@ -1648,10 +1678,19 @@ mod tests {
     #[test]
     fn parse_int_separator_strictness() {
         assert_eq!(parse_int("FF", Base::Hex, WordSize::Bits8).unwrap(), 0xFF);
-        assert_eq!(parse_int("1111 1111", Base::Bin, WordSize::Bits8).unwrap(), 0xFF);
-        assert_eq!(parse_int("1_000", Base::Dec, WordSize::Bits32).unwrap(), 1000);
+        assert_eq!(
+            parse_int("1111 1111", Base::Bin, WordSize::Bits8).unwrap(),
+            0xFF
+        );
+        assert_eq!(
+            parse_int("1_000", Base::Dec, WordSize::Bits32).unwrap(),
+            1000
+        );
         for bad in ["F,F", "1,2,3", "F  F", "_FF", "FF_", ""] {
-            assert!(parse_int(bad, Base::Hex, WordSize::Bits32).is_err(), "{bad:?}");
+            assert!(
+                parse_int(bad, Base::Hex, WordSize::Bits32).is_err(),
+                "{bad:?}"
+            );
         }
     }
 }

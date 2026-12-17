@@ -98,7 +98,6 @@ fn angle_key(mode: AngleMode) -> &'static str {
     }
 }
 
-
 /// GUI session state persisted alongside history/memory/graph:
 /// active tab, theme, language, and each tab's inputs, so a
 /// restart returns to the surface the user left. All fields
@@ -175,7 +174,11 @@ pub fn default_store_path(get: impl Fn(&str) -> Option<String>) -> Option<PathBu
                 .join("store.txt"),
         )
     } else {
-        Some(home.join(".config").join("crabby-calculator").join("store.txt"))
+        Some(
+            home.join(".config")
+                .join("crabby-calculator")
+                .join("store.txt"),
+        )
     }
 }
 
@@ -519,9 +522,7 @@ pub fn deserialize_full_into(
                 }
                 let rest = parts.next().ok_or_else(|| bad("ui-unit"))?;
                 let tail = parts.next().ok_or_else(|| bad("ui-unit"))?;
-                let fields: Vec<&str> = std::iter::once(rest)
-                    .chain(tail.split(' '))
-                    .collect();
+                let fields: Vec<&str> = std::iter::once(rest).chain(tail.split(' ')).collect();
                 if fields.len() != 4 {
                     return Err(bad("ui-unit"));
                 }
@@ -1097,9 +1098,11 @@ mod tests {
         deserialize_full_into(&mut back_calc, &mut graph, &mut back, &text).unwrap();
         assert_eq!(back, ui);
         // Old store: UI defaults, untouched semantics.
-        let mut back2 = UiState { tab: Some(3), ..Default::default() };
-        deserialize_full_into(&mut back_calc, &mut graph, &mut back2, &serialize(&calc))
-            .unwrap();
+        let mut back2 = UiState {
+            tab: Some(3),
+            ..Default::default()
+        };
+        deserialize_full_into(&mut back_calc, &mut graph, &mut back2, &serialize(&calc)).unwrap();
         assert_eq!(back2, UiState::default());
         for bad in [
             "crabby-calculator 1\nui-tab 6\n",
@@ -1146,7 +1149,11 @@ mod tests {
             Some(PathBuf::from("/tmp/x.store"))
         );
         assert_eq!(
-            resolve_store(Some(PathBuf::from("/tmp/flag.store")), Some("off".into()), env),
+            resolve_store(
+                Some(PathBuf::from("/tmp/flag.store")),
+                Some("off".into()),
+                env
+            ),
             Some(PathBuf::from("/tmp/flag.store"))
         );
         // Relative roots are refused, never cwd-relative.

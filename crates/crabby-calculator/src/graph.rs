@@ -482,7 +482,11 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
             if t > 3.5 {
                 break;
             }
-            for sign in if k == 0 { [1.0].as_slice() } else { [1.0, -1.0].as_slice() } {
+            for sign in if k == 0 {
+                [1.0].as_slice()
+            } else {
+                [1.0, -1.0].as_slice()
+            } {
                 let t = sign * t;
                 let sinh_t = t.sinh();
                 let u = (std::f64::consts::FRAC_PI_2 * sinh_t).tanh();
@@ -492,8 +496,7 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
                 }
                 // dx/dt = half * (pi/2 cosh t) / cosh^2(pi/2 sinh t)
                 let cosh_term = (std::f64::consts::FRAC_PI_2 * sinh_t).cosh();
-                let dxdt = half * std::f64::consts::FRAC_PI_2 * t.cosh()
-                    / (cosh_term * cosh_term);
+                let dxdt = half * std::f64::consts::FRAC_PI_2 * t.cosh() / (cosh_term * cosh_term);
                 if dxdt == 0.0 {
                     continue;
                 }
@@ -850,13 +853,7 @@ fn collapsed(a: &str, b: &str, x: f64, initial_scale: f64) -> bool {
 /// interior side must collapse: an exact intersection at a
 /// domain edge (sqrt(x) vs 0 at x=0 on [0,4]) is genuine even
 /// though the exterior probe is undefined.
-fn collapsed_in(
-    a: &str,
-    b: &str,
-    x: f64,
-    initial_scale: f64,
-    range: Option<(f64, f64)>,
-) -> bool {
+fn collapsed_in(a: &str, b: &str, x: f64, initial_scale: f64, range: Option<(f64, f64)>) -> bool {
     let h = 1e-6 * (1.0 + x.abs());
     let limit = (0.25 * initial_scale).max(1e-6);
     let left = diff(a, b, x - h).map(|v| v.abs() <= limit);

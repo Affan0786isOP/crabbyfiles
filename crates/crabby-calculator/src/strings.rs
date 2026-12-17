@@ -237,9 +237,7 @@ mod tests {
         assert_eq!(Lang::from_tag("fr_FR@euro"), Lang::Fr);
         assert_eq!(Lang::from_tag("ja_JP"), Lang::En);
         assert_eq!(Lang::from_tag(""), Lang::En);
-        let env = |v: &'static str| {
-            move |name: &str| (name == "LANG").then(|| v.to_string())
-        };
+        let env = |v: &'static str| move |name: &str| (name == "LANG").then(|| v.to_string());
         assert_eq!(Lang::from_env(env("es_ES.UTF-8")), Lang::Es);
         assert_eq!(Lang::from_env(env("C")), Lang::En);
         assert_eq!(Lang::from_env(|_| None), Lang::En);
