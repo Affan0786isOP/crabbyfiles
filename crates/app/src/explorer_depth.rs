@@ -159,9 +159,9 @@ pub fn filter_bar_layout(
     let mut chips = Vec::new();
     let mut labels = Vec::new();
     let row = |chips: &mut Vec<FilterChip>,
-                   labels: &mut Vec<(String, f32, f32)>,
-                   y: f32,
-                   groups: &[(&str, &[(&str, f32, FilterAction, bool)])]| {
+               labels: &mut Vec<(String, f32, f32)>,
+               y: f32,
+               groups: &[(&str, &[(&str, f32, FilterAction, bool)])]| {
         let mut x = r.left() + 20.0;
         for (group_key, items) in groups {
             let group = crate::i18n::t(group_key);
@@ -194,20 +194,65 @@ pub fn filter_bar_layout(
             (
                 "filter.kind",
                 &[
-                    ("filter.all", 48.0, FilterAction::Kind(KindFilter::Any), f.kind == KindFilter::Any),
-                    ("filter.files", 58.0, FilterAction::Kind(KindFilter::Files), f.kind == KindFilter::Files),
-                    ("filter.folders", 72.0, FilterAction::Kind(KindFilter::Folders), f.kind == KindFilter::Folders),
+                    (
+                        "filter.all",
+                        48.0,
+                        FilterAction::Kind(KindFilter::Any),
+                        f.kind == KindFilter::Any,
+                    ),
+                    (
+                        "filter.files",
+                        58.0,
+                        FilterAction::Kind(KindFilter::Files),
+                        f.kind == KindFilter::Files,
+                    ),
+                    (
+                        "filter.folders",
+                        72.0,
+                        FilterAction::Kind(KindFilter::Folders),
+                        f.kind == KindFilter::Folders,
+                    ),
                 ],
             ),
             (
                 "filter.type",
                 &[
-                    ("filter.any", 48.0, FilterAction::Type(TypeFilter::Any), f.file_type == TypeFilter::Any),
-                    ("filter.documents", 92.0, FilterAction::Type(TypeFilter::Documents), f.file_type == TypeFilter::Documents),
-                    ("filter.images", 68.0, FilterAction::Type(TypeFilter::Images), f.file_type == TypeFilter::Images),
-                    ("filter.media", 60.0, FilterAction::Type(TypeFilter::Media), f.file_type == TypeFilter::Media),
-                    ("filter.code", 54.0, FilterAction::Type(TypeFilter::Code), f.file_type == TypeFilter::Code),
-                    ("filter.archives", 80.0, FilterAction::Type(TypeFilter::Archives), f.file_type == TypeFilter::Archives),
+                    (
+                        "filter.any",
+                        48.0,
+                        FilterAction::Type(TypeFilter::Any),
+                        f.file_type == TypeFilter::Any,
+                    ),
+                    (
+                        "filter.documents",
+                        92.0,
+                        FilterAction::Type(TypeFilter::Documents),
+                        f.file_type == TypeFilter::Documents,
+                    ),
+                    (
+                        "filter.images",
+                        68.0,
+                        FilterAction::Type(TypeFilter::Images),
+                        f.file_type == TypeFilter::Images,
+                    ),
+                    (
+                        "filter.media",
+                        60.0,
+                        FilterAction::Type(TypeFilter::Media),
+                        f.file_type == TypeFilter::Media,
+                    ),
+                    (
+                        "filter.code",
+                        54.0,
+                        FilterAction::Type(TypeFilter::Code),
+                        f.file_type == TypeFilter::Code,
+                    ),
+                    (
+                        "filter.archives",
+                        80.0,
+                        FilterAction::Type(TypeFilter::Archives),
+                        f.file_type == TypeFilter::Archives,
+                    ),
                 ],
             ),
         ],
@@ -220,20 +265,65 @@ pub fn filter_bar_layout(
             (
                 "filter.size",
                 &[
-                    ("filter.any", 48.0, FilterAction::Size(SizeBucket::Any), f.size == SizeBucket::Any),
-                    ("< 1 MB", 64.0, FilterAction::Size(SizeBucket::Small), f.size == SizeBucket::Small),
-                    ("1\u{2013}100 MB", 84.0, FilterAction::Size(SizeBucket::Medium), f.size == SizeBucket::Medium),
-                    ("> 100 MB", 80.0, FilterAction::Size(SizeBucket::Large), f.size == SizeBucket::Large),
+                    (
+                        "filter.any",
+                        48.0,
+                        FilterAction::Size(SizeBucket::Any),
+                        f.size == SizeBucket::Any,
+                    ),
+                    (
+                        "< 1 MB",
+                        64.0,
+                        FilterAction::Size(SizeBucket::Small),
+                        f.size == SizeBucket::Small,
+                    ),
+                    (
+                        "1\u{2013}100 MB",
+                        84.0,
+                        FilterAction::Size(SizeBucket::Medium),
+                        f.size == SizeBucket::Medium,
+                    ),
+                    (
+                        "> 100 MB",
+                        80.0,
+                        FilterAction::Size(SizeBucket::Large),
+                        f.size == SizeBucket::Large,
+                    ),
                 ],
             ),
             (
                 "filter.modified",
                 &[
-                    ("filter.any", 48.0, FilterAction::Modified(ModifiedBucket::Any), f.modified == ModifiedBucket::Any),
-                    ("filter.today", 62.0, FilterAction::Modified(ModifiedBucket::Today), f.modified == ModifiedBucket::Today),
-                    ("filter.week", 66.0, FilterAction::Modified(ModifiedBucket::Week), f.modified == ModifiedBucket::Week),
-                    ("filter.month", 72.0, FilterAction::Modified(ModifiedBucket::Month), f.modified == ModifiedBucket::Month),
-                    ("filter.year", 54.0, FilterAction::Modified(ModifiedBucket::Year), f.modified == ModifiedBucket::Year),
+                    (
+                        "filter.any",
+                        48.0,
+                        FilterAction::Modified(ModifiedBucket::Any),
+                        f.modified == ModifiedBucket::Any,
+                    ),
+                    (
+                        "filter.today",
+                        62.0,
+                        FilterAction::Modified(ModifiedBucket::Today),
+                        f.modified == ModifiedBucket::Today,
+                    ),
+                    (
+                        "filter.week",
+                        66.0,
+                        FilterAction::Modified(ModifiedBucket::Week),
+                        f.modified == ModifiedBucket::Week,
+                    ),
+                    (
+                        "filter.month",
+                        72.0,
+                        FilterAction::Modified(ModifiedBucket::Month),
+                        f.modified == ModifiedBucket::Month,
+                    ),
+                    (
+                        "filter.year",
+                        54.0,
+                        FilterAction::Modified(ModifiedBucket::Year),
+                        f.modified == ModifiedBucket::Year,
+                    ),
                 ],
             ),
         ],
@@ -295,7 +385,6 @@ pub fn dual_split_from_x(x: f32, left: f32, right: f32) -> f32 {
     ((x - left) / (right - left)).clamp(0.25, 0.75)
 }
 
-
 /// Blank-content explanation (see `App::content_state`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ContentState {
@@ -310,13 +399,8 @@ pub(crate) enum ContentState {
 impl ContentState {
     pub(crate) fn title_hint(&self) -> (String, String) {
         match self {
-            ContentState::Loading => (
-                crate::i18n::t("empty.loading"),
-                String::new(),
-            ),
-            ContentState::Error(error) => {
-                (crate::i18n::t("empty.error_title"), error.clone())
-            }
+            ContentState::Loading => (crate::i18n::t("empty.loading"), String::new()),
+            ContentState::Error(error) => (crate::i18n::t("empty.error_title"), error.clone()),
             ContentState::Empty => (
                 crate::i18n::t("common.empty_folder"),
                 crate::i18n::t("empty.hint"),
@@ -980,7 +1064,10 @@ mod tests {
         assert_eq!(o.selected, 0);
         // Rect height is capped at CRUMB_MAX_ROWS rows.
         assert!(o.rect(1280.0).height() <= 44.0 + CRUMB_MAX_ROWS as f32 * 40.0 + 10.0);
-        assert_eq!(o.row_at(Point::new(150.0, o.rect(1280.0).top() + 50.0), 1280.0), Some(0));
+        assert_eq!(
+            o.row_at(Point::new(150.0, o.rect(1280.0).top() + 50.0), 1280.0),
+            Some(0)
+        );
     }
 
     #[test]
@@ -994,10 +1081,12 @@ mod tests {
             ContentState::Error("denied".into()),
         ] {
             let (title, _) = state.title_hint();
-            assert!(!title.is_empty() && !title.contains('.'), "{state:?} -> {title}");
+            assert!(
+                !title.is_empty() && !title.contains('.'),
+                "{state:?} -> {title}"
+            );
         }
     }
-
 }
 
 /// Headless screenshot render (`CRABBY_RENDER=<path.ppm>
@@ -1356,8 +1445,8 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             }
         }
         "empty-folder" => {
-            let dir = std::env::temp_dir()
-                .join(format!("crabby-render-empty-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-empty-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::create_dir_all(&dir);
             app.navigate(dir);
