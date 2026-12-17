@@ -17,7 +17,7 @@
 //! new paragraph / next slide, arrows move selection,
 //! Ctrl+O opens the in-window path prompt (read-only import),
 //! Ctrl+N new (asks before discarding unsaved edits), Ctrl+F
-//! Find in Writer, Ctrl+B/I/U bold/italic/underline,
+//! Find in Writer, Ctrl+H replace-all in Writer, F5 presenter view in Slides, Ctrl+B/I/U bold/italic/underline,
 //! Ctrl+Z undo, Ctrl+Y / Ctrl+Shift+Z redo, Ctrl+E exports,
 //! Sheets Ctrl+C/Ctrl+V copy/paste the selection (internal
 //! clipboard, relative refs shift) and Ctrl+D/Ctrl+R fill
@@ -25,8 +25,10 @@
 //! Ctrl+S saves the
 //! Crabby format file for the current surface into the working
 //! directory, Delete clears a cell / deletes a shape, Home/End
-//! jump to the ends, Tab cycles Writer -> Sheets -> Slides,
-//! Esc cancels/dismisses.
+//! jump to the ends, Tab/Shift+Tab move keyboard focus through
+//! controls (Enter/Space activate the focused control),
+//! Ctrl+Tab cycles Writer -> Sheets -> Slides, Esc cancels/
+//! dismisses (presenter view and keyboard focus included).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -150,11 +152,11 @@ Usage: crabby-office [--app writer|sheets|slides]
   --help          This text
 
 Keyboard: typing edits, Enter commits, arrows move selection,
-Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find
-(Writer), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
+Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find, Ctrl+H replace-all (Writer), F5 presenter view (Slides, Esc exits), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
 saves the Crabby format file, Ctrl+E exports .docx+.odt (Writer) /
 .xlsx+.ods (Sheets, all tabs) / .pptx+.odp+outline (Slides), Delete
-clears/deletes, Home/End jump, Tab cycles the three apps.
+clears/deletes, Home/End jump, Tab/Shift+Tab move keyboard focus
+(Enter/Space activate), Ctrl+Tab cycles the three apps.
 Honest limits: Office import is read-only and partial, and
 .docx/.odt/.xlsx/.ods/.pptx/.odp export covers only the Crabby models — see
 crates/crabby-office/GAPS.md.
@@ -229,7 +231,7 @@ fn main() {
         app.add_sheet();
         app.switch_sheet(0);
         app.status =
-            "Demo workbook: two sheets on the bottom tabs; Save writes the active sheet, Export writes all sheets as .xlsx and .ods."
+            "Demo workbook: two sheets on the bottom tabs; Save writes all sheets (.crabworkbook), Export writes .xlsx and .ods."
                 .into();
     }
     if let Some(initial) = &args.open_prompt {
@@ -306,6 +308,18 @@ fn main() {
         app.sheet.selected = at(1, 10);
         app.status =
             "COUNTIFS/SUMIFS/AVERAGEIFS/MAXIFS/MINIFS: every criteria pair must match.".into();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("replace") {
+        app.mode = AppMode::Writer;
+        app.begin_replace();
+        app.type_text("Harbor");
+        app.enter();
+        app.type_text("Harbour");
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("present") {
+        app.mode = AppMode::Slides;
+        app.set_presenting(true, false);
+        app.present_step(true);
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
@@ -388,6 +402,10 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                         app.activate("act:find")
                     }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'h') => {
+                        app.activate("act:replace")
+                    }
+                    PKey::F(5) => app.activate("act:present"),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'b') => {
                         app.activate("act:bold")
                     }
@@ -397,7 +415,13 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'u') => {
                         app.activate("act:underline")
                     }
-                    PKey::Escape => app.escape(),
+                    PKey::Escape => {
+                        if app.kb_focus && !app.presenting {
+                            app.clear_kb_focus();
+                        } else {
+                            app.escape();
+                        }
+                    }
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') && modifiers.shift => {
                         app.activate("act:redo")
                     }
@@ -425,20 +449,32 @@ fn main() {
                     }
                     PKey::PageDown if primary => app.activate("act:sheet-next"),
                     PKey::PageUp if primary => app.activate("act:sheet-prev"),
-                    PKey::Enter => app.enter(),
+                    PKey::Enter => {
+                        if !app.a11y_activate_focused() {
+                            app.enter();
+                        }
+                    }
+                    PKey::Space if app.kb_focus => {
+                        app.a11y_activate_focused();
+                    }
                     PKey::Backspace => app.backspace(),
                     PKey::Delete => app.delete_key(),
                     PKey::Home => app.home_end(false),
                     PKey::End => app.home_end(true),
                     PKey::PageDown => app.move_selection(0, 1),
                     PKey::PageUp => app.move_selection(0, -1),
-                    PKey::Tab => {
+                    PKey::Tab if primary => {
                         app.mode = match app.mode {
                             AppMode::Writer => AppMode::Sheets,
                             AppMode::Sheets => AppMode::Slides,
                             AppMode::Slides => AppMode::Writer,
                         };
-                        app.status = format!("{} — Tab cycles the three apps.", app.mode.name());
+                        app.presenting = false;
+                        app.status =
+                            format!("{} — Ctrl+Tab cycles the three apps.", app.mode.name());
+                    }
+                    PKey::Tab => {
+                        app.a11y_tab(modifiers.shift);
                     }
                     PKey::Left if modifiers.shift => app.extend_selection(-1, 0),
                     PKey::Left => app.move_selection(-1, 0),
@@ -453,6 +489,9 @@ fn main() {
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if dirty {
             let title = app.title();
