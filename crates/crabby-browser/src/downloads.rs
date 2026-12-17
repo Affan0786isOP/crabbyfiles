@@ -1,0 +1,529 @@
+//! Real download handling: decide render vs download for a
+//! navigation response, name the file safely, and write it
+//! atomically into the downloads directory.
+//!
+//! Decision rules (mirroring mainstream browsers, honestly
+//! scoped to what this engine can render):
+//! - `Content-Disposition: attachment` always downloads, with
+//!   `filename*` (RFC 5987) preferred over `filename`.
+//! - A link `download` attribute downloads (same-origin or
+//!   blob/data in real browsers; here any http/https/file/data
+//!   navigation the shell already fetched, with the attribute
+//!   value as the suggested name when present).
+//! - Content types the engine cannot render (anything that is
+//!   not HTML, plain text, or an image it can show) download
+//!   instead of being shown as lossy text. PDF downloads: the
+//!   browser has no PDF viewer surface yet, so saving the file
+//!   is the honest behavior (Crabby PDF can open it).
+//! - HTML and text/plain render as before.
+//!
+//! Writes are atomic: bytes go to `<name>.part`, fsync, then
+//! rename to a collision-free final name (`name (2).ext`).
+//! A failed write removes the `.part` file. Executable-looking
+//! names are kept as-is (renaming would be a lie) but flagged
+//! via [`is_executable_name`] so the UI can warn; nothing is
+//! ever executed.
+
+use std::path::{Path, PathBuf};
+
+use crate::library::{filename_from_url, sanitize_filename};
+
+/// Why a response became a download (shown in the UI/status).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadReason {
+    Attachment,
+    DownloadAttribute,
+    UnrenderableType,
+}
+
+impl DownloadReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            DownloadReason::Attachment => "server sent it as an attachment",
+            DownloadReason::DownloadAttribute => "link asked to download",
+            DownloadReason::UnrenderableType => "type the browser cannot display",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigationDisposition {
+    Render,
+    Download {
+        filename: String,
+        reason: DownloadReason,
+    },
+}
+
+/// Content types rendered in-page. Top-level images render
+/// as an image page in the shell (own decoders via `<img>`).
+fn is_renderable(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/html"
+            | "application/xhtml+xml"
+            | "text/plain"
+            | "text/markdown"
+            | "image/svg+xml"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+    )
+}
+
+/// Split a header value on `;` respecting quoted strings.
+fn split_params(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(c);
+            }
+            '\\' if in_quotes => {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            ';' if !in_quotes => {
+                parts.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
+}
+
+fn unquote(value: &str) -> String {
+    let v = value.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        v.to_string()
+    }
+}
+
+/// RFC 5987 `filename*=UTF-8''percent-encoded` decoding.
+/// Only UTF-8 (and unlabeled) charsets are honored; other
+/// charsets return None so the plain `filename` wins.
+fn decode_rfc5987(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let charset = parts.next()?;
+    let _language = parts.next()?;
+    let encoded = parts.next()?;
+    if !charset.eq_ignore_ascii_case("utf-8") && !charset.is_empty() {
+        return None;
+    }
+    let bytes = percent_decode_bytes(encoded);
+    String::from_utf8(bytes).ok()
+}
+
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            // Byte-based: slicing the &str here panics when the
+            // two bytes after '%' split a multi-byte char.
+            let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                let v = hi * 16 + lo;
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Parse `Content-Disposition`. Returns (is_attachment,
+/// suggested filename).
+pub fn parse_content_disposition(value: &str) -> (bool, Option<String>) {
+    let parts = split_params(value);
+    let Some(first) = parts.first() else {
+        return (false, None);
+    };
+    let is_attachment = first.eq_ignore_ascii_case("attachment");
+    let mut filename = None;
+    let mut filename_star = None;
+    for part in &parts[1..] {
+        if let Some((name, raw)) = part.split_once('=') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "filename" => filename = Some(unquote(raw)),
+                "filename*" => filename_star = decode_rfc5987(&unquote(raw)),
+                _ => {}
+            }
+        }
+    }
+    (is_attachment, filename_star.or(filename))
+}
+
+/// Decide render vs download for one fetched navigation.
+/// `download_attr` is `Some(name)` when the clicked link had a
+/// `download` attribute (name may be empty).
+pub fn decide(
+    final_url: &str,
+    content_type: &str,
+    headers: &[(String, String)],
+    download_attr: Option<&str>,
+) -> NavigationDisposition {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let disposition = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+        .map(|(_, value)| parse_content_disposition(value));
+    if let Some((true, suggested)) = &disposition {
+        let filename = suggested
+            .as_deref()
+            .map(sanitize_filename)
+            .filter(|n| n != "download")
+            .unwrap_or_else(|| filename_from_url(final_url));
+        return NavigationDisposition::Download {
+            filename: ensure_extension(filename, &mime),
+            reason: DownloadReason::Attachment,
+        };
+    }
+    if let Some(attr) = download_attr {
+        let filename = if attr.trim().is_empty() {
+            disposition
+                .and_then(|(_, suggested)| suggested)
+                .map(|n| sanitize_filename(&n))
+                .filter(|n| n != "download")
+                .unwrap_or_else(|| filename_from_url(final_url))
+        } else {
+            sanitize_filename(attr)
+        };
+        return NavigationDisposition::Download {
+            filename: ensure_extension(filename, &mime),
+            reason: DownloadReason::DownloadAttribute,
+        };
+    }
+    if !mime.is_empty() && !is_renderable(&mime) {
+        let filename = disposition
+            .and_then(|(_, suggested)| suggested)
+            .map(|n| sanitize_filename(&n))
+            .filter(|n| n != "download")
+            .unwrap_or_else(|| filename_from_url(final_url));
+        return NavigationDisposition::Download {
+            filename: ensure_extension(filename, &mime),
+            reason: DownloadReason::UnrenderableType,
+        };
+    }
+    NavigationDisposition::Render
+}
+
+/// Add a plausible extension when the suggested name has none
+/// and the MIME type maps to a well-known one. Never replaces
+/// an existing extension (the server's name wins).
+fn ensure_extension(filename: String, mime: &str) -> String {
+    let has_ext = filename
+        .rsplit('.')
+        .next()
+        .map(|ext| ext.len() >= 1 && ext.len() <= 10 && filename.contains('.'))
+        .unwrap_or(false)
+        && !filename.ends_with('.');
+    if has_ext {
+        return filename;
+    }
+    let ext = match mime {
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-tar" => "tar",
+        "application/json" => "json",
+        "text/csv" => "csv",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => return filename,
+    };
+    format!("{}.{}", filename.trim_end_matches('.'), ext)
+}
+
+/// Names that can execute on some platform. The UI warns;
+/// the file is still saved under its real name.
+pub fn is_executable_name(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    matches!(
+        ext,
+        "exe"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "ps1"
+            | "vbs"
+            | "js"
+            | "jar"
+            | "app"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "sh"
+            | "run"
+            | "bin"
+    )
+}
+
+/// The user's downloads directory: `$HOME/Downloads` (created
+/// by [`save_download`] when missing), falling back to the
+/// profile directory, then the current directory. `override_dir`
+/// (tests, `--render` QA) wins when given.
+pub fn downloads_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Downloads");
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Downloads");
+    }
+    PathBuf::from(".")
+}
+
+/// Collision-free path inside `dir` for `filename`:
+/// `name.ext`, then `name (2).ext`, `name (3).ext`, ...
+pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (filename.to_string(), String::new()),
+    };
+    for n in 2..10_000 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} (many){ext}"))
+}
+
+/// Write `bytes` to `dir/filename` atomically (`.part` +
+/// fsync + rename, collision-free final name). Returns the
+/// final path. On failure the `.part` file is removed.
+pub fn save_download(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let clean = sanitize_filename(filename);
+    // No-clobber: the .part file is created with create_new
+    // (a planted symlink at the .part path is never followed)
+    // and published with hard_link, which fails instead of
+    // overwriting if the final name appeared meanwhile.
+    for attempt in 0..100 {
+        let final_path = unique_path(dir, &clean);
+        let part_path = final_path.with_extension(match final_path.extension() {
+            Some(ext) => format!("{}.part{}", ext.to_string_lossy(), attempt),
+            None => format!("part{attempt}"),
+        });
+        let write = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match std::fs::hard_link(&part_path, &final_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+                // Filesystem without hard links: rename, but
+                // only onto a name that still does not exist
+                // (symlink_metadata sees dangling links too).
+                Err(_) if std::fs::symlink_metadata(&final_path).is_err() => {
+                    std::fs::rename(&part_path, &final_path)
+                }
+                Err(e) => Err(e),
+            }
+        })();
+        match write {
+            Ok(()) => return Ok(final_path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&part_path);
+                continue;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(e);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not find a free download filename",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn attachment_with_filename_star_wins() {
+        let h = headers(&[(
+            "content-disposition",
+            "attachment; filename=\"fallback.pdf\"; filename*=UTF-8''report%20final.pdf",
+        )]);
+        assert_eq!(
+            decide("https://x.example/dl?id=1", "application/pdf", &h, None),
+            NavigationDisposition::Download {
+                filename: "report final.pdf".into(),
+                reason: DownloadReason::Attachment,
+            }
+        );
+    }
+
+    #[test]
+    fn attachment_filename_is_sanitized() {
+        let h = headers(&[(
+            "Content-Disposition",
+            "attachment; filename=\"../../evil.sh\"",
+        )]);
+        match decide("https://x.example/", "application/octet-stream", &h, None) {
+            NavigationDisposition::Download { filename, .. } => {
+                assert!(!filename.contains('/'));
+                assert!(is_executable_name(&filename));
+            }
+            other => panic!("expected download, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn renderable_types_render_unrenderable_download() {
+        assert_eq!(
+            decide("https://x.example/", "text/html; charset=utf-8", &[], None),
+            NavigationDisposition::Render
+        );
+        assert_eq!(
+            decide("https://x.example/a.txt", "text/plain", &[], None),
+            NavigationDisposition::Render
+        );
+        match decide("https://x.example/a", "application/pdf", &[], None) {
+            NavigationDisposition::Download { filename, reason } => {
+                assert_eq!(filename, "a.pdf");
+                assert_eq!(reason, DownloadReason::UnrenderableType);
+            }
+            other => panic!("expected download, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn download_attribute_forces_and_names() {
+        match decide(
+            "https://x.example/page.html",
+            "text/html",
+            &[],
+            Some("saved-page"),
+        ) {
+            NavigationDisposition::Download { filename, reason } => {
+                assert_eq!(filename, "saved-page");
+                assert_eq!(reason, DownloadReason::DownloadAttribute);
+            }
+            other => panic!("expected download, got {other:?}"),
+        }
+        match decide("https://x.example/f.zip", "application/zip", &[], Some("")) {
+            NavigationDisposition::Download { filename, .. } => {
+                assert_eq!(filename, "f.zip")
+            }
+            other => panic!("expected download, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_disposition_still_renders_html() {
+        let h = headers(&[("content-disposition", "inline; filename=\"p.html\"")]);
+        assert_eq!(
+            decide("https://x.example/p", "text/html", &h, None),
+            NavigationDisposition::Render
+        );
+    }
+
+    #[test]
+    fn hostile_filename_star_does_not_panic() {
+        // '%' followed by a multi-byte char used to slice the
+        // header string mid-char and panic.
+        let h = headers(&[(
+            "content-disposition",
+            "attachment; filename*=UTF-8''%a\u{e9}vil.pdf",
+        )]);
+        match decide("https://x.example/", "application/pdf", &h, None) {
+            NavigationDisposition::Download { filename, .. } => {
+                assert!(filename.ends_with(".pdf"), "{filename}");
+            }
+            other => panic!("expected download, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_download_atomic_and_collision_free() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-browser-download-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save_download(&dir, "report.pdf", b"one").unwrap();
+        let second = save_download(&dir, "report.pdf", b"two!").unwrap();
+        assert_eq!(first.file_name().unwrap(), "report.pdf");
+        assert_eq!(second.file_name().unwrap(), "report (2).pdf");
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two!");
+        // No .part leftovers.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".part")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

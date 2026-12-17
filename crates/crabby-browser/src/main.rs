@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -523,7 +523,11 @@ enum Action {
     DownloadCancel(u64),
     ClearFinishedDownloads,
     SettingsPage,
-    Link(String),
+    Link {
+        url: String,
+        download: Option<String>,
+        path: Vec<usize>,
+    },
     PrintOpen,
     PrintClose,
     PrintSavePdf,
@@ -541,6 +545,8 @@ enum Action {
     PickerUp,
     PickerConfirm,
     PickerCancel,
+    ScriptDialogOk,
+    LanguageCycle,
 }
 
 struct App {
@@ -582,6 +588,15 @@ struct App {
     /// before the first draw of a freshly loaded page.
     viewport: (f32, f32),
     pending_initiator: Option<String>,
+    /// `download` attribute of the link being followed.
+    pending_download_attr: Option<String>,
+    /// Queued `alert()` dialogs from page scripts.
+    script_dialogs: std::collections::VecDeque<String>,
+    /// `location.href = ...` target waiting to be followed.
+    pending_script_navigation: Option<String>,
+    /// Script-navigation chain for loop protection.
+    script_nav_chain: Vec<String>,
+    following_script_nav: bool,
     hover: Point,
     status: String,
     hits: Vec<(Rect, Action)>,
@@ -606,6 +621,14 @@ struct App {
     file_choices: HashMap<String, (String, Vec<u8>)>,
     profile_dir: Option<std::path::PathBuf>,
     last_profile_save: Option<std::time::Instant>,
+    /// Keyboard focus / semantics / high contrast over the
+    /// same hit registry the pointer uses.
+    a11y: crabby_suite_ui::SuiteA11y,
+    /// Actions parallel to the a11y hit ids ("a{index}").
+    a11y_actions: Vec<Option<Action>>,
+    a11y_control_start: usize,
+    a11y_focus_pending: bool,
+    locale: foundation::i18n::Locale,
 }
 
 /// An in-progress scrollbar thumb drag: which box/axis, and
@@ -621,6 +644,8 @@ struct LoadedPage {
     url: String,
     doc: Document,
     truncated: bool,
+    /// Retained JS runtime for input-event dispatch.
+    runtime: Option<PageRuntime>,
 }
 
 /// Bundled fixture rendered offline for screenshot QA (--page
@@ -651,6 +676,8 @@ const MAP_SET_DEMO_HTML: &str = include_str!("../tests/fixtures/map-set.html");
 const MAP_SET_DEMO_URL: &str = "https://example.com/map-set.html";
 const MEDIA_QUERIES_DEMO_HTML: &str = include_str!("../tests/fixtures/media-queries.html");
 const MEDIA_QUERIES_DEMO_URL: &str = "https://example.com/media-queries.html";
+const CSS_GENERATED_DEMO_HTML: &str = include_str!("../tests/fixtures/css-generated.html");
+const CSS_GENERATED_DEMO_URL: &str = "https://example.com/css-generated.html";
 const CSS_VARIABLES_DEMO_HTML: &str = include_str!("../tests/fixtures/css-variables.html");
 const CSS_VARIABLES_DEMO_URL: &str = "https://example.com/css-variables.html";
 const CSS_CALC_DEMO_HTML: &str = include_str!("../tests/fixtures/css-calc.html");
@@ -738,6 +765,11 @@ impl App {
             pending_anchor: None,
             viewport: (1180.0, 600.0),
             pending_initiator: None,
+            pending_download_attr: None,
+            script_dialogs: std::collections::VecDeque::new(),
+            pending_script_navigation: None,
+            script_nav_chain: Vec::new(),
+            following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
             hits: Vec::new(),
@@ -750,7 +782,36 @@ impl App {
             file_choices: HashMap::new(),
             profile_dir: None,
             last_profile_save: None,
+            a11y: crabby_suite_ui::SuiteA11y::load(),
+            a11y_actions: Vec::new(),
+            a11y_control_start: 0,
+            a11y_focus_pending: false,
+            locale: crabby_browser::i18n::detect_locale(None),
         }
+    }
+
+    fn tr(&self, key: &str) -> String {
+        crabby_browser::i18n::tr(&self.locale, key)
+    }
+
+    /// Activate the a11y-focused control (Enter/Space).
+    fn a11y_activate(&mut self, id: &str) {
+        let Some(index) = id.strip_prefix('a').and_then(|n| n.parse::<usize>().ok()) else {
+            return;
+        };
+        if let Some(Some(action)) = self.a11y_actions.get(index).cloned() {
+            self.apply(action);
+        } else if index >= self.a11y_control_start {
+            let control_index = index - self.a11y_control_start;
+            if let Some((rect, control)) = self.control_rects.get(control_index).cloned() {
+                self.apply_control(&control, 0.5, rect);
+            }
+        }
+    }
+
+    fn set_language(&mut self, tag: &str) {
+        self.locale = foundation::i18n::Locale::parse(tag);
+        self.a11y.set_rtl(self.locale.is_rtl());
     }
 
     /// Deterministic sample data for screenshot QA only (--render /
@@ -790,7 +851,18 @@ impl App {
             Some(4_812_544),
             now - 600,
         );
-        self.downloads.advance(done, 4_812_544);
+        self.downloads.complete(
+            done,
+            4_812_544,
+            "/home/user/Downloads/crabbyfiles-0.1.3-linux-x86_64.zip",
+        );
+        let failed = self.downloads.start(
+            "https://example.com/files/missing-report.pdf",
+            None,
+            now - 120,
+        );
+        self.downloads
+            .fail(failed, "Download failed: server returned 404 Not Found");
         let paused = self.downloads.start(
             "https://example.com/files/field-guide.pdf",
             Some(18_874_368),
@@ -823,9 +895,12 @@ impl App {
     /// Refresh the displayed cookie/cache counts from the real
     /// engine stores (they are no longer modeled counters).
     fn sync_stores(&mut self) {
+        let (storage_origins, storage_entries) = storage_counts();
         self.stores = DataStores {
             cookie_count: cookie_count(),
             cache_bytes: cache_bytes(),
+            storage_origins,
+            storage_entries,
         };
     }
 
@@ -876,9 +951,11 @@ impl App {
     }
 
     /// Fetch + parse one URL through the engine slice. Sets
-    /// self.page / self.page_error and returns (final_url, title).
+    /// self.page / self.page_error and returns (final_url,
+    /// title), or None when the response became a download
+    /// (the current page stays, as in real browsers).
     /// Synchronous: the UI blocks during fetch (labeled limit).
-    fn load_url(&mut self, url: &str, fallback_title: &str) -> (String, String) {
+    fn load_url(&mut self, url: &str, fallback_title: &str) -> Option<(String, String)> {
         let fetched = match self.pending_initiator.take() {
             Some(initiator) => fetch_from(url, &initiator),
             None => fetch(url),
@@ -886,47 +963,140 @@ impl App {
         self.load_fetched(fetched, url, fallback_title)
     }
 
+    /// Save a fetched response as a real download and record
+    /// it in the downloads list (complete or failed, with the
+    /// saved path). The current page is left untouched.
+    fn handle_download(&mut self, fetched: Fetched, filename: String, reason: DownloadReason) {
+        let total = fetched.bytes.len() as u64;
+        let id = self
+            .downloads
+            .start_named(&fetched.final_url, &filename, Some(total), now_secs());
+        if fetched.truncated {
+            let msg = format!(
+                "Download failed: {filename} is larger than the 32 MiB download limit; nothing was saved"
+            );
+            self.downloads.fail(id, msg.clone());
+            self.status = msg;
+            return;
+        }
+        if !(200..300).contains(&fetched.status) {
+            let msg = format!(
+                "Download failed: server returned {} {}",
+                fetched.status, fetched.status_text
+            );
+            self.downloads.fail(id, msg.clone());
+            self.status = msg;
+            return;
+        }
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
+        let dir = downloads_dir(override_dir.as_deref());
+        match save_download(&dir, &filename, &fetched.bytes) {
+            Ok(path) => {
+                self.downloads.complete(id, total, &path.to_string_lossy());
+                let warn = if is_executable_name(&filename) {
+                    " Warning: this file type can run programs; only open it if you trust the source."
+                } else {
+                    ""
+                };
+                self.status = format!(
+                    "Downloaded {} ({}) to {} - {}.{warn}",
+                    filename,
+                    human_bytes(total),
+                    path.display(),
+                    reason.label()
+                );
+            }
+            Err(e) => {
+                let msg = format!("Download failed: could not save {filename}: {e}");
+                self.downloads.fail(id, msg.clone());
+                self.status = msg;
+            }
+        }
+        self.sync_stores();
+    }
+
     /// Parse + present an already-fetched response (navigation
     /// GET or form POST). Sets self.page / self.page_error.
+    /// Returns None when the response became a download.
     fn load_fetched(
         &mut self,
         fetched: Result<Fetched, FetchError>,
         url: &str,
         fallback_title: &str,
-    ) -> (String, String) {
-        self.page = None;
-        self.page_error = None;
-        self.page_scroll = 0.0;
-        self.page_scroll_x = 0.0;
-        self.scroll_state.clear();
-        self.page_scroll_boxes.clear();
-        self.scroll_drag = None;
+    ) -> Option<(String, String)> {
+        let download_attr = self.pending_download_attr.take();
         match fetched {
             Ok(fetched) => {
+                if let NavigationDisposition::Download { filename, reason } = decide_download(
+                    &fetched.final_url,
+                    &fetched.content_type,
+                    &fetched.headers,
+                    download_attr.as_deref(),
+                ) {
+                    self.handle_download(fetched, filename, reason);
+                    return None;
+                }
+                self.page = None;
+                self.page_error = None;
+                self.page_scroll = 0.0;
+                self.page_scroll_x = 0.0;
+                self.scroll_state.clear();
+                self.page_scroll_boxes.clear();
+                self.scroll_drag = None;
+                let is_image = fetched.content_type.starts_with("image/");
                 let mut doc = if fetched.is_html {
                     parse_html(&fetched.body, &fetched.final_url)
+                } else if is_image {
+                    // Top-level image: an image page around the
+                    // own decoder, like other browsers.
+                    let name = fetched
+                        .final_url
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("image")
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("image");
+                    parse_html(
+                        &format!(
+                            "<html><head><title>{name}</title></head><body style=\"margin:24px;background:#20242c;text-align:center\"><img src=\"{}\" alt=\"{name}\"></body></html>",
+                            fetched.final_url.replace('"', "%22")
+                        ),
+                        &fetched.final_url,
+                    )
                 } else {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
+                let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
                     doc.load_webfonts();
-                    let report = run_document_scripts(&mut doc);
+                    let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
+                    self.script_dialogs.extend(report.alert_messages);
+                    runtime = Some(page_runtime);
+                } else if is_image {
+                    doc.load_images();
                 }
                 let title = if doc.title.is_empty() {
                     fallback_title.to_string()
                 } else {
                     doc.title.clone()
                 };
-                self.status = if let Some(target) = script_navigation {
+                self.status = if !(200..300).contains(&fetched.status) {
                     format!(
-                        "Loaded {}; script requested navigation to {target} (not followed yet)",
+                        "Server returned {} {} for {} (error page shown)",
+                        fetched.status, fetched.status_text, fetched.final_url
+                    )
+                } else if let Some(target) = &script_navigation {
+                    format!(
+                        "Loaded {}; following script navigation to {target}",
                         fetched.final_url
                     )
                 } else if fetched.truncated {
@@ -945,18 +1115,29 @@ impl App {
                         self.pending_anchor = Some(fragment.to_string());
                     }
                 }
+                if let Some(target) = script_navigation {
+                    self.pending_script_navigation =
+                        resolve_url(&fetched.final_url, &target).or(Some(target));
+                }
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage {
                     url: fetched.final_url,
                     doc,
                     truncated: fetched.truncated,
+                    runtime,
                 });
-                (final_url, title)
+                Some((final_url, title))
             }
             Err(e) => {
+                self.page = None;
                 self.page_error = Some(e.to_string());
+                self.page_scroll = 0.0;
+                self.page_scroll_x = 0.0;
+                self.scroll_state.clear();
+                self.page_scroll_boxes.clear();
+                self.scroll_drag = None;
                 self.status = e.to_string();
-                (url.to_string(), fallback_title.to_string())
+                Some((url.to_string(), fallback_title.to_string()))
             }
         }
     }
@@ -1107,6 +1288,12 @@ impl App {
         self.load_fixture_page(MEDIA_QUERIES_DEMO_HTML, MEDIA_QUERIES_DEMO_URL);
     }
 
+    /// Generated content / opacity / text-transform fixture
+    /// (--page cssgen).
+    fn load_css_generated_demo_page(&mut self) {
+        self.load_fixture_page(CSS_GENERATED_DEMO_HTML, CSS_GENERATED_DEMO_URL);
+    }
+
     /// CSS custom properties fixture (--page cssvars): rows
     /// turn green only when their var() really resolves.
     fn load_css_variables_demo_page(&mut self) {
@@ -1148,13 +1335,15 @@ impl App {
         self.apply_media_env(&mut doc);
         doc.load_external_stylesheets();
         doc.load_webfonts();
-        run_document_scripts(&mut doc);
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        self.script_dialogs.extend(report.alert_messages);
         doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage {
             url: url.to_string(),
             doc,
             truncated: false,
+            runtime: Some(runtime),
         });
         self.navigate_entry(NavEntry::new(url, title));
         self.session.active_mut().load_state = LoadState::Ready;
@@ -1171,6 +1360,10 @@ impl App {
     }
 
     fn navigate_input(&mut self, input: &str) {
+        if !self.following_script_nav {
+            self.script_nav_chain.clear();
+            self.pending_script_navigation = None;
+        }
         match parse_address(input, self.privacy.search_engine) {
             Address::Internal(page) => {
                 self.page = None;
@@ -1188,7 +1381,7 @@ impl App {
                     && typed.contains('#')
                     && strip_frag(&typed) == strip_frag(&current)
                 {
-                    self.navigate_link(&typed);
+                    self.navigate_link(&typed, None, &[]);
                     self.address_focused = false;
                     self.sync_address();
                     return;
@@ -1202,23 +1395,26 @@ impl App {
                     note = "Upgraded to HTTPS (HTTPS-only mode). ".into();
                 }
                 let fallback = url.host_label().to_string();
-                let (final_url, title) = self.load_url(&url.display(), &fallback);
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
-                if !note.is_empty() && self.page.is_some() {
-                    self.status = format!("{note}{}", self.status);
+                if let Some((final_url, title)) = self.load_url(&url.display(), &fallback) {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                    if !note.is_empty() && self.page.is_some() {
+                        self.status = format!("{note}{}", self.status);
+                    }
                 }
             }
             Address::Data { url } => {
-                let (final_url, title) = self.load_url(&url, "Data page");
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
+                if let Some((final_url, title)) = self.load_url(&url, "Data page") {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                }
             }
             Address::Search { query, url } => {
                 let fallback = format!("{query} - Search");
-                let (final_url, title) = self.load_url(&url.display(), &fallback);
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
+                if let Some((final_url, title)) = self.load_url(&url.display(), &fallback) {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                }
             }
             Address::Invalid { reason, .. } => {
                 self.status = reason;
@@ -1227,11 +1423,112 @@ impl App {
         }
         self.address_focused = false;
         self.sync_address();
+        self.follow_script_navigation();
+    }
+
+    /// Follow `location.href = ...` navigations with loop
+    /// protection (max 5 hops, no repeats in one chain).
+    fn follow_script_navigation(&mut self) {
+        while let Some(target) = self.pending_script_navigation.take() {
+            if is_blocked_link(&target) {
+                self.status =
+                    format!("Script navigation to a blocked scheme was refused: {target}");
+                return;
+            }
+            if self.script_nav_chain.len() >= 5 || self.script_nav_chain.contains(&target) {
+                self.status = format!("Script navigation stopped (loop protection): {target}");
+                return;
+            }
+            self.script_nav_chain.push(target.clone());
+            self.pending_initiator = Some(self.session.active().current.url.clone());
+            self.following_script_nav = true;
+            self.navigate_input(&target);
+            self.following_script_nav = false;
+            self.pending_initiator = None;
+        }
+    }
+
+    /// Dispatch one input event into the loaded page's JS
+    /// runtime. Queues alert dialogs, records script
+    /// navigation for following, and surfaces handler errors
+    /// in the status bar.
+    fn dispatch_page(
+        &mut self,
+        path: Option<&[usize]>,
+        event: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+    ) -> DispatchOutcome {
+        let Some(page) = self.page.as_mut() else {
+            return DispatchOutcome::default();
+        };
+        let Some(runtime) = page.runtime.take() else {
+            return DispatchOutcome::default();
+        };
+        let (outcome, runtime) =
+            dispatch_page_event(&mut page.doc, runtime, path, event, key, value);
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+        outcome
+    }
+
+    fn dispatch_control(&mut self, control: &ControlHit, event: &str) -> DispatchOutcome {
+        let value = self
+            .form_state
+            .values
+            .get(&control.key)
+            .cloned()
+            .unwrap_or_else(|| control.value.clone());
+        let outcome = self.dispatch_page(Some(&control.path), event, None, Some(&value));
+        // Script may have rewritten the control's value.
+        if let Some(page) = &self.page {
+            if let Some(el) = element_at_path(&page.doc.root, &control.path) {
+                if let Some(v) = el.attr("value") {
+                    if v != value {
+                        self.form_state.set_value(&control.key, v.to_string());
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    fn dispatch_control_by_key(&mut self, key: &str, event: &str) {
+        if let Some(control) = self
+            .control_rects
+            .iter()
+            .find(|(_, c)| c.key == key)
+            .map(|(_, c)| c.clone())
+        {
+            self.dispatch_control(&control, event);
+            self.follow_script_navigation();
+        }
     }
 
     /// Link click from a rendered page. Script/data links and
     /// other non-navigable schemes are refused, never run.
-    fn navigate_link(&mut self, url: &str) {
+    fn navigate_link(&mut self, url: &str, download: Option<String>, path: &[usize]) {
+        // Page click handlers run first; preventDefault (or
+        // `return false`) stops the navigation.
+        if !path.is_empty() {
+            let outcome = self.dispatch_page(Some(path), "click", None, None);
+            if outcome.default_prevented {
+                self.follow_script_navigation();
+                return;
+            }
+            if self.pending_script_navigation.is_some() {
+                self.follow_script_navigation();
+                return;
+            }
+        }
         if is_blocked_link(url) {
             self.status = "Blocked link: script and data links are not followed".into();
             return;
@@ -1254,8 +1551,10 @@ impl App {
             return;
         }
         self.pending_initiator = Some(self.session.active().current.url.clone());
+        self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
+        self.pending_download_attr = None;
     }
 
     fn go(&mut self, delta: isize) {
@@ -1276,7 +1575,7 @@ impl App {
             } else {
                 // Back/forward reloads through the HTTP cache.
                 let fallback = self.session.active().title().to_string();
-                let (_final, _title) = self.load_url(&url, &fallback);
+                let _ = self.load_url(&url, &fallback);
                 self.finish_load();
             }
             self.sync_address();
@@ -1613,6 +1912,7 @@ impl App {
                 }
                 .to_string(),
             ),
+            language: Some(self.locale.tag()),
             skipped_lines: 0,
         };
         if let Err(e) = profile.save_to(&dir) {
@@ -1627,10 +1927,13 @@ impl App {
         // directory. This is the only path that writes them to
         // disk; demo/render runs never reach here, so screenshot
         // QA stays deterministic and profile-free.
-        let net_note = match open_net_state(&dir) {
+        let mut net_note = match open_net_state(&dir) {
             Ok(()) => None,
             Err(e) => Some(format!("Cookie/cache storage unavailable: {e}")),
         };
+        if let Err(e) = open_web_storage(&dir) {
+            net_note = Some(format!("Site storage unavailable: {e}"));
+        }
         match Profile::load_from(&dir) {
             Ok(profile) => {
                 let restored = !profile.history.is_empty()
@@ -1648,6 +1951,9 @@ impl App {
                 self.site_zoom = profile.site_zoom;
                 if let Some(session) = profile.session {
                     self.session = session;
+                }
+                if let Some(language) = &profile.language {
+                    self.set_language(language);
                 }
                 if let Some(theme) = &profile.theme {
                     if let Some(kind) = parse_theme(theme) {
@@ -1681,10 +1987,23 @@ impl App {
             self.status = "That control is disabled".into();
             return;
         }
+        // Page click handlers first; preventDefault stops the
+        // default action (toggle/submit/picker).
+        let click = self.dispatch_control(control, "click");
+        if click.default_prevented {
+            self.form_state.focused = Some(control.key.clone());
+            self.follow_script_navigation();
+            return;
+        }
+        if self.pending_script_navigation.is_some() {
+            self.follow_script_navigation();
+            return;
+        }
         match &control.kind {
             ControlKind::Checkbox => {
                 self.form_state.set_checked(&control.key, !control.checked);
                 self.form_state.focused = Some(control.key.clone());
+                self.dispatch_control(control, "change");
             }
             ControlKind::Radio => {
                 for (rect, other) in self.control_rects.clone() {
@@ -1695,6 +2014,7 @@ impl App {
                 }
                 self.form_state.set_checked(&control.key, true);
                 self.form_state.focused = Some(control.key.clone());
+                self.dispatch_control(control, "change");
             }
             ControlKind::Select { .. } => self.open_select_picker(control, anchor),
             ControlKind::Range { min, max, step } => {
@@ -1704,6 +2024,8 @@ impl App {
                 self.form_state
                     .set_value(&control.key, format!("{snapped}"));
                 self.form_state.focused = Some(control.key.clone());
+                self.dispatch_control(control, "input");
+                self.dispatch_control(control, "change");
             }
             ControlKind::Text { .. } | ControlKind::TextArea { .. } => {
                 self.form_state.focused = Some(control.key.clone());
@@ -1715,13 +2037,43 @@ impl App {
                 } else if *submit {
                     self.submit_form(control);
                 } else {
-                    self.status = "Button clicked (no script handler wired)".into();
+                    self.status = "Button clicked".into();
                 }
             }
             ControlKind::File { .. } => self.open_file_picker(control),
             ControlKind::Color => self.open_color_picker(control),
             ControlKind::Progress { .. } | ControlKind::Meter { .. } => {}
         }
+        self.follow_script_navigation();
+    }
+
+    /// DOM path of the nth <form> in the loaded page.
+    fn form_path(&self, index: usize) -> Option<Vec<usize>> {
+        fn walk(
+            el: &Element,
+            path: &mut Vec<usize>,
+            want: usize,
+            seen: &mut usize,
+        ) -> Option<Vec<usize>> {
+            if el.tag == "form" {
+                if *seen == want {
+                    return Some(path.clone());
+                }
+                *seen += 1;
+            }
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child_el) = child {
+                    path.push(i);
+                    if let Some(found) = walk(child_el, path, want, seen) {
+                        return Some(found);
+                    }
+                    path.pop();
+                }
+            }
+            None
+        }
+        let page = self.page.as_ref()?;
+        walk(&page.doc.root, &mut Vec::new(), index, &mut 0)
     }
 
     fn form_controls(&self, control: &ControlHit) -> Vec<ControlHit> {
@@ -1733,6 +2085,15 @@ impl App {
     }
 
     fn reset_form(&mut self, control: &ControlHit) {
+        if let Some(info) = &control.form {
+            if let Some(path) = self.form_path(info.index) {
+                let outcome = self.dispatch_page(Some(&path), "reset", None, None);
+                if outcome.default_prevented {
+                    self.follow_script_navigation();
+                    return;
+                }
+            }
+        }
         for c in self.form_controls(control) {
             self.form_state.values.remove(&c.key);
             self.form_state.checked.remove(&c.key);
@@ -1750,6 +2111,21 @@ impl App {
     /// entries itself and silently dropped hidden fields, sent
     /// select labels, and downgraded multipart to urlencoded.
     fn submit_form(&mut self, control: &ControlHit) {
+        // Page submit handlers can cancel the submission.
+        if let Some(info) = &control.form {
+            if let Some(path) = self.form_path(info.index) {
+                let outcome = self.dispatch_page(Some(&path), "submit", None, None);
+                if outcome.default_prevented {
+                    self.status = "Submission cancelled by page script".into();
+                    self.follow_script_navigation();
+                    return;
+                }
+                if self.pending_script_navigation.is_some() {
+                    self.follow_script_navigation();
+                    return;
+                }
+            }
+        }
         let Some(info) = &control.form else {
             self.status = "That control is not associated with a form; nothing was sent".into();
             return;
@@ -1854,10 +2230,12 @@ impl App {
                     submission.body,
                 );
                 let fetched = fetch_request(&submission.url, &request);
-                let (final_url, title) =
-                    self.load_fetched(fetched, &submission.url, "Form submission");
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
+                if let Some((final_url, title)) =
+                    self.load_fetched(fetched, &submission.url, "Form submission")
+                {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                }
             }
             FormMethod::Dialog => {
                 self.status = "method=dialog forms do not submit; nothing was sent".into();
@@ -1915,12 +2293,16 @@ impl App {
                     self.status = "Reloaded internal page".into();
                 } else {
                     let fallback = self.session.active().title().to_string();
-                    let (_f, _t) = self.load_url(&url, &fallback);
+                    let _ = self.load_url(&url, &fallback);
                     self.finish_load();
                     self.refresh_find();
                 }
             }
-            Action::Link(url) => self.navigate_link(&url),
+            Action::Link {
+                url,
+                download,
+                path,
+            } => self.navigate_link(&url, download, &path),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
                 self.address_focused = true;
@@ -2027,6 +2409,7 @@ impl App {
                         "downloads" => sel.downloads = !sel.downloads,
                         "cookies" => sel.cookies = !sel.cookies,
                         "cache" => sel.cache = !sel.cache,
+                        "storage" => sel.storage = !sel.storage,
                         _ => {}
                     }
                 }
@@ -2040,6 +2423,9 @@ impl App {
                     if sel.cache {
                         clear_cache();
                     }
+                    if sel.storage {
+                        clear_web_storage();
+                    }
                     let report = apply_clear(
                         sel,
                         &mut self.history,
@@ -2047,11 +2433,12 @@ impl App {
                         &mut self.stores,
                     );
                     self.status = format!(
-                        "Cleared {} history, {} downloads, {} cookies, {} cache",
+                        "Cleared {} history, {} downloads, {} cookies, {} cache, {} storage entries",
                         report.history_removed,
                         report.downloads_removed,
                         report.cookies_removed,
-                        human_bytes(report.cache_bytes_removed)
+                        human_bytes(report.cache_bytes_removed),
+                        report.storage_entries_removed
                     );
                     self.sync_stores();
                     self.refresh_find();
@@ -2131,6 +2518,19 @@ impl App {
             Action::PickerCancel => {
                 self.picker = None;
                 self.status = "Ready".into();
+            }
+            Action::ScriptDialogOk => {
+                self.script_dialogs.pop_front();
+            }
+            Action::LanguageCycle => {
+                let next = crabby_browser::i18n::next_language(&self.locale.language);
+                self.set_language(next);
+                self.status = format!(
+                    "{}: {}",
+                    self.tr("language"),
+                    crabby_browser::i18n::language_name(next)
+                );
+                self.save_profile();
             }
             Action::ZoomStep(delta) => self.apply_zoom_step(delta),
             Action::ZoomReset => self.apply_zoom_step(0),
@@ -2295,6 +2695,245 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.picker.is_some() {
         draw_picker(app, text, &mut p, w, h);
     }
+    if !app.script_dialogs.is_empty() {
+        draw_script_dialog(app, text, &mut p, w, h);
+    }
+    sync_a11y(app, &mut p);
+}
+
+/// Accessible name + role for one chrome action. Labels come
+/// from the i18n catalog where the chrome string exists.
+fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
+    use ui::Role;
+    match action {
+        Action::Tab(i) => {
+            let title = app
+                .session
+                .tabs()
+                .get(*i)
+                .map(|t| t.title().to_string())
+                .unwrap_or_default();
+            (title, Role::Tab)
+        }
+        Action::CloseTab(_) => ("Close tab".into(), Role::Button),
+        Action::NewTab => (app.tr("new_tab"), Role::Button),
+        Action::Back => (app.tr("back"), Role::Button),
+        Action::Forward => (app.tr("forward"), Role::Button),
+        Action::Reload => (app.tr("reload"), Role::Button),
+        Action::Home => (app.tr("home"), Role::Button),
+        Action::AddressFocus => (app.tr("address_placeholder"), Role::TextField),
+        Action::Star => ("Bookmark this page".into(), Role::ToggleButton),
+        Action::FindToggle => (app.tr("find"), Role::Button),
+        Action::DownloadsPage => (app.tr("downloads"), Role::Button),
+        Action::MenuToggle => (app.tr("menu"), Role::Button),
+        Action::Theme(kind) => (format!("Theme {kind:?}"), Role::RadioButton),
+        Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
+            (url.clone(), Role::Link)
+        }
+        Action::MenuItem(name) => (name.replace('-', " "), Role::MenuItem),
+        Action::Toggle(name) => (name.replace('-', " "), Role::CheckBox),
+        Action::Tracking(level) => (format!("Tracking protection {level:?}"), Role::RadioButton),
+        Action::Engine(engine) => (
+            format!("Search engine {}", engine.name()),
+            Role::RadioButton,
+        ),
+        Action::ClearOpen => (app.tr("clear_data"), Role::Button),
+        Action::ClearToggle(name) => (format!("Clear {name}"), Role::CheckBox),
+        Action::ClearConfirm => (app.tr("clear_now"), Role::Button),
+        Action::ClearCancel | Action::PickerCancel | Action::PrintClose => {
+            (app.tr("cancel"), Role::Button)
+        }
+        Action::FindNext => ("Next match".into(), Role::Button),
+        Action::FindPrev => ("Previous match".into(), Role::Button),
+        Action::FindClose => ("Close find".into(), Role::Button),
+        Action::ReaderOpen => ("Reader mode".into(), Role::Button),
+        Action::ReaderClose => ("Close reader".into(), Role::Button),
+        Action::AutofillClose => ("Close autofill".into(), Role::Button),
+        Action::HistoryRemove(_) => ("Remove from history".into(), Role::Button),
+        Action::BookmarkRemove(_) => ("Remove bookmark".into(), Role::Button),
+        Action::DownloadPauseResume(_) => ("Pause or resume download".into(), Role::Button),
+        Action::DownloadCancel(_) => ("Cancel download".into(), Role::Button),
+        Action::ClearFinishedDownloads => ("Clear finished downloads".into(), Role::Button),
+        Action::SettingsPage => (app.tr("settings"), Role::Button),
+        Action::Link { url, .. } => (url.clone(), Role::Link),
+        Action::PrintOpen => ("Print".into(), Role::Button),
+        Action::PrintSavePdf => ("Save as PDF".into(), Role::Button),
+        Action::PrintCycle(name) => (name.replace('-', " "), Role::Button),
+        Action::PrintScale(_) => ("Print scale".into(), Role::Button),
+        Action::FindCase => ("Match case".into(), Role::CheckBox),
+        Action::FindWord => ("Whole word".into(), Role::CheckBox),
+        Action::ReaderAdjust(name) => (name.replace('-', " "), Role::Button),
+        Action::ManagerFocus => ("Search".into(), Role::TextField),
+        Action::ZoomStep(_) | Action::ZoomReset => ("Zoom".into(), Role::Button),
+        Action::PickerOption(_) => ("Option".into(), Role::ListItem),
+        Action::PickerColor(color) => (format!("Color {color}"), Role::Button),
+        Action::PickerFileRow(_) => ("File".into(), Role::ListItem),
+        Action::PickerUp => ("Up one folder".into(), Role::Button),
+        Action::PickerConfirm => ("Choose".into(), Role::Button),
+        Action::ScriptDialogOk => (app.tr("ok"), Role::Button),
+        Action::LanguageCycle => (app.tr("language"), Role::Button),
+    }
+}
+
+/// Sync this frame's hit registry (chrome actions + page form
+/// controls) into SuiteA11y and paint the focus ring. One
+/// registry for pointer, keyboard and AT.
+fn sync_a11y(app: &mut App, p: &mut Painter) {
+    use crabby_suite_ui::chrome::{HitMeta, Hits};
+    let mut hits = Hits::default();
+    let mut actions: Vec<Option<Action>> = Vec::new();
+    for (rect, action) in app.hits.clone() {
+        let (label, role) = action_a11y(app, &action);
+        let id = format!("a{}", actions.len());
+        hits.push_semantic(rect, id, HitMeta::button(label).role(role));
+        actions.push(Some(action));
+    }
+    for (rect, control) in app.control_rects.clone() {
+        let (label, role) = match &control.kind {
+            ControlKind::Checkbox => (control.name.clone(), ui::Role::CheckBox),
+            ControlKind::Radio => (control.name.clone(), ui::Role::RadioButton),
+            ControlKind::Text { .. } | ControlKind::TextArea { .. } => {
+                (control.name.clone(), ui::Role::TextField)
+            }
+            ControlKind::Select { .. } => (control.name.clone(), ui::Role::List),
+            ControlKind::Progress { .. } | ControlKind::Meter { .. } => {
+                (control.name.clone(), ui::Role::ProgressBar)
+            }
+            _ => (
+                if control.value.is_empty() {
+                    control.name.clone()
+                } else {
+                    control.value.clone()
+                },
+                ui::Role::Button,
+            ),
+        };
+        let label = if label.is_empty() {
+            "Form control".to_string()
+        } else {
+            label
+        };
+        let id = format!("a{}", actions.len());
+        hits.push_semantic(
+            rect,
+            id,
+            HitMeta::button(label)
+                .role(role)
+                .checked(control.checked)
+                .disabled(control.disabled),
+        );
+        actions.push(None);
+    }
+    app.a11y_control_start = app.hits.len();
+    app.a11y_actions = actions;
+    app.a11y.set_rtl(app.locale.is_rtl());
+    app.a11y.sync_hits(&hits);
+    if app.a11y_focus_pending {
+        app.a11y_focus_pending = false;
+        for _ in 0..4 {
+            app.a11y.handle_key(crabby_suite_ui::A11yKey::Tab);
+        }
+        app.a11y.sync_hits(&hits);
+    }
+    let pal = app.a11y.palette(app.theme.kind);
+    app.a11y.draw_focus_ring(p, &pal);
+}
+
+/// Modal `alert()` dialog from a page script. Opaque dialog
+/// surface in every theme, Glass included.
+fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    let message = app.script_dialogs.front().cloned().unwrap_or_default();
+    let queued = app.script_dialogs.len();
+    let host = app
+        .page
+        .as_ref()
+        .map(|page| page.url.clone())
+        .unwrap_or_default();
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
+    let rect = Rect::new((w - 460.0) / 2.0, (h - 240.0) / 2.0, 460.0, 240.0);
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+    text.draw(
+        p,
+        &app.tr("page_dialog"),
+        rect.x() + 28.0,
+        rect.y() + 40.0,
+        17.0,
+        t.text,
+    );
+    let host_label = text.fit(&host, 12.0, rect.width() - 56.0);
+    text.draw(
+        p,
+        &host_label,
+        rect.x() + 28.0,
+        rect.y() + 62.0,
+        12.0,
+        t.text_muted,
+    );
+    // Wrap the message by words, up to four lines.
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in message.split_whitespace() {
+        let trial = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if text.fit(&trial, 14.0, rect.width() - 56.0) == trial || line.is_empty() {
+            line = trial;
+        } else {
+            lines.push(line);
+            line = word.to_string();
+        }
+        if lines.len() >= 4 {
+            break;
+        }
+    }
+    if !line.is_empty() && lines.len() < 4 {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("(empty message)".into());
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let shown = text.fit(line, 14.0, rect.width() - 56.0);
+        text.draw(
+            p,
+            &shown,
+            rect.x() + 28.0,
+            rect.y() + 96.0 + i as f32 * 22.0,
+            14.0,
+            t.text,
+        );
+    }
+    if queued > 1 {
+        text.draw(
+            p,
+            &format!("{} more dialog(s) queued", queued - 1),
+            rect.x() + 28.0,
+            rect.bottom() - 28.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    let ok = Rect::new(rect.right() - 140.0, rect.bottom() - 60.0, 112.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        ok,
+        &app.tr("ok"),
+        true,
+        Action::ScriptDialogOk,
+    );
 }
 
 /// Print preview: sheet preview left, settings right (Edge-like).
@@ -2583,9 +3222,8 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     // Window caption hint (familiar Windows layout; the OS draws
     // the real caption buttons above this strip in a framed window).
     let label = format!(
-        "Crabby Browser  ·  {} tab{}",
-        count,
-        if count == 1 { "" } else { "s" }
+        "Crabby Browser  ·  {}",
+        crabby_browser::i18n::tabs_label(&app.locale, count)
     );
     text.draw_right(
         p,
@@ -2668,7 +3306,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         icon_globe(p, Point::new(addr.x() + 20.0, cy), 8.0, t.text_muted);
     }
     let (shown, color) = if app.address.is_empty() && !app.address_focused {
-        ("Search or enter web address".to_string(), t.text_faint)
+        (app.tr("address_placeholder"), t.text_faint)
     } else {
         (app.address.clone(), t.text)
     };
@@ -3308,7 +3946,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         "Downloads",
-        "Downloads and saved PDFs are tracked here. Pause, resume or cancel from the list.",
+        "Files save to your Downloads folder. Completed rows show the saved path.",
     );
     let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
     button(
@@ -3321,7 +3959,15 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearFinishedDownloads,
     );
     let total = app.downloads.len();
-    let filtered: Vec<(u64, String, String, DownloadState, Option<f32>, String)> = app
+    let filtered: Vec<(
+        u64,
+        String,
+        String,
+        DownloadState,
+        Option<f32>,
+        String,
+        Option<String>,
+    )> = app
         .downloads
         .search(&app.manager_query.clone())
         .iter()
@@ -3333,6 +3979,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 d.state,
                 d.progress(),
                 d.size_label(),
+                d.error.clone().or_else(|| d.saved_path.clone()),
             )
         })
         .collect();
@@ -3370,12 +4017,19 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         return;
     }
     let max_rows = (((content.bottom() - y - 24.0) / 72.0) as usize).clamp(1, 9);
-    let rows: Vec<(u64, String, String, DownloadState, Option<f32>, String)> =
-        filtered.into_iter().take(max_rows).collect();
+    let rows: Vec<(
+        u64,
+        String,
+        String,
+        DownloadState,
+        Option<f32>,
+        String,
+        Option<String>,
+    )> = filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 72.0 + 12.0);
     card(p, app, list);
     y += 6.0;
-    for (id, filename, source, state, progress, size) in rows {
+    for (id, filename, source, state, progress, size, detail) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 72.0);
         suite::list_row(
             p,
@@ -3392,7 +4046,16 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         let name = text.fit(&filename, 14.0, rect.width() - 340.0);
         text.draw(p, &name, rect.x() + 44.0, rect.y() + 24.0, 14.0, t.text);
-        let sub = text.fit(&format!("{size}  ·  {source}"), 12.0, rect.width() - 340.0);
+        let warn = if is_executable_name(&filename) {
+            "  ·  can run programs - only open if you trust the source"
+        } else {
+            ""
+        };
+        let sub_text = match &detail {
+            Some(detail) => format!("{size}  ·  {detail}{warn}"),
+            None => format!("{size}  ·  {source}{warn}"),
+        };
+        let sub = text.fit(&sub_text, 12.0, rect.width() - 340.0);
         text.draw(
             p,
             &sub,
@@ -3542,12 +4205,13 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     app.sync_stores();
     let t = app.theme;
     let col = column(content, 920.0);
+    let settings_title = app.tr("settings");
     let mut y = page_title(
         app,
         text,
         p,
         col,
-        "Settings",
+        &settings_title,
         "Third-party cookie blocking is enforced by the engine. No telemetry.",
     );
     // Tracking protection card.
@@ -3638,7 +4302,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     y += card2.height() + 16.0;
 
     // Search engine + clear data row.
-    let card3 = Rect::new(col.x(), y, col.width(), 92.0);
+    let card3 = Rect::new(col.x(), y, col.width(), 164.0);
     card(p, app, card3);
     text.draw(
         p,
@@ -3670,14 +4334,43 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         app.privacy.search_engine,
         Action::Engine,
     );
-    y += 108.0;
+    // Language row: cycles en/es/fr/de/ar, persisted.
+    text.draw(
+        p,
+        &app.tr("language"),
+        card3.x() + 24.0,
+        card3.y() + 104.0,
+        15.5,
+        t.text,
+    );
+    let language_note = app.tr("language_note");
+    let language_note = text.fit(&language_note, 13.0, card3.width() - 400.0);
+    text.draw(
+        p,
+        &language_note,
+        card3.x() + 24.0,
+        card3.y() + 125.0,
+        13.0,
+        t.text_muted,
+    );
+    let lang_btn = Rect::new(card3.right() - 356.0, card3.y() + 100.0, 332.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        lang_btn,
+        crabby_browser::i18n::language_name(&app.locale.language),
+        false,
+        Action::LanguageCycle,
+    );
+    y += 180.0;
     let clear_btn = Rect::new(col.x(), y, 220.0, 38.0);
     button(
         app,
         text,
         p,
         clear_btn,
-        "Clear browsing data",
+        &app.tr("clear_data"),
         true,
         Action::ClearOpen,
     );
@@ -4408,7 +5101,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         if rect.contains(app.hover) {
             hover_url = Some(link.url.clone());
         }
-        hit(app, rect, Action::Link(link.url.clone()));
+        hit(
+            app,
+            rect,
+            Action::Link {
+                url: link.url.clone(),
+                download: link.download.clone(),
+                path: link.path.clone(),
+            },
+        );
     }
     for control in &layout.controls {
         let rect = Rect::new(ox + control.x, oy + control.y, control.w, control.h);
@@ -5165,6 +5866,7 @@ impl App {
             self.status = format!("Selected: {label}");
             self.picker = None;
         }
+        self.dispatch_control_by_key(&key, "change");
     }
 
     fn picker_apply_color(&mut self, value: &str) {
@@ -5179,6 +5881,7 @@ impl App {
         self.form_state.set_value(&key, normalized.clone());
         self.status = format!("Color set to {normalized}");
         self.picker = None;
+        self.dispatch_control_by_key(&key, "change");
     }
 
     fn picker_file_row(&mut self, idx: usize) {
@@ -5270,8 +5973,9 @@ impl App {
                         human_bytes(bytes.len() as u64)
                     );
                     self.form_state.set_value(&key, name.clone());
-                    self.file_choices.insert(key, (name, bytes));
+                    self.file_choices.insert(key.clone(), (name, bytes));
                     self.picker = None;
+                    self.dispatch_control_by_key(&key, "change");
                 }
                 Err(e) => self.status = format!("Could not read that file: {e}"),
             },
@@ -5742,7 +6446,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     let t = app.theme;
     let sel = app.clear_dialog.unwrap_or_default();
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
-    let rect = Rect::new((w - 480.0) / 2.0, (h - 400.0) / 2.0, 480.0, 400.0);
+    let rect = Rect::new((w - 480.0) / 2.0, (h - 454.0) / 2.0, 480.0, 454.0);
     p.shadow(
         rect,
         16.0,
@@ -5756,7 +6460,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     icon_shield(p, Point::new(rect.x() + 34.0, rect.y() + 38.0), 12.0, CRAB);
     text.draw(
         p,
-        "Clear browsing data",
+        &app.tr("clear_data"),
         rect.x() + 56.0,
         rect.y() + 44.0,
         19.0,
@@ -5770,7 +6474,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         13.0,
         t.text_muted,
     );
-    let rows: [(&str, String, bool, &'static str); 4] = [
+    let rows: [(&str, String, bool, &'static str); 5] = [
         (
             "History",
             format!("{} entries on this device", app.history.len()),
@@ -5794,6 +6498,15 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             format!("{} in the HTTP cache", human_bytes(app.stores.cache_bytes)),
             sel.cache,
             "cache",
+        ),
+        (
+            "Site storage",
+            format!(
+                "{} entries from {} site(s) (localStorage)",
+                app.stores.storage_entries, app.stores.storage_origins
+            ),
+            sel.storage,
+            "storage",
         ),
     ];
     for (i, (label, sub, on, name)) in rows.iter().enumerate() {
@@ -5836,14 +6549,22 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         hit(app, row, Action::ClearToggle(name));
     }
     let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
-    button(app, text, p, cancel, "Cancel", false, Action::ClearCancel);
+    button(
+        app,
+        text,
+        p,
+        cancel,
+        &app.tr("cancel"),
+        false,
+        Action::ClearCancel,
+    );
     let confirm = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
     button(
         app,
         text,
         p,
         confirm,
-        "Clear now",
+        &app.tr("clear_now"),
         true,
         Action::ClearConfirm,
     );
@@ -5852,6 +6573,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
 // ---------- entry ----------
 struct Args {
     theme: Option<ThemeKind>,
+    lang: Option<String>,
     render: Option<String>,
     page: Option<String>,
     demo: bool,
@@ -5862,7 +6584,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -5880,6 +6602,7 @@ fn parse_theme(s: &str) -> Option<ThemeKind> {
 fn parse_args() -> Args {
     let mut args = Args {
         theme: None,
+        lang: None,
         render: None,
         page: None,
         demo: false,
@@ -5891,6 +6614,7 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => args.help = true,
+            "--lang" => args.lang = it.next(),
             "--once" => args.once = true,
             "--demo" => args.demo = true,
             "--theme" => args.theme = it.next().and_then(|v| parse_theme(&v)),
@@ -5933,6 +6657,16 @@ fn apply_page(app: &mut App, page: &str) {
         "promise" => app.load_promise_demo_page(),
         "mapset" => app.load_map_set_demo_page(),
         "mediaqueries" => app.load_media_queries_demo_page(),
+        "cssgen" => app.load_css_generated_demo_page(),
+        "a11y-focus" => {
+            app.navigate_input(InternalPage::Start.url());
+            app.a11y_focus_pending = true;
+            app.status = "Keyboard focus: Tab / Shift+Tab moves, Enter or Space activates".into();
+        }
+        "i18n" => {
+            app.set_language("es");
+            app.navigate_input(InternalPage::Settings.url());
+        }
         "cssvars" => app.load_css_variables_demo_page(),
         "csscalc" => app.load_css_calc_demo_page(),
         "csscolors" => app.load_css_colors_demo_page(),
@@ -5945,6 +6679,12 @@ fn apply_page(app: &mut App, page: &str) {
         "clear" => {
             app.navigate_input(InternalPage::Settings.url());
             app.clear_dialog = Some(ClearSelection::default());
+        }
+        "dialog" => {
+            app.load_js_demo_page();
+            app.script_dialogs
+                .push_back("Your changes were saved by the page script.".into());
+            app.script_dialogs.push_back("Second queued dialog.".into());
         }
         "reader" => {
             app.load_demo_page();
@@ -6014,6 +6754,7 @@ fn apply_page(app: &mut App, page: &str) {
                         readonly: false,
                         maxlength: None,
                         form: None,
+                        path: Vec::new(),
                         z: 0,
                     };
                     app.open_select_picker(&control, anchor);
@@ -6033,6 +6774,7 @@ fn apply_page(app: &mut App, page: &str) {
                         readonly: false,
                         maxlength: None,
                         form: None,
+                        path: Vec::new(),
                         z: 0,
                     };
                     app.open_color_picker(&control);
@@ -6055,6 +6797,7 @@ fn apply_page(app: &mut App, page: &str) {
                         readonly: false,
                         maxlength: None,
                         form: None,
+                        path: Vec::new(),
                         z: 0,
                     };
                     app.open_file_picker(&control);
@@ -6131,6 +6874,9 @@ fn main() {
         })
         .unwrap_or(ThemeKind::Light);
     let mut app = App::new(theme_for(kind));
+    if let Some(lang) = &args.lang {
+        app.set_language(lang);
+    }
     let render_path = args
         .render
         .clone()
@@ -6358,7 +7104,9 @@ fn main() {
                         if let Some(max) = control.maxlength {
                             value = value.chars().take(max).collect();
                         }
-                        app.form_state.set_value(&control.key, value);
+                        app.form_state.set_value(&control.key, value.clone());
+                        app.dispatch_page(Some(&control.path), "input", None, Some(&value));
+                        app.follow_script_navigation();
                     }
                 } else if app.find_open {
                     let mut query = app.find.query.clone();
@@ -6375,8 +7123,71 @@ fn main() {
             }) => {
                 dirty = true;
                 let primary = modifiers.primary();
-                if app.picker_key(key) {
+                if !app.script_dialogs.is_empty() && matches!(key, Key::Enter | Key::Escape) {
+                    app.script_dialogs.pop_front();
+                } else if app.picker_key(key) {
                     // consumed by the open picker
+                } else if key == Key::Tab
+                    && !primary
+                    && !app.address_focused
+                    && !app.find_open
+                    && !app.manager_focused
+                {
+                    use crabby_suite_ui::{A11yKey, A11yKeyOutcome};
+                    let outcome = app.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    if let A11yKeyOutcome::Focused(_) = outcome {
+                        app.status = "Keyboard focus moved (Enter or Space activates)".into();
+                    }
+                } else if matches!(key, Key::Enter | Key::Space)
+                    && !app.address_focused
+                    && !app.find_open
+                    && !app.manager_focused
+                    && app.focused_control().is_none()
+                    && app.a11y.focused_id().is_some()
+                {
+                    use crabby_suite_ui::{A11yKey, A11yKeyOutcome};
+                    let outcome = app.a11y.handle_key(if key == Key::Enter {
+                        A11yKey::Enter
+                    } else {
+                        A11yKey::Space
+                    });
+                    if let A11yKeyOutcome::Activate(id) = outcome {
+                        app.a11y_activate(&id);
+                    }
+                } else if !primary
+                    && !app.address_focused
+                    && app.focused_control().is_some_and(|control| {
+                        let key_name = match key {
+                            Key::Enter => "Enter".to_string(),
+                            Key::Backspace => "Backspace".to_string(),
+                            Key::Delete => "Delete".to_string(),
+                            Key::Tab => "Tab".to_string(),
+                            Key::Space => " ".to_string(),
+                            Key::Left => "ArrowLeft".to_string(),
+                            Key::Right => "ArrowRight".to_string(),
+                            Key::Up => "ArrowUp".to_string(),
+                            Key::Down => "ArrowDown".to_string(),
+                            Key::Home => "Home".to_string(),
+                            Key::End => "End".to_string(),
+                            Key::Char(c) => c.to_string(),
+                            _ => return false,
+                        };
+                        let value = control.value.clone();
+                        app.dispatch_page(
+                            Some(&control.path),
+                            "keydown",
+                            Some(&key_name),
+                            Some(&value),
+                        )
+                        .default_prevented
+                    })
+                {
+                    // Page keydown handler cancelled the default.
+                    app.follow_script_navigation();
                 } else {
                     match key {
                         Key::Escape => {

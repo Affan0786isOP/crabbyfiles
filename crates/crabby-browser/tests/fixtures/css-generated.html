@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+<title>Generated content, opacity, text-transform</title>
+<style>
+  body { font-family: sans-serif; margin: 28px; color: #1c2733; }
+  h1 { font-size: 26px; }
+  .note { background: #fff3d6; border: 1px solid #d8b25c; padding: 12px 16px; }
+  .note::before { content: "Note: "; font-weight: bold; color: #8a5a00; }
+  .note::after { content: " (end of note)"; color: #8a5a00; }
+  .tag::before { content: "[" attr(data-kind) "] "; color: #0b5394; font-weight: bold; }
+  .shout { text-transform: uppercase; letter-spacing: 1px; }
+  .quiet { text-transform: lowercase; }
+  .cap { text-transform: capitalize; }
+  .faded { opacity: 0.45; background: #dcecfb; padding: 12px 16px; }
+  .half { opacity: 50%; }
+</style>
+</head>
+<body>
+<h1>Generated content and friends</h1>
+<p class="note">The tide tables were revised this morning.</p>
+<p class="tag" data-kind="field report">Water level normal at the north gauge.</p>
+<p class="shout">this line was authored lowercase</p>
+<p class="quiet">THIS LINE WAS AUTHORED UPPERCASE</p>
+<p class="cap">every word here gets capitalized</p>
+<div class="faded"><p>This whole card is at 45% opacity, text and background together.</p></div>
+<p class="half">This paragraph uses percentage opacity.</p>
+</body>
+</html>
