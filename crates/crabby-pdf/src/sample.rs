@@ -863,15 +863,15 @@ fn encrypted_sample(
 /// `/T` at the first entry of the main table, per Annex F.
 /// A reader must merge both sections to see every object.
 ///
-/// The hint stream carries real Annex F tables: a page
-/// offset table (both pages; the second references the
-/// shared font group) and a shared object table (the first
-/// page's non-shared group plus the font group, no
-/// shared-section groups), with `/S` naming the shared
-/// table's offset in the stream and `/H` the hint stream
-/// object's extent, so byte-range readers that parse hints
-/// (poppler) accept them. Stored locations are logical
-/// offsets as if the hint stream object were absent.
+/// The hint stream carries real Annex F page-offset and
+/// shared-object hint tables for this layout (page 1: objects
+/// 9-11, page 2: objects 1-2 referencing the shared font
+/// object 11), encoded by `encode_hint_tables` below. One
+/// layout deviation from Annex F order: the hint stream
+/// closes the first-page section instead of preceding the
+/// first page, so hint offsets before it need no logical
+/// adjustment; the decoder's adjustment rule is covered by
+/// unit tests in `linearized`.
 pub fn linearized_sample_pdf() -> Vec<u8> {
     let page1 = format!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
@@ -929,26 +929,64 @@ pub fn linearized_sample_pdf() -> Vec<u8> {
 }
 
 fn build_linearized(bodies: &std::collections::BTreeMap<u32, String>) -> Vec<u8> {
+    // The hint tables encode offsets/lengths that depend on
+    // the hint stream's own length, so lay the file out with
+    // a placeholder hint body, encode the real tables from
+    // the resulting offsets, and repeat until the encoded
+    // length is stable (header fields are fixed-width, so
+    // this converges immediately), then patch the hint bytes
+    // in place.
+    let mut hint_len = 64usize;
+    let mut shared_at = 0usize;
+    for _ in 0..5 {
+        // /H length counts the whole hint stream object
+        // (obj..endobj), not just its stream data — poppler
+        // rejects the data-only length when parsing hints.
+        let hint_object_len =
+            format!("12 0 obj\n<< /Length {hint_len} /S {shared_at:010} >>\nstream\n").len()
+                + hint_len
+                + "\nendstream\nendobj\n".len();
+        let (mut pdf, offsets, first_end, hint_data_at) =
+            layout_linearized(bodies, hint_len, shared_at, hint_object_len);
+        let (hint, encoded_shared_at) = encode_hint_tables(bodies, &offsets, first_end);
+        if hint.len() == hint_len && encoded_shared_at == shared_at {
+            pdf[hint_data_at..hint_data_at + hint.len()].copy_from_slice(&hint);
+            return pdf;
+        }
+        hint_len = hint.len();
+        shared_at = encoded_shared_at;
+    }
+    unreachable!("hint table length must stabilize");
+}
+
+/// One layout pass with a placeholder hint body of
+/// `hint_len` bytes and `/S shared_at` in its dictionary.
+/// Returns (pdf, object offsets, first-page section end,
+/// hint stream data offset).
+fn layout_linearized(
+    bodies: &std::collections::BTreeMap<u32, String>,
+    hint_len: usize,
+    shared_at: usize,
+    hint_object_len: usize,
+) -> (
+    Vec<u8>,
+    std::collections::BTreeMap<u32, usize>,
+    usize,
+    usize,
+) {
     // Fixed-width numeric fields in the linearization dict so
     // patching offsets cannot shift the layout. /T is the
     // offset of the first entry of the main table (Annex F
-    // Table F.1), not of its `xref` keyword. /H's length is
-    // the hint stream object's whole extent. (No overflow
-    // pair: byte-range readers reject a zeroed one.)
-    let lin = |total: usize,
-               hint_at: usize,
-               hint_len: usize,
-               first_end: usize,
-               main_entry: usize|
-     -> String {
+    // Table F.1), not of its `xref` keyword.
+    let lin = |total: usize, hint_at: usize, first_end: usize, main_entry: usize| -> String {
         format!(
-            "6 0 obj\n<< /Linearized 1.0 /L {total:010} /H [{hint_at:010} {hint_len:010}] /O 9 \
+            "6 0 obj\n<< /Linearized 1.0 /L {total:010} /H [{hint_at:010} {hint_object_len}] /O 9 \
              /E {first_end:010} /N 2 /T {main_entry:010} >>\nendobj\n"
         )
     };
     let mut pdf: Vec<u8> = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let lin_at = pdf.len();
-    pdf.extend_from_slice(lin(0, 0, 0, 0, 0).as_bytes());
+    pdf.extend_from_slice(lin(0, 0, 0, 0).as_bytes());
     // First-page xref: single subsection 6-12, no free
     // entries. Entries are fixed-width, so reserve the exact
     // space and patch offsets in afterwards.
@@ -979,29 +1017,12 @@ fn build_linearized(bodies: &std::collections::BTreeMap<u32, String>) -> Vec<u8>
     }
     offsets.insert(12, pdf.len());
     let hint_at = pdf.len();
-    // Real Annex F hint tables for this layout. Object
-    // lengths are the serialized `N 0 obj ... endobj` extents.
-    let object_len = |num: u32| format!("{num} 0 obj\n{}\nendobj\n", bodies[&num]).len();
-    let (hint, shared_at) = encode_sample_hints(
-        offsets[&9],
-        offsets[&10],
-        offsets[&11],
-        hint_at,
-        object_len(1),
-        object_len(2),
-        object_len(10),
-        object_len(11),
+    pdf.extend_from_slice(
+        format!("12 0 obj\n<< /Length {hint_len} /S {shared_at:010} >>\nstream\n").as_bytes(),
     );
-    // Fixed-width /Length and /S so the object extent is
-    // known before the payload is placed.
-    let hint_header = format!(
-        "12 0 obj\n<< /Length {:010} /S {shared_at:010} >>\nstream\n",
-        hint.len()
-    );
-    pdf.extend_from_slice(hint_header.as_bytes());
-    pdf.extend_from_slice(&hint);
+    let hint_data_at = pdf.len();
+    pdf.resize(pdf.len() + hint_len, 0);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let hint_len = pdf.len() - hint_at;
     let first_end = pdf.len();
     // Remaining objects, then the main table: single
     // subsection from object 0, entries for 1-5 only, trailer
@@ -1029,147 +1050,114 @@ fn build_linearized(bodies: &std::collections::BTreeMap<u32, String>) -> Vec<u8>
     let first = first_section(&offsets, main_xref);
     assert_eq!(first.len(), first_xref_len);
     pdf[first_xref..first_xref + first.len()].copy_from_slice(&first);
-    let lin_text = lin(total, hint_at, hint_len, first_end, main_entry);
+    let lin_text = lin(total, hint_at, first_end, main_entry);
     pdf[lin_at..lin_at + lin_text.len()].copy_from_slice(lin_text.as_bytes());
-    pdf
+    (pdf, offsets, first_end, hint_data_at)
 }
 
-/// Bit writer for hint tables: fields packed
-/// most-significant-bit first, each column byte-aligned.
-struct HintBits {
+/// MSB-first bit writer for hint table columns (each column
+/// byte-aligned), the inverse of the decoder in
+/// `crate::linearized`.
+struct HintBitWriter {
     bytes: Vec<u8>,
-    used: usize, // bits used in the last byte
+    bit_pos: usize,
 }
 
-impl HintBits {
+impl HintBitWriter {
     fn new() -> Self {
-        HintBits {
+        HintBitWriter {
             bytes: Vec::new(),
-            used: 0,
+            bit_pos: 0,
         }
     }
 
-    fn put(&mut self, value: usize, bits: usize) {
-        for shift in (0..bits).rev() {
-            if self.used == 0 {
+    fn put(&mut self, value: u64, width: u32) {
+        for i in (0..width).rev() {
+            if self.bit_pos % 8 == 0 {
                 self.bytes.push(0);
             }
-            if (value >> shift) & 1 == 1 {
+            if (value >> i) & 1 == 1 {
                 let last = self.bytes.len() - 1;
-                self.bytes[last] |= 1 << (7 - self.used);
+                self.bytes[last] |= 1 << (7 - self.bit_pos % 8);
             }
-            self.used = (self.used + 1) % 8;
+            self.bit_pos += 1;
         }
     }
 
     fn align(&mut self) {
-        self.used = 0;
+        self.bit_pos = self.bit_pos.div_ceil(8) * 8;
     }
 
-    fn column(&mut self, values: &[usize], bits: usize) {
-        for &value in values {
-            self.put(value, bits);
+    fn column(&mut self, values: &[u64], width: u32) {
+        for value in values {
+            self.put(*value, width);
         }
         self.align();
     }
 }
 
-/// Bits needed to represent `value` (0 needs none).
-fn hint_width(value: usize) -> usize {
-    (usize::BITS - value.leading_zeros()) as usize
+fn bits_needed(max: u64) -> u32 {
+    64 - max.leading_zeros()
 }
 
-/// Encode the sample's page offset + shared object hint
-/// tables, returning the payload and the `/S` offset of the
-/// shared table. Page 1 (objects 9-10, font 11 shared with
-/// page 2) sits before the hint stream, so its stored
-/// offset needs no adjustment; the shared section's first
-/// object (3, after page 2's objects 1-2) is stored as its
-/// logical offset with the hint stream object removed,
-/// which is `hint_at + len(1) + len(2)` regardless of the
-/// hint object's own size.
-#[allow(clippy::too_many_arguments)]
-fn encode_sample_hints(
-    page1_at: usize,
-    content1_at: usize,
-    font_at: usize,
-    hint_at: usize,
-    len1: usize,
-    len2: usize,
-    len10: usize,
-    len11: usize,
+/// Encode the Annex F hint tables for the linearized sample:
+/// page 1 is objects 9-11 (page, content, shared font),
+/// page 2 is objects 1-2 referencing shared entry 0 (the
+/// font, located in the first-page section). Content-stream
+/// hints follow Acrobat's documented placeholder convention
+/// (zero offset, length mirroring the page length). Returns
+/// (stream bytes, /S offset of the shared table).
+fn encode_hint_tables(
+    bodies: &std::collections::BTreeMap<u32, String>,
+    offsets: &std::collections::BTreeMap<u32, usize>,
+    first_end: usize,
 ) -> (Vec<u8>, usize) {
-    // Per-page: (objects, section length, Contents offset
-    // within the section, Contents object length, shared
-    // group references). Page 1's section length spans the
-    // shared font too, so page 2's offset accumulates to
-    // its logical position right after the hint object.
-    type PageRow = (usize, usize, usize, usize, &'static [(usize, usize)]);
-    let pages: [PageRow; 2] = [
-        (2, hint_at - page1_at, content1_at - page1_at, len10, &[]),
-        (2, len1 + len2, len1, len2, &[(1, 0)]),
+    let page_lengths = [
+        (first_end - offsets[&9]) as u64,
+        (offsets[&3] - offsets[&1]) as u64,
     ];
-    let least = |pick: fn(&PageRow) -> usize| pages.iter().map(pick).min().unwrap();
-    let width = |pick: fn(&PageRow) -> usize| {
-        let base = least(pick);
-        hint_width(pages.iter().map(|page| pick(page) - base).max().unwrap())
-    };
-    let mut bits = HintBits::new();
-    // Page offset header (Table F.3).
-    bits.put(least(|p| p.0), 32);
-    bits.put(page1_at, 32);
-    bits.put(width(|p| p.0), 16);
-    bits.put(least(|p| p.1), 32);
-    bits.put(width(|p| p.1), 16);
-    bits.put(least(|p| p.2), 32);
-    bits.put(width(|p| p.2), 16);
-    bits.put(least(|p| p.3), 32);
-    bits.put(width(|p| p.3), 16);
-    bits.put(hint_width(1), 16); // greatest shared-reference count
-    bits.put(hint_width(1), 16); // greatest shared group id
-    bits.put(1, 16); // numerator width
-    bits.put(1, 16); // denominator
-    bits.align();
-    // Per-page columns (Table F.4).
-    let deltas = |pick: fn(&PageRow) -> usize| {
-        let base = least(pick);
-        pages
-            .iter()
-            .map(|page| pick(page) - base)
-            .collect::<Vec<_>>()
-    };
-    bits.column(&deltas(|p| p.0), width(|p| p.0));
-    bits.column(&deltas(|p| p.1), width(|p| p.1));
-    bits.column(&deltas(|p| p.2), width(|p| p.2));
-    bits.column(&deltas(|p| p.3), width(|p| p.3));
-    bits.column(&[0, 1], hint_width(1));
-    bits.column(&[1], hint_width(1)); // shared group ids
-    bits.column(&[0], 1); // numerators
-    let shared_at = bits.bytes.len();
+    let min_page_length = *page_lengths.iter().min().unwrap();
+    let delta_lengths: Vec<u64> = page_lengths.iter().map(|l| l - min_page_length).collect();
+    let nbits_length = bits_needed(*delta_lengths.iter().max().unwrap());
 
-    // Shared object groups: page 1's non-shared objects
-    // (9-10), then the font (11). No shared-section groups.
-    let groups: [(usize, usize); 2] = [(2, font_at - page1_at), (1, len11)];
-    let least_group = groups.iter().map(|g| g.1).min().unwrap();
-    let group_width = hint_width(groups.iter().map(|g| g.1 - least_group).max().unwrap());
-    // Shared object header (Table F.5).
-    bits.put(3, 32); // first shared-section object
-    bits.put(hint_at + len1 + len2, 32); // its logical offset
-    bits.put(groups.len(), 32); // first-page entries
-    bits.put(groups.len(), 32); // total entries (no section groups)
-    bits.put(1, 16); // width of objects-minus-one (max 1)
-    bits.put(least_group, 32);
-    bits.put(group_width, 16);
-    bits.align();
-    // Group columns (Table F.6): length deltas, signature
-    // flags (none present), objects minus one.
-    bits.column(
-        &groups.iter().map(|g| g.1 - least_group).collect::<Vec<_>>(),
-        group_width,
-    );
-    bits.column(&[0, 0], 1);
-    bits.column(&[1, 0], 1);
-    (bits.bytes, shared_at)
+    let mut w = HintBitWriter::new();
+    // Page offset hint table header (Annex F Table F.3).
+    w.put(2, 32); // least objects in a page
+    w.put(offsets[&9] as u64, 32); // first page location
+    w.put(1, 16); // bits for object-count delta
+    w.put(min_page_length, 32);
+    w.put(nbits_length as u64, 16);
+    w.put(0, 32); // least contents offset (Acrobat: 0)
+    w.put(0, 16);
+    w.put(0, 32); // least contents length (Acrobat: 0)
+    w.put(nbits_length as u64, 16);
+    w.put(1, 16); // bits for shared-reference count
+    w.put(1, 16); // bits for shared identifier
+    w.put(0, 16); // bits for numerator
+    w.put(1, 16); // denominator
+    w.column(&[1, 0], 1); // object-count deltas (3, 2)
+    w.column(&delta_lengths, nbits_length);
+    w.column(&[0, 1], 1); // shared references per page
+    w.column(&[0], 1); // identifiers
+    w.column(&[0], 0); // numerators
+    w.column(&[0, 0], 0); // contents offset deltas
+    w.column(&delta_lengths, nbits_length); // contents length deltas
+    let shared_at = w.bytes.len();
+
+    // Shared object hint table (Annex F Table F.5): one
+    // first-page entry, the font object 11.
+    let font_len = format!("11 0 obj\n{}\nendobj\n", bodies[&11]).len() as u64;
+    w.put(11, 32); // first shared object
+    w.put(offsets[&11] as u64, 32); // its location
+    w.put(1, 32); // first-page entries
+    w.put(1, 32); // total entries
+    w.put(0, 16); // bits for objects-minus-one
+    w.put(font_len, 32); // least group length
+    w.put(0, 16); // bits for group-length delta
+    w.column(&[0], 0); // group-length deltas
+    w.column(&[0], 1); // signature-present flags
+    w.column(&[0], 0); // objects-minus-one
+    (w.bytes, shared_at)
 }
 
 #[cfg(test)]

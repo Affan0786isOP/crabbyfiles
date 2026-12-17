@@ -15,11 +15,8 @@
 //!   authenticated (empty/user/owner password) and rewritten
 //!   in memory for the render/scan layers
 //! - [`linearized`] — linearized ("Fast Web View") dictionary
-//!   validation (Annex F `/L`/`/H`/`/O`/`/E`/`/N`/`/T`) plus
-//!   hint-stream decoding (page offset + shared object tables,
-//!   overflow stream appended) cross-validated against the
-//!   xref, with honest warnings for stale dictionaries and
-//!   placeholder/corrupt hint tables
+//!   validation (Annex F `/L`/`/H`/`/O`/`/E`/`/N`/`/T`) with
+//!   honest warnings for stale dictionaries
 //! - [`cmap`] — ToUnicode CMap parsing so CID-keyed subset
 //!   fonts extract/search as real Unicode
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
@@ -81,10 +78,7 @@ pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
 pub use document::{Document, OpenError, MAX_PDF_BYTES};
 pub use extract::{extract_runs, layout_lines, layout_text, TextLine, TextRun, TextWord};
 pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
-pub use linearized::{
-    validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
-    SharedObjectHintTable, SharedReference,
-};
+pub use linearized::{validate_linearized, HintTables, Linearization, PageHint, SharedHint};
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,
