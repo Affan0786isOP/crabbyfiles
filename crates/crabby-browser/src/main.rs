@@ -6598,11 +6598,13 @@ struct Args {
     demo: bool,
     once: bool,
     help: bool,
+    version: bool,
     url: Option<String>,
 }
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
-Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
+Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
+       crabby-browser --version | -V\n\
        crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
@@ -6627,12 +6629,14 @@ fn parse_args() -> Args {
         demo: false,
         once: false,
         help: false,
+        version: false,
         url: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => args.help = true,
+            "--version" | "-V" => args.version = true,
             "--lang" => args.lang = it.next(),
             "--once" => args.once = true,
             "--demo" => args.demo = true,
@@ -6882,6 +6886,10 @@ fn main() {
     let args = parse_args();
     if args.help {
         print!("{HELP}");
+        return;
+    }
+    if args.version {
+        println!("crabby-browser {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let kind = args
