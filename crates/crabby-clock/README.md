@@ -31,7 +31,12 @@ that is missing, oversized or corrupt recovers from that
 backup, labelled in the status line, and a store where
 neither copy parses is left untouched instead of being
 overwritten (deleting Clock state means deleting both
-files). A running timer or focus phase records
+files). A store written by a newer Clock version is
+refused outright rather than recovered from the older
+backup, so it is never overwritten by this build; record
+counts, ids, labels and instants are capped/range-checked
+on load, and a save that would write unloadable state is
+refused before either file is touched. A running timer or focus phase records
 its absolute end, so it keeps counting across a restart; one
 that expired while the app was closed restores as Finished
 (timer) or completes exactly that one phase and arms the
