@@ -278,6 +278,9 @@ impl App {
         let theme = a11y.theme(theme.kind);
         // Persisted prefs (format/level/sort/overwrite/recent);
         // demo/screenshot runs stay deterministic on defaults.
+        // Tests are hermetic: never load (or later save) the
+        // developer's real prefs — parallel GUI tests cycling
+        // sort/overwrite otherwise race on the shared file.
         let prefs = if cfg!(test)
             || std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some()
             || std::env::var_os("CRABBY_ARCHIVE_RENDER").is_some()
@@ -318,7 +321,8 @@ impl App {
         self.prefs.spec = self.spec;
         self.prefs.sort = self.sort;
         self.prefs.overwrite = self.overwrite;
-        if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_none()
+        if !cfg!(test)
+            && std::env::var_os("CRABBY_ARCHIVE_DEMO").is_none()
             && std::env::var_os("CRABBY_ARCHIVE_RENDER").is_none()
         {
             save_archive_prefs(&self.prefs);

@@ -101,6 +101,14 @@ missing synthesis stage.
   gradient tile, never a fake cover.
 - **MP4 `mvhd` past the head window**: duration unknown
   (`--:--`) rather than guessed.
+- **Hardening caps**: hostile subtitle timestamps
+  (NaN/inf/negative) are dropped, never panic; state file
+  load capped 4 MiB, save atomic 0600, corrupt state never
+  clobbered (saving disabled until fixed/removed +
+  restart); whole-file decode reads capped (audio 1 GiB,
+  video 4 GiB, subtitle sidecar 16 MiB) with honest
+  too-large errors — refusals, not streaming decode
+  (WAV streams in-file).
 - **Demo catalog**: with no folder arguments the UI shows
   built-in demo data, labeled "Demo data" in the title bar,
   on a stub output that produces no audio.

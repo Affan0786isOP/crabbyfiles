@@ -98,6 +98,21 @@ impl std::error::Error for ImageError {}
 
 type Result<T> = std::result::Result<T, ImageError>;
 
+/// Pixel cap shared by the still-image decoders in this module,
+/// aligned with WebP/QOI/TGA (100M). Checked with u64 math from
+/// header geometry BEFORE any allocation sized by that geometry,
+/// so a small crafted header cannot force a huge allocation.
+/// Note a file-size cap alone would not stop such headers.
+pub const MAX_PIXELS: u64 = 100_000_000;
+
+fn check_pixel_cap(what: &'static str, width: u32, height: u32) -> Result<usize> {
+    let pixels = width as u64 * height as u64;
+    if pixels > MAX_PIXELS {
+        return Err(ImageError::Unsupported(what));
+    }
+    Ok(pixels as usize)
+}
+
 /// Decode by sniffing the format (PNG, JPEG, GIF, WebP, BMP,
 /// PPM/PGM, SVG subset -- see [`crate::svg`]).
 pub fn decode_image(data: &[u8]) -> Result<Image> {
@@ -523,6 +538,7 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
     if !seen_ihdr || width == 0 || height == 0 {
         return Err(ImageError::Corrupt("missing IHDR"));
     }
+    let pixel_count = check_pixel_cap("PNG exceeds the 100M-pixel cap", width, height)?;
     let channels: usize = match color_type {
         0 => 1,
         2 => 3,
@@ -572,9 +588,6 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
             .ok_or(ImageError::Corrupt("PNG dimensions overflow"))?;
     }
     let raw = inflate_zlib_limited(&idat, expected_raw)?;
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or(ImageError::Corrupt("PNG dimensions overflow"))?;
     let mut pixels = vec![0u32; pixel_count];
     let mut offset = 0usize;
     for &(x_start, y_start, x_step, y_step) in passes {
@@ -763,6 +776,7 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
     let width = width_i as u32;
     let height = height_i.unsigned_abs();
     let top_down = height_i < 0;
+    let pixel_count = check_pixel_cap("BMP exceeds the 100M-pixel cap", width, height)?;
 
     let palette: Vec<[u8; 4]> = if bpp == 8 {
         let colors_used = u32::from_le_bytes(data[46..50].try_into().unwrap());
@@ -788,8 +802,17 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
     if !matches!(bpp, 8 | 24 | 32) {
         return Err(ImageError::Unsupported("BMP bit depth"));
     }
-    let row_stride = ((width as usize * bpp as usize + 31) / 32) * 4;
-    let mut pixels = vec![0u32; (width * height) as usize];
+    let row_stride = ((width as u64 * bpp as u64 + 31) / 32 * 4) as usize;
+    // Data-length pre-check before allocating the pixel buffer:
+    // every row must be present in the input.
+    let needed = (height as u64)
+        .checked_mul(row_stride as u64)
+        .and_then(|n| n.checked_add(data_offset as u64))
+        .ok_or(ImageError::Corrupt("BMP dimensions overflow"))?;
+    if needed > data.len() as u64 {
+        return Err(ImageError::Corrupt("BMP pixel data truncated"));
+    }
+    let mut pixels = vec![0u32; pixel_count];
     for row in 0..height {
         let src_row = if top_down { row } else { height - 1 - row };
         let row_start = data_offset + src_row as usize * row_stride;
@@ -816,7 +839,7 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
                 }
                 _ => unreachable!(),
             };
-            pixels[(row * width + col) as usize] = pixel;
+            pixels[row as usize * width as usize + col as usize] = pixel;
         }
     }
     Ok(Image::new(width, height, pixels))
@@ -853,16 +876,19 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
     if width == 0 || height == 0 || maxval == 0 || maxval > 65535 {
         return Err(ImageError::Corrupt("bad PPM header values"));
     }
-    let channels = if color { 3 } else { 1 };
-    let count = (width * height) as usize * channels;
-    let mut samples: Vec<u32> = Vec::with_capacity(count);
+    let channels = if color { 3usize } else { 1 };
+    let pixel_count = check_pixel_cap("PPM exceeds the 100M-pixel cap", width, height)?;
+    let count = pixel_count * channels;
+    let mut samples: Vec<u32> = Vec::new();
     if binary {
-        // Single whitespace byte after maxval.
+        // Single whitespace byte after maxval. Data-length
+        // pre-check (u64 math) before allocating samples.
         let start = tokens.pos + 1;
-        let bytes_per = if maxval > 255 { 2 } else { 1 };
-        if start + count * bytes_per > data.len() {
+        let bytes_per = if maxval > 255 { 2u64 } else { 1 };
+        if start as u64 + count as u64 * bytes_per > data.len() as u64 {
             return Err(ImageError::Corrupt("PPM pixel data truncated"));
         }
+        samples.reserve(count);
         for i in 0..count {
             let v = if bytes_per == 1 {
                 data[start + i] as u32
@@ -872,6 +898,10 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
             samples.push(v);
         }
     } else {
+        // ASCII: reserve only what the remaining input could
+        // contain (each sample needs at least 2 bytes: digit +
+        // separator), so a crafted header cannot pre-allocate.
+        samples.reserve(count.min(data.len() / 2 + 1));
         for _ in 0..count {
             let token = tokens.next_token()?;
             samples.push(
@@ -882,7 +912,7 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
         }
     }
     let scale = |v: u32| -> u8 { ((v * 255 + maxval / 2) / maxval).min(255) as u8 };
-    let mut pixels = Vec::with_capacity((width * height) as usize);
+    let mut pixels = Vec::with_capacity(pixel_count);
     if color {
         for rgb in samples.chunks_exact(3) {
             pixels.push(argb(255, scale(rgb[0]), scale(rgb[1]), scale(rgb[2])));
@@ -1088,6 +1118,50 @@ mod tests {
         let wide = Image::new(100, 50, vec![0xff11_2233; 5000]);
         let thumb = wide.thumbnail(40, 40);
         assert_eq!((thumb.width, thumb.height), (40, 20));
+    }
+
+    #[test]
+    fn crafted_huge_headers_named_error_no_alloc() {
+        // PNG 100k x 100k 1-bit: geometry alone exceeds cap.
+        let png = make_png_stored(100_000, 100_000, 1, 0, &[], &[0]);
+        assert_eq!(
+            decode_png(&png),
+            Err(ImageError::Unsupported("PNG exceeds the 100M-pixel cap"))
+        );
+        // BMP huge dimensions, no pixel data.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&100_000i32.to_le_bytes());
+        bmp.extend_from_slice(&100_000i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        assert_eq!(
+            decode_bmp(&bmp),
+            Err(ImageError::Unsupported("BMP exceeds the 100M-pixel cap"))
+        );
+        // BMP within cap but data absent: truncated, pre-alloc.
+        let mut bmp2 = bmp.clone();
+        bmp2[18..22].copy_from_slice(&1000i32.to_le_bytes());
+        bmp2[22..26].copy_from_slice(&1000i32.to_le_bytes());
+        assert_eq!(
+            decode_bmp(&bmp2),
+            Err(ImageError::Corrupt("BMP pixel data truncated"))
+        );
+        // PPM huge + truncated within cap.
+        assert_eq!(
+            decode_ppm(b"P6 100000 100000 255\n"),
+            Err(ImageError::Unsupported("PPM exceeds the 100M-pixel cap"))
+        );
+        assert_eq!(
+            decode_ppm(b"P6 1000 1000 255\n\x01"),
+            Err(ImageError::Corrupt("PPM pixel data truncated"))
+        );
+        assert!(decode_ppm(b"P3 100000 100000 255 0").is_err());
     }
 
     #[test]

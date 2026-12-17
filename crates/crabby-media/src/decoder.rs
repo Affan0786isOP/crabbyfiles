@@ -117,10 +117,28 @@ pub trait Decoder: Send {
     }
 }
 
+/// Read the whole audio file into memory, capped at
+/// [`crate::bounded::MAX_AUDIO_FILE_BYTES`]: the in-memory
+/// decoders (FLAC/MP3/Ogg/ADTS/AIFF/ALAC/MP4-AAC) must not
+/// allocate without bound for a planted giant file. WAV is
+/// the exception: it streams/seeks in the file, uncapped.
+fn read_whole_audio(file: &mut File, path: &Path) -> DecodeResult<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    Ok(crate::bounded::read_open_file_capped(
+        file,
+        path,
+        crate::bounded::MAX_AUDIO_FILE_BYTES,
+    )?)
+}
+
 /// Sniff magic bytes and open the right decoder. Extension is only a
 /// hint for MP3 files without ID3 (frame sync decides).
+/// Non-regular files are refused before opening (a FIFO
+/// would block); whole-file branches are size-capped (see
+/// [`read_whole_audio`] and [`crate::video::open_video`]).
 pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
-    let mut file = File::open(path)?;
+    let mut file = crate::bounded::open_regular_file(path)?;
+    let file_len = file.metadata()?.len();
     let mut head = [0u8; 16];
     let n = read_up_to(&mut file, &mut head)?;
     let head = &head[..n];
@@ -148,16 +166,25 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         file.seek(SeekFrom::Start(0))?;
         return Ok(Box::new(WavDecoder::new(file)?));
     }
+    // Everything below loads the whole file (audio cap
+    // 1 GiB, video cap 4 GiB); refuse past the larger cap
+    // up front with the honest reason instead of a generic
+    // unsupported message. WAV above streams, so it is
+    // exempt.
+    if file_len > crate::bounded::MAX_VIDEO_FILE_BYTES {
+        return Err(crate::bounded::too_large(
+            path,
+            file_len,
+            crate::bounded::MAX_VIDEO_FILE_BYTES,
+        )
+        .into());
+    }
     if head.starts_with(b"fLaC") {
-        let mut bytes = Vec::new();
-        file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut bytes)?;
+        let bytes = read_whole_audio(&mut file, path)?;
         return Ok(Box::new(FlacDecoder::new(bytes)?));
     }
     if head.starts_with(b"ID3") || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0) {
-        let mut bytes = Vec::new();
-        file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut bytes)?;
+        let bytes = read_whole_audio(&mut file, path)?;
         // ADTS AAC shares the 0xFFF sync prefix with MPEG
         // audio; layer bits 00 separate it (reserved in MP3).
         // Check after any ID3v2 tag so tagged .aac files route
@@ -169,9 +196,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(Mp3Index::new(bytes)?));
     }
     if head.starts_with(b"OggS") {
-        let mut bytes = Vec::new();
-        file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut bytes)?;
+        let bytes = read_whole_audio(&mut file, path)?;
         return Ok(Box::new(OggDecoder::new(bytes)?));
     }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
@@ -207,17 +232,13 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
             if info.is_audio_only() {
                 match info.first_audio_track().map(|t| t.sample_entry.as_str()) {
                     Some("alac") => {
-                        let mut bytes = Vec::new();
-                        file.seek(SeekFrom::Start(0))?;
-                        file.read_to_end(&mut bytes)?;
+                        let bytes = read_whole_audio(&mut file, path)?;
                         if let Ok(dec) = crate::alac::AlacDecoder::new(bytes) {
                             return Ok(Box::new(dec));
                         }
                     }
                     Some("mp4a") => {
-                        let mut bytes = Vec::new();
-                        file.seek(SeekFrom::Start(0))?;
-                        file.read_to_end(&mut bytes)?;
+                        let bytes = read_whole_audio(&mut file, path)?;
                         if let Ok(dec) = crate::mp4::Mp4AacDecoder::new(bytes) {
                             return Ok(Box::new(dec));
                         }
@@ -229,9 +250,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Err(DecodeError::Unsupported(mp4_audio_unsupported(path)));
     }
     if head.starts_with(b"FORM") {
-        let mut bytes = Vec::new();
-        file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut bytes)?;
+        let bytes = read_whole_audio(&mut file, path)?;
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
     Err(DecodeError::Unsupported(format!(
@@ -318,7 +337,7 @@ pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
         Err(err @ DecodeError::Unsupported(_)) => {
             // Only ISO-BMFF files get the indexed-audio
             // treatment; anything else keeps its own error.
-            let head = std::fs::File::open(path).and_then(|mut f| {
+            let head = crate::bounded::open_regular_file(path).and_then(|mut f| {
                 let mut buf = vec![0u8; 16];
                 let n = f.read(&mut buf)?;
                 buf.truncate(n);
@@ -1399,6 +1418,30 @@ mod tests {
     use super::test_fixtures::*;
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn oversized_and_non_regular_audio_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-decoder-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sparse FLAC-magic file one byte over the 1 GiB
+        // whole-file audio cap: honest too-large error from
+        // metadata, not a giant allocation.
+        let path = dir.join("huge.flac");
+        std::fs::write(&path, b"fLaC").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(crate::bounded::MAX_AUDIO_FILE_BYTES + 1).unwrap();
+        drop(f);
+        match open_decoder(&path) {
+            Err(DecodeError::Io(e)) => {
+                assert!(e.to_string().contains("too large"), "{e}");
+            }
+            other => panic!("expected too-large Io error, got {:?}", other.map(|_| ())),
+        }
+        // A directory is not a regular file.
+        assert!(open_decoder(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn m4a_aac_opens_decodable_with_exact_frames() {

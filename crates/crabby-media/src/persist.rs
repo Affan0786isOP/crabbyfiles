@@ -7,7 +7,15 @@
 //!
 //! Format is a small line-based text file (no new dependencies):
 //! tab-separated fields, `\t`/`\n`/`\\` escaped in names and paths.
-//! Saving is atomic (write `.tmp`, rename), like Crabby Notes.
+//! Saving is atomic: an unpredictable `create_new` temp file
+//! (0600 on Unix) is synced and renamed over the destination,
+//! then the parent directory is synced, so a planted temp or
+//! destination symlink is never followed and a crash leaves
+//! the previous file intact. Loading is capped (4 MiB, entry
+//! caps below) so a planted/corrupt state file cannot exhaust
+//! memory or stall restore. If the saved state was unreadable
+//! at startup, saves are refused ([`save_after_load`]) so the
+//! original file is never clobbered by a fresh empty session.
 //! Nothing here touches the network; the file is local-only.
 
 use std::path::{Path, PathBuf};
@@ -17,6 +25,18 @@ use crate::player::{Player, RepeatMode};
 use crate::playlist::{Playlist, RecentlyPlayed};
 
 pub const STATE_HEADER: &str = "crabby-media-state v1";
+
+/// Hard cap on the state file size accepted by [`load`].
+pub const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
+/// Entry caps applied by [`deserialize`]: excess entries are
+/// dropped (first entries win), never an unbounded allocation
+/// or an O(n*m) restore from a flooded file.
+pub const MAX_PLAYLISTS: usize = 512;
+pub const MAX_PLAYLIST_TRACKS_TOTAL: usize = 100_000;
+pub const MAX_QUEUE_ENTRIES: usize = 10_000;
+pub const MAX_RECENT_ENTRIES: usize = 10_000;
+/// Volume used when a saved/player value is not finite.
+pub const DEFAULT_VOLUME: f32 = 0.8;
 
 /// Everything restored at startup / saved on change and exit.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +58,7 @@ pub struct MediaState {
 impl Default for MediaState {
     fn default() -> Self {
         Self {
-            volume: 0.8,
+            volume: DEFAULT_VOLUME,
             muted: false,
             shuffle: false,
             repeat: RepeatMode::Off,
@@ -107,13 +127,16 @@ pub fn apply(
     recent: &mut RecentlyPlayed,
     player: &mut Player,
 ) -> RestoreReport {
-    let id_of = |path: &Path| {
-        library
-            .tracks()
-            .iter()
-            .find(|t| t.path == path)
-            .map(|t| t.id)
-    };
+    // One hash-map build, then O(1) lookups: a linear scan
+    // per saved path is O(library * saved) on restore.
+    // First track wins for a duplicated path, matching the
+    // old linear `find`.
+    let mut id_by_path: std::collections::HashMap<&Path, u64> =
+        std::collections::HashMap::with_capacity(library.tracks().len());
+    for track in library.tracks() {
+        id_by_path.entry(track.path.as_path()).or_insert(track.id);
+    }
+    let id_of = |path: &Path| id_by_path.get(path).copied();
     let mut report = RestoreReport::default();
     *playlists = state
         .playlists
@@ -204,7 +227,12 @@ pub fn serialize(state: &MediaState) -> String {
     let mut out = String::new();
     out.push_str(STATE_HEADER);
     out.push('\n');
-    out.push_str(&format!("volume\t{:.4}\n", state.volume.clamp(0.0, 1.0)));
+    let volume = if state.volume.is_finite() {
+        state.volume.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_VOLUME
+    };
+    out.push_str(&format!("volume\t{volume:.4}\n"));
     out.push_str(&format!("muted\t{}\n", u8::from(state.muted)));
     out.push_str(&format!("shuffle\t{}\n", u8::from(state.shuffle)));
     out.push_str(&format!(
@@ -215,7 +243,12 @@ pub fn serialize(state: &MediaState) -> String {
             RepeatMode::One => "one",
         }
     ));
-    out.push_str(&format!("position\t{:.3}\n", state.position_secs.max(0.0)));
+    let position = if state.position_secs.is_finite() {
+        state.position_secs.max(0.0)
+    } else {
+        0.0
+    };
+    out.push_str(&format!("position\t{position:.3}\n"));
     if let Some(current) = &state.current {
         out.push_str(&format!("current\t{}\n", path_str(current)));
     }
@@ -244,12 +277,23 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
         _ => return Err("not a crabby-media state file".into()),
     }
     let mut state = MediaState::default();
+    let mut playlist_tracks_total = 0usize;
+    // Whether the most recent `playlist` line was accepted;
+    // tracks under a dropped (over-cap) playlist are dropped
+    // too, never appended to the previous accepted playlist.
+    let mut current_playlist_accepted = false;
     for line in lines {
         let mut parts = line.split('\t');
         let Some(key) = parts.next() else { continue };
         match key {
             "volume" => {
-                if let Some(v) = parts.next().and_then(|v| v.parse::<f32>().ok()) {
+                // NaN/inf keep the default: clamp(NaN) is NaN
+                // and would poison the player.
+                if let Some(v) = parts
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                {
                     state.volume = v.clamp(0.0, 1.0);
                 }
             }
@@ -263,7 +307,11 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                 }
             }
             "position" => {
-                if let Some(v) = parts.next().and_then(|v| v.parse::<f64>().ok()) {
+                if let Some(v) = parts
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                {
                     state.position_secs = v.max(0.0);
                 }
             }
@@ -273,24 +321,35 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                 }
             }
             "queue" => {
-                if let Some(p) = parts.next() {
-                    state.queue.push(PathBuf::from(unesc(p)));
+                if state.queue.len() < MAX_QUEUE_ENTRIES {
+                    if let Some(p) = parts.next() {
+                        state.queue.push(PathBuf::from(unesc(p)));
+                    }
                 }
             }
             "recent" => {
-                let ts = parts.next().and_then(|v| v.parse::<u64>().ok());
-                let count = parts.next().and_then(|v| v.parse::<u32>().ok());
-                if let (Some(ts), Some(count), Some(p)) = (ts, count, parts.next()) {
-                    state.recent.push((PathBuf::from(unesc(p)), ts, count));
+                if state.recent.len() < MAX_RECENT_ENTRIES {
+                    let ts = parts.next().and_then(|v| v.parse::<u64>().ok());
+                    let count = parts.next().and_then(|v| v.parse::<u32>().ok());
+                    if let (Some(ts), Some(count), Some(p)) = (ts, count, parts.next()) {
+                        state.recent.push((PathBuf::from(unesc(p)), ts, count));
+                    }
                 }
             }
             "playlist" => {
-                let name = parts.next().map(unesc).unwrap_or_default();
-                state.playlists.push((name, Vec::new()));
+                current_playlist_accepted = state.playlists.len() < MAX_PLAYLISTS;
+                if current_playlist_accepted {
+                    let name = parts.next().map(unesc).unwrap_or_default();
+                    state.playlists.push((name, Vec::new()));
+                }
             }
             "track" => {
-                if let (Some((_, paths)), Some(p)) = (state.playlists.last_mut(), parts.next()) {
-                    paths.push(PathBuf::from(unesc(p)));
+                if current_playlist_accepted && playlist_tracks_total < MAX_PLAYLIST_TRACKS_TOTAL {
+                    if let (Some((_, paths)), Some(p)) = (state.playlists.last_mut(), parts.next())
+                    {
+                        paths.push(PathBuf::from(unesc(p)));
+                        playlist_tracks_total += 1;
+                    }
                 }
             }
             _ => {}
@@ -299,20 +358,116 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
     Ok(state)
 }
 
-/// Atomic save: write `<path>.tmp`, rename over `<path>`.
+/// Write `bytes` to `path` atomically, porting the
+/// CrabbyFiles PDF `atomic_write` pattern: a sibling temp
+/// file under an unpredictable name (pid + wall-clock nanos
+/// + monotonic counter, retried on collision) created with
+/// `create_new` and mode 0600 on Unix, synced, then renamed
+/// over the destination, then the parent directory synced.
+/// A predictable temp name opened with truncate would follow
+/// a planted temp symlink and write through it; rename
+/// replaces a symlinked destination itself instead of
+/// following it. A crash mid-write leaves the previous file
+/// intact instead of a truncated one.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp-{}-{nanos}-{seq}", std::process::id()));
+        let tmp = PathBuf::from(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            // Sync the parent directory so the rename itself
+            // is durable. Unix only: opening a directory as a
+            // File is not portable to Windows.
+            #[cfg(unix)]
+            {
+                let parent = match path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name collision")
+    }))
+}
+
+/// Atomic save of the session state (see [`atomic_write`]).
 pub fn save(state: &MediaState, path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize(state))?;
-    std::fs::rename(&tmp, path)
+    atomic_write(path, serialize(state).as_bytes())
 }
 
+/// Outcome of [`save_after_load`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// The state file was unreadable at startup, so the save
+    /// was refused and the original file left byte-identical
+    /// for manual recovery instead of being clobbered by a
+    /// fresh empty session.
+    SkippedLoadFailed,
+}
+
+/// Save unless the startup load failed. Callers remember the
+/// load-failed flag for the whole session (including the
+/// exit save) and surface [`SaveOutcome::SkippedLoadFailed`]
+/// honestly in the UI.
+pub fn save_after_load(
+    state: &MediaState,
+    path: &Path,
+    load_failed: bool,
+) -> std::io::Result<SaveOutcome> {
+    if load_failed {
+        return Ok(SaveOutcome::SkippedLoadFailed);
+    }
+    save(state, path)?;
+    Ok(SaveOutcome::Saved)
+}
+
+/// Load the state file, capped at [`MAX_STATE_BYTES`] and
+/// refusing non-regular files.
 pub fn load(path: &Path) -> Result<MediaState, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text =
+        crate::bounded::read_text_capped(path, MAX_STATE_BYTES).map_err(|e| e.to_string())?;
     deserialize(&text)
 }
 
@@ -400,6 +555,133 @@ mod tests {
         assert_eq!(player2.volume, 0.4);
         // Current was b.mp3 (dropped): queue restores paused.
         assert_eq!(player2.state, crate::player::PlaybackState::Paused);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-persist-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn non_finite_volume_and_position_default() {
+        for bad in ["NaN", "inf", "-inf"] {
+            let text = format!("{STATE_HEADER}\nvolume\t{bad}\nposition\t{bad}\n");
+            let state = deserialize(&text).unwrap();
+            assert_eq!(state.volume, DEFAULT_VOLUME, "volume {bad}");
+            assert_eq!(state.position_secs, 0.0, "position {bad}");
+        }
+        let text = format!("{STATE_HEADER}\nvolume\t2.5\nposition\t-3\n");
+        let state = deserialize(&text).unwrap();
+        assert_eq!(state.volume, 1.0);
+        assert_eq!(state.position_secs, 0.0);
+        // Serializing a poisoned in-memory state is safe too.
+        let poisoned = MediaState {
+            volume: f32::NAN,
+            position_secs: f64::INFINITY,
+            ..MediaState::default()
+        };
+        let back = deserialize(&serialize(&poisoned)).unwrap();
+        assert_eq!(back.volume, DEFAULT_VOLUME);
+        assert_eq!(back.position_secs, 0.0);
+    }
+
+    #[test]
+    fn deserialize_caps_flooded_entries() {
+        let mut text = String::from(STATE_HEADER);
+        text.push('\n');
+        for i in 0..(MAX_QUEUE_ENTRIES + 5) {
+            text.push_str(&format!("queue\t/m/q{i}.mp3\n"));
+        }
+        for i in 0..(MAX_RECENT_ENTRIES + 5) {
+            text.push_str(&format!("recent\t{i}\t1\t/m/r{i}.mp3\n"));
+        }
+        for i in 0..(MAX_PLAYLISTS + 3) {
+            text.push_str(&format!("playlist\tP{i}\ntrack\t/m/p{i}.mp3\n"));
+        }
+        let state = deserialize(&text).unwrap();
+        assert_eq!(state.queue.len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(state.recent.len(), MAX_RECENT_ENTRIES);
+        assert_eq!(state.playlists.len(), MAX_PLAYLISTS);
+        // Tracks under dropped playlists are not appended to
+        // the last accepted playlist.
+        assert_eq!(state.playlists.last().unwrap().1.len(), 1);
+
+        // Total playlist-track cap across playlists.
+        let mut text = String::from(STATE_HEADER);
+        text.push_str("\nplaylist\tBig\n");
+        for i in 0..(MAX_PLAYLIST_TRACKS_TOTAL + 5) {
+            text.push_str(&format!("track\t/m/t{i}.mp3\n"));
+        }
+        let state = deserialize(&text).unwrap();
+        assert_eq!(state.playlists[0].1.len(), MAX_PLAYLIST_TRACKS_TOTAL);
+    }
+
+    #[test]
+    fn load_rejects_oversized_state_file() {
+        let dir = temp_dir("oversized");
+        let path = dir.join("state.txt");
+        // Sparse file one byte over the 4 MiB cap.
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_STATE_BYTES + 1).unwrap();
+        drop(f);
+        let err = load(&path).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_state_is_not_clobbered_after_failed_load() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("state.txt");
+        let corrupt = b"\x00\xff not a state file {{{";
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(load(&path).is_err());
+        // The exit/debounced save with the load-failed flag
+        // set refuses and leaves the file byte-identical.
+        let outcome = save_after_load(&MediaState::default(), &path, true).unwrap();
+        assert_eq!(outcome, SaveOutcome::SkippedLoadFailed);
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        // Without the flag the same save goes through.
+        let outcome = save_after_load(&MediaState::default(), &path, false).unwrap();
+        assert_eq!(outcome, SaveOutcome::Saved);
+        assert_eq!(load(&path).unwrap(), MediaState::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_never_follows_tmp_or_dest_symlinks_and_is_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let dir = temp_dir("symlinks");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+
+        // Planted symlink at the old predictable temp name:
+        // the unpredictable create_new temp must not write
+        // through it.
+        let path = dir.join("state.txt");
+        symlink(&victim, path.with_extension("tmp")).unwrap();
+        save(&MediaState::default(), &path).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(load(&path).unwrap(), MediaState::default());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "state file mode {mode:o}");
+
+        // Symlinked destination: rename replaces the link
+        // itself, the target is untouched.
+        let dest = dir.join("linked-state.txt");
+        symlink(&victim, &dest).unwrap();
+        save(&MediaState::default(), &dest).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert!(!std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(load(&dest).unwrap(), MediaState::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

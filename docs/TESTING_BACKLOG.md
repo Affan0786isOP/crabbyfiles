@@ -290,6 +290,11 @@ app, the testing still owed before the app can be called done.
       PCE file still owed)
 - [ ] Media i18n beyond chrome (status/probe prose English,
       native-speaker review) and screen-reader proof
+- [ ] Media state serialize-side cap: load caps at 4 MiB but
+      capture/serialize are uncapped, so a huge library could
+      write a state that fails next load and disables saving
+- [ ] Streaming decode for over-cap media (current 1/4 GiB
+      whole-file caps are honest refusals, not streaming)
 
 ### PDF (Tejaswi)
 
@@ -304,6 +309,9 @@ app, the testing still owed before the app can be called done.
       third-party readers (poppler, Ghostscript, LibreOffice,
       Acrobat when available)
 - [ ] Signature verification against externally signed PDFs
+- [ ] Agent `save_annotations` corrupt-sidecar no-clobber
+      (GUI load/Ctrl+S path is protected; host-supplied
+      store path has no load-failed flag yet)
 - [ ] Workspace + fmt gate (#222): full workspace
       check/test and `cargo fmt --check` once at integration
       (PDF whole-app landed without the workspace gate; the
@@ -369,6 +377,12 @@ app, the testing still owed before the app can be called done.
 
 ### Image Viewer (Tejaswi)
 
+- [ ] Hardening bundle (2026-12-17): planted-symlink sidecar
+      refusal, bounded image/sidecar reads, render 100M-pixel
+      caps, gallery truncation status — unit-tested; real
+      hostile-folder corpus + screen-reader pass still owed.
+      Status text changed (truncation/ignored-sidecar notes);
+      no new screenshots taken for text-only states.
 - [ ] Standard end gate for the completed app
 - [x] Format corpus (synthetic): TIFF multi-page/Deflate,
       animated WebP/GIF loops, QOI/TGA, ICC matrix/TRC
