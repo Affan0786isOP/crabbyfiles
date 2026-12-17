@@ -40,8 +40,8 @@ use crabby_clock::time::{
     format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    day_part, effective_offset, encode_png_argb, load_store, missed_alarms, relative_day_label,
-    save_store_full, ClockPrefs, DayPart, Store,
+    day_part, deserialize_store, effective_offset, encode_png_argb, load_store, missed_alarms,
+    relative_day_label, save_store_full, serialize_store_full, ClockPrefs, DayPart, Store,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -226,6 +226,37 @@ impl App {
                     };
                     app.alarms = store.alarms;
                     app.timers = store.timers;
+                    // A focus phase that ended while closed raises
+                    // the same finished banner as one ending live;
+                    // a resumed/paused phase is named in the status
+                    // so the restore is never silent.
+                    let focus_note = match store.focus_finished_while_closed {
+                        Some(finished) => {
+                            app.focus_finished = Some(finished);
+                            Some(format!(
+                                "{} finished while Crabby Clock was closed; {} is ready when you are.",
+                                finished.label(),
+                                store
+                                    .focus
+                                    .as_ref()
+                                    .map(|f| f.phase.label())
+                                    .unwrap_or("The next phase")
+                            ))
+                        }
+                        None => store.focus.as_ref().and_then(|f| match f.state {
+                            TimerState::Running => Some(format!(
+                                "Focus resumed after restart: {} running, {} left.",
+                                f.phase.label(),
+                                format_duration_ms(f.remaining_ms(now_ms), false)
+                            )),
+                            TimerState::Paused => Some(format!(
+                                "Focus restored paused: {} with {} left.",
+                                f.phase.label(),
+                                format_duration_ms(f.remaining_ms(now_ms), false)
+                            )),
+                            _ => None,
+                        }),
+                    };
                     if let Some(focus) = store.focus {
                         app.focus = focus;
                     }
@@ -241,12 +272,14 @@ impl App {
                     if let Some(stopwatch) = store.stopwatch {
                         app.stopwatch = stopwatch;
                     }
-                    app.status = missed_note.unwrap_or_else(|| {
-                        format!(
+                    app.status = match (missed_note, focus_note) {
+                        (Some(missed), Some(focus)) => format!("{missed} {focus}"),
+                        (Some(note), None) | (None, Some(note)) => note,
+                        (None, None) => format!(
                             "Alarms, timers, focus, stopwatch, pins and preferences loaded from {}.",
                             path.display()
-                        )
-                    });
+                        ),
+                    };
                 }
                 Err(_) => {
                     app.status =
@@ -370,6 +403,7 @@ impl App {
                 },
                 pinned_cities: self.pinned_cities.clone(),
                 stopwatch: Some(self.stopwatch.clone()),
+                focus_finished_while_closed: None,
             };
             if let Err(e) = save_store_full(&store, now_ms, path) {
                 self.status = format!("Could not save store: {e}");
@@ -1005,7 +1039,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let right = match app.tab {
         0 => "DST rules applied (not a full tz database)",
         3 => "Alarms ring only while Crabby Clock runs",
-        4 => "Focus phases advance while the app runs",
+        4 => "Focus phase persists across restarts",
         _ => "Space start/pause  ·  L lap",
     };
     chrome::draw_statusbar(
@@ -2314,7 +2348,7 @@ fn draw_focus_tab(
         cy += 36.0;
     }
     let note = text.wrap(
-        "Phases advance only while Crabby Clock runs, and the next phase waits for you to start it. Totals persist with --store; a phase never resumes running after a restart, so focused time is never fabricated.",
+        "With --store, a running phase keeps counting across a restart and a paused phase keeps its remaining time. If a phase ends while Crabby Clock is closed, only that phase completes; the next waits for you to start it.",
         12.5,
         rw - 40.0,
         6,
@@ -2809,7 +2843,7 @@ the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
-world-sorted|world-pinned|timer-finished|focus-finished
+world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed
 renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
@@ -2890,6 +2924,29 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.focus
                 .start(now_ms - app.focus.phase_duration_ms() - 1_000);
             app.tick();
+        }
+        "focus-finished-while-closed" => {
+            app.tab = 4;
+            // Round-trip the demo focus through the real store
+            // format and reopen after its end, so the banner,
+            // armed break and totals are the restore path's,
+            // not staged fields.
+            let now_ms = app.time.now_ms();
+            let text = serialize_store_full(
+                &Store {
+                    focus: Some(app.focus.clone()),
+                    ..Store::default()
+                },
+                now_ms,
+            );
+            if let Ok(store) = deserialize_store(&text, now_ms + 20 * 60_000) {
+                if let Some(focus) = store.focus {
+                    app.focus = focus;
+                }
+                app.focus_finished = store.focus_finished_while_closed;
+            }
+            app.status =
+                "Focus finished while Crabby Clock was closed; short break is ready.".into();
         }
         "city-no-matches" => {
             app.tab = 0;
@@ -3265,12 +3322,95 @@ mod gui_wiring_tests {
         assert_eq!(app.focus.state, TimerState::Running);
         assert_eq!(app.focus.remaining_ms(app.time.now_ms()), 177_000);
 
+        let mut app = demo();
+        apply_render_state(&mut app, "focus-finished-while-closed");
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.focus_finished, Some(FocusPhase::Focus));
+        assert_eq!(app.focus.phase, FocusPhase::ShortBreak);
+        assert_eq!(app.focus.state, TimerState::Idle);
+        assert_eq!(app.focus.completed_total, 3);
+
         // Unknown names are inert.
         let mut app = demo();
         let tab = app.tab;
         apply_render_state(&mut app, "no-such-state");
         assert_eq!(app.tab, tab);
         assert!(app.city_query.is_empty());
+    }
+
+    #[test]
+    fn focus_phase_survives_restart_through_store() {
+        let path = std::env::temp_dir().join(format!(
+            "crabby-clock-r11-focus-{}.store",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        app.activate("focus-toggle"); // start 25:00 focus, persists
+        assert_eq!(app.focus.state, TimerState::Running);
+        // Reopen 10 minutes later: still running, 15:00 left.
+        let back = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX + 600),
+        );
+        assert_eq!(back.focus.state, TimerState::Running);
+        assert_eq!(back.focus.remaining_ms(back.time.now_ms()), 15 * 60_000);
+        assert!(back.status.contains("Focus resumed"), "{}", back.status);
+        assert!(back.focus_finished.is_none());
+        // Reopen after the end: banner raised, break armed Idle.
+        let back = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX + 26 * 60),
+        );
+        assert_eq!(back.focus_finished, Some(FocusPhase::Focus));
+        assert_eq!(back.focus.phase, FocusPhase::ShortBreak);
+        assert_eq!(back.focus.state, TimerState::Idle);
+        assert!(
+            back.status
+                .contains("finished while Crabby Clock was closed"),
+            "{}",
+            back.status
+        );
+        // Paused remaining time survives too.
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        app.focus.reset_set();
+        app.activate("focus-toggle"); // start a fresh phase
+        app.focus.pause(app.time.now_ms() + 18 * 60_000);
+        app.persist();
+        let back = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX + 3600),
+        );
+        assert_eq!(back.focus.state, TimerState::Paused);
+        assert_eq!(back.focus.remaining_ms(back.time.now_ms()), 7 * 60_000);
+        assert!(back.status.contains("restored paused"), "{}", back.status);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn drawn_app(tab: usize) -> App {

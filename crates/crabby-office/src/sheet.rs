@@ -597,6 +597,40 @@ const UNDO_CAP: usize = 100;
 /// Undo/redo snapshot: cells plus merged ranges.
 type SheetSnapshot = (BTreeMap<CellAddr, Cell>, Vec<(CellAddr, CellAddr)>);
 
+/// Largest rectangle copy/paste/fill will move, matching the
+/// formula range-expansion cap.
+pub const MAX_CLIPBOARD_CELLS: u64 = 100_000;
+
+/// A copied rectangle (internal clipboard; there is no system
+/// clipboard integration yet). Cells keep their input text and
+/// format; formula refs are translated at paste time, relative
+/// axes shifting by the paste offset and `$`-anchored axes
+/// staying put, as in Excel/LibreOffice. Merged ranges fully
+/// inside the copied rectangle travel with it; a merge only
+/// partly inside is not recreated (its anchor cell copies as a
+/// plain cell).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetClipboard {
+    /// Top-left of the copied rectangle in the source sheet.
+    pub origin: CellAddr,
+    pub width: u32,
+    pub height: u32,
+    /// (col offset, row offset, cell) for non-empty positions.
+    cells: Vec<(u32, u32, Cell)>,
+    /// Merges fully inside the rectangle, as offset pairs.
+    merges: Vec<((u32, u32), (u32, u32))>,
+}
+
+impl SheetClipboard {
+    /// Bottom-right of the copied rectangle in the source sheet.
+    pub fn source_end(&self) -> CellAddr {
+        CellAddr::new(
+            self.origin.col + self.width - 1,
+            self.origin.row + self.height - 1,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -815,6 +849,191 @@ impl Sheet {
                 None
             },
         )
+    }
+
+    /// Copy rectangle `a..=b` into an internal clipboard.
+    /// `None` when the rectangle exceeds
+    /// [`MAX_CLIPBOARD_CELLS`].
+    pub fn copy_range(&self, a: CellAddr, b: CellAddr) -> Option<SheetClipboard> {
+        let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+        let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+        let width = hi.col - lo.col + 1;
+        let height = hi.row - lo.row + 1;
+        if u64::from(width) * u64::from(height) > MAX_CLIPBOARD_CELLS {
+            return None;
+        }
+        let cells = self
+            .cells
+            .iter()
+            .filter(|(addr, _)| {
+                addr.col >= lo.col && addr.col <= hi.col && addr.row >= lo.row && addr.row <= hi.row
+            })
+            .map(|(addr, cell)| (addr.col - lo.col, addr.row - lo.row, cell.clone()))
+            .collect();
+        let merges = self
+            .merges
+            .iter()
+            .filter(|(mlo, mhi)| {
+                mlo.col >= lo.col && mhi.col <= hi.col && mlo.row >= lo.row && mhi.row <= hi.row
+            })
+            .map(|(mlo, mhi)| {
+                (
+                    (mlo.col - lo.col, mlo.row - lo.row),
+                    (mhi.col - lo.col, mhi.row - lo.row),
+                )
+            })
+            .collect();
+        Some(SheetClipboard {
+            origin: lo,
+            width,
+            height,
+            cells,
+            merges,
+        })
+    }
+
+    /// Paste a copied rectangle with its top-left at `dest`,
+    /// replacing the destination rectangle (empty source cells
+    /// clear their destination). Formula refs translate by the
+    /// paste offset on relative axes; `$`-anchored axes stay,
+    /// and a ref pushed off the grid becomes `#REF!`. Merges
+    /// fully inside the destination are replaced; a merge only
+    /// partly overlapped refuses the paste (nothing changes).
+    /// One undo step. Returns false on refusal/overflow.
+    pub fn paste(&mut self, clip: &SheetClipboard, dest: CellAddr) -> bool {
+        let Some(hi) = dest
+            .col
+            .checked_add(clip.width - 1)
+            .zip(dest.row.checked_add(clip.height - 1))
+            .map(|(col, row)| CellAddr::new(col, row))
+        else {
+            return false;
+        };
+        let overlaps = |mlo: CellAddr, mhi: CellAddr| {
+            mlo.col <= hi.col && mhi.col >= dest.col && mlo.row <= hi.row && mhi.row >= dest.row
+        };
+        if self.merges.iter().any(|(mlo, mhi)| {
+            overlaps(*mlo, *mhi)
+                && !(mlo.col >= dest.col
+                    && mhi.col <= hi.col
+                    && mlo.row >= dest.row
+                    && mhi.row <= hi.row)
+        }) {
+            return false;
+        }
+        self.checkpoint();
+        self.merges.retain(|(mlo, mhi)| !overlaps(*mlo, *mhi));
+        self.cells.retain(|addr, _| {
+            !(addr.col >= dest.col
+                && addr.col <= hi.col
+                && addr.row >= dest.row
+                && addr.row <= hi.row)
+        });
+        let dcol = i64::from(dest.col) - i64::from(clip.origin.col);
+        let drow = i64::from(dest.row) - i64::from(clip.origin.row);
+        for (dc, dr, cell) in &clip.cells {
+            let mut cell = cell.clone();
+            if cell.is_formula() {
+                cell.input = translate_formula(&cell.input, dcol, drow);
+            }
+            self.cells
+                .insert(CellAddr::new(dest.col + dc, dest.row + dr), cell);
+        }
+        for ((dc0, dr0), (dc1, dr1)) in &clip.merges {
+            self.add_merge(
+                CellAddr::new(dest.col + dc0, dest.row + dr0),
+                CellAddr::new(dest.col + dc1, dest.row + dr1),
+            );
+        }
+        self.recalc();
+        true
+    }
+
+    /// Fill down (Ctrl+D semantics): copy the top row of
+    /// `a..=b` into every row below it, translating formula
+    /// refs per target row. Fill right is the transpose. No
+    /// series extrapolation (numbers copy as-is, unlike a
+    /// drag fill-handle with a two-cell pattern). Refused
+    /// when the rectangle is one row/column tall/wide, too
+    /// large, or intersects a merged range. One undo step.
+    pub fn fill_down(&mut self, a: CellAddr, b: CellAddr) -> bool {
+        self.fill(a, b, true)
+    }
+    pub fn fill_right(&mut self, a: CellAddr, b: CellAddr) -> bool {
+        self.fill(a, b, false)
+    }
+    fn fill(&mut self, a: CellAddr, b: CellAddr, down: bool) -> bool {
+        let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+        let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+        let (width, height) = (hi.col - lo.col + 1, hi.row - lo.row + 1);
+        if (down && height < 2)
+            || (!down && width < 2)
+            || u64::from(width) * u64::from(height) > MAX_CLIPBOARD_CELLS
+            || self.merges.iter().any(|(mlo, mhi)| {
+                mlo.col <= hi.col && mhi.col >= lo.col && mlo.row <= hi.row && mhi.row >= lo.row
+            })
+        {
+            return false;
+        }
+        // Snapshot the source line first so targets never feed
+        // back into later targets.
+        let source: Vec<Option<Cell>> = if down {
+            (lo.col..=hi.col)
+                .map(|col| self.cells.get(&CellAddr::new(col, lo.row)).cloned())
+                .collect()
+        } else {
+            (lo.row..=hi.row)
+                .map(|row| self.cells.get(&CellAddr::new(lo.col, row)).cloned())
+                .collect()
+        };
+        self.checkpoint();
+        if down {
+            for row in lo.row + 1..=hi.row {
+                for (i, cell) in source.iter().enumerate() {
+                    let addr = CellAddr::new(lo.col + i as u32, row);
+                    match cell {
+                        Some(cell) => {
+                            let mut cell = cell.clone();
+                            if cell.is_formula() {
+                                cell.input = translate_formula(
+                                    &cell.input,
+                                    0,
+                                    i64::from(row) - i64::from(lo.row),
+                                );
+                            }
+                            self.cells.insert(addr, cell);
+                        }
+                        None => {
+                            self.cells.remove(&addr);
+                        }
+                    }
+                }
+            }
+        } else {
+            for col in lo.col + 1..=hi.col {
+                for (i, cell) in source.iter().enumerate() {
+                    let addr = CellAddr::new(col, lo.row + i as u32);
+                    match cell {
+                        Some(cell) => {
+                            let mut cell = cell.clone();
+                            if cell.is_formula() {
+                                cell.input = translate_formula(
+                                    &cell.input,
+                                    i64::from(col) - i64::from(lo.col),
+                                    0,
+                                );
+                            }
+                            self.cells.insert(addr, cell);
+                        }
+                        None => {
+                            self.cells.remove(&addr);
+                        }
+                    }
+                }
+            }
+        }
+        self.recalc();
+        true
     }
 
     /// Insert a blank row at `at`, shifting cells down and
@@ -2124,6 +2343,175 @@ fn compare(l: &CellValue, r: &CellValue) -> Result<std::cmp::Ordering, String> {
     }
 }
 
+/// Translate a formula for copy/paste/fill: relative axes of
+/// each ref shift by (`dcol`, `drow`), `$`-anchored axes stay
+/// (and keep their `$`), a ref pushed off the grid becomes
+/// `#REF!` (a range with either endpoint off-grid collapses
+/// to one `#REF!`). Function names, defined names, booleans
+/// and string literals are copied verbatim.
+fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
+    enum Part {
+        Text(String),
+        Ref {
+            addr: CellAddr,
+            col_abs: bool,
+            row_abs: bool,
+        },
+    }
+    let chars: Vec<char> = formula.chars().collect();
+    let mut parts: Vec<Part> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            // String literal, with "" as an escaped quote.
+            lit.push(c);
+            i += 1;
+            while i < chars.len() {
+                lit.push(chars[i]);
+                if chars[i] == '"' {
+                    i += 1;
+                    if chars.get(i) == Some(&'"') {
+                        lit.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if c.is_ascii_alphabetic() || c == '$' || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '$' | '_' | '.'))
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            // A following '(' makes it a function name (LOG10,
+            // _xlfn.XLOOKUP); otherwise only the strict
+            // [$]COL[$]ROW shape is a ref (TRUE, names stay).
+            // A '(' makes it a function name (LOG10,
+            // _xlfn.XLOOKUP); a preceding digit/dot makes it
+            // part of a number (1E5), not a ref.
+            let in_number =
+                start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.');
+            let parsed = if chars.get(i) == Some(&'(') || in_number {
+                None
+            } else {
+                parse_anchored_ref(&word)
+            };
+            match parsed {
+                Some((addr, col_abs, row_abs)) => {
+                    if !lit.is_empty() {
+                        parts.push(Part::Text(std::mem::take(&mut lit)));
+                    }
+                    parts.push(Part::Ref {
+                        addr,
+                        col_abs,
+                        row_abs,
+                    });
+                }
+                None => lit.push_str(&word),
+            }
+        } else {
+            lit.push(c);
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(Part::Text(lit));
+    }
+    let shift = |addr: CellAddr, col_abs: bool, row_abs: bool| -> Option<String> {
+        let col = if col_abs {
+            i64::from(addr.col)
+        } else {
+            i64::from(addr.col) + dcol
+        };
+        let row = if row_abs {
+            i64::from(addr.row)
+        } else {
+            i64::from(addr.row) + drow
+        };
+        if col < 0 || row < 0 || col > i64::from(u32::MAX) || row > i64::from(u32::MAX) {
+            return None;
+        }
+        Some(format!(
+            "{}{}{}{}",
+            if col_abs { "$" } else { "" },
+            CellAddr::col_letters(col as u32),
+            if row_abs { "$" } else { "" },
+            row + 1
+        ))
+    };
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        match &parts[idx] {
+            Part::Text(t) => out.push_str(t),
+            Part::Ref {
+                addr,
+                col_abs,
+                row_abs,
+            } => {
+                let mine = shift(*addr, *col_abs, *row_abs);
+                // Range pair Ref ':' Ref?
+                let other = match (parts.get(idx + 1), parts.get(idx + 2)) {
+                    (
+                        Some(Part::Text(t)),
+                        Some(Part::Ref {
+                            addr: o,
+                            col_abs: oc,
+                            row_abs: orow,
+                        }),
+                    ) if t == ":" => Some(shift(*o, *oc, *orow)),
+                    _ => None,
+                };
+                match (mine, other) {
+                    (Some(m), Some(Some(o))) => {
+                        out.push_str(&m);
+                        out.push(':');
+                        out.push_str(&o);
+                        idx += 2;
+                    }
+                    (Some(m), None) => out.push_str(&m),
+                    // Standalone off-grid, or a range with an
+                    // off-grid endpoint: one honest #REF!.
+                    (_, Some(_)) => {
+                        out.push_str("#REF!");
+                        idx += 2;
+                    }
+                    (None, None) => out.push_str("#REF!"),
+                }
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+/// Parse `[$]COL[$]ROW` strictly; `None` for anything else
+/// (function/defined names, booleans, row 0).
+fn parse_anchored_ref(word: &str) -> Option<(CellAddr, bool, bool)> {
+    let rest = word.strip_prefix('$');
+    let col_abs = rest.is_some();
+    let rest = rest.unwrap_or(word);
+    let split = rest.find(|c: char| !c.is_ascii_alphabetic())?;
+    let (letters, rest) = rest.split_at(split);
+    if letters.is_empty() {
+        return None;
+    }
+    let digits = rest.strip_prefix('$');
+    let row_abs = digits.is_some();
+    let digits = digits.unwrap_or(rest);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let addr = CellAddr::parse(&format!("{letters}{digits}"))?;
+    Some((addr, col_abs, row_abs))
+}
+
 /// Rewrite every cell ref in a formula through `f`. `f` receives
 /// the ref and, for a range endpoint (`A1:B2`), the other
 /// endpoint; returning `None` writes `#REF!` (a range whose both
@@ -2637,6 +3025,97 @@ mod tests {
         assert!(s.undo());
         assert_eq!(val(&s, "A1"), CellValue::Text("b".into()));
     }
+    #[test]
+    fn copy_paste_translates_relative_refs_and_keeps_anchors() {
+        let mut s = Sheet::new("t");
+        let at = |a: &str| CellAddr::parse(a).unwrap();
+        s.set(at("A1"), "2");
+        s.set(at("A2"), "3");
+        s.set(at("B1"), "10");
+        s.set(at("C1"), "=A1*$B$1+A$2+$A1+SUM(A1:A2)");
+        let mut fmt = s.format(at("C1"));
+        fmt.bold = true;
+        s.set_format(at("C1"), fmt);
+        assert_eq!(num(&s, "C1"), 2.0 * 10.0 + 3.0 + 2.0 + 5.0);
+        // Copy C1, paste at D3 (one right, two down): relative
+        // axes shift, $-anchored axes stay, format travels.
+        let clip = s.copy_range(at("C1"), at("C1")).unwrap();
+        assert!(s.paste(&clip, at("D3")));
+        assert_eq!(s.input(at("D3")), "=B3*$B$1+B$2+$A3+SUM(B3:B4)");
+        assert!(s.format(at("D3")).bold);
+        // Paste is one undo step; the clipboard survives it.
+        assert!(s.undo());
+        assert_eq!(s.input(at("D3")), "");
+        assert!(s.redo());
+        assert_eq!(s.input(at("D3")), "=B3*$B$1+B$2+$A3+SUM(B3:B4)");
+        // Pasting a rectangle clears empty source positions in
+        // the destination and carries fully-inside merges.
+        s.set(at("A5"), "Title");
+        assert!(s.merge_cells(at("A5"), at("B5")));
+        s.set(at("E5"), "stale");
+        s.set(at("E6"), "stale");
+        let clip = s.copy_range(at("A5"), at("B6")).unwrap();
+        assert!(s.paste(&clip, at("E5")));
+        assert_eq!(val(&s, "E5"), CellValue::Text("Title".into()));
+        assert_eq!(s.merge_at(at("F5")), Some((at("E5"), at("F5"))));
+        assert_eq!(s.input(at("E6")), "", "empty source clears dest");
+        // A destination partly overlapped by an existing merge
+        // refuses and changes nothing.
+        let clip = s.copy_range(at("A1"), at("A1")).unwrap();
+        assert!(!s.paste(&clip, at("F5")));
+        assert_eq!(val(&s, "E5"), CellValue::Text("Title".into()));
+        // Oversized rectangles refuse to copy.
+        assert!(s
+            .copy_range(CellAddr::new(0, 0), CellAddr::new(999, 999))
+            .is_none());
+    }
+
+    #[test]
+    fn paste_off_grid_refs_become_ref_errors() {
+        let mut s = Sheet::new("t");
+        let at = |a: &str| CellAddr::parse(a).unwrap();
+        s.set(at("B2"), "=A1+SUM(A1:B2)+LOG10(100)+1E5+\"A1\"");
+        let clip = s.copy_range(at("B2"), at("B2")).unwrap();
+        // One left, one up: A1 and the range fall off the grid;
+        // the function name, the scientific literal and the
+        // string literal are untouched.
+        assert!(s.paste(&clip, at("A1")));
+        assert_eq!(s.input(at("A1")), "=#REF!+SUM(#REF!)+LOG10(100)+1E5+\"A1\"");
+        assert_eq!(val(&s, "A1"), CellValue::Error("#REF!".into()));
+    }
+
+    #[test]
+    fn fill_down_and_right_copy_with_translation() {
+        let mut s = Sheet::new("t");
+        let at = |a: &str| CellAddr::parse(a).unwrap();
+        s.set(at("A1"), "2");
+        s.set(at("A2"), "3");
+        s.set(at("A3"), "4");
+        s.set(at("B1"), "=A1*$A$1");
+        // Fill B1 down over B1:B3.
+        assert!(s.fill_down(at("B1"), at("B3")));
+        assert_eq!(s.input(at("B2")), "=A2*$A$1");
+        assert_eq!(s.input(at("B3")), "=A3*$A$1");
+        assert_eq!(num(&s, "B3"), 8.0);
+        assert!(s.undo(), "fill is one undo step");
+        assert_eq!(s.input(at("B2")), "");
+        assert!(s.redo());
+        // Fill right: C1 holds =B1, filled to E1 shifts columns.
+        s.set(at("C1"), "=B1+1");
+        assert!(s.fill_right(at("C1"), at("E1")));
+        assert_eq!(s.input(at("D1")), "=C1+1");
+        assert_eq!(s.input(at("E1")), "=D1+1");
+        // Empty source cells clear their targets.
+        s.set(at("B6"), "stale");
+        assert!(s.fill_down(at("B5"), at("B6")));
+        assert_eq!(s.input(at("B6")), "");
+        // Refusals: single row/column, merged intersection.
+        assert!(!s.fill_down(at("A1"), at("B1")));
+        assert!(!s.fill_right(at("A1"), at("A3")));
+        assert!(s.merge_cells(at("A7"), at("B7")));
+        assert!(!s.fill_down(at("A6"), at("A7")));
+    }
+
     #[test]
     fn merges_model_own_format_and_structural_edits() {
         let mut s = Sheet::new("M");

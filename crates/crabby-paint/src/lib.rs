@@ -3,7 +3,10 @@
 //! flood fill, selection copy/cut/paste/crop and content
 //! transforms (flip/rotate/scale/nudge, carrying the layer
 //! mask and fully-enclosed text objects with the pixels),
-//! adjustments,
+//! destructive adjustments plus non-destructive adjustment
+//! layers (invert/grayscale/sepia/brightness-contrast/
+//! saturation/hue-shift over the composite beneath, gated by
+//! visibility/opacity/mask),
 //! bounded undo history, PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.
@@ -20,8 +23,9 @@
 //! (`font_picker`) selected from the system catalog; flatten
 //! composites them over their layer, merge-down bakes them
 //! into pixels. The layered `.crabbypaint` project format
-//! (v2, v1 still readable) lives in `project` and persists
-//! text objects; PNG/BMP export still flattens, honestly
+//! (v3; v1/v2 still readable) lives in `project` and persists
+//! text objects and adjustment layers; PNG/BMP export still
+//! flattens, honestly
 //! labelled in the GUI.
 //! IME composition (preedit underlined in the entry,
 //! candidate popup where the backend supplies one, commit/
@@ -29,8 +33,11 @@
 //! synthetic, composition sits at the entry caret (no
 //! mid-text caret) in the single chosen face (no per-glyph
 //! fallback),
-//! brush/eraser paint beneath text objects and adjustments
-//! do not affect them, adjustments are destructive (undoable), PNG
+//! brush/eraser paint beneath text objects and destructive
+//! adjustments do not affect them (adjustment layers above a
+//! text layer do adjust its flattened glyphs, non-destructively),
+//! blur/sharpen are destructive-only, an adjustment layer's blend
+//! mode is ignored, PNG
 //! export uses the shared suite-ui encoder (filtered,
 //! compressed), and the agent API is a library facade, not a
 //! network endpoint.
@@ -50,7 +57,7 @@ pub use canvas::{
     rgb_to_hsv, Canvas, History, SelectionTransform,
 };
 pub use document::{
-    blend_layer_pixel, BlendMode, DocHistory, Document, Layer, Selection, TextObject,
+    blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection, TextObject,
 };
 pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
 pub use paint_ops::{

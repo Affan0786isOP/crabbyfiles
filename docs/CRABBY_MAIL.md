@@ -95,10 +95,14 @@ tokens live in the OS keychain; access tokens stay in memory.
   synchronizes otherwise. No Sieve (rules run locally), no
   PGP/S/MIME.
   QRESYNC seq-match-data is never sent (known-UIDs form only).
-  Conditional STORE is implemented at the protocol layer but
-  local flag edits are not yet pushed to the server (no
-  per-message modseq is persisted), so `UNCHANGEDSINCE` has
-  no production caller yet.
+  Local flag edits and permanent deletions are persisted as
+  pending server changes and pushed on sync before importing
+  (batched `UID STORE +|-FLAGS` deltas; `+FLAGS (\Deleted)` +
+  `UID EXPUNGE`, refused without UIDPLUS with an import guard
+  against resurrection). The flag push is unconditional (no
+  per-message modseq is persisted), so `UNCHANGEDSINCE`
+  conditional STORE still has no production caller and a
+  same-flag edit by another client is last-writer-wins.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 fail the handshake. All protocol tests run against
   in-process loopback mock servers; no real-server interop has

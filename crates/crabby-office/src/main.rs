@@ -19,6 +19,9 @@
 //! Ctrl+N new (asks before discarding unsaved edits), Ctrl+F
 //! Find in Writer, Ctrl+B/I/U bold/italic/underline,
 //! Ctrl+Z undo, Ctrl+Y / Ctrl+Shift+Z redo, Ctrl+E exports,
+//! Sheets Ctrl+C/Ctrl+V copy/paste the selection (internal
+//! clipboard, relative refs shift) and Ctrl+D/Ctrl+R fill
+//! down/right,
 //! Ctrl+S saves the
 //! Crabby format file for the current surface into the working
 //! directory, Delete clears a cell / deletes a shape, Home/End
@@ -262,6 +265,28 @@ fn main() {
         app.sheet.selected = crabby_office::sheet::CellAddr::new(0, 11);
         app.extend_selection_to(crabby_office::sheet::CellAddr::new(3, 12));
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("copyfill") {
+        // Screenshot QA: a formula column filled down, then the
+        // block copied and pasted beside it (relative refs
+        // shifted with the block), pasted range still selected.
+        app.mode = AppMode::Sheets;
+        let at = crabby_office::sheet::CellAddr::new;
+        app.sheet.set(at(0, 9), "Fill + copy demo");
+        app.sheet.set(at(0, 10), "2");
+        app.sheet.set(at(0, 11), "3");
+        app.sheet.set(at(0, 12), "4");
+        app.sheet.set(at(1, 10), "=A11*10");
+        app.sheet.selected = at(1, 10);
+        app.extend_selection_to(at(1, 12));
+        app.fill_selection(true);
+        app.sheet_anchor = None;
+        app.sheet.selected = at(0, 10);
+        app.extend_selection_to(at(1, 12));
+        app.copy_selection();
+        app.sheet_anchor = None;
+        app.sheet.selected = at(3, 10);
+        app.paste_selection();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");
@@ -361,6 +386,18 @@ fn main() {
                     }
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
                         app.activate("act:redo")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'c') => {
+                        app.activate("act:copy-cells")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'v') => {
+                        app.activate("act:paste-cells")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'d') => {
+                        app.activate("act:fill-down")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'r') => {
+                        app.activate("act:fill-right")
                     }
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_to_disk(),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {

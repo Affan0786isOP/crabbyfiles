@@ -9,8 +9,15 @@
 //! `name(`; pressed after a complete operand they wrap the whole
 //! current expression (`2+3` then `sqrt` -> `sqrt(2+3)`), which
 //! matches how the value on screen is being transformed.
+//! Multi-argument function keys (`min`, `hypot`, ...) follow the
+//! same rule but leave the call open for the next argument:
+//! `2+3` then `min` -> `min(2+3,`. The comma key only acts while
+//! the innermost open parenthesis is a multi-argument call, so
+//! it can never be mistaken for thousands grouping.
 
-use crate::engine::{evaluate, format_number, plain_number, prettify, AngleMode, CalcError};
+use crate::engine::{
+    evaluate, format_number, is_multi_arg_function, plain_number, prettify, AngleMode, CalcError,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryEntry {
@@ -45,6 +52,13 @@ pub enum Key {
     Reciprocal,
     Square,
     Func(&'static str),
+    /// Multi-argument function (`min`, `gcd`, `atan2`, ...):
+    /// wraps the current expression as the first argument and
+    /// appends the separator, or inserts an open call.
+    MultiFunc(&'static str),
+    /// Argument separator; only acts inside a multi-argument
+    /// call (see [`Calculator::comma_available`]).
+    Comma,
     Constant(&'static str),
     Equals,
     Clear,
@@ -120,6 +134,16 @@ impl Calculator {
     }
     pub fn memory(&self) -> Option<f64> {
         self.memory_set.then_some(self.memory)
+    }
+
+    /// True when the comma key would insert an argument
+    /// separator: the expression ends with an operand and the
+    /// innermost open parenthesis belongs to a multi-argument
+    /// function. Inside a nested single-argument call
+    /// (`min(sqrt(4`), or outside any call, it is false, so the
+    /// keypad comma never doubles as thousands grouping.
+    pub fn comma_available(&self) -> bool {
+        self.ends_with_operand() && innermost_open_is_multi_arg(&self.expr)
     }
 
     /// Live value of the current expression, if it evaluates.
@@ -296,6 +320,26 @@ impl Calculator {
                 } else {
                     self.expr.push_str(name);
                     self.expr.push('(');
+                }
+            }
+            Key::MultiFunc(name) => {
+                self.error = None;
+                if self.ends_with_operand() && !self.expr.is_empty() {
+                    // Current value becomes the first argument;
+                    // the trailing comma readies the next one.
+                    // Covers the just-evaluated result too.
+                    self.expr = format!("{name}({},", self.expr);
+                } else {
+                    self.expr.push_str(name);
+                    self.expr.push('(');
+                }
+                self.just_evaluated = false;
+            }
+            Key::Comma => {
+                self.error = None;
+                if self.comma_available() {
+                    self.expr.push(',');
+                    self.just_evaluated = false;
                 }
             }
             Key::Constant(name) => {
@@ -481,6 +525,33 @@ impl Calculator {
         }
         true
     }
+}
+
+/// Whether the innermost unclosed `(` in `expr` directly
+/// follows a multi-argument function name. Plain parentheses
+/// and single-argument calls return false.
+fn innermost_open_is_multi_arg(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut stack: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                // Identifier immediately before the paren, if any.
+                let mut j = i;
+                while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
+                    j -= 1;
+                }
+                stack.push(j < i && is_multi_arg_function(&expr[j..i]));
+            }
+            b')' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    stack.last().copied().unwrap_or(false)
 }
 
 fn is_single_number(expr: &str) -> bool {
@@ -677,6 +748,64 @@ mod tests {
         type_str(&mut c, "nthroot(");
         c.press(Key::Backspace);
         assert_eq!(c.expression(), "");
+    }
+
+    #[test]
+    fn multi_arg_keys_wrap_insert_and_separate() {
+        let mut c = Calculator::new();
+        // At an operand start the key inserts an open call; the
+        // comma key separates arguments, equals auto-closes.
+        c.press(Key::MultiFunc("hypot"));
+        type_str(&mut c, "3");
+        assert!(c.comma_available());
+        c.press(Key::Comma);
+        type_str(&mut c, "4");
+        c.press(Key::Equals);
+        assert_eq!(c.history.last().unwrap().expression, "hypot(3,4)");
+        assert_eq!(c.display(), "5");
+        // After equals, the result becomes the first argument.
+        c.press(Key::MultiFunc("min"));
+        assert_eq!(c.expression(), "min(5,");
+        type_str(&mut c, "9");
+        c.press(Key::Comma);
+        type_str(&mut c, "2=");
+        assert_eq!(c.display(), "2");
+        // After a complete expression it wraps as first argument.
+        c.press(Key::Clear);
+        type_str(&mut c, "48+12");
+        c.press(Key::MultiFunc("gcd"));
+        assert_eq!(c.expression(), "gcd(48+12,");
+        type_str(&mut c, "45=");
+        assert_eq!(c.display(), "15");
+        // Nested: comma belongs to the innermost multi-arg call,
+        // and is inert inside a nested single-argument call.
+        c.press(Key::Clear);
+        c.press(Key::MultiFunc("max"));
+        c.press(Key::Func("sqrt"));
+        type_str(&mut c, "16");
+        assert!(!c.comma_available(), "inside sqrt( the comma is inert");
+        c.press(Key::Comma);
+        assert_eq!(c.expression(), "max(sqrt(16");
+        c.press(Key::RParen);
+        assert!(c.comma_available());
+        c.press(Key::Comma);
+        type_str(&mut c, "3=");
+        assert_eq!(c.display(), "4");
+        // Outside any call the comma key does nothing (typed
+        // commas still group thousands through type_char).
+        c.press(Key::Clear);
+        type_str(&mut c, "1234");
+        assert!(!c.comma_available());
+        c.press(Key::Comma);
+        assert_eq!(c.expression(), "1234");
+        // After an operator the key inserts an open call inline.
+        c.press(Key::Clear);
+        type_str(&mut c, "1+");
+        c.press(Key::MultiFunc("ncr"));
+        type_str(&mut c, "5");
+        c.press(Key::Comma);
+        type_str(&mut c, "2=");
+        assert_eq!(c.display(), "11");
     }
 
     #[test]

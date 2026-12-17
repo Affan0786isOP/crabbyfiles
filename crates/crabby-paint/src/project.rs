@@ -1,9 +1,10 @@
 //! Layered Crabby Paint project format (`.crabbypaint`): the
 //! save/reopen format that preserves what PNG/BMP export flattens
 //! away — layer names, order, visibility, opacity, blend modes,
-//! masks, retained editable text objects and the active layer.
+//! masks, retained editable text objects, adjustment layers
+//! and the active layer.
 //!
-//! Format v2 (all integers little-endian, no compression —
+//! Format v3 (all integers little-endian, no compression —
 //! honest and simple; a 960x640 two-layer project is ~5 MB):
 //! magic, width, height, active layer and layer count as u32s,
 //! next text-object id as u64; per layer a length-prefixed
@@ -12,9 +13,12 @@
 //! objects (id, position/size/bounds as f32 bits, bold,
 //! colour, family + content strings, and the cropped glyph
 //! raster so the project displays identically without the
-//! font installed); then a u64 FNV-1a checksum of all before
-//! it. Format v1 files (no text objects) still decode; v2
-//! files need a build that knows editable text.
+//! font installed); per layer then an adjustment tag byte
+//! (0 = pixel layer, 1..=6 = adjustment kind) plus its two
+//! f32 parameters; then a u64 FNV-1a checksum of all before
+//! it. Format v1 files (no text objects) and v2 files (no
+//! adjustment layers) still decode; v3 files need a build
+//! that knows adjustment layers.
 //!
 //! Decoding is defensive: dimensions, layer count, name length
 //! and total pixels are capped before allocating, every read is
@@ -22,11 +26,12 @@
 //! is an error, never a panic or a half-loaded document.
 
 use crate::canvas::Canvas;
-use crate::document::{BlendMode, Document, Layer, TextObject};
+use crate::document::{Adjustment, BlendMode, Document, Layer, TextObject};
 use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
 
 pub const PROJECT_EXTENSION: &str = "crabbypaint";
-const MAGIC: &[u8] = b"CRABBYPAINT2\n";
+const MAGIC: &[u8] = b"CRABBYPAINT3\n";
+const MAGIC_V2: &[u8] = b"CRABBYPAINT2\n";
 const MAGIC_V1: &[u8] = b"CRABBYPAINT1\n";
 const MAX_DIM: u32 = 16_384;
 const MAX_LAYERS: u32 = 64;
@@ -49,7 +54,48 @@ fn fnv1a(data: &[u8]) -> u64 {
 }
 
 pub fn is_project(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_V1)
+    bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_V2) || bytes.starts_with(MAGIC_V1)
+}
+
+/// Adjustment <-> (tag, param1, param2) for the v3 layer tail.
+/// Unknown tags on decode are an error, never a silent pixel
+/// layer: dropping an effect would change the image quietly.
+fn adjustment_to_tag(adjustment: Option<Adjustment>) -> (u8, f32, f32) {
+    match adjustment {
+        None => (0, 0.0, 0.0),
+        Some(Adjustment::Invert) => (1, 0.0, 0.0),
+        Some(Adjustment::Grayscale) => (2, 0.0, 0.0),
+        Some(Adjustment::Sepia) => (3, 0.0, 0.0),
+        Some(Adjustment::BrightnessContrast {
+            brightness,
+            contrast,
+        }) => (4, brightness, contrast),
+        Some(Adjustment::Saturation { scale }) => (5, scale, 0.0),
+        Some(Adjustment::HueShift { degrees }) => (6, degrees, 0.0),
+    }
+}
+
+fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, String> {
+    let adjustment = match tag {
+        0 => None,
+        1 => Some(Adjustment::Invert),
+        2 => Some(Adjustment::Grayscale),
+        3 => Some(Adjustment::Sepia),
+        4 => Some(Adjustment::BrightnessContrast {
+            brightness: p1,
+            contrast: p2,
+        }),
+        5 => Some(Adjustment::Saturation { scale: p1 }),
+        6 => Some(Adjustment::HueShift { degrees: p1 }),
+        other => {
+            return Err(format!(
+                "project adjustment kind {other} is not understood by this build"
+            ))
+        }
+    };
+    // Sanitized on load: out-of-range / non-finite parameters
+    // in a hand-crafted file clamp instead of poisoning flatten.
+    Ok(adjustment.map(|a| a.sanitized()))
 }
 
 pub fn encode_project(doc: &Document) -> Vec<u8> {
@@ -111,6 +157,10 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
                 out.extend_from_slice(&px.to_le_bytes());
             }
         }
+        let (tag, p1, p2) = adjustment_to_tag(layer.adjustment);
+        out.push(tag);
+        out.extend_from_slice(&p1.to_le_bytes());
+        out.extend_from_slice(&p2.to_le_bytes());
     }
     let sum = fnv1a(&out);
     out.extend_from_slice(&sum.to_le_bytes());
@@ -165,10 +215,11 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
     if fnv1a(body) != stored {
         return Err("project file is corrupt (checksum mismatch)".into());
     }
-    let v2 = bytes.starts_with(MAGIC);
+    let v3 = bytes.starts_with(MAGIC);
+    let v2 = v3 || bytes.starts_with(MAGIC_V2);
     let mut r = Reader {
         data: body,
-        pos: if v2 { MAGIC.len() } else { MAGIC_V1.len() },
+        pos: MAGIC.len(), // all magics are the same length
     };
     let width = r.u32()?;
     let height = r.u32()?;
@@ -289,6 +340,16 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                 });
             }
         }
+        let adjustment = if v3 {
+            let tag = r.u8()?;
+            let (p1, p2) = (r.f32()?, r.f32()?);
+            adjustment_from_tag(tag, p1, p2)?
+        } else {
+            None
+        };
+        if adjustment.is_some() && !text_objects.is_empty() {
+            return Err("project adjustment layer carries text objects".into());
+        }
         layers.push(Layer {
             name,
             canvas,
@@ -297,6 +358,7 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
             blend,
             mask,
             text_objects,
+            adjustment,
         });
     }
     if r.pos != body.len() {
@@ -380,7 +442,7 @@ mod tests {
         let obj = make_text_object(&e, &font, 320, 160).unwrap();
         let id = doc.add_text_object(obj).unwrap();
         let bytes = encode_project(&doc);
-        assert!(bytes.starts_with(b"CRABBYPAINT2\n"));
+        assert!(bytes.starts_with(b"CRABBYPAINT3\n"));
         let back = decode_project(&bytes).unwrap();
         assert_eq!(back.text_object_count(), 1);
         let loaded = back.text_object(1, id).expect("object survives round-trip");
@@ -430,6 +492,86 @@ mod tests {
         let doc = decode_project(&out).unwrap();
         assert_eq!((doc.width, doc.height, doc.layers.len()), (2, 2, 1));
         assert_eq!(doc.text_object_count(), 0);
+        assert!(doc.flatten().pixels.iter().all(|px| *px == 0xffff_ffff));
+    }
+
+    #[test]
+    fn project_round_trips_adjustment_layers() {
+        let mut doc = Document::new(6, 4, 0xffff_0000);
+        doc.add_adjustment_layer(Adjustment::HueShift { degrees: 120.0 });
+        doc.layers[1].opacity = 0.75;
+        doc.layers[1].add_mask(200);
+        doc.add_adjustment_layer(Adjustment::BrightnessContrast {
+            brightness: 0.08,
+            contrast: 1.15,
+        });
+        doc.add_layer();
+        doc.active_canvas_mut().clear(0x0000_0000);
+        let bytes = encode_project(&doc);
+        assert!(bytes.starts_with(b"CRABBYPAINT3\n"));
+        let back = decode_project(&bytes).unwrap();
+        assert_eq!(back.layers.len(), 4);
+        assert_eq!(
+            back.layers[1].adjustment,
+            Some(Adjustment::HueShift { degrees: 120.0 })
+        );
+        assert_eq!(back.layers[1].opacity, 0.75);
+        assert!(back.layers[1].has_mask());
+        assert_eq!(
+            back.layers[2].adjustment,
+            Some(Adjustment::BrightnessContrast {
+                brightness: 0.08,
+                contrast: 1.15,
+            })
+        );
+        assert_eq!(back.layers[3].adjustment, None);
+        assert_eq!(back.flatten().pixels, doc.flatten().pixels);
+        // Every kind survives the tag mapping.
+        for adjustment in [
+            Adjustment::Invert,
+            Adjustment::Grayscale,
+            Adjustment::Sepia,
+            Adjustment::Saturation { scale: 1.25 },
+        ] {
+            let (tag, p1, p2) = adjustment_to_tag(Some(adjustment));
+            assert_eq!(adjustment_from_tag(tag, p1, p2).unwrap(), Some(adjustment));
+        }
+        // Unknown kinds and poisoned parameters are handled
+        // honestly: error for the kind, clamp for the params.
+        assert!(adjustment_from_tag(99, 0.0, 0.0).is_err());
+        assert_eq!(
+            adjustment_from_tag(5, f32::NAN, 0.0).unwrap(),
+            Some(Adjustment::Saturation { scale: 1.0 })
+        );
+    }
+
+    #[test]
+    fn project_v2_files_still_decode_without_adjustments() {
+        // Hand-built v2 file: one 2x2 white layer, zero text
+        // objects, no adjustment tail.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"CRABBYPAINT2\n");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // active
+        out.extend_from_slice(&1u32.to_le_bytes()); // layers
+        out.extend_from_slice(&1u64.to_le_bytes()); // next text id
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(b"Bg");
+        out.push(1); // visible
+        out.extend_from_slice(&1000u16.to_le_bytes()); // opacity
+        out.push(0); // blend Normal
+        out.push(0); // no mask
+        for _ in 0..4 {
+            out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // text objects
+        let sum = fnv1a(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        assert!(is_project(&out));
+        let doc = decode_project(&out).unwrap();
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.layers[0].adjustment, None);
         assert!(doc.flatten().pixels.iter().all(|px| *px == 0xffff_ffff));
     }
 }

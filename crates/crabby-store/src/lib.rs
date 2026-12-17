@@ -29,6 +29,12 @@
 //!   the destination volume before any download, staging, or
 //!   install copy; a known shortfall refuses with exact numbers,
 //!   an unprobeable platform is labeled unchecked, never "enough".
+//! - Update policy ([`channels`] + [`state`]): per-app pin/skip
+//!   and a global hold are persisted in the state file and gate
+//!   which signature-verified offers become installable; held
+//!   offers stay visible with their decision label instead of
+//!   silently disappearing. Staged-rollout bucketing stays
+//!   publisher-side.
 //! - Download progress modeling ([`DownloadProgress`]: percent,
 //!   throughput, ETA), update checking against a local manifest
 //!   file ([`check_updates`], [`load_signed_manifest_file`]), and

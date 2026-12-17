@@ -192,19 +192,12 @@ impl AgentApi {
             );
             return Ok(hits);
         }
-        let mut tag_filters: Vec<String> = Vec::new();
-        let mut terms: Vec<String> = Vec::new();
-        for raw in query.split_whitespace() {
-            if let Some(tag) = raw.strip_prefix('#') {
-                let tag = crate::model::normalize_tag(tag);
-                if !tag.is_empty() {
-                    tag_filters.push(tag);
-                }
-            } else {
-                terms.push(raw.to_lowercase());
-            }
-        }
-        if terms.is_empty() && tag_filters.is_empty() {
+        // Same query language as full-text search, but every
+        // clause is judged on title/tags only: phrases must be
+        // adjacent in the title, and exclusions only exclude on
+        // title/tag evidence, so neither can probe body contents.
+        let parsed = crate::search::parse_query(query);
+        if parsed.is_empty() {
             return Ok(Vec::new());
         }
         let hits: Vec<SearchHit> = self
@@ -212,13 +205,25 @@ impl AgentApi {
             .list(&View::All)
             .into_iter()
             .chain(self.store.list(&View::Archived))
-            .filter(|n| tag_filters.iter().all(|t| n.tags.contains(t)))
+            .filter(|n| parsed.tag_filters.iter().all(|t| n.tags.contains(t)))
+            .filter(|n| !parsed.excluded_tags.iter().any(|t| n.tags.contains(t)))
             .filter(|n| {
                 let title = n.display_title().to_lowercase();
-                terms.iter().all(|t| {
+                let title_tokens = crate::search::tokenize(n.display_title());
+                let term_hit = |t: &String| {
                     title.contains(t.as_str())
                         || n.tags.iter().any(|tag| tag.starts_with(t.as_str()))
-                })
+                };
+                parsed.terms.iter().all(&term_hit)
+                    && !parsed.excluded_terms.iter().any(&term_hit)
+                    && parsed
+                        .phrases
+                        .iter()
+                        .all(|p| crate::search::phrase_occurrences(&title_tokens, p) > 0)
+                    && !parsed
+                        .excluded_phrases
+                        .iter()
+                        .any(|p| crate::search::phrase_occurrences(&title_tokens, p) > 0)
             })
             .take(MAX_RESULTS)
             .map(|n| SearchHit {
@@ -1302,6 +1307,47 @@ mod tests {
             .audit()
             .iter()
             .any(|e| e.action == "search_notes" && e.ok));
+    }
+
+    #[test]
+    fn metadata_search_phrases_and_exclusions_stay_off_bodies() {
+        let mut store = Store::new();
+        store.create_note(
+            "Plain text guide",
+            "secret body phrase",
+            None,
+            1_700_000_000,
+        );
+        store.create_note(
+            "Plain other text",
+            "plain text in body",
+            None,
+            1_700_000_001,
+        );
+        let mut api = AgentApi::new(store, AgentPermissions::default());
+        let now = 1_700_000_100;
+        // Phrase adjacency is judged on the title only: the note
+        // with the phrase solely in its body does not match, and
+        // excluding a body-only phrase excludes nothing.
+        let hits = api.search_notes(r#""plain text""#, now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].summary.title, "Plain text guide");
+        assert_eq!(
+            api.search_notes(r#"plain -"secret body""#, now)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            api.search_notes(r#"plain -"plain text""#, now)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(api.search_notes("plain -guide", now).unwrap().len(), 1);
+        // With the sensitive grant the same phrase searches bodies.
+        api.permissions.can_read_sensitive = true;
+        assert_eq!(api.search_notes(r#""plain text""#, now).unwrap().len(), 2);
     }
 
     #[test]

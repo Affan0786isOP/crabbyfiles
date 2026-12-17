@@ -233,6 +233,32 @@ impl Document {
         &self.scan.page_texts
     }
 
+    /// Positioned text runs for a page (drawing order, Form
+    /// XObject text at page-space positions); empty when the
+    /// page has no extractable text. Feed to
+    /// `crate::extract::layout_lines` for reading order.
+    pub fn page_runs(&self, index: usize) -> &[crate::extract::TextRun] {
+        self.scan
+            .page_runs
+            .get(index)
+            .map(|r| r.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Reading-order text for a page: positioned runs grouped
+    /// into lines (see [`crate::extract`]), falling back to
+    /// the flat drawing-order extraction when no runs were
+    /// recovered. Form XObject text (headers, imported pages)
+    /// is included in both.
+    pub fn page_layout_text(&self, index: usize) -> String {
+        let runs = self.page_runs(index);
+        if runs.is_empty() {
+            self.page_text(index).to_string()
+        } else {
+            crate::extract::layout_text(runs)
+        }
+    }
+
     /// True when outline/text scanning reached the page tree
     /// without a structural error. Rendering works either way;
     /// the UI uses this (with [`Document::scan_error`]) to
@@ -274,7 +300,8 @@ impl Document {
         !self.form.fields.is_empty() || self.form.has_xfa
     }
 
-    /// Plain-text export of the extracted page text, with page
+    /// Plain-text export of the extracted page text in
+    /// reading order ([`Document::page_layout_text`]), with page
     /// markers. Pages with no extractable text are marked as
     /// such instead of silently blank, so the export never
     /// pretends to be complete when it is not.
@@ -285,7 +312,8 @@ impl Document {
         if let Some(author) = &self.author {
             out.push_str(&format!("by {author}\n"));
         }
-        for (i, text) in self.scan.page_texts.iter().enumerate() {
+        for i in 0..self.scan.page_texts.len() {
+            let text = self.page_layout_text(i);
             out.push_str(&format!(
                 "\n----- Page {} of {} -----\n",
                 i + 1,
@@ -704,6 +732,54 @@ mod tests {
             let img = doc.render_page(0, 0.5).unwrap();
             let px = img.pixel(10, 10);
             assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
+        }
+    }
+
+    #[test]
+    fn opens_hybrid_with_corrupt_xref_stm_and_reports_defect() {
+        // Corrupt /XRefStm companion (past EOF / negative /
+        // self-pointer): the document still opens end to end —
+        // table half plus plain-scan/object-stream recovery in
+        // both render and scan layers — but the scan reports
+        // the defect by name and does not claim completeness.
+        // Recovered-but-defective, never fake-complete and
+        // never a bare refusal when every object is present.
+        let pdf = crate::sample::hybrid_sample_pdf();
+        let table_at = {
+            let text = String::from_utf8_lossy(&pdf);
+            text.rfind("startxref")
+                .and_then(|at| {
+                    text[at + 9..]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                })
+                .unwrap()
+        };
+        for value in ["999999".to_string(), "-5".to_string(), table_at.to_string()] {
+            let at = pdf.windows(9).position(|w| w == b"/XRefStm ").unwrap() + 9;
+            let digits = pdf[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let mut bytes = pdf[..at].to_vec();
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.extend_from_slice(&pdf[at + digits..]);
+
+            let doc = Document::open_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("/XRefStm {value}: must recover: {e}"));
+            assert_eq!(doc.page_count(), 2, "/XRefStm {value}");
+            assert_eq!(doc.title, "Hybrid Crabby PDF", "/XRefStm {value}");
+            assert!(
+                doc.page_text(0).contains("quokka"),
+                "/XRefStm {value}: {:?}",
+                doc.page_text(0)
+            );
+            assert!(!doc.scan_complete(), "/XRefStm {value}");
+            let error = doc.scan_error().expect("defect reported");
+            assert!(
+                error.contains("XRefStm"),
+                "/XRefStm {value}: error names the pointer: {error:?}"
+            );
+            let img = doc.render_page(0, 0.5).unwrap();
+            assert_ne!(img.pixel(10, 10) & 0x00ff_ffff, 0x00ff_ffff);
         }
     }
 

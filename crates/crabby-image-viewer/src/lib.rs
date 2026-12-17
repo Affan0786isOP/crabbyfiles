@@ -20,6 +20,8 @@
 //!   and the composed edit->filter->resize->encode export pipeline.
 //! - [`library`]: albums (folder/month/favorites/top-rated/user),
 //!   ratings, tags, favorites, search, curation sidecar.
+//! - [`tiff`]: baseline TIFF decoding (strips/tiles, LZW/PackBits,
+//!   palette/gray/RGB/CMYK, first page of multi-page files).
 //!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
 //! grid gallery, albums surface, editor panel, EXIF panel,
@@ -33,6 +35,7 @@ pub mod filters;
 pub mod gallery;
 pub mod jpeg_encode;
 pub mod library;
+pub mod tiff;
 pub mod view;
 
 pub use agent::{
@@ -57,9 +60,21 @@ pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+pub use tiff::{decode_tiff, is_tiff, tiff_info, TiffInfo};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
 use render::Image;
+
+/// Decode a still image in any format the viewer supports: TIFF via
+/// the own [`tiff`] decoder, everything else via the render crate's
+/// sniffing decoder (PNG/JPEG/GIF/WebP/BMP/PPM/PGM/SVG).
+pub fn decode_still(data: &[u8]) -> Result<Image, String> {
+    if tiff::is_tiff(data) {
+        tiff::decode_tiff(data)
+    } else {
+        render::decode_image(data).map_err(|e| e.to_string())
+    }
+}
 
 /// Deterministic synthetic "photo" for `--demo` and screenshot QA:
 /// gradient sky, sun, layered hills and a crab-orange accent, varied

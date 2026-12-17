@@ -7,6 +7,119 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
+- **Archive**: split-volume RAR compressed/encrypted depth,
+  reconciled with main's RAR encryption. Compressed entries
+  spanning volumes are proven at every packed-stream cut
+  point in both generations (RAR5 and RAR4 version-29:
+  fragments reassemble, then decode, including empty/1-byte
+  outer fragments and three-volume extract). Decryptable
+  encrypted entries (RAR5 AES-256 / RAR4 AES-128, stored or
+  non-solid compressed, split or not) keep decrypting with a
+  password and now ask for it by generation; entries a
+  password cannot help with (solid, malformed/unknown-version
+  encryption record, implausible KDF count, unknown unpacked
+  size, pre-AES, saltless) refuse by exact combination —
+  RAR5/RAR4, split/unsplit, stored/compressed — via
+  `RarEntry::unsupported_reason`, so listing detail, read,
+  integrity and extract agree, and a lone such fragment names
+  the feature rather than a missing volume (a lone decryptable
+  fragment names the split). Header-encrypted volumes without
+  a password name their generation and, when a volume set was
+  supplied or sequenced from disk, the split-volume set —
+  still password-required, since with the password they
+  decrypt. Fragment continuity also compares reserved
+  compression flags and the unknown-size flag (encryption
+  record/salt comparison already landed on main); mismatched
+  continuations refuse to merge. A malformed RAR5 encryption
+  record still lists as encrypted (main's listing resilience)
+  and now refuses precisely on read. Fixtures are synthetic
+  spec-shaped headers with placeholder ciphertext; no
+  WinRAR-produced archive is claimed. Honest limits: solid,
+  PPMd/VM-filter, pre-AES and RAR 7.0 entries remain
+  list-only; no RAR writing. No UI layout/rendering change,
+  no new dependencies.
+
+### Integrated (chief round 12, 2026-12-17)
+- **Chief integration**: round-11 staging (ten depth
+  branches + worker PRs #64/#66 union-merged, #65
+  superseded, #67 RAR refusals) plus eight finished
+  round-12 depth branches merged onto main fe20fa1
+  (Archive round 12 still running, excluded/pending).
+  Explorer FTP FEAT + MLSD machine-readable listings
+  (RFC 2389/3659, OPTS MLST, LIST fallback, real dates
+  in the network listing); Browser Media Queries 4
+  conditions (viewport/absolute units, calc, exact
+  ranges, or/not, resolution); Mail pushes pending
+  local flag edits and permanent deletions on sync
+  (coalesced UID STORE deltas, UID EXPUNGE only with
+  UIDPLUS, UIDVALIDITY guard); Calendar RRULE
+  BYYEARDAY yearly recurrence (RFC 5545 intersection
+  with BYMONTH/BYMONTHDAY/BYDAY/BYSETPOS, ICS +
+  persist round-trip); Notes phrase and exclusion
+  search (quoted phrases, -term/-phrase/-#tag, agent
+  metadata search same language without body access);
+  PDF layout extraction enters Form XObjects at page
+  position (CTM tracking, form /Matrix, reading-order
+  text export); Backup records and restores directory
+  mode + mtime (plan-first dir-meta actions, legacy
+  manifests byte-identical, main's flaky-Windows-test
+  fix preserved in the merge); Office Sheets
+  copy/paste and fill down/right with reference
+  translation. Gallery 1354 to 1366 PNGs (Explorer
+  FTP-MLSD, Browser media-queries, Notes phrase-search
+  and Office copy/fill trios; Backup trios recaptured
+  in place), index recounted refs == disk. No new
+  dependencies, no telemetry, no real-Windows/Mac/
+  real-server claim (mock FTP/IMAP only).
+
+### Integrated (chief round 11 + worker PRs #64-#67, 2026-12-17)
+- **Chief integration**: ten round-11 depth branches plus
+  worker PRs #64 Store a11y, #66 Media SILK LSF
+  interpolation and #67 Archive RAR refusals union-merged;
+  #65 Calculator a11y superseded by the landed chief-side
+  Calculator a11y (same adoption, plus round-11 strip).
+  Calculator multi-argument keypad strip with gated comma
+  key; Clipboard last-good backup store with automatic
+  recovery; Clock focus phase survives restart (store
+  v4); Text Editor LSP find-all-references (Shift+F12)
+  panel; Media SILK LSF interpolation state (RFC 6716
+  4.2.7.5.5, stateless `silk_lsf_halves` from PR #66 on
+  top); Paint non-destructive adjustment layers (project
+  v3); Store persisted pin/skip/hold update policy wired
+  end to end, registered in the PR #64 a11y registry
+  with Library verify/reclaim; Task Manager Startup tab
+  (XDG autostart scan + enable/disable overrides);
+  Terminal Alt+drag block selection; Image Viewer
+  baseline TIFF decoding (LZW/PackBits, strips/tiles,
+  palette/CMYK). Archive: `RarEntry::unsupported_reason`
+  names header-detectable refusals up front (solid,
+  unknown/reserved method/version/flags, archive-level
+  solid marking) consistently across list/read/integrity/
+  extract with no partial output; PPMd/VM refuse by name
+  in-stream. Gallery 1324 to 1354 PNGs (round-11 trios,
+  Store a11y-focus trio, Paint adjustment trio rendered
+  chief-side), index recounted refs == disk. No new
+  dependencies, no telemetry, no real-Windows/Mac/
+  screen-reader claim.
+### Fixed (PDF hybrid corrupt-pointer honesty, worker)
+- **PDF**: corrupt hybrid `/XRefStm` pointers (negative,
+  non-integer, name, indirect reference, fractional,
+  self-pointer/cycle, pointer at a classic table or plain
+  object, past EOF, corrupt companion stream) are now
+  reported by name in the scan/decrypt xref parsers and
+  ignored safely in render, instead of being silently
+  treated as absent or merged with stream-wins precedence
+  over the current revision. Render open also recovers a
+  partial xref that cannot reach the catalog (corrupt
+  hybrid companion) via plain-object scan + object-stream
+  expansion filling only unclaimed numbers, matching the
+  scan layer; the document opens recovered-but-defective
+  with the scan error naming `/XRefStm`. Synthetic-fixture
+  tested (`hybrid_corrupt_*`); an Acrobat-produced corpus
+  and a true hybrid producer file remain owed (no such
+  producer on the VM, provenance not faked). No UI change.
+
 ### Integrated (chief round 10 + worker PR #63, 2026-12-17)
 - **Chief integration**: ten round-10 depth branches plus
   worker PR #63 Terminal find-no-matches/shell-exited/
@@ -757,6 +870,63 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (SILK excitation decoding stage, 2026-12-17)
+- **Media**: `silk` now decodes the first SILK frame's
+  excitation (RFC 6716 §4.2.7.8) after the LCG seed:
+  rate level (Table 45), per-shell-block pulse counts
+  with the value-17 extra-LSB escape through special
+  rate levels 9/10 (Table 46), recursive shell pulse-
+  location splits for 16/8/4/2-sample partitions
+  (Tables 47-50), excitation LSBs (Table 51), sign
+  decoding by signal/offset type and pre-LSB pulse
+  count (Table 52), and the §4.2.7.8.6 reconstruction
+  (Table 53 quantization offset + LCG dither) yielding
+  `SilkExcitation` with raw and Q23 excitation vectors.
+  10 ms MB frames parse and discard the final 8 coded
+  samples of the last shell block as the RFC specifies.
+  Tables 44-53 transcribed from the RFC text, the same
+  normative-spec provenance as the earlier SILK/CELT
+  tables; no reference-implementation tables copied.
+  Verified on the libopus fixtures: for mono packets
+  with no LBRR frame the range decoder ends within
+  finalization remainder of the frame end, blocks
+  without LSBs sum to exactly their coded pulse count,
+  and voiced frames carry real pulse energy. That
+  end-of-frame sync check also exposed and fixed
+  pre-existing transcription errors in the LSF
+  stage-2 codebook-selection tables (15 NB/MB and
+  7 WB rows, RFC Tables 17-18) and prediction-weight
+  selection tables (12 NB/MB and 6 WB rows, Tables
+  21-22), rechecked against the RFC text. Honest
+  limits: first frame only (later regular/side frames
+  use state-dependent delta coding not yet tracked),
+  excitation only — LSF reconstruction/stabilization
+  (Tables 23-25) landed separately on main and is
+  unioned with this stage, but LPC/LTP synthesis,
+  stereo unmixing, and resampling are still missing,
+  so no PCM claim and Opus stays indexed-only. No UI change, no screenshots, no
+  new dependencies.
+
+### Added (SILK LSF interpolation stage, 2026-12-17)
+- **Media**: `silk::interpolate_lsf_q15` /
+  `silk::silk_lsf_halves` implement normalized-LSF
+  interpolation (RFC 6716 §4.2.7.5.5) on top of the
+  stage-1+2 LP-layer parsing: exact Q15 integer blending
+  `n1 = n0 + ((w_Q2 * (n2 - n0)) >> 2)` for the first half
+  of a 20 ms frame, current-frame LSFs for the second
+  half, factor ignored after reset / with no previous
+  frame, and no interpolation for 10 ms frames. Inputs
+  are validated (order 10/16, strictly increasing Q15 in
+  (0, 1), matching orders, factor 0..=4); the blend stays
+  componentwise between its inputs and preserves strict
+  ordering and minimum gap spacing. Honest limit:
+  interpolation needs the previous frame's LSFs, so
+  cross-frame state stays with the caller; it is proven
+  on synthetic decoded-shape vectors and, unioned with
+  main's LSF reconstruction/stabilization (Tables
+  23-25), on reconstructed fixture LSFs. No LPC
+  conversion or PCM claim, and Opus stays indexed-only.
+  No UI change, no screenshots, no new dependencies.
 
 ### Added (SILK/Hybrid Opus stage-1+2 parsing, 2026-12-17)
 - **Media**: new `silk` module parses the Opus LP layer

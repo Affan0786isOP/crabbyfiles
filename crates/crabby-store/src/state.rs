@@ -1,5 +1,6 @@
 //! Persisted Store state: installed versions, per-app version
-//! history (rollback targets), update channel, and the
+//! history (rollback targets), update channel, the user's
+//! update policy (per-app pin/skip, global hold), and the
 //! anti-rollback clock (newest manifest epoch ever accepted).
 //!
 //! Honesty rules:
@@ -17,7 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::channels::{Channel, VersionHistory};
+use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::Version;
 
 pub const STATE_FILE: &str = "store-state.txt";
@@ -32,6 +33,16 @@ pub struct StoreState {
     pub last_seen_manifest_epoch: Option<i64>,
     pub installed: BTreeMap<String, Version>,
     pub history: BTreeMap<String, VersionHistory>,
+    /// Per-app pin: offers beyond this version are held
+    /// (see [`crate::channels::evaluate_offer`]). Persisted so a
+    /// pin survives restart; previously the policy existed only
+    /// as a pure model the GUI evaluated with defaults.
+    pub pinned: BTreeMap<String, Version>,
+    /// Per-app skipped version: exactly that offer is held, a
+    /// later version is offered normally.
+    pub skipped: BTreeMap<String, Version>,
+    /// Hold all update offers until this Unix time.
+    pub hold_until_unix: Option<i64>,
 }
 
 impl Default for StoreState {
@@ -41,8 +52,20 @@ impl Default for StoreState {
             last_seen_manifest_epoch: None,
             installed: BTreeMap::new(),
             history: BTreeMap::new(),
+            pinned: BTreeMap::new(),
+            skipped: BTreeMap::new(),
+            hold_until_unix: None,
         }
     }
+}
+
+/// `id|version` with the same app-id rule as `installed:`.
+fn parse_id_version(v: &str) -> Option<(String, Version)> {
+    let (id, version) = v.split_once('|')?;
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((id.to_string(), Version::parse(version)?))
 }
 
 impl StoreState {
@@ -58,6 +81,15 @@ impl StoreState {
             for line in history.encode().lines() {
                 s.push_str(&format!("history: {id}|{line}\n"));
             }
+        }
+        for (id, version) in &self.pinned {
+            s.push_str(&format!("pinned: {id}|{}\n", version.raw));
+        }
+        for (id, version) in &self.skipped {
+            s.push_str(&format!("skipped: {id}|{}\n", version.raw));
+        }
+        if let Some(until) = self.hold_until_unix {
+            s.push_str(&format!("hold-until-unix: {until}\n"));
         }
         s
     }
@@ -113,6 +145,23 @@ impl StoreState {
                     .or_default()
                     .entries
                     .extend(parsed.entries);
+            } else if let Some(v) = line.strip_prefix("pinned: ") {
+                let (id, version) =
+                    parse_id_version(v).ok_or_else(|| bad("pinned needs id|version"))?;
+                if state.pinned.insert(id, version).is_some() {
+                    return Err(bad("duplicate pinned app"));
+                }
+            } else if let Some(v) = line.strip_prefix("skipped: ") {
+                let (id, version) =
+                    parse_id_version(v).ok_or_else(|| bad("skipped needs id|version"))?;
+                if state.skipped.insert(id, version).is_some() {
+                    return Err(bad("duplicate skipped app"));
+                }
+            } else if let Some(v) = line.strip_prefix("hold-until-unix: ") {
+                if state.hold_until_unix.is_some() {
+                    return Err(bad("duplicate hold-until-unix"));
+                }
+                state.hold_until_unix = Some(v.parse().map_err(|_| bad("bad hold epoch"))?);
             } else {
                 return Err(bad("unknown record"));
             }
@@ -147,6 +196,17 @@ impl StoreState {
             now_unix,
             false,
         );
+        // A skip at or below what is now installed can never
+        // match a future offer again; drop it instead of
+        // accumulating dead policy. A pin is kept: it still
+        // bounds the next offer.
+        if self
+            .skipped
+            .get(app_id)
+            .is_some_and(|skipped| *skipped <= version)
+        {
+            self.skipped.remove(app_id);
+        }
         self.installed.insert(app_id.to_string(), version);
     }
 
@@ -176,7 +236,69 @@ impl StoreState {
     }
 
     pub fn record_uninstall(&mut self, app_id: &str) -> Option<Version> {
+        // Policy for an app that is gone would silently bind a
+        // later reinstall; clear it with the install.
+        self.pinned.remove(app_id);
+        self.skipped.remove(app_id);
         self.installed.remove(app_id)
+    }
+
+    /// The persisted policy as the evaluator consumes it.
+    /// Rollout percentage/device bucketing stay publisher-side
+    /// (manifest-driven), so they keep their defaults here.
+    pub fn update_policy(&self) -> UpdatePolicy {
+        UpdatePolicy {
+            channel: self.channel.clone(),
+            pinned: self.pinned.clone(),
+            skipped: self.skipped.clone(),
+            hold_until_unix: self.hold_until_unix,
+            ..UpdatePolicy::default()
+        }
+    }
+
+    pub fn set_pin(&mut self, app_id: &str, version: Version) {
+        self.pinned.insert(app_id.to_string(), version);
+    }
+
+    pub fn clear_pin(&mut self, app_id: &str) -> Option<Version> {
+        self.pinned.remove(app_id)
+    }
+
+    pub fn skip_version(&mut self, app_id: &str, version: Version) {
+        self.skipped.insert(app_id.to_string(), version);
+    }
+
+    pub fn clear_skip(&mut self, app_id: &str) -> Option<Version> {
+        self.skipped.remove(app_id)
+    }
+
+    /// Hold all offers for `days` from `now_unix` (clamped to
+    /// 1..=90 days so a stray click cannot hold updates for
+    /// years). Returns the hold expiry.
+    pub fn hold_updates(&mut self, now_unix: i64, days: i64) -> i64 {
+        let until = now_unix.saturating_add(days.clamp(1, 90) * 86_400);
+        self.hold_until_unix = Some(until);
+        until
+    }
+
+    pub fn clear_hold(&mut self) -> Option<i64> {
+        self.hold_until_unix.take()
+    }
+
+    /// True while a hold is in force at `now_unix`. An expired
+    /// hold is inert for evaluation; callers may clear it.
+    pub fn hold_active(&self, now_unix: i64) -> bool {
+        self.hold_until_unix.is_some_and(|until| now_unix < until)
+    }
+
+    /// Clear every pin/skip/hold. Returns how many entries went.
+    pub fn clear_update_policy(&mut self) -> usize {
+        let n =
+            self.pinned.len() + self.skipped.len() + usize::from(self.hold_until_unix.is_some());
+        self.pinned.clear();
+        self.skipped.clear();
+        self.hold_until_unix = None;
+        n
     }
 
     /// Advance the anti-rollback clock; never moves backwards.
@@ -308,6 +430,57 @@ mod tests {
         assert_eq!(state.rollback_target("com.crabbyfiles.files"), None);
         // Round-trips through the strict text format.
         assert_eq!(StoreState::decode(&state.encode()).unwrap(), state);
+    }
+
+    #[test]
+    fn update_policy_persists_and_old_files_still_load() {
+        // Pre-policy state files (no pinned/skipped/hold lines)
+        // load with empty policy, never an error.
+        let old =
+            StoreState::decode("crabby-store-state v1\nchannel: stable\ninstalled: a|1.0.0\n")
+                .unwrap();
+        assert!(old.pinned.is_empty() && old.skipped.is_empty());
+        assert_eq!(old.hold_until_unix, None);
+
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.set_pin("com.crabbyfiles.files", v("0.1.3"));
+        state.skip_version("com.crabbyfiles.files", v("0.1.4"));
+        let until = state.hold_updates(1_000, 7);
+        assert_eq!(until, 1_000 + 7 * 86_400);
+        assert!(state.hold_active(1_000));
+        assert!(!state.hold_active(until));
+        // Hold length is clamped, never years from one click.
+        assert_eq!(state.hold_updates(0, 10_000), 90 * 86_400);
+        state.hold_until_unix = Some(until);
+        let decoded = StoreState::decode(&state.encode()).unwrap();
+        assert_eq!(decoded, state);
+        let policy = decoded.update_policy();
+        assert_eq!(policy.pinned["com.crabbyfiles.files"], v("0.1.3"));
+        assert_eq!(policy.skipped["com.crabbyfiles.files"], v("0.1.4"));
+        assert_eq!(policy.hold_until_unix, Some(until));
+
+        // Strict: duplicates and malformed policy lines fail closed.
+        for bad in [
+            "crabby-store-state v1\nchannel: stable\npinned: a|1.0.0\npinned: a|2.0.0\n",
+            "crabby-store-state v1\nchannel: stable\nskipped: a|nope\n",
+            "crabby-store-state v1\nchannel: stable\nhold-until-unix: 5\nhold-until-unix: 6\n",
+            "crabby-store-state v1\nchannel: stable\nhold-until-unix: soon\n",
+            "crabby-store-state v1\nchannel: stable\npinned: bad id|1.0.0\n",
+        ] {
+            assert!(StoreState::decode(bad).is_err(), "{bad}");
+        }
+
+        // Installing past a skip drops the dead skip, keeps the pin;
+        // uninstall clears both so a reinstall starts unbound.
+        state.record_install("com.crabbyfiles.files", v("0.1.5"), 200);
+        assert!(state.skipped.is_empty());
+        assert_eq!(state.pinned["com.crabbyfiles.files"], v("0.1.3"));
+        state.skip_version("com.crabbyfiles.files", v("0.1.6"));
+        state.record_uninstall("com.crabbyfiles.files");
+        assert!(state.pinned.is_empty() && state.skipped.is_empty());
+        assert_eq!(state.clear_update_policy(), 1); // the hold
+        assert_eq!(state.clear_update_policy(), 0);
     }
 
     #[test]

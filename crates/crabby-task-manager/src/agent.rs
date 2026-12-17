@@ -38,6 +38,12 @@
 //!   kill-all verb.
 //! - Audit details carry pid, process name and signal. Command
 //!   lines are never written to the audit.
+//! - `list_startup_apps` is read-only under `can_read`; an
+//!   entry's `Exec=` line is a command line, so it is withheld
+//!   behind `can_read_cmdline` and audited when included, same
+//!   as process cmdlines. There is no agent verb to enable or
+//!   disable a startup app: that writes a login-persistence
+//!   file, which stays a human action in the Startup tab.
 //!
 //! The facade holds a snapshot; `refresh` re-samples. A
 //! `live` facade also re-samples immediately before a kill so
@@ -52,6 +58,7 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::startup::{scan_startup, StartupScan};
 use crate::{
     filter_rows, kill_guard, sample_system, sort_rows, KillSignal, ProcRow, SortKey,
     SystemSnapshot, Tracker,
@@ -146,6 +153,26 @@ pub struct ProcessSummary {
     pub cmdline: String,
 }
 
+/// One startup app. `exec` is empty unless the caller holds
+/// `can_read_cmdline` (an `Exec=` line is a command line).
+/// `supported` is false when the platform has no startup
+/// backend yet; the list is then empty and `note` says why,
+/// rather than looking like nothing starts at login.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartupSummary {
+    pub id: String,
+    pub name: String,
+    pub comment: String,
+    pub exec: String,
+    pub source: &'static str,
+    pub status: &'static str,
+    pub enabled: bool,
+    pub overrides_system: bool,
+    pub restriction: Option<String>,
+    pub supported: bool,
+    pub note: Option<String>,
+}
+
 type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 
 /// Priority backend: returns `(previous_nice, message)`.
@@ -174,6 +201,8 @@ pub struct AgentApi {
     resample_before_kill: bool,
     killer: Killer,
     renicer: Renicer,
+    /// Injected startup scan (tests/hosts); `None` scans live.
+    startup_scan: Option<StartupScan>,
     audit: Vec<AuditEntry>,
 }
 
@@ -195,6 +224,7 @@ impl AgentApi {
                 let previous = crate::process_nice(pid);
                 crate::set_priority(pid, nice).map(|msg| (previous, msg))
             }),
+            startup_scan: None,
             audit: Vec::new(),
         }
     }
@@ -220,6 +250,14 @@ impl AgentApi {
     /// before it is called.
     pub fn with_renicer(mut self, renicer: Renicer) -> Self {
         self.renicer = renicer;
+        self
+    }
+
+    /// Inject the startup scan `list_startup_apps` reports
+    /// (tests, hosts with their own autostart source). Without
+    /// it, each call scans the live autostart directories.
+    pub fn with_startup_scan(mut self, scan: StartupScan) -> Self {
+        self.startup_scan = Some(scan);
         self
     }
 
@@ -372,6 +410,71 @@ impl AgentApi {
             .ok_or_else(|| format!("no process with pid {pid} in the latest snapshot"))
     }
 
+    /// List startup apps (Linux XDG autostart; other platforms
+    /// report one `supported: false` row explaining why).
+    /// Read-only under `can_read`; `Exec=` lines need
+    /// `can_read_cmdline` and are audited when included. There
+    /// is deliberately no enable/disable verb here.
+    pub fn list_startup_apps(&mut self, now: i64) -> Result<Vec<StartupSummary>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "list_startup_apps",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read process state".into());
+        }
+        let scan = self.startup_scan.clone().unwrap_or_else(scan_startup);
+        if !scan.supported {
+            return Ok(vec![StartupSummary {
+                id: String::new(),
+                name: String::new(),
+                comment: String::new(),
+                exec: String::new(),
+                source: "",
+                status: "",
+                enabled: false,
+                overrides_system: false,
+                restriction: None,
+                supported: false,
+                note: scan.note.clone(),
+            }]);
+        }
+        if self.permissions.can_read_cmdline {
+            self.log(
+                now,
+                "list_startup_apps",
+                format!("listed {} startup apps with Exec lines", scan.entries.len()),
+                true,
+                "read-only",
+            );
+        }
+        Ok(scan
+            .entries
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|e| StartupSummary {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                comment: e.comment.clone(),
+                exec: if self.permissions.can_read_cmdline {
+                    e.exec.clone()
+                } else {
+                    String::new()
+                },
+                source: e.source.label(),
+                status: e.status.label(),
+                enabled: e.status.is_enabled(),
+                overrides_system: e.overrides_system,
+                restriction: e.restriction_label(),
+                supported: true,
+                note: None,
+            })
+            .collect())
+    }
+
     /// Read one process's full command line. Sensitive: needs
     /// `can_read_cmdline`, audited either way, and the audit
     /// detail never contains the command line.
@@ -465,7 +568,14 @@ impl AgentApi {
                 "One process's metadata by pid",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
+            ),
+            info(
+                "list_startup_apps",
+                "List startup apps (Exec lines need the cmdline grant; no enable/disable verb)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "read_cmdline",
@@ -1008,6 +1118,7 @@ mod tests {
         let actions = api.actions();
         let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
         assert!(find("list_processes").allowed);
+        assert!(find("list_startup_apps").allowed);
         assert!(!find("read_cmdline").allowed);
         assert!(!find("kill_process").allowed && find("kill_process").requires_confirmation);
         assert!(!find("kill_by_name").allowed);
@@ -1104,5 +1215,69 @@ mod tests {
         };
         assert!(find(&api).allowed && find(&api).requires_confirmation);
         assert!(!find(&ro).allowed);
+    }
+
+    #[test]
+    fn startup_apps_withhold_exec_without_cmdline_grant() {
+        use crate::startup::{StartupEntry, StartupSource, StartupStatus};
+        let scan = StartupScan {
+            entries: vec![StartupEntry {
+                id: "sync.desktop".into(),
+                name: "Sync Thing".into(),
+                comment: "Keeps files in sync".into(),
+                exec: "sync-thing --token secret-token-xyz".into(),
+                icon: "sync-thing".into(),
+                path: "/etc/xdg/autostart/sync.desktop".into(),
+                source: StartupSource::System,
+                status: StartupStatus::Enabled,
+                overrides_system: false,
+                only_show_in: Vec::new(),
+                not_show_in: Vec::new(),
+            }],
+            user_dir: "/home/u/.config/autostart".into(),
+            system_dirs: vec!["/etc/xdg/autostart".into()],
+            supported: true,
+            note: None,
+        };
+        let now = 1_700_000_200;
+        let mut api =
+            AgentApi::new(snapshot(), AgentPermissions::default()).with_startup_scan(scan.clone());
+        let listed = api.list_startup_apps(now).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].enabled && listed[0].supported);
+        assert_eq!(listed[0].exec, "", "Exec is a command line: withheld");
+        assert!(api.audit().is_empty(), "no cmdline read, no audit entry");
+        // With the cmdline grant the Exec line is included + audited,
+        // and the audit detail never carries the line itself.
+        let perms = AgentPermissions {
+            can_read_cmdline: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms).with_startup_scan(scan);
+        let listed = api.list_startup_apps(now).unwrap();
+        assert!(listed[0].exec.contains("sync-thing"));
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].detail.contains("secret-token-xyz"));
+        // Unsupported platform: one explaining row, not a fake empty list.
+        let unsupported = StartupScan {
+            supported: false,
+            note: Some("no backend".into()),
+            ..Default::default()
+        };
+        let mut api =
+            AgentApi::new(snapshot(), AgentPermissions::default()).with_startup_scan(unsupported);
+        let listed = api.list_startup_apps(now).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].supported);
+        assert_eq!(listed[0].note.as_deref(), Some("no backend"));
+        // No read grant: refused and audited.
+        let perms = AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms);
+        assert!(api.list_startup_apps(now).is_err());
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
     }
 }

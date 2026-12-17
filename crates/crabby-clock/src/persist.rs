@@ -1,10 +1,12 @@
 //! Persistence: a strict line-oriented store format with atomic
 //! save (write temp, then rename), following the suite pattern.
-//! The v3 store holds alarms (incl. snooze), timers, focus
-//! state, the stopwatch, pinned world cities and display
-//! preferences, so Clock state survives a restart; v2 stores
-//! and legacy v1 alarm files still load (missing records come
-//! back as defaults).
+//! The v4 store holds alarms (incl. snooze), timers, focus
+//! state (including a running/paused phase's remaining time),
+//! the stopwatch, pinned world cities and display preferences,
+//! so Clock state survives a restart; v3/v2 stores and legacy
+//! v1 alarm files still load (missing records come back as
+//! defaults, and a pre-v4 focus phase restores Idle as it did
+//! when written).
 //!
 //! Format (v1):
 //! ```text
@@ -133,6 +135,7 @@ use crate::model::{CountdownTimer, FocusPhase, FocusSession, Lap, Stopwatch, Tim
 
 pub const STORE_HEADER: &str = "crabby-clock-store 2";
 pub const STORE_HEADER_V3: &str = "crabby-clock-store 3";
+pub const STORE_HEADER_V4: &str = "crabby-clock-store 4";
 
 /// Display preferences that survive a restart.
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +171,11 @@ pub struct Store {
     /// Pinned world-clock cities, by name, in pin order.
     pub pinned_cities: Vec<String>,
     pub stopwatch: Option<Stopwatch>,
+    /// Focus phase whose end passed while the app was closed,
+    /// completed exactly once on load (the next phase is armed
+    /// Idle in `focus`). `None` on a fresh/legacy store. Not
+    /// serialised: it is a load-time report for the UI banner.
+    pub focus_finished_while_closed: Option<FocusPhase>,
 }
 
 fn clean_label(label: &str) -> String {
@@ -198,12 +206,13 @@ fn state_from_key(s: &str) -> Option<TimerState> {
     }
 }
 
-/// Serialise the full store (v3). Running timers and a running
-/// stopwatch record absolute wall-clock instants (Unix ms) so
-/// elapsed/remaining time survives a restart; `now_ms` also
-/// snapshots paused remaining time and the last-seen stamp.
+/// Serialise the full store (v4). Running timers, a running
+/// focus phase and a running stopwatch record absolute
+/// wall-clock instants (Unix ms) so elapsed/remaining time
+/// survives a restart; `now_ms` also snapshots paused
+/// remaining time and the last-seen stamp.
 pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
-    let mut out = String::from(STORE_HEADER_V3);
+    let mut out = String::from(STORE_HEADER_V4);
     out.push('\n');
     out.push_str(&format!("seen {}\n", now_ms / 1000));
     let prefs = &store.prefs;
@@ -245,7 +254,7 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
     }
     if let Some(f) = &store.focus {
         out.push_str(&format!(
-            "focus {} {} {} {} {} {} {} {} {}\n",
+            "focus {} {} {} {} {} {} {} {} {} {} {}\n",
             f.focus_minutes,
             f.short_break_minutes,
             f.long_break_minutes,
@@ -254,7 +263,9 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             f.completed_in_set,
             f.completed_total,
             f.focused_ms_total,
-            state_key(f.state)
+            state_key(f.state),
+            f.remaining_ms(now_ms),
+            f.ends_at_ms().unwrap_or(-1)
         ));
     }
     if let Some(sw) = &store.stopwatch {
@@ -289,10 +300,11 @@ pub fn serialize_store(
     )
 }
 
-/// Parse a v3/v2 store, or a legacy v1 alarms file (the rest
+/// Parse a v4/v3/v2 store, or a legacy v1 alarms file (the rest
 /// comes back as defaults). `now_ms` decides whether a running
-/// timer already expired while the app was closed. Unknown or
-/// malformed records are errors naming the line, never guesses.
+/// timer or focus phase already expired while the app was
+/// closed. Unknown or malformed records are errors naming the
+/// line, never guesses.
 pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
     let mut lines = text.lines();
     let header = lines.next().map(str::trim).unwrap_or("");
@@ -302,7 +314,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             ..Store::default()
         });
     }
-    if header != STORE_HEADER && header != STORE_HEADER_V3 {
+    if header != STORE_HEADER && header != STORE_HEADER_V3 && header != STORE_HEADER_V4 {
         return Err("not a crabby-clock store file (bad header)".into());
     }
     let mut store = Store::default();
@@ -421,26 +433,49 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             });
         } else if let Some(rest) = line.strip_prefix("focus ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() != 9 {
+            // v4 appends remaining-ms and ends-at-ms; the 9-field
+            // v2/v3 record carries no run state and restores Idle,
+            // exactly as those versions behaved when written.
+            if parts.len() != 9 && parts.len() != 11 {
                 return Err(parse("focus record"));
             }
             let num = |i: usize, what: &str| -> Result<i64, String> {
                 parts[i].parse().map_err(|_| parse(what))
             };
+            let cycles = num(3, "cycles")?;
+            let completed_in_set = num(5, "completed in set")?;
+            let completed_total = num(6, "completed total")?;
+            let focused_ms_total = num(7, "focused total")?;
+            if !(1..=12).contains(&cycles)
+                || completed_in_set < 0
+                || completed_in_set >= cycles
+                || completed_total < 0
+                || focused_ms_total < 0
+            {
+                return Err(parse("focus totals"));
+            }
+            let state = state_from_key(parts[8]).ok_or_else(|| parse("focus state"))?;
             let mut f = FocusSession::new(
                 num(0, "focus minutes")?,
                 num(1, "short break")?,
                 num(2, "long break")?,
-                num(3, "cycles")? as u32,
+                cycles as u32,
             );
             f.phase = FocusPhase::from_key(parts[4]).ok_or_else(|| parse("focus phase"))?;
-            f.completed_in_set = num(5, "completed in set")? as u32;
-            f.completed_total = num(6, "completed total")? as u32;
-            f.focused_ms_total = num(7, "focused total")?;
-            // A focus phase never resumes running after a restart:
-            // it restores paused-at-full-phase (Idle) so elapsed
-            // focus time is never fabricated.
-            f.state = TimerState::Idle;
+            f.completed_in_set = completed_in_set as u32;
+            f.completed_total = completed_total as u32;
+            f.focused_ms_total = focused_ms_total;
+            if parts.len() == 11 {
+                let remaining = num(9, "focus remaining")?;
+                let ends = num(10, "focus end")?;
+                if remaining < 0 || ends < -1 {
+                    return Err(parse("focus remaining/end"));
+                }
+                store.focus_finished_while_closed =
+                    f.restore_state(state, remaining, (ends >= 0).then_some(ends), now_ms);
+            } else {
+                f.restore_state(TimerState::Idle, 0, None, now_ms);
+            }
             store.focus = Some(f);
         } else {
             return Err(parse("record"));
@@ -587,7 +622,7 @@ mod store_tests {
             ..Store::default()
         };
         let text = serialize_store_full(&store, 2_010_000);
-        assert!(text.starts_with(STORE_HEADER_V3));
+        assert!(text.starts_with(STORE_HEADER_V4));
         let back = deserialize_store(&text, 2_010_000).unwrap();
         // Snooze survives (it was silently dropped before v3).
         assert_eq!(back.alarms, vec![alarm]);
@@ -623,5 +658,73 @@ mod store_tests {
         )
         .unwrap();
         assert_eq!(back.pinned_cities, vec!["Tokyo", "London"]);
+    }
+
+    #[test]
+    fn store_v4_focus_running_paused_and_finished_while_closed() {
+        // Running focus: the absolute end survives, so reopening
+        // 10 minutes later shows 15 of 25 minutes left.
+        let mut focus = FocusSession::new(25, 5, 15, 4);
+        focus.completed_total = 2;
+        focus.focused_ms_total = 50 * 60_000;
+        focus.start(1_000_000);
+        let store = Store {
+            focus: Some(focus),
+            ..Store::default()
+        };
+        let text = serialize_store_full(&store, 1_000_000);
+        assert!(text.starts_with(STORE_HEADER_V4));
+        let back = deserialize_store(&text, 1_600_000).unwrap();
+        let f = back.focus.unwrap();
+        assert_eq!(f.state, TimerState::Running);
+        assert_eq!(f.remaining_ms(1_600_000), 15 * 60_000);
+        assert_eq!(back.focus_finished_while_closed, None);
+
+        // Reopening after the end: that phase completes once,
+        // the break is armed Idle, and the load reports it.
+        let back = deserialize_store(&text, 1_000_000 + 26 * 60_000).unwrap();
+        let f = back.focus.unwrap();
+        assert_eq!(f.phase, FocusPhase::ShortBreak);
+        assert_eq!(f.state, TimerState::Idle);
+        assert_eq!(f.completed_total, 3);
+        assert_eq!(f.focused_ms_total, 75 * 60_000);
+        assert_eq!(back.focus_finished_while_closed, Some(FocusPhase::Focus));
+
+        // Paused focus keeps its remaining time across a restart.
+        let mut paused = FocusSession::new(25, 5, 15, 4);
+        paused.start(0);
+        paused.pause(18 * 60_000);
+        let text = serialize_store_full(
+            &Store {
+                focus: Some(paused),
+                ..Store::default()
+            },
+            18 * 60_000,
+        );
+        let back = deserialize_store(&text, 999_000_000).unwrap();
+        let f = back.focus.unwrap();
+        assert_eq!(f.state, TimerState::Paused);
+        assert_eq!(f.remaining_ms(999_000_000), 7 * 60_000);
+
+        // A v3 9-field focus record (even one saved "running")
+        // restores Idle as v3 behaved; it has no end to resume.
+        let v3 = "crabby-clock-store 3\nfocus 25 5 15 4 focus 1 3 4500000 running\n";
+        let back = deserialize_store(v3, 100_000).unwrap();
+        let f = back.focus.unwrap();
+        assert_eq!(f.state, TimerState::Idle);
+        assert_eq!(f.remaining_ms(100_000), 25 * 60_000);
+        assert_eq!(back.focus_finished_while_closed, None);
+
+        // Malformed v4 focus records are refused, not guessed
+        // (including a bogus state, which pre-v4 parsing ignored).
+        for bad in [
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 bogus 1000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 running -5 1000\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 4 0 0 idle 1000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 -1 0 idle 1000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 running 1000\n",
+        ] {
+            assert!(deserialize_store(bad, 0).is_err(), "{bad:?}");
+        }
     }
 }

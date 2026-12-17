@@ -12,7 +12,9 @@ new dependencies). Container/codec work is reused read-only from
 - Open/list: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd (single-file or
   tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta,
   AES-256-encrypted folders and headers via the password APIs), RAR5
-  stored entries (compressed RAR entries list only). Contents
+  stored/compressed and RAR4 stored/LZSS-compressed entries (solid,
+  PPMd and VM-filter RAR entries list only, named by
+  `RarEntry::unsupported_reason` in the listing detail). Contents
   table with size, packed size, ratio, method, protection state.
   ZIP entries carry their central-directory DOS timestamp as
   `modified_unix` (UTC-naive, like other tools display) and the
@@ -60,9 +62,13 @@ new dependencies). Container/codec work is reused read-only from
   stored/deflate), and 7z AES-256 (chained coders, solid
   folders, encrypted headers via `open_*_with_password`), with
   wrong-password and tamper failures reported honestly. ZIP
-  strong encryption and encrypted RAR entries are refused with
-  the reason. No encrypted-archive writer is offered, and the
-  GUI has no password prompt yet.
+  strong encryption and solid/malformed/pre-AES encrypted RAR
+  entries are refused with the precise reason; RAR5 AES-256 /
+  RAR4 AES-128 encrypted entries (stored or non-solid
+  compressed, split volumes included) and encrypted headers
+  decrypt through the `*_with_password` APIs. No
+  encrypted-archive writer is offered, and the GUI has no
+  password prompt yet.
 - Listing controls: filter box (Ctrl+F), sort cycle (archive
   order / name / size / newest), bounded entry Preview (text
   with truncation note, binary as hex head, encrypted/link

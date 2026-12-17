@@ -851,3 +851,33 @@ AT-SPI-only. Only visible days/events are in the tree
 absent, as painted); text fields expose names/values but
 no caret/selection interface; remaining suite apps still
 need per-app adoption.
+
+## Update 2026-12-17 (Store + Calculator adoption, issue #9)
+
+- **Store** (worker PR #64, union-merged chief round 11):
+  every painted control registers in Tab order with a
+  spoken name/role/state — search as a text field, nav and
+  app cards as roving list items, per-app actions, detail
+  back/action/uninstall, check-updates and channel-open
+  (Alt+C/Alt+U, Ctrl+F search), Library verify/reclaim,
+  and the modal channel dialog (channel radios, rollback
+  consent checkboxes/execute, round-11 pin/skip/hold/clear
+  policy row, Close/Esc) with background controls
+  unregistered while it is open. Pointer, keyboard and
+  AT Action/Focus/EditableText/Selection all route
+  through one `activate(id)` path; disabled Activate is
+  refused. Focus screenshots:
+  `screenshots/apps/store/store-a11y-focus-{light,dark,glass}.png`.
+- **Calculator**: keyboard/AT-SPI wiring already landed
+  chief-side (all six tabs, display text field, bit
+  toggles, history rows, disabled memory/programmer keys,
+  hex-C id fix, Alt+C/Alt+E); worker PR #65 was the same
+  adoption against the older base and is superseded by
+  the landed implementation plus the round-11
+  multi-argument strip (comma key registered disabled
+  outside a multi-argument call). Focus screenshots:
+  `screenshots/apps/calculator/calculator-a11y-focus-{light,dark,glass}.png`.
+
+Honest limits unchanged: **no real Orca/AT-SPI desktop
+verification** for either app; Narrator/VoiceOver
+unverified; issue #9 stays open.

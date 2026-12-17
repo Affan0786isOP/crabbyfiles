@@ -551,10 +551,9 @@ impl AgentApi {
     ) -> Result<(), String> {
         self.gate("set_flagged", confirmed, now)?;
         let subject = self.subject_of(id);
-        match self.store.message_mut(id) {
-            Some(m) => {
-                let before = m.flags.flagged;
-                m.flags.flagged = flagged;
+        match self.store.message(id).map(|m| m.flags.flagged) {
+            Some(before) => {
+                self.store.set_flagged(id, flagged);
                 self.log(
                     now,
                     "set_flagged",

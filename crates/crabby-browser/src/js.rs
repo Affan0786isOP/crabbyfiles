@@ -8567,7 +8567,10 @@ impl<'d> Interp<'d> {
         let media_env = self.doc.media_env;
         set("innerWidth", Value::Num(media_env.width as f64));
         set("innerHeight", Value::Num(media_env.height as f64));
-        set("devicePixelRatio", Value::Num(1.0));
+        set(
+            "devicePixelRatio",
+            Value::Num(media_env.resolution_dppx as f64),
+        );
         set(
             "matchMedia",
             Value::native("matchMedia", move |_i, _t, args| {

@@ -36,14 +36,15 @@ use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Fil
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
-    apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
-    parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, Rotation, ViewTransform,
+    apply_orientation, blit_fit, blit_transformed, decode_still, fit_scale, format_name,
+    human_bytes, parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, tiff_info,
+    Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
-use render::{decode_image, Framebuffer, Image, Painter};
+use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
 const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
@@ -407,6 +408,15 @@ impl App {
             ("Format".to_string(), format_name(&data).to_string()),
             ("File size".to_string(), human_bytes(data.len() as u64)),
         ];
+        if let Ok(info) = tiff_info(&data) {
+            head.push(("TIFF".to_string(), info.summary()));
+            if info.pages > 1 {
+                head.push((
+                    "Pages".to_string(),
+                    format!("1 of {} (first page shown)", info.pages),
+                ));
+            }
+        }
         if let Ok(meta) = std::fs::metadata(path) {
             if let Ok(m) = meta.modified() {
                 head.push(("Modified".into(), format_system_time(m)));
@@ -416,7 +426,7 @@ impl App {
         self.fields = head;
         // Animated GIF/WebP: play every composited frame with
         // its authored delay and loop count (P pauses/replays).
-        // Still or undecodable files fall through to decode_image,
+        // Still or undecodable files fall through to decode_still,
         // which surfaces the real error.
         if let Some(anim) = decode_animation(&data) {
             self.status = anim.summary();
@@ -425,7 +435,7 @@ impl App {
             self.anim_last_tick = Instant::now();
             return;
         }
-        match decode_image(&data) {
+        match decode_still(&data) {
             Ok(img) => {
                 // Honour EXIF orientation: cameras store the
                 // sensor frame + a tag, so without this most
@@ -439,9 +449,9 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!(
-                    "Could not decode {} ({e}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM.",
-                    item.name
-                ))
+                "Could not decode {} ({e}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM, TIFF.",
+                item.name
+            ))
             }
         }
     }
@@ -472,7 +482,7 @@ impl App {
                     Some(synthetic_photo(seed, 384, 256))
                 } else {
                     let data = std::fs::read(item.path.as_ref()?).ok()?;
-                    decode_image(&data).ok().map(|img| {
+                    decode_still(&data).ok().map(|img| {
                         let img = match parse_orientation(&data) {
                             Some(o) if o != 1 => apply_orientation(img, o),
                             _ => img,
@@ -3204,8 +3214,15 @@ fn main() {
                     format_name(&data),
                     human_bytes(data.len() as u64)
                 );
-                if let Ok(img) = decode_image(&data) {
-                    println!("Dimensions: {} x {} px", img.width, img.height);
+                if let Ok(info) = tiff_info(&data) {
+                    println!("TIFF: {}", info.summary());
+                    if info.pages > 1 {
+                        println!("Pages: {} (first page shown)", info.pages);
+                    }
+                }
+                match decode_still(&data) {
+                    Ok(img) => println!("Dimensions: {} x {} px", img.width, img.height),
+                    Err(e) => println!("Decode: {e}"),
                 }
                 if let Some(anim) = decode_animation(&data) {
                     println!("Animation: {}", anim.summary());
@@ -3553,7 +3570,7 @@ fn main() {
             Some(Event::PasteImage { bytes, .. }) => {
                 if !bytes.is_empty() {
                     app.fields = parse_exif_fields(&bytes);
-                    match decode_image(&bytes) {
+                    match decode_still(&bytes) {
                         Ok(img) => {
                             let img = match parse_orientation(&bytes) {
                                 Some(o) if o != 1 => apply_orientation(img, o),

@@ -226,17 +226,19 @@ fn real_view(job: BackupJob) -> JobView {
         assess_job(&job, last_success, now_unix(), 3600).label()
     };
     let diff = match (snapshots.len(), last) {
-        (n, Some(snap)) if n >= 2 => diff_against_full(
+        (n, Some(snap)) if n >= 2 => diff_against_with_dirs(
             Some(&snapshots[n - 2].manifest),
             &snap.manifest.files,
             &snap.manifest.empty_dirs,
             &snap.manifest.symlinks,
+            &snap.manifest.dirs,
         ),
-        (_, Some(snap)) => diff_against_full(
+        (_, Some(snap)) => diff_against_with_dirs(
             None,
             &snap.manifest.files,
             &snap.manifest.empty_dirs,
             &snap.manifest.symlinks,
+            &snap.manifest.dirs,
         ),
         _ => Diff::default(),
     };
@@ -1235,7 +1237,7 @@ impl App {
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = format!(
-                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created, {} symlinks created",
+                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created, {} symlinks created, {} directory metadata applied",
                     target.display(),
                     r.copied,
                     r.overwritten,
@@ -1243,7 +1245,8 @@ impl App {
                     r.skipped,
                     r.metadata_updated,
                     r.empty_dirs_created,
-                    r.links_created + r.links_replaced + r.links_renamed
+                    r.links_created + r.links_replaced + r.links_renamed,
+                    r.dir_metadata_applied
                 );
                 self.dialog = false;
             }
@@ -1299,7 +1302,10 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    Rect::new((w - 580.0) / 2.0, (h - 400.0) / 2.0, 580.0, 400.0)
+    // 460 tall: the plan summary (files, empty directories,
+    // symlinks, directory metadata) wraps to five lines for
+    // the demo snapshot; at 400 the last segments were cut.
+    Rect::new((w - 580.0) / 2.0, (h - 460.0) / 2.0, 580.0, 460.0)
 }
 const POLICIES: [ConflictPolicy; 4] = [
     ConflictPolicy::KeepBoth,
@@ -1947,11 +1953,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         lines.push(cur);
     }
     // Summary sits between the last policy row (~d.y+280) and
-    // the buttons (top at d.y+344): three 19px lines from
+    // the buttons (top at d.y+404): six 19px lines from
     // d.y+290 end clear of both. (At d.y+308 the third line
     // ran under the buttons - caught by the restore-plan
-    // screenshot state, issue #11.)
-    for (i, line) in lines.iter().take(3).enumerate() {
+    // screenshot state, issue #11; the dialog grew from 400
+    // to 460 when directory metadata joined the summary.)
+    for (i, line) in lines.iter().take(6).enumerate() {
         text.draw(
             p,
             line,

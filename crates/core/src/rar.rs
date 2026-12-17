@@ -30,8 +30,23 @@
 //! naming, opening any volume finds the first), merges fragments
 //! into logical entries, and reassembles stored and
 //! compressed entries across volumes with CRC-32
-//! verification; a volume that is not present
+//! verification (compressed and encrypted fragments are
+//! reassembled first, then decoded/decrypted, so a volume
+//! boundary may fall at any byte of the packed stream); a
+//! volume that is not present
 //! is [`ArchiveError::MissingVolume`] naming the expected file.
+//! Fragment continuity also compares the encryption parameters
+//! each fragment header repeats (the RAR5 encryption extra
+//! record, the RAR4 salt), the reserved compression flags and
+//! the unknown-size flag, so fragments from different entries
+//! cannot silently merge. Entries a password cannot help with
+//! (solid, malformed/unknown encryption, pre-AES, ...) refuse
+//! by exact combination — generation, split/unsplit, stored/
+//! compressed — in [`RarEntry::unsupported_reason`], and
+//! header-encrypted volumes name their generation and, when a
+//! volume set was supplied or sequenced from disk, that the
+//! encrypted headers belong to a split-volume set (still
+//! password-required: with the password they decrypt).
 //! [`list_rar_volumes`] / [`read_rar_entry_volumes`] /
 //! [`extract_rar_volumes`] do the same over in-memory volumes.
 //! Single-volume [`list_rar`] still lists a lone volume's
@@ -64,7 +79,7 @@
 //! HMAC-SHA256) and the password check value (+32 rounds, folded
 //! to 8 bytes), and the reassembled ciphertext is decrypted,
 //! unpacked when compressed (at most 15 bytes of CBC padding may
-//! follow the compressed stream's last block), and CRC-verified
+//! follow the compressed stream's last block), and CRC/BLAKE2sp-verified
 //! over the unpacked bytes — split encrypted entries included.
 //! Encrypted RAR5 headers (archive encryption header, then each
 //! header as a clear IV plus AES-256-CBC header padded to 16
@@ -114,6 +129,19 @@
 //! filter inside a correctly decrypted stream still reports
 //! `Unsupported`.
 
+//!
+//! Header-detectable refusals (solid, unknown/reserved
+//! compression method or algorithm/unpack version, reserved
+//! compression-information flags) are reported up front by
+//! [`RarEntry::unsupported_reason`] before any decoding, in the
+//! list, read, integrity-test and extract paths alike; PPMd and
+//! VM-filter commands are only detectable inside the packed
+//! stream, so those refuse by name when reached and no partial
+//! output is returned or written. An archive-level solid flag
+//! (RAR5 main header / RAR4 MHD_SOLID) also marks every entry
+//! after the first data entry solid, even if a writer omitted
+//! the per-file solid flag there.
+//!
 //! Honest limits: RAR4 PPMd blocks and VM-filter programs (the
 //! same limits as libarchive's RAR reader), RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
@@ -123,11 +151,21 @@
 //! continue from earlier files, which the per-entry read API
 //! does not carry), still list with full metadata; reading one
 //! returns
-//! [`ArchiveError::Unsupported`]. An entry whose unpacked size
+//! [`ArchiveError::Unsupported`] naming the exact feature (see
+//! [`RarEntry::unsupported_reason`]; a decryptable encrypted
+//! entry has no such reason — it needs its password, not a
+//! refusal). An entry whose unpacked size
 //! is unknown is capped at 1 GiB decoded. Decoded data
 //! (stored, compressed, or decrypted) is CRC-32-verified when
-//! the header carries a CRC (tweaked CRC when the RAR5 record
-//! says so; BLAKE2sp hash records are not verified).
+//! the header carries a CRC and BLAKE2sp-verified when it
+//! carries a file-hash record (both tweaked — HMAC-SHA256 under
+//! the hash key — when the RAR5 encryption record says so; a
+//! mismatch is [`ArchiveError::HashMismatch`] and the data is
+//! never returned). For a split entry every non-final
+//! fragment's hash record covers that fragment's packed bytes
+//! and is verified as such; the final fragment's covers the
+//! whole unpacked data. An unknown future hash-record type is
+//! skipped unverified, like other unknown extra records.
 //! Symlink/hardlink entries (RAR5 redirection extra record,
 //! RAR4 Unix symlink mode) are listed but never created on
 //! disk, mirroring the TAR reader. There is no RAR writer (the
@@ -190,7 +228,13 @@ pub struct RarEntry {
     pub mode: Option<u32>,
     /// Compression method: 0 = stored, 1..=5 = fastest..best
     /// (RAR4 method bytes 0x30..=0x35 are normalized to this).
+    /// A RAR5 method above 5 is kept as-is; an unknown RAR4
+    /// method byte is reported as 0xFF here and verbatim in
+    /// [`RarEntry::method_byte`]. Both list and refuse by name.
     pub method: u8,
+    /// Raw RAR4 method byte (0x30 stored .. 0x35 best when
+    /// recognized); `None` for RAR5 entries.
+    pub method_byte: Option<u8>,
     /// Algorithm version: RAR5 compression information
     /// (0 = RAR 5.0, 1 = RAR 7.0), or the RAR4 unpack version
     /// (15, 20, 26 or 29).
@@ -218,6 +262,17 @@ pub struct RarEntry {
     /// Offset of the (first) data area within its volume's bytes.
     data_offset: usize,
     data_crc32: Option<u32>,
+    /// BLAKE2sp of the whole unpacked data from the RAR5
+    /// file-hash extra record, when present. For a split entry
+    /// this is the final fragment's record; a lone non-final
+    /// fragment's record covers its packed bytes instead and
+    /// lives in `packed_fragment_blake2sp`, so this stays `None`
+    /// until the entry is merged complete.
+    blake2sp: Option<[u8; 32]>,
+    /// Per-fragment BLAKE2sp of the packed bytes, parallel to
+    /// `fragments`: `Some` only for non-final fragments of a
+    /// split entry whose header carried a hash record.
+    packed_fragment_blake2sp: Vec<Option<[u8; 32]>>,
     /// Parsed RAR5 file encryption record, when present and
     /// well-formed. `None` for unencrypted entries, RAR4
     /// encryption (detection-only), and malformed records
@@ -246,6 +301,10 @@ pub struct RarEntry {
     dict_size: u32,
     /// RAR4 per-file encryption salt (LHD_SALT), when present.
     salt: Option<[u8; 8]>,
+    /// RAR5 compression-information bits above the dictionary
+    /// size (bits 14+): an unknown compression feature this
+    /// reader must not guess at. Always false for RAR4.
+    reserved_compression_flags: bool,
 }
 
 /// RAR5 file encryption record (extra record type 1), also the
@@ -286,10 +345,249 @@ impl RarEntry {
         self.data_crc32
     }
 
+    /// True for a RAR5 entry, false for RAR 1.5-4.x.
+    pub fn is_rar5(&self) -> bool {
+        self.is_rar5
+    }
+
+    /// Why this entry cannot be extracted even with the
+    /// complete volume set and (for encrypted entries) the
+    /// correct password, when that is knowable from its header
+    /// alone: solid compressed data, an unknown/reserved
+    /// compression method (including an unknown RAR4 method
+    /// byte), algorithm or unpack version, reserved
+    /// compression-information flags, or an encrypted entry a
+    /// password cannot help with (solid, malformed or
+    /// unknown-version encryption record, implausible KDF
+    /// count, unknown unpacked size, pre-AES cipher, missing
+    /// salt), named distinctly for stored vs compressed and
+    /// split-volume vs unsplit entries in both generations.
+    /// `None` does not promise the packed stream decodes: a
+    /// RAR4 PPMd block or VM-filter command is only visible
+    /// inside the stream and refuses by name at read time, and
+    /// a decryptable encrypted entry still needs its password
+    /// (password-required is not unsupported). Stored entries
+    /// at recognized old unpack versions have no reason
+    /// (stored bytes need no dictionary); a stored entry at an
+    /// unknown algorithm/unpack version does, because the
+    /// header semantics themselves are unrecognized.
+    pub fn unsupported_reason(&self) -> Option<&'static str> {
+        if self.encrypted {
+            // Decryptable in principle has no reason: it asks
+            // for its password instead of refusing.
+            return self.encrypted_unsupported_reason();
+        }
+        if self.is_rar5 {
+            if self.algorithm_version == 1 {
+                return Some(
+                    "rar 7.0 compression algorithm version 1 (only RAR 5.0 entries can be extracted)",
+                );
+            }
+            if self.algorithm_version > 1 {
+                return Some(
+                    "rar unknown compression algorithm version (only RAR 5.0 entries can be extracted)",
+                );
+            }
+            if self.reserved_compression_flags {
+                return Some(
+                    "rar5 reserved compression-information flags (unknown compression feature)",
+                );
+            }
+            if self.method > 5 {
+                return Some(
+                    "rar5 unknown compression method (only stored and methods 1-5 can be extracted)",
+                );
+            }
+            if self.solid && self.method != 0 {
+                return Some(
+                    "rar5 solid compressed entry (dictionary continues from earlier files)",
+                );
+            }
+            return None;
+        }
+        if let Some(byte) = self.method_byte {
+            if !(0x30..=0x35).contains(&byte) {
+                return Some(
+                    "rar4 unknown compression method byte (only stored 0x30 and methods 0x31-0x35 can be extracted)",
+                );
+            }
+        }
+        if self.method != 0 {
+            match self.algorithm_version {
+                15 => {
+                    return Some(
+                        "rar4 unpack version 15 (RAR 1.5) compressed entry (only version-29 LZSS entries can be extracted)",
+                    )
+                }
+                20 => {
+                    return Some(
+                        "rar4 unpack version 20 (RAR 2.0) compressed entry (only version-29 LZSS entries can be extracted)",
+                    )
+                }
+                26 => {
+                    return Some(
+                        "rar4 unpack version 26 (RAR 2.6) compressed entry (only version-29 LZSS entries can be extracted)",
+                    )
+                }
+                _ => {}
+            }
+        }
+        if !matches!(self.algorithm_version, 15 | 20 | 26 | 29) {
+            return Some(
+                "rar4 unknown unpack version (only versions 15, 20, 26 and 29 are recognized)",
+            );
+        }
+        if self.solid && self.method != 0 {
+            return Some("rar4 solid compressed entry (dictionary continues from earlier files)");
+        }
+        None
+    }
+
+    /// Stored BLAKE2sp hash of the unpacked data from the RAR5
+    /// file-hash record, when present (listing depth: shown in
+    /// archive managers, verified on read). `None` for RAR4
+    /// entries, entries without a hash record, and a lone
+    /// non-final split fragment (whose record hashes its packed
+    /// bytes, not the unpacked data). When the entry's checksums
+    /// are tweaked ([`Self::checksum_tweaked`]) this is the
+    /// HMAC-transformed digest, not the plain content hash.
+    pub fn blake2sp(&self) -> Option<[u8; 32]> {
+        self.blake2sp
+    }
+
+    /// The encrypted half of [`Self::unsupported_reason`]:
+    /// `Some` only when no password can decrypt this entry.
+    fn encrypted_unsupported_reason(&self) -> Option<&'static str> {
+        // (split, stored) selects the exact-combination wording.
+        let kind = (self.split, self.method == 0);
+        if self.is_rar5 {
+            if self.method > 5 {
+                return Some(match kind {
+                    (true, _) => "rar5 encrypted split-volume entry with unknown compression method (only stored and methods 1-5 can be extracted; password cannot help)",
+                    (false, _) => "rar5 encrypted entry with unknown compression method (only stored and methods 1-5 can be extracted; password cannot help)",
+                });
+            }
+            if self.reserved_compression_flags {
+                return Some(match kind {
+                    (true, true) => "rar5 encrypted split-volume stored entry with reserved compression-information flags (unknown compression feature; password cannot help)",
+                    (true, false) => "rar5 encrypted split-volume compressed entry with reserved compression-information flags (unknown compression feature; password cannot help)",
+                    (false, true) => "rar5 encrypted stored entry with reserved compression-information flags (unknown compression feature; password cannot help)",
+                    (false, false) => "rar5 encrypted compressed entry with reserved compression-information flags (unknown compression feature; password cannot help)",
+                });
+            }
+            if self.algorithm_version != 0 {
+                return Some(match (self.algorithm_version == 1, kind) {
+                    (true, (true, true)) => "rar5 encrypted split-volume stored entry at RAR 7.0 algorithm version 1 (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (true, (true, false)) => "rar5 encrypted split-volume compressed entry at RAR 7.0 algorithm version 1 (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (true, (false, true)) => "rar5 encrypted stored entry at RAR 7.0 algorithm version 1 (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (true, (false, false)) => "rar5 encrypted compressed entry at RAR 7.0 algorithm version 1 (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (false, (true, true)) => "rar5 encrypted split-volume stored entry at unknown compression algorithm version (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (false, (true, false)) => "rar5 encrypted split-volume compressed entry at unknown compression algorithm version (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (false, (false, true)) => "rar5 encrypted stored entry at unknown compression algorithm version (only RAR 5.0 entries can be extracted; password cannot help)",
+                    (false, (false, false)) => "rar5 encrypted compressed entry at unknown compression algorithm version (only RAR 5.0 entries can be extracted; password cannot help)",
+                });
+            }
+            if self.solid && self.method != 0 {
+                return Some(match self.split {
+                    true => "rar5 encrypted split-volume solid compressed entry (dictionary continues from earlier files; password cannot help)",
+                    false => "rar5 encrypted solid compressed entry (dictionary continues from earlier files; password cannot help)",
+                });
+            }
+            let Some(encryption) = &self.encryption else {
+                // Malformed/truncated record: listed as encrypted
+                // (main's listing resilience), refused precisely
+                // here rather than as a generic format refusal.
+                return Some(match kind {
+                    (true, true) => "rar5 encrypted split-volume stored entry with malformed encryption record (record truncated or ill-formed; password cannot help)",
+                    (true, false) => "rar5 encrypted split-volume compressed entry with malformed encryption record (record truncated or ill-formed; password cannot help)",
+                    (false, true) => "rar5 encrypted stored entry with malformed encryption record (record truncated or ill-formed; password cannot help)",
+                    (false, false) => "rar5 encrypted compressed entry with malformed encryption record (record truncated or ill-formed; password cannot help)",
+                });
+            };
+            if encryption.version != 0 {
+                return Some(match kind {
+                    (true, true) => "rar5 encrypted split-volume stored entry with unknown file encryption version (only AES-256 version 0 is supported; password cannot help)",
+                    (true, false) => "rar5 encrypted split-volume compressed entry with unknown file encryption version (only AES-256 version 0 is supported; password cannot help)",
+                    (false, true) => "rar5 encrypted stored entry with unknown file encryption version (only AES-256 version 0 is supported; password cannot help)",
+                    (false, false) => "rar5 encrypted compressed entry with unknown file encryption version (only AES-256 version 0 is supported; password cannot help)",
+                });
+            }
+            if encryption.kdf_count > MAX_KDF_COUNT {
+                return Some(match kind {
+                    (true, true) => "rar5 encrypted split-volume stored entry with implausible KDF count (refused as a CPU denial-of-service guard; password cannot help)",
+                    (true, false) => "rar5 encrypted split-volume compressed entry with implausible KDF count (refused as a CPU denial-of-service guard; password cannot help)",
+                    (false, true) => "rar5 encrypted stored entry with implausible KDF count (refused as a CPU denial-of-service guard; password cannot help)",
+                    (false, false) => "rar5 encrypted compressed entry with implausible KDF count (refused as a CPU denial-of-service guard; password cannot help)",
+                });
+            }
+            if self.unknown_size {
+                return Some(match kind {
+                    (true, true) => "rar5 encrypted split-volume stored entry with unknown unpacked size (password cannot help)",
+                    (true, false) => "rar5 encrypted split-volume compressed entry with unknown unpacked size (password cannot help)",
+                    (false, true) => "rar5 encrypted stored entry with unknown unpacked size (password cannot help)",
+                    (false, false) => "rar5 encrypted compressed entry with unknown unpacked size (password cannot help)",
+                });
+            }
+            return None;
+        }
+        // RAR4 encrypted.
+        if let Some(byte) = self.method_byte {
+            if !(0x30..=0x35).contains(&byte) {
+                return Some(match self.split {
+                    true => "rar4 encrypted split-volume entry with unknown compression method byte (only stored 0x30 and methods 0x31-0x35 can be extracted; password cannot help)",
+                    false => "rar4 encrypted entry with unknown compression method byte (only stored 0x30 and methods 0x31-0x35 can be extracted; password cannot help)",
+                });
+            }
+        }
+        if self.solid {
+            // Compressed solid and stored solid alike stay
+            // list-only when encrypted (main's read path).
+            return Some(match kind {
+                (true, true) => "rar4 encrypted split-volume solid stored entry (dictionary continues from earlier files; password cannot help)",
+                (true, false) => "rar4 encrypted split-volume solid compressed entry (dictionary continues from earlier files; password cannot help)",
+                (false, true) => "rar4 encrypted solid stored entry (dictionary continues from earlier files; password cannot help)",
+                (false, false) => "rar4 encrypted solid compressed entry (dictionary continues from earlier files; password cannot help)",
+            });
+        }
+        if self.algorithm_version < 29 {
+            return Some(match kind {
+                (true, true) => "rar4 encrypted split-volume stored entry from the pre-AES cipher generation (unpack version below 29; password cannot help)",
+                (true, false) => "rar4 encrypted split-volume compressed entry from the pre-AES cipher generation (unpack version below 29; password cannot help)",
+                (false, true) => "rar4 encrypted stored entry from the pre-AES cipher generation (unpack version below 29; password cannot help)",
+                (false, false) => "rar4 encrypted compressed entry from the pre-AES cipher generation (unpack version below 29; password cannot help)",
+            });
+        }
+        if self.method != 0 && self.algorithm_version != 29 {
+            return Some(match self.split {
+                true => "rar4 encrypted split-volume compressed entry at unknown unpack version (only version-29 LZSS entries can be extracted; password cannot help)",
+                false => "rar4 encrypted compressed entry at unknown unpack version (only version-29 LZSS entries can be extracted; password cannot help)",
+            });
+        }
+        if self.method == 0 && self.algorithm_version > 29 {
+            return Some(match self.split {
+                true => "rar4 encrypted split-volume stored entry at unknown unpack version (only versions 15, 20, 26 and 29 are recognized; password cannot help)",
+                false => "rar4 encrypted stored entry at unknown unpack version (only versions 15, 20, 26 and 29 are recognized; password cannot help)",
+            });
+        }
+        if self.salt.is_none() {
+            return Some(match kind {
+                (true, true) => "rar4 encrypted split-volume stored entry without a salt (password cannot help)",
+                (true, false) => "rar4 encrypted split-volume compressed entry without a salt (password cannot help)",
+                (false, true) => "rar4 encrypted stored entry without a salt (password cannot help)",
+                (false, false) => "rar4 encrypted compressed entry without a salt (password cannot help)",
+            });
+        }
+        None
+    }
+
     /// True when this entry is stored (method 0), unencrypted,
     /// not a link, and every fragment is present.
     pub fn is_stored(&self) -> bool {
-        self.method == 0 && !self.encrypted && self.split_complete && self.link_target.is_none()
+        self.method == 0
+            && self.unsupported_reason().is_none()
+            && !self.encrypted
+            && self.split_complete
+            && self.link_target.is_none()
     }
 
     /// True when this entry's bytes can be read: stored, a
@@ -305,10 +603,10 @@ impl RarEntry {
         !self.encrypted
             && self.split_complete
             && self.link_target.is_none()
+            && self.unsupported_reason().is_none()
             && (self.method == 0
-                || (!self.solid
-                    && ((self.is_rar5 && self.algorithm_version == 0)
-                        || (!self.is_rar5 && self.algorithm_version == 29))))
+                || (self.is_rar5 && self.algorithm_version == 0)
+                || (!self.is_rar5 && self.algorithm_version == 29))
     }
 
     /// True when this is an encrypted entry that a password can
@@ -325,7 +623,11 @@ impl RarEntry {
     /// RAR5 password check value (when present) and the data
     /// CRC before returning bytes.
     pub fn is_decryptable(&self) -> bool {
-        if !self.encrypted || !self.split_complete || self.link_target.is_some() {
+        if !self.encrypted
+            || !self.split_complete
+            || self.link_target.is_some()
+            || self.unsupported_reason().is_some()
+        {
             return false;
         }
         if self.is_rar5 {
@@ -570,6 +872,60 @@ fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<
         previous = block;
     }
     Ok(out)
+}
+
+/// Tweaked BLAKE2sp: HMAC-SHA256 under the hash key over the
+/// plain 32-byte digest, replacing it — the same transform the
+/// tweaked CRC-32 below applies to its 4 checksum bytes (without
+/// the XOR fold, the digest already being 32 bytes).
+fn tweaked_blake2sp(digest: &[u8; 32], hash_key: &[u8; 32]) -> [u8; 32] {
+    foundation::crypto::hmac_sha256(hash_key, digest)
+}
+
+/// Verify `data` against a stored BLAKE2sp digest, applying the
+/// tweaked transform first when `hash_key` is present (an
+/// encrypted entry whose record says checksums are tweaked).
+fn verify_blake2sp(data: &[u8], expected: &[u8; 32], hash_key: Option<&[u8; 32]>) -> Result<()> {
+    let plain = foundation::crypto::blake2sp(data);
+    let actual = match hash_key {
+        Some(key) => tweaked_blake2sp(&plain, key),
+        None => plain,
+    };
+    if actual != *expected {
+        return Err(ArchiveError::HashMismatch {
+            expected: *expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Verify every non-final split fragment's packed bytes (the
+/// reassembled `packed` sliced back by fragment lengths) against
+/// its hash record, when it carried one.
+fn verify_packed_fragments(
+    entry: &RarEntry,
+    packed: &[u8],
+    hash_key: Option<&[u8; 32]>,
+) -> Result<()> {
+    let mut offset = 0usize;
+    for (fragment, expected) in entry
+        .fragments
+        .iter()
+        .zip(entry.packed_fragment_blake2sp.iter())
+    {
+        let len = fragment.len as usize;
+        if let Some(expected) = expected {
+            let slice = packed
+                .get(offset..offset + len)
+                .ok_or(ArchiveError::Invalid(
+                    "rar entry fragment sizes do not add up",
+                ))?;
+            verify_blake2sp(slice, expected, hash_key)?;
+        }
+        offset += len;
+    }
+    Ok(())
 }
 
 /// Tweaked CRC-32: HMAC-SHA256 under the hash key over the plain
@@ -838,6 +1194,7 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
 
     let mut encrypted = false;
     let mut encryption = None;
+    let mut hash_record = None;
     let mut link_target = None;
     let mut mtime = mtime;
     for (record_type, payload) in parse_extra_records(&block.extra)? {
@@ -846,7 +1203,28 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
                 encrypted = true;
                 encryption = parse_encryption_record(payload);
             }
-            EXTRA_HASH => {} // BLAKE2sp; CRC32 already verified on read.
+            EXTRA_HASH => {
+                // Hash type vint (0 = BLAKE2sp, 32-byte digest)
+                // plus the digest. An unknown future hash type is
+                // skipped unverified, like unknown extra records;
+                // a truncated BLAKE2sp record is a corrupt header
+                // (the header CRC already passed, so this is not
+                // a torn write) and fails the listing rather than
+                // silently dropping the only strong checksum.
+                let mut rec = Reader::new(payload);
+                if let Ok(hash_type) = rec.vint() {
+                    if hash_type == 0 {
+                        let digest: [u8; 32] = rec
+                            .take(32)
+                            .map_err(|_| {
+                                ArchiveError::Invalid("rar blake2sp hash record truncated")
+                            })?
+                            .try_into()
+                            .expect("32-byte digest");
+                        hash_record = Some(digest);
+                    }
+                }
+            }
             EXTRA_TIME => {
                 // Flags: 0x01 unix format, 0x02 mtime, 0x04 ctime,
                 // 0x08 atime. Unix times are uint32 seconds; Windows
@@ -896,6 +1274,7 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
         mtime_unix: mtime,
         mode,
         method: ((compression >> 7) & 0x7) as u8,
+        method_byte: None,
         algorithm_version: (compression & 0x3f) as u8,
         solid: compression & 0x40 != 0,
         host_os,
@@ -906,6 +1285,19 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
         link_target,
         data_offset: block.data.start,
         data_crc32,
+        // A non-final split fragment's hash record covers its
+        // packed bytes; any other fragment's covers the whole
+        // unpacked data.
+        blake2sp: if block.flags & FLAG_SPLIT_AFTER != 0 {
+            None
+        } else {
+            hash_record
+        },
+        packed_fragment_blake2sp: vec![if block.flags & FLAG_SPLIT_AFTER != 0 {
+            hash_record
+        } else {
+            None
+        }],
         encryption,
         fragments: vec![RarFragment {
             volume: 0,
@@ -917,6 +1309,9 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
         is_rar5: true,
         dict_size: 0,
         salt: None,
+        // Bits 0-5 version, 6 solid, 7-9 method, 10-13
+        // dictionary size; anything above is reserved.
+        reserved_compression_flags: compression >> 14 != 0,
     }))
 }
 
@@ -934,6 +1329,7 @@ const HD_ADD_SIZE: u16 = 0x8000;
 const HD_SKIP_UNKNOWN: u16 = 0x4000;
 
 const MHD_VOLUME: u16 = 0x0001;
+const MHD_SOLID: u16 = 0x0008;
 const MHD_PASSWORD: u16 = 0x0080;
 
 /// End-of-archive header flags (RAR4).
@@ -1130,9 +1526,9 @@ fn parse_rar4_file_header(
             mtime = Some(m + adjust);
         }
     }
-    if !(0x30..=0x35).contains(&method_byte) {
-        return Err(ArchiveError::Invalid("rar4 unknown compression method"));
-    }
+    // An unknown method byte does not fail the whole listing:
+    // the entry lists with the byte preserved and refuses by
+    // name on read (see `unsupported_reason`).
     let unix_host = host_raw == 3;
     let mut name = decode_rar4_name(name_raw, flags)?;
     if !unix_host {
@@ -1172,7 +1568,12 @@ fn parse_rar4_file_header(
         is_dir,
         mtime_unix: mtime,
         mode,
-        method: method_byte - 0x30,
+        method: if (0x30..=0x35).contains(&method_byte) {
+            method_byte - 0x30
+        } else {
+            0xff
+        },
+        method_byte: Some(method_byte),
         algorithm_version: unp_ver,
         solid: flags & LHD_SOLID != 0,
         host_os: u64::from(unix_host),
@@ -1183,6 +1584,8 @@ fn parse_rar4_file_header(
         link_target,
         data_offset,
         data_crc32: Some(file_crc),
+        blake2sp: None, // RAR4 has no file-hash record.
+        packed_fragment_blake2sp: vec![None],
         encryption: None,
         fragments: vec![RarFragment {
             volume: 0,
@@ -1201,6 +1604,7 @@ fn parse_rar4_file_header(
             }
         },
         salt,
+        reserved_compression_flags: false,
     };
     Ok((entry, packed_size))
 }
@@ -1217,6 +1621,10 @@ struct VolumeParse {
     volume_number: Option<u64>,
     /// End header says more volumes follow this one.
     more_volumes: bool,
+    /// Main header declares a solid archive (RAR5 archive flag
+    /// 0x0004, RAR4 MHD_SOLID): the dictionary continues across
+    /// files even where a per-file solid flag was omitted.
+    archive_solid: bool,
 }
 
 /// RAR 3.x key derivation: 262144 SHA-1 rounds over
@@ -1292,6 +1700,7 @@ fn parse_volume_rar4(
     let mut is_volume = false;
     let mut more_volumes = false;
     let mut headers_encrypted = false;
+    let mut archive_solid = false;
     loop {
         if offset >= data.len() {
             break;
@@ -1308,7 +1717,7 @@ fn parse_volume_rar4(
         // data is keyed by its own salt).
         let (header_owned, data_offset) = if headers_encrypted {
             let password = password.ok_or(ArchiveError::Unsupported(
-                "rar encrypted headers (password required)",
+                "rar4 encrypted headers (password required)",
             ))?;
             let salt: [u8; 8] = data
                 .get(offset..offset + 8)
@@ -1383,12 +1792,13 @@ fn parse_volume_rar4(
                 if flags & MHD_PASSWORD != 0 {
                     if password.is_none() {
                         return Err(ArchiveError::Unsupported(
-                            "rar encrypted headers (password required)",
+                            "rar4 encrypted headers (password required)",
                         ));
                     }
                     headers_encrypted = true;
                 }
                 is_volume = flags & MHD_VOLUME != 0;
+                archive_solid = flags & MHD_SOLID != 0;
                 saw_main = true;
             }
             HEAD3_FILE => entries.push(entry.expect("file entry parsed above")),
@@ -1421,6 +1831,7 @@ fn parse_volume_rar4(
         // the file names plus split-flag continuity instead.
         volume_number: None,
         more_volumes,
+        archive_solid,
     })
 }
 
@@ -1430,7 +1841,7 @@ fn parse_volume_rar4(
 /// header carries one.
 fn header_encryption_key(fields: &[u8], password: Option<&[u8]>) -> Result<[u8; 32]> {
     let password = password.ok_or(ArchiveError::Unsupported(
-        "rar encrypted headers (password required)",
+        "rar5 encrypted headers (password required)",
     ))?;
     let mut reader = Reader::new(fields);
     let version = reader.vint()?;
@@ -1481,6 +1892,7 @@ fn parse_volume(data: &[u8], password: Option<&[u8]>) -> Result<VolumeParse> {
     let mut is_volume = false;
     let mut volume_number = None;
     let mut more_volumes = false;
+    let mut archive_solid = false;
     let mut header_key: Option<[u8; 32]> = None;
     while let Some(block) = parse_block(data, offset, header_key.as_ref())? {
         offset = block.next;
@@ -1501,6 +1913,7 @@ fn parse_volume(data: &[u8], password: Option<&[u8]>) -> Result<VolumeParse> {
                 let mut reader = Reader::new(&block.fields);
                 let archive_flags = reader.vint()?;
                 is_volume = archive_flags & 0x0001 != 0;
+                archive_solid = archive_flags & 0x0004 != 0;
                 if archive_flags & 0x0002 != 0 {
                     volume_number = Some(reader.vint()?);
                 }
@@ -1540,11 +1953,36 @@ fn parse_volume(data: &[u8], password: Option<&[u8]>) -> Result<VolumeParse> {
         is_volume,
         volume_number,
         more_volumes,
+        archive_solid,
     })
 }
 
+/// Propagate an archive-level solid declaration onto the
+/// entries: every entry after the first data entry (directories
+/// and links contribute nothing to the dictionary, so they do
+/// not count as the first) is solid, whatever its per-file flag
+/// says. `mark_first` is for a lone continuation volume, whose
+/// first entry already continues an earlier dictionary.
+fn mark_archive_solid(entries: &mut [RarEntry], mark_first: bool) {
+    let mut seen_data = mark_first;
+    for entry in entries {
+        if seen_data {
+            entry.solid = true;
+        }
+        if !entry.is_dir && entry.link_target.is_none() {
+            seen_data = true;
+        }
+    }
+}
+
 fn parse_entries(data: &[u8], password: Option<&[u8]>) -> Result<Vec<RarEntry>> {
-    Ok(parse_volume(data, password)?.entries)
+    let mut volume = parse_volume(data, password)?;
+    if volume.archive_solid {
+        let continuation = volume.volume_number.is_some_and(|n| n > 0)
+            || volume.entries.first().is_some_and(|e| e.split_before);
+        mark_archive_solid(&mut volume.entries, continuation);
+    }
+    Ok(volume.entries)
 }
 
 /// List a RAR5 or RAR4 archive's file entries. Every entry lists
@@ -1830,7 +2268,12 @@ fn parse_rar5_filter(
     let block_start = parse_filter_data(reader) as usize;
     let block_length = parse_filter_data(reader) as usize;
     let kind = reader.bits(3);
-    if !(4..=0x40_0000).contains(&block_length) || kind > 3 {
+    if kind > 3 {
+        return Err(ArchiveError::Unsupported(
+            "rar5 unknown output filter type (only delta, E8, E8E9 and ARM filters can be extracted)",
+        ));
+    }
+    if !(4..=0x40_0000).contains(&block_length) {
         return Err(ArchiveError::Invalid("rar5 invalid filter encountered"));
     }
     let start = write_pos
@@ -1972,8 +2415,8 @@ fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) ->
         let (flags, checksum) = (header[0], header[1]);
         let byte_count = ((flags >> 3) & 7) as usize;
         if byte_count > 2 {
-            return Err(ArchiveError::Invalid(
-                "rar5 unsupported compressed block header size",
+            return Err(ArchiveError::Unsupported(
+                "rar5 reserved compressed block header size (unknown compression feature)",
             ));
         }
         let size_bytes = packed
@@ -2212,7 +2655,7 @@ fn parse_rar4_tables(
     }
     if reader.bits(1) != 0 {
         return Err(ArchiveError::Unsupported(
-            "rar4 PPMd block (only LZSS+Huffman blocks can be extracted)",
+            "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
         ));
     }
     if reader.bits(1) == 0 {
@@ -2338,6 +2781,14 @@ fn parse_rar4_tables(
 /// format's 4 MiB maximum distance).
 fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u8>> {
     if expected == 0 {
+        // A PPMd block flag is still a named refusal even though
+        // it could only decode to nothing; an LZ end marker or
+        // padding for an empty file is accepted as empty.
+        if packed.first().is_some_and(|byte| byte & 0x80 != 0) {
+            return Err(ArchiveError::Unsupported(
+                "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
+            ));
+        }
         return Ok(Vec::new());
     }
     let total_bits = packed.len() * 8;
@@ -2406,7 +2857,7 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
             }
             257 => {
                 return Err(ArchiveError::Unsupported(
-                    "rar4 VM filter (only unfiltered LZSS blocks can be extracted)",
+                    "rar4 VM filter in compressed stream (VM filters are not implemented; only LZSS/Huffman commands can be extracted)",
                 ));
             }
             258 => {
@@ -2503,6 +2954,16 @@ fn read_entry_fragments(
     if entry.link_target.is_some() {
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
     }
+    // Header-detectable refusals a password cannot help with
+    // (solid, unknown method/version, malformed/pre-AES/saltless
+    // encryption) come before the split check: such a fragment
+    // would still refuse in a complete volume set, so name that
+    // feature rather than telling the user to open the set. A
+    // decryptable encrypted fragment has no such reason and
+    // correctly names the split instead.
+    if let Some(reason) = entry.unsupported_reason() {
+        return Err(ArchiveError::Unsupported(reason));
+    }
     if !entry.split_complete {
         return Err(ArchiveError::Unsupported(
             "rar multi-volume entry (split across volumes; open the volume set)",
@@ -2575,7 +3036,7 @@ fn read_entry_fragments(
                 ));
             };
             let password = password.ok_or(ArchiveError::Unsupported(
-                "rar encrypted file (password required)",
+                "rar4 encrypted entry (password required)",
             ))?;
             if entry.method == 0
                 && ((bytes.len() as u64) < entry.size || bytes.len() as u64 >= entry.size + 16)
@@ -2635,7 +3096,7 @@ fn read_entry_fragments(
             ));
         }
         let password = password.ok_or(ArchiveError::Unsupported(
-            "rar encrypted entry (password required)",
+            "rar5 encrypted entry (password required)",
         ))?;
         if entry.method == 0
             && (entry.packed_size < entry.size || entry.packed_size >= entry.size + 16)
@@ -2646,6 +3107,23 @@ fn read_entry_fragments(
         }
         let keys = derive_rar5_keys(password, &encryption.salt, encryption.kdf_count)?;
         verify_rar5_check_value(&keys, encryption.check_value.as_ref(), "entry")?;
+        // Non-final split fragments hash their packed (ciphertext)
+        // bytes; verify before decrypting so a corrupt volume is
+        // named as such. A tweaked mismatch with no password
+        // check value may just be a wrong password.
+        verify_packed_fragments(
+            entry,
+            &bytes,
+            encryption.tweaked_checksums.then_some(&keys.hash_key),
+        )
+        .map_err(|e| match e {
+            ArchiveError::HashMismatch { .. }
+                if encryption.tweaked_checksums && encryption.check_value.is_none() =>
+            {
+                ArchiveError::Invalid("wrong password or corrupt rar encrypted entry")
+            }
+            other => other,
+        })?;
         let decrypted = aes256_cbc_decrypt(&keys.key, &encryption.iv, &bytes)?;
         let plain = if entry.method == 0 {
             let mut plain = decrypted;
@@ -2685,8 +3163,24 @@ fn read_entry_fragments(
                 return Err(ArchiveError::CrcMismatch { expected, actual });
             }
         }
+        if let Some(expected) = &entry.blake2sp {
+            verify_blake2sp(
+                &plain,
+                expected,
+                encryption.tweaked_checksums.then_some(&keys.hash_key),
+            )
+            .map_err(|e| match e {
+                ArchiveError::HashMismatch { .. } if encryption.check_value.is_none() => {
+                    ArchiveError::Invalid("wrong password or corrupt rar encrypted entry")
+                }
+                other => other,
+            })?;
+        }
         return Ok(plain);
     }
+    // Non-final split fragments hash their packed bytes; verify
+    // before decoding so a corrupt volume is named as such.
+    verify_packed_fragments(entry, &bytes, None)?;
     let bytes = if entry.method == 0 {
         if !entry.unknown_size && bytes.len() as u64 != entry.size {
             return Err(ArchiveError::Invalid(
@@ -2713,6 +3207,9 @@ fn read_entry_fragments(
             return Err(ArchiveError::CrcMismatch { expected, actual });
         }
     }
+    if let Some(expected) = &entry.blake2sp {
+        verify_blake2sp(&bytes, expected, None)?;
+    }
     Ok(bytes)
 }
 
@@ -2722,8 +3219,8 @@ fn read_entry_fragments(
 /// [`read_rar_entry_with_password`]), non-solid RAR5
 /// algorithm-version-0 compressed entries and non-solid RAR4
 /// unpack-version-29 compressed entries can be read (non-split,
-/// non-link); the data CRC32 is verified when the header carries
-/// one. An entry from a merged volume set whose data lies in (or
+/// non-link); the data CRC32 and BLAKE2sp hash are verified
+/// when the header carries them. An entry from a merged volume set whose data lies in (or
 /// spans) later volumes is refused here — use
 /// [`read_rar_entry_volumes`].
 pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
@@ -2770,7 +3267,7 @@ pub fn read_rar_entry_index_with_password(
 /// Stored, RAR5-compressed, RAR4 unpack-version-29 compressed
 /// and RAR5 AES-256 / RAR4 AES-128 encrypted entries
 /// are reassembled
-/// across volumes, decoded/decrypted and CRC-32 verified;
+/// across volumes, decoded/decrypted and CRC-32/BLAKE2sp verified;
 /// solid, RAR 7.0 and older-unpack-version entries stay
 /// `Unsupported`.
 pub fn read_rar_entry_volumes(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
@@ -2801,6 +3298,7 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
         return Err(ArchiveError::Invalid("rar volume set is empty"));
     }
     let is_rar5 = parsed[0].is_rar5;
+    let archive_solid = parsed.iter().any(|volume| volume.archive_solid);
     let volume_count = parsed.len();
     let mut merged: Vec<RarEntry> = Vec::new();
     let mut pending: Option<RarEntry> = None;
@@ -2849,11 +3347,17 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                 };
                 if entry.name != whole.name
                     || entry.method != whole.method
+                    || entry.method_byte != whole.method_byte
                     || entry.algorithm_version != whole.algorithm_version
                     || entry.solid != whole.solid
                     || entry.encrypted != whole.encrypted
                     || entry.encryption != whole.encryption
+                    // Same salt repeated in every fragment header
+                    // when both carry one (a continuation may omit
+                    // it; a different one is another entry's).
                     || (entry.salt.is_some() && whole.salt.is_some() && entry.salt != whole.salt)
+                    || entry.reserved_compression_flags != whole.reserved_compression_flags
+                    || entry.unknown_size != whole.unknown_size
                     || entry.is_dir != whole.is_dir
                     || (!entry.unknown_size && !whole.unknown_size && entry.size != whole.size)
                 {
@@ -2871,6 +3375,16 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                 // fragment carries. The latest fragment wins.
                 if entry.data_crc32.is_some() {
                     whole.data_crc32 = entry.data_crc32;
+                }
+                // Same split for BLAKE2sp: non-final fragments'
+                // records hash their packed bytes (kept per
+                // fragment, verified on read), the final
+                // fragment's hashes the whole unpacked data.
+                whole
+                    .packed_fragment_blake2sp
+                    .extend(entry.packed_fragment_blake2sp);
+                if entry.blake2sp.is_some() {
+                    whole.blake2sp = entry.blake2sp;
                 }
                 whole.fragments.extend(entry.fragments);
                 if entry.split_after {
@@ -2915,6 +3429,11 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
         }
     }
     debug_assert!(pending.is_none());
+    if archive_solid {
+        // Mark after merging so fragment continuity above still
+        // compares the per-file flags the writer repeated.
+        mark_archive_solid(&mut merged, false);
+    }
     Ok(merged)
 }
 
@@ -2937,11 +3456,40 @@ pub fn list_rar_volumes_with_password(
     volumes: &[&[u8]],
     password: Option<&[u8]>,
 ) -> Result<Vec<RarEntry>> {
-    let parsed = volumes
-        .iter()
-        .map(|data| parse_volume(data, password))
-        .collect::<Result<Vec<_>>>()?;
+    let mut parsed = Vec::with_capacity(volumes.len());
+    for data in volumes {
+        parsed.push(
+            parse_volume(data, password)
+                .map_err(|e| split_volume_header_error(e, volumes.len() > 1))?,
+        );
+    }
     merge_volumes(parsed)
+}
+
+/// Rename a header-encryption password-required refusal when
+/// the archive is known to be a split-volume set (more than
+/// one volume supplied, or a set being sequenced from disk),
+/// so the failure is not mistaken for a missing volume.
+/// Other errors pass through unchanged; the renamed message
+/// still says password-required, because with the password
+/// the headers decrypt.
+fn split_volume_header_error(error: ArchiveError, in_volume_set: bool) -> ArchiveError {
+    if !in_volume_set {
+        return error;
+    }
+    match error {
+        ArchiveError::Unsupported("rar5 encrypted headers (password required)") => {
+            ArchiveError::Unsupported(
+                "rar5 encrypted headers in a split-volume set (password required)",
+            )
+        }
+        ArchiveError::Unsupported("rar4 encrypted headers (password required)") => {
+            ArchiveError::Unsupported(
+                "rar4 encrypted headers in a split-volume set (password required)",
+            )
+        }
+        other => other,
+    }
 }
 
 /// Shared extraction: pre-check every entry (zip-slip names,
@@ -3400,6 +3948,11 @@ pub fn load_rar_volume_set_with_limit_and_password(
         .unwrap_or_default();
     let dir = path.parent().unwrap_or_else(|| Path::new(""));
     let mut naming = parse_volume_naming(&file_name);
+    // Part naming and opening a later volume both prove a
+    // volume set even before any volume parses, which is how a
+    // header-encrypted first volume is reported.
+    let opened_as_set = matches!(naming, Some((VolumeNaming::Part { .. }, _)))
+        || matches!(naming, Some((_, index)) if index > 1);
     // Start from the first volume: opening part3 / .r01 finds
     // part1 / .rar beside it, or names it as missing.
     if let Some((scheme, index)) = &naming {
@@ -3434,7 +3987,8 @@ pub fn load_rar_volume_set_with_limit_and_password(
         }
         let data = read_volume_file(&volume_path, max_total_bytes.saturating_sub(total))?;
         total += data.len() as u64;
-        let volume = parse_volume(&data, password)?;
+        let volume = parse_volume(&data, password)
+            .map_err(|e| split_volume_header_error(e, opened_as_set || index > 1))?;
         if index > 1 && !volume.is_volume {
             return Err(ArchiveError::Invalid(
                 "rar continuation volume does not declare itself part of a volume set",
@@ -3563,11 +4117,16 @@ mod tests {
         compression_extra: u64,
         /// Header says the unpacked size is unknown.
         unknown_size: bool,
+        /// No CRC32 field (BLAKE2sp-only header, WinRAR -htb).
+        omit_crc: bool,
     }
 
     fn file_block(spec: &FileSpec) -> Vec<u8> {
         let mut fields = Vec::new();
-        let mut file_flags = FILE_FLAG_MTIME | FILE_FLAG_CRC32;
+        let mut file_flags = FILE_FLAG_MTIME;
+        if !spec.omit_crc {
+            file_flags |= FILE_FLAG_CRC32;
+        }
         if spec.directory {
             file_flags |= FILE_FLAG_DIRECTORY;
         }
@@ -3581,12 +4140,14 @@ mod tests {
         );
         vint(&mut fields, 0o100644); // unix attributes
         fields.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // mtime
-        fields.extend_from_slice(
-            &spec
-                .crc_override
-                .unwrap_or_else(|| crc32(spec.data))
-                .to_le_bytes(),
-        );
+        if !spec.omit_crc {
+            fields.extend_from_slice(
+                &spec
+                    .crc_override
+                    .unwrap_or_else(|| crc32(spec.data))
+                    .to_le_bytes(),
+            );
+        }
         vint(&mut fields, (spec.method << 7) | spec.compression_extra);
         vint(&mut fields, 1); // host OS: unix
         vint(&mut fields, spec.name.len() as u64);
@@ -3612,6 +4173,7 @@ mod tests {
             crc_override: None,
             compression_extra: 0,
             unknown_size: false,
+            omit_crc: false,
         }
     }
 
@@ -3672,8 +4234,76 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
     }
 
+    /// BLAKE2sp file-hash extra record (type 2, hash type 0).
+    fn hash_extra(digest: &[u8; 32]) -> Vec<u8> {
+        let mut payload = vec![0u8]; // hash type: BLAKE2sp
+        payload.extend_from_slice(digest);
+        extra_record(EXTRA_HASH, &payload)
+    }
+
     #[test]
-    fn compressed_garbage_is_invalid_not_misdecoded() {
+    fn blake2sp_hash_record_verified_stored_and_hash_only() {
+        // Digest computed independently (Python hashlib tree
+        // mode), not by the code under test.
+        let digest: [u8; 32] =
+            hex_bytes("281b5a3004eba37a2b7e1e18730fbeb4aa3a94395d67e9f0bf47116100312364")
+                .try_into()
+                .unwrap();
+        // CRC + hash, and hash-only (WinRAR -htb: no CRC field).
+        for omit_crc in [false, true] {
+            let mut spec = stored("hello.txt", b"hello rar");
+            spec.extra = hash_extra(&digest);
+            spec.omit_crc = omit_crc;
+            let data = archive(&[file_block(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert_eq!(entries[0].blake2sp(), Some(digest));
+            assert_eq!(entries[0].crc32().is_some(), !omit_crc);
+            assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"hello rar");
+        }
+        // Corrupt one data byte (header CRC recomputed by the
+        // builder, data CRC overridden to the original so only
+        // the hash can catch it): HashMismatch, nothing extracted.
+        let mut spec = stored("hello.txt", b"hello raR");
+        spec.extra = hash_extra(&digest);
+        // CRC of the corrupted data, so the CRC passes and the
+        // hash is the failing check.
+        spec.crc_override = Some(crc32(b"hello raR"));
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::HashMismatch { expected, .. }) if expected == digest
+        ));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(matches!(
+            extract_rar(&data, &dest),
+            Err(ArchiveError::HashMismatch { .. })
+        ));
+        assert!(!dest.join("hello.txt").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn blake2sp_unknown_hash_type_skipped_truncated_refused() {
+        // Unknown future hash type: skipped unverified.
+        let mut spec = stored("future.txt", b"hello rar");
+        let mut payload = vec![7u8];
+        payload.extend_from_slice(&[0u8; 32]);
+        spec.extra = extra_record(EXTRA_HASH, &payload);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].blake2sp(), None);
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"hello rar");
+        // BLAKE2sp record with a short digest: corrupt header.
+        let mut spec = stored("short.txt", b"hello rar");
+        spec.extra = extra_record(EXTRA_HASH, &[0u8, 1, 2, 3]);
+        let data = archive(&[file_block(&spec)]);
+        assert!(matches!(list_rar(&data), Err(ArchiveError::Invalid(_))));
+    }
+
+    #[test]
+    fn compressed_garbage_is_refused_not_misdecoded() {
         let mut spec = stored("packed.txt", b"not really compressed bytes");
         spec.method = 3;
         let data = archive(&[file_block(&spec)]);
@@ -3681,9 +4311,12 @@ mod tests {
         assert_eq!(entries[0].method, 3);
         assert!(!entries[0].is_stored());
         assert!(entries[0].is_readable());
+        // The garbage first byte claims a reserved block-size
+        // field width, so this refuses as a named Unsupported
+        // rather than a generic corrupt-stream error.
         assert!(matches!(
             read_rar_entry(&data, &entries[0]),
-            Err(ArchiveError::Invalid(_))
+            Err(ArchiveError::Unsupported(_))
         ));
         // Extract pre-checks: nothing is written.
         let dest = std::env::temp_dir().join(format!("crabby-rar-test-c-{}", std::process::id()));
@@ -3796,11 +4429,14 @@ mod tests {
         // Compressed+encrypted now decrypts then unpacks; this
         // fixture's payload is not a real compressed stream, so
         // with the password proven by the check value it fails
-        // as corrupt (Invalid), never as fake extracted bytes.
-        assert!(matches!(
+        // as a named refusal, never as fake extracted bytes.
+        // The decrypted payload's first block header carries a
+        // reserved size, named Unsupported by the PR #67
+        // stream-refusal depth (previously a generic Invalid).
+        assert_unsupported(
             read_rar_entry_with_password(&data, &entries[2], Some(RAR5_PASSWORD)),
-            Err(ArchiveError::Invalid(_))
-        ));
+            "rar5 reserved compressed block header size",
+        );
         // Extract with the password aborts unwritten on the
         // corrupt compressed entry (pre-check), so nothing is
         // written.
@@ -3976,6 +4612,7 @@ mod tests {
         ftime: u32,
         unp_size: Option<u64>,
         salt: bool,
+        salt_byte: u8,
         exttime: &'a [u8],
         high_sizes: Option<(u32, u32)>,
         crc_override: Option<u32>,
@@ -3996,6 +4633,7 @@ mod tests {
             ftime: (date << 16) | time,
             unp_size: None,
             salt: false,
+            salt_byte: 0xab,
             exttime: &[],
             high_sizes: None,
             crc_override: None,
@@ -4036,7 +4674,7 @@ mod tests {
         }
         fields.extend_from_slice(spec.name);
         if spec.salt {
-            fields.extend_from_slice(&[0xabu8; 8]);
+            fields.extend_from_slice(&[spec.salt_byte; 8]);
         }
         fields.extend_from_slice(spec.exttime);
         rar4_block(HEAD3_FILE, flags, &fields, spec.data)
@@ -4620,6 +5258,56 @@ mod tests {
     }
 
     #[test]
+    fn rar5_split_blake2sp_packed_fragments_and_unpacked() {
+        // Non-final fragment's hash record covers its packed
+        // bytes, the final fragment's covers the whole unpacked
+        // data (digests computed independently via Python
+        // hashlib tree mode).
+        let full: Vec<u8> = b"0123456789abcdef".repeat(8);
+        let frag_digest: [u8; 32] =
+            hex_bytes("2f31cdbdd61c2749dde071c3d9df52df0e4debd4e03891d209484c7196117b6b")
+                .try_into()
+                .unwrap();
+        let full_digest: [u8; 32] =
+            hex_bytes("8aa4f5af58b100069f2e29d8f519e6c80ecf0cc5dc4730d1c28fe7af86575e6c")
+                .try_into()
+                .unwrap();
+        let build = |first: &[u8]| {
+            let mut a = split_spec("big.bin", first, &full, FLAG_SPLIT_AFTER);
+            a.extra = hash_extra(&frag_digest);
+            let mut b = split_spec("big.bin", &full[64..], &full, FLAG_SPLIT_BEFORE);
+            b.extra = hash_extra(&full_digest);
+            (
+                rar5_volume(0, &[file_block(&a)], true),
+                rar5_volume(1, &[file_block(&b)], false),
+            )
+        };
+        let (v1, v2) = build(&full[..64]);
+        // A lone first volume lists the fragment without an
+        // unpacked hash (its record is the packed fragment's).
+        let lone = list_rar(&v1).unwrap();
+        assert_eq!(lone[0].blake2sp(), None);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries[0].blake2sp(), Some(full_digest));
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap(),
+            full
+        );
+        // Corrupt the first fragment's packed bytes (its CRC
+        // override still carries the full-data CRC, which the
+        // merged entry would only fail after reassembly): the
+        // packed-fragment hash catches it as HashMismatch.
+        let mut bad_first = full[..64].to_vec();
+        bad_first[0] ^= 0xff;
+        let (v1, v2) = build(&bad_first);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert!(matches!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+            Err(ArchiveError::HashMismatch { expected, .. }) if expected == frag_digest
+        ));
+    }
+
+    #[test]
     fn rar5_split_encrypted_stored_decrypts_across_volumes() {
         // Ciphertext sliced mid-block across two volumes; the
         // fragments reassemble before CBC decryption. Crypto
@@ -4736,7 +5424,8 @@ mod tests {
     fn rar5_split_compressed_encrypted_corrupt_and_evil() {
         let full = b"0123456789abcdef";
         // Garbage compressed split entry: merges for listing,
-        // read/extract fail Invalid and nothing is written. (A
+        // read/extract refuse (its first byte claims a reserved
+        // block-size field width) and nothing is written. (A
         // real compressed split entry decodes; see
         // rar5_compressed_literals_matches_and_repeats.)
         let mut a = split_spec("packed.bin", &full[..8], full, FLAG_SPLIT_AFTER);
@@ -4750,7 +5439,7 @@ mod tests {
         assert!(entries[0].split && !entries[0].is_stored());
         assert!(matches!(
             read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
-            Err(ArchiveError::Invalid(_))
+            Err(ArchiveError::Unsupported(_))
         ));
         let dest = std::env::temp_dir().join(format!("crabby-rar-mv-c-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
@@ -5453,6 +6142,82 @@ mod tests {
         // No check value, plain CRC: a wrong password surfaces as
         // wrong-password-or-corrupt from the unpack failure.
         let (data, _, _) = rar5_encrypted_compressed(&packed, &expected, false, false);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
+            expected
+        );
+        let err = read_rar_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn blake2sp_compressed_and_encrypted_tweaked() {
+        let (packed, expected) = abc_packed();
+        let digest = foundation::crypto::blake2sp(&expected);
+        // Plain compressed entry: hash over the unpacked bytes.
+        let mut spec = compressed_spec("abc.txt", &packed, &expected);
+        spec.extra = hash_extra(&digest);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].blake2sp(), Some(digest));
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        let mut bad = digest;
+        bad[0] ^= 0xff;
+        spec.extra = hash_extra(&bad);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::HashMismatch { .. })
+        ));
+
+        // Encrypted + tweaked: stored digest is the HMAC
+        // transform under the hash key, alongside the encryption
+        // record. Correct password reads; a tampered stored
+        // digest is HashMismatch (check value proves the
+        // password); a wrong password stays wrong-password.
+        let (_data, cipher, extra) = rar5_encrypted_compressed(&packed, &expected, true, true);
+        let keys = derive_rar5_keys(b"packed-pw", &[0x42u8; 16], 10).unwrap();
+        let tweaked = tweaked_blake2sp(&digest, &keys.hash_key);
+        let build = |stored: &[u8; 32]| {
+            let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+            spec.extra = extra.clone();
+            spec.extra.extend(hash_extra(stored));
+            spec.crc_override = Some(tweaked_crc32(crc32(&expected), &keys.hash_key));
+            archive(&[file_block(&spec)])
+        };
+        let data = build(&tweaked);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].blake2sp(), Some(tweaked));
+        assert!(entries[0].checksum_tweaked());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
+            expected
+        );
+        let err = read_rar_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        let mut bad = tweaked;
+        bad[31] ^= 0xff;
+        let data = build(&bad);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
+            Err(ArchiveError::HashMismatch { .. })
+        ));
+
+        // Encrypted, not tweaked, hash-only (no CRC, no check
+        // value): the plain hash is what catches a wrong
+        // password, reported as wrong-password-or-corrupt.
+        let (_data, cipher, extra) = rar5_encrypted_compressed(&packed, &expected, false, false);
+        let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+        spec.extra = extra;
+        spec.extra.extend(hash_extra(&digest));
+        spec.omit_crc = true;
+        let data = archive(&[file_block(&spec)]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(
             read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
@@ -6333,5 +7098,873 @@ mod tests {
         let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(b"empty.txt", &[], b""))]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
+    }
+
+    // ---- honest-refusal depth (solid / PPMd / VM / unknown
+    // compression features) ----
+    // All fixtures below are synthetic: hand-built headers over
+    // the spec-crafted streams above, plus a hand-built minimal
+    // RAR4 LZ block. No WinRAR/rar-produced archive is claimed.
+    const RAR4_LZ_PACKED_1: &str = "11111111111113c911237fee4e701011c23c3c718eeba53c8a68304d0be0551a19481c5d5a58dac8189c9bdddb88199bde081a9d5b5c1cc81bdd995c881d1a19481b185e9e48191bd9cb883fd2b0c0c4c8ccd0d4d8dce0e7f4fbfe5a3fe5affc822a72210fd0";
+    const RAR4_LZ_PLAIN_1: &[u8] = b"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. 01234567895678quick brown fox jumps over the lazy dog. The quickEND!";
+
+    fn assert_unsupported<T: std::fmt::Debug>(result: Result<T>, needle: &str) {
+        match result {
+            Err(ArchiveError::Unsupported(message)) => {
+                assert!(
+                    message.contains(needle),
+                    "message {message:?} should name {needle:?}"
+                );
+            }
+            other => panic!("expected Unsupported naming {needle:?}, got {other:?}"),
+        }
+    }
+
+    fn assert_extract_writes_nothing(data: &[u8], tag: &str, needle: &str) {
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar-refuse-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert_unsupported(extract_rar(data, &dest), needle);
+        assert!(!dest.exists(), "refused extract must write nothing");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rar5_header_refusals_are_named_up_front() {
+        // A decodable stream under each header feature: refusal
+        // must come from the header, before any decoding.
+        let (packed, expected) = abc_packed();
+        let cases: [(u64, u64, &str); 6] = [
+            (3, 0x40, "rar5 solid compressed entry"),
+            (3, 1, "rar 7.0 compression algorithm version 1"),
+            (3, 2, "rar unknown compression algorithm version"),
+            (6, 0, "rar5 unknown compression method"),
+            (7, 0, "rar5 unknown compression method"),
+            (3, 1 << 14, "rar5 reserved compression-information flags"),
+        ];
+        for (index, (method, extra, needle)) in cases.into_iter().enumerate() {
+            let mut spec = compressed_spec("abc.txt", &packed, &expected);
+            spec.method = method;
+            spec.compression_extra = extra;
+            let data = archive(&[file_block(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert_eq!(entries.len(), 1, "case {index} still lists");
+            assert!(!entries[0].is_readable(), "case {index}");
+            assert!(
+                entries[0]
+                    .unsupported_reason()
+                    .is_some_and(|r| r.contains(needle)),
+                "case {index}: {:?}",
+                entries[0].unsupported_reason()
+            );
+            assert_unsupported(read_rar_entry(&data, &entries[0]), needle);
+            assert_extract_writes_nothing(&data, &format!("rar5-{index}"), needle);
+        }
+        // Stored data at an unrecognized algorithm version also
+        // refuses: the header semantics themselves are unknown.
+        for (extra, needle) in [
+            (1u64, "rar 7.0 compression algorithm version 1"),
+            (9, "rar unknown compression algorithm version"),
+        ] {
+            let mut spec = stored("plain.txt", b"plain");
+            spec.compression_extra = extra;
+            let data = archive(&[file_block(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert!(!entries[0].is_stored() && !entries[0].is_readable());
+            assert_unsupported(read_rar_entry(&data, &entries[0]), needle);
+        }
+        // A good entry before a refused one: extract pre-checks,
+        // so the good file is not written either.
+        let mut bad = compressed_spec("abc.txt", &packed, &expected);
+        bad.method = 6;
+        let data = archive(&[file_block(&stored("good.txt", b"good")), file_block(&bad)]);
+        assert_extract_writes_nothing(&data, "rar5-good-first", "unknown compression method");
+    }
+
+    #[test]
+    fn archive_level_solid_marks_later_entries() {
+        let (packed, expected) = abc_packed();
+        let solid_archive = |blocks: &[Vec<u8>]| {
+            let mut out = RAR5_SIGNATURE.to_vec();
+            out.extend_from_slice(&block(HEADER_MAIN, 0, &[0x04], &[], &[])); // solid
+            for b in blocks {
+                out.extend_from_slice(b);
+            }
+            out.extend_from_slice(&end_header());
+            out
+        };
+        // First compressed entry is self-contained and reads;
+        // the second is solid by archive declaration alone (its
+        // per-file flag is clear) and refuses by name.
+        let data = solid_archive(&[
+            file_block(&compressed_spec("one.txt", &packed, &expected)),
+            file_block(&compressed_spec("two.txt", &packed, &expected)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].solid && entries[0].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        assert!(entries[1].solid && !entries[1].is_readable());
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar5 solid");
+        // A leading directory contributes no dictionary, so the
+        // first data entry after it still reads.
+        let dir = FileSpec {
+            directory: true,
+            ..stored("docs", b"")
+        };
+        let data = solid_archive(&[
+            file_block(&dir),
+            file_block(&compressed_spec("one.txt", &packed, &expected)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected);
+        // A stored first entry does feed the dictionary: the
+        // compressed entry after it is solid.
+        let data = solid_archive(&[
+            file_block(&stored("seed.txt", b"seed")),
+            file_block(&compressed_spec("two.txt", &packed, &expected)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].is_readable());
+        assert!(entries[1].solid);
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar5 solid");
+
+        // RAR4 MHD_SOLID behaves the same.
+        let packed4 = hex_bytes(RAR4_LZ_PACKED_1);
+        let mut out = RAR4_SIGNATURE.to_vec();
+        out.extend_from_slice(&rar4_main(MHD_SOLID));
+        out.extend_from_slice(&rar4_file(&rar4_stored(b"seed.txt", b"seed")));
+        out.extend_from_slice(&rar4_file(&rar4_compressed_spec(
+            b"two.txt",
+            &packed4,
+            RAR4_LZ_PLAIN_1,
+        )));
+        out.extend_from_slice(&rar4_end());
+        let entries = list_rar(&out).unwrap();
+        assert!(entries[0].is_readable());
+        assert!(entries[1].solid && !entries[1].is_readable());
+        assert_unsupported(read_rar_entry(&out, &entries[1]), "rar4 solid");
+    }
+
+    #[test]
+    fn rar4_header_refusals_are_named_up_front() {
+        let packed = hex_bytes(RAR4_LZ_PACKED_1);
+        for (version, needle) in [
+            (15u8, "unpack version 15 (RAR 1.5)"),
+            (20, "unpack version 20 (RAR 2.0)"),
+            (26, "unpack version 26 (RAR 2.6)"),
+        ] {
+            let mut spec = rar4_compressed_spec(b"packed.txt", &packed, RAR4_LZ_PLAIN_1);
+            spec.unp_ver = version;
+            let data = rar4_archive(&[rar4_file(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert!(!entries[0].is_readable());
+            assert!(entries[0]
+                .unsupported_reason()
+                .is_some_and(|r| r.contains(needle)));
+            assert_unsupported(read_rar_entry(&data, &entries[0]), needle);
+            // Stored entries at the same old version still read:
+            // stored bytes need no dictionary or algorithm.
+            let mut spec = rar4_stored(b"plain.txt", b"plain");
+            spec.unp_ver = version;
+            let data = rar4_archive(&[rar4_file(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert!(entries[0].is_stored() && entries[0].is_readable());
+            assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"plain");
+        }
+        // Unknown unpack version refuses compressed and stored.
+        for (method, version) in [(0x33u8, 30u8), (0x30, 99)] {
+            let mut spec = rar4_stored(b"odd.txt", b"odd");
+            spec.method = method;
+            spec.unp_ver = version;
+            let data = rar4_archive(&[rar4_file(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert!(!entries[0].is_readable());
+            assert_unsupported(
+                read_rar_entry(&data, &entries[0]),
+                "rar4 unknown unpack version",
+            );
+        }
+        // Unknown method bytes list (the rest of the archive
+        // lists too) and refuse by name, byte preserved.
+        for byte in [0x36u8, 0x2f, 0x00] {
+            let mut spec = rar4_stored(b"odd.txt", b"odd");
+            spec.method = byte;
+            let data = rar4_archive(&[
+                rar4_file(&rar4_stored(b"good.txt", b"good")),
+                rar4_file(&spec),
+            ]);
+            let entries = list_rar(&data).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1].method, 0xff);
+            assert_eq!(entries[1].method_byte, Some(byte));
+            assert!(!entries[1].is_readable() && !entries[1].is_stored());
+            assert_unsupported(
+                read_rar_entry(&data, &entries[1]),
+                "rar4 unknown compression method byte",
+            );
+            assert_extract_writes_nothing(
+                &data,
+                &format!("rar4-method-{byte:02x}"),
+                "unknown compression method byte",
+            );
+        }
+        // Solid RAR4 names the generation.
+        let mut spec = rar4_compressed_spec(b"packed.txt", &packed, RAR4_LZ_PLAIN_1);
+        spec.flags = LHD_SOLID;
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "rar4 solid compressed entry",
+        );
+    }
+
+    /// Hand-built minimal RAR4 version-29 LZ block: incomplete
+    /// Huffman table with only 'a' (code 00), end-of-block 256
+    /// (01) and VM-filter 257 (10) at length 2, delta-coded
+    /// through a two-symbol pre-code. `tail` appends raw bits
+    /// after the table; the caller adds commands.
+    fn rar4_minimal_lz_block() -> BitWriter {
+        let mut writer = BitWriter::default();
+        writer.bits(0, 1); // LZ block, not PPMd
+        writer.bits(0, 1); // fresh table
+                           // Pre-code lengths: symbol 0 and 2 at length 1, rest 0
+                           // (nibbles 1, 0, 1, then a 17-zero escape run).
+        for nibble in [1u32, 0, 1, 15, 15] {
+            writer.bits(nibble, 4);
+        }
+        // 404 delta lengths: pre-code symbol 2 (bit 1) for the
+        // three used main symbols, symbol 0 (bit 0) elsewhere.
+        for i in 0..RAR4_TABLE_SIZE {
+            writer.bits(u32::from([97, 256, 257].contains(&i)), 1);
+        }
+        writer
+    }
+
+    #[test]
+    fn rar4_ppmd_and_vm_refusals_no_partial_output() {
+        // PPMd as a later block, after an LZ block produced a
+        // byte and declared a fresh table block follows.
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b00, 2); // literal 'a'
+        writer.bits(0b01, 2); // end of block
+        writer.bits(1, 1); // a fresh block follows
+        while writer.nbits % 8 != 0 {
+            writer.bits(0, 1); // byte-align
+        }
+        writer.bits(0x80, 8); // PPMd block flag byte
+        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"ab");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "rar4 PPMd compressed block",
+        );
+
+        // VM-filter command after a literal: refused by name,
+        // the literal is never returned as partial output.
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b00, 2); // literal 'a'
+        writer.bits(0b10, 2); // VM filter command
+        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"ab");
+        let data = rar4_archive(&[
+            rar4_file(&rar4_stored(b"good.txt", b"good")),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
+        assert_extract_writes_nothing(&data, "rar4-vm", "rar4 VM filter");
+
+        // PPMd-flagged empty entry refuses; an LZ-marked empty
+        // entry is accepted as empty.
+        let spec = rar4_compressed_spec(b"empty.txt", &[0x80], b"");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(read_rar_entry(&data, &entries[0]), "rar4 PPMd");
+        let spec = rar4_compressed_spec(b"empty.txt", &[0x00], b"");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
+    }
+
+    #[test]
+    fn rar5_stream_refusals_are_named() {
+        // Unknown output filter types (kinds 4-7) refuse as
+        // Unsupported, distinct from a corrupt filter length.
+        for kind in [4u32, 7] {
+            let mut writer = BitWriter::default();
+            writer.tables();
+            writer.filter(0, 8, kind, None);
+            for byte in b"abcdefgh" {
+                writer.literal(*byte);
+            }
+            let packed = compressed_block(writer, true, true);
+            let data = archive(&[file_block(&compressed_spec("f.bin", &packed, b"abcdefgh"))]);
+            let entries = list_rar(&data).unwrap();
+            assert_unsupported(
+                read_rar_entry(&data, &entries[0]),
+                "rar5 unknown output filter type",
+            );
+        }
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.filter(0, 3, 1, None); // E8 but length below minimum
+        for byte in b"abcdefgh" {
+            writer.literal(*byte);
+        }
+        let packed = compressed_block(writer, true, true);
+        let data = archive(&[file_block(&compressed_spec("f.bin", &packed, b"abcdefgh"))]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // Reserved compressed-block header size refuses by name.
+        let packed = vec![0x40 | (3 << 3) | 7, 0, 1, 0, 0, 0];
+        let data = archive(&[file_block(&compressed_spec("x.bin", &packed, b"x"))]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "rar5 reserved compressed block header size",
+        );
+    }
+
+    #[test]
+    fn solid_split_entries_refuse_by_feature_not_split() {
+        // A lone solid fragment names solid (it would refuse in
+        // the complete set too), and the merged split entry
+        // refuses the same way through the volume reader.
+        let (packed, expected) = abc_packed();
+        let half = packed.len() / 2;
+        let mut a = split_spec("abc.txt", &packed[..half], &expected, FLAG_SPLIT_AFTER);
+        a.method = 3;
+        a.compression_extra = 0x40;
+        let mut b = split_spec("abc.txt", &packed[half..], &expected, FLAG_SPLIT_BEFORE);
+        b.method = 3;
+        b.compression_extra = 0x40;
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let entries = list_rar(&v1).unwrap();
+        assert_unsupported(read_rar_entry(&v1, &entries[0]), "rar5 solid");
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert!(entries[0].split && entries[0].solid && !entries[0].is_readable());
+        assert_unsupported(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+            "rar5 solid",
+        );
+        let dest = std::env::temp_dir().join(format!(
+            "crabby-rar-refuse-solid-split-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dest);
+        assert_unsupported(extract_rar_volumes(&[&v1, &v2], &dest), "rar5 solid");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    // ---- split-volume compressed / encrypted depth ----
+    // Fixtures are synthetic (spec-shaped headers over the
+    // spec-crafted compressed streams above; encrypted entries
+    // carry placeholder ciphertext). No WinRAR/rar-produced
+    // archive is claimed. Reconciled with main's RAR
+    // encryption: decryptable encrypted entries (RAR5 AES-256 /
+    // RAR4 AES-128, stored or non-solid compressed, split or
+    // not) have no unsupported reason and ask for their
+    // password; only entries a password cannot help with refuse
+    // by exact combination.
+
+    /// Spec-shaped RAR5 file-encryption extra record payload:
+    /// version 0, flags 0 (no password check value), KDF count
+    /// 15, 16-byte salt, 16-byte IV. Synthetic placeholder
+    /// parameters; ciphertext in fixtures using it is not real
+    /// AES output and must never be returned as plaintext.
+    fn encryption_payload(salt_byte: u8) -> Vec<u8> {
+        let mut payload = vec![0u8, 0, 15];
+        payload.extend_from_slice(&[salt_byte; 16]);
+        payload.extend_from_slice(&[0x5au8; 16]);
+        payload
+    }
+
+    fn rar4_volume(blocks: &[Vec<u8>], more: bool) -> Vec<u8> {
+        let mut out = RAR4_SIGNATURE.to_vec();
+        out.extend_from_slice(&rar4_main(MHD_VOLUME));
+        for block in blocks {
+            out.extend_from_slice(block);
+        }
+        out.extend_from_slice(&rar4_block(
+            HEAD3_ENDARC,
+            if more { EARC_NEXT_VOLUME } else { 0 },
+            &[],
+            &[],
+        ));
+        out
+    }
+
+    #[test]
+    fn split_compressed_every_cut_point_both_generations() {
+        // RAR5: the volume boundary may fall at any byte of the
+        // packed stream, including empty first/last fragments;
+        // fragments reassemble before decoding.
+        let (packed, expected) = abc_packed();
+        for cut in 0..=packed.len() {
+            let mut a = split_spec("abc.txt", &packed[..cut], &expected, FLAG_SPLIT_AFTER);
+            a.method = 3;
+            let mut b = split_spec("abc.txt", &packed[cut..], &expected, FLAG_SPLIT_BEFORE);
+            b.method = 3;
+            let v1 = rar5_volume(0, &[file_block(&a)], true);
+            let v2 = rar5_volume(1, &[file_block(&b)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert_eq!(entries.len(), 1, "rar5 cut {cut}");
+            assert!(
+                entries[0].split && entries[0].is_readable(),
+                "rar5 cut {cut}"
+            );
+            assert_eq!(entries[0].fragment_count(), 2, "rar5 cut {cut}");
+            assert_eq!(
+                read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap(),
+                expected,
+                "rar5 cut {cut}"
+            );
+        }
+        // Three volumes, 1-byte outer fragments, through extract.
+        let mut a = split_spec("abc.txt", &packed[..1], &expected, FLAG_SPLIT_AFTER);
+        a.method = 3;
+        let mut b = split_spec(
+            "abc.txt",
+            &packed[1..packed.len() - 1],
+            &expected,
+            FLAG_SPLIT_BEFORE | FLAG_SPLIT_AFTER,
+        );
+        b.method = 3;
+        let mut c = split_spec(
+            "abc.txt",
+            &packed[packed.len() - 1..],
+            &expected,
+            FLAG_SPLIT_BEFORE,
+        );
+        c.method = 3;
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], true);
+        let v3 = rar5_volume(2, &[file_block(&c)], false);
+        let dest = std::env::temp_dir().join(format!("crabby-rar-split5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let written = extract_rar_volumes(&[&v1, &v2, &v3], &dest).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(fs::read(dest.join("abc.txt")).unwrap(), expected);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4 version-29: same every-cut-point sweep, with
+        // proper volume main/end headers (MHD_VOLUME,
+        // EARC_NEXT_VOLUME).
+        let (packed4, expected4) = rar4_abc_packed();
+        let frag4 = |part: &[u8], flags: u16| {
+            let mut spec = rar4_compressed_spec(b"packed.txt", part, &expected4);
+            spec.flags = flags;
+            rar4_file(&spec)
+        };
+        for cut in 0..=packed4.len() {
+            let v1 = rar4_volume(&[frag4(&packed4[..cut], LHD_SPLIT_AFTER)], true);
+            let v2 = rar4_volume(&[frag4(&packed4[cut..], LHD_SPLIT_BEFORE)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert_eq!(entries.len(), 1, "rar4 cut {cut}");
+            assert!(
+                entries[0].split && entries[0].is_readable(),
+                "rar4 cut {cut}"
+            );
+            assert_eq!(
+                read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap(),
+                expected4,
+                "rar4 cut {cut}"
+            );
+        }
+        // Three RAR4 volumes through extract.
+        let v1 = rar4_volume(&[frag4(&packed4[..1], LHD_SPLIT_AFTER)], true);
+        let v2 = rar4_volume(
+            &[frag4(
+                &packed4[1..packed4.len() - 1],
+                LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER,
+            )],
+            true,
+        );
+        let v3 = rar4_volume(
+            &[frag4(&packed4[packed4.len() - 1..], LHD_SPLIT_BEFORE)],
+            false,
+        );
+        let dest = std::env::temp_dir().join(format!("crabby-rar-split4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let written = extract_rar_volumes(&[&v1, &v2, &v3], &dest).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(fs::read(dest.join("packed.txt")).unwrap(), expected4);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn split_encrypted_refusals_are_distinct() {
+        let full = b"0123456789abcdef";
+        // Decryptable RAR5 encrypted split entries, stored and
+        // compressed: no unsupported reason, marked decryptable,
+        // and without a password they ask for one (generation
+        // named) instead of refusing as unsupported. A lone
+        // fragment names the split, because the complete set
+        // plus password would read it.
+        for method in [0u64, 3] {
+            let mut a = split_spec("secret.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+            a.method = method;
+            a.extra = extra_record(EXTRA_ENCRYPTION, &encryption_payload(0));
+            let mut b = split_spec("secret.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+            b.method = method;
+            b.extra = extra_record(EXTRA_ENCRYPTION, &encryption_payload(0));
+            let v1 = rar5_volume(0, &[file_block(&a)], true);
+            let v2 = rar5_volume(1, &[file_block(&b)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].encrypted && entries[0].split && !entries[0].is_readable());
+            assert!(entries[0].is_decryptable(), "method {method}");
+            assert_eq!(entries[0].unsupported_reason(), None, "method {method}");
+            assert_eq!(entries[0].fragment_count(), 2);
+            assert_unsupported(
+                read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+                "rar5 encrypted entry (password required)",
+            );
+            let dest = std::env::temp_dir().join(format!(
+                "crabby-rar-enc-split5-{method}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dest);
+            assert_unsupported(
+                extract_rar_volumes(&[&v1, &v2], &dest),
+                "rar5 encrypted entry (password required)",
+            );
+            assert!(!dest.exists(), "refused extract must write nothing");
+            let lone = list_rar(&v1).unwrap();
+            assert_unsupported(read_rar_entry(&v1, &lone[0]), "rar multi-volume entry");
+        }
+        // Malformed-record RAR5 encrypted entries are the
+        // still-unsupported combination: exact split/stored/
+        // compressed wording, and a lone fragment names the
+        // malformed record rather than a missing volume.
+        for (method, needle) in [
+            (
+                0u64,
+                "rar5 encrypted split-volume stored entry with malformed encryption record",
+            ),
+            (
+                3,
+                "rar5 encrypted split-volume compressed entry with malformed encryption record",
+            ),
+        ] {
+            let mut a = split_spec("secret.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+            a.method = method;
+            a.extra = extra_record(EXTRA_ENCRYPTION, &[0u8; 24]);
+            let mut b = split_spec("secret.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+            b.method = method;
+            b.extra = extra_record(EXTRA_ENCRYPTION, &[0u8; 24]);
+            let v1 = rar5_volume(0, &[file_block(&a)], true);
+            let v2 = rar5_volume(1, &[file_block(&b)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert!(!entries[0].is_decryptable());
+            assert!(
+                entries[0]
+                    .unsupported_reason()
+                    .is_some_and(|r| r.contains(needle)),
+                "{:?}",
+                entries[0].unsupported_reason()
+            );
+            assert_unsupported(read_rar_entry_volumes(&[&v1, &v2], &entries[0]), needle);
+            let lone = list_rar(&v1).unwrap();
+            assert_unsupported(read_rar_entry(&v1, &lone[0]), needle);
+        }
+        // Unsplit malformed-record entries name the unsplit form.
+        for (method, needle) in [
+            (
+                0u64,
+                "rar5 encrypted stored entry with malformed encryption record",
+            ),
+            (
+                3,
+                "rar5 encrypted compressed entry with malformed encryption record",
+            ),
+        ] {
+            let mut spec = stored("secret.bin", full);
+            spec.method = method;
+            spec.extra = extra_record(EXTRA_ENCRYPTION, &[0u8; 24]);
+            let data = archive(&[file_block(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert!(entries[0].encrypted && !entries[0].split);
+            assert_unsupported(read_rar_entry(&data, &entries[0]), needle);
+        }
+
+        // RAR4 decryptable encrypted split entries (salt repeated
+        // in each fragment header): password-required, no reason.
+        for method in [0x30u8, 0x33] {
+            let frag = |part: &'static [u8], flags: u16| {
+                let mut spec = rar4_stored(b"secret.bin", part);
+                spec.method = method;
+                spec.flags = flags | LHD_PASSWORD;
+                spec.salt = true;
+                spec.unp_size = Some(full.len() as u64);
+                spec.crc_override = Some(crc32(full));
+                rar4_file(&spec)
+            };
+            let v1 = rar4_volume(&[frag(b"01234567", LHD_SPLIT_AFTER)], true);
+            let v2 = rar4_volume(&[frag(b"89abcdef", LHD_SPLIT_BEFORE)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].encrypted && entries[0].split && entries[0].is_decryptable());
+            assert_eq!(entries[0].unsupported_reason(), None);
+            assert_unsupported(
+                read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+                "rar4 encrypted entry (password required)",
+            );
+            let lone = list_rar(&v1).unwrap();
+            assert_unsupported(read_rar_entry(&v1, &lone[0]), "rar multi-volume entry");
+        }
+        // RAR4 still-unsupported encrypted split combinations:
+        // solid (stored/compressed), pre-AES, and saltless.
+        let rar4_case = |method: u8, extra_flags: u16, salt: bool, unp_ver: u8, needle: &str| {
+            let frag = |part: &'static [u8], flags: u16| {
+                let mut spec = rar4_stored(b"secret.bin", part);
+                spec.method = method;
+                spec.flags = flags | LHD_PASSWORD | extra_flags;
+                spec.salt = salt;
+                spec.unp_ver = unp_ver;
+                spec.unp_size = Some(full.len() as u64);
+                spec.crc_override = Some(crc32(full));
+                rar4_file(&spec)
+            };
+            let v1 = rar4_volume(&[frag(b"01234567", LHD_SPLIT_AFTER)], true);
+            let v2 = rar4_volume(&[frag(b"89abcdef", LHD_SPLIT_BEFORE)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert!(!entries[0].is_decryptable(), "{needle}");
+            assert!(
+                entries[0]
+                    .unsupported_reason()
+                    .is_some_and(|r| r.contains(needle)),
+                "{:?}",
+                entries[0].unsupported_reason()
+            );
+            assert_unsupported(read_rar_entry_volumes(&[&v1, &v2], &entries[0]), needle);
+            let lone = list_rar(&v1).unwrap();
+            assert_unsupported(read_rar_entry(&v1, &lone[0]), needle);
+        };
+        rar4_case(
+            0x30,
+            LHD_SOLID,
+            true,
+            29,
+            "rar4 encrypted split-volume solid stored entry",
+        );
+        rar4_case(
+            0x33,
+            LHD_SOLID,
+            true,
+            29,
+            "rar4 encrypted split-volume solid compressed entry",
+        );
+        rar4_case(
+            0x30,
+            0,
+            true,
+            20,
+            "rar4 encrypted split-volume stored entry from the pre-AES",
+        );
+        rar4_case(
+            0x33,
+            0,
+            true,
+            26,
+            "rar4 encrypted split-volume compressed entry from the pre-AES",
+        );
+        rar4_case(
+            0x30,
+            0,
+            false,
+            29,
+            "rar4 encrypted split-volume stored entry without a salt",
+        );
+        rar4_case(
+            0x33,
+            0,
+            false,
+            29,
+            "rar4 encrypted split-volume compressed entry without a salt",
+        );
+    }
+
+    #[test]
+    fn header_encrypted_and_fragment_mismatch_refusals() {
+        let full = b"0123456789abcdef";
+        // RAR5 header-encrypted volume without a password:
+        // generation named alone, split-volume set named when a
+        // set is supplied, whichever position it occupies. With
+        // a password these decrypt (covered by the fixture
+        // tests); the refusal stays password-required.
+        let mut enc5 = RAR5_SIGNATURE.to_vec();
+        enc5.extend_from_slice(&block(HEADER_ENCRYPTION, 0, &[0, 0, 15], &[0u8; 16], &[]));
+        assert_unsupported(
+            list_rar(&enc5),
+            "rar5 encrypted headers (password required)",
+        );
+        let plain_v2 = rar5_volume(1, &[file_block(&stored("a.txt", b"a"))], false);
+        assert_unsupported(
+            list_rar_volumes(&[&enc5, &plain_v2]),
+            "rar5 encrypted headers in a split-volume set (password required)",
+        );
+        let split_v1 = rar5_volume(
+            0,
+            &[file_block(&split_spec(
+                "big.bin",
+                &full[..8],
+                full,
+                FLAG_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        assert_unsupported(
+            list_rar_volumes(&[&split_v1, &enc5]),
+            "rar5 encrypted headers in a split-volume set (password required)",
+        );
+        let dest = std::env::temp_dir().join(format!("crabby-rar-hdrenc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert_unsupported(
+            extract_rar_volumes(&[&split_v1, &enc5], &dest),
+            "rar5 encrypted headers in a split-volume set (password required)",
+        );
+        assert!(!dest.exists());
+
+        // RAR4 header-encrypted volume (MHD_PASSWORD), same
+        // distinction.
+        let mut enc4 = RAR4_SIGNATURE.to_vec();
+        enc4.extend_from_slice(&rar4_main(MHD_VOLUME | MHD_PASSWORD));
+        enc4.extend_from_slice(&rar4_end());
+        assert_unsupported(
+            list_rar(&enc4),
+            "rar4 encrypted headers (password required)",
+        );
+        let mut plain4_v1 = RAR4_SIGNATURE.to_vec();
+        plain4_v1.extend_from_slice(&rar4_main(MHD_VOLUME));
+        let mut frag = rar4_stored(b"big.bin", b"01234567");
+        frag.flags = LHD_SPLIT_AFTER;
+        frag.unp_size = Some(full.len() as u64);
+        frag.crc_override = Some(crc32(full));
+        plain4_v1.extend_from_slice(&rar4_file(&frag));
+        plain4_v1.extend_from_slice(&rar4_block(HEAD3_ENDARC, EARC_NEXT_VOLUME, &[], &[]));
+        assert_unsupported(
+            list_rar_volumes(&[&plain4_v1, &enc4]),
+            "rar4 encrypted headers in a split-volume set (password required)",
+        );
+
+        // On disk: part naming proves the set before parsing,
+        // so a header-encrypted first volume reports the
+        // split-volume form, not a missing volume.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-rar-hdrenc-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("set.part1.rar"), &enc5).unwrap();
+        fs::write(dir.join("set.part2.rar"), &plain_v2).unwrap();
+        assert_unsupported(
+            load_rar_volume_set(&dir.join("set.part1.rar")),
+            "rar5 encrypted headers in a split-volume set (password required)",
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Malformed RAR5 encryption records list as encrypted
+        // (listing resilience) and refuse precisely on read:
+        // too short for salt/IV, and password-check flag set
+        // without the check value.
+        let mut spec = stored("secret.bin", full);
+        spec.extra = extra_record(EXTRA_ENCRYPTION, &[0u8; 24]);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].encrypted && !entries[0].is_decryptable());
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "rar5 encrypted stored entry with malformed encryption record",
+        );
+        let mut payload = vec![0u8, 1, 15]; // version, check-present, KDF
+        payload.extend_from_slice(&[0u8; 32]); // salt + IV, no check value
+        let mut spec = stored("secret.bin", full);
+        spec.extra = extra_record(EXTRA_ENCRYPTION, &payload);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].encrypted && !entries[0].is_decryptable());
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "rar5 encrypted stored entry with malformed encryption record",
+        );
+
+        // Fragments whose repeated encryption parameters differ
+        // do not merge: RAR5 record salt, then RAR4 salt.
+        let mut a = split_spec("secret.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+        a.extra = extra_record(EXTRA_ENCRYPTION, &encryption_payload(0));
+        let mut b = split_spec("secret.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+        b.extra = extra_record(EXTRA_ENCRYPTION, &encryption_payload(1));
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        assert!(matches!(
+            list_rar_volumes(&[&v1, &v2]),
+            Err(ArchiveError::Invalid(
+                "rar split continuation does not match the entry it continues"
+            ))
+        ));
+        let frag = |part: &'static [u8], flags: u16, salt_byte: u8| {
+            let mut spec = rar4_stored(b"secret.bin", part);
+            spec.flags = flags | LHD_PASSWORD;
+            spec.salt = true;
+            spec.salt_byte = salt_byte;
+            spec.unp_size = Some(full.len() as u64);
+            spec.crc_override = Some(crc32(full));
+            rar4_file(&spec)
+        };
+        let v1 = rar4_volume(&[frag(b"01234567", LHD_SPLIT_AFTER, 0xab)], true);
+        let v2 = rar4_volume(&[frag(b"89abcdef", LHD_SPLIT_BEFORE, 0xcd)], false);
+        assert!(matches!(
+            list_rar_volumes(&[&v1, &v2]),
+            Err(ArchiveError::Invalid(
+                "rar split continuation does not match the entry it continues"
+            ))
+        ));
+
+        // Continuation header drift beyond encryption also
+        // refuses to merge: RAR5 unknown-size flag or reserved
+        // compression flags present on only one fragment.
+        let mut a = split_spec("big.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+        a.unknown_size = true;
+        let b = split_spec("big.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        assert!(matches!(
+            list_rar_volumes(&[&v1, &v2]),
+            Err(ArchiveError::Invalid(
+                "rar split continuation does not match the entry it continues"
+            ))
+        ));
+        let mut a = split_spec("big.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+        a.compression_extra = 1 << 14;
+        let b = split_spec("big.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        assert!(matches!(
+            list_rar_volumes(&[&v1, &v2]),
+            Err(ArchiveError::Invalid(
+                "rar split continuation does not match the entry it continues"
+            ))
+        ));
+        // An unknown RAR4 method byte lists (method reported as
+        // 0xff, raw byte kept) and refuses by name on read,
+        // rather than failing the whole listing at parse time.
+        let mut spec = rar4_stored(b"odd.bin", b"01234567");
+        spec.method = 0x36;
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].method, 0xff);
+        assert_eq!(entries[0].method_byte, Some(0x36));
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "unknown compression method byte",
+        );
     }
 }

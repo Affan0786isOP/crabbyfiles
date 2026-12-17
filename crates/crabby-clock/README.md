@@ -22,11 +22,15 @@ cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --store ~/alarms.cra
 cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --theme glass --tab alarms --render out.png
 ```
 
-Alarms, timers and focus state persist only with
-`--store PATH` (atomic write-temp-then-rename; legacy v1
-alarm files still load). A running timer records its absolute
-end, so one that expired while the app was closed restores
-as Finished. The stopwatch is session state by design.
+Alarms, timers, focus, stopwatch, pins and preferences
+persist only with `--store PATH` (atomic
+write-temp-then-rename; v2/v3 stores and legacy v1 alarm
+files still load). A running timer or focus phase records
+its absolute end, so it keeps counting across a restart; one
+that expired while the app was closed restores as Finished
+(timer) or completes exactly that one phase and arms the
+next, labelled (focus). A paused focus phase keeps its
+remaining time.
 
 ## Window
 
@@ -73,8 +77,9 @@ source was used.
   as a parameter for deterministic tests.
 - `dst` — DST rule families, effective offset and next
   transition per city.
-- `persist` — strict line-oriented v2 store (alarms, timers,
-  focus), atomic save, legacy v1 alarm files still load.
+- `persist` — strict line-oriented v4 store (alarms, timers,
+  focus incl. running/paused phase, stopwatch, pins, prefs),
+  atomic save, v2/v3 stores and legacy v1 alarm files load.
 - `agent` — semantic facade: list/next-alarm/world-clock/
   focus reads, add/enable/delete alarm and add timer behind
   permissions + confirmation, audit trail.

@@ -348,6 +348,14 @@ impl Document {
         self.media_env.dark = dark;
     }
 
+    /// Set the `resolution` media feature / `devicePixelRatio`
+    /// (device px per CSS px; the shell passes page zoom).
+    pub fn set_media_resolution(&mut self, dppx: f32) {
+        if dppx.is_finite() && dppx > 0.0 {
+            self.media_env.resolution_dppx = dppx;
+        }
+    }
+
     /// All `@font-face` rules from inline + external sheets.
     pub fn font_faces(&self) -> Vec<crate::webfonts::FontFace> {
         self.stylesheets
@@ -1811,6 +1819,10 @@ pub struct MediaEnv {
     pub height: f32,
     pub dark: bool,
     pub reduced_motion: bool,
+    /// Device pixels per CSS pixel (`resolution` feature and
+    /// JS `devicePixelRatio`). The shell sets this from the
+    /// page zoom; 1.0 until it does.
+    pub resolution_dppx: f32,
 }
 
 impl Default for MediaEnv {
@@ -1820,6 +1832,7 @@ impl Default for MediaEnv {
             height: 800.0,
             dark: false,
             reduced_motion: false,
+            resolution_dppx: 1.0,
         }
     }
 }
@@ -1828,7 +1841,12 @@ impl Default for MediaEnv {
 pub struct MediaQuery {
     pub negate: bool,
     pub media_type: Option<String>,
-    /// `(feature, value)` pairs; value empty for boolean features.
+    /// `(feature, value)` pairs; value empty for boolean
+    /// features. Two internal encodings from the Media Queries
+    /// 4 condition parser: a `!` name prefix is a negated leaf
+    /// (`not (hover: none)`), and a comparison suffix on a
+    /// range feature (`width>`, `aspect-ratio<=`) is a range
+    /// leaf with exact strict/inclusive semantics.
     pub features: Vec<(String, String)>,
 }
 
@@ -1836,23 +1854,261 @@ pub struct MediaQuery {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaQueryList(pub Vec<MediaQuery>);
 
-fn media_length_px(value: &str) -> Option<f32> {
+/// One CSS length in a media feature, in CSS px. Supports the
+/// absolute units (in/cm/mm/q/pt/pc anchored at 96px per inch),
+/// font-relative em/rem against the 16px initial font size
+/// (media queries never see the root element's font size),
+/// viewport units vw/vh/vmin/vmax plus their sv*/lv*/dv*
+/// spellings (this shell has no collapsing browser chrome, so
+/// small/large/dynamic viewports coincide), and
+/// `calc()`/`min()`/`max()`/`clamp()` arithmetic over those.
+/// `ch`/`ex` need initial-font metrics we do not model, and
+/// percentages have no reference length in a media query:
+/// both are invalid here (the feature does not match), never
+/// approximated. A unitless value is only valid as zero.
+fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
+    let v = value.trim().to_ascii_lowercase();
+    let mut parser = MediaCalc {
+        chars: v.chars().peekable(),
+        env,
+    };
+    let (amount, is_length) = parser.parse_sum()?;
+    parser.skip_ws();
+    if parser.chars.peek().is_some() {
+        return None;
+    }
+    if is_length || amount == 0.0 {
+        amount.is_finite().then_some(amount)
+    } else {
+        None
+    }
+}
+
+/// Bounded `calc()` evaluator for media lengths: `+ - * /`,
+/// parentheses, nested calc/min/max/clamp, lengths and plain
+/// numbers with CSS type rules (adding a length to a number,
+/// multiplying two lengths, or dividing by a length or zero
+/// is invalid).
+struct MediaCalc<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    env: &'a MediaEnv,
+}
+
+impl MediaCalc<'_> {
+    fn skip_ws(&mut self) {
+        while self.chars.peek().is_some_and(|c| c.is_whitespace()) {
+            self.chars.next();
+        }
+    }
+
+    fn eat(&mut self, want: char) -> bool {
+        self.skip_ws();
+        if self.chars.peek() == Some(&want) {
+            self.chars.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_sum(&mut self) -> Option<(f32, bool)> {
+        let (mut amount, is_length) = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            let sign = match self.chars.peek() {
+                Some('+') => 1.0,
+                Some('-') => -1.0,
+                _ => break,
+            };
+            self.chars.next();
+            let (rhs, rhs_length) = self.parse_term()?;
+            if rhs_length != is_length {
+                return None;
+            }
+            amount += sign * rhs;
+        }
+        Some((amount, is_length))
+    }
+
+    fn parse_term(&mut self) -> Option<(f32, bool)> {
+        let (mut amount, mut is_length) = self.parse_factor()?;
+        loop {
+            self.skip_ws();
+            match self.chars.peek() {
+                Some('*') => {
+                    self.chars.next();
+                    let (rhs, rhs_length) = self.parse_factor()?;
+                    if is_length && rhs_length {
+                        return None;
+                    }
+                    amount *= rhs;
+                    is_length |= rhs_length;
+                }
+                Some('/') => {
+                    self.chars.next();
+                    let (rhs, rhs_length) = self.parse_factor()?;
+                    if rhs_length || rhs == 0.0 {
+                        return None;
+                    }
+                    amount /= rhs;
+                }
+                _ => break,
+            }
+        }
+        Some((amount, is_length))
+    }
+
+    fn parse_factor(&mut self) -> Option<(f32, bool)> {
+        self.skip_ws();
+        match self.chars.peek()? {
+            '(' => {
+                self.chars.next();
+                let value = self.parse_sum()?;
+                self.eat(')').then_some(value)
+            }
+            '-' => {
+                self.chars.next();
+                let (amount, is_length) = self.parse_factor()?;
+                Some((-amount, is_length))
+            }
+            '+' => {
+                self.chars.next();
+                self.parse_factor()
+            }
+            c if c.is_ascii_alphabetic() => {
+                let mut name = String::new();
+                while self
+                    .chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '-')
+                {
+                    name.push(self.chars.next()?);
+                }
+                if !self.eat('(') {
+                    return None;
+                }
+                let mut args = vec![self.parse_sum()?];
+                while self.eat(',') {
+                    args.push(self.parse_sum()?);
+                }
+                if !self.eat(')') {
+                    return None;
+                }
+                let is_length = args[0].1;
+                if args.iter().any(|a| a.1 != is_length) {
+                    return None;
+                }
+                let amount = match name.as_str() {
+                    "calc" if args.len() == 1 => args[0].0,
+                    "min" => args.iter().map(|a| a.0).fold(f32::INFINITY, f32::min),
+                    "max" => args.iter().map(|a| a.0).fold(f32::NEG_INFINITY, f32::max),
+                    "clamp" if args.len() == 3 => {
+                        // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)).
+                        args[0].0.max(args[1].0.min(args[2].0))
+                    }
+                    _ => return None,
+                };
+                Some((amount, is_length))
+            }
+            _ => {
+                let mut number = String::new();
+                let mut seen_digit = false;
+                while let Some(c) = self.chars.peek() {
+                    if c.is_ascii_digit() || *c == '.' {
+                        seen_digit |= c.is_ascii_digit();
+                        number.push(*c);
+                        self.chars.next();
+                    } else if (*c == 'e' || *c == 'E')
+                        && number.chars().last().is_some_and(|p| p.is_ascii_digit())
+                    {
+                        // Exponent, only when digits follow the
+                        // optional sign (so `1em` stays a unit).
+                        let mut lookahead = self.chars.clone();
+                        lookahead.next();
+                        if matches!(lookahead.peek(), Some('+' | '-')) {
+                            lookahead.next();
+                        }
+                        if lookahead.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            number.push(self.chars.next()?);
+                            if matches!(self.chars.peek(), Some('+' | '-')) {
+                                number.push(self.chars.next()?);
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if !seen_digit {
+                    return None;
+                }
+                let amount: f32 = number.parse().ok()?;
+                let mut unit = String::new();
+                while self
+                    .chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '%')
+                {
+                    unit.push(self.chars.next()?);
+                }
+                if unit.is_empty() {
+                    return Some((amount, false));
+                }
+                let scale = media_unit_scale(&unit, self.env)?;
+                Some((amount * scale, true))
+            }
+        }
+    }
+}
+
+/// CSS px per unit for the units `media_length_px` accepts.
+fn media_unit_scale(unit: &str, env: &MediaEnv) -> Option<f32> {
+    let (w, h) = (env.width, env.height);
+    Some(match unit {
+        "px" => 1.0,
+        "em" | "rem" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "vw" | "svw" | "lvw" | "dvw" => w / 100.0,
+        "vh" | "svh" | "lvh" | "dvh" => h / 100.0,
+        "vmin" | "svmin" | "lvmin" | "dvmin" => w.min(h) / 100.0,
+        "vmax" | "svmax" | "lvmax" | "dvmax" => w.max(h) / 100.0,
+        _ => return None,
+    })
+}
+
+/// `resolution` value in dppx: dppx/x as-is, dpi and dpcm
+/// converted (1dppx = 96dpi). Unitless is invalid.
+fn media_resolution_dppx(value: &str) -> Option<f32> {
     let v = value.trim().to_ascii_lowercase();
     for (suffix, scale) in [
-        ("px", 1.0),
-        ("em", 16.0),
-        ("rem", 16.0),
-        ("vw", 0.0),
-        ("vh", 0.0),
+        ("dppx", 1.0),
+        ("dpcm", 2.54 / 96.0),
+        ("dpi", 1.0 / 96.0),
+        ("x", 1.0),
     ] {
         if let Some(num) = v.strip_suffix(suffix) {
-            if scale == 0.0 {
-                return None; // viewport units in queries: unsupported
-            }
             return num.trim().parse::<f32>().ok().map(|n| n * scale);
         }
     }
-    v.parse::<f32>().ok()
+    None
+}
+
+/// `aspect-ratio` value: `<ratio>` (`16/9`, spaces allowed) or
+/// a plain number, as width/height.
+fn media_ratio(value: &str) -> Option<f32> {
+    let v = value.trim();
+    if let Some((a, b)) = v.split_once('/') {
+        let (a, b) = (a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?);
+        (b != 0.0).then_some(a / b)
+    } else {
+        v.parse::<f32>().ok()
+    }
 }
 
 impl MediaQuery {
@@ -1862,59 +2118,10 @@ impl MediaQuery {
             // print/speech and unknown types never match a screen render.
             Some(_) => false,
         };
-        let features_ok = self.features.iter().all(|(name, value)| {
-            let v = value.trim().to_ascii_lowercase();
-            match name.as_str() {
-                "min-width" => media_length_px(&v).is_some_and(|n| env.width >= n),
-                "max-width" => media_length_px(&v).is_some_and(|n| env.width <= n),
-                "width" => media_length_px(&v).is_some_and(|n| (env.width - n).abs() < 0.5),
-                "min-height" => media_length_px(&v).is_some_and(|n| env.height >= n),
-                "max-height" => media_length_px(&v).is_some_and(|n| env.height <= n),
-                "height" => media_length_px(&v).is_some_and(|n| (env.height - n).abs() < 0.5),
-                "orientation" => {
-                    if v == "portrait" {
-                        env.height >= env.width
-                    } else if v == "landscape" {
-                        env.width > env.height
-                    } else {
-                        false
-                    }
-                }
-                "prefers-color-scheme" => match v.as_str() {
-                    "dark" => env.dark,
-                    "light" => !env.dark,
-                    _ => false,
-                },
-                "prefers-reduced-motion" => match v.as_str() {
-                    "reduce" => env.reduced_motion,
-                    "no-preference" => !env.reduced_motion,
-                    _ => false,
-                },
-                "hover" => v == "hover",
-                "pointer" => v == "fine",
-                "min-aspect-ratio" | "max-aspect-ratio" | "aspect-ratio" => {
-                    let Some((a, b)) = v.split_once('/') else {
-                        return false;
-                    };
-                    let (Ok(a), Ok(b)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) else {
-                        return false;
-                    };
-                    if b == 0.0 || env.height == 0.0 {
-                        return false;
-                    }
-                    let want = a / b;
-                    let have = env.width / env.height;
-                    match name.as_str() {
-                        "min-aspect-ratio" => have >= want,
-                        "max-aspect-ratio" => have <= want,
-                        _ => (have - want).abs() < 0.01,
-                    }
-                }
-                // Unknown feature: the query does not match (spec
-                // behavior), rather than guessing.
-                _ => false,
-            }
-        });
+        let features_ok = self
+            .features
+            .iter()
+            .all(|(name, value)| media_feature_matches(name, value, env));
         let matched = type_ok && features_ok;
         if self.negate {
             !matched
@@ -1924,14 +2131,188 @@ impl MediaQuery {
     }
 }
 
+/// Evaluate one `(feature: value)` leaf. Unknown features and
+/// invalid values never match — including under a `!` negation
+/// leaf, matching the spec rule that an unknown feature turns
+/// the whole query into `not all` rather than something a
+/// surrounding `not` can rescue.
+fn media_feature_matches(name: &str, value: &str, env: &MediaEnv) -> bool {
+    let (negated, name) = match name.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    match media_feature_value(name, value, env) {
+        Some(matched) => matched != negated,
+        None => false,
+    }
+}
+
+/// `None` = unknown feature or invalid value.
+fn media_feature_value(name: &str, value: &str, env: &MediaEnv) -> Option<bool> {
+    let v = value.trim().to_ascii_lowercase();
+    // Range leaf: `width>` / `aspect-ratio<=` / `resolution=`.
+    for op in [">=", "<=", ">", "<", "="] {
+        if let Some(base) = name.strip_suffix(op) {
+            let have = media_range_quantity(base, env)?;
+            let want = media_range_value(base, &v, env)?;
+            return Some(match op {
+                ">=" => have >= want,
+                "<=" => have <= want,
+                ">" => have > want,
+                "<" => have < want,
+                _ => (have - want).abs() < media_epsilon(base),
+            });
+        }
+    }
+    // min-/max- prefixed range features.
+    for (prefix, is_min) in [("min-", true), ("max-", false)] {
+        if let Some(base) = name.strip_prefix(prefix) {
+            let have = media_range_quantity(base, env)?;
+            let want = media_range_value(base, &v, env)?;
+            return Some(if is_min { have >= want } else { have <= want });
+        }
+    }
+    // Exact range features and boolean context (`(width)`).
+    if let Some(have) = media_range_quantity(name, env) {
+        if v.is_empty() {
+            return Some(have != 0.0);
+        }
+        let want = media_range_value(name, &v, env)?;
+        return Some((have - want).abs() < media_epsilon(name));
+    }
+    // Discrete features: the value this shell actually has.
+    // Boolean context follows each feature's own rule (e.g.
+    // `(prefers-reduced-motion)` means `reduce`, `(hover)`
+    // means `hover`, `(forced-colors)` means `active`).
+    let (actual, boolean): (&str, bool) = match name {
+        "orientation" => (
+            if env.height >= env.width {
+                "portrait"
+            } else {
+                "landscape"
+            },
+            true,
+        ),
+        "prefers-color-scheme" => (if env.dark { "dark" } else { "light" }, true),
+        "prefers-reduced-motion" => (
+            if env.reduced_motion {
+                "reduce"
+            } else {
+                "no-preference"
+            },
+            env.reduced_motion,
+        ),
+        "hover" | "any-hover" => ("hover", true),
+        "pointer" | "any-pointer" => ("fine", true),
+        "update" => ("fast", true),
+        "overflow-block" | "overflow-inline" => ("scroll", true),
+        "display-mode" => ("browser", true),
+        "forced-colors" => ("none", false),
+        "inverted-colors" => ("none", false),
+        "prefers-contrast" => ("no-preference", false),
+        "prefers-reduced-transparency" | "prefers-reduced-data" => ("no-preference", false),
+        "scripting" => ("enabled", true),
+        "color-gamut" => ("srgb", true),
+        "dynamic-range" => ("standard", true),
+        _ => return None,
+    };
+    if v.is_empty() {
+        Some(boolean)
+    } else if is_known_discrete_value(name, &v) {
+        Some(v == actual)
+    } else {
+        None
+    }
+}
+
+/// Valid keyword values per discrete feature, so a typo'd value
+/// is invalid (never matches, even negated) instead of merely
+/// unequal.
+fn is_known_discrete_value(name: &str, v: &str) -> bool {
+    let known: &[&str] = match name {
+        "orientation" => &["portrait", "landscape"],
+        "prefers-color-scheme" => &["dark", "light"],
+        "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data" => {
+            &["reduce", "no-preference"]
+        }
+        "hover" | "any-hover" => &["hover", "none"],
+        "pointer" | "any-pointer" => &["fine", "coarse", "none"],
+        "update" => &["fast", "slow", "none"],
+        "overflow-block" | "overflow-inline" => &["scroll", "paged", "optional-paged", "none"],
+        "display-mode" => &[
+            "browser",
+            "fullscreen",
+            "minimal-ui",
+            "picture-in-picture",
+            "standalone",
+            "window-controls-overlay",
+        ],
+        "forced-colors" => &["active", "none"],
+        "inverted-colors" => &["inverted", "none"],
+        "prefers-contrast" => &["more", "less", "custom", "no-preference"],
+        "scripting" => &["enabled", "initial-only", "none"],
+        "color-gamut" => &["srgb", "p3", "rec2020"],
+        "dynamic-range" => &["standard", "high"],
+        _ => return false,
+    };
+    known.contains(&v)
+}
+
+/// Current value of a range-type feature, if `name` is one.
+/// `color` is bits per component of the 8-bit framebuffer;
+/// `monochrome`/`color-index`/`grid` are honestly zero on
+/// this color, non-indexed, non-grid display.
+fn media_range_quantity(name: &str, env: &MediaEnv) -> Option<f32> {
+    Some(match name {
+        "width" => env.width,
+        "height" => env.height,
+        "aspect-ratio" => {
+            if env.height == 0.0 {
+                return None;
+            }
+            env.width / env.height
+        }
+        "resolution" => env.resolution_dppx,
+        "color" => 8.0,
+        "monochrome" | "color-index" | "grid" => 0.0,
+        _ => return None,
+    })
+}
+
+fn media_range_value(base: &str, value: &str, env: &MediaEnv) -> Option<f32> {
+    match base {
+        "width" | "height" => media_length_px(value, env),
+        "aspect-ratio" => media_ratio(value),
+        "resolution" => media_resolution_dppx(value),
+        "color" | "monochrome" | "color-index" | "grid" => {
+            // Integer features; grid only ever takes 0/1.
+            let n: f32 = value.trim().parse().ok()?;
+            (n.fract() == 0.0 && n >= 0.0).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+fn media_epsilon(base: &str) -> f32 {
+    match base {
+        "aspect-ratio" => 0.01,
+        "resolution" => 0.001,
+        "width" | "height" => 0.5,
+        _ => 0.001,
+    }
+}
+
 impl MediaQueryList {
     pub fn matches(&self, env: &MediaEnv) -> bool {
         self.0.iter().any(|q| q.matches(env))
     }
 
     /// AND-combine two lists (nested `@media`, `media=` attribute
-    /// plus an inner `@media`). Negated queries cannot merge by
-    /// feature union; those combinations drop (return None).
+    /// plus an inner `@media`). A query-level `not` (type
+    /// negation) cannot merge by feature union; those
+    /// combinations drop (return None). Condition-level `not`
+    /// already folded into `!` leaves at parse time, so it
+    /// combines fine.
     fn and(&self, other: &MediaQueryList) -> Option<MediaQueryList> {
         let mut out = Vec::new();
         for a in &self.0 {
@@ -1960,8 +2341,313 @@ impl MediaQueryList {
     }
 }
 
-/// Parse a media query list: `screen and (min-width: 600px),
-/// (prefers-color-scheme: dark)`, `not print`, `only screen ...`.
+/// One media-condition alternative: leaves ANDed together.
+/// A condition is a list of alternatives (ORed) — the DNF the
+/// parser expands `and`/`or`/`not` into.
+type MediaAlternative = Vec<(String, String)>;
+
+const MEDIA_INVALID: (&str, &str) = ("__invalid__", "");
+/// DNF expansion caps: a pathological condition degrades to
+/// never-match instead of exploding combinatorially.
+const MEDIA_MAX_ALTERNATIVES: usize = 64;
+const MEDIA_MAX_LEAVES: usize = 512;
+
+fn media_dnf_capped(alternatives: Vec<MediaAlternative>) -> Vec<MediaAlternative> {
+    let leaves: usize = alternatives.iter().map(|a| a.len()).sum();
+    if alternatives.len() > MEDIA_MAX_ALTERNATIVES || leaves > MEDIA_MAX_LEAVES {
+        vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]]
+    } else {
+        alternatives
+    }
+}
+
+fn media_dnf_and(a: Vec<MediaAlternative>, b: Vec<MediaAlternative>) -> Vec<MediaAlternative> {
+    let mut out = Vec::new();
+    for left in &a {
+        for right in &b {
+            let mut merged = left.clone();
+            merged.extend(right.iter().cloned());
+            out.push(merged);
+        }
+    }
+    media_dnf_capped(out)
+}
+
+fn media_dnf_not(alternatives: Vec<MediaAlternative>) -> Vec<MediaAlternative> {
+    // ¬(A ∨ B) = ¬A ∧ ¬B, and ¬(leaf ∧ leaf) = ¬leaf ∨ ¬leaf:
+    // pick one negated leaf from each alternative.
+    let mut out: Vec<MediaAlternative> = vec![Vec::new()];
+    for alternative in &alternatives {
+        if alternative.is_empty() {
+            // Negating a true alternative: false overall.
+            return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
+        }
+        let mut next = Vec::new();
+        for partial in &out {
+            for (name, value) in alternative {
+                let mut extended = partial.clone();
+                let negated = match name.strip_prefix('!') {
+                    Some(rest) => rest.to_string(),
+                    None => format!("!{name}"),
+                };
+                extended.push((negated, value.clone()));
+                next.push(extended);
+            }
+        }
+        out = media_dnf_capped(next);
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum MediaToken {
+    Word(String),
+    /// Parenthesized group, inner text verbatim.
+    Group(String),
+}
+
+fn media_tokenize(text: &str) -> Vec<MediaToken> {
+    let mut tokens = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '(' {
+            let mut depth = 1;
+            let mut inner = String::new();
+            for c in chars.by_ref() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                inner.push(c);
+            }
+            tokens.push(MediaToken::Group(inner));
+        } else {
+            let mut word = String::new();
+            word.push(ch);
+            while chars
+                .peek()
+                .is_some_and(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+            {
+                word.push(chars.next().unwrap());
+            }
+            tokens.push(MediaToken::Word(word));
+        }
+    }
+    tokens
+}
+
+/// Parse a media condition token stream (`and` binds tighter
+/// than `or`; the spec forbids mixing them unparenthesized,
+/// this parser accepts it with that precedence rather than
+/// dropping a rule a site clearly meant).
+fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
+    fn parse_or(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_and(tokens, pos);
+        while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "or") {
+            *pos += 1;
+            alternatives.extend(parse_and(tokens, pos));
+            alternatives = media_dnf_capped(alternatives);
+        }
+        alternatives
+    }
+    fn parse_and(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_unary(tokens, pos);
+        while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "and") {
+            *pos += 1;
+            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos));
+        }
+        alternatives
+    }
+    fn parse_unary(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
+        match tokens.get(*pos) {
+            Some(MediaToken::Word(w)) if w == "not" => {
+                *pos += 1;
+                media_dnf_not(parse_unary(tokens, pos))
+            }
+            Some(MediaToken::Group(inner)) => {
+                *pos += 1;
+                media_parse_group(inner)
+            }
+            _ => {
+                // Stray word / missing operand: never matches,
+                // and consume it so parsing terminates.
+                if *pos < tokens.len() {
+                    *pos += 1;
+                }
+                vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]]
+            }
+        }
+    }
+    let mut pos = 0;
+    let alternatives = parse_or(tokens, &mut pos);
+    if pos != tokens.len() {
+        // Trailing junk the grammar did not consume.
+        return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
+    }
+    alternatives
+}
+
+/// A parenthesized group is either a feature leaf
+/// (`(min-width: 600px)`, `(hover)`, `(400px <= width)`) or a
+/// nested condition (`((hover) or (pointer: coarse))`,
+/// `(not (color))`).
+fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
+    }
+    // Range leaf first: `(width >= 600px)` has no colon, and a
+    // calc() value may contain operators that are not ranges —
+    // parse_media_range only fires when a range feature name
+    // is an operand.
+    if let Some(leaves) = parse_media_range(inner) {
+        return vec![leaves];
+    }
+    if let Some((name, value)) = inner.split_once(':') {
+        let name = name.trim();
+        // A nested condition never has a bare feature name
+        // before its first colon; `(not (a: b))` starts with
+        // a keyword/paren, so this stays unambiguous.
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return vec![vec![(name.to_string(), value.trim().to_string())]];
+        }
+    }
+    if inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        // Boolean-context feature: `(hover)`, `(width)`.
+        return vec![vec![(inner.to_string(), String::new())]];
+    }
+    media_parse_condition(&media_tokenize(inner))
+}
+
+/// Range leaves for `(width >= 600px)`, `(600px < width)`,
+/// `(400px <= width <= 900px)` (double-ended, either
+/// direction, strict or inclusive per operator — exact, not
+/// approximated to the inclusive bound), `(width = 800px)`,
+/// and the same over height/aspect-ratio/resolution.
+/// Returns None when no range feature is an operand (the
+/// group may be a nested condition instead); a malformed
+/// range over a real feature yields the invalid leaf.
+fn parse_media_range(inner: &str) -> Option<MediaAlternative> {
+    // Split into operands and operators at paren depth 0, so
+    // operators inside calc(...) stay part of the value.
+    let mut operands: Vec<String> = Vec::new();
+    let mut operators: Vec<&'static str> = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut depth = 0i32;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            '>' | '<' | '=' if depth == 0 => {
+                operands.push(current.trim().to_string());
+                current = String::new();
+                if ch != '=' && chars.peek() == Some(&'=') {
+                    chars.next();
+                    operators.push(if ch == '>' { ">=" } else { "<=" });
+                } else {
+                    operators.push(match ch {
+                        '>' => ">",
+                        '<' => "<",
+                        _ => "=",
+                    });
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    operands.push(current.trim().to_string());
+    if operators.is_empty() {
+        return None;
+    }
+    let is_range_feature = |s: &str| {
+        matches!(
+            s,
+            "width" | "height" | "aspect-ratio" | "resolution" | "color" | "monochrome"
+        )
+    };
+    let invalid = || Some(vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]);
+    let flip = |op: &'static str| match op {
+        ">=" => "<=",
+        "<=" => ">=",
+        ">" => "<",
+        "<" => ">",
+        _ => "=",
+    };
+    match operands.len() {
+        2 => {
+            let (lhs, rhs) = (&operands[0], &operands[1]);
+            if is_range_feature(lhs) && !is_range_feature(rhs) && !rhs.is_empty() {
+                Some(vec![(format!("{lhs}{}", operators[0]), rhs.clone())])
+            } else if is_range_feature(rhs) && !is_range_feature(lhs) && !lhs.is_empty() {
+                Some(vec![(format!("{rhs}{}", flip(operators[0])), lhs.clone())])
+            } else if is_range_feature(lhs) || is_range_feature(rhs) {
+                invalid()
+            } else {
+                None
+            }
+        }
+        3 => {
+            // Double-ended: feature in the middle, both
+            // operators pointing the same way (`400px <= width
+            // <= 900px` or `900px >= width >= 400px`).
+            let feature = &operands[1];
+            if !is_range_feature(feature) {
+                return if operands.iter().any(|o| is_range_feature(o)) {
+                    invalid()
+                } else {
+                    None
+                };
+            }
+            let (op1, op2) = (operators[0], operators[1]);
+            let same_direction = matches!(
+                (op1, op2),
+                ("<", "<")
+                    | ("<", "<=")
+                    | ("<=", "<")
+                    | ("<=", "<=")
+                    | (">", ">")
+                    | (">", ">=")
+                    | (">=", ">")
+                    | (">=", ">=")
+            );
+            if !same_direction || operands[0].is_empty() || operands[2].is_empty() {
+                return invalid();
+            }
+            Some(vec![
+                (format!("{feature}{}", flip(op1)), operands[0].clone()),
+                (format!("{feature}{op2}"), operands[2].clone()),
+            ])
+        }
+        _ => {
+            if operands.iter().any(|o| is_range_feature(o)) {
+                invalid()
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Parse a media query list: `screen and (min-width: 600px)`,
+/// `(prefers-color-scheme: dark)`, `not print`, `only screen
+/// ...`, plus Media Queries 4 conditions: `or` between
+/// parenthesized conditions, `not (hover: none)` inside an
+/// `and` chain, nested parenthesized conditions, range
+/// syntax, viewport/absolute units and `calc()` lengths.
 pub fn parse_media_query_list(text: &str) -> MediaQueryList {
     let mut queries = Vec::new();
     for part in split_top_level(text, ',') {
@@ -1969,52 +2655,91 @@ pub fn parse_media_query_list(text: &str) -> MediaQueryList {
         if part.is_empty() {
             continue;
         }
-        let mut query = MediaQuery {
-            negate: false,
-            media_type: None,
-            features: Vec::new(),
+        let tokens = media_tokenize(&part);
+        let mut pos = 0;
+        let mut negate = false;
+        let mut only = false;
+        match tokens.get(pos) {
+            Some(MediaToken::Word(w)) if w == "not" => {
+                // `not` before a type negates the whole query;
+                // `not (condition)` is a condition-level not.
+                // Both parse the same here: the flag is folded
+                // back into leaves below when there is no type.
+                negate = true;
+                pos += 1;
+            }
+            Some(MediaToken::Word(w)) if w == "only" => {
+                only = true;
+                pos += 1;
+            }
+            _ => {}
+        }
+        let mut media_type = None;
+        if let Some(MediaToken::Word(w)) = tokens.get(pos) {
+            if w != "and" && w != "or" && w != "not" {
+                media_type = Some(w.clone());
+                pos += 1;
+            }
+        }
+        if only && media_type.is_none() {
+            // `only` is only valid before a media type.
+            queries.push(MediaQuery {
+                negate: false,
+                media_type: Some(MEDIA_INVALID.0.into()),
+                features: Vec::new(),
+            });
+            continue;
+        }
+        // Optional `and` between type and condition.
+        if media_type.is_some()
+            && matches!(tokens.get(pos), Some(MediaToken::Word(w)) if w == "and")
+        {
+            pos += 1;
+        }
+        let alternatives = if pos < tokens.len() {
+            media_parse_condition(&tokens[pos..])
+        } else {
+            vec![Vec::new()]
         };
-        // Features are parenthesized; the rest is type/keywords.
-        let mut rest = String::new();
-        let mut chars = part.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '(' {
-                let mut depth = 1;
-                let mut inner = String::new();
-                for c in chars.by_ref() {
-                    if c == '(' {
-                        depth += 1;
-                    } else if c == ')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    inner.push(c);
-                }
-                let inner = inner.trim();
-                // Range syntax `(width >= 600px)` / `(600px <= width)`.
-                if let Some(feature) = parse_media_range(inner) {
-                    query.features.push(feature);
-                } else if let Some((name, value)) = inner.split_once(':') {
-                    query
-                        .features
-                        .push((name.trim().to_string(), value.trim().to_string()));
-                } else if !inner.is_empty() {
-                    query.features.push((inner.to_string(), String::new()));
-                }
-            } else {
-                rest.push(ch);
+        if !negate {
+            for features in alternatives {
+                queries.push(MediaQuery {
+                    negate: false,
+                    media_type: media_type.clone(),
+                    features,
+                });
+            }
+        } else if media_type.is_none() {
+            // not (A or B) folds into negated leaves.
+            for features in media_dnf_not(alternatives) {
+                queries.push(MediaQuery {
+                    negate: false,
+                    media_type: None,
+                    features,
+                });
+            }
+        } else if alternatives.len() == 1 {
+            queries.push(MediaQuery {
+                negate: true,
+                media_type,
+                features: alternatives.into_iter().next().unwrap(),
+            });
+        } else {
+            // not (screen and (A or B)) = (not screen) or
+            // not (A or B); the second half folds into leaves.
+            queries.push(MediaQuery {
+                negate: true,
+                media_type,
+                features: Vec::new(),
+            });
+            for features in media_dnf_not(alternatives) {
+                queries.push(MediaQuery {
+                    negate: false,
+                    media_type: None,
+                    features,
+                });
             }
         }
-        for word in rest.split_whitespace() {
-            match word {
-                "not" => query.negate = true,
-                "only" | "and" => {}
-                other => query.media_type = Some(other.to_string()),
-            }
-        }
-        queries.push(query);
     }
     if queries.is_empty() {
         queries.push(MediaQuery {
@@ -2024,31 +2749,6 @@ pub fn parse_media_query_list(text: &str) -> MediaQueryList {
         });
     }
     MediaQueryList(queries)
-}
-
-/// `(width >= 600px)` -> `("min-width", "600px")` etc.
-fn parse_media_range(inner: &str) -> Option<(String, String)> {
-    for op in [">=", "<=", ">", "<"] {
-        if let Some((lhs, rhs)) = inner.split_once(op) {
-            let (lhs, rhs) = (lhs.trim(), rhs.trim());
-            let dim = |s: &str| matches!(s, "width" | "height");
-            let (name, value, flipped) = if dim(lhs) {
-                (lhs, rhs, false)
-            } else if dim(rhs) {
-                (rhs, lhs, true)
-            } else {
-                return None;
-            };
-            let min = matches!((op, flipped), (">=", false) | ("<=", true));
-            // Strict > / < approximate to the inclusive bound at
-            // CSS-pixel granularity (labeled subset).
-            return Some((
-                format!("{}-{name}", if min { "min" } else { "max" }),
-                value.to_string(),
-            ));
-        }
-    }
-    None
 }
 
 /// Split on `sep` at paren/bracket depth 0 outside quotes.
@@ -14147,6 +14847,197 @@ mod tests {
         assert_eq!(text_color(&layout, "NestedQ"), CssColor::rgb(12, 0, 0));
         assert_eq!(text_color(&layout, "AttrCite"), CssColor::rgb(13, 0, 0));
         assert_ne!(text_color(&layout, "RangeEm"), CssColor::rgb(6, 0, 0));
+    }
+
+    #[test]
+    fn media_query_units_calc_and_resolution() {
+        // 1000x500 viewport: 1vw=10px, 1vh=5px, 1vmin=5px,
+        // 1vmax=10px, 1in=96px, 1em=16px.
+        let env = MediaEnv {
+            width: 1000.0,
+            height: 500.0,
+            dark: false,
+            reduced_motion: false,
+            resolution_dppx: 2.0,
+        };
+        let matches = |q: &str| parse_media_query_list(q).matches(&env);
+        // Viewport units (previously unsupported in queries).
+        assert!(matches("(min-width: 50vw)"));
+        assert!(matches("(max-width: 100vw)"));
+        assert!(!matches("(min-width: 101vw)"));
+        assert!(matches("(min-height: 100vh)"));
+        assert!(matches("(width: 200vmin)"));
+        assert!(matches("(width: 100vmax)"));
+        assert!(matches("(min-width: 50svw) and (min-width: 50dvw)"));
+        // Absolute + font-relative units.
+        assert!(matches("(min-width: 10in)")); // 960px
+        assert!(!matches("(min-width: 11in)"));
+        assert!(matches("(min-width: 25cm)")); // ~944.9px
+        assert!(matches("(min-width: 250mm)"));
+        assert!(matches("(min-width: 700pt)")); // ~933.3px
+        assert!(matches("(min-width: 60pc)")); // 960px
+        assert!(matches("(min-width: 60em)")); // 960px
+        assert!(matches("(min-width: 60rem)"));
+        // calc/min/max/clamp arithmetic with type rules.
+        assert!(matches("(min-width: calc(100vw - 10px))"));
+        assert!(matches("(min-width: calc(50vw + 25vh))")); // 625px
+        assert!(matches("(min-width: calc(2 * 400px))"));
+        assert!(matches("(min-width: calc(1600px / 2))"));
+        assert!(matches("(min-width: min(200vw, 900px))"));
+        assert!(matches("(min-width: max(10px, 90vw))"));
+        assert!(matches("(min-width: clamp(100px, 50vw, 900px))"));
+        assert!(!matches("(min-width: calc(100vw + 10px))"));
+        // Invalid lengths never match: unitless nonzero,
+        // percentage, ch/ex (unmodelled metrics), bad calc types.
+        for bad in [
+            "(min-width: 600)",
+            "(min-width: 50%)",
+            "(min-width: 60ch)",
+            "(min-width: calc(100vw + 5))",
+            "(min-width: calc(10px * 10px))",
+            "(min-width: calc(10px / 0))",
+            "(min-width: calc(10px / 2px))",
+            "(min-width: bogus)",
+        ] {
+            assert!(!matches(bad), "{bad} must not match");
+        }
+        assert!(matches("(min-width: 0)"));
+        // Resolution in dppx/x/dpi/dpcm against 2dppx.
+        assert!(matches("(min-resolution: 2dppx)"));
+        assert!(matches("(resolution: 2x)"));
+        assert!(matches("(min-resolution: 192dpi)"));
+        assert!(!matches("(min-resolution: 200dpi)"));
+        assert!(matches("(max-resolution: 76dpcm)")); // ~2.01dppx
+        assert!(matches("(resolution >= 1.5dppx)"));
+        assert!(!matches("(min-resolution: 2)"));
+    }
+
+    #[test]
+    fn media_query_range_syntax_exact_bounds() {
+        let env = MediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dark: false,
+            reduced_motion: false,
+            resolution_dppx: 1.0,
+        };
+        let matches = |q: &str| parse_media_query_list(q).matches(&env);
+        // Strict bounds are exact at the boundary, not
+        // approximated to the inclusive bound.
+        assert!(matches("(width >= 800px)"));
+        assert!(!matches("(width > 800px)"));
+        assert!(matches("(width > 799px)"));
+        assert!(matches("(width <= 800px)"));
+        assert!(!matches("(width < 800px)"));
+        assert!(matches("(800px <= width)"));
+        assert!(!matches("(800px < width)"));
+        assert!(matches("(width = 800px)"));
+        assert!(!matches("(width = 801px)"));
+        // Double-ended ranges, both directions, mixed strictness.
+        assert!(matches("(400px <= width <= 900px)"));
+        assert!(matches("(900px >= width >= 400px)"));
+        assert!(matches("(400px < width < 900px)"));
+        assert!(!matches("(800px < width <= 900px)"));
+        assert!(!matches("(400px <= width < 800px)"));
+        assert!(!matches("(900px <= width <= 1200px)"));
+        // Aspect-ratio and height ranges.
+        assert!(matches("(aspect-ratio >= 4/3)"));
+        assert!(!matches("(aspect-ratio > 4/3)"));
+        assert!(matches("(1/1 <= aspect-ratio <= 2/1)"));
+        assert!(matches("(min-aspect-ratio: 1.3)"));
+        assert!(matches("(500px <= height <= 700px)"));
+        // Malformed ranges never match.
+        for bad in [
+            "(400px <= width >= 900px)", // mixed directions
+            "(width <= height)",
+            "(400px <= 900px)",
+            "(width >= )",
+            "(>= width)",
+        ] {
+            assert!(!matches(bad), "{bad} must not match");
+        }
+    }
+
+    #[test]
+    fn media_query_or_not_and_nested_conditions() {
+        let env = MediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dark: true,
+            reduced_motion: false,
+            resolution_dppx: 1.0,
+        };
+        let matches = |q: &str| parse_media_query_list(q).matches(&env);
+        // `or` between parenthesized conditions.
+        assert!(matches("(max-width: 100px) or (min-width: 700px)"));
+        assert!(!matches("(max-width: 100px) or (max-width: 200px)"));
+        assert!(matches(
+            "screen and ((max-width: 100px) or (orientation: landscape))"
+        ));
+        // Condition-level not inside an and chain.
+        assert!(matches("(min-width: 700px) and not (hover: none)"));
+        assert!(!matches("(min-width: 700px) and not (hover: hover)"));
+        assert!(matches("screen and not (prefers-color-scheme: light)"));
+        // Whole-condition not, incl. De Morgan over `or`/`and`.
+        assert!(matches("not (max-width: 100px)"));
+        assert!(!matches("not (min-width: 700px)"));
+        assert!(matches("not ((max-width: 100px) or (hover: none))"));
+        assert!(!matches("not ((min-width: 700px) or (hover: none))"));
+        assert!(matches("not ((min-width: 700px) and (hover: none))"));
+        assert!(matches("(not (hover: none))"));
+        // not + type + or: not(screen and (A or B)).
+        assert!(matches(
+            "not screen and ((max-width: 100px) or (hover: none))"
+        ));
+        assert!(!matches(
+            "not screen and ((min-width: 700px) or (hover: none))"
+        ));
+        assert!(matches("not print and (min-width: 700px)"));
+        // Unknown features/values are not rescued by `not`.
+        assert!(!matches("(bogus-feature: 1)"));
+        assert!(!matches("not (bogus-feature: 1)"));
+        assert!(!matches("not (hover: bogus)"));
+        assert!(!matches("only (min-width: 700px)"));
+        // Boolean context and discrete environment features.
+        assert!(matches("(width) and (height) and (hover) and (pointer)"));
+        assert!(matches("(color) and (min-color: 8) and (color: 8)"));
+        assert!(matches("(monochrome: 0) and (grid: 0)"));
+        assert!(!matches("(monochrome)"));
+        assert!(!matches("(grid)"));
+        assert!(matches("(scripting: enabled) and (display-mode: browser)"));
+        assert!(matches("(forced-colors: none) and not (forced-colors)"));
+        assert!(matches("(prefers-reduced-motion: no-preference)"));
+        assert!(!matches("(prefers-reduced-motion)"));
+        assert!(matches("(any-hover: hover) and (any-pointer: fine)"));
+        assert!(matches("(update: fast) and (overflow-block: scroll)"));
+        // Comma list still ORs whole queries.
+        assert!(matches("print, (min-width: 700px)"));
+        assert!(!matches("print, (max-width: 100px)"));
+    }
+
+    #[test]
+    fn media_query_conditions_drive_layout() {
+        let html = r#"<html><head><style>
+            body{margin:0} p{color:rgb(1,0,0)}
+            @media (400px <= width <= 200vw) { p { color: rgb(2,0,0) } }
+            @media (width > 100vw) { span { color: rgb(3,0,0) } }
+            @media (max-width: 10px) or (min-width: calc(50vw + 10px)) {
+              em { color: rgb(4,0,0) } }
+            @media screen and not (hover: none) { b { color: rgb(5,0,0) } }
+            @media (min-resolution: 2dppx) { i { color: rgb(6,0,0) } }
+            </style></head><body><p>RangePara</p><span>StrictSpan</span>
+            <em>OrEm</em><b>NotB</b><i>ResI</i></body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(text_color(&layout, "RangePara"), CssColor::rgb(2, 0, 0));
+        assert_ne!(text_color(&layout, "StrictSpan"), CssColor::rgb(3, 0, 0));
+        assert_eq!(text_color(&layout, "OrEm"), CssColor::rgb(4, 0, 0));
+        assert_eq!(text_color(&layout, "NotB"), CssColor::rgb(5, 0, 0));
+        assert_ne!(text_color(&layout, "ResI"), CssColor::rgb(6, 0, 0));
+        // At 2dppx the resolution rule flips on.
+        let mut doc = parse_html(html, "https://example.com/");
+        doc.set_media_resolution(2.0);
+        let layout = layout_document(&doc, 1280.0, 1.0, &approx_measure);
+        assert_eq!(text_color(&layout, "ResI"), CssColor::rgb(6, 0, 0));
     }
 
     #[test]

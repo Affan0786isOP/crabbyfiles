@@ -27,6 +27,16 @@ temp directories:
   `empty-dir` records existed have none and parse byte-identically
   (same canonical text, so the parent-digest chain is undisturbed);
   the next backup of such a job starts recording empty dirs.
+  Every directory the scan walks (source roots, intermediate
+  folders, empty directories) also gets a `dir` record with its
+  modification time and permission mode (Windows read-only flag
+  maps to `0555`/`0777`); a folder chmod shows in the run diff
+  and in snapshot compare as `dir modes ~N`, an mtime-only touch
+  does not (folder mtimes move with their contents; the fresh
+  value is recorded either way). Manifests written before `dir`
+  records parse byte-identically and restore without directory
+  metadata. Contradictory `dir` records (duplicate, same path
+  as a file/link, under a file/link) are rejected on parse.
 - **Incremental backup + deduplication** (`src/dedup.rs`) — scan +
   hash, diff against the previous snapshot (added / changed /
   deleted / unchanged), then store content in the job's
@@ -70,20 +80,31 @@ temp directories:
   manifest hash before anything lands at the destination.
 - **Restore, plan-first** — `plan_restore` classifies every file
   (copy / overwrite / skip / keep-both-rename / fail), every
-  recorded empty directory (create / already present / blocked)
-  and every recorded symlink (create / replace-different-link
+  recorded empty directory (create / already present / blocked),
+  every recorded symlink (create / replace-different-link
   under Overwrite / skip identical / keep-both-rename / fail)
-  before anything is written; identical target files and links
-  always skip. `execute_restore` refuses a plan containing
-  conflicts under the fail policy, cross-checks every link
-  action against the snapshot manifest (no fabricated links),
-  and never deletes a file/directory to make room for a link. A file or symlink
-  blocking an empty directory's path (or an ancestor) blocks the
-  whole restore under every policy, Overwrite included: making
-  room would mean deleting or following it. Selective restore can
-  pick empty directories by exact path or prefix, alone or with
-  files; compare reports empty-dir additions/removals (a directory
-  that gains files leaves the empty set).
+  and every recorded directory's metadata (apply / already
+  matching / blocked) before anything is written; identical
+  target files and links always skip. Directory mode/mtime is
+  stamped after all contents land, deepest first, so a
+  read-only folder never blocks its own restore; the sticky
+  bit is kept, setuid/setgid are recorded but never applied.
+  A drifted pre-existing folder is a metadata-only repair under
+  every policy, like a drifted file. `execute_restore` refuses
+  a plan containing conflicts under the fail policy,
+  cross-checks every link and directory-metadata action
+  against the snapshot manifest (no fabricated links, no
+  fabricated chmod), and never deletes a file/directory to
+  make room for a link. A file or symlink blocking an empty
+  directory's or a recorded directory's path (or an ancestor)
+  blocks the whole restore under every policy, Overwrite
+  included: making room would mean deleting or following it.
+  Selective restore can pick empty directories by exact path
+  or prefix, alone or with files, and stamps a folder's
+  metadata only when the folder itself is selected (restoring
+  one file never restamps its parent); compare reports
+  empty-dir additions/removals (a directory that gains files
+  leaves the empty set) and folder mode changes.
 - **Encrypted exports** (`src/encryption.rs`) — seal any file (e.g. a
   snapshot archive) as `.crabenc`: PBKDF2-HMAC-SHA256 (600k iterations)
   + HKDF, chunked ChaCha20-Poly1305 AEAD with authenticated header,
@@ -185,17 +206,25 @@ cargo test -p crabby-backup
   alone is not self-contained: move/copy the whole `<job-id>/`
   folder including `chunks/`, or chunked files verify as missing.
   Chunk existence is trusted by size at ingest; Verify re-hashes
-  every chunk, which is where store bit-rot is caught. Do not run
-  GC while a backup of the same job is running (no inter-process
-  lock; a `.partial-` snapshot makes GC refuse).
+  every chunk, which is where store bit-rot is caught. Backup,
+  GC, restore and retention of the same job serialize on a
+  per-job inter-process lock; a `.partial-` snapshot also makes
+  GC refuse.
 - Manifests are unsigned (digest-chained, see above); snapshot
   folders are plain, encryption is the `.crabenc` export layer.
 - Deduplication is per job: two jobs backing up the same content
   each keep their own chunk store.
-- Empty-directory records carry no timestamps/permissions: restore
-  recreates the directory structure, not directory metadata.
-  A directory whose contents were all excluded or skipped
-  symlinks is recorded and restored as empty.
+- Directory mode/mtime is recorded and restored (see above),
+  with limits: ownership and xattrs are not recorded; the
+  snapshot's own `files/` folders do not carry the recorded
+  metadata (a read-only snapshot folder would fight retention
+  pruning), so Verify counts the `dir` records but cannot
+  re-check them against disk; directory mtimes are not applied
+  on Windows (std cannot open a directory handle there; the
+  read-only flag still maps from the recorded mode). A
+  directory whose contents were all excluded or skipped
+  symlinks is recorded and restored as empty, with its
+  metadata.
 - Screenshot PNGs use stored (uncompressed) zlib blocks: correct
   but ~2.6 MB at 1180x760 before palette quantization.
 

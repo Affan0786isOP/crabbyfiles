@@ -797,10 +797,13 @@ impl FocusPhase {
 
 /// Pomodoro-style focus cycles: focus, short break, repeat, with
 /// a long break after every `cycles_before_long` focus sessions.
-/// Phases advance only when polled by the running app (there is
-/// no background service); a finished phase waits, labelled, for
-/// the user to start the next one, so time is never silently
-/// counted while the app was closed.
+/// There is no background service, but a running phase records
+/// its absolute end (like a countdown timer), so it keeps
+/// counting across a restart and a paused phase keeps its
+/// remaining time. If the end passed while the app was closed,
+/// exactly that one phase completes on restore and the next
+/// phase waits, labelled, for the user to start it: phases
+/// never cascade through breaks nobody took.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FocusSession {
     pub focus_minutes: i64,
@@ -936,17 +939,78 @@ impl FocusSession {
         self.remaining_when_paused_ms = self.phase_duration_ms();
     }
 
+    /// Absolute end instant while running (for persistence).
+    pub fn ends_at_ms(&self) -> Option<i64> {
+        self.ends_at_ms
+    }
+
+    /// Restore the run state saved by the store, at `now_ms`.
+    /// Returns the phase that finished while the app was closed,
+    /// if any, so the caller can surface it instead of silently
+    /// swallowing it. A running phase whose end is still ahead
+    /// resumes running (it kept counting while closed, like a
+    /// timer); one whose end passed completes exactly once and
+    /// arms the next phase Idle, however long the app was away.
+    /// A paused phase keeps its remaining time, clamped to the
+    /// (possibly reconfigured) phase length.
+    pub fn restore_state(
+        &mut self,
+        state: TimerState,
+        remaining_ms: i64,
+        ends_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Option<FocusPhase> {
+        match state {
+            TimerState::Running => match ends_at_ms {
+                Some(end) if end > now_ms => {
+                    self.state = TimerState::Running;
+                    self.ends_at_ms = Some(end);
+                    // Keep the paused snapshot consistent if the
+                    // user pauses immediately after restoring.
+                    self.remaining_when_paused_ms =
+                        (end - now_ms).clamp(0, self.phase_duration_ms());
+                    None
+                }
+                _ => {
+                    let finished = self.phase;
+                    self.advance(finished, true);
+                    Some(finished)
+                }
+            },
+            TimerState::Paused => {
+                self.state = TimerState::Paused;
+                self.ends_at_ms = None;
+                self.remaining_when_paused_ms = remaining_ms.clamp(0, self.phase_duration_ms());
+                None
+            }
+            TimerState::Idle | TimerState::Finished => {
+                self.state = TimerState::Idle;
+                self.ends_at_ms = None;
+                self.remaining_when_paused_ms = self.phase_duration_ms();
+                None
+            }
+        }
+    }
+
     /// Apply new durations; only meaningful while not running, so
-    /// a running phase keeps the length it started with.
+    /// a running phase keeps the length it started with. A paused
+    /// phase keeps its remaining time, clamped to the new length,
+    /// instead of silently resetting to a full phase.
     pub fn configure(&mut self, focus: i64, short: i64, long: i64, cycles: u32) {
         self.focus_minutes = focus.clamp(1, 240);
         self.short_break_minutes = short.clamp(1, 120);
         self.long_break_minutes = long.clamp(1, 180);
         self.cycles_before_long = cycles.clamp(1, 12);
-        if self.state != TimerState::Running {
-            self.remaining_when_paused_ms = self.phase_duration_ms();
-            if self.state == TimerState::Finished {
+        match self.state {
+            TimerState::Running => {}
+            TimerState::Paused => {
+                self.remaining_when_paused_ms = self
+                    .remaining_when_paused_ms
+                    .clamp(0, self.phase_duration_ms());
+            }
+            TimerState::Idle | TimerState::Finished => {
                 self.state = TimerState::Idle;
+                self.remaining_when_paused_ms = self.phase_duration_ms();
             }
         }
     }
@@ -1143,6 +1207,69 @@ mod tests {
         assert_eq!(f.remaining_ms(99_000_000), 24 * 60_000);
         f.reset_set();
         assert_eq!(f.completed_total, 2); // totals kept
+    }
+
+    #[test]
+    fn focus_restore_running_paused_and_finished_while_closed() {
+        // Running, end still ahead: resumes counting from the
+        // absolute end, not from a full phase.
+        let mut f = FocusSession::new(25, 5, 15, 4);
+        f.start(0);
+        let mut back = FocusSession::new(25, 5, 15, 4);
+        let finished = back.restore_state(
+            TimerState::Running,
+            f.remaining_ms(600_000),
+            f.ends_at_ms(),
+            600_000,
+        );
+        assert_eq!(finished, None);
+        assert_eq!(back.state, TimerState::Running);
+        assert_eq!(back.remaining_ms(600_000), 15 * 60_000);
+        assert_eq!(back.poll(25 * 60_000), Some(FocusPhase::Focus));
+
+        // Paused: remaining time survives, clamped to the phase.
+        let mut paused = FocusSession::new(25, 5, 15, 4);
+        assert_eq!(
+            paused.restore_state(TimerState::Paused, 7 * 60_000, None, 999_000),
+            None
+        );
+        assert_eq!(paused.state, TimerState::Paused);
+        assert_eq!(paused.remaining_ms(999_000), 7 * 60_000);
+        paused.start(1_000_000);
+        assert_eq!(paused.remaining_ms(1_060_000), 6 * 60_000);
+        // Reconfiguring a paused phase clamps, never resets it.
+        let mut clamped = FocusSession::new(25, 5, 15, 4);
+        clamped.restore_state(TimerState::Paused, 20 * 60_000, None, 0);
+        clamped.configure(10, 5, 15, 4);
+        assert_eq!(clamped.remaining_ms(0), 10 * 60_000);
+
+        // End passed while closed (even a week later): exactly
+        // one phase completes, the break is armed but not
+        // started, and no break/focus time is fabricated.
+        let mut away = FocusSession::new(25, 5, 15, 2);
+        away.completed_in_set = 1;
+        let finished =
+            away.restore_state(TimerState::Running, 0, Some(25 * 60_000), 7 * 86_400_000);
+        assert_eq!(finished, Some(FocusPhase::Focus));
+        assert_eq!(away.phase, FocusPhase::LongBreak);
+        assert_eq!(away.state, TimerState::Idle);
+        assert_eq!(away.completed_total, 1);
+        assert_eq!(away.focused_ms_total, 25 * 60_000);
+        assert_eq!(away.remaining_ms(7 * 86_400_000), 15 * 60_000);
+        // A break that ended while closed arms Focus the same way.
+        let mut brk = FocusSession::new(25, 5, 15, 4);
+        brk.phase = FocusPhase::ShortBreak;
+        assert_eq!(
+            brk.restore_state(TimerState::Running, 0, Some(1), 2),
+            Some(FocusPhase::ShortBreak)
+        );
+        assert_eq!(brk.phase, FocusPhase::Focus);
+        assert_eq!(brk.completed_total, 0);
+        // Idle/Finished restore as a fresh armed phase.
+        let mut idle = FocusSession::new(25, 5, 15, 4);
+        assert_eq!(idle.restore_state(TimerState::Finished, 0, None, 0), None);
+        assert_eq!(idle.state, TimerState::Idle);
+        assert_eq!(idle.remaining_ms(0), 25 * 60_000);
     }
 
     #[test]

@@ -39,14 +39,16 @@
 //!   CRABBY_EDIT_OPEN=1       demo: open-file path card (QA)
 //!   CRABBY_EDIT_LSP=1        demo: sample LSP diagnostics (QA)
 //!   CRABBY_EDIT_FORMAT=1     demo: sample formatted doc (QA)
+//!   CRABBY_EDIT_REFS=1       demo: sample references panel (QA)
 //!
 //! Language server (opt-in, nothing spawned by default):
 //!   CRABBY_EDIT_LSP_CMD="rust-analyzer"   server command + args
 //!   (split on whitespace, no shell quoting). Diagnostics show as
 //!   squiggles + a Problems panel; Ctrl+Space completion,
-//!   Ctrl+K Ctrl+I hover, F12 go to definition, Shift+Alt+F
-//!   format selection/document. See lsp.rs for the exact
-//!   protocol subset; no server is bundled.
+//!   Ctrl+K Ctrl+I hover, F12 go to definition, Shift+F12 find
+//!   all references (panel: Up/Down + Enter to jump, Esc
+//!   closes), Shift+Alt+F format selection/document. See
+//!   lsp.rs for the exact protocol subset; no server is bundled.
 //!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm
 //!     demo screenshot states (issue #11)
 
@@ -70,7 +72,7 @@ use crabby_text_editor::session::{
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
     compute_folds, highlight, Document, Editor, Language, LspCompletionItem, LspDiagnostic,
-    LspPosition, LspRange, LspSeverity, MinimapKind, TokenKind,
+    LspLocation, LspPosition, LspRange, LspSeverity, MinimapKind, TokenKind,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -189,6 +191,28 @@ enum Action {
     Outline,
 }
 
+/// One row of the references panel: the server location plus
+/// the file label and source-line preview captured when the
+/// query ran (previews are a snapshot; jumping re-reads the
+/// live document).
+struct RefRow {
+    location: LspLocation,
+    file_label: String,
+    preview: String,
+}
+
+/// Find-all-references results (Shift+F12), shown as a bottom
+/// panel: Up/Down select, Enter jumps (panel stays open so
+/// references can be walked), Esc closes, click jumps.
+struct RefsPanel {
+    symbol: String,
+    rows: Vec<RefRow>,
+    selected: usize,
+    scroll: usize,
+    /// Server returned more than the cap; list is incomplete.
+    truncated: bool,
+}
+
 struct App {
     editor: Editor,
     theme: Theme,
@@ -249,6 +273,8 @@ struct App {
     lsp_hover: Option<String>,
     /// Completion popup: items + selected index (Ctrl+Space).
     lsp_completion: Option<(Vec<LspCompletionItem>, usize)>,
+    /// Find-all-references panel (Shift+F12), Esc dismisses.
+    lsp_refs: Option<RefsPanel>,
 }
 
 impl App {
@@ -296,6 +322,7 @@ impl App {
             lsp_diags: Vec::new(),
             lsp_hover: None,
             lsp_completion: None,
+            lsp_refs: None,
         }
     }
 
@@ -808,6 +835,12 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("refs:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.lsp_refs_jump(i);
+            }
+            return;
+        }
         match id {
             "new-tab" => self.run_action(Action::New),
             "act:new" => self.run_action(Action::New),
@@ -1159,7 +1192,7 @@ impl App {
                             .clone()
                             .unwrap_or_else(|| program.clone());
                         self.status = format!(
-                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+Alt+F format"
+                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+F12 references \u{b7} Shift+Alt+F format"
                         );
                         self.lsp_label = Some(name);
                         self.lsp = Some(client);
@@ -1317,44 +1350,224 @@ impl App {
                 return;
             }
         };
-        let Some(first) = locations.first() else {
+        let Some(first) = locations.first().cloned() else {
             self.status = "No definition found".into();
             return;
         };
-        let Some(path) = path_for_uri(&first.uri) else {
-            self.status = format!("Definition is not a local file: {}", first.uri);
+        match self.lsp_jump_to(&first, false) {
+            Ok(()) => {
+                self.status = format!(
+                    "Definition: {} line {}{}",
+                    self.editor.doc().title(),
+                    first.range.start.line + 1,
+                    if locations.len() > 1 {
+                        format!(" (1 of {})", locations.len())
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// Open (or switch to) the file a server location points at
+    /// and put the caret there, selecting the location's range
+    /// when `select_range`. Shared by definition and references.
+    fn lsp_jump_to(&mut self, location: &LspLocation, select_range: bool) -> Result<(), String> {
+        let Some(path) = path_for_uri(&location.uri) else {
+            return Err(format!("Location is not a local file: {}", location.uri));
+        };
+        if self.lsp_active_uri().as_deref() != Some(location.uri.as_str()) {
+            self.editor.open_path(path.clone())?;
+            self.stamp_file(&path);
+            self.note_recent(path);
+            self.apply_remembered_folds();
+        }
+        let (start, end) = {
+            let doc = self.editor.doc();
+            (
+                position_to_offset(&doc.text, location.range.start),
+                position_to_offset(&doc.text, location.range.end),
+            )
+        };
+        let doc = self.editor.doc_mut();
+        if select_range && end > start {
+            doc.move_to(end, false);
+            doc.anchor = start;
+        } else {
+            doc.move_to(start, false);
+        }
+        doc.reseed_multi();
+        self.focus = Focus::Editor;
+        self.reveal_caret();
+        self.lsp_sync_active();
+        Ok(())
+    }
+
+    /// Word at the caret (or the single-line selection), for
+    /// labelling the references panel.
+    fn symbol_at_caret(&self) -> String {
+        let doc = self.editor.doc();
+        let selected = doc.selected_text();
+        if !selected.is_empty() && !selected.contains('\n') && selected.len() <= 64 {
+            return selected.to_string();
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut start = doc.cursor.min(doc.text.len());
+        while start > 0 {
+            let prev = doc.text[..start].chars().next_back().unwrap();
+            if !is_word(prev) {
+                break;
+            }
+            start -= prev.len_utf8();
+        }
+        let mut end = doc.cursor.min(doc.text.len());
+        while end < doc.text.len() {
+            let next = doc.text[end..].chars().next().unwrap();
+            if !is_word(next) {
+                break;
+            }
+            end += next.len_utf8();
+        }
+        if start == end {
+            "symbol".into()
+        } else {
+            doc.text[start..end].to_string()
+        }
+    }
+
+    /// Source-line preview for a reference row: the open tab's
+    /// live text when the file is open, else the file on disk
+    /// (size-capped, lossy UTF-8). Empty when unreadable — the
+    /// row still jumps.
+    fn reference_preview(
+        &self,
+        location: &LspLocation,
+        cache: &mut HashMap<String, String>,
+    ) -> String {
+        let text = cache.entry(location.uri.clone()).or_insert_with(|| {
+            let Some(path) = path_for_uri(&location.uri) else {
+                return String::new();
+            };
+            if let Some(doc) = self
+                .editor
+                .tabs
+                .iter()
+                .find(|doc| doc.path.as_deref() == Some(path.as_path()))
+            {
+                return doc.text.clone();
+            }
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() <= 1024 * 1024 => std::fs::read(&path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            }
+        });
+        text.lines()
+            .nth(location.range.start.line as usize)
+            .map(|line| line.trim().chars().take(160).collect())
+            .unwrap_or_default()
+    }
+
+    /// Shift+F12: find all references via the language server
+    /// and show them in the bottom panel. A server that never
+    /// offered references is not asked.
+    fn lsp_references_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP references need a file-backed tab".into();
             return;
         };
-        if self.lsp_active_uri().as_deref() != Some(first.uri.as_str()) {
-            match self.editor.open_path(path.clone()) {
-                Ok(_) => {
-                    self.stamp_file(&path);
-                    self.note_recent(path);
-                    self.apply_remembered_folds();
-                }
+        if self.lsp.is_none() {
+            self.lsp_no_server();
+            return;
+        }
+        // The server must answer for the text we actually have.
+        self.lsp_sync_active();
+        let symbol = self.symbol_at_caret();
+        let client = self.lsp.as_mut().expect("checked above");
+        if !client.supports_references() {
+            self.status = "Language server does not offer find-all-references".into();
+            return;
+        }
+        let (locations, truncated) =
+            match client.references(&uri, pos, true, Duration::from_secs(10)) {
+                Ok(found) => found,
                 Err(e) => {
-                    self.status = e;
+                    self.status = format!("LSP references failed: {e}");
                     return;
                 }
-            }
+            };
+        if locations.is_empty() {
+            self.lsp_refs = None;
+            self.status = format!("No references to '{symbol}' found");
+            return;
         }
-        let offset = {
-            let doc = self.editor.doc();
-            position_to_offset(&doc.text, first.range.start)
+        let mut cache: HashMap<String, String> = HashMap::new();
+        let rows: Vec<RefRow> = locations
+            .into_iter()
+            .map(|location| {
+                let preview = self.reference_preview(&location, &mut cache);
+                let file_label = path_for_uri(&location.uri)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| location.uri.clone());
+                RefRow {
+                    location,
+                    file_label,
+                    preview,
+                }
+            })
+            .collect();
+        // Start on the reference at/after the caret in this file.
+        let selected = rows
+            .iter()
+            .position(|row| row.location.uri == uri && row.location.range.start.line >= pos.line)
+            .unwrap_or(0);
+        let files = {
+            let mut uris: Vec<&str> = rows.iter().map(|r| r.location.uri.as_str()).collect();
+            uris.dedup();
+            uris.len()
         };
-        self.editor.doc_mut().move_to(offset, false);
-        self.reveal_caret();
         self.status = format!(
-            "Definition: {} line {}{}",
-            self.editor.doc().title(),
-            first.range.start.line + 1,
-            if locations.len() > 1 {
-                format!(" (1 of {})", locations.len())
-            } else {
-                String::new()
-            }
+            "{} reference{} to '{symbol}' in {files} file{}{} \u{b7} Up/Down + Enter to jump \u{b7} Esc closes",
+            rows.len(),
+            if rows.len() == 1 { "" } else { "s" },
+            if files == 1 { "" } else { "s" },
+            if truncated { " (truncated)" } else { "" }
         );
-        self.lsp_sync_active();
+        self.lsp_refs = Some(RefsPanel {
+            symbol,
+            rows,
+            selected,
+            scroll: selected,
+            truncated,
+        });
+    }
+
+    /// Jump to reference row `index`, keeping the panel open so
+    /// the list can be walked with Enter.
+    fn lsp_refs_jump(&mut self, index: usize) {
+        let Some(panel) = &mut self.lsp_refs else {
+            return;
+        };
+        let Some(row) = panel.rows.get(index) else {
+            return;
+        };
+        panel.selected = index;
+        let location = row.location.clone();
+        let total = panel.rows.len();
+        match self.lsp_jump_to(&location, true) {
+            Ok(()) => {
+                self.status = format!(
+                    "Reference {} of {total}: {} line {} \u{b7} Esc closes panel",
+                    index + 1,
+                    self.editor.doc().title(),
+                    location.range.start.line + 1
+                );
+            }
+            Err(e) => self.status = e,
+        }
     }
 }
 
@@ -1512,12 +1725,42 @@ fn problems_h(app: &App) -> f32 {
         36.0 + app.lsp_diags.len().min(4) as f32 * 24.0
     }
 }
+const REFS_HEAD_H: f32 = 36.0;
+const REFS_ROW_H: f32 = 24.0;
+const REFS_VISIBLE_ROWS: usize = 6;
+/// Height of the references panel (0 when closed). It stacks
+/// below the Problems panel, above the status bar.
+fn refs_h(app: &App) -> f32 {
+    match &app.lsp_refs {
+        None => 0.0,
+        Some(panel) => {
+            REFS_HEAD_H + panel.rows.len().min(REFS_VISIBLE_ROWS) as f32 * REFS_ROW_H + 6.0
+        }
+    }
+}
+fn refs_panel_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
+    if app.lsp_refs.is_none() {
+        return None;
+    }
+    Some(Rect::new(0.0, h - status_h() - refs_h(app), w, refs_h(app)))
+}
+/// First row drawn in the references panel, keeping the
+/// selection visible without fighting wheel scroll.
+fn refs_window_start(panel: &RefsPanel) -> usize {
+    let mut start = panel.scroll.min(panel.rows.len().saturating_sub(1));
+    if panel.selected < start {
+        start = panel.selected;
+    } else if panel.selected >= start + REFS_VISIBLE_ROWS {
+        start = panel.selected + 1 - REFS_VISIBLE_ROWS;
+    }
+    start
+}
 fn editor_rect(app: &App, w: f32, h: f32) -> Rect {
     Rect::new(
         0.0,
         tab_h() + tool_h(),
         (w - outline_w(app, w) - minimap_w(w)).max(0.0),
-        (h - tab_h() - tool_h() - status_h() - problems_h(app)).max(0.0),
+        (h - tab_h() - tool_h() - status_h() - problems_h(app) - refs_h(app)).max(0.0),
     )
 }
 fn outline_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
@@ -2718,7 +2961,12 @@ fn draw(
 
     // ---- LSP Problems panel
     if !app.lsp_diags.is_empty() {
-        let panel = Rect::new(0.0, h - status_h() - problems_h(app), w, problems_h(app));
+        let panel = Rect::new(
+            0.0,
+            h - status_h() - refs_h(app) - problems_h(app),
+            w,
+            problems_h(app),
+        );
         p.fill_rect(panel, t.surface);
         p.fill_rect(Rect::new(0.0, panel.y(), w, 1.0), t.border);
         let errors = app
@@ -2794,6 +3042,134 @@ fn draw(
                 &more,
                 w - mw - 14.0,
                 panel.y() + 21.0,
+                11.5,
+                t.text_faint,
+            );
+        }
+    }
+
+    // ---- LSP references panel (Shift+F12)
+    if let Some(panel_rect) = refs_panel_rect(app, w, h) {
+        let panel = app.lsp_refs.as_ref().expect("rect implies panel");
+        p.fill_rect(panel_rect, t.surface);
+        p.fill_rect(Rect::new(0.0, panel_rect.y(), w, 1.0), t.border);
+        let files = {
+            let mut uris: Vec<&str> = panel.rows.iter().map(|r| r.location.uri.as_str()).collect();
+            uris.dedup();
+            uris.len()
+        };
+        ui_text.draw(
+            &mut p,
+            &ui_text.fit(
+                &format!(
+                    "REFERENCES  {}  \u{b7}  '{}'  \u{b7}  {files} file{}{}  \u{b7}  Up/Down select  \u{b7}  Enter jump  \u{b7}  Esc close{}",
+                    panel.rows.len(),
+                    panel.symbol,
+                    if files == 1 { "" } else { "s" },
+                    if panel.truncated {
+                        "  \u{b7}  truncated, more exist"
+                    } else {
+                        ""
+                    },
+                    app.lsp_label
+                        .as_ref()
+                        .map(|label| format!("  \u{b7}  {label}"))
+                        .unwrap_or_default()
+                ),
+                12.0,
+                w - 28.0,
+            ),
+            14.0,
+            panel_rect.y() + 21.0,
+            12.0,
+            t.text_muted,
+        );
+        let start = refs_window_start(panel);
+        for (vi, row) in panel
+            .rows
+            .iter()
+            .skip(start)
+            .take(REFS_VISIBLE_ROWS)
+            .enumerate()
+        {
+            let idx = start + vi;
+            let rect = Rect::new(
+                8.0,
+                panel_rect.y() + REFS_HEAD_H + vi as f32 * REFS_ROW_H,
+                w - 16.0,
+                REFS_ROW_H - 2.0,
+            );
+            if !modal {
+                app.hits.push_semantic(
+                    rect,
+                    format!("refs:{idx}"),
+                    HitMeta::button(format!(
+                        "Reference {} of {}: {} line {}, {}",
+                        idx + 1,
+                        panel.rows.len(),
+                        row.file_label,
+                        row.location.range.start.line + 1,
+                        row.preview
+                    ))
+                    .role(ui::Role::ListItem)
+                    .selected(idx == panel.selected)
+                    .group("References"),
+                );
+            }
+            if idx == panel.selected {
+                p.rounded_rect(rect, 6.0, t.surface_selected);
+                p.fill_rect(
+                    Rect::new(rect.x(), rect.y() + 4.0, 3.0, rect.height() - 8.0),
+                    hex(0xf06423),
+                );
+            } else if rect.contains(app.hover) {
+                p.rounded_rect(rect, 6.0, t.control_hover);
+            }
+            let where_label = format!(
+                "{}:{}:{}",
+                row.file_label,
+                row.location.range.start.line + 1,
+                row.location.range.start.character + 1
+            );
+            let where_shown = ui_text.fit(&where_label, 12.0, 250.0);
+            ui_text.draw(
+                &mut p,
+                &where_shown,
+                rect.x() + 12.0,
+                rect.center().y + 4.5,
+                12.0,
+                if idx == panel.selected {
+                    t.text
+                } else {
+                    t.text_muted
+                },
+            );
+            let preview_x = rect.x() + 274.0;
+            if preview_x < rect.right() - 40.0 {
+                let preview = mono.fit(&row.preview, 12.0, rect.right() - preview_x - 12.0);
+                mono.draw(
+                    &mut p,
+                    &preview,
+                    preview_x,
+                    rect.center().y + 4.5,
+                    12.0,
+                    t.text_faint,
+                );
+            }
+        }
+        if panel.rows.len() > REFS_VISIBLE_ROWS {
+            let more = format!(
+                "{}-{} of {}",
+                start + 1,
+                (start + REFS_VISIBLE_ROWS).min(panel.rows.len()),
+                panel.rows.len()
+            );
+            let mw = ui_text.width(&more, 11.5);
+            ui_text.draw(
+                &mut p,
+                &more,
+                w - mw - 14.0,
+                panel_rect.y() + 21.0,
                 11.5,
                 t.text_faint,
             );
@@ -3184,7 +3560,7 @@ Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ct
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
 LSP (opt-in): CRABBY_EDIT_LSP_CMD=\"rust-analyzer\" enables diagnostics,
 Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition,
-Shift+Alt+F format selection/document (one undo step).
+Shift+F12 find all references, Shift+Alt+F format (one undo step).
 Accessibility: F6 chrome-focus (Tab/arrows/Enter), AT-SPI on Unix.
 Outline + minimap: click to jump/scroll."
         );
@@ -3401,6 +3777,82 @@ Outline + minimap: click to jump/scroll."
             "Formatted document \u{b7} 6 edits \u{b7} Ctrl+Z to undo \u{b7} Shift+Alt+F formats selection or document"
                 .into();
     }
+    if demo && std::env::var_os("CRABBY_EDIT_REFS").is_some() {
+        // Screenshot QA: find-all-references panel with
+        // clearly-labelled sample results (no server). Rows
+        // point at the demo document's real `open` occurrences
+        // plus a second file, previews from the demo text.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        app.editor.active = 0;
+        let row = |uri: &str, file: &str, line: u32, start: u32, preview: &str| RefRow {
+            location: LspLocation {
+                uri: uri.into(),
+                range: LspRange {
+                    start: LspPosition {
+                        line,
+                        character: start,
+                    },
+                    end: LspPosition {
+                        line,
+                        character: start + 4,
+                    },
+                },
+            },
+            file_label: file.into(),
+            preview: preview.into(),
+        };
+        app.lsp_refs = Some(RefsPanel {
+            symbol: "open".into(),
+            rows: vec![
+                row(
+                    "file:///crabby_editor.rs",
+                    "crabby_editor.rs",
+                    11,
+                    11,
+                    "pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {",
+                ),
+                row(
+                    "file:///crabby_editor.rs",
+                    "crabby_editor.rs",
+                    35,
+                    11,
+                    "editor.open(\"notes.md\".into()).expect(\"open\");",
+                ),
+                row(
+                    "file:///main.rs",
+                    "main.rs",
+                    18,
+                    4,
+                    "shell.open(path.clone())?;",
+                ),
+                row(
+                    "file:///main.rs",
+                    "main.rs",
+                    42,
+                    4,
+                    "editor.open(recent[0].clone()).expect(\"recent file\");",
+                ),
+                row(
+                    "file:///tests/editor.rs",
+                    "editor.rs",
+                    7,
+                    4,
+                    "let idx = editor.open(\"a.rs\".into()).unwrap();",
+                ),
+            ],
+            selected: 1,
+            scroll: 0,
+            truncated: false,
+        });
+        let off = app.editor.doc().offset_of(35, 15);
+        app.editor.doc_mut().move_to(off, false);
+        app.editor.doc_mut().anchor = app.editor.doc().offset_of(35, 11);
+        app.lsp_label = Some("sample references (demo, no server)".into());
+        app.status =
+            "5 references to 'open' in 3 files \u{b7} Up/Down + Enter to jump \u{b7} Esc closes"
+                .into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
             let path = PathBuf::from(arg);
@@ -3530,6 +3982,18 @@ Outline + minimap: click to jump/scroll."
                 app.minimap_drag = false;
             }
             Some(Event::Wheel { x, y, delta_y, .. }) => {
+                let over_refs = refs_panel_rect(&app, w as f32, h as f32)
+                    .is_some_and(|panel| panel.contains(Point::new(x as f32, y as f32)));
+                if over_refs {
+                    if let Some(panel) = &mut app.lsp_refs {
+                        let max = panel.rows.len().saturating_sub(1);
+                        let next = (panel.scroll as isize + (delta_y * 3.0).round() as isize)
+                            .clamp(0, max as isize);
+                        panel.scroll = next as usize;
+                    }
+                    dirty = true;
+                    continue;
+                }
                 let over_outline = outline_rect(&app, w as f32, h as f32)
                     .is_some_and(|panel| panel.contains(Point::new(x as f32, y as f32)));
                 if over_outline {
@@ -3737,6 +4201,18 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
     }
     if app.path_mode.is_some() || app.goto_open {
         return; // modal-ish: Esc/Enter only
+    }
+    if let Some(panel_rect) = refs_panel_rect(app, w, h) {
+        if panel_rect.contains(pt) {
+            if pt.y >= panel_rect.y() + REFS_HEAD_H {
+                let vi = ((pt.y - panel_rect.y() - REFS_HEAD_H) / REFS_ROW_H).floor() as usize;
+                if vi < REFS_VISIBLE_ROWS {
+                    let start = app.lsp_refs.as_ref().map(refs_window_start).unwrap_or(0);
+                    app.lsp_refs_jump(start + vi);
+                }
+            }
+            return;
+        }
     }
     if let Some(panel) = outline_rect(app, w, h) {
         if panel.contains(pt) {
@@ -3955,6 +4431,40 @@ fn handle_key(
                 return false;
             }
             _ => app.lsp_completion = None,
+        }
+    }
+    // References panel captures navigation keys; Enter jumps
+    // and keeps the panel open for walking the list. Any other
+    // key closes it and is then handled normally (the results
+    // describe the text as queried, so editing dismisses them).
+    if app.lsp_refs.is_some() && app.focus == Focus::Editor {
+        match key {
+            Key::Down | Key::Up | Key::PageDown | Key::PageUp | Key::Home | Key::End => {
+                if let Some(panel) = &mut app.lsp_refs {
+                    let last = panel.rows.len().saturating_sub(1);
+                    panel.selected = match key {
+                        Key::Down => (panel.selected + 1).min(last),
+                        Key::Up => panel.selected.saturating_sub(1),
+                        Key::PageDown => (panel.selected + REFS_VISIBLE_ROWS).min(last),
+                        Key::PageUp => panel.selected.saturating_sub(REFS_VISIBLE_ROWS),
+                        Key::Home => 0,
+                        _ => last,
+                    };
+                    panel.scroll = refs_window_start(panel);
+                }
+                return false;
+            }
+            Key::Enter => {
+                let index = app.lsp_refs.as_ref().map(|p| p.selected).unwrap_or(0);
+                app.lsp_refs_jump(index);
+                return false;
+            }
+            Key::Escape => {
+                app.lsp_refs = None;
+                app.status = "References closed".into();
+                return false;
+            }
+            _ => app.lsp_refs = None,
         }
     }
     // Shift+Alt+F formats via LSP (selection or document), even
@@ -4237,6 +4747,7 @@ fn handle_key(
         Key::End => app.editor.doc_mut().move_end(m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),
         Key::PageDown => app.editor.doc_mut().move_vertical(24, m.shift),
+        Key::F(12) if m.shift => app.lsp_references_at_caret(),
         Key::F(12) => app.lsp_definition_at_caret(),
         Key::F(3) => {
             if app.find_open {
@@ -4411,5 +4922,59 @@ mod render_state_tests {
         apply_render_state(&mut app, None);
         assert_eq!(app.status, status);
         assert_eq!(app.editor.active, 0);
+    }
+
+    #[test]
+    fn references_panel_jump_selects_range_and_walks() {
+        let mut app = demo_app(ThemeKind::Dark);
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let uri = app.lsp_active_uri().expect("demo tab is file-backed");
+        let row = |line: u32| RefRow {
+            location: LspLocation {
+                uri: uri.clone(),
+                range: LspRange {
+                    start: LspPosition {
+                        line,
+                        character: 11,
+                    },
+                    end: LspPosition {
+                        line,
+                        character: 15,
+                    },
+                },
+            },
+            file_label: "crabby_editor.rs".into(),
+            preview: String::new(),
+        };
+        app.lsp_refs = Some(RefsPanel {
+            symbol: "open".into(),
+            rows: vec![row(11), row(35)],
+            selected: 0,
+            scroll: 0,
+            truncated: false,
+        });
+        // Jump selects the reference range, panel stays open.
+        app.activate("refs:1");
+        assert_eq!(app.editor.doc().selected_text(), "open");
+        assert_eq!(app.editor.doc().line_col(app.editor.doc().cursor).0, 35);
+        assert_eq!(app.lsp_refs.as_ref().unwrap().selected, 1);
+        assert!(app.status.contains("Reference 2 of 2"), "{}", app.status);
+        // Out-of-range activation is inert.
+        app.activate("refs:9");
+        assert_eq!(app.lsp_refs.as_ref().unwrap().selected, 1);
+        // Symbol label comes from the word at the caret.
+        let off = app.editor.doc().offset_of(11, 13);
+        app.editor.doc_mut().move_to(off, false);
+        assert_eq!(app.symbol_at_caret(), "open");
+        // Window keeps the selection visible.
+        let panel = RefsPanel {
+            symbol: "x".into(),
+            rows: (0..20).map(row).collect(),
+            selected: 15,
+            scroll: 0,
+            truncated: false,
+        };
+        assert_eq!(refs_window_start(&panel), 15 + 1 - REFS_VISIBLE_ROWS);
     }
 }

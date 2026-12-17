@@ -3,7 +3,9 @@
 //! (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/conditional
 //! PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and bounded recursive listing),
 //! and an FTP client (passive mode, incl. recursive folder
-//! upload/download/delete).
+//! upload/download/delete; FEAT discovery with RFC 3659 MLSD
+//! machine-readable listings preferred over locale-shaped LIST
+//! when the server advertises MLST, LIST as the fallback).
 //!
 //! `https://` URLs run over our own TLS 1.3 client
 //! ([`foundation::tls_client`]: ChaCha20-Poly1305 + X25519, chain
@@ -1206,15 +1208,35 @@ pub struct FtpEntry {
     pub is_symlink: bool,
     pub size: u64,
     /// Raw permission string (Unix listings), e.g. `drwxr-xr-x`.
+    /// For MLSD entries this is synthesized from the `UNIX.mode`
+    /// fact when the server sends one, else empty.
     pub permissions: String,
-    /// Raw date/time text as the server sent it.
+    /// Raw date/time text as the server sent it. MLSD entries
+    /// carry the normalized `YYYY-MM-DD HH:MM:SS UTC` form of
+    /// the `modify` fact.
     pub modified: String,
+    /// Modification time as Unix seconds, when the server gave a
+    /// machine-readable UTC timestamp (MLSD `modify`/`create`
+    /// facts). `None` for LIST entries: their dates are
+    /// locale-shaped text with no year/timezone guarantee, so no
+    /// instant is invented from them.
+    pub modified_unix: Option<i64>,
 }
 
 pub struct FtpClient {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     timeout: Duration,
+    /// FEAT probe cache: `None` = not probed yet, `Some(lines)` =
+    /// feature lines the server advertised (empty when FEAT was
+    /// refused or unparseable, so it is never probed twice).
+    features: Option<Vec<String>>,
+    /// True once MLSD was refused as unimplemented (500/502/504)
+    /// despite FEAT advertising MLST; listings then use LIST for
+    /// the rest of the session instead of re-trying MLSD.
+    mlsd_refused: bool,
+    /// True once `OPTS MLST ...` fact selection was attempted.
+    mlsd_facts_selected: bool,
 }
 
 impl FtpClient {
@@ -1229,6 +1251,9 @@ impl FtpClient {
             reader: BufReader::new(stream),
             writer,
             timeout,
+            features: None,
+            mlsd_refused: false,
+            mlsd_facts_selected: false,
         };
         let (code, message) = client.read_reply()?;
         if code != 220 {
@@ -1238,7 +1263,10 @@ impl FtpClient {
     }
 
     /// Read a (possibly multi-line) FTP reply: `230-...` continues until
-    /// a line starting `230 `.
+    /// a line starting `230 `. The returned message joins every line's
+    /// text with `\n` (continuation lines kept verbatim): FEAT and
+    /// MLST carry their payload in the continuation lines, so dropping
+    /// them would make those replies unreadable.
     fn read_reply(&mut self) -> Result<(u16, String)> {
         let mut code: Option<u16> = None;
         let mut message = String::new();
@@ -1258,8 +1286,14 @@ impl FtpClient {
                         if separator != Some(b'-') {
                             return Ok((this_code, message));
                         }
+                        continue;
                     }
                     Some(first) if this_code == first && separator == Some(b' ') => {
+                        let tail = line[3..].trim_start_matches(' ');
+                        if !tail.is_empty() {
+                            message.push('\n');
+                            message.push_str(tail);
+                        }
                         return Ok((first, message));
                     }
                     _ => {}
@@ -1269,6 +1303,8 @@ impl FtpClient {
             if code.is_none() {
                 return invalid(format!("bad ftp reply: {line:?}"));
             }
+            message.push('\n');
+            message.push_str(line);
         }
     }
 
@@ -1356,8 +1392,95 @@ impl FtpClient {
         Ok(bytes)
     }
 
+    /// Probe FEAT once (RFC 2389) and cache the advertised feature
+    /// lines (trimmed, e.g. `MLST type*;size*;modify*;`). A refused
+    /// or malformed FEAT caches an empty list: feature probing is
+    /// best-effort and must never break a session that plain LIST
+    /// would have served. Transport errors still surface.
+    pub fn features(&mut self) -> Result<&[String]> {
+        if self.features.is_none() {
+            let (code, message) = self.command("FEAT")?;
+            self.features = Some(if code == 211 {
+                parse_feat_reply(&message)
+            } else {
+                Vec::new()
+            });
+        }
+        Ok(self.features.as_deref().unwrap_or(&[]))
+    }
+
+    /// Facts the server advertised for MLST/MLSD (from the FEAT
+    /// `MLST` line, `*` selection markers stripped), or `None`
+    /// when MLST is not advertised.
+    fn advertised_mlst_facts(&mut self) -> Result<Option<Vec<String>>> {
+        let features = self.features()?.to_vec();
+        Ok(features.iter().find_map(|line| {
+            let (name, rest) = line.split_once(char::is_whitespace)?;
+            if !name.eq_ignore_ascii_case("MLST") {
+                return None;
+            }
+            Some(
+                rest.split(';')
+                    .map(|fact| fact.trim().trim_end_matches('*').to_string())
+                    .filter(|fact| !fact.is_empty())
+                    .collect(),
+            )
+        }))
+    }
+
+    /// Ask the server to include the facts we consume (RFC 3659
+    /// `OPTS MLST`), intersected with what FEAT advertised so we
+    /// never request a fact the server does not know. Attempted
+    /// once per session; a refusal is ignored (the server's
+    /// default fact set still parses).
+    fn select_mlsd_facts(&mut self, advertised: &[String]) -> Result<()> {
+        if self.mlsd_facts_selected {
+            return Ok(());
+        }
+        self.mlsd_facts_selected = true;
+        const WANTED: [&str; 6] = ["type", "size", "modify", "create", "perm", "UNIX.mode"];
+        let chosen: Vec<&str> = advertised
+            .iter()
+            .map(String::as_str)
+            .filter(|fact| WANTED.iter().any(|w| w.eq_ignore_ascii_case(fact)))
+            .collect();
+        if !chosen.is_empty() {
+            let _ = self.command(&format!("OPTS MLST {};", chosen.join(";")));
+        }
+        Ok(())
+    }
+
+    /// List a directory. When the server advertises MLST in FEAT,
+    /// this uses RFC 3659 MLSD machine-readable listings (exact
+    /// type/size and UTC `modify` timestamps, names with spaces
+    /// unambiguous); otherwise — and when MLSD is refused as
+    /// unimplemented despite the advertisement — it falls back to
+    /// LIST parsing. A 550-style refusal (no such directory) is
+    /// surfaced, not masked by a LIST retry.
     pub fn list(&mut self, path: Option<&str>) -> Result<Vec<FtpEntry>> {
         self.expect("TYPE I", &[200])?;
+        if !self.mlsd_refused {
+            if let Some(facts) = self.advertised_mlst_facts()? {
+                self.select_mlsd_facts(&facts)?;
+                let command = match path {
+                    Some(p) => format!("MLSD {p}"),
+                    None => "MLSD".to_string(),
+                };
+                match self.transfer(&command) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        return Ok(text.lines().filter_map(parse_mlsd_line).collect());
+                    }
+                    Err(NetError::Ftp { code, .. }) if matches!(code, 500 | 502 | 504) => {
+                        // Advertised but not implemented: remember
+                        // and fall through to LIST for this and
+                        // every later listing on the session.
+                        self.mlsd_refused = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let command = match path {
             Some(p) => format!("LIST {p}"),
             None => "LIST".to_string(),
@@ -1365,6 +1488,25 @@ impl FtpClient {
         let bytes = self.transfer(&command)?;
         let text = String::from_utf8_lossy(&bytes);
         Ok(text.lines().filter_map(parse_list_line).collect())
+    }
+
+    /// Stat one path with RFC 3659 MLST. Unlike [`Self::list`]
+    /// there is no LIST fallback (a LIST of a file path is not a
+    /// stat), so a server without MLST surfaces its refusal.
+    pub fn mlst(&mut self, path: &str) -> Result<FtpEntry> {
+        if path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        if let Some(facts) = self.advertised_mlst_facts()? {
+            self.select_mlsd_facts(&facts)?;
+        }
+        let (_, message) = self.expect(&format!("MLST {path}"), &[250])?;
+        // 250-Listing <path>\n <facts>; <name>\n250 End: the entry
+        // is the continuation line starting with a space.
+        message
+            .lines()
+            .find_map(|line| line.strip_prefix(' ').and_then(parse_mlsd_line))
+            .ok_or_else(|| NetError::Invalid(format!("no MLST entry in reply: {message:?}")))
     }
 
     pub fn retr(&mut self, path: &str) -> Result<Vec<u8>> {
@@ -1987,6 +2129,7 @@ pub fn parse_list_line(line: &str) -> Option<FtpEntry> {
             size,
             permissions: String::new(),
             modified: format!("{} {}", fields[0], fields[1]),
+            modified_unix: None,
         });
     }
     // Unix style: perms links owner group size Mon day time/year name...
@@ -2019,7 +2162,165 @@ pub fn parse_list_line(line: &str) -> Option<FtpEntry> {
         size,
         permissions: permissions.to_string(),
         modified,
+        modified_unix: None,
     })
+}
+
+/// Parse a FEAT reply message (continuation lines joined with
+/// `\n`, see `read_reply`) into feature lines: indented lines
+/// between the `211-...` header and the `211 ...` terminator,
+/// trimmed. Header/terminator text is not a feature.
+pub fn parse_feat_reply(message: &str) -> Vec<String> {
+    message
+        .lines()
+        .skip(1)
+        .filter(|line| line.starts_with(char::is_whitespace))
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Parse one RFC 3659 MLSD/MLST entry line:
+/// `type=file;size=123;modify=20261213120000;UNIX.mode=0644; name`.
+/// Fact names are case-insensitive; unknown facts are ignored.
+/// `cdir`/`pdir` rows (the directory itself and its parent) yield
+/// `None`, matching how LIST callers already skip `.`/`..`.
+/// The pathname may contain spaces; a leading path prefix some
+/// servers echo (`/pub/name`) is reduced to the final component,
+/// which is what listing consumers join onto the listed folder.
+pub fn parse_mlsd_line(line: &str) -> Option<FtpEntry> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (facts, pathname) = line.split_once("; ")?;
+    let pathname = pathname.trim_end_matches('/');
+    let name = pathname.rsplit('/').next().unwrap_or(pathname);
+    if name.is_empty() {
+        return None;
+    }
+    let mut entry = FtpEntry {
+        name: name.to_string(),
+        is_dir: false,
+        is_symlink: false,
+        size: 0,
+        permissions: String::new(),
+        modified: String::new(),
+        modified_unix: None,
+    };
+    let mut mode: Option<u32> = None;
+    let mut created_unix: Option<i64> = None;
+    for fact in facts.split(';') {
+        let Some((key, value)) = fact.split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "type" => {
+                let value = value.trim().to_ascii_lowercase();
+                match value.as_str() {
+                    "cdir" | "pdir" => return None,
+                    "dir" => entry.is_dir = true,
+                    // vsftpd/Pure-FTPd spell links OS.unix=symlink
+                    // (the value itself contains '='); some use
+                    // plain "symlink"/"slink".
+                    v if v.ends_with("symlink") || v.ends_with("slink") => {
+                        entry.is_symlink = true;
+                    }
+                    _ => {}
+                }
+            }
+            "size" => entry.size = value.trim().parse().unwrap_or(0),
+            "modify" => {
+                if let Some((unix, text)) = parse_mlsd_time(value.trim()) {
+                    entry.modified_unix = Some(unix);
+                    entry.modified = text;
+                }
+            }
+            "create" => {
+                created_unix = parse_mlsd_time(value.trim()).map(|(unix, _)| unix);
+            }
+            "unix.mode" => {
+                mode = u32::from_str_radix(value.trim(), 8).ok();
+            }
+            _ => {}
+        }
+    }
+    if entry.modified_unix.is_none() {
+        entry.modified_unix = created_unix;
+    }
+    if let Some(mode) = mode {
+        entry.permissions = unix_mode_string(mode, entry.is_dir, entry.is_symlink);
+    }
+    Some(entry)
+}
+
+/// Parse an RFC 3659 timestamp `YYYYMMDDHHMMSS[.fraction]` (UTC)
+/// into Unix seconds plus a normalized display string. Out-of-range
+/// fields (month 13, Feb 30, hour 24, leap second 60) yield `None`
+/// rather than a silently rolled-over instant.
+pub fn parse_mlsd_time(value: &str) -> Option<(i64, String)> {
+    let digits = value.split('.').next()?;
+    if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| digits[range].parse::<i64>().ok();
+    let (year, month, day) = (num(0..4)?, num(4..6)?, num(6..8)?);
+    let (hour, minute, second) = (num(8..10)?, num(10..12)?, num(12..14)?);
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day < 1 || day > days_in_month {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm), relative
+    // to 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let unix = days * 86400 + hour * 3600 + minute * 60 + second;
+    Some((
+        unix,
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"),
+    ))
+}
+
+/// Synthesize a Unix `ls`-style permission string (`drwxr-sr-t`)
+/// from an MLSD `UNIX.mode` octal mode, including setuid/setgid/
+/// sticky markers.
+fn unix_mode_string(mode: u32, is_dir: bool, is_symlink: bool) -> String {
+    let mut out = String::with_capacity(10);
+    out.push(if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    });
+    // (read, write, execute, special-bit, special-on, special-off)
+    let triples = [
+        (0o400, 0o200, 0o100, 0o4000, 's', 'S'),
+        (0o040, 0o020, 0o010, 0o2000, 's', 'S'),
+        (0o004, 0o002, 0o001, 0o1000, 't', 'T'),
+    ];
+    for (read, write, exec, special, on, off) in triples {
+        out.push(if mode & read != 0 { 'r' } else { '-' });
+        out.push(if mode & write != 0 { 'w' } else { '-' });
+        out.push(match (mode & exec != 0, mode & special != 0) {
+            (true, true) => on,
+            (false, true) => off,
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2368,6 +2669,68 @@ mod tests {
         assert!(parse_list_line("garbage").is_none());
     }
 
+    #[test]
+    fn mlsd_line_and_time_parsing() {
+        // File with spaces in the name, UTC modify, UNIX.mode.
+        let file = parse_mlsd_line(
+            "type=file;size=12345;modify=20261213120000;UNIX.mode=0644;perm=adfrw; report final.pdf",
+        )
+        .unwrap();
+        assert_eq!(file.name, "report final.pdf");
+        assert_eq!(file.size, 12345);
+        assert!(!file.is_dir && !file.is_symlink);
+        assert_eq!(file.modified_unix, Some(1797163200));
+        assert_eq!(file.modified, "2026-12-13 12:00:00 UTC");
+        assert_eq!(file.permissions, "-rw-r--r--");
+
+        // Directory, symlink (vsftpd spelling), cdir/pdir skipped.
+        let dir = parse_mlsd_line("type=dir;modify=20261213000102;UNIX.mode=2755; Photos").unwrap();
+        assert!(dir.is_dir);
+        assert_eq!(dir.permissions, "drwxr-sr-x");
+        assert_eq!(dir.modified_unix, Some(1797120062));
+        let link = parse_mlsd_line("type=OS.unix=symlink;size=11;UNIX.mode=0777; link").unwrap();
+        assert!(link.is_symlink && !link.is_dir);
+        assert_eq!(link.permissions, "lrwxrwxrwx");
+        assert!(parse_mlsd_line("type=cdir;modify=20261213120000; /pub").is_none());
+        assert!(parse_mlsd_line("type=pdir;modify=20261213120000; /").is_none());
+
+        // Path prefix echoed by some servers reduces to the name;
+        // create is the fallback timestamp; fractional seconds ok.
+        let prefixed =
+            parse_mlsd_line("type=file;size=1;create=20240229235959.5; /pub/a b.txt").unwrap();
+        assert_eq!(prefixed.name, "a b.txt");
+        assert_eq!(prefixed.modified_unix, Some(1709251199));
+
+        // Case-insensitive facts, unknown facts ignored, sticky bit.
+        let sticky = parse_mlsd_line("Type=dir;UNIX.MODE=1777;X.custom=1; tmp").unwrap();
+        assert!(sticky.is_dir);
+        assert_eq!(sticky.permissions, "drwxrwxrwt");
+
+        // Malformed lines and out-of-range timestamps never invent
+        // an instant.
+        assert!(parse_mlsd_line("garbage").is_none());
+        assert!(parse_mlsd_line("type=file; ").is_none());
+        assert_eq!(parse_mlsd_time("19700101000000").unwrap().0, 0);
+        for bad in [
+            "20261301120000", // month 13
+            "20260230120000", // Feb 30
+            "20230229120000", // Feb 29, not a leap year
+            "20261213240000", // hour 24
+            "20261213120060", // leap second: refused, not rolled
+            "2026121312000",  // too short
+            "2026121312000x", // non-digit
+        ] {
+            assert!(parse_mlsd_time(bad).is_none(), "{bad}");
+        }
+        let no_time = parse_mlsd_line("type=file;modify=20261301120000; x.txt").unwrap();
+        assert_eq!(no_time.modified_unix, None);
+        assert_eq!(no_time.modified, "");
+
+        // FEAT reply: only indented feature lines survive.
+        let features = parse_feat_reply("Features:\n MLST type*;size*;modify*;\n UTF8\nEnd");
+        assert_eq!(features, ["MLST type*;size*;modify*;", "UTF8"]);
+    }
+
     /// In-process mock FTP server speaking just enough protocol.
     fn mock_ftp() -> (u16, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u8>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2493,6 +2856,144 @@ mod tests {
             .expect("refused RNFR sent");
         assert_eq!(commands[refused + 1], "RMD Empty");
         assert!(!commands.iter().any(|c| c == "RNTO whatever.txt"));
+    }
+
+    /// Mock FTP server advertising MLST in FEAT. With
+    /// `mlsd_works` it serves MLSD/MLST; without, MLSD is refused
+    /// 502 (advertised-but-unimplemented) and LIST must take over.
+    fn mock_ftp_mlsd(mlsd_works: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "FEAT" {
+                    reply(
+                        "211-Features:\r\n MLST type*;size*;modify*;create*;perm*;UNIX.mode*;\r\n UTF8\r\n211 End\r\n",
+                    );
+                } else if line.starts_with("OPTS MLST") {
+                    reply("200 MLST OPTS ok\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if line.starts_with("MLSD") {
+                    if mlsd_works {
+                        reply("150 listing\r\n");
+                        let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                        let _ = data.write_all(concat!(
+                            "type=cdir;modify=20261213120000;UNIX.mode=0755; /pub\r\n",
+                            "type=dir;modify=20261213000102;UNIX.mode=0755; Photos\r\n",
+                            "type=file;size=12345;modify=20261213120000;UNIX.mode=0644; report final.pdf\r\n",
+                        ).as_bytes());
+                        drop(data);
+                        reply("226 done\r\n");
+                    } else {
+                        reply("502 MLSD not implemented\r\n");
+                    }
+                } else if line.starts_with("MLST") {
+                    reply(concat!(
+                        "250-Listing report final.pdf\r\n",
+                        " type=file;size=12345;modify=20261213120000;UNIX.mode=0644; report final.pdf\r\n",
+                        "250 End\r\n",
+                    ));
+                } else if line.starts_with("LIST") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(b"-rw-r--r-- 1 a b 5 Dec 13 2026 hello.txt\r\n");
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn ftp_mlsd_preferred_when_advertised() {
+        let (port, commands) = mock_ftp_mlsd(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let entries = ftp.list(Some("/pub")).unwrap();
+        // cdir row skipped; exact size + UTC timestamp + mode.
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir && entries[0].name == "Photos");
+        assert_eq!(entries[1].name, "report final.pdf");
+        assert_eq!(entries[1].size, 12345);
+        assert_eq!(entries[1].modified_unix, Some(1797163200));
+        assert_eq!(entries[1].permissions, "-rw-r--r--");
+        // Second listing reuses the FEAT cache and fact selection.
+        let again = ftp.list(Some("/pub")).unwrap();
+        assert_eq!(again.len(), 2);
+        // MLST stat of one path.
+        let stat = ftp.mlst("/pub/report final.pdf").unwrap();
+        assert_eq!(stat.name, "report final.pdf");
+        assert_eq!(stat.modified_unix, Some(1797163200));
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        assert_eq!(commands.iter().filter(|c| *c == "FEAT").count(), 1);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| c.starts_with("OPTS MLST"))
+                .count(),
+            1
+        );
+        assert!(commands
+            .iter()
+            .any(|c| c == "OPTS MLST type;size;modify;create;perm;UNIX.mode;"));
+        assert_eq!(commands.iter().filter(|c| c.starts_with("MLSD")).count(), 2);
+        assert!(!commands.iter().any(|c| c.starts_with("LIST")));
+    }
+
+    #[test]
+    fn ftp_mlsd_refused_falls_back_to_list_once() {
+        let (port, commands) = mock_ftp_mlsd(false);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let entries = ftp.list(Some("/pub")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert_eq!(entries[0].modified_unix, None);
+        // Refusal is remembered: the next listing goes straight
+        // to LIST without re-trying MLSD.
+        let again = ftp.list(Some("/pub")).unwrap();
+        assert_eq!(again.len(), 1);
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        assert_eq!(commands.iter().filter(|c| c.starts_with("MLSD")).count(), 1);
+        assert_eq!(commands.iter().filter(|c| c.starts_with("LIST")).count(), 2);
     }
 
     /// Mock FTP server for folder upload: MKD succeeds except for

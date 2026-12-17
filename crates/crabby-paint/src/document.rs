@@ -22,13 +22,21 @@
 //! rasterized into the layer), and the raster is baked into pixels
 //! only on merge-down / mask-apply / export flattening. Re-editing
 //! replaces the model + raster, so old glyphs never linger. Honest
-//! limits: no adjustment layers (adjustments apply destructively to
-//! the active layer's pixels, undoable, and do not affect retained
-//! text objects on it); document flip/rotate reposition text objects
+//! Adjustment layers ([`Adjustment`]) apply non-destructively to
+//! the composite beneath them at flatten time, gated by the layer's
+//! visibility, opacity and mask, so layers below (including their
+//! retained text) stay editable and the adjustment can be hidden,
+//! retuned, reordered or deleted. Destructive adjustments still
+//! exist in the GUI and do not affect retained text objects.
+//! Honest limits: an adjustment layer's blend mode is ignored (the
+//! adjusted composite is lerped in by opacity x mask), it holds no
+//! pixels or text of its own, blur/sharpen stay destructive-only
+//! (neighbourhood filters, not per-pixel adjustments), and document
+//! flip/rotate reposition text objects
 //! but keep glyphs upright/readable rather than mirroring/rotating
 //! them; brush/eraser paint the layer beneath text objects.
 
-use crate::canvas::{blend_over, Canvas, SelectionTransform};
+use crate::canvas::{blend_over, hsv_to_argb, lerp_color, rgb_to_hsv, Canvas, SelectionTransform};
 
 /// How a layer combines with the composite beneath it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +175,132 @@ pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u
     (out_a.min(255) << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
 }
 
+/// A non-destructive per-pixel adjustment carried by an
+/// adjustment layer: at flatten time it transforms the
+/// composite of everything beneath it instead of contributing
+/// pixels of its own. Parameters are clamped by
+/// [`Adjustment::sanitized`] on every use, so a hand-edited
+/// project file or a stray NaN can never poison the composite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adjustment {
+    Invert,
+    Grayscale,
+    Sepia,
+    /// Brightness -1..=1, contrast 0..=3 (1 = unchanged),
+    /// matching `Canvas::adjust_brightness_contrast`.
+    BrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    /// Saturation scale (0 = grayscale, 1 = unchanged),
+    /// matching `Canvas::adjust_saturation`.
+    Saturation {
+        scale: f32,
+    },
+    /// Hue rotation in degrees (any finite value, wrapped).
+    HueShift {
+        degrees: f32,
+    },
+}
+
+impl Adjustment {
+    pub fn label(self) -> &'static str {
+        match self {
+            Adjustment::Invert => "Invert",
+            Adjustment::Grayscale => "Grayscale",
+            Adjustment::Sepia => "Sepia",
+            Adjustment::BrightnessContrast { .. } => "Brightness/Contrast",
+            Adjustment::Saturation { .. } => "Saturation",
+            Adjustment::HueShift { .. } => "Hue Shift",
+        }
+    }
+
+    /// Clamp parameters to their documented ranges; non-finite
+    /// values fall back to the identity for that parameter.
+    pub fn sanitized(self) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        match self {
+            Adjustment::BrightnessContrast {
+                brightness,
+                contrast,
+            } => Adjustment::BrightnessContrast {
+                brightness: finite(brightness, 0.0).clamp(-1.0, 1.0),
+                contrast: finite(contrast, 1.0).clamp(0.0, 3.0),
+            },
+            Adjustment::Saturation { scale } => Adjustment::Saturation {
+                scale: finite(scale, 1.0).clamp(0.0, 4.0),
+            },
+            Adjustment::HueShift { degrees } => Adjustment::HueShift {
+                degrees: finite(degrees, 0.0).rem_euclid(360.0),
+            },
+            other => other,
+        }
+    }
+
+    /// Transform one ARGB pixel; alpha is always preserved.
+    /// The arithmetic mirrors the destructive `Canvas`
+    /// adjustments exactly (a test pins the equivalence), so
+    /// an adjustment layer at full opacity over one layer
+    /// flattens to the same pixels the destructive button
+    /// would have produced.
+    pub fn apply_pixel(self, px: u32) -> u32 {
+        let alpha = px & 0xff00_0000;
+        let (r, g, b) = (
+            ((px >> 16) & 0xff) as f32,
+            ((px >> 8) & 0xff) as f32,
+            (px & 0xff) as f32,
+        );
+        let pack = |r: f32, g: f32, b: f32| {
+            alpha
+                | ((r.clamp(0.0, 255.0).round() as u32) << 16)
+                | ((g.clamp(0.0, 255.0).round() as u32) << 8)
+                | (b.clamp(0.0, 255.0).round() as u32)
+        };
+        match self.sanitized() {
+            Adjustment::Invert => alpha | (!px & 0x00ff_ffff),
+            Adjustment::Grayscale => {
+                let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).round();
+                pack(lum, lum, lum)
+            }
+            Adjustment::Sepia => {
+                // Canvas::sepia truncates instead of rounding;
+                // keep that so the equivalence test is exact.
+                let trunc = |v: f32| v.clamp(0.0, 255.0) as u32;
+                alpha
+                    | (trunc(0.393 * r + 0.769 * g + 0.189 * b) << 16)
+                    | (trunc(0.349 * r + 0.686 * g + 0.168 * b) << 8)
+                    | trunc(0.272 * r + 0.534 * g + 0.131 * b)
+            }
+            Adjustment::BrightnessContrast {
+                brightness,
+                contrast,
+            } => {
+                let adj = |v: f32| {
+                    (((v / 255.0 - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0) * 255.0)
+                        .round()
+                };
+                pack(adj(r), adj(g), adj(b))
+            }
+            Adjustment::Saturation { scale } => {
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let adj = |v: f32| (lum + (v - lum) * scale).clamp(0.0, 255.0).round();
+                pack(adj(r), adj(g), adj(b))
+            }
+            Adjustment::HueShift { degrees } => {
+                let (hue, sat, val) = rgb_to_hsv(r as u32, g as u32, b as u32);
+                alpha | (hsv_to_argb(hue + degrees, sat, val) & 0x00ff_ffff)
+            }
+        }
+    }
+
+    /// Apply to a whole canvas in place (merge-down baking).
+    pub fn apply_to_canvas(self, canvas: &mut Canvas) {
+        for px in &mut canvas.pixels {
+            *px = self.apply_pixel(*px);
+        }
+    }
+}
+
 /// One retained, re-editable text object on a layer.
 ///
 /// `(x, y)` is the top-left of the text box in canvas coordinates
@@ -253,6 +387,11 @@ pub struct Layer {
     /// Retained editable text objects, bottom-to-top within the
     /// layer (composited over `canvas` at flatten time).
     pub text_objects: Vec<TextObject>,
+    /// `Some` makes this an adjustment layer: `canvas` and
+    /// `text_objects` stay empty and flatten transforms the
+    /// composite beneath by this adjustment, gated by
+    /// visibility/opacity/mask. The blend mode is ignored.
+    pub adjustment: Option<Adjustment>,
 }
 
 impl Layer {
@@ -265,7 +404,22 @@ impl Layer {
             blend: BlendMode::Normal,
             mask: None,
             text_objects: Vec::new(),
+            adjustment: None,
         }
+    }
+    /// An adjustment layer over a `width` x `height` document.
+    /// Its canvas is a transparent placeholder of document size
+    /// so mask/resize/crop/flip machinery works unchanged.
+    pub fn adjustment_layer(width: u32, height: u32, adjustment: Adjustment) -> Self {
+        let mut layer = Self::new(
+            format!("{} adjustment", adjustment.label()),
+            Canvas::new(width, height, 0x0000_0000),
+        );
+        layer.adjustment = Some(adjustment.sanitized());
+        layer
+    }
+    pub fn is_adjustment(&self) -> bool {
+        self.adjustment.is_some()
     }
     pub fn has_mask(&self) -> bool {
         self.mask
@@ -391,6 +545,11 @@ impl Layer {
         transform: SelectionTransform,
         clear: u32,
     ) -> Option<Selection> {
+        if self.is_adjustment() {
+            // Nothing to lift: the layer is an effect, not
+            // pixels. Its mask can be painted instead.
+            return None;
+        }
         let clipped = sel.clipped(self.canvas.width, self.canvas.height)?;
         // Lift the mask fragment before mutating anything.
         let mask_frag = if self.has_mask() {
@@ -685,6 +844,38 @@ impl Document {
         true
     }
 
+    /// Add an adjustment layer above the active one and select
+    /// it. It transforms everything beneath it at flatten time
+    /// and can be hidden, masked, reordered or deleted without
+    /// touching the layers below. False at the layer cap.
+    pub fn add_adjustment_layer(&mut self, adjustment: Adjustment) -> bool {
+        if self.layers.len() >= MAX_LAYERS {
+            return false;
+        }
+        let layer = Layer::adjustment_layer(self.width, self.height, adjustment);
+        self.active += 1;
+        self.layers.insert(self.active, layer);
+        true
+    }
+
+    /// Retune the active layer's adjustment in place (the GUI
+    /// reuses the Adjust buttons on an adjustment layer).
+    /// False when the active layer is not an adjustment layer.
+    /// The layer is renamed only while it still carries the
+    /// default "<kind> adjustment" name, so a user-renamed
+    /// layer (project files can carry any name) keeps its name.
+    pub fn set_active_adjustment(&mut self, adjustment: Adjustment) -> bool {
+        let layer = self.active_layer_mut();
+        let Some(old) = layer.adjustment else {
+            return false;
+        };
+        if layer.name == format!("{} adjustment", old.label()) {
+            layer.name = format!("{} adjustment", adjustment.label());
+        }
+        layer.adjustment = Some(adjustment.sanitized());
+        true
+    }
+
     pub fn duplicate_active(&mut self) -> bool {
         if self.layers.len() >= MAX_LAYERS {
             return false;
@@ -745,9 +936,29 @@ impl Document {
         if self.active == 0 {
             return false;
         }
+        // An adjustment cannot be merged into, and merging a
+        // pixel layer into one would silently drop the effect:
+        // refuse both (delete/reorder the adjustment instead).
+        // Merging an adjustment *down* into a pixel layer is
+        // the bake path below.
+        if self.layers[self.active - 1].is_adjustment() {
+            return false;
+        }
         let top = self.layers.remove(self.active);
         self.active -= 1;
         if top.visible {
+            if let Some(adjustment) = top.adjustment {
+                // Bake the effect into the layer below, gated
+                // by the adjustment layer's opacity/mask. The
+                // below layer's text is baked first so it is
+                // adjusted too, exactly as flatten showed it.
+                let below = &mut self.layers[self.active];
+                below.bake_text_objects();
+                for (i, dst) in below.canvas.pixels.iter_mut().enumerate() {
+                    *dst = lerp_color(*dst, adjustment.apply_pixel(*dst), top.effective_opacity(i));
+                }
+                return true;
+            }
             let top_pixels = top.combined_canvas(None);
             let below = &mut self.layers[self.active];
             below.bake_text_objects();
@@ -768,6 +979,12 @@ impl Document {
     /// mask (mainstream "Apply Layer Mask"). False without a mask.
     pub fn apply_active_mask(&mut self) -> bool {
         let layer = self.active_layer_mut();
+        if layer.is_adjustment() {
+            // The mask gates the effect itself; there is no
+            // alpha to bake it into. It stays live (paintable,
+            // invertible, removable).
+            return false;
+        }
         if !layer.has_mask() {
             return false;
         }
@@ -800,6 +1017,19 @@ impl Document {
             if !layer.visible {
                 continue;
             }
+            if let Some(adjustment) = layer.adjustment {
+                // Transform the composite beneath, lerped in by
+                // opacity x mask so a masked/half-opacity
+                // adjustment is a partial effect. Blend mode is
+                // ignored for adjustment layers (documented).
+                for (i, dst) in out.pixels.iter_mut().enumerate() {
+                    let t = layer.effective_opacity(i);
+                    if t > 0.0 {
+                        *dst = lerp_color(*dst, adjustment.apply_pixel(*dst), t);
+                    }
+                }
+                continue;
+            }
             let combined;
             let pixels: &[u32] = if layer.text_objects.is_empty() {
                 &layer.canvas.pixels
@@ -820,7 +1050,7 @@ impl Document {
     /// document-unique id. Returns the id, or `None` for a bad
     /// layer index / blank text (blank objects are never kept).
     pub fn add_text_object_to(&mut self, layer: usize, mut obj: TextObject) -> Option<u64> {
-        if layer >= self.layers.len() || obj.is_blank() {
+        if layer >= self.layers.len() || obj.is_blank() || self.layers[layer].is_adjustment() {
             return None;
         }
         obj.id = self.next_text_id;
@@ -1480,5 +1710,157 @@ mod tests {
             None
         );
         assert_eq!(layer, before);
+    }
+
+    #[test]
+    fn adjustment_pixel_math_matches_destructive_canvas_ops() {
+        let pixels = vec![
+            0xff10_243e,
+            0x80f0_6423,
+            0xff00_0000,
+            0xffff_ffff,
+            0x0000_0000,
+            0xff2a_9d8f,
+        ];
+        let base = Canvas::from_pixels(3, 2, pixels).unwrap();
+        let cases: [(Adjustment, fn(&mut Canvas)); 6] = [
+            (Adjustment::Invert, |c| c.invert()),
+            (Adjustment::Grayscale, |c| c.grayscale()),
+            (Adjustment::Sepia, |c| c.sepia()),
+            (
+                Adjustment::BrightnessContrast {
+                    brightness: 0.08,
+                    contrast: 1.15,
+                },
+                |c| c.adjust_brightness_contrast(0.08, 1.15),
+            ),
+            (Adjustment::Saturation { scale: 1.25 }, |c| {
+                c.adjust_saturation(1.25)
+            }),
+            (Adjustment::Saturation { scale: 0.0 }, |c| {
+                c.adjust_saturation(0.0)
+            }),
+        ];
+        for (adjustment, destructive) in cases {
+            let mut via_layer = base.clone();
+            adjustment.apply_to_canvas(&mut via_layer);
+            let mut via_canvas = base.clone();
+            destructive(&mut via_canvas);
+            assert_eq!(via_layer.pixels, via_canvas.pixels, "{adjustment:?}");
+        }
+        // Hue shift: red rotated 120 degrees is green, alpha kept,
+        // grey is unchanged, full turn is identity (within HSV
+        // round-trip rounding), NaN sanitizes to identity.
+        let green = Adjustment::HueShift { degrees: 120.0 }.apply_pixel(RED);
+        assert_eq!(green, 0xff00_ff00);
+        assert_eq!(
+            Adjustment::HueShift { degrees: 90.0 }.apply_pixel(0x8080_8080),
+            0x8080_8080
+        );
+        assert_eq!(
+            Adjustment::HueShift { degrees: f32::NAN }.apply_pixel(0xff10_243e),
+            0xff10_243e
+        );
+        assert_eq!(
+            Adjustment::BrightnessContrast {
+                brightness: f32::INFINITY,
+                contrast: -5.0,
+            }
+            .sanitized(),
+            Adjustment::BrightnessContrast {
+                brightness: 0.0,
+                contrast: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn adjustment_layer_flattens_over_beneath_only() {
+        let mut doc = Document::new(4, 4, RED);
+        assert!(doc.add_adjustment_layer(Adjustment::Invert));
+        assert_eq!(doc.active, 1);
+        assert!(doc.active_layer().is_adjustment());
+        assert_eq!(doc.active_layer().name, "Invert adjustment");
+        // Red inverted is cyan; the layer below is untouched.
+        assert_eq!(doc.flatten().get(2, 2), Some(0xff00_ffff));
+        assert_eq!(doc.layers[0].canvas.get(2, 2), Some(RED));
+        // Hidden adjustment = no effect; half opacity = halfway.
+        doc.layers[1].visible = false;
+        assert_eq!(doc.flatten().get(2, 2), Some(RED));
+        doc.layers[1].visible = true;
+        doc.layers[1].opacity = 0.5;
+        assert_eq!(doc.flatten().get(2, 2), Some(0xff80_8080));
+        doc.layers[1].opacity = 1.0;
+        // A mask gates the effect per pixel.
+        doc.layers[1].add_mask(0);
+        assert_eq!(doc.flatten().get(2, 2), Some(RED));
+        doc.layers[1].mask.as_mut().unwrap()[2 * 4 + 2] = 255;
+        assert_eq!(doc.flatten().get(2, 2), Some(0xff00_ffff));
+        assert_eq!(doc.flatten().get(0, 0), Some(RED));
+        // Layers above the adjustment are not adjusted.
+        doc.layers[1].remove_mask();
+        assert!(doc.add_layer());
+        doc.active_canvas_mut().clear(BLUE);
+        assert_eq!(doc.flatten().get(2, 2), Some(BLUE));
+        // Retune in place; non-adjustment layers refuse.
+        doc.active = 1;
+        assert!(doc.set_active_adjustment(Adjustment::Grayscale));
+        assert_eq!(doc.active_layer().name, "Grayscale adjustment");
+        doc.active = 0;
+        assert!(!doc.set_active_adjustment(Adjustment::Sepia));
+        // Stacked adjustments compose in order.
+        let mut doc = Document::new(2, 2, RED);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        assert_eq!(doc.flatten().get(0, 0), Some(RED));
+        // Reordering changes what is beneath: moving the top
+        // invert below the background leaves one invert active.
+        assert!(doc.move_active_down());
+        assert!(doc.move_active_down());
+        assert_eq!(doc.flatten().get(0, 0), Some(0xff00_ffff));
+    }
+
+    #[test]
+    fn adjustment_layer_merge_and_refusals() {
+        let mut doc = Document::new(4, 4, RED);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        // Merge down bakes the effect into the layer below.
+        assert!(doc.merge_down());
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.layers[0].canvas.get(1, 1), Some(0xff00_ffff));
+        assert!(!doc.layers[0].is_adjustment());
+        // Merging a pixel layer into an adjustment is refused
+        // without mutating anything.
+        doc.add_adjustment_layer(Adjustment::Sepia);
+        doc.add_layer();
+        doc.active_canvas_mut().clear(BLUE);
+        let before = doc.clone();
+        assert!(!doc.merge_down());
+        assert_eq!(doc, before);
+        // Mask-apply on an adjustment layer is refused (the
+        // mask gates the effect and stays live).
+        doc.active = 1;
+        doc.layers[1].add_mask(128);
+        assert!(!doc.apply_active_mask());
+        assert!(doc.layers[1].has_mask());
+        // Selection transform and text refuse adjustment layers.
+        let sel = Selection::from_corners(0, 0, 2, 2);
+        assert_eq!(
+            doc.layers[1].transform_selection(sel, SelectionTransform::FlipHorizontal, WHITE),
+            None
+        );
+        // Duplicate/delete work like any layer.
+        assert!(doc.duplicate_active());
+        assert!(doc.active_layer().is_adjustment());
+        assert!(doc.delete_active());
+        // Document transforms keep the adjustment + mask sized.
+        doc.flip_horizontal();
+        doc.rotate_90_cw();
+        assert_eq!((doc.width, doc.height), (4, 4));
+        assert!(doc.layers[1].is_adjustment());
+        assert!(doc.layers[1].has_mask());
+        doc.resize(6, 3, WHITE);
+        assert_eq!(doc.layers[1].canvas.width, 6);
+        assert!(doc.layers[1].has_mask());
     }
 }

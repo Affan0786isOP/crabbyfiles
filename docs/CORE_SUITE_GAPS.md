@@ -1395,16 +1395,147 @@ nothing here claims real-Windows/Mac proof.
   no real Windows/Mac/server/screen-reader proof; Linux
   VM + CI only.
 
+## Closed 2026-12-17 (chief integration round 11 + worker PRs #64-#67)
+
+- Worker PRs union-merged: #64 Store keyboard/AT-SPI a11y
+  (round-11 policy row + Library verify/reclaim registered
+  chief-side), #66 Media SILK LSF interpolation (stateless
+  `silk_lsf_halves`; r11 state machinery already landed),
+  #67 Archive RAR solid/PPMd/VM-filter honest refusals
+  (`unsupported_reason` up front, archive-level solid
+  marking, no partial extract output; encryption paths
+  preserved). #65 Calculator a11y superseded by the landed
+  chief-side Calculator a11y implementation.
+- Calculator multi-argument keypad strip + gated comma;
+  Clipboard last-good backup/recovery; Clock focus phase
+  persistence (store v4); Text Editor LSP references
+  panel; Paint adjustment layers (project v3); Store
+  pin/skip/hold policy end to end; Task Manager Startup
+  tab (XDG); Terminal block selection; Image Viewer TIFF.
+- Gallery 1324 to 1354 PNGs; index recounted against
+  disk, refs == PNGs. Honest limits unchanged: PPMd/VM/
+  solid RAR still refuse (now by name up front), SILK
+  excitation/LPC/PCM still missing, no real Windows/Mac/
+  screen-reader proof; Linux VM + CI only.
+
+## Closed 2026-12-17 (chief integration round 12)
+
+- Round-11 staging plus eight finished round-12 depth
+  branches merged onto main fe20fa1; Archive round 12
+  still running and excluded (pending). Explorer FTP
+  FEAT/MLSD listings (mock-server only); Browser Media
+  Queries 4 conditions; Mail pending flag-edit/expunge
+  push on sync (mock IMAP only, UIDPLUS-gated expunge);
+  Calendar RRULE BYYEARDAY (no GUI editor for creating
+  it yet); Notes phrase/exclusion search (exact tokens
+  in quotes, no OR/field operators); PDF layout
+  extraction enters Form XObjects at page position
+  (baseline-y grouping, optional-content unevaluated);
+  Backup directory mode+mtime record/restore
+  (ownership/xattrs unrecorded, directory mtimes not
+  applied on Windows, no real-Windows proof); Office
+  Sheets copy/paste + fill with reference translation.
+- Gallery 1354 to 1366 PNGs; index recounted against
+  disk, refs == PNGs. Honest limits unchanged: no real
+  FTP/IMAP server, Windows, Mac or screen-reader proof;
+  Linux VM + CI only.
+## Closed 2026-12-17 (worker: PDF hybrid corrupt-pointer honesty)
+
+- PDF: corrupt hybrid `/XRefStm` pointers are now reported
+  honestly in all three xref parsers (scan, decrypt, render)
+  instead of silently ignored or merged with wrong
+  precedence. Previously a negative/non-integer/name/
+  indirect-reference `/XRefStm` (and `/Prev`) was treated as
+  absent, a self-pointer/cycle broke the companion loop
+  silently, and a pointer at a classic table merged that
+  table with stream-wins precedence over the current
+  revision. Now each is an error naming `/XRefStm` (scan:
+  `error` set, `complete == false`; decrypt: `Corrupt`
+  error; render: companion ignored), while the current
+  revision's table entries still merge. Render also gained
+  the scan layer's recovery: when a partial xref cannot
+  reach the catalog (corrupt hybrid companion, catalog in
+  an object stream), open retries once with plain-object
+  scan + object-stream expansion filling only unclaimed
+  numbers (Free/stale entries never resurrected; the plain
+  scan no longer overwrites claimed xref entries). Pinned
+  by `hybrid_corrupt_*` tests over the in-code synthetic
+  hybrid fixture (past-EOF, plain/object-stream/mid-object
+  targets, negative, name, reference, fractional,
+  self-pointer, stale-table, corrupt companion `/W`):
+  document opens with title/pages/text recovered and the
+  defect reported. Poppler reads the canonical synthetic
+  hybrid cleanly but refuses the conflicting/corrupt
+  variants — recovery is Crabby behaviour, not producer
+  proof. An Acrobat-produced corpus and a true hybrid
+  producer file remain owed (Remaining #3): no Acrobat or
+  hybrid-writing producer exists on the VM, and provenance
+  is not faked. Fixtures README stale qpdf-owed paragraph
+  corrected (qpdf corpus landed PR #41). No UI change, no
+  screenshots, no new dependencies.
+
+## Closed 2026-12-17 (worker: Archive RAR split-volume depth)
+
+- Archive: split-volume RAR compressed/encrypted depth,
+  reconciled with main's RAR encryption (worker PR #69,
+  union-merged with PR #67 refusals and Archive BLAKE2sp
+  round 12) — compressed entries spanning
+  volumes are now proven at every packed-stream cut point in
+  both generations (RAR5 and RAR4 version-29: fragments
+  reassemble, then decode, including empty and 1-byte outer
+  fragments and three-volume extract; the reassembly already
+  existed, the proof and the RAR4 proper-volume-header
+  coverage are new). Decryptable encrypted entries (RAR5
+  AES-256 / RAR4 AES-128, stored or non-solid compressed,
+  split or not, headers included) keep decrypting with a
+  password, now asked for by generation; entries a password
+  cannot help with refuse precisely instead of generically:
+  `RarEntry::unsupported_reason` (hence listing detail, read,
+  integrity and extract) names the exact combination —
+  RAR5/RAR4 x split/unsplit x stored/compressed — for solid,
+  malformed/unknown-version encryption record, implausible
+  KDF count, unknown unpacked size, pre-AES and saltless
+  entries, including for a lone fragment, where the feature
+  is named rather than a missing volume (a lone decryptable
+  fragment names the split). Header-encrypted volumes without
+  a password name their generation, and the split-volume set
+  when a set was supplied or sequenced from disk (part naming
+  / later-volume open), in list and extract alike — still
+  password-required. Fragment continuity now also compares
+  reserved compression flags and the unknown-size flag
+  (encryption record/salt already compared on main), so
+  mismatched continuations refuse to merge; a malformed RAR5
+  encryption record still lists as encrypted and refuses
+  precisely on read. Fixtures are synthetic spec-shaped
+  headers with placeholder ciphertext; no WinRAR/rar-produced
+  archive is claimed. Honest limits: solid, PPMd/VM-filter,
+  pre-AES and RAR 7.0 entries remain list-only (Remaining
+  #2). No UI layout/rendering changed (listing detail text
+  only), so no new screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
    stages 1-2 parsing landed PR #30/#46: header/LBRR/
    stereo weights/frame type/gains/LSF stage-1+2
-   residuals/interpolation/pitch/LTP/LCG seed on libopus
-   NB/MB/WB/Hybrid fixtures; normalized-LSF
+   residuals/interpolation factor/pitch/LTP/LCG seed on
+   libopus NB/MB/WB/Hybrid fixtures; normalized-LSF
    reconstruction + stabilization landed round 10;
-   LSF interpolation, excitation, LPC synthesis still
-   missing), HE-AAC SBR
+   LSF interpolation landed round 11; excitation, LPC
+   synthesis still missing), HE-AAC SBR
+   LSF interpolation math landed as exact RFC
+   §4.2.7.5.5 Q15 blending, proven on synthetic vectors
+   and on reconstructed fixture LSFs (cross-frame state
+   still the caller's); excitation decoding landed for
+   the first SILK frame (RFC §4.2.7.8 rate level/pulse
+   counts/LSB escapes/shell splits/signs/Q23
+   reconstruction, Tables 44-53 from the RFC text,
+   end-of-frame sync verified on mono libopus fixtures,
+   which also exposed and fixed LSF stage-2/prediction
+   selection-table transcription errors, Tables 17-18
+   and 21-22) — later regular/side frames, LSF-to-LPC
+   conversion (Tables 27-28), and LPC/LTP synthesis still
+   missing, so no PCM yet), HE-AAC SBR
    envelope/noise Huffman decoding, master band-table
    derivation, QMF HF reconstruction and PS (stage-1
    header/grid/dtdf parsing landed PR #48; no HE-AAC
@@ -1432,12 +1563,11 @@ nothing here claims real-Windows/Mac proof.
    indexed-only.) Largest honest-stub surface in the
    suite. (CEA-708 decoding and ALAC synthesis landed;
    see Closed.)
-2. Archive: solid-archive extraction, including
-   compressed/encrypted split-volume entries, RAR4 PPMd
+2. Archive: solid-archive extraction (including solid
+   split-volume entries), RAR4 PPMd
    blocks and VM filters, pre-AES RAR4 unpack versions
-   15/20/26, RAR 7.0 algorithm-version-1 entries,
-   BLAKE2sp hash-record verification, and a real
-   WinRAR-produced encrypted-archive
+   15/20/26, RAR 7.0 algorithm-version-1 entries, and a
+   real WinRAR-produced encrypted-archive
    interop check (stored RAR4/RAR5 landed, split-volume
    stored landed round 3, compressed RAR5 landed round 5,
    RAR5 AES-256 stored/header decryption landed PR #25,
@@ -1446,7 +1576,9 @@ nothing here claims real-Windows/Mac proof.
    encrypted compressed RAR decrypt-then-unpack
    (RAR5 AES-256/RAR4 AES-128 non-solid) and the
    Explorer archive-browsing password prompt landed
-   round 10).
+   round 10; split-volume compressed proven at every cut
+   point and still-unsupported encrypted combinations named
+   precisely 2026-12-17).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
@@ -1467,9 +1599,13 @@ nothing here claims real-Windows/Mac proof.
    fixtures, and PR #41 pinned a qpdf 12.4 producer corpus
    (pikepdf rewrites of the LibreOffice fixture: linearized,
    AES-256 R6 user/owner, object-stream, linearized+R6)
-   that opens/decrypts/validates clean — but an
+   that opens/decrypts/validates clean, and corrupt hybrid
+   /XRefStm pointers now report honestly with render/scan
+   recovery over the synthetic hybrid fixture — but an
    Acrobat-produced corpus and a true hybrid /XRefStm
-   producer file are still owed).
+   producer file are still owed: no Acrobat or
+   hybrid-writing producer exists on the VM, so neither can
+   be generated without faking provenance).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
@@ -1488,9 +1624,9 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1324 PNGs after chief
-   integration round 10 + worker PR #63 (2026-12-17),
-   index counts recounted against disk, all 1324 PNGs
+6. Screenshot coverage: gallery 1369 PNGs after chief
+   integration round 12 (2026-12-17),
+   index counts recounted against disk, all 1369 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
    duplicate). Per-app counts: Notes 57, Clock 48,

@@ -17,6 +17,10 @@
 //! platforms get an empty, labelled-unsupported snapshot (see
 //! `sample_system`/`SamplerKind`).
 //! Kill uses
+//! The Startup tab (`startup` module) reads Linux XDG autostart
+//! `.desktop` files with user-shadows-system precedence and
+//! enables/disables by writing the user override; Windows/macOS
+//! startup backends do not exist yet and say so. Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
 //! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
 //! `NtSuspendProcess`/`NtResumeProcess` + `SetPriorityClass` on
@@ -24,6 +28,7 @@
 
 pub mod agent;
 pub mod resource;
+pub mod startup;
 
 pub use resource::{
     filter_disks,
@@ -59,7 +64,13 @@ pub use resource::{
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    PriorityChange, ProcessSummary, SystemSummary,
+    PriorityChange, ProcessSummary, StartupSummary, SystemSummary,
+};
+
+pub use startup::{
+    autostart_dirs_from_env, filter_startup, parse_desktop_entry, scan_startup, scan_startup_in,
+    set_desktop_key, set_startup_enabled, ParsedDesktop, StartupEntry, StartupScan, StartupSource,
+    StartupStatus,
 };
 
 /// Windows priority class (platform layer). Re-exported so the UI
@@ -1344,6 +1355,7 @@ pub enum TabChoice {
     Processes,
     Performance,
     Resource,
+    Startup,
 }
 impl TabChoice {
     pub fn label(self) -> &'static str {
@@ -1351,6 +1363,7 @@ impl TabChoice {
             Self::Processes => "Processes",
             Self::Performance => "Performance",
             Self::Resource => "Resource Monitor",
+            Self::Startup => "Startup",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1358,6 +1371,7 @@ impl TabChoice {
             "processes" | "process" => Some(Self::Processes),
             "performance" | "perf" => Some(Self::Performance),
             "resource" | "resources" | "monitor" => Some(Self::Resource),
+            "startup" | "autostart" => Some(Self::Startup),
             _ => None,
         }
     }
@@ -1365,7 +1379,8 @@ impl TabChoice {
         match self {
             Self::Processes => Self::Performance,
             Self::Performance => Self::Resource,
-            Self::Resource => Self::Processes,
+            Self::Resource => Self::Startup,
+            Self::Startup => Self::Processes,
         }
     }
 }
@@ -1388,7 +1403,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--tab" => {
                 let v = it
                     .next()
-                    .ok_or("--tab needs processes|performance|resource")?;
+                    .ok_or("--tab needs processes|performance|resource|startup")?;
                 a.tab = TabChoice::parse(&v).ok_or(format!("unknown tab {v:?}"))?;
             }
             "--theme" => {
@@ -1427,7 +1442,7 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
-Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource]
+Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource|startup]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_TM_THEME works too)
@@ -1440,8 +1455,10 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    render those process-table states;
                    =io-unsupported|io-unreadable|io-sampling renders
                    the Resource Monitor counter states;
-                   a11y-focus renders keyboard focus on End task)
-  --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
+                   a11y-focus renders keyboard focus on End task;
+                   =startup renders the Startup tab with sample
+                   entries, labelled as sample data in the status line)
+  --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance, Resource Monitor or Startup\n                   (F6 cycles tabs in the window)
   --help           This text
 
 In the window: Tab/Shift+Tab move through controls, arrows move
