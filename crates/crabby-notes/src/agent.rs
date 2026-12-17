@@ -1089,7 +1089,14 @@ impl AgentApi {
             return Err("note is in Trash; restore it before restoring a revision".into());
         }
         let old_title = note.title.clone();
-        if !self.store.restore_revision(note_id, revision_id, now) {
+        // Shared with the GUI History panel: restore + inbound
+        // wiki-link rewrite to the restored title in one path.
+        let Some(report) = crate::links::restore_revision_rewriting_links(
+            &mut self.store,
+            note_id,
+            revision_id,
+            now,
+        ) else {
             self.log(
                 now,
                 "restore_revision",
@@ -1100,31 +1107,8 @@ impl AgentApi {
             return Err(format!(
                 "cannot restore revision {revision_id} on note {note_id}"
             ));
-        }
-        let link_note = if old_title.trim() != revision.title.trim() {
-            match crate::links::rewrite_inbound_links(
-                &mut self.store,
-                note_id,
-                &old_title,
-                &revision.title,
-                now,
-            ) {
-                Some(report) if report.links_rewritten > 0 => format!(
-                    "; {} inbound link(s) in {} note(s) rewritten to the restored title",
-                    report.links_rewritten,
-                    report.notes_touched.len()
-                ),
-                Some(report) => match report.skipped {
-                    Some(skip) => {
-                        format!("; inbound links not rewritten ({})", skip.describe())
-                    }
-                    None => String::new(),
-                },
-                None => String::new(),
-            }
-        } else {
-            String::new()
         };
+        let link_note = report.link_note();
         self.log(
             now,
             "restore_revision",

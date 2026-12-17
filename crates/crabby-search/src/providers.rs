@@ -8,8 +8,11 @@
 //!   the shell integration that does not exist yet, so
 //!   executing explains that instead of pretending.
 //! - Calculator is fully real (own evaluator, copy works).
-//! - Clipboard is demo/injected entries until it is wired to
-//!   the Crabby Clipboard store; labelled as such.
+//! - Clipboard reads the real Crabby Clipboard store when
+//!   one is supplied (`--clipboard-store`); without it, it is
+//!   honestly not wired. Demo/injected entries are labelled
+//!   as such. Sensitive-looking entries are excluded at the
+//!   provider boundary and never become search items.
 
 use std::path::{Path, PathBuf};
 
@@ -523,36 +526,297 @@ pub fn calculator_item_from_id(id: &str) -> Option<SearchItem> {
     id.strip_prefix("calculator:").and_then(calculator_item)
 }
 
-// ---------- clipboard (demo / injected) ----------
+// ---------- clipboard (real store / demo / injected) ----------
+
+/// One non-sensitive clipboard entry, snapshotted once at
+/// provider construction. Sensitive entries never enter the
+/// snapshot, so no `SearchItem` field (title, subtitle,
+/// keywords, preview, action, id) can carry a secret, and a
+/// query equal to a secret substring matches nothing: there
+/// is no match oracle. Deliberately no `Debug` derive: entry
+/// text must not reach logs through formatting.
+struct ClipboardEntrySnapshot {
+    id: u64,
+    text: String,
+    title: String,
+    kind: crabby_clipboard::EntryKind,
+    pinned: bool,
+    created_unix: Option<i64>,
+    source_label: Option<&'static str>,
+}
+
+/// Defence in depth at the provider boundary: the store
+/// never persists sensitive entries and drops them on load,
+/// but a hand-built history or injected strings bypass that,
+/// so re-check with the real detector plus the local shapes.
+fn clipboard_entry_is_sensitive(entry: &crabby_clipboard::Entry) -> bool {
+    entry.sensitive
+        || crabby_clipboard::looks_sensitive(&entry.text)
+        || looks_sensitive(&entry.text)
+}
+
+fn snapshot_entry(entry: &crabby_clipboard::Entry) -> Option<ClipboardEntrySnapshot> {
+    if clipboard_entry_is_sensitive(entry) {
+        return None;
+    }
+    Some(ClipboardEntrySnapshot {
+        id: entry.id,
+        text: entry.text.clone(),
+        title: entry.preview(),
+        kind: entry.kind,
+        pinned: entry.pinned,
+        created_unix: Some(entry.created_unix),
+        source_label: Some(entry.source.label()),
+    })
+}
 
 pub struct ClipboardProvider {
-    pub entries: Vec<String>,
+    entries: Vec<ClipboardEntrySnapshot>,
     pub status: SourceStatus,
+    note: String,
+    now_unix: i64,
 }
 
 impl ClipboardProvider {
-    pub fn demo() -> Self {
+    fn from_snapshot(
+        entries: Vec<ClipboardEntrySnapshot>,
+        status: SourceStatus,
+        note: String,
+        now_unix: i64,
+    ) -> Self {
         Self {
-            entries: vec![
+            entries,
+            status,
+            note,
+            now_unix,
+        }
+    }
+
+    /// Sanitise plain strings (demo/injected) through the
+    /// same boundary as real entries. Returns the snapshot
+    /// plus how many strings were hidden as sensitive.
+    fn sanitise_strings(
+        texts: Vec<String>,
+        source_label: Option<&'static str>,
+    ) -> (Vec<ClipboardEntrySnapshot>, usize) {
+        let mut hidden = 0;
+        let mut entries = Vec::new();
+        for (i, text) in texts.into_iter().enumerate() {
+            let entry = crabby_clipboard::Entry {
+                id: i as u64,
+                kind: crabby_clipboard::classify(&text),
+                text,
+                pinned: false,
+                created_unix: 0,
+                source: crabby_clipboard::Source::Demo,
+                sensitive: false,
+                copy_count: 0,
+            };
+            match snapshot_entry(&entry) {
+                Some(mut snap) => {
+                    snap.created_unix = None;
+                    snap.source_label = source_label;
+                    entries.push(snap);
+                }
+                None => hidden += 1,
+            }
+        }
+        (entries, hidden)
+    }
+
+    pub fn demo() -> Self {
+        let (entries, hidden) = Self::sanitise_strings(
+            vec![
                 "https://crabbyfiles.com/download".into(),
                 "cargo test --manifest-path crates/crabby-search/Cargo.toml".into(),
                 "Meeting notes: ship the search overlay, then wire the shell hotkey.".into(),
                 "#f06423".into(),
                 "Quarterly report draft - final numbers pending review".into(),
             ],
-            status: SourceStatus::Demo,
+            Some("Demo"),
+        );
+        let mut note = "Demo entries; not your real clipboard".to_string();
+        if hidden > 0 {
+            note.push_str(&format!(" · {hidden} sensitive entries hidden"));
         }
+        Self::from_snapshot(entries, SourceStatus::Demo, note, 0)
     }
+
     pub fn not_wired() -> Self {
-        Self {
-            entries: Vec::new(),
-            status: SourceStatus::NotWired,
+        Self::from_snapshot(
+            Vec::new(),
+            SourceStatus::NotWired,
+            "Not wired to Crabby Clipboard store yet; no entries shown \
+             (pass --clipboard-store PATH)"
+                .into(),
+            0,
+        )
+    }
+
+    pub fn injected(entries: Vec<String>) -> Self {
+        let (entries, hidden) = Self::sanitise_strings(entries, None);
+        let mut note = format!(
+            "Entries supplied by the host app · {} entries",
+            entries.len()
+        );
+        if hidden > 0 {
+            note.push_str(&format!(" · {hidden} sensitive entries hidden"));
+        }
+        Self::from_snapshot(entries, SourceStatus::Live, note, 0)
+    }
+
+    /// Snapshot a loaded Crabby Clipboard history. Store
+    /// order (newest first, as the model maintains it) is
+    /// preserved; sensitive entries are excluded entirely.
+    pub fn from_history(history: crabby_clipboard::History, now_unix: i64) -> Self {
+        Self::from_history_with_counts(history, now_unix, 0, 0, 0)
+    }
+
+    fn from_history_with_counts(
+        history: crabby_clipboard::History,
+        now_unix: i64,
+        skipped: usize,
+        sensitive_dropped: usize,
+        duplicates_dropped: usize,
+    ) -> Self {
+        let total = history.entries.len();
+        let entries: Vec<ClipboardEntrySnapshot> =
+            history.entries.iter().filter_map(snapshot_entry).collect();
+        let hidden = total - entries.len() + sensitive_dropped;
+        let mut note = format!(
+            "Live Crabby Clipboard store · {} entries · loaded once at startup",
+            entries.len()
+        );
+        if hidden > 0 {
+            note.push_str(&format!(" · {hidden} sensitive entries hidden"));
+        }
+        if skipped > 0 {
+            note.push_str(&format!(" · {skipped} corrupt lines skipped"));
+        }
+        if duplicates_dropped > 0 {
+            note.push_str(&format!(" · {duplicates_dropped} duplicates dropped"));
+        }
+        Self::from_snapshot(entries, SourceStatus::Live, note, now_unix)
+    }
+
+    /// Load a Crabby Clipboard store file once, read-only.
+    /// Never saves: rewriting would drop corrupt lines and
+    /// race the Clipboard app. A missing file is an honest
+    /// live-but-empty provider; an unreadable/corrupt store
+    /// is not-wired with no entries. Notes carry counts
+    /// only — never entry text, raw errors, or paths.
+    pub fn from_store(path: &Path, now_unix: i64) -> Self {
+        if !path.exists() {
+            return Self::from_snapshot(
+                Vec::new(),
+                SourceStatus::Live,
+                "Crabby Clipboard store not found; no entries shown".into(),
+                now_unix,
+            );
+        }
+        match crabby_clipboard::load_history_with_report(path) {
+            Ok(report) => Self::from_history_with_counts(
+                report.history,
+                now_unix,
+                report.skipped_total,
+                report.sensitive_dropped,
+                report.duplicates_dropped,
+            ),
+            Err(_) => Self::from_snapshot(
+                Vec::new(),
+                SourceStatus::NotWired,
+                "Crabby Clipboard store could not be read; no entries shown".into(),
+                now_unix,
+            ),
         }
     }
-    pub fn injected(entries: Vec<String>) -> Self {
-        Self {
-            entries,
-            status: SourceStatus::Live,
+}
+
+/// Preview body cap: a 256 KiB entry must not be cloned
+/// whole into every result's preview (the copy action still
+/// carries the full text).
+const CLIPBOARD_PREVIEW_MAX_LINES: usize = 20;
+const CLIPBOARD_PREVIEW_MAX_CHARS: usize = 2000;
+
+fn clipboard_preview_body(text: &str) -> String {
+    let mut body = String::new();
+    let mut truncated = false;
+    for (i, line) in text.lines().enumerate() {
+        if i >= CLIPBOARD_PREVIEW_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if i > 0 {
+            body.push('\n');
+        }
+        body.push_str(line);
+        if body.chars().count() > CLIPBOARD_PREVIEW_MAX_CHARS {
+            body = body.chars().take(CLIPBOARD_PREVIEW_MAX_CHARS).collect();
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        body.push_str("\n… (preview truncated; Enter copies the full entry)");
+    }
+    body
+}
+
+impl ClipboardProvider {
+    fn entry_item(&self, entry: &ClipboardEntrySnapshot) -> SearchItem {
+        let chars = entry.text.chars().count();
+        let mut subtitle = format!("Clipboard · {}", entry.kind.label());
+        if entry.pinned {
+            subtitle.push_str(" · Pinned");
+        }
+        if let Some(created) = entry.created_unix {
+            subtitle.push_str(&format!(" · {}", relative_time(self.now_unix, created)));
+        }
+        subtitle.push_str(&format!(" · {chars} chars · Enter copies"));
+        let mut keywords = vec![
+            "copy".to_string(),
+            "paste".to_string(),
+            entry.kind.label().to_ascii_lowercase(),
+        ];
+        if entry.pinned {
+            keywords.push("pinned".to_string());
+        }
+        let mut meta = vec![
+            ("Category".to_string(), "Clipboard".into()),
+            ("Source".to_string(), self.status.label().into()),
+            ("Kind".to_string(), entry.kind.label().into()),
+            ("Size".to_string(), format!("{chars} chars")),
+            (
+                "Pinned".to_string(),
+                if entry.pinned {
+                    "Yes".into()
+                } else {
+                    "No".into()
+                },
+            ),
+        ];
+        if let Some(source) = entry.source_label {
+            meta.push(("Origin".to_string(), source.into()));
+        }
+        SearchItem {
+            id: format!("clipboard:{}", entry.id),
+            title: entry.title.clone(),
+            subtitle,
+            category: Category::Clipboard,
+            keywords,
+            provider: "Clipboard".into(),
+            status: self.status,
+            action: ItemAction::CopyText(entry.text.clone()),
+            preview: Preview {
+                heading: "Clipboard entry".into(),
+                body: vec![
+                    clipboard_preview_body(&entry.text),
+                    "Enter copies this entry back to the clipboard.".into(),
+                ],
+                meta,
+            },
+            sensitive: false,
+            rank_hint: None,
         }
     }
 }
@@ -571,52 +835,52 @@ impl Provider for ClipboardProvider {
         self.status
     }
     fn note(&self) -> String {
-        match self.status {
-            SourceStatus::Demo => "Demo entries; not your real clipboard".into(),
-            SourceStatus::NotWired => {
-                "Not wired to Crabby Clipboard store yet; no entries shown".into()
-            }
-            _ => "Entries supplied by the host app".into(),
-        }
+        self.note.clone()
     }
-    fn items(&self, _query: &str) -> Vec<SearchItem> {
-        self.entries
-            .iter()
-            .enumerate()
-            .map(|(i, text)| {
-                let title: String = text.chars().take(64).collect();
-                let mut it = item(
-                    format!("clipboard:{i}"),
-                    &title,
-                    format!("Clipboard · {} chars · Enter copies", text.chars().count()),
-                    Category::Clipboard,
-                    &["copy", "paste"],
-                    "Clipboard",
-                    self.status,
-                    ItemAction::CopyText(text.clone()),
-                    preview(
-                        "Clipboard entry",
-                        &[
-                            text.as_str(),
-                            "Enter copies this entry back to the clipboard.",
-                        ],
-                        &[
-                            ("Category", "Clipboard".into()),
-                            ("Source", self.status.label().into()),
-                            ("Size", format!("{} chars", text.chars().count())),
-                        ],
-                    ),
-                );
-                it.sensitive = looks_sensitive(text);
-                it
-            })
-            .collect()
+    fn items(&self, query: &str) -> Vec<SearchItem> {
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        if tokens.is_empty() {
+            return self
+                .entries
+                .iter()
+                .take(50)
+                .map(|e| self.entry_item(e))
+                .collect();
+        }
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if out.len() >= 100 {
+                break;
+            }
+            // Body matching: every query token must appear in
+            // the entry text (Clipboard's own search matches
+            // content; title-only fuzzy would miss line 3 of
+            // a multi-line clip). Sensitive entries are not
+            // in the snapshot, so this is never an oracle.
+            let lower = entry.text.to_lowercase();
+            let body_match = tokens.iter().all(|t| lower.contains(t.as_str()));
+            let mut it = self.entry_item(entry);
+            if body_match {
+                // Trust the provider match when the generic
+                // scorer cannot see it (token only in body);
+                // when title/keywords also match, keep normal
+                // scoring and highlighting.
+                if crate::model::score_item(query, &it).is_none() {
+                    it.rank_hint = Some(350);
+                }
+                out.push(it);
+            } else if crate::model::score_item(query, &it).is_some() {
+                // Preserve fuzzy title/keyword matching.
+                out.push(it);
+            }
+        }
+        out
     }
 }
 
-/// Lightweight secret shape check (full detection lives in
-/// Crabby Clipboard; duplicated minimal shapes here so agent
-/// masking works without a cross-crate dependency).
+/// Lightweight secret shape check, kept as a second net
+/// alongside Crabby Clipboard's full detector (see
+/// `clipboard_entry_is_sensitive`).
 pub fn looks_sensitive(text: &str) -> bool {
     let t = text.trim();
     const PREFIXES: &[&str] = &[
@@ -871,9 +1135,30 @@ pub fn home_document_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn clipboard_provider(store: Option<PathBuf>, now_unix: i64) -> ClipboardProvider {
+    match store {
+        Some(path) => ClipboardProvider::from_store(&path, now_unix),
+        None => ClipboardProvider::not_wired(),
+    }
+}
+
 /// Live providers: real bounded home scan for files;
-/// clipboard honestly not wired; catalogs as labelled.
+/// clipboard honestly not wired without a store path;
+/// catalogs as labelled.
 pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn Provider>> {
+    live_providers_with_clipboard(now_unix, scan_root, None)
+}
+
+/// Live providers with the clipboard provider wired to a
+/// Crabby Clipboard store file (loaded once, read-only;
+/// sensitive entries excluded). `None` keeps clipboard
+/// honestly not wired: Crabby Clipboard has no canonical
+/// default store path, so this is opt-in.
+pub fn live_providers_with_clipboard(
+    now_unix: i64,
+    scan_root: Option<PathBuf>,
+    clipboard_store: Option<PathBuf>,
+) -> Vec<Box<dyn Provider>> {
     let files = match scan_root {
         Some(root) => FilesProvider::scan(&[root], 3, 4000, now_unix),
         None => FilesProvider::scan_home(now_unix),
@@ -884,7 +1169,7 @@ pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn 
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
         Box::new(CalculatorProvider),
-        Box::new(ClipboardProvider::not_wired()),
+        Box::new(clipboard_provider(clipboard_store, now_unix)),
     ]
 }
 
@@ -897,6 +1182,17 @@ pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn 
 pub fn live_providers_indexed(
     scan_root: Option<PathBuf>,
     cache_path: Option<PathBuf>,
+) -> Result<Vec<Box<dyn Provider>>, crabby_core::IndexError> {
+    live_providers_indexed_with_clipboard(crate::now_unix(), scan_root, cache_path, None)
+}
+
+/// Indexed live providers with clipboard wired to a Crabby
+/// Clipboard store file (see `live_providers_with_clipboard`).
+pub fn live_providers_indexed_with_clipboard(
+    now_unix: i64,
+    scan_root: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+    clipboard_store: Option<PathBuf>,
 ) -> Result<Vec<Box<dyn Provider>>, crabby_core::IndexError> {
     let roots = match scan_root {
         Some(root) => vec![root],
@@ -915,7 +1211,7 @@ pub fn live_providers_indexed(
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
         Box::new(CalculatorProvider),
-        Box::new(ClipboardProvider::not_wired()),
+        Box::new(clipboard_provider(clipboard_store, now_unix)),
     ])
 }
 
@@ -992,5 +1288,290 @@ mod tests {
         assert!(notes.contains(&("clipboard", SourceStatus::NotWired)));
         assert!(notes.contains(&("apps", SourceStatus::Catalog)));
         assert!(notes.contains(&("calculator", SourceStatus::Live)));
+    }
+
+    // ---------- clipboard store wiring ----------
+
+    fn clip_entry(id: u64, text: &str, pinned: bool, created_unix: i64) -> crabby_clipboard::Entry {
+        crabby_clipboard::Entry {
+            id,
+            kind: crabby_clipboard::classify(text),
+            text: text.to_string(),
+            pinned,
+            created_unix,
+            source: crabby_clipboard::Source::Captured,
+            sensitive: false,
+            copy_count: 0,
+        }
+    }
+
+    fn history_of(entries: Vec<crabby_clipboard::Entry>) -> crabby_clipboard::History {
+        let mut history = crabby_clipboard::History::default();
+        history.entries = entries;
+        history
+    }
+
+    fn fake_secret() -> String {
+        ["ghp", "_1234567890abcdefghij"].concat()
+    }
+
+    #[test]
+    fn clipboard_from_history_maps_real_entries() {
+        let provider = ClipboardProvider::from_history(
+            history_of(vec![
+                clip_entry(42, "https://example.com/docs", true, NOW - 3600),
+                clip_entry(7, "plain meeting note", false, NOW - 60),
+            ]),
+            NOW,
+        );
+        assert_eq!(provider.status(), SourceStatus::Live);
+        assert!(provider.note().contains("2 entries"), "{}", provider.note());
+        assert!(!provider.note().contains("example"));
+        let items = provider.items("");
+        assert_eq!(items.len(), 2);
+        let url = &items[0];
+        assert_eq!(url.id, "clipboard:42");
+        assert_eq!(url.title, "https://example.com/docs");
+        assert!(url.subtitle.contains("URL"), "{}", url.subtitle);
+        assert!(url.subtitle.contains("Pinned"), "{}", url.subtitle);
+        assert!(url.subtitle.contains("1 h ago"), "{}", url.subtitle);
+        assert!(url.keywords.iter().any(|k| k == "url"));
+        assert!(url.keywords.iter().any(|k| k == "pinned"));
+        assert!(!url.keywords.iter().any(|k| k.contains("example")));
+        assert_eq!(
+            url.action,
+            ItemAction::CopyText("https://example.com/docs".into())
+        );
+        assert!(!url.sensitive);
+        assert!(url
+            .preview
+            .meta
+            .contains(&("Origin".to_string(), "Captured".into())));
+        assert_eq!(items[1].id, "clipboard:7");
+    }
+
+    #[test]
+    fn clipboard_sensitive_entry_never_appears() {
+        let secret = fake_secret();
+        let mut flagged = clip_entry(9, &secret, false, NOW);
+        flagged.sensitive = true;
+        let provider = ClipboardProvider::from_history(
+            history_of(vec![flagged, clip_entry(3, "ordinary note", false, NOW)]),
+            NOW,
+        );
+        assert!(
+            provider.note().contains("1 sensitive"),
+            "{}",
+            provider.note()
+        );
+        assert!(!provider.note().contains(&secret));
+        for query in ["", "ghp", "ghp_1234", secret.as_str()] {
+            let items = provider.items(query);
+            assert!(
+                items.iter().all(|i| i.id != "clipboard:9"),
+                "query {query:?} leaked the sensitive entry"
+            );
+            assert!(
+                !format!("{items:?}").contains(&secret),
+                "query {query:?} leaked secret text"
+            );
+        }
+        assert_eq!(provider.items("").len(), 1);
+        // Engine/agent path: scoped query is not an oracle.
+        let engine = Engine::new(vec![Box::new(provider)]);
+        let results = engine.search("clip:ghp", None, 10, NOW);
+        assert!(results
+            .iter()
+            .all(|r| r.item.category != Category::Clipboard));
+    }
+
+    #[test]
+    fn clipboard_unflagged_secret_is_still_excluded() {
+        // Bearer shape: the local minimal check misses it, the
+        // real Crabby Clipboard detector catches it. The entry
+        // is pushed unflagged, bypassing model insert checks.
+        let bearer = ["Bearer ", "abcdef1234567890ABCDEF"].concat();
+        assert!(!looks_sensitive(&bearer));
+        assert!(crabby_clipboard::looks_sensitive(&bearer));
+        let provider = ClipboardProvider::from_history(
+            history_of(vec![
+                clip_entry(5, &bearer, false, NOW),
+                clip_entry(6, "visible note", false, NOW),
+            ]),
+            NOW,
+        );
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:6");
+        assert!(!format!("{items:?}").contains("abcdef1234567890"));
+    }
+
+    #[test]
+    fn clipboard_query_matches_body_with_rank_hint() {
+        let provider = ClipboardProvider::from_history(
+            history_of(vec![clip_entry(
+                11,
+                "alpha line\nbeta line\ngamma-token here",
+                false,
+                NOW,
+            )]),
+            NOW,
+        );
+        let items = provider.items("gamma-token");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].rank_hint.is_some());
+        // Multi-token AND across lines.
+        assert_eq!(provider.items("alpha gamma-token").len(), 1);
+        assert!(provider.items("alpha missing-token").is_empty());
+        assert!(provider.items("zzzzqq").is_empty());
+        // Title fuzzy still works without a body substring.
+        assert_eq!(provider.items("alpa").len(), 1);
+    }
+
+    #[test]
+    fn clipboard_empty_query_is_capped_and_ordered() {
+        let entries: Vec<_> = (1..=120u64)
+            .map(|i| clip_entry(i, &format!("unique entry {i}"), false, NOW - i as i64))
+            .collect();
+        let provider = ClipboardProvider::from_history(history_of(entries), NOW);
+        let items = provider.items("");
+        assert_eq!(items.len(), 50);
+        assert_eq!(items[0].id, "clipboard:1");
+        assert_eq!(items[49].id, "clipboard:50");
+        let queried = provider.items("unique");
+        assert_eq!(queried.len(), 100);
+        assert_eq!(queried[0].id, "clipboard:1");
+        assert_eq!(queried[99].id, "clipboard:100");
+    }
+
+    #[test]
+    fn clipboard_preview_is_capped() {
+        let text = (0..30)
+            .map(|i| format!("line {i} {}", "x".repeat(100)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let provider = ClipboardProvider::from_history(
+            history_of(vec![clip_entry(21, &text, false, NOW)]),
+            NOW,
+        );
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].preview.body[0].contains("preview truncated"));
+        assert!(items[0].preview.body[0].chars().count() <= 2100);
+        assert_eq!(items[0].action, ItemAction::CopyText(text));
+        assert!(items[0].title.chars().count() <= 91);
+    }
+
+    fn clip_temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-clip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clipboard_from_store_missing_file_is_honest() {
+        let dir = clip_temp_dir("missing");
+        let path = dir.join("no-such-store.crabby");
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.status(), SourceStatus::Live);
+        assert!(provider.items("").is_empty());
+        assert!(provider.note().contains("not found"), "{}", provider.note());
+        assert!(!provider.note().contains(&dir.display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_from_store_corrupt_and_sensitive_lines_reported_by_count() {
+        let dir = clip_temp_dir("corrupt");
+        let path = dir.join("clipboard.crabby");
+        let secret = fake_secret();
+        let content = format!(
+            "crabby-clipboard-history 2\n\
+             entry 31 {NOW} 0 0 captured stored note text\n\
+             this line is corrupt\n\
+             entry 32 {NOW} 0 0 captured {secret}\n"
+        );
+        std::fs::write(&path, &content).unwrap();
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.status(), SourceStatus::Live);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:31");
+        assert!(provider.note().contains("1 corrupt"), "{}", provider.note());
+        assert!(
+            provider.note().contains("1 sensitive"),
+            "{}",
+            provider.note()
+        );
+        assert!(!provider.note().contains(&secret));
+        assert!(!format!("{items:?}").contains(&secret));
+        // Read-only: Search never rewrites the store.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_from_store_unreadable_is_not_wired() {
+        let dir = clip_temp_dir("badheader");
+        let path = dir.join("clipboard.crabby");
+        std::fs::write(&path, "not a clipboard store\n").unwrap();
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.status(), SourceStatus::NotWired);
+        assert!(provider.items("").is_empty());
+        assert!(!provider.note().contains(&dir.display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_providers_with_clipboard_store_is_live() {
+        let dir = clip_temp_dir("live");
+        let path = dir.join("clipboard.crabby");
+        std::fs::write(
+            &path,
+            format!("crabby-clipboard-history 2\nentry 41 {NOW} 1 0 manual wired entry\n"),
+        )
+        .unwrap();
+        let providers = live_providers_with_clipboard(
+            NOW,
+            Some(PathBuf::from("/nonexistent-crabby-search")),
+            Some(path),
+        );
+        let clipboard = providers.iter().find(|p| p.id() == "clipboard").unwrap();
+        assert_eq!(clipboard.status(), SourceStatus::Live);
+        let items = clipboard.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:41");
+        // Without a store path it stays honestly not wired
+        // (also covered by honest_statuses).
+        let providers = live_providers_with_clipboard(
+            NOW,
+            Some(PathBuf::from("/nonexistent-crabby-search")),
+            None,
+        );
+        let clipboard = providers.iter().find(|p| p.id() == "clipboard").unwrap();
+        assert_eq!(clipboard.status(), SourceStatus::NotWired);
+        assert!(clipboard.items("").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_and_injected_clipboard_unchanged_except_sanitised() {
+        let demo = ClipboardProvider::demo();
+        assert_eq!(demo.status(), SourceStatus::Demo);
+        assert_eq!(demo.items("").len(), 5);
+        let secret = fake_secret();
+        let injected =
+            ClipboardProvider::injected(vec!["host supplied note".into(), secret.clone()]);
+        assert_eq!(injected.status(), SourceStatus::Live);
+        let items = injected.items("");
+        assert_eq!(items.len(), 1);
+        assert!(!format!("{items:?}").contains(&secret));
+        assert!(
+            injected.note().contains("1 sensitive"),
+            "{}",
+            injected.note()
+        );
     }
 }

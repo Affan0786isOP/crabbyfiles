@@ -5,7 +5,7 @@
 //!
 //!   crabby-search [--theme light|dark|glass] [--demo]
 //!                 [--query TEXT] [--select N] [--store PATH]
-//!                 [--scan-root PATH]
+//!                 [--scan-root PATH] [--clipboard-store PATH]
 //!   crabby-search --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_SEARCH_THEME / _RENDER / _QUERY.
 //!
@@ -24,8 +24,8 @@ use std::time::Duration;
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::{
-    demo_history, demo_providers, encode_png_argb, live_providers, live_providers_indexed,
-    AgentApi, AgentPermissions,
+    demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
+    live_providers_with_clipboard, AgentApi, AgentPermissions,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -69,6 +69,7 @@ impl App {
         scan_root: Option<PathBuf>,
         index_cache: Option<Option<PathBuf>>,
         store_path: Option<PathBuf>,
+        clipboard_store: Option<PathBuf>,
         query: String,
         select: usize,
     ) -> Self {
@@ -80,17 +81,22 @@ impl App {
         let providers = if demo {
             demo_providers(now)
         } else if let Some(cache) = index_cache {
-            match live_providers_indexed(scan_root.clone(), cache) {
+            match live_providers_indexed_with_clipboard(
+                now,
+                scan_root.clone(),
+                cache,
+                clipboard_store.clone(),
+            ) {
                 Ok(providers) => providers,
                 Err(e) => {
                     eprintln!(
                         "crabby-search: file index failed ({e}); falling back to bounded scan"
                     );
-                    live_providers(now, scan_root)
+                    live_providers_with_clipboard(now, scan_root, clipboard_store.clone())
                 }
             }
         } else {
-            live_providers(now, scan_root)
+            live_providers_with_clipboard(now, scan_root, clipboard_store.clone())
         };
         let mut engine = Engine::new(providers);
         if demo {
@@ -109,8 +115,10 @@ impl App {
         };
         let status = if demo {
             "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
+        } else if clipboard_store.is_some() {
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Apps/settings/actions are catalogs until shell integration lands.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Apps/settings/actions are catalogs until shell integration lands.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Apps/settings/actions are catalogs until shell integration lands.".into()
         };
         Self {
             kind,
@@ -608,7 +616,7 @@ fn draw_list(
         let panel = Rect::new(x, y + 28.0, w, h - 28.0);
         chrome::card(p, panel, pal, glass);
         let lines = text.wrap(
-            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries only appear when that provider is wired or in demo mode.",
+            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries need --clipboard-store PATH (or demo mode); sensitive entries are always hidden.",
             14.0,
             w - 44.0,
             6,
@@ -972,6 +980,7 @@ struct Args {
     query: String,
     select: usize,
     store: Option<PathBuf>,
+    clipboard_store: Option<PathBuf>,
     scan_root: Option<PathBuf>,
     index: bool,
     index_cache: Option<PathBuf>,
@@ -986,6 +995,7 @@ fn parse_args() -> Result<Args, String> {
         query: String::new(),
         select: 0,
         store: None,
+        clipboard_store: None,
         scan_root: None,
         index: false,
         index_cache: None,
@@ -1021,6 +1031,9 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--select needs a number".to_string())?
             }
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--clipboard-store" => {
+                a.clipboard_store = Some(PathBuf::from(value(&mut it, "--clipboard-store")?))
+            }
             "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
             "--index" => a.index = true,
             "--index-cache" => {
@@ -1038,6 +1051,7 @@ Crabby Search — Spotlight-like unified search overlay
 Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--query TEXT] [--select N]
                      [--store PATH] [--scan-root PATH]
+                     [--clipboard-store PATH]
                      [--index | --index-cache PATH]
                      [--render out.png]
 
@@ -1048,6 +1062,12 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --query <text>   Start with this query (also for screenshots)
   --select <n>     Start with result n selected (screenshots)
   --store <path>   Persist recents/frequents history here
+  --clipboard-store <path>
+                   Read Crabby Clipboard history from this store
+                   file (loaded once at startup, read-only;
+                   sensitive entries are hidden). Without it,
+                   clipboard shows no entries: Crabby Clipboard
+                   has no default store path
   --scan-root <p>  Live-scan this folder instead of home folders
   --index          Use the CrabbyFiles file index (operator +
                    content search: ext: size: modified: path:
@@ -1068,7 +1088,8 @@ until Crabby Shell integration lands (Enter explains, never
 pretends); files are a bounded live scan of home folders by
 default, or the persistent index with --index/--index-cache
 (synchronous at startup, capped, no watcher yet); clipboard
-is demo-only until wired to Crabby Clipboard.
+entries come from --clipboard-store, loaded once at startup
+(restart to refresh), with sensitive entries always hidden.
 ";
 
 fn main() {
@@ -1103,6 +1124,11 @@ fn main() {
         args.query.clone()
     };
     let store = if demo { None } else { args.store.clone() };
+    let clipboard_store = if demo {
+        None
+    } else {
+        args.clipboard_store.clone()
+    };
     let index_cache = if demo {
         None
     } else if let Some(cache) = args.index_cache.clone() {
@@ -1118,6 +1144,7 @@ fn main() {
         args.scan_root.clone(),
         index_cache,
         store,
+        clipboard_store,
         query,
         args.select,
     );
