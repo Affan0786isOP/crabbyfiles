@@ -708,6 +708,54 @@ mod tests {
     }
 
     #[test]
+    fn opens_hybrid_with_corrupt_xref_stm_and_reports_defect() {
+        // Corrupt /XRefStm companion (past EOF / negative /
+        // self-pointer): the document still opens end to end —
+        // table half plus plain-scan/object-stream recovery in
+        // both render and scan layers — but the scan reports
+        // the defect by name and does not claim completeness.
+        // Recovered-but-defective, never fake-complete and
+        // never a bare refusal when every object is present.
+        let pdf = crate::sample::hybrid_sample_pdf();
+        let table_at = {
+            let text = String::from_utf8_lossy(&pdf);
+            text.rfind("startxref")
+                .and_then(|at| {
+                    text[at + 9..]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                })
+                .unwrap()
+        };
+        for value in ["999999".to_string(), "-5".to_string(), table_at.to_string()] {
+            let at = pdf.windows(9).position(|w| w == b"/XRefStm ").unwrap() + 9;
+            let digits = pdf[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let mut bytes = pdf[..at].to_vec();
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.extend_from_slice(&pdf[at + digits..]);
+
+            let doc = Document::open_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("/XRefStm {value}: must recover: {e}"));
+            assert_eq!(doc.page_count(), 2, "/XRefStm {value}");
+            assert_eq!(doc.title, "Hybrid Crabby PDF", "/XRefStm {value}");
+            assert!(
+                doc.page_text(0).contains("quokka"),
+                "/XRefStm {value}: {:?}",
+                doc.page_text(0)
+            );
+            assert!(!doc.scan_complete(), "/XRefStm {value}");
+            let error = doc.scan_error().expect("defect reported");
+            assert!(
+                error.contains("XRefStm"),
+                "/XRefStm {value}: error names the pointer: {error:?}"
+            );
+            let img = doc.render_page(0, 0.5).unwrap();
+            assert_ne!(img.pixel(10, 10) & 0x00ff_ffff, 0x00ff_ffff);
+        }
+    }
+
+    #[test]
     fn linearized_validation_and_main_section_recovery_end_to_end() {
         let pdf = crate::sample::linearized_sample_pdf();
         let doc = Document::open_bytes(&pdf).unwrap();
