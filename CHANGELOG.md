@@ -21,6 +21,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   refusals; catalog 379 to 381); install stays
   confirmation-gated and refuses without a host-pinned key —
   no production key or remote catalog exists yet.
+### Notes Leap-1 finalization (2026-12-17)
+- **Notes**: folder sync transport wired (manifest +
+  hash-verified content-addressed blobs, three-way merge,
+  conflict copies, tombstone deletes, sync-state sidecar;
+  GUI Library panel + `--sync-folder`), import picker
+  (any folder path in Library panel, `--import-dir`;
+  empty keeps `crabby-notes-import/` default), En/Fr/De/Es
+  chrome i18n (`--locale`), `apps/notes/app.toml` finalized
+  (long description, keywords, honest limits), new
+  sync/locale-fr screenshot trios, stale exact-duplicate
+  depth/overnight4 trios removed, import/library/scale
+  trios recaptured. Limits: no network sync protocol, sync
+  folder not encrypted by the app, screen-reader proof owed.
+### Media Leap-1 finalization (2026-12-17)
+- **Media**: PCE channel_configuration 0 wired into ADTS +
+  MP4/M4A format reporting and mono/stereo synthesis
+  (`scan_program_config`, layout label); En/Fr/De/Es chrome
+  i18n (`--locale`) + locale-fr trio; manifest codec list /
+  long description / honest limits finalized; README truth
+  for AAC/H.264. CCE and SILK remain named gaps.
+
 ### Archive Leap 1 bundle (2026-12-17)
 - **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
   `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model
@@ -60,7 +81,6 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
-
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short

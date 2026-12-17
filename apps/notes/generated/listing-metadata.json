@@ -1,0 +1,49 @@
+{
+  "generated_from": "apps/notes/app.toml",
+  "name": "Crabby Notes",
+  "package_id": "crabby-notes",
+  "crate_name": "crabby-notes",
+  "version": "0.2.0",
+  "tag_prefix": "notes-v",
+  "update_channel": "notes-stable",
+  "short_description": "Notebooks, tags and markdown notes that stay local \u2014 small, fast, no account, no telemetry.",
+  "long_description_status": "hand-written",
+  "keywords": [
+    "notes",
+    "markdown",
+    "notebook",
+    "local-first",
+    "folder-sync",
+    "wiki-links"
+  ],
+  "category": "notes",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/notes",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "md"
+    ],
+    "mime_types": [
+      "text/markdown"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-notes.svg",
+  "honest_limits": [
+    "Local-first; folder sync only \u2014 no cloud sync service is offered and sync folders are not encrypted by the app.",
+    "Not yet released as a standalone download.",
+    "Chrome localized en/fr/de/es; note content is never translated."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal)."
+  ],
+  "long_description": "Crabby Notes is the standalone notes app for the Crabby suite: notebooks, tags, pin/archive/trash, markdown notes with checklists, full-text search, attachment metadata, local persistence and markdown import/export, on the shared Crabby UI engine in pure Rust with no frameworks, no webview and no telemetry. Folder sync is local-first with SHA-256 content addressing, conflict copies and tombstones; no live sync service, network protocol or folder encryption is claimed."
+}

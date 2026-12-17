@@ -1,0 +1,28 @@
+{
+  "generated_from": "apps/notes/app.toml",
+  "name": "Crabby Notes",
+  "slug": "notes",
+  "tier": 1,
+  "pitch": "Notebooks, tags and markdown notes that stay local \u2014 small, fast, no account, no telemetry.",
+  "category": "notes",
+  "accent": "#E0A800",
+  "icon_master": "assets/icons/suite/crabby-notes.svg",
+  "path": "/apps/notes",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/notes",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-notes",
+  "honest_limits": [
+    "Local-first; folder sync only \u2014 no cloud sync service is offered and sync folders are not encrypted by the app.",
+    "Not yet released as a standalone download.",
+    "Chrome localized en/fr/de/es; note content is never translated."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Notes is the standalone notes app for the Crabby suite: notebooks, tags, pin/archive/trash, markdown notes with checklists, full-text search, attachment metadata, local persistence and markdown import/export, on the shared Crabby UI engine in pure Rust with no frameworks, no webview and no telemetry. Folder sync is local-first with SHA-256 content addressing, conflict copies and tombstones; no live sync service, network protocol or folder encryption is claimed."
+}

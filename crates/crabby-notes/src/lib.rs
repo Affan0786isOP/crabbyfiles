@@ -20,10 +20,12 @@
 pub mod agent;
 pub mod attachments;
 pub mod editing;
+pub mod i18n;
 pub mod links;
 pub mod markdown;
 pub mod model;
 pub mod persist;
+pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
 pub mod sync;
@@ -37,6 +39,7 @@ pub use attachments::{
     verify as verify_attachment, AttachmentReport, Integrity,
 };
 pub use editing::EditorBuffer;
+pub use i18n::{tr as tr_chrome, Key as ChromeKey, Locale};
 pub use links::{
     backlinks, broken_links, cooccurring_tags, link_summary, orphan_notes, outgoing_links,
     parse_wiki_links, related_notes, rename_note, resolve_title, restore_revision_rewriting_links,
@@ -61,6 +64,10 @@ pub use search::{parse_query, phrase_occurrences, FieldFilter, Hit, ParsedQuery,
 pub use sync::{
     apply_merge_plan, build_manifest, parse_manifest, plan_merge, serialize_manifest, ApplyReport,
     MergeAction, SyncManifest, SyncRecord,
+};
+pub use transport::{
+    load_state as load_sync_state, publish_folder, save_state as save_sync_state,
+    state_path_for as sync_state_path, sync_with_folder, FolderSyncReport, SyncState,
 };
 
 /// Wall-clock Unix seconds for the GUI (core APIs take `now`).
