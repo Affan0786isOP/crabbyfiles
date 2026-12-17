@@ -2691,7 +2691,8 @@ full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
-ringing|a11y-focus renders those states for screenshots.
+ringing|a11y-focus|world-sorted|timer-finished|focus-finished
+renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
 ";
@@ -2773,6 +2774,31 @@ fn main() {
                     .find(|a| a.label.contains("medication"))
                     .map(|a| a.id);
                 app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
+            }
+            Ok("world-sorted") => {
+                app.tab = 0;
+                app.activate("sort-offset");
+            }
+            Ok("timer-finished") => {
+                app.tab = 2;
+                // Run the demo Tea timer past its end through the
+                // real tick/poll path so the finished banner and
+                // status are the ones a user would see.
+                let now_ms = app.time.now_ms();
+                if let Some(tea) = app.timers.iter_mut().find(|t| t.label == "Tea") {
+                    tea.start(now_ms - tea.duration_ms - 1_000);
+                }
+                app.tick();
+            }
+            Ok("focus-finished") => {
+                app.tab = 4;
+                // Restart the demo focus phase already elapsed and
+                // tick, so poll advances to the break and raises
+                // the finished banner through the real path.
+                let now_ms = app.time.now_ms();
+                app.focus
+                    .start(now_ms - app.focus.phase_duration_ms() - 1_000);
+                app.tick();
             }
             _ => {}
         }
