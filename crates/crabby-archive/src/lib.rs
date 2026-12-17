@@ -46,7 +46,8 @@
 //!   stable when core grows level support.
 //! - Passwords: ZIP password decryption (traditional ZipCrypto
 //!   and WinZip AES AE-1/AE-2, AES-128/192/256, stored/deflate)
-//!   is implemented in [`zipcrypto`], and 7z AES-256 decryption
+//!   is implemented in core's [`zipcrypto`] (re-exported here),
+//!   and 7z AES-256 decryption
 //!   (coder `06F10701`, chained with Copy/Deflate/LZMA/LZMA2/
 //!   bzip2/Delta folders, including AES-encrypted headers) in
 //!   core's `sevenzip`; both are exposed through the same
@@ -100,17 +101,17 @@ use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
 pub mod agent;
 pub mod analysis;
-pub mod password_prompt;
+pub use crabby_core::password_prompt;
 pub mod probe;
-pub mod zipcrypto;
 pub use analysis::{
     analyze_listing, preflight_create, unsafe_entry_name, CreatePreflight, CreateProblem,
     ListingHealth,
 };
 pub use crabby_core::archive::ArchiveFormat;
 use crabby_core::tar::{gzip, TarWriter};
+pub use crabby_core::zipcrypto;
+pub use crabby_core::zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
 pub use probe::{probe_archive, ArchiveProbe};
-pub use zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -2072,7 +2073,7 @@ mod tests {
 
     #[test]
     fn zipcrypto_password_read_preview_test_extract() {
-        use crate::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
+        use crabby_core::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
         let secret = b"traditional password contents ".repeat(30);
         let bytes = build_zip(&[
             FixtureEntry {
@@ -2156,7 +2157,7 @@ mod tests {
 
     #[test]
     fn winzip_aes_password_read_preview_test_extract() {
-        use crate::zipcrypto::test_fixtures::{build_winzip_aes_zip, AesFixtureEntry};
+        use crabby_core::zipcrypto::test_fixtures::{build_winzip_aes_zip, AesFixtureEntry};
         let secret = b"winzip aes password contents ".repeat(30);
         let bytes = build_winzip_aes_zip(&[AesFixtureEntry::new(
             "docs/secret.txt",

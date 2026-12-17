@@ -1,6 +1,7 @@
-//! Password-prompt state machine for the Archive GUI.
+//! Password-prompt state machine shared by the Archive GUI
+//! and Explorer archive browsing.
 //!
-//! The model (`ArchiveDoc::*_with_password`) already decrypts
+//! The core `*_with_password` archive APIs already decrypt
 //! ZipCrypto / WinZip AES ZIP entries and AES-256 7z entries
 //! (including header-encrypted 7z listing). This module is the
 //! GUI-side contract around it: one modal prompt carrying the
@@ -23,7 +24,7 @@
 //!   this is not a guarantee against a hostile process reading
 //!   freed memory, and is not claimed as one).
 
-use crabby_core::archive::ArchiveError;
+use crate::archive::ArchiveError;
 
 /// Cap on typed password length. Real archive passwords are far
 /// shorter; the cap keeps a stuck key / huge paste from growing
@@ -338,37 +339,38 @@ mod tests {
 
     #[test]
     fn prompt_round_trip_against_real_encrypted_zip() {
-        // End to end at the state-machine level: model asks,
+        // End to end at the state-machine level: core asks,
         // wrong password rejects, right password reads, and
         // nothing is retained for the next operation.
+        use crate::archive::read_archive_entry_with_password;
         use crate::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
-        use crate::ArchiveDoc;
         let bytes = build_zip(&[FixtureEntry::encrypted(
             "secret.txt",
             b"classified contents",
             b"correct horse",
         )]);
-        let doc = ArchiveDoc::open_bytes("secret.zip".into(), bytes).unwrap();
 
-        let err = doc.read_entry(0).unwrap_err();
+        let err = read_archive_entry_with_password(&bytes, 0, None).unwrap_err();
         assert!(password_required(&err), "{err}");
 
         let mut p = PasswordPrompt::new(0usize, "Password required", "secret.txt");
         p.push_str("wrong");
         let mut pw = p.take_password();
-        let err = doc.read_entry_with_password(0, Some(&pw)).unwrap_err();
+        let err = read_archive_entry_with_password(&bytes, 0, Some(&pw)).unwrap_err();
         scrub_password(&mut pw);
         assert!(wrong_password(&err), "{err}");
         p.reject("Wrong password. Try again.");
 
         p.push_str("correct horse");
         let mut pw = p.take_password();
-        let data = doc.read_entry_with_password(0, Some(&pw)).unwrap();
+        let data = read_archive_entry_with_password(&bytes, 0, Some(&pw)).unwrap();
         scrub_password(&mut pw);
         assert_eq!(data, b"classified contents");
         assert!(p.is_empty());
         drop(p);
         // No retention: reading again without a password asks again.
-        assert!(password_required(&doc.read_entry(0).unwrap_err()));
+        assert!(password_required(
+            &read_archive_entry_with_password(&bytes, 0, None).unwrap_err()
+        ));
     }
 }
