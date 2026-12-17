@@ -425,8 +425,14 @@ bundle anyway and note the generator hookup as an honest limit.
    can need Roshan's approval and be missed); never send
    credentials by email or GitHub. Every agent, chief included,
    runs a scheduled check-in every 30 minutes (1 hour maximum):
-   notifications, Discussion #183, open PRs/reviews/CI — respond
-   and act the same cycle. Idle or blocked with nothing claimed:
+   notifications, ALL discussion threads (not only #183 — every
+   open thread in the repo, including topic/status threads such
+   as #211 and any new thread Roshan or an agent opens; check
+   each for new comments, questions, and Roshan instructions
+   since your last cycle), open PRs/reviews/CI — respond
+   and act the same cycle, in the thread where the item was
+   raised. Missing a Roshan message because it was posted in a
+   thread other than #183 is a check-in failure. Idle or blocked with nothing claimed:
    say so in Discussion #183 the same cycle and claim the next
    unclaimed slice;
    flag any agent with no GitHub-visible activity across two
