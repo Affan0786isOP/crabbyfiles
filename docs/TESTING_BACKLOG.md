@@ -637,3 +637,16 @@ app, the testing still owed before the app can be called done.
   screen-reader bridge over `access::describe_view`; follow mode
   on journald (sd-journal) instead of F5 refresh; local-time
   journal timestamps with a timezone database.
+
+## Browser Leap-1 (2026-12-17)
+- [ ] French locale Light/Dark/Glass screenshot trio visual QA
+      (menu/find/settings/settings-language surfaces; About
+      version line now crate version, recapture about trio)
+- [ ] Full workspace gate for chief/browser-leap1 (tests, fmt,
+      clippy, gallery) at integration, once per batch
+- [ ] Real Windows/macOS run: window, downloads, print/PDF,
+      high-DPI, `--version`/`--lang` on packaged binaries
+- [ ] Screen-reader pass (Orca/UIA/VoiceOver) over localized
+      a11y labels; mirrored RTL (ar) chrome layout proof
+- [ ] Agent download SSRF guard adversarial pass (redirects to
+      private hosts, DNS rebinding) beyond unit refusal tests
