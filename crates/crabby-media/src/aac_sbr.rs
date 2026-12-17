@@ -1,6 +1,6 @@
-//! HE-AAC Spectral Band Replication, stages 1–3: parsing,
-//! envelope decoding and QMF/HF-adjustment groundwork
-//! for the `sbr_extension_data`
+//! HE-AAC Spectral Band Replication, stages 1–4: parsing,
+//! envelope decoding, QMF/HF adjustment and HF
+//! generation for the `sbr_extension_data`
 //! payload carried in AAC `fill_element`s (extension types
 //! `EXT_SBR_DATA` = 13 and `EXT_SBR_DATA_CRC` = 14,
 //! ISO/IEC 14496-3 §4.6.18).
@@ -49,12 +49,32 @@
 //! analysis→synthesis (HF half zeroed) reconstructs a
 //! low-band sine upsampled 2x with RMS error < 0.005.
 //!
-//! What is not: CRC verification, inverse filtering
-//! (whitening) of the patched HF, gain smoothing over
-//! previous envelopes, applying the added noise /
-//! sinusoids, Parametric Stereo inside the extension
-//! container, and wiring any of this into the decoder
-//! path. No HE-AAC PCM
+//! Stage 4 ([`SbrHfGenerator`]): HF generation end to
+//! end at subband level — envelope/noise time borders
+//! and the transient envelope from the grid
+//! ([`derive_sbr_time_grid`]), patch transposition with
+//! inverse filtering (chirp factors per `bs_invf_mode`,
+//! [`sbr_chirp_factor`]; second-order LPC whitening of
+//! the patch source bands), envelope gain application
+//! with the §4.6.18.7.6 smoothing FIR across envelopes
+//! (transient envelopes bypass it), added-noise and
+//! added-sinusoid assembly, and synthesis to
+//! output-rate PCM: 1024 core samples + one decoded
+//! payload in, 2048 PCM samples and the 32 assembled
+//! 64-band QMF slots out. Coupled pairs are unmapped
+//! internally. Numerically proven on synthetic
+//! spec-syntax payloads: HF band energy tracks the
+//! envelope targets, silence in gives silence out, and
+//! long frame sequences stay finite and bounded.
+//!
+//! What is not: CRC verification, Parametric Stereo
+//! inside the extension container, envelope borders
+//! crossing the nominal frame boundary (variable grids
+//! whose envelopes start/end outside `[0, 32]` QMF
+//! slots are rejected, not carried over), the normative
+//! added-noise table (a deterministic local generator
+//! with the same distribution is used), and wiring any
+//! of this into the decoder path. No HE-AAC playback
 //! is claimed anywhere: callers see SBR presence via
 //! [`crate::aac_spectral::AacUnappliedTools::sbr`], and
 //! the raw-data-block parser still uses the stage-1 parse
@@ -2262,6 +2282,735 @@ pub fn compute_sbr_envelope_gains(
     })
 }
 
+/// Time/frequency grid borders for one channel
+/// (§4.6.18.3.3), expressed in QMF slots. A dual-rate
+/// SBR frame is 16 time slots = 32 QMF slots
+/// (`RATE = 2`); envelope borders may start after slot
+/// 0 or end after slot 32 for the variable frame
+/// classes, in which case the neighbouring frames'
+/// envelopes cover the rest of the nominal frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SbrTimeGrid {
+    /// Envelope borders, `num_env + 1` entries.
+    pub env_borders: Vec<usize>,
+    /// Noise-floor borders, `num_noise + 1` entries.
+    pub noise_borders: Vec<usize>,
+    /// Transient envelope index from `bs_pointer`
+    /// (`None` when the pointer is 0, the class is
+    /// FIXFIX, or the transient falls in the next
+    /// frame).
+    pub transient_env: Option<usize>,
+}
+
+/// Derive envelope/noise time borders and the transient
+/// envelope from a parsed grid. Borders follow
+/// §4.6.18.3.3: leading/trailing absolute borders from
+/// `bs_var_bord_0/1` (trailing is offset by the 16
+/// time slots of a frame), relative borders accumulated
+/// from the leading side (`bs_rel_bord_0`) and the
+/// trailing side (`bs_rel_bord_1`), FIXFIX envelopes
+/// evenly spaced. The noise-floor middle border and
+/// transient envelope follow the `bs_pointer` rules
+/// (Table 4.155): pointer 0 splits the noise floors at
+/// `num_env / 2` with no transient; otherwise VARFIX
+/// puts the transient at `pointer - 1` and
+/// FIXVAR/VARVAR at `num_env + 1 - pointer`.
+pub fn derive_sbr_time_grid(grid: &SbrChannelGrid) -> DecodeResult<SbrTimeGrid> {
+    let le = grid.num_env;
+    if le == 0 || le > 5 || grid.freq_res.len() != le {
+        return Err(DecodeError::Invalid(
+            "AAC SBR time grid envelope count mismatch".into(),
+        ));
+    }
+    const NUM_TIME_SLOTS: i32 = 16;
+    let (lead, trail, rel_lead, rel_trail): (i32, i32, Vec<i32>, Vec<i32>) = match grid.frame_class
+    {
+        SbrFrameClass::FixFix => {
+            let step = NUM_TIME_SLOTS / le as i32;
+            if step * le as i32 != NUM_TIME_SLOTS {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR FIXFIX envelope count does not divide the frame".into(),
+                ));
+            }
+            (0, NUM_TIME_SLOTS, vec![step; le - 1], Vec::new())
+        }
+        SbrFrameClass::FixVar => {
+            let var1 = grid.var_bord_1.ok_or_else(|| {
+                DecodeError::Invalid("AAC SBR FIXVAR grid without bs_var_bord_1".into())
+            })? as i32;
+            if grid.rel_bord_1.len() != le - 1 {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR FIXVAR relative border count mismatch".into(),
+                ));
+            }
+            (
+                0,
+                var1 + NUM_TIME_SLOTS,
+                Vec::new(),
+                grid.rel_bord_1.iter().map(|&v| v as i32).collect(),
+            )
+        }
+        SbrFrameClass::VarFix => {
+            let var0 = grid.var_bord_0.ok_or_else(|| {
+                DecodeError::Invalid("AAC SBR VARFIX grid without bs_var_bord_0".into())
+            })? as i32;
+            if grid.rel_bord_0.len() != le - 1 {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR VARFIX relative border count mismatch".into(),
+                ));
+            }
+            (
+                var0,
+                NUM_TIME_SLOTS,
+                grid.rel_bord_0.iter().map(|&v| v as i32).collect(),
+                Vec::new(),
+            )
+        }
+        SbrFrameClass::VarVar => {
+            let var0 = grid.var_bord_0.ok_or_else(|| {
+                DecodeError::Invalid("AAC SBR VARVAR grid without bs_var_bord_0".into())
+            })? as i32;
+            let var1 = grid.var_bord_1.ok_or_else(|| {
+                DecodeError::Invalid("AAC SBR VARVAR grid without bs_var_bord_1".into())
+            })? as i32;
+            if grid.rel_bord_0.len() + grid.rel_bord_1.len() != le - 1 {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR VARVAR relative border count mismatch".into(),
+                ));
+            }
+            (
+                var0,
+                var1 + NUM_TIME_SLOTS,
+                grid.rel_bord_0.iter().map(|&v| v as i32).collect(),
+                grid.rel_bord_1.iter().map(|&v| v as i32).collect(),
+            )
+        }
+    };
+    // tE(l): leading accumulation up to nRelLead, then
+    // trailing accumulation; borders are doubled into
+    // QMF slots (RATE = 2).
+    let mut borders = vec![0usize; le + 1];
+    for (l, border) in borders.iter_mut().enumerate() {
+        let t = if l == 0 {
+            lead
+        } else if l == le {
+            trail
+        } else if l <= rel_lead.len() {
+            lead + rel_lead[..l].iter().sum::<i32>()
+        } else {
+            trail - rel_trail[..le - l].iter().sum::<i32>()
+        };
+        if t < 0 {
+            return Err(DecodeError::Invalid(
+                "AAC SBR envelope border before frame start".into(),
+            ));
+        }
+        *border = (2 * t) as usize;
+    }
+    let pointer = grid.pointer.unwrap_or(0) as usize;
+    let (middle, transient_env) = if le == 1 || pointer == 0 {
+        (le / 2, None)
+    } else {
+        match grid.frame_class {
+            SbrFrameClass::VarFix => (pointer.min(le - 1), Some(pointer - 1)),
+            SbrFrameClass::FixVar | SbrFrameClass::VarVar => {
+                let l_a = le + 1 - pointer.min(le);
+                (
+                    (le + 1).saturating_sub(pointer).clamp(1, le - 1),
+                    (l_a < le).then_some(l_a),
+                )
+            }
+            SbrFrameClass::FixFix => (le / 2, None),
+        }
+    };
+    let noise_borders = if le == 1 {
+        vec![borders[0], borders[1]]
+    } else {
+        vec![borders[0], borders[middle.clamp(1, le - 1)], borders[le]]
+    };
+    Ok(SbrTimeGrid {
+        env_borders: borders,
+        noise_borders,
+        transient_env,
+    })
+}
+
+/// Chirp factor update for inverse filtering
+/// (§4.6.18.6.2): the target bandwidth expansion by
+/// `bs_invf_mode` (0 = off, 1 = low, 2 = intermediate,
+/// 3 = strong), with the 0.6 transition target between
+/// off and low, smoothed toward the target (faster
+/// when decreasing) and snapped to zero below 1/64.
+pub fn sbr_chirp_factor(prev_mode: u8, mode: u8, prev_bw: f32) -> f32 {
+    let (prev_mode, mode) = (prev_mode.min(3), mode.min(3));
+    let target = if prev_mode + mode == 1 {
+        0.6
+    } else {
+        [0.0, 0.75, 0.9, 0.98][mode as usize]
+    };
+    let bw = if target < prev_bw {
+        0.75 * target + 0.25 * prev_bw
+    } else {
+        0.90625 * target + 0.09375 * prev_bw
+    };
+    if bw < 0.015625 {
+        0.0
+    } else {
+        bw
+    }
+}
+
+/// Second-order LPC coefficients `(alpha0, alpha1)` for
+/// one low band from its 40-slot complex history
+/// (oldest first), by the autocorrelation method of
+/// §4.6.18.6.2. The whitened sample is
+/// `x + bw*alpha0*x[-1] + bw^2*alpha1*x[-2]`, so a pure
+/// tone gives `alpha0 = -exp(j*phase_step)` and the
+/// patched tone is attenuated by `1 - bw`. Unstable
+/// coefficients (|alpha|^2 >= 16) are zeroed.
+fn sbr_alpha_coefficients(
+    history: &[[SbrQmfSample; 32]],
+    band: usize,
+) -> (SbrQmfSample, SbrQmfSample) {
+    debug_assert_eq!(history.len(), 40);
+    let x = |i: usize| {
+        let s = history[i][band];
+        (s.re as f64, s.im as f64)
+    };
+    // phi[a][b] autocorrelation sums over the history.
+    let (mut phi21, mut phi10) = (0.0f64, 0.0f64);
+    let (mut phi11, mut phi00, mut phi01) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64), (0.0f64, 0.0f64));
+    for i in 0..38 {
+        let (a, b, c) = (x(i), x(i + 1), x(i + 2));
+        phi21 += a.0 * a.0 + a.1 * a.1;
+        phi10 += b.0 * b.0 + b.1 * b.1;
+        // conj(x[i]) * x[i+1], conj(x[i+1]) * x[i+2],
+        // conj(x[i]) * x[i+2].
+        phi11.0 += a.0 * b.0 + a.1 * b.1;
+        phi11.1 += a.0 * b.1 - a.1 * b.0;
+        phi00.0 += b.0 * c.0 + b.1 * c.1;
+        phi00.1 += b.0 * c.1 - b.1 * c.0;
+        phi01.0 += a.0 * c.0 + a.1 * c.1;
+        phi01.1 += a.0 * c.1 - a.1 * c.0;
+    }
+    let dk = phi21 * phi10 - (phi11.0 * phi11.0 + phi11.1 * phi11.1) / 1.000001;
+    let alpha1 = if dk == 0.0 {
+        (0.0, 0.0)
+    } else {
+        (
+            (phi00.0 * phi11.0 - phi00.1 * phi11.1 - phi01.0 * phi10) / dk,
+            (phi00.0 * phi11.1 + phi00.1 * phi11.0 - phi01.1 * phi10) / dk,
+        )
+    };
+    let alpha0 = if phi10 == 0.0 {
+        (0.0, 0.0)
+    } else {
+        // -(phi00 + alpha1 * conj(phi11)) / phi10
+        (
+            -(phi00.0 + alpha1.0 * phi11.0 + alpha1.1 * phi11.1) / phi10,
+            -(phi00.1 + alpha1.1 * phi11.0 - alpha1.0 * phi11.1) / phi10,
+        )
+    };
+    if alpha0.0 * alpha0.0 + alpha0.1 * alpha0.1 >= 16.0
+        || alpha1.0 * alpha1.0 + alpha1.1 * alpha1.1 >= 16.0
+        || !alpha0.0.is_finite()
+        || !alpha0.1.is_finite()
+        || !alpha1.0.is_finite()
+        || !alpha1.1.is_finite()
+    {
+        return (SbrQmfSample::default(), SbrQmfSample::default());
+    }
+    (
+        SbrQmfSample {
+            re: alpha0.0 as f32,
+            im: alpha0.1 as f32,
+        },
+        SbrQmfSample {
+            re: alpha1.0 as f32,
+            im: alpha1.1 as f32,
+        },
+    )
+}
+
+/// Patch-copy one frame of low-band slots into 64-band
+/// slots with inverse filtering: each HF band copies
+/// its patch source band whitened by that band's LPC
+/// coefficients scaled by the chirp factor of the
+/// noise band containing the target. Low bands below
+/// `kx` pass through; bands at/above `k2` (and any
+/// unpatched gap at the top) stay zero.
+#[allow(clippy::too_many_arguments)]
+fn generate_patched_slots(
+    tables: &SbrBandTables,
+    patches: &[SbrPatch],
+    chirp: &[f32],
+    alpha: &[(SbrQmfSample, SbrQmfSample); 32],
+    current: &[[SbrQmfSample; 32]],
+    prev_low: &[[SbrQmfSample; 32]],
+) -> Vec<[SbrQmfSample; 64]> {
+    let kx = (tables.kx as usize).min(32);
+    let slot_at = |index: isize| -> [SbrQmfSample; 32] {
+        if index >= 0 {
+            current[index as usize]
+        } else if (-index as usize) <= prev_low.len() {
+            prev_low[prev_low.len() - (-index as usize)]
+        } else {
+            [SbrQmfSample::default(); 32]
+        }
+    };
+    let bw_for = |band: usize| -> f32 {
+        for (i, window) in tables.noise.windows(2).enumerate() {
+            if band >= window[0] as usize && band < window[1] as usize {
+                return chirp.get(i).copied().unwrap_or(0.0);
+            }
+        }
+        0.0
+    };
+    let mut out = Vec::with_capacity(current.len());
+    for l in 0..current.len() {
+        let (x0, x1, x2) = (
+            slot_at(l as isize),
+            slot_at(l as isize - 1),
+            slot_at(l as isize - 2),
+        );
+        let mut slot = [SbrQmfSample::default(); 64];
+        slot[..kx].copy_from_slice(&x0[..kx]);
+        for patch in patches {
+            let (src, dst, num) = (
+                patch.source_start as usize,
+                patch.target_start as usize,
+                patch.num as usize,
+            );
+            for offset in 0..num {
+                let (p, k) = (src + offset, dst + offset);
+                if p >= 32 || k >= 64 {
+                    continue;
+                }
+                let bw = bw_for(k);
+                let (a0, a1) = alpha[p];
+                // x[p] + bw*a0*x1[p] + bw^2*a1*x2[p]
+                let t0 = (
+                    bw * (a0.re * x1[p].re - a0.im * x1[p].im),
+                    bw * (a0.re * x1[p].im + a0.im * x1[p].re),
+                );
+                let bw2 = bw * bw;
+                let t1 = (
+                    bw2 * (a1.re * x2[p].re - a1.im * x2[p].im),
+                    bw2 * (a1.re * x2[p].im + a1.im * x2[p].re),
+                );
+                slot[k] = SbrQmfSample {
+                    re: x0[p].re + t0.0 + t1.0,
+                    im: x0[p].im + t0.1 + t1.1,
+                };
+            }
+        }
+        out.push(slot);
+    }
+    out
+}
+
+/// Gain/noise smoothing FIR weights (§4.6.18.7.6) for
+/// the current and previous four slots; they sum to 1.
+const SBR_SMOOTHING_WEIGHTS: [f32; 5] = [
+    0.33333333333333,
+    0.30150283239582,
+    0.21816949906249,
+    0.11516383427084,
+    0.03183050093751,
+];
+
+fn smooth_value(current: f32, history: &[f32; 4]) -> f32 {
+    let w = &SBR_SMOOTHING_WEIGHTS;
+    w[0] * current + w[1] * history[0] + w[2] * history[1] + w[3] * history[2] + w[4] * history[3]
+}
+
+/// One frame of HF generation output: 2048 output-rate
+/// PCM samples (2x the 1024-sample core frame) and the
+/// 32 assembled 64-band QMF slots they were synthesized
+/// from, for inspection and numeric proof.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SbrHfFrame {
+    pub pcm: Vec<f32>,
+    pub slots: Vec<[SbrQmfSample; 64]>,
+}
+
+/// Stateful per-channel SBR HF generator (stage 4):
+/// QMF analysis of the core PCM, patch transposition
+/// with inverse filtering, envelope gain application
+/// with smoothing across envelopes, added noise and
+/// sinusoids, and QMF synthesis to output-rate PCM.
+///
+/// Scope limits, stated plainly: one channel per
+/// generator (coupled pairs are unmapped internally,
+/// but each channel needs its own generator); the
+/// envelope grid must cover the nominal frame exactly
+/// (borders `[0, 32]` QMF slots) — variable borders
+/// crossing into neighbouring frames need envelope
+/// carry-over that is not implemented and are rejected
+/// with an error; the added-noise sequence is a
+/// deterministic local generator with the reference
+/// distribution (uniform components), not the normative
+/// table; Parametric Stereo is not decoded. This is
+/// not yet wired into the AAC decoder path.
+#[derive(Clone, Debug)]
+pub struct SbrHfGenerator {
+    analysis: SbrQmfAnalysis,
+    synthesis: SbrQmfSynthesis,
+    /// Last low-band slots of previous frames, oldest
+    /// first (up to 8, completing the 40-slot alpha
+    /// history with the current frame's 32).
+    prev_low: Vec<[SbrQmfSample; 32]>,
+    chirp: Vec<f32>,
+    prev_invf_modes: Vec<u8>,
+    gain_history: Vec<[f32; 4]>,
+    noise_history: Vec<[f32; 4]>,
+    history_seeded: bool,
+    /// Band-table signature the chirp/gain state belongs
+    /// to; a change resets that state.
+    table_signature: Option<(u8, u8, Vec<u8>, Vec<u8>, Vec<u8>)>,
+    noise_state: u32,
+    sine_index: usize,
+    prev_transient_last: bool,
+}
+
+impl Default for SbrHfGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SbrHfGenerator {
+    pub fn new() -> Self {
+        Self {
+            analysis: SbrQmfAnalysis::new(),
+            synthesis: SbrQmfSynthesis::new(),
+            prev_low: Vec::new(),
+            chirp: Vec::new(),
+            prev_invf_modes: Vec::new(),
+            gain_history: Vec::new(),
+            noise_history: Vec::new(),
+            history_seeded: false,
+            table_signature: None,
+            noise_state: 0x2545_F491,
+            sine_index: 0,
+            prev_transient_last: false,
+        }
+    }
+
+    /// Clear all filterbank and adaptation state.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Deterministic added-noise sample: independent
+    /// uniform(-1, 1) components, matching the
+    /// reference noise distribution (mean energy 2/3).
+    fn next_noise(&mut self) -> SbrQmfSample {
+        let mut component = || {
+            self.noise_state = self
+                .noise_state
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            ((self.noise_state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        SbrQmfSample {
+            re: component(),
+            im: component(),
+        }
+    }
+
+    /// Generate one SBR frame: 1024 core-rate PCM
+    /// samples plus the decoded SBR payload for
+    /// `channel` in, 2048 output-rate PCM samples out.
+    /// Coupled pairs (`bs_coupling`) are unmapped from
+    /// the level/balance channels internally.
+    pub fn process_frame(
+        &mut self,
+        core_pcm: &[f32; 1024],
+        decoded: &SbrDecoded,
+        channel: usize,
+    ) -> DecodeResult<SbrHfFrame> {
+        // ---- Validate everything before mutating state.
+        if core_pcm.iter().any(|s| !s.is_finite()) {
+            return Err(DecodeError::Invalid(
+                "AAC SBR core PCM is not finite".into(),
+            ));
+        }
+        let tables = &decoded.tables;
+        let grid = decoded
+            .extension
+            .channels
+            .get(channel)
+            .ok_or_else(|| DecodeError::Invalid("AAC SBR channel out of range".into()))?;
+        let data = decoded
+            .channels
+            .get(channel)
+            .ok_or_else(|| DecodeError::Invalid("AAC SBR channel out of range".into()))?;
+        let time_grid = derive_sbr_time_grid(grid)?;
+        if time_grid.env_borders.first() != Some(&0)
+            || time_grid.env_borders.last() != Some(&32)
+            || time_grid
+                .env_borders
+                .windows(2)
+                .any(|w| w[1] <= w[0] || w[1] > 32)
+        {
+            return Err(DecodeError::Invalid(
+                "AAC SBR envelope borders crossing the frame boundary are not supported yet".into(),
+            ));
+        }
+        if data.envelopes.len() != grid.num_env
+            || data.noise.len() != grid.num_noise
+            || data.invf_modes.len() != tables.num_noise_bands()
+            || data
+                .add_harmonic
+                .as_ref()
+                .is_some_and(|flags| flags.len() != tables.num_env_bands(true))
+        {
+            return Err(DecodeError::Invalid(
+                "AAC SBR channel data length mismatch".into(),
+            ));
+        }
+        let patches = derive_sbr_patches(tables)?;
+        let limiter = derive_sbr_limiter_bands(tables, &patches, decoded.header.limiter_bands)?;
+
+        // Dequantize envelope energies / noise ratios,
+        // unmapping a coupled pair when needed.
+        let coupling = decoded.extension.coupling.unwrap_or(false);
+        let amp_res = effective_amp_res(&decoded.header, grid);
+        let (e_orig, q_values): (Vec<Vec<f32>>, Vec<Vec<f32>>) = if coupling {
+            if decoded.channels.len() != 2 {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR coupled pair without two channels".into(),
+                ));
+            }
+            let (level, balance) = (&decoded.channels[0], &decoded.channels[1]);
+            if level.envelopes.len() != balance.envelopes.len()
+                || level.noise.len() != balance.noise.len()
+            {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR coupled channel length mismatch".into(),
+                ));
+            }
+            let mut envs = Vec::with_capacity(level.envelopes.len());
+            for (l, b) in level.envelopes.iter().zip(&balance.envelopes) {
+                let (left, right) = dequantize_sbr_coupled_envelope(l, b, amp_res)?;
+                envs.push(if channel == 0 { left } else { right });
+            }
+            let mut noises = Vec::with_capacity(level.noise.len());
+            for (l, b) in level.noise.iter().zip(&balance.noise) {
+                let (left, right) = dequantize_sbr_coupled_noise(l, b)?;
+                noises.push(if channel == 0 { left } else { right });
+            }
+            (envs, noises)
+        } else {
+            (
+                data.envelopes
+                    .iter()
+                    .map(|env| dequantize_sbr_envelope(env, amp_res))
+                    .collect(),
+                data.noise
+                    .iter()
+                    .map(|noise| dequantize_sbr_noise(noise))
+                    .collect(),
+            )
+        };
+        for (env, values) in e_orig.iter().enumerate() {
+            if values.len() != tables.num_env_bands(grid.freq_res[env])
+                || values.iter().any(|v| !v.is_finite() || *v < 0.0)
+            {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR envelope energy mismatch".into(),
+                ));
+            }
+        }
+        if q_values.iter().any(|noise| {
+            noise.len() != tables.num_noise_bands()
+                || noise.iter().any(|v| !v.is_finite() || *v < 0.0)
+        }) {
+            return Err(DecodeError::Invalid("AAC SBR noise floor mismatch".into()));
+        }
+
+        // Sinusoid mapping: a signalled high-resolution
+        // band maps its whole QMF range as s_mapped
+        // (patched gain reduced there) with the sinusoid
+        // itself at the band's first QMF subband
+        // (s_index).
+        let (kx, k2) = (tables.kx as usize, tables.k2 as usize);
+        let m = k2 - kx;
+        let mut s_index = vec![false; m];
+        let mut s_mapped = vec![false; m];
+        if let Some(flags) = &data.add_harmonic {
+            for (i, &flag) in flags.iter().enumerate() {
+                if flag {
+                    let (lo, hi) = (tables.high[i] as usize, tables.high[i + 1] as usize);
+                    if lo >= kx && hi <= k2 && lo < hi {
+                        s_index[lo - kx] = true;
+                        for band in lo..hi {
+                            s_mapped[band - kx] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Reset adaptation state on table change.
+        let signature = (
+            tables.kx,
+            tables.k2,
+            tables.noise.clone(),
+            tables.high.clone(),
+            tables.low.clone(),
+        );
+        if self.table_signature.as_ref() != Some(&signature) {
+            self.chirp = vec![0.0; tables.num_noise_bands()];
+            self.prev_invf_modes = vec![0; tables.num_noise_bands()];
+            self.gain_history = vec![[0.0; 4]; m];
+            self.noise_history = vec![[0.0; 4]; m];
+            self.history_seeded = false;
+            self.table_signature = Some(signature);
+        }
+
+        // ---- Analysis, alpha coefficients, chirp update.
+        let mut low_slots = Vec::with_capacity(32);
+        for slot in 0..32 {
+            let mut input = [0.0f32; 32];
+            input.copy_from_slice(&core_pcm[slot * 32..slot * 32 + 32]);
+            low_slots.push(self.analysis.process(&input));
+        }
+        let mut history: Vec<[SbrQmfSample; 32]> =
+            vec![[SbrQmfSample::default(); 32]; 8 - self.prev_low.len().min(8)];
+        history.extend_from_slice(&self.prev_low);
+        history.extend_from_slice(&low_slots);
+        let mut alpha = [(SbrQmfSample::default(), SbrQmfSample::default()); 32];
+        for (band, coefficients) in alpha.iter_mut().enumerate() {
+            *coefficients = sbr_alpha_coefficients(&history, band);
+        }
+        for (i, &mode) in data.invf_modes.iter().enumerate() {
+            let prev_mode = self.prev_invf_modes.get(i).copied().unwrap_or(0);
+            let prev_bw = self.chirp.get(i).copied().unwrap_or(0.0);
+            if i < self.chirp.len() {
+                self.chirp[i] = sbr_chirp_factor(prev_mode, mode, prev_bw);
+            }
+        }
+        self.prev_invf_modes = data.invf_modes.clone();
+
+        let patched = generate_patched_slots(
+            tables,
+            &patches,
+            &self.chirp,
+            &alpha,
+            &low_slots,
+            &self.prev_low,
+        );
+
+        // ---- Envelope adjustment and assembly.
+        // bs_smoothing_mode = 0 enables the smoothing FIR;
+        // 1 (the header default) disables it.
+        let smoothing_enabled = !decoded.header.smoothing_mode;
+        let mut slots: Vec<[SbrQmfSample; 64]> = Vec::with_capacity(32);
+        for env in 0..grid.num_env {
+            let (start, end) = (time_grid.env_borders[env], time_grid.env_borders[env + 1]);
+            let noise_index = time_grid
+                .noise_borders
+                .windows(2)
+                .position(|w| start >= w[0] && start < w[1])
+                .unwrap_or(q_values.len() - 1);
+            let transient = time_grid.transient_env == Some(env);
+            // The gain denominator also drops the noise
+            // term for the envelope after a transient.
+            let gain_transient = transient || (env == 0 && self.prev_transient_last);
+            let energies: Vec<[f32; 64]> = patched[start..end]
+                .iter()
+                .map(|slot| {
+                    let mut energy = [0.0f32; 64];
+                    for (band, sample) in slot.iter().enumerate() {
+                        energy[band] = sample.energy();
+                    }
+                    energy
+                })
+                .collect();
+            let gains = compute_sbr_envelope_gains(
+                tables,
+                &limiter,
+                decoded.header.limiter_gains,
+                decoded.header.interpol_freq,
+                grid.freq_res[env],
+                &e_orig[env],
+                &q_values[noise_index],
+                &energies,
+                gain_transient,
+                &s_index,
+                &s_mapped,
+            )?;
+            if !self.history_seeded {
+                for band in 0..m {
+                    self.gain_history[band] = [gains.gain[band]; 4];
+                    self.noise_history[band] = [gains.noise_level[band]; 4];
+                }
+                self.history_seeded = true;
+            }
+            for slot_index in start..end {
+                let mut slot = patched[slot_index];
+                // Sinusoid phase signs cycle per slot; the
+                // imaginary sign flips per band.
+                let phi =
+                    [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)][self.sine_index % 4];
+                for band in 0..m {
+                    let (mut gain, mut noise_level) = (gains.gain[band], gains.noise_level[band]);
+                    if smoothing_enabled && !transient {
+                        gain = smooth_value(gain, &self.gain_history[band]);
+                        noise_level = smooth_value(noise_level, &self.noise_history[band]);
+                    }
+                    self.gain_history[band].rotate_right(1);
+                    self.gain_history[band][0] = gains.gain[band];
+                    self.noise_history[band].rotate_right(1);
+                    self.noise_history[band][0] = gains.noise_level[band];
+
+                    let k = kx + band;
+                    let mut sample = SbrQmfSample {
+                        re: slot[k].re * gain,
+                        im: slot[k].im * gain,
+                    };
+                    // The noise sequence advances for every
+                    // HF band, signalled sinusoid or not.
+                    let noise = self.next_noise();
+                    let sine_level = gains.sine_level[band];
+                    if sine_level > 0.0 {
+                        let im_sign = if band % 2 == 0 { phi.1 } else { -phi.1 };
+                        if transient {
+                            // Transient envelopes carry the
+                            // sinusoid on one component only,
+                            // alternating per slot.
+                            if self.sine_index % 2 == 0 {
+                                sample.re += sine_level * phi.0;
+                            } else {
+                                sample.im += sine_level * im_sign;
+                            }
+                        } else {
+                            sample.re += sine_level * phi.0;
+                            sample.im += sine_level * im_sign;
+                        }
+                    } else if !transient {
+                        sample.re += noise_level * noise.re;
+                        sample.im += noise_level * noise.im;
+                    }
+                    slot[k] = sample;
+                }
+                self.sine_index = (self.sine_index + 1) % 4;
+                slots.push(slot);
+            }
+        }
+        self.prev_transient_last = time_grid.transient_env == Some(grid.num_env - 1);
+        self.prev_low = low_slots[24..].to_vec();
+
+        let mut pcm = Vec::with_capacity(2048);
+        for slot in &slots {
+            pcm.extend_from_slice(&self.synthesis.process(slot));
+        }
+        Ok(SbrHfFrame { pcm, slots })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3325,5 +4074,518 @@ mod tests {
             &[],
         )
         .is_err());
+    }
+
+    /// Manually assembled decoded payload (44.1 kHz
+    /// tables as in `band_tables_44100_hand_derived`:
+    /// kx 13, k2 43, 16 high bands, NQ 3), FIXFIX with a
+    /// single high-resolution envelope, flat envelope /
+    /// noise values. Envelope energy is
+    /// `64 * 2^(env_q/2)`, noise ratio `2^(6-noise_q)`.
+    fn decoded_fixture(
+        env_q: i16,
+        noise_q: i16,
+        invf: u8,
+        add_harmonic: Option<Vec<bool>>,
+    ) -> SbrDecoded {
+        let header = header_struct(4, 8, 0, 2, true, 2);
+        let tables = derive_sbr_band_tables(&header, 44_100).unwrap();
+        let grid = SbrChannelGrid {
+            frame_class: SbrFrameClass::FixFix,
+            num_env: 1,
+            num_noise: 1,
+            var_bord_0: None,
+            var_bord_1: None,
+            rel_bord_0: Vec::new(),
+            rel_bord_1: Vec::new(),
+            pointer: None,
+            freq_res: vec![true],
+            df_env: vec![false],
+            df_noise: vec![false],
+        };
+        SbrDecoded {
+            extension: SbrExtension {
+                crc_present: false,
+                crc_bits: None,
+                header: Some(header),
+                coupling: None,
+                channels: vec![grid],
+                bits_consumed: 0,
+                unparsed_bits: 0,
+            },
+            header,
+            tables,
+            channels: vec![SbrChannelData {
+                invf_modes: vec![invf; 3],
+                envelopes: vec![vec![env_q; 16]],
+                noise: vec![vec![noise_q; 3]],
+                add_harmonic,
+            }],
+            extension_id: None,
+            extension_bits: 0,
+            bits_consumed: 0,
+            unparsed_bits: 0,
+        }
+    }
+
+    fn core_noise(state: &mut u32, amp: f32) -> [f32; 1024] {
+        let mut out = [0.0f32; 1024];
+        for sample in out.iter_mut() {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = (((*state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * amp;
+        }
+        out
+    }
+
+    /// Mean HF energy per QMF band over the frame's
+    /// slots, indexed by `band - kx`.
+    fn hf_band_energies(frame: &SbrHfFrame, tables: &SbrBandTables) -> Vec<f32> {
+        let (kx, k2) = (tables.kx as usize, tables.k2 as usize);
+        (kx..k2)
+            .map(|band| {
+                frame
+                    .slots
+                    .iter()
+                    .map(|slot| slot[band].energy())
+                    .sum::<f32>()
+                    / frame.slots.len() as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn time_grid_borders_and_transient() {
+        let grid = |class, num_env, var0, var1, rel0, rel1, pointer| SbrChannelGrid {
+            frame_class: class,
+            num_env,
+            num_noise: if num_env > 1 { 2 } else { 1 },
+            var_bord_0: var0,
+            var_bord_1: var1,
+            rel_bord_0: rel0,
+            rel_bord_1: rel1,
+            pointer,
+            freq_res: vec![true; num_env],
+            df_env: vec![false; num_env],
+            df_noise: vec![false; if num_env > 1 { 2 } else { 1 }],
+        };
+        // FIXFIX 2 envelopes: even split of 32 QMF slots.
+        let t = derive_sbr_time_grid(&grid(
+            SbrFrameClass::FixFix,
+            2,
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(t.env_borders, vec![0, 16, 32]);
+        assert_eq!(t.noise_borders, vec![0, 16, 32]);
+        assert_eq!(t.transient_env, None);
+        // VARFIX: lead 1, rel 2 -> borders 1, 3, 16 time
+        // slots; pointer 1 -> transient envelope 0.
+        let t = derive_sbr_time_grid(&grid(
+            SbrFrameClass::VarFix,
+            2,
+            Some(1),
+            None,
+            vec![2],
+            vec![],
+            Some(1),
+        ))
+        .unwrap();
+        assert_eq!(t.env_borders, vec![2, 6, 32]);
+        assert_eq!(t.transient_env, Some(0));
+        // FIXVAR: trail 16+2=18, rel_trail 3,2 ->
+        // borders 0, 18-5, 18-3, 18; pointer 2 ->
+        // transient envelope 3+1-2 = 2.
+        let t = derive_sbr_time_grid(&grid(
+            SbrFrameClass::FixVar,
+            3,
+            None,
+            Some(2),
+            vec![],
+            vec![3, 2],
+            Some(2),
+        ))
+        .unwrap();
+        assert_eq!(t.env_borders, vec![0, 26, 30, 36]);
+        assert_eq!(t.noise_borders, vec![0, 30, 36]);
+        assert_eq!(t.transient_env, Some(2));
+        // VARVAR pointer 0: no transient, noise split at
+        // the middle envelope border.
+        let t = derive_sbr_time_grid(&grid(
+            SbrFrameClass::VarVar,
+            3,
+            Some(1),
+            Some(1),
+            vec![2],
+            vec![3],
+            Some(0),
+        ))
+        .unwrap();
+        assert_eq!(t.env_borders, vec![2, 6, 28, 34]);
+        assert_eq!(t.noise_borders, vec![2, 6, 34]);
+        assert_eq!(t.transient_env, None);
+        // FIXFIX with 3 envelopes cannot divide the frame.
+        assert!(derive_sbr_time_grid(&grid(
+            SbrFrameClass::FixFix,
+            3,
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn chirp_factor_transitions() {
+        // Steady modes converge to the table values.
+        let mut bw = 0.0;
+        for _ in 0..50 {
+            bw = sbr_chirp_factor(3, 3, bw);
+        }
+        assert!((bw - 0.98).abs() < 1e-4, "bw {bw}");
+        // Off -> low uses the 0.6 transition target.
+        let bw = sbr_chirp_factor(0, 1, 0.0);
+        assert!((bw - 0.90625 * 0.6).abs() < 1e-6, "bw {bw}");
+        // Decreasing chirp adapts faster (0.75 weight).
+        let bw = sbr_chirp_factor(3, 0, 0.98);
+        assert!((bw - 0.25 * 0.98).abs() < 1e-6, "bw {bw}");
+        // Small values snap to zero.
+        assert_eq!(sbr_chirp_factor(2, 0, 0.01), 0.0);
+        assert_eq!(sbr_chirp_factor(0, 0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn alpha_whitening_attenuates_tone() {
+        // Pure tone rotating by pi/2 per slot in every
+        // low band: alpha0 = -exp(j*pi/2) = (0, -1),
+        // alpha1 = 0.
+        let tone = |l: isize| {
+            let phase = std::f32::consts::FRAC_PI_2 * l as f32;
+            [SbrQmfSample {
+                re: phase.cos(),
+                im: phase.sin(),
+            }; 32]
+        };
+        let history: Vec<[SbrQmfSample; 32]> = (0..40).map(tone).collect();
+        let (a0, a1) = sbr_alpha_coefficients(&history, 5);
+        assert!(
+            a0.re.abs() < 0.05 && (a0.im + 1.0).abs() < 0.05,
+            "a0 {a0:?}"
+        );
+        assert!(a1.energy().sqrt() < 0.05, "a1 {a1:?}");
+        // Silence gives zero coefficients, not NaN.
+        let silent = vec![[SbrQmfSample::default(); 32]; 40];
+        let (a0, a1) = sbr_alpha_coefficients(&silent, 5);
+        assert_eq!((a0.energy(), a1.energy()), (0.0, 0.0));
+
+        // Patched HF of the tone: unit magnitude with
+        // inverse filtering off, attenuated to ~1-bw
+        // with strong whitening.
+        let header = header_struct(4, 8, 0, 2, true, 2);
+        let tables = derive_sbr_band_tables(&header, 44_100).unwrap();
+        let patches = derive_sbr_patches(&tables).unwrap();
+        let alpha = [(SbrQmfSample { re: 0.0, im: -1.0 }, SbrQmfSample::default()); 32];
+        let current: Vec<_> = (0..4).map(tone).collect();
+        let prev: Vec<_> = (-2..0).map(tone).collect();
+        let mean_hf_mag = |chirp: &[f32]| {
+            let slots = generate_patched_slots(&tables, &patches, chirp, &alpha, &current, &prev);
+            let (kx, k2) = (tables.kx as usize, tables.k2 as usize);
+            slots
+                .iter()
+                .flat_map(|slot| slot[kx..k2].iter())
+                .map(|s| s.energy().sqrt())
+                .sum::<f32>()
+                / (slots.len() * (k2 - kx)) as f32
+        };
+        let off = mean_hf_mag(&[0.0; 3]);
+        let strong = mean_hf_mag(&[0.98; 3]);
+        eprintln!("patched tone magnitude: off {off:.4}, strong {strong:.4}");
+        assert!((off - 1.0).abs() < 0.05, "off {off}");
+        assert!(strong < 0.1 && strong > 0.005, "strong {strong}");
+    }
+
+    #[test]
+    fn gain_smoothing_fir_step() {
+        // Weights sum to 1; a step 1 -> 2 first moves by
+        // the current-slot weight, then converges in
+        // five slots.
+        let sum: f32 = SBR_SMOOTHING_WEIGHTS.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "weight sum {sum}");
+        let mut history = [1.0f32; 4];
+        let mut values = Vec::new();
+        for _ in 0..6 {
+            values.push(smooth_value(2.0, &history));
+            history.rotate_right(1);
+            history[0] = 2.0;
+        }
+        assert!((values[0] - (1.0 + SBR_SMOOTHING_WEIGHTS[0])).abs() < 1e-6);
+        assert!(values[..5].windows(2).all(|w| w[1] > w[0]), "{values:?}");
+        assert!((values[4] - 2.0).abs() < 1e-6, "{values:?}");
+    }
+
+    #[test]
+    fn hf_generation_matches_envelope_target() {
+        // Synthetic spec-syntax payload (no HE-AAC
+        // encoder; see module docs): 44.1 kHz, FIXFIX 2
+        // envelopes, flat envelope q=0 (target energy 64
+        // per band), noise q=12 (ratio 2^-6), inverse
+        // filtering intermediate, smoothing enabled
+        // (bs_smoothing_mode = 0).
+        let mut w = Writer::default();
+        w.flag(true); // header_flag
+        w.flag(false); // amp_res 1.5 dB
+        w.put(4, 4); // start_freq
+        w.put(8, 4); // stop_freq
+        w.put(0, 3); // xover_band
+        w.put(0, 2); // reserved
+        w.flag(false); // extra_1
+        w.flag(true); // extra_2
+        w.put(2, 2); // limiter_bands
+        w.put(2, 2); // limiter_gains
+        w.flag(true); // interpol_freq
+        w.flag(false); // smoothing_mode: smoothing on
+        w.flag(false); // data_extra
+        w.put(0, 2); // FIXFIX
+        w.put(1, 2); // num_env = 2
+        w.flag(true); // freq_res high
+        w.flag(false); // df_env[0]
+        w.flag(false); // df_env[1]
+        w.flag(false); // df_noise[0]
+        w.flag(false); // df_noise[1]
+        for _ in 0..3 {
+            w.put(2, 2); // invf intermediate
+        }
+        for _ in 0..2 {
+            w.put(0, 7); // envelope start q=0
+            for _ in 0..15 {
+                w.huff(&F_ENV_1_5, 0);
+            }
+        }
+        for _ in 0..2 {
+            w.put(12, 5); // noise start q=12
+            w.huff(&F_ENV_3, 0);
+            w.huff(&F_ENV_3, 0);
+        }
+        w.flag(false); // no harmonics
+        w.flag(false); // no extended data
+        let decoded =
+            decode_sbr_extension_data(&w.bytes(), 0, w.bits.len(), 0, false, None, 44_100, &[])
+                .unwrap();
+        assert_eq!(decoded.bits_consumed, w.bits.len());
+
+        // Broadband core noise, 24 frames to settle the
+        // filterbanks, chirp factors and gain smoothing.
+        let mut generator = SbrHfGenerator::new();
+        let mut state = 0x1234_5678u32;
+        let mut frame = None;
+        for _ in 0..24 {
+            let core = core_noise(&mut state, 0.3);
+            frame = Some(generator.process_frame(&core, &decoded, 0).unwrap());
+        }
+        let frame = frame.unwrap();
+        assert_eq!(frame.pcm.len(), 2048);
+        assert_eq!(frame.slots.len(), 32);
+        assert!(frame.pcm.iter().all(|s| s.is_finite()));
+        let rms = (frame.pcm.iter().map(|s| s * s).sum::<f32>() / frame.pcm.len() as f32).sqrt();
+        // Mean HF energy over patch-covered bands vs the
+        // envelope target of 64.
+        let patches = derive_sbr_patches(&decoded.tables).unwrap();
+        let covered_end = patches
+            .iter()
+            .map(|p| p.target_start as usize + p.num as usize)
+            .max()
+            .unwrap();
+        let energies = hf_band_energies(&frame, &decoded.tables);
+        let covered = covered_end - decoded.tables.kx as usize;
+        let mean_hf: f32 = energies[..covered].iter().sum::<f32>() / covered as f32;
+        eprintln!(
+            "HF mean energy {mean_hf:.2} vs target 64 (ratio {:.3}), PCM RMS {rms:.4}",
+            mean_hf / 64.0
+        );
+        assert!(
+            (0.75..=1.3).contains(&(mean_hf / 64.0)),
+            "HF/target ratio {}",
+            mean_hf / 64.0
+        );
+        assert!(rms > 0.01, "PCM RMS {rms}");
+    }
+
+    #[test]
+    fn silence_in_silence_out() {
+        // Zero envelope energy and negligible noise:
+        // silent core gives silent PCM and HF slots.
+        let decoded = decoded_fixture(-80, 30, 3, None);
+        let mut generator = SbrHfGenerator::new();
+        for _ in 0..4 {
+            let frame = generator.process_frame(&[0.0; 1024], &decoded, 0).unwrap();
+            let peak = frame.pcm.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+            assert!(peak < 1e-6, "silence peak {peak}");
+            let energies = hf_band_energies(&frame, &decoded.tables);
+            assert!(energies.iter().all(|e| *e < 1e-9), "{energies:?}");
+        }
+        // With a live core but zero envelope target, the
+        // HF range stays silent (low bands pass through).
+        let mut state = 0x0BAD_F00Du32;
+        let frame = generator
+            .process_frame(&core_noise(&mut state, 0.5), &decoded, 0)
+            .unwrap();
+        let energies = hf_band_energies(&frame, &decoded.tables);
+        assert!(energies.iter().all(|e| *e < 1e-9), "{energies:?}");
+        assert!(frame.pcm.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn noise_and_sinusoid_addition() {
+        // Noise-dominated: Q = 64, target E = 64. The
+        // added noise (mean energy 2/3 of its level^2)
+        // carries most of the HF energy.
+        let decoded = decoded_fixture(0, 0, 0, None);
+        let mut generator = SbrHfGenerator::new();
+        let mut state = 0x2468_ACE0u32;
+        let mut frame = None;
+        for _ in 0..12 {
+            frame = Some(
+                generator
+                    .process_frame(&core_noise(&mut state, 0.3), &decoded, 0)
+                    .unwrap(),
+            );
+        }
+        let frame = frame.unwrap();
+        let energies = hf_band_energies(&frame, &decoded.tables);
+        let mean: f32 = energies.iter().sum::<f32>() / energies.len() as f32;
+        eprintln!("noise-dominated HF mean {mean:.2} vs target 64");
+        assert!(
+            (0.35..=0.95).contains(&(mean / 64.0)),
+            "ratio {}",
+            mean / 64.0
+        );
+
+        // Sinusoid in high band 4 (QMF band high[4]=17):
+        // that band's energy stands well above its
+        // neighbours, which sit at the envelope target.
+        let mut flags = vec![false; 16];
+        flags[4] = true;
+        let decoded = decoded_fixture(0, 12, 0, Some(flags));
+        let mut generator = SbrHfGenerator::new();
+        let mut frame = None;
+        for _ in 0..12 {
+            frame = Some(
+                generator
+                    .process_frame(&core_noise(&mut state, 0.3), &decoded, 0)
+                    .unwrap(),
+            );
+        }
+        let frame = frame.unwrap();
+        let energies = hf_band_energies(&frame, &decoded.tables);
+        let sine_band = decoded.tables.high[4] as usize - decoded.tables.kx as usize;
+        let mut others: Vec<f32> = energies
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != sine_band)
+            .map(|(_, e)| *e)
+            .collect();
+        others.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = others[others.len() / 2];
+        eprintln!(
+            "sine band energy {:.2} vs neighbour median {median:.2}",
+            energies[sine_band]
+        );
+        assert!(
+            energies[sine_band] > 1.3 * median,
+            "sine {} vs median {median}",
+            energies[sine_band]
+        );
+    }
+
+    #[test]
+    fn limiter_and_many_frames_stability() {
+        // 120 frames alternating envelope targets (E 64 /
+        // 4096), cycling inverse-filtering modes, -3 dB
+        // limiter, smoothing on: everything stays finite
+        // and the HF energy tracks the target within a
+        // wide band (noise ratio Q=1 and smoothing
+        // transitions included).
+        let mut generator = SbrHfGenerator::new();
+        let mut state = 0x1357_9BDFu32;
+        let mut peak = 0.0f32;
+        for frame_index in 0..120 {
+            let env_q = if frame_index % 2 == 0 { 0 } else { 12 };
+            let mut decoded = decoded_fixture(env_q, 6, (frame_index % 4) as u8, None);
+            decoded.header.limiter_gains = 0;
+            decoded.header.smoothing_mode = false;
+            let frame = generator
+                .process_frame(&core_noise(&mut state, 0.5), &decoded, 0)
+                .unwrap();
+            assert!(frame.pcm.iter().all(|s| s.is_finite()));
+            assert!(frame
+                .slots
+                .iter()
+                .flat_map(|slot| slot.iter())
+                .all(|s| s.re.is_finite() && s.im.is_finite()));
+            peak = peak.max(frame.pcm.iter().fold(0.0f32, |a, s| a.max(s.abs())));
+            if frame_index >= 4 {
+                let target = 64.0 * (env_q as f32 / 2.0).exp2();
+                let energies = hf_band_energies(&frame, &decoded.tables);
+                let mean: f32 = energies.iter().sum::<f32>() / energies.len() as f32;
+                assert!(
+                    (0.1..=4.5).contains(&(mean / target)),
+                    "frame {frame_index} HF/target {}",
+                    mean / target
+                );
+            }
+        }
+        eprintln!("120-frame PCM peak {peak:.3}");
+        assert!(peak < 100.0, "peak {peak}");
+
+        // Tonal core (most patched bands near-empty) with
+        // a huge target and the -3 dB limiter: the gain
+        // cap keeps the output bounded, no blow-up.
+        let mut decoded = decoded_fixture(20, 12, 3, None);
+        decoded.header.limiter_gains = 0;
+        let mut generator = SbrHfGenerator::new();
+        let mut peak = 0.0f32;
+        for frame_index in 0..8 {
+            let mut core = [0.0f32; 1024];
+            for (i, sample) in core.iter_mut().enumerate() {
+                let n = frame_index * 1024 + i;
+                *sample = 0.5 * (2.0 * std::f32::consts::PI * 8.5 / 64.0 * n as f32).sin();
+            }
+            let frame = generator.process_frame(&core, &decoded, 0).unwrap();
+            assert!(frame.pcm.iter().all(|s| s.is_finite()));
+            peak = peak.max(frame.pcm.iter().fold(0.0f32, |a, s| a.max(s.abs())));
+        }
+        eprintln!("tonal-core huge-target PCM peak {peak:.3}");
+        assert!(peak < 500.0, "peak {peak}");
+    }
+
+    #[test]
+    fn hf_generator_rejects_malformed() {
+        let mut generator = SbrHfGenerator::new();
+        let decoded = decoded_fixture(0, 12, 0, None);
+        let core = [0.0f32; 1024];
+        // Channel out of range, non-finite core.
+        assert!(generator.process_frame(&core, &decoded, 1).is_err());
+        let mut nan_core = [0.0f32; 1024];
+        nan_core[10] = f32::NAN;
+        assert!(generator.process_frame(&nan_core, &decoded, 0).is_err());
+        // Envelope band-count mismatch.
+        let mut bad = decoded_fixture(0, 12, 0, None);
+        bad.channels[0].envelopes[0].pop();
+        assert!(generator.process_frame(&core, &bad, 0).is_err());
+        // Variable borders crossing the frame boundary
+        // are rejected, not guessed.
+        let mut bad = decoded_fixture(0, 12, 0, None);
+        bad.extension.channels[0].frame_class = SbrFrameClass::VarFix;
+        bad.extension.channels[0].var_bord_0 = Some(2);
+        bad.extension.channels[0].pointer = Some(0);
+        assert!(generator.process_frame(&core, &bad, 0).is_err());
+        // The generator still works after the errors.
+        let frame = generator.process_frame(&core, &decoded, 0).unwrap();
+        assert_eq!(frame.pcm.len(), 2048);
     }
 }
