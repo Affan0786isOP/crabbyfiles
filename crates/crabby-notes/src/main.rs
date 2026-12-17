@@ -47,14 +47,11 @@ use std::time::{Duration, Instant};
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown, export_note_markdown, export_notebook_markdown, link_summary, load_store,
-    now_unix, orphan_notes, outgoing_links, parse_markdown, related_notes, relative_date,
-    rename_note, restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify,
-    EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
-    export_all_markdown_with_attachments, export_note_markdown, link_summary, load_store, now_unix,
-    orphan_notes, outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
-    restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
-    Resolution, SearchIndex, Span, Store, View,
+    export_all_markdown_with_attachments, export_note_markdown,
+    export_notebook_markdown, link_summary, load_store, now_unix, orphan_notes, outgoing_links,
+    parse_markdown, related_notes, relative_date, rename_note, restore_revision_rewriting_links,
+    rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
+    Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -1281,22 +1278,13 @@ impl App {
                 }
             }
             "export-all" => {
-                let dir = self.unique_export_dir("crabby-notes-export");
-                match export_all_markdown(&self.store, &dir) {
-                    Ok(paths) => {
-                        self.status = format!("Exported {} notes to {}", paths.len(), dir.display())
                 let base = self
                     .store_path
                     .as_ref()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .unwrap_or_else(|| PathBuf::from("."));
                 // Never silently overwrite an earlier export folder.
-                let mut dir = base.join("crabby-notes-export");
-                let mut n = 2;
-                while dir.exists() {
-                    dir = base.join(format!("crabby-notes-export-{n}"));
-                    n += 1;
-                }
+                let dir = self.unique_export_dir("crabby-notes-export");
                 // Attachment files copy alongside the notes from
                 // the store folder, so embeds still resolve.
                 match export_all_markdown_with_attachments(&self.store, &dir, Some(&base)) {
