@@ -1,8 +1,10 @@
 //! Persistence: a strict line-oriented store format with atomic
 //! save (write temp, then rename), following the suite pattern.
-//! The v2 store holds alarms, timers and focus-session state;
-//! legacy v1 alarm files still load. The stopwatch is session
-//! state by design.
+//! The v3 store holds alarms (incl. snooze), timers, focus
+//! state, the stopwatch, pinned world cities and display
+//! preferences, so Clock state survives a restart; v2 stores
+//! and legacy v1 alarm files still load (missing records come
+//! back as defaults).
 //!
 //! Format (v1):
 //! ```text
@@ -125,11 +127,34 @@ mod tests {
     }
 }
 
-// ---------- v2 store: alarms + timers + focus ----------
+// ---------- v3 store: alarms + timers + focus + stopwatch + prefs ----------
 
-use crate::model::{CountdownTimer, FocusPhase, FocusSession, TimerState};
+use crate::model::{CountdownTimer, FocusPhase, FocusSession, Lap, Stopwatch, TimerState};
 
 pub const STORE_HEADER: &str = "crabby-clock-store 2";
+pub const STORE_HEADER_V3: &str = "crabby-clock-store 3";
+
+/// Display preferences that survive a restart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockPrefs {
+    pub hour12: bool,
+    pub sort_by_offset: bool,
+    /// Selected world-clock city, by name (stable across
+    /// catalogue reordering).
+    pub selected_city: Option<String>,
+    pub custom_minutes: i64,
+}
+
+impl Default for ClockPrefs {
+    fn default() -> Self {
+        Self {
+            hour12: true,
+            sort_by_offset: false,
+            selected_city: None,
+            custom_minutes: 5,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Store {
@@ -139,6 +164,10 @@ pub struct Store {
     /// Last time the app was known running (Unix seconds),
     /// for missed-alarm detection. 0 in legacy files.
     pub last_seen_unix: i64,
+    pub prefs: ClockPrefs,
+    /// Pinned world-clock cities, by name, in pin order.
+    pub pinned_cities: Vec<String>,
+    pub stopwatch: Option<Stopwatch>,
 }
 
 fn clean_label(label: &str) -> String {
@@ -169,25 +198,41 @@ fn state_from_key(s: &str) -> Option<TimerState> {
     }
 }
 
-/// Serialise the full store. Running timers record their absolute
-/// end instant (Unix ms) so remaining time survives a restart;
-/// `now_ms` is only used to snapshot paused remaining time.
-pub fn serialize_store(
-    alarms: &[Alarm],
-    timers: &[CountdownTimer],
-    focus: Option<&FocusSession>,
-    now_ms: i64,
-) -> String {
-    let mut out = String::from(STORE_HEADER);
+/// Serialise the full store (v3). Running timers and a running
+/// stopwatch record absolute wall-clock instants (Unix ms) so
+/// elapsed/remaining time survives a restart; `now_ms` also
+/// snapshots paused remaining time and the last-seen stamp.
+pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
+    let mut out = String::from(STORE_HEADER_V3);
     out.push('\n');
     out.push_str(&format!("seen {}\n", now_ms / 1000));
-    // Alarm lines reuse the v1 record format.
-    let v1 = serialize_alarms(alarms);
+    let prefs = &store.prefs;
+    out.push_str(&format!(
+        "prefs hour12={} sort={} custom={} selected={}\n",
+        prefs.hour12 as u8,
+        prefs.sort_by_offset as u8,
+        prefs.custom_minutes.clamp(1, 24 * 60),
+        clean_label(prefs.selected_city.as_deref().unwrap_or(""))
+    ));
+    for name in &store.pinned_cities {
+        let name = clean_label(name);
+        if !name.is_empty() {
+            out.push_str(&format!("pin {name}\n"));
+        }
+    }
+    // Alarm lines reuse the v1 record format; snooze rides in
+    // its own record so v1 alarm exports stay unchanged.
+    let v1 = serialize_alarms(&store.alarms);
     for line in v1.lines().skip(1) {
         out.push_str(line);
         out.push('\n');
     }
-    for t in timers {
+    for a in &store.alarms {
+        if let Some(until) = a.snooze_until_unix {
+            out.push_str(&format!("snooze {} {}\n", a.id, until));
+        }
+    }
+    for t in &store.timers {
         out.push_str(&format!(
             "timer {} {} {} {} {} {}\n",
             t.id,
@@ -198,7 +243,7 @@ pub fn serialize_store(
             clean_label(&t.label)
         ));
     }
-    if let Some(f) = focus {
+    if let Some(f) = &store.focus {
         out.push_str(&format!(
             "focus {} {} {} {} {} {} {} {} {}\n",
             f.focus_minutes,
@@ -212,24 +257,52 @@ pub fn serialize_store(
             state_key(f.state)
         ));
     }
+    if let Some(sw) = &store.stopwatch {
+        out.push_str(&format!(
+            "stopwatch {} {}\n",
+            sw.accumulated_ms(),
+            sw.started_at_ms().unwrap_or(-1)
+        ));
+        for lap in &sw.laps {
+            out.push_str(&format!("lap {} {}\n", lap.lap_ms, lap.total_ms));
+        }
+    }
     out
 }
 
-/// Parse a v2 store, or a legacy v1 alarms file (timers/focus
-/// come back empty). `now_ms` decides whether a running timer
-/// already expired while the app was closed.
+/// Serialise alarms/timers/focus only (older call shape; prefs,
+/// pins and stopwatch come back as defaults on load).
+pub fn serialize_store(
+    alarms: &[Alarm],
+    timers: &[CountdownTimer],
+    focus: Option<&FocusSession>,
+    now_ms: i64,
+) -> String {
+    serialize_store_full(
+        &Store {
+            alarms: alarms.to_vec(),
+            timers: timers.to_vec(),
+            focus: focus.cloned(),
+            ..Store::default()
+        },
+        now_ms,
+    )
+}
+
+/// Parse a v3/v2 store, or a legacy v1 alarms file (the rest
+/// comes back as defaults). `now_ms` decides whether a running
+/// timer already expired while the app was closed. Unknown or
+/// malformed records are errors naming the line, never guesses.
 pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
     let mut lines = text.lines();
     let header = lines.next().map(str::trim).unwrap_or("");
     if header == HEADER {
         return Ok(Store {
             alarms: deserialize_alarms(text)?,
-            timers: Vec::new(),
-            focus: None,
-            last_seen_unix: 0,
+            ..Store::default()
         });
     }
-    if header != STORE_HEADER {
+    if header != STORE_HEADER && header != STORE_HEADER_V3 {
         return Err("not a crabby-clock store file (bad header)".into());
     }
     let mut store = Store::default();
@@ -242,6 +315,9 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             .join("\n")
     );
     store.alarms = deserialize_alarms(&alarm_text)?;
+    let mut sw_accumulated: Option<i64> = None;
+    let mut sw_started: Option<i64> = None;
+    let mut laps: Vec<Lap> = Vec::new();
     for (n, line) in text.lines().enumerate().skip(1) {
         let line = line.trim();
         if line.is_empty() || line.starts_with("alarm ") {
@@ -272,6 +348,77 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             ));
         } else if let Some(rest) = line.strip_prefix("seen ") {
             store.last_seen_unix = rest.trim().parse().map_err(|_| parse("seen timestamp"))?;
+        } else if let Some(rest) = line.strip_prefix("prefs ") {
+            store.prefs = parse_prefs(rest).ok_or_else(|| parse("prefs record"))?;
+        } else if let Some(rest) = line.strip_prefix("pin ") {
+            let name = rest.trim().to_string();
+            if name.is_empty() {
+                return Err(parse("pin record"));
+            }
+            if !store.pinned_cities.contains(&name) {
+                store.pinned_cities.push(name);
+            }
+        } else if let Some(rest) = line.strip_prefix("snooze ") {
+            let mut parts = rest.split_whitespace();
+            let id: u64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| parse("snooze id"))?;
+            let until: i64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| parse("snooze time"))?;
+            if parts.next().is_some() {
+                return Err(parse("snooze record"));
+            }
+            match store.alarms.iter_mut().find(|a| a.id == id) {
+                Some(alarm) => alarm.snooze_until_unix = Some(until),
+                None => return Err(parse("snooze for unknown alarm")),
+            }
+        } else if let Some(rest) = line.strip_prefix("stopwatch ") {
+            let mut parts = rest.split_whitespace();
+            let accumulated: i64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| parse("stopwatch accumulated"))?;
+            let started: i64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v >= -1)
+                .ok_or_else(|| parse("stopwatch start"))?;
+            if parts.next().is_some() || sw_accumulated.is_some() {
+                return Err(parse("stopwatch record"));
+            }
+            sw_accumulated = Some(accumulated);
+            sw_started = (started >= 0).then_some(started);
+        } else if let Some(rest) = line.strip_prefix("lap ") {
+            if sw_accumulated.is_none() {
+                return Err(parse("lap before stopwatch record"));
+            }
+            let mut parts = rest.split_whitespace();
+            let lap_ms: i64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| parse("lap time"))?;
+            let total_ms: i64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| parse("lap total"))?;
+            if parts.next().is_some() {
+                return Err(parse("lap record"));
+            }
+            // Laps must be internally consistent: each total is
+            // the previous total plus this lap, and positive.
+            let prev_total = laps.last().map(|l: &Lap| l.total_ms).unwrap_or(0);
+            if lap_ms <= 0 || total_ms != prev_total + lap_ms {
+                return Err(parse("lap totals"));
+            }
+            laps.push(Lap {
+                index: laps.len() + 1,
+                lap_ms,
+                total_ms,
+            });
         } else if let Some(rest) = line.strip_prefix("focus ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() != 9 {
@@ -299,7 +446,57 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             return Err(parse("record"));
         }
     }
+    if let Some(accumulated) = sw_accumulated {
+        store.stopwatch = Some(Stopwatch::restore(accumulated, sw_started, laps));
+    }
     Ok(store)
+}
+
+fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
+    // `hour12=1 sort=0 custom=5 selected=New York` — selected is
+    // last because city names contain spaces.
+    let (fields, selected) = match rest.split_once("selected=") {
+        Some((fields, selected)) => (fields, selected.trim()),
+        None => (rest, ""),
+    };
+    let mut prefs = ClockPrefs::default();
+    for field in fields.split_whitespace() {
+        let (key, value) = field.split_once('=')?;
+        match key {
+            "hour12" => prefs.hour12 = parse_flag(value)?,
+            "sort" => prefs.sort_by_offset = parse_flag(value)?,
+            "custom" => prefs.custom_minutes = value.parse::<i64>().ok()?.clamp(1, 24 * 60),
+            _ => return None,
+        }
+    }
+    prefs.selected_city = (!selected.is_empty()).then(|| selected.to_string());
+    Some(prefs)
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+pub fn save_store_full(store: &Store, now_ms: i64, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serialize_store_full(store, now_ms))
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 pub fn save_store(
@@ -309,21 +506,16 @@ pub fn save_store(
     now_ms: i64,
     path: &Path,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize_store(alarms, timers, focus, now_ms))
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    save_store_full(
+        &Store {
+            alarms: alarms.to_vec(),
+            timers: timers.to_vec(),
+            focus: focus.cloned(),
+            ..Store::default()
+        },
+        now_ms,
+        path,
+    )
 }
 
 pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
@@ -370,5 +562,66 @@ mod store_tests {
         assert_eq!(back.alarms.len(), 1);
         assert!(back.timers.is_empty() && back.focus.is_none());
         assert!(deserialize_store("crabby-clock-store 2\ntimer x 1 idle 1 -1 T", 0).is_err());
+    }
+
+    #[test]
+    fn store_v3_prefs_pins_snooze_stopwatch_roundtrip() {
+        let mut alarm = Alarm::new(1, "Wake up", 7, 30);
+        alarm.snooze_until_unix = Some(1_797_400_000);
+        let mut sw = Stopwatch::new();
+        sw.start(1_000_000);
+        sw.lap(1_028_120);
+        sw.lap(1_057_890);
+        sw.pause(1_092_340);
+        sw.start(2_000_000); // running again at save time
+        let store = Store {
+            alarms: vec![alarm.clone()],
+            prefs: ClockPrefs {
+                hour12: false,
+                sort_by_offset: true,
+                selected_city: Some("New York".into()),
+                custom_minutes: 45,
+            },
+            pinned_cities: vec!["Tokyo".into(), "New York".into()],
+            stopwatch: Some(sw.clone()),
+            ..Store::default()
+        };
+        let text = serialize_store_full(&store, 2_010_000);
+        assert!(text.starts_with(STORE_HEADER_V3));
+        let back = deserialize_store(&text, 2_010_000).unwrap();
+        // Snooze survives (it was silently dropped before v3).
+        assert_eq!(back.alarms, vec![alarm]);
+        assert_eq!(back.prefs, store.prefs);
+        assert_eq!(back.pinned_cities, store.pinned_cities);
+        let back_sw = back.stopwatch.unwrap();
+        assert_eq!(back_sw, sw);
+        assert!(back_sw.is_running());
+        assert_eq!(back_sw.elapsed_ms(2_060_000), 92_340 + 60_000);
+        // A hand-written v2 store still loads with defaults.
+        let v2 = "crabby-clock-store 2\nseen 100\nalarm 1 07:30 0111110 1 Wake up\n\
+                  timer 2 60000 idle 60000 -1 Tea\nfocus 25 5 15 4 focus 0 3 4500000 idle\n";
+        let back = deserialize_store(v2, 100_000).unwrap();
+        assert_eq!(back.alarms.len(), 1);
+        assert_eq!(back.prefs, ClockPrefs::default());
+        assert!(back.pinned_cities.is_empty() && back.stopwatch.is_none());
+        // Malformed v3 records are refused by line, not guessed.
+        for bad in [
+            "crabby-clock-store 3\nsnooze 99 123\n",
+            "crabby-clock-store 3\nprefs hour12=2 sort=0 custom=5 selected=\n",
+            "crabby-clock-store 3\nstopwatch -5 -1\n",
+            "crabby-clock-store 3\nlap 1000 1000\n",
+            "crabby-clock-store 3\nstopwatch 0 -1\nlap 1000 2000\n",
+            "crabby-clock-store 3\npin \n",
+            "crabby-clock-store 3\nbogus 1\n",
+        ] {
+            assert!(deserialize_store(bad, 0).is_err(), "{bad:?}");
+        }
+        // Duplicate pins dedupe, order kept.
+        let back = deserialize_store(
+            "crabby-clock-store 3\npin Tokyo\npin London\npin Tokyo\n",
+            0,
+        )
+        .unwrap();
+        assert_eq!(back.pinned_cities, vec!["Tokyo", "London"]);
     }
 }
