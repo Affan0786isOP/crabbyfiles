@@ -340,6 +340,17 @@ app, the testing still owed before the app can be called done.
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
       Run keys) on each real OS
 
+### Recovery (Tejaswi, system-tools bundle)
+
+- [x] Bundle end gate 2026-12-17: crabby-recovery tests,
+      crabby-agent tests, fr-locale Light/Dark/Glass renders
+- [ ] Privileged helper design/review before any create,
+      restore, reset, drive-write or prune execution exists
+- [ ] Real Windows VSS/reagentc and macOS tmutil proof on
+      hardware (parsers are fixture-tested only)
+- [ ] Real screen-reader pass over SuiteA11y hits
+- [ ] Provider detail strings i18n (UI labels done En/Fr/De/Es)
+
 ## Remy lane
 
 ### Paint (Remy)
