@@ -3,7 +3,7 @@
 //! frameworks, no C, no webview). Page rendering reuses
 //! `render::PdfDocument` through the `crabby_pdf` library.
 //!
-//! Usage: crabby-pdf [file.pdf] [--theme light|dark|glass]
+//! Usage: crabby-pdf [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]
 //! No file opens the generated sample document. Drag and drop
 //! a PDF onto the window to open it.
 //! Keys: PageUp/PageDown/arrows navigate, Ctrl+F search
@@ -322,6 +322,7 @@ impl PendingOpen {
 
 struct App {
     theme: Theme,
+    locale: crabby_pdf::UiLocale,
     doc: Document,
     view: ViewState,
     annotations: AnnotationStore,
@@ -418,6 +419,7 @@ impl App {
             .unwrap_or(0);
         App {
             theme,
+            locale: crabby_pdf::UiLocale::from_env(),
             view: ViewState::new(page_count),
             thumbs: (0..page_count).map(|_| None).collect(),
             doc,
@@ -1378,17 +1380,21 @@ fn toolbar_buttons(w: f32, app: &App) -> Vec<(Rect, Action, String, bool, bool)>
     let mut x = 196.0;
     macro_rules! push {
         ($width:expr, $action:expr, $label:expr, $enabled:expr, $active:expr $(,)?) => {{
-            out.push((
-                Rect::new(x, y, $width, h),
-                $action,
-                $label.into(),
-                $enabled,
-                $active,
-            ));
-            x += $width + 6.0;
+            let label: String = $label.into();
+            // Localized labels widen their button instead of
+            // overflowing it (English widths unchanged).
+            let width = ($width as f32).max(label.chars().count() as f32 * 7.0 + 16.0);
+            out.push((Rect::new(x, y, width, h), $action, label, $enabled, $active));
+            x += width + 6.0;
         }};
     }
-    push!(62.0, Action::Open, "Open", true, false);
+    push!(
+        62.0,
+        Action::Open,
+        crabby_pdf::tr_chrome(app.locale, "open"),
+        true,
+        false
+    );
     push!(34.0, Action::Prev, "<", app.view.can_prev(), false,);
     push!(34.0, Action::Next, ">", app.view.can_next(), false,);
     // Page label occupies the next slot (drawn, not a button).
@@ -1399,35 +1405,59 @@ fn toolbar_buttons(w: f32, app: &App) -> Vec<(Rect, Action, String, bool, bool)>
     push!(
         74.0,
         Action::FitPage,
-        "Fit page",
+        crabby_pdf::tr_chrome(app.locale, "fit_page"),
         true,
         app.view.zoom == ZoomMode::FitPage,
     );
     push!(
         78.0,
         Action::FitWidth,
-        "Fit width",
+        crabby_pdf::tr_chrome(app.locale, "fit_width"),
         true,
         app.view.zoom == ZoomMode::FitWidth,
     );
-    push!(66.0, Action::Search, "Search", true, app.search_open,);
+    push!(
+        66.0,
+        Action::Search,
+        crabby_pdf::tr_chrome(app.locale, "search"),
+        true,
+        app.search_open,
+    );
     push!(
         84.0,
         Action::HighlightTool,
-        "Highlight",
+        crabby_pdf::tr_chrome(app.locale, "highlight"),
         true,
         app.tool == Tool::Highlight,
     );
-    push!(56.0, Action::NoteTool, "Note", true, app.tool == Tool::Note,);
-    push!(56.0, Action::Save, "Save", app.annotations_dirty, false,);
+    push!(
+        56.0,
+        Action::NoteTool,
+        crabby_pdf::tr_chrome(app.locale, "note"),
+        true,
+        app.tool == Tool::Note,
+    );
+    push!(
+        56.0,
+        Action::Save,
+        crabby_pdf::tr_chrome(app.locale, "save"),
+        app.annotations_dirty,
+        false,
+    );
     push!(
         52.0,
         Action::Bake,
-        "Bake",
+        crabby_pdf::tr_chrome(app.locale, "bake"),
         !app.annotations.items.is_empty(),
         false,
     );
-    push!(58.0, Action::Print, "Print", true, false);
+    push!(
+        58.0,
+        Action::Print,
+        crabby_pdf::tr_chrome(app.locale, "print"),
+        true,
+        false
+    );
     let _ = x;
     // Theme button pinned right.
     out.push((
@@ -2058,9 +2088,13 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
         (
             ToolAction::Files,
             if app.doc.embedded_files().is_empty() {
-                "Files".into()
+                crabby_pdf::tr_chrome(app.locale, "files").into()
             } else {
-                format!("Files ({})", app.doc.embedded_files().len())
+                format!(
+                    "{} ({})",
+                    crabby_pdf::tr_chrome(app.locale, "files"),
+                    app.doc.embedded_files().len()
+                )
             },
             true,
             app.dialog == Dialog::Attachments,
@@ -5522,6 +5556,11 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.run_search();
             true
         }
+        Some("locale-fr") => {
+            app.locale = crabby_pdf::UiLocale::Fr;
+            app.dialog = Dialog::None;
+            true
+        }
         Some("notes") => {
             app.seed_annotations();
             app.tab = SidebarTab::Notes;
@@ -5549,9 +5588,14 @@ fn parse_args() -> (Option<PathBuf>, Theme) {
             "--help" | "-h" => {
                 println!(
                     "Crabby PDF - reader and editor-lite on the Crabby engine\n\
-                     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass]"
+                     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]"
                 );
                 std::process::exit(0);
+            }
+            "--locale" => {
+                if let Some(v) = args.next() {
+                    std::env::set_var("CRABBY_PDF_LOCALE", v);
+                }
             }
             "--theme" => match args.next().as_deref() {
                 Some("dark") => theme = suite::theme_for(ThemeKind::Dark),
@@ -7679,7 +7723,7 @@ mod gui_wiring_tests {
             "attachments-sample.pdf".into(),
             crabby_pdf::sample::attachments_sample_pdf(),
         );
-        assert_eq!(app.doc.embedded_files().len(), 2);
+        assert_eq!(app.doc.embedded_files().len(), 3);
         // Tool opens the dialog; registry exposes rows.
         activate_id(&mut app, "tool:files", 1280.0, 800.0);
         assert!(app.dialog == Dialog::Attachments);

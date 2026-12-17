@@ -51,7 +51,7 @@ nothing here claims real-Windows/Mac proof.
   honest no-claim associations, generated listing/website
   JSON, README); chrome i18n depth en/es/fr/de wired painted +
   semantic; agent `store.catalog`/`store.install_plan`
-  plan-only (catalog 371), install confirmation-gated. Still
+  plan-only (catalog 379), install confirmation-gated. Still
   open (hard walls, TESTING_BACKLOG Store): production signing
   key + remote catalog, real install/screen-reader/native-
   speaker proof, catalog-content localization.

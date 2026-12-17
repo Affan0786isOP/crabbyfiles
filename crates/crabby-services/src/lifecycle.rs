@@ -70,6 +70,7 @@ pub struct UnitDependencies {
     pub wants: Vec<String>,
     pub after: Vec<String>,
     pub before: Vec<String>,
+    pub conflicts: Vec<String>,
 }
 
 pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
@@ -84,6 +85,7 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
             "Wants" => deps.wants = list,
             "After" => deps.after = list,
             "Before" => deps.before = list,
+            "Conflicts" => deps.conflicts = list,
             _ => {}
         }
     }

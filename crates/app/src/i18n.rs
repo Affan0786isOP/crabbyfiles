@@ -1042,6 +1042,66 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
+        "settings.display",
+        [
+            "Display",
+            "Pantalla",
+            "Affichage",
+            "Anzeige",
+            "Экран",
+            "ディスプレイ",
+            "الشاشة",
+        ],
+    ),
+    (
+        "settings.power",
+        [
+            "Power",
+            "Energía",
+            "Alimentation",
+            "Energie",
+            "Питание",
+            "電源",
+            "الطاقة",
+        ],
+    ),
+    (
+        "settings.privacy",
+        [
+            "Privacy",
+            "Privacidad",
+            "Confidentialité",
+            "Datenschutz",
+            "Конфиденциальность",
+            "プライバシー",
+            "الخصوصية",
+        ],
+    ),
+    (
+        "settings.accessibility",
+        [
+            "Accessibility",
+            "Accesibilidad",
+            "Accessibilité",
+            "Barrierefreiheit",
+            "Специальные возможности",
+            "アクセシビリティ",
+            "إمكانية الوصول",
+        ],
+    ),
+    (
+        "settings.recovery",
+        [
+            "Recovery",
+            "Recuperación",
+            "Récupération",
+            "Wiederherstellung",
+            "Восстановление",
+            "回復",
+            "الاسترداد",
+        ],
+    ),
+    (
         "settings.theme",
         [
             "Theme",
