@@ -17,7 +17,7 @@
 //! new paragraph / next slide, arrows move selection,
 //! Ctrl+O opens the in-window path prompt (read-only import),
 //! Ctrl+N new (asks before discarding unsaved edits), Ctrl+F
-//! Find in Writer, Ctrl+B/I/U bold/italic/underline,
+//! Find in Writer, Ctrl+H replace-all in Writer, F5 presenter view in Slides, Ctrl+B/I/U bold/italic/underline,
 //! Ctrl+Z undo, Ctrl+Y / Ctrl+Shift+Z redo, Ctrl+E exports,
 //! Sheets Ctrl+C/Ctrl+V copy/paste the selection (internal
 //! clipboard, relative refs shift) and Ctrl+D/Ctrl+R fill
@@ -150,8 +150,7 @@ Usage: crabby-office [--app writer|sheets|slides]
   --help          This text
 
 Keyboard: typing edits, Enter commits, arrows move selection,
-Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find
-(Writer), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
+Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find, Ctrl+H replace-all (Writer), F5 presenter view (Slides, Esc exits), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
 saves the Crabby format file, Ctrl+E exports .docx+.odt (Writer) /
 .xlsx+.ods (Sheets, all tabs) / .pptx+.odp+outline (Slides), Delete
 clears/deletes, Home/End jump, Tab cycles the three apps.
@@ -229,7 +228,7 @@ fn main() {
         app.add_sheet();
         app.switch_sheet(0);
         app.status =
-            "Demo workbook: two sheets on the bottom tabs; Save writes the active sheet, Export writes all sheets as .xlsx and .ods."
+            "Demo workbook: two sheets on the bottom tabs; Save writes all sheets (.crabworkbook), Export writes .xlsx and .ods."
                 .into();
     }
     if let Some(initial) = &args.open_prompt {
@@ -306,6 +305,18 @@ fn main() {
         app.sheet.selected = at(1, 10);
         app.status =
             "COUNTIFS/SUMIFS/AVERAGEIFS/MAXIFS/MINIFS: every criteria pair must match.".into();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("replace") {
+        app.mode = AppMode::Writer;
+        app.begin_replace();
+        app.type_text("Harbor");
+        app.enter();
+        app.type_text("Harbour");
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("present") {
+        app.mode = AppMode::Slides;
+        app.set_presenting(true, false);
+        app.present_step(true);
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
@@ -388,6 +399,10 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                         app.activate("act:find")
                     }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'h') => {
+                        app.activate("act:replace")
+                    }
+                    PKey::F(5) => app.activate("act:present"),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'b') => {
                         app.activate("act:bold")
                     }

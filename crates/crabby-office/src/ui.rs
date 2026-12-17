@@ -48,9 +48,9 @@ pub struct OfficeApp {
     pub sheet: Sheet,
     /// Other worksheets of the workbook, each with its original
     /// tab index. The bottom sheet tabs switch the active sheet
-    /// in place (edits are kept); Save writes the active sheet
-    /// only (stated honestly in the status line), while Export
-    /// writes the whole workbook as .xlsx and .ods.
+    /// in place (edits are kept); Save writes the whole workbook
+    /// as `.crabworkbook` (single-sheet workbooks keep the older
+    /// `.crabsheet`), and Export writes .xlsx and .ods.
     pub extra_sheets: Vec<(usize, Sheet)>,
     /// Tab index of the active sheet within the workbook.
     pub sheet_index: usize,
@@ -85,6 +85,15 @@ pub struct OfficeApp {
     /// cycles matches, Esc closes.
     pub find_prompt: Option<String>,
     find_cursor: usize,
+    /// Writer Replace prompt: (needle, replacement, editing the
+    /// replacement field). Enter advances needle -> replacement
+    /// -> replace-all; Esc closes without changing anything.
+    pub replace_prompt: Option<(String, String, bool)>,
+    /// Slides presenter view: slide fills the window content,
+    /// arrows/Enter/click advance, Esc exits. Notes stay hidden
+    /// from the audience surface (status line shows them to the
+    /// presenter only as a count, never drawn on the slide).
+    pub presenting: bool,
     /// Slides: typing goes to speaker notes while focused.
     pub notes_focus: bool,
     /// Sheets Sort direction toggles per click.
@@ -136,6 +145,8 @@ impl OfficeApp {
             pending_confirm: None,
             find_prompt: None,
             find_cursor: 0,
+            replace_prompt: None,
+            presenting: false,
             notes_focus: false,
             sort_ascending: false,
             sheet_anchor: None,
@@ -184,7 +195,7 @@ impl OfficeApp {
         } else {
             format!(
                 "{source_name}: {summary} {} sheet(s) on the bottom tabs; \
-                 Save writes the active sheet; Export writes all sheets as .xlsx and .ods.",
+                 Save writes all sheets (.crabworkbook); Export writes .xlsx and .ods.",
                 self.extra_sheets.len() + 1
             )
         };
@@ -208,7 +219,7 @@ impl OfficeApp {
             .unwrap_or_default();
         if matches!(
             ext.as_str(),
-            "crabdoc" | "crabsheet" | "crabdeck" | "md" | "markdown" | "txt" | "csv"
+            "crabdoc" | "crabsheet" | "crabworkbook" | "crabdeck" | "md" | "markdown" | "txt" | "csv"
         ) {
             return self.open_text_format(path, &name, &ext);
         }
@@ -252,6 +263,20 @@ impl OfficeApp {
                     self.sheet = sheet;
                     self.extra_sheets.clear();
                     self.sheet_index = 0;
+                    self.mode = AppMode::Sheets;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "crabworkbook" => match Sheet::workbook_from_own_format(&text) {
+                Ok((mut sheets, active)) => {
+                    let active = active.min(sheets.len().saturating_sub(1));
+                    self.sheet = sheets.remove(active);
+                    self.sheet_index = active;
+                    self.extra_sheets = sheets
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, sh)| (if i >= active { i + 1 } else { i }, sh))
+                        .collect();
                     self.mode = AppMode::Sheets;
                 }
                 Err(e) => return fail(self, e),
@@ -310,7 +335,7 @@ impl OfficeApp {
         self.sheet_edit = None;
         self.sheet_anchor = None;
         self.status = format!(
-            "Sheet {} of {}: {}. Save writes this sheet; Export writes all sheets as .xlsx and .ods.",
+            "Sheet {} of {}: {}. Save writes all sheets (.crabworkbook); Export writes .xlsx and .ods.",
             index + 1,
             self.extra_sheets.len() + 1,
             self.sheet.name
@@ -347,7 +372,7 @@ impl OfficeApp {
             Ok(()) => format!(
                 "Saved {name} in the working directory.{}",
                 if self.mode == AppMode::Sheets && !self.extra_sheets.is_empty() {
-                    " Active sheet only; other tabs are not in this file."
+                    " All sheets are in this workbook file."
                 } else {
                     ""
                 }
@@ -363,6 +388,18 @@ impl OfficeApp {
     /// workbook as `.ods`), Slides `.pptx` (`export_to_disk`
     /// also writes the same deck as `.odp` and the outline
     /// text next to it).
+    /// Every worksheet in tab order plus the active position.
+    pub fn ordered_sheets(&self) -> (Vec<Sheet>, usize) {
+        let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
+        ordered.push((self.sheet_index, self.sheet.clone()));
+        ordered.sort_by_key(|(i, _)| *i);
+        let active = ordered
+            .iter()
+            .position(|(i, _)| *i == self.sheet_index)
+            .unwrap_or(0);
+        (ordered.into_iter().map(|(_, sh)| sh).collect(), active)
+    }
+
     pub fn export_payload(&self) -> (String, Vec<u8>) {
         let (name, _) = self.save_payload();
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
@@ -442,7 +479,7 @@ impl OfficeApp {
     pub fn begin_open(&mut self) {
         self.open_error = None;
         self.open_prompt = Some(String::new());
-        self.status = "Type a path (.docx/.xlsx/.pptx/.odt/.ods/.odp import, or .crabdoc/.crabsheet/.crabdeck/.md/.txt/.csv), Enter to open, Esc to cancel.".into();
+        self.status = "Type a path (.docx/.xlsx/.pptx/.odt/.ods/.odp import, or .crabdoc/.crabsheet/.crabworkbook/.crabdeck/.md/.txt/.csv), Enter to open, Esc to cancel.".into();
     }
 
     /// Confirm the Open prompt (Enter while it is up).
@@ -462,6 +499,11 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = "Cancelled. Your edits are untouched.".into();
+        } else if self.presenting {
+            self.presenting = false;
+            self.status = "Presenter view closed.".into();
+        } else if self.replace_prompt.take().is_some() {
+            self.status = "Replace closed. Nothing changed.".into();
         } else if self.find_prompt.take().is_some() {
             self.status = "Find closed.".into();
         } else if self.notes_focus {
@@ -508,6 +550,98 @@ impl OfficeApp {
             idx + 1,
             hits.len()
         );
+    }
+
+    /// Ctrl+H / Replace button: two-field Replace prompt
+    /// (Writer). The model replace-all existed without a GUI;
+    /// this wires it with an honest count in the status line.
+    pub fn begin_replace(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Replace works in Writer; switch apps with the top-left tabs.".into();
+            return;
+        }
+        self.open_error = None;
+        self.find_prompt = None;
+        self.replace_prompt = Some((String::new(), String::new(), false));
+        self.status = "Replace: type the text to find, Enter, type the replacement, Enter replaces all. Esc cancels.".into();
+    }
+
+    /// Enter in the Replace prompt: advance to the replacement
+    /// field, then run replace-all (one undo step in the model).
+    pub fn confirm_replace(&mut self) {
+        let Some((needle, replacement, editing_replacement)) = self.replace_prompt.clone()
+        else {
+            return;
+        };
+        if !editing_replacement {
+            if needle.is_empty() {
+                self.status = "Replace: type the text to find first.".into();
+                return;
+            }
+            let hits = self.doc.find(&needle).len();
+            self.replace_prompt = Some((needle.clone(), replacement, true));
+            self.status = format!(
+                "Replace \"{needle}\" ({hits} match(es)): type the replacement, Enter replaces all, Esc cancels."
+            );
+            return;
+        }
+        self.replace_prompt = None;
+        let n = self.doc.replace_all(&needle, &replacement);
+        if n > 0 {
+            self.dirty = true;
+        }
+        self.status = format!("Replaced {n} occurrence(s) of \"{needle}\". Ctrl+Z undoes.");
+    }
+
+    /// Presenter view on/off (Slides). Entering keeps the
+    /// current slide; `from_start` jumps to slide 1 first.
+    pub fn set_presenting(&mut self, on: bool, from_start: bool) {
+        if self.mode != AppMode::Slides {
+            self.status = "Presenter view works in Slides.".into();
+            return;
+        }
+        if from_start {
+            self.deck.current = 0;
+        }
+        self.presenting = on;
+        self.notes_focus = false;
+        self.status = if on {
+            format!(
+                "Presenting slide {} of {}. Arrows, Enter or click advance; Esc exits.",
+                self.deck.current + 1,
+                self.deck.slides.len()
+            )
+        } else {
+            "Presenter view closed.".into()
+        };
+    }
+
+    /// Advance/retreat while presenting; returns whether the
+    /// slide changed. Advancing past the end exits cleanly.
+    pub fn present_step(&mut self, forward: bool) -> bool {
+        if !self.presenting {
+            return false;
+        }
+        if forward {
+            if self.deck.current + 1 >= self.deck.slides.len() {
+                self.presenting = false;
+                self.status = "End of deck. Presenter view closed.".into();
+                return true;
+            }
+            self.deck.current += 1;
+        } else {
+            if self.deck.current == 0 {
+                return false;
+            }
+            self.deck.current -= 1;
+        }
+        self.status = format!(
+            "Presenting slide {} of {} — {}",
+            self.deck.current + 1,
+            self.deck.slides.len(),
+            self.deck.slides[self.deck.current].title()
+        );
+        true
     }
 
     /// Guard a destructive action ("new"/"open") behind the
@@ -883,6 +1017,13 @@ impl OfficeApp {
                 | "find"
                 | "find-confirm"
                 | "find-close"
+                | "replace"
+                | "replace-confirm"
+                | "replace-close"
+                | "present"
+                | "present-next"
+                | "present-prev"
+                | "present-exit"
                 | "from-start"
                 | "recalc"
                 | "sheet-next"
@@ -982,6 +1123,17 @@ impl OfficeApp {
             (_, "find") => self.begin_find(),
             (_, "find-confirm") => self.confirm_find(),
             (_, "find-close") => self.escape(),
+            (_, "replace") => self.begin_replace(),
+            (_, "replace-confirm") => self.confirm_replace(),
+            (_, "replace-close") => self.escape(),
+            (AppMode::Slides, "present") => self.set_presenting(true, false),
+            (_, "present-next") => {
+                self.present_step(true);
+            }
+            (_, "present-prev") => {
+                self.present_step(false);
+            }
+            (_, "present-exit") => self.set_presenting(false, false),
             (AppMode::Sheets, "sum") => {
                 // AutoSum the contiguous numeric run directly above
                 // the selection (or to its left), never including
@@ -1235,10 +1387,7 @@ impl OfficeApp {
                     _ => self.status = "Slide is already at that end of the deck.".into(),
                 }
             }
-            (AppMode::Slides, "from-start") => {
-                self.deck.current = 0;
-                self.status = "Back to slide 1. Arrow keys move through the deck.".into();
-            }
+            (AppMode::Slides, "from-start") => self.set_presenting(true, true),
             (_, "open") => {
                 if !self.guarded("open") {
                     self.begin_open();
@@ -1311,6 +1460,17 @@ impl OfficeApp {
             self.find_cursor = 0;
             return;
         }
+        if let Some((needle, replacement, editing)) = &mut self.replace_prompt {
+            if *editing {
+                replacement.push_str(s);
+            } else {
+                needle.push_str(s);
+            }
+            return;
+        }
+        if self.presenting {
+            return;
+        }
         if self.mode == AppMode::Slides && self.notes_focus {
             let cur = self.deck.current;
             let notes = self
@@ -1364,6 +1524,14 @@ impl OfficeApp {
         if let Some(buf) = &mut self.find_prompt {
             buf.pop();
             self.find_cursor = 0;
+            return;
+        }
+        if let Some((needle, replacement, editing)) = &mut self.replace_prompt {
+            if *editing {
+                replacement.pop();
+            } else {
+                needle.pop();
+            }
             return;
         }
         if self.mode == AppMode::Slides && self.notes_focus {
@@ -1425,6 +1593,14 @@ impl OfficeApp {
             self.confirm_find();
             return;
         }
+        if self.replace_prompt.is_some() {
+            self.confirm_replace();
+            return;
+        }
+        if self.presenting {
+            self.present_step(true);
+            return;
+        }
         if self.mode == AppMode::Slides && self.notes_focus {
             let cur = self.deck.current;
             let notes = self
@@ -1467,6 +1643,10 @@ impl OfficeApp {
     }
 
     pub fn move_selection(&mut self, dx: i32, dy: i32) {
+        if self.presenting {
+            self.present_step(dx + dy > 0);
+            return;
+        }
         match self.mode {
             AppMode::Sheets => {
                 self.sheet_edit = None;
@@ -1571,10 +1751,18 @@ impl OfficeApp {
                 ),
                 self.doc.to_own_format(),
             ),
-            AppMode::Sheets => (
-                format!("{}.crabsheet", stem.as_deref().unwrap_or("harbor-budget")),
-                self.sheet.to_own_format(),
-            ),
+            AppMode::Sheets => {
+                let stem = stem.as_deref().unwrap_or("harbor-budget");
+                if self.extra_sheets.is_empty() {
+                    (format!("{stem}.crabsheet"), self.sheet.to_own_format())
+                } else {
+                    let (sheets, active) = self.ordered_sheets();
+                    (
+                        format!("{stem}.crabworkbook"),
+                        Sheet::workbook_to_own_format(&sheets, active),
+                    )
+                }
+            }
             AppMode::Slides => (
                 format!(
                     "{}.crabdeck",
@@ -1669,7 +1857,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Proofing",
-                buttons: vec![b("act:find", "Find", "find")],
+                buttons: vec![b("act:find", "Find", "find"), b("act:replace", "Replace", "find")],
             },
         ],
         (AppMode::Writer, _) => vec![
@@ -1689,7 +1877,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Review",
-                buttons: vec![b("act:find", "Find", "find"), b("act:undo", "Undo", "undo")],
+                buttons: vec![b("act:find", "Find", "find"), b("act:replace", "Replace", "find"), b("act:undo", "Undo", "undo")],
             },
         ],
         (AppMode::Sheets, 1) => vec![
@@ -1792,6 +1980,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Show",
                 buttons: vec![
                     b("act:from-start", "From start", "play"),
+                    b("act:present", "Present", "play"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -4181,6 +4370,49 @@ fn draw_slides(
 /// file dialog yet, so File > Open (Ctrl+O) asks for a path here;
 /// a failed import shows the honest error over the untouched
 /// document instead of exiting or faking an empty document.
+/// Presenter view: the current slide fills the content area at
+/// 16:9 with a slim control bar (previous / counter / next /
+/// exit). Speaker notes are never drawn here.
+fn draw_presenter(app: &mut OfficeApp, text: &Text, p: &mut Painter, area: Rect, pal: &Pal) {
+    let bar_h = 44.0;
+    let avail_h = (area.height() - bar_h - 12.0).max(80.0);
+    let slide_w = (avail_h * 16.0 / 9.0).min(area.width());
+    let slide_h = slide_w * 9.0 / 16.0;
+    let canvas = Rect::new(
+        area.x() + (area.width() - slide_w) / 2.0,
+        area.y() + (avail_h - slide_h) / 2.0,
+        slide_w,
+        slide_h,
+    );
+    p.shadow(canvas, 12.0, Point::new(0.0, 5.0), 16.0, Color::BLACK.with_alpha(52));
+    if let Some(slide) = app.deck.slide().cloned() {
+        draw_slide_canvas(text, p, &slide, canvas, pal, false);
+    }
+    app.hits.push(canvas, "act:present-next");
+    let bar = Rect::new(area.x(), area.bottom() - bar_h, area.width(), bar_h);
+    p.rounded_rect(bar, 10.0, pal.card);
+    p.border(bar, 10.0, 1.0, pal.border);
+    let label = format!(
+        "Slide {} of {}",
+        app.deck.current + 1,
+        app.deck.slides.len()
+    );
+    text.draw_center(p, &label, bar.center().x, bar.center().y + 4.5, 13.0, pal.ink, true);
+    for (id, text_label, bx) in [
+        ("act:present-prev", "Previous", bar.x() + 12.0),
+        ("act:present-next", "Next", bar.center().x + 90.0),
+        ("act:present-exit", "Exit (Esc)", bar.right() - 122.0),
+    ] {
+        let r = Rect::new(bx, bar.y() + 6.0, 110.0, 32.0);
+        if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, pal.hover);
+        }
+        p.border(r, 8.0, 1.0, pal.border);
+        text.draw_center(p, text_label, r.center().x, r.center().y + 4.5, 12.5, pal.ink, false);
+        app.hits.push(r, id);
+    }
+}
+
 fn draw_open_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -4193,6 +4425,7 @@ fn draw_open_overlay(
     if app.open_prompt.is_none()
         && app.open_error.is_none()
         && app.find_prompt.is_none()
+        && app.replace_prompt.is_none()
         && app.pending_confirm.is_none()
     {
         return;
@@ -4245,6 +4478,50 @@ fn draw_open_overlay(
                 ("act:confirm-cancel", "Cancel"),
                 ("act:confirm-discard", "Discard"),
                 ("act:confirm-save", "Save first"),
+            ],
+        );
+    } else if let Some((needle, replacement, editing)) = app.replace_prompt.clone() {
+        chrome::heading(text, p, "Replace in document", x, card.y() + 34.0, pal);
+        let msg = if editing {
+            format!(
+                "Replace every \"{needle}\" with the text below. Enter replaces all (one undo step); Esc cancels."
+            )
+        } else {
+            "Type the text to find (case-insensitive), then Enter to type its replacement. Esc cancels."
+                .to_string()
+        };
+        for (i, line) in text.wrap(&msg, 12.5, inner_w, 3).iter().enumerate() {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let shown = if editing { &replacement } else { &needle };
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        let placeholder = if editing { "Replacement text" } else { "Text to find" };
+        text.draw(
+            p,
+            &text.fit(
+                if shown.is_empty() { placeholder } else { shown },
+                13.0,
+                inner_w - 36.0,
+            ),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if shown.is_empty() { pal.faint } else { pal.ink },
+        );
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:replace-close", "Cancel"),
+                (
+                    "act:replace-confirm",
+                    if editing { "Replace all" } else { "Next" },
+                ),
             ],
         );
     } else if let Some(buf) = app.find_prompt.clone() {
@@ -4461,10 +4738,14 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         w - 32.0,
         h - chrome::status_h() - content_top - 12.0,
     );
-    match app.mode {
-        AppMode::Writer => draw_writer(app, text, &mut p, area, &pal, glass),
-        AppMode::Sheets => draw_sheets(app, text, &mut p, area, &pal, glass),
-        AppMode::Slides => draw_slides(app, text, &mut p, area, &pal, glass),
+    if app.presenting && app.mode == AppMode::Slides {
+        draw_presenter(app, text, &mut p, area, &pal);
+    } else {
+        match app.mode {
+            AppMode::Writer => draw_writer(app, text, &mut p, area, &pal, glass),
+            AppMode::Sheets => draw_sheets(app, text, &mut p, area, &pal, glass),
+            AppMode::Slides => draw_slides(app, text, &mut p, area, &pal, glass),
+        }
     }
     let right = format!(
         "{}{}",
@@ -4553,6 +4834,55 @@ mod tests {
         app.type_text(" extra");
         assert_eq!(app.doc.word_count(), words + 1);
     }
+    #[test]
+    fn replace_prompt_replaces_all_and_presenter_steps() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        let before = app.doc.find("Harbor").len();
+        assert!(before > 0);
+        app.begin_replace();
+        app.type_text("Harbor");
+        app.enter();
+        assert!(matches!(app.replace_prompt, Some((_, _, true))));
+        app.type_text("Harbour");
+        app.enter();
+        assert!(app.replace_prompt.is_none());
+        assert_eq!(app.doc.find("Harbour").len(), before);
+        assert!(app.dirty);
+
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        let total = app.deck.slides.len();
+        app.set_presenting(true, true);
+        assert!(app.presenting && app.deck.current == 0);
+        assert!(app.present_step(true));
+        assert_eq!(app.deck.current, 1);
+        app.escape();
+        assert!(!app.presenting);
+        app.set_presenting(true, false);
+        for _ in 0..total {
+            app.present_step(true);
+        }
+        assert!(!app.presenting, "advancing past the end exits");
+    }
+
+    #[test]
+    fn multi_sheet_save_payload_is_workbook() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        let (name, _) = app.save_payload();
+        assert!(name.ends_with(".crabsheet"), "{name}");
+        app.add_sheet();
+        app.sheet
+            .set(CellAddr::parse("A1").unwrap(), "second tab");
+        let (name, payload) = app.save_payload();
+        assert!(name.ends_with(".crabworkbook"), "{name}");
+        let (sheets, active) = Sheet::workbook_from_own_format(&payload).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(active, 1);
+        assert_eq!(
+            sheets[1].display(CellAddr::parse("A1").unwrap()),
+            "second tab"
+        );
+    }
+
     fn zip_bytes(parts: &[(&str, &str)]) -> Vec<u8> {
         let mut writer = crabby_core::archive::ZipWriter::new();
         for (name, body) in parts {
