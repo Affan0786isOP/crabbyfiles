@@ -15,8 +15,9 @@
 //! (inline + external scripts, DOM hooks, timers/promises drained
 //! after load, `document.cookie` on the real jar); external
 //! stylesheets and images load as subresources (images decoded
-//! by the render crate's own decoders) and gzip/deflate bodies
-//! decode via the own inflate in [`gzip`]. [`netstate`] is the
+//! by the render crate's own decoders) and gzip (including multi-member
+//! streams)/deflate bodies decode via the own inflate in
+//! [`gzip`]. [`netstate`] is the
 //! real cookie jar (Domain/Path/Secure/HttpOnly/SameSite,
 //! third-party blocking) plus HTTP cache (freshness, ETag /
 //! Last-Modified revalidation, LRU caps, opt-in disk storage with
