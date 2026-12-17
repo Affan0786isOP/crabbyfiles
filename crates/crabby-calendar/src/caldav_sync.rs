@@ -219,11 +219,19 @@ fn decode_chunked(body: &str) -> Result<String, String> {
 /// FNV-1a content hash of an event's canonical ICS form
 /// (fixed DTSTAMP), for local-edit detection between rounds.
 pub fn event_content_hash(calendar: &Calendar, event: &crate::model::Event) -> String {
-    let ics = write_ics(
-        calendar,
-        std::slice::from_ref(event),
-        DateTime::from_epoch_seconds_utc(0),
-    );
+    events_content_hash(calendar, std::slice::from_ref(event))
+}
+
+/// Content hash of a whole series resource (master + every
+/// RECURRENCE-ID override sharing the UID), components sorted by
+/// internal id so store order cannot change the hash. A CalDAV
+/// resource holds all components of one UID, so sync state,
+/// hashing, upload and download are all keyed by UID, not by
+/// component id.
+pub fn events_content_hash(calendar: &Calendar, events: &[crate::model::Event]) -> String {
+    let mut sorted: Vec<crate::model::Event> = events.to_vec();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let ics = write_ics(calendar, &sorted, DateTime::from_epoch_seconds_utc(0));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in ics.bytes() {
         hash ^= b as u64;
@@ -725,25 +733,28 @@ fn sync_round(
         .filter(|e| e.calendar_id == local_calendar.id)
         .cloned()
         .collect();
-    let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+    // Group components by series UID: one CalDAV resource per UID.
+    let mut groups: BTreeMap<String, Vec<crate::model::Event>> = BTreeMap::new();
     for event in &local_events {
-        let hash = event_content_hash(&local_calendar, event);
-        hashes.insert(event.id.clone(), hash.clone());
-        match session.local.get_mut(&event.id) {
+        groups
+            .entry(event.uid().to_string())
+            .or_default()
+            .push(event.clone());
+    }
+    let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+    for (uid, components) in &groups {
+        let hash = events_content_hash(&local_calendar, components);
+        hashes.insert(uid.clone(), hash.clone());
+        match session.local.get_mut(uid) {
             Some(state) => {
-                if session
-                    .hashes
-                    .get(&event.id)
-                    .map(|h| h != &hash)
-                    .unwrap_or(false)
-                {
+                if session.hashes.get(uid).map(|h| h != &hash).unwrap_or(false) {
                     state.dirty = true;
                 }
                 state.deleted = false;
             }
             None => {
                 session.upsert_local(LocalState {
-                    uid: event.id.clone(),
+                    uid: uid.clone(),
                     href: None,
                     etag: None,
                     dirty: true,
@@ -752,7 +763,7 @@ fn sync_round(
             }
         }
     }
-    let local_ids: Vec<String> = local_events.iter().map(|e| e.id.clone()).collect();
+    let local_ids: Vec<String> = groups.keys().cloned().collect();
     for state in session.local.values_mut() {
         if !local_ids.contains(&state.uid) && state.etag.is_some() {
             state.deleted = true;
@@ -876,11 +887,28 @@ fn sync_round(
                     // member (VTODO/VJOURNAL, which sync-collection
                     // cannot filter out): handled, not a failure.
                     applied_hrefs.push(href.clone());
+                    // One resource = one series: replace every
+                    // local component of each downloaded UID so
+                    // stale overrides cannot survive a download.
+                    let mut by_uid: BTreeMap<String, Vec<crate::model::Event>> = BTreeMap::new();
                     for mut event in import.events {
                         event.calendar_id = local_calendar.id.clone();
-                        let uid = event.id.clone();
-                        hashes.insert(uid.clone(), event_content_hash(&local_calendar, &event));
-                        store.add_event(event);
+                        by_uid
+                            .entry(event.uid().to_string())
+                            .or_default()
+                            .push(event);
+                    }
+                    for (uid, components) in by_uid {
+                        hashes.insert(
+                            uid.clone(),
+                            events_content_hash(&local_calendar, &components),
+                        );
+                        store
+                            .events
+                            .retain(|e| !(e.uid() == uid && e.calendar_id == local_calendar.id));
+                        for event in components {
+                            store.add_event(event);
+                        }
                         session.apply(
                             SyncOutcome::Downloaded {
                                 uid,
@@ -920,10 +948,16 @@ fn sync_round(
     for action in &actions {
         match action {
             SyncAction::UploadNew(uid) | SyncAction::UploadUpdate(uid, _, _) => {
-                let Some(event) = store.event(uid).cloned() else {
+                let components: Vec<crate::model::Event> = store
+                    .events
+                    .iter()
+                    .filter(|e| e.uid() == uid && e.calendar_id == local_calendar.id)
+                    .cloned()
+                    .collect();
+                if components.is_empty() {
                     continue;
-                };
-                let ics = write_ics(&local_calendar, std::slice::from_ref(&event), stamp);
+                }
+                let ics = write_ics(&local_calendar, &components, stamp);
                 let (href, etag) = match action {
                     SyncAction::UploadUpdate(_, href, etag) => (href.clone(), Some(etag.clone())),
                     _ => (
@@ -1017,7 +1051,7 @@ fn sync_round(
                 }
             }
             SyncAction::DeleteLocal(uid) => {
-                store.remove_event(uid);
+                store.remove_series(uid);
                 session.apply(SyncOutcome::DeletedLocal { uid: uid.clone() }, 0, 0);
                 hashes.remove(uid);
                 report.deleted_local += 1;
