@@ -35,10 +35,11 @@
 //!   incl. SBR/PS and GA flags) but not synthesized yet —
 //!   Huffman/IMDCT/filterbank are the named missing stage,
 //!   so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
-//!   ([`alac`] + [`mp4::index_alac_frames`]) likewise parses
-//!   the full magic cookie and indexes frames from the
-//!   sample tables (exact coded samples/seek cues) with
-//!   synthesis named as missing.
+//!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
+//!   full magic cookie, indexes frames from the sample
+//!   tables (exact coded samples/seek cues) and
+//!   synthesizes PCM (Rice/Golomb, LPC, matrixing),
+//!   verified lossless against ffmpeg fixtures.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
