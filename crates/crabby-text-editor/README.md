@@ -13,12 +13,18 @@ cargo run -p crabby-text-editor -- [FILE...]
 ```
 
 - **Outline sidebar** (toolbar `Outline`, Ctrl+Shift+O): lexical
-  symbol list — functions/types/impls (Rust), def/class (Python),
-  function/class/interface/arrow consts (JS/TS), Go funcs/types,
-  C/C++ types, shell functions, Markdown headings, TOML/YAML/JSON
-  sections, CSS selectors. Kind badge + line number per row,
-  current symbol highlighted, click to jump, wheel scrolls.
-  Line-shape based, not a parser — labelled as such in the UI.
+  symbol list — functions/types/impls/consts (Rust), def/class/
+  constants/lambdas (Python), function/class/interface/type/
+  arrow consts (JS/TS), Go funcs/types/consts, C/C++ types and
+  function definitions, shell functions, Markdown headings
+  (ATX + setext; fenced code and front matter skipped), TOML/
+  YAML/JSON sections, CSS selectors and at-rule blocks, HTML
+  title/headings. Kind badge + line number per row, current
+  symbol highlighted, click to jump, wheel scrolls. Line-shape
+  based, not a parser — labelled as such in the UI. Bounded for
+  hostile files: at most 8192 items, names sanitised (controls/
+  bidi/zero-width stripped) and capped at 256 chars, each line
+  scanned only up to 8 KiB.
 - **Minimap strip**: whole-file density bars (code/comment/heading
   colours), viewport box and caret marker; click or drag to scroll.
   Model: `src/outline.rs` (`Document::outline`, `minimap_rows`).
