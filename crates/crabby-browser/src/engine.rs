@@ -6043,7 +6043,7 @@ fn apply_declarations(
                 } else {
                     t.parse::<f32>().ok()
                 };
-                if let Some(own) = parsed {
+                if let Some(own) = parsed.filter(|n| n.is_finite()) {
                     // Snapshot holds the inherited accumulation;
                     // later declarations override, not multiply.
                     style.opacity = snapshot.opacity * own.clamp(0.0, 1.0);

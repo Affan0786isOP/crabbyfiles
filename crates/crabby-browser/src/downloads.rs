@@ -146,7 +146,11 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // Byte-based: slicing the &str here panics when the
+            // two bytes after '%' split a multi-byte char.
+            let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                let v = hi * 16 + lo;
                 out.push(v);
                 i += 3;
                 continue;
@@ -341,24 +345,57 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
 /// final path. On failure the `.part` file is removed.
 pub fn save_download(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let final_path = unique_path(dir, &sanitize_filename(filename));
-    let part_path = final_path.with_extension(match final_path.extension() {
-        Some(ext) => format!("{}.part", ext.to_string_lossy()),
-        None => "part".to_string(),
-    });
-    let write = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&part_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&part_path, &final_path)
-    })();
-    if let Err(e) = write {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(e);
+    let clean = sanitize_filename(filename);
+    // No-clobber: the .part file is created with create_new
+    // (a planted symlink at the .part path is never followed)
+    // and published with hard_link, which fails instead of
+    // overwriting if the final name appeared meanwhile.
+    for attempt in 0..100 {
+        let final_path = unique_path(dir, &clean);
+        let part_path = final_path.with_extension(match final_path.extension() {
+            Some(ext) => format!("{}.part{}", ext.to_string_lossy(), attempt),
+            None => format!("part{attempt}"),
+        });
+        let write = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match std::fs::hard_link(&part_path, &final_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+                // Filesystem without hard links: rename, but
+                // only onto a name that still does not exist
+                // (symlink_metadata sees dangling links too).
+                Err(_) if std::fs::symlink_metadata(&final_path).is_err() => {
+                    std::fs::rename(&part_path, &final_path)
+                }
+                Err(e) => Err(e),
+            }
+        })();
+        match write {
+            Ok(()) => return Ok(final_path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&part_path);
+                continue;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(e);
+            }
+        }
     }
-    Ok(final_path)
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not find a free download filename",
+    ))
 }
 
 #[cfg(test)]
@@ -450,6 +487,22 @@ mod tests {
             decide("https://x.example/p", "text/html", &h, None),
             NavigationDisposition::Render
         );
+    }
+
+    #[test]
+    fn hostile_filename_star_does_not_panic() {
+        // '%' followed by a multi-byte char used to slice the
+        // header string mid-char and panic.
+        let h = headers(&[(
+            "content-disposition",
+            "attachment; filename*=UTF-8''%a\u{e9}vil.pdf",
+        )]);
+        match decide("https://x.example/", "application/pdf", &h, None) {
+            NavigationDisposition::Download { filename, .. } => {
+                assert!(filename.ends_with(".pdf"), "{filename}");
+            }
+            other => panic!("expected download, got {other:?}"),
+        }
     }
 
     #[test]

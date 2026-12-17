@@ -452,15 +452,69 @@ pub fn sanitize_filename(name: &str) -> String {
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c if c.is_control() => '_',
+            // Bidi/format controls can spoof the displayed name
+            // (e.g. U+202E reversing the extension).
+            '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => '_',
             c => c,
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
     if trimmed.is_empty() {
-        "download".to_string()
+        return "download".to_string();
+    }
+    // Windows reserved device stems cannot be created there.
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let mut name = if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    };
+    // Cap well under the 255-byte filesystem limit, keeping a
+    // short extension, on a char boundary.
+    const MAX_NAME_BYTES: usize = 200;
+    if name.len() > MAX_NAME_BYTES {
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e)
+            .filter(|e| !e.is_empty() && e.len() <= 10)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let mut cut = MAX_NAME_BYTES - ext.len();
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name.truncate(cut);
+        name.push_str(&ext);
     }
+    name
 }
 
 fn percent_decode(s: &str) -> String {
@@ -468,8 +522,14 @@ fn percent_decode(s: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Byte-based: slicing the &str here panics when the
+        // two bytes after '%' split a multi-byte char.
         let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+            let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                _ => None,
+            }
         } else {
             None
         };

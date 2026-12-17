@@ -9617,9 +9617,12 @@ impl<'d> Interp<'d> {
         set(
             "alert",
             Value::native("alert", |interp, _t, args| {
-                interp
-                    .alerts
-                    .push(args.first().map(|v| v.to_js_string()).unwrap_or_default());
+                // Bounded queue: a hostile page cannot grow
+                // memory with megabyte dialogs in a loop.
+                if interp.alerts.len() < 100 {
+                    let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    interp.alerts.push(text.chars().take(4096).collect());
+                }
                 Ok(Value::Undefined)
             }),
         );

@@ -24,6 +24,11 @@ use std::sync::Mutex;
 /// Per-origin quota in bytes (keys + values), matching the
 /// ~5 MiB mainstream-browser convention.
 pub const MAX_STORAGE_BYTES_PER_ORIGIN: usize = 5 * 1024 * 1024;
+/// Total cap across origins, so many subdomains cannot fill
+/// the disk 5 MiB at a time.
+pub const MAX_STORAGE_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+/// Bound on the persisted file read at open.
+const MAX_STORAGE_FILE_BYTES: u64 = 96 * 1024 * 1024;
 pub const STORAGE_FILE: &str = "web-storage.txt";
 
 #[derive(Default)]
@@ -67,17 +72,42 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
         origins: BTreeMap::new(),
         dir: Some(dir.to_path_buf()),
     };
-    match std::fs::read_to_string(dir.join(STORAGE_FILE)) {
+    let read = (|| -> std::io::Result<String> {
+        use std::io::Read;
+        let file = std::fs::File::open(dir.join(STORAGE_FILE))?;
+        let mut buf = Vec::new();
+        file.take(MAX_STORAGE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_STORAGE_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "web-storage.txt exceeds the storage size bound",
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    })();
+    match read {
         Ok(text) => {
+            // Enforce the same quotas on load as on set: a
+            // corrupt or hostile file cannot exceed them.
+            let mut total = 0usize;
             for line in text.lines() {
                 let fields: Vec<&str> = line.split('\t').collect();
                 if fields.len() == 3 {
                     let origin = unescape(fields[0]);
                     let key = unescape(fields[1]);
                     let value = unescape(fields[2]);
-                    if !origin.is_empty() && !key.is_empty() {
-                        loaded.origins.entry(origin).or_default().insert(key, value);
+                    if origin.is_empty() {
+                        continue;
                     }
+                    let entry_bytes = key.len() + value.len();
+                    if loaded.origin_bytes(&origin) + entry_bytes > MAX_STORAGE_BYTES_PER_ORIGIN
+                        || total + entry_bytes > MAX_STORAGE_BYTES_TOTAL
+                    {
+                        continue;
+                    }
+                    total += entry_bytes;
+                    loaded.origins.entry(origin).or_default().insert(key, value);
                 }
             }
         }
@@ -132,7 +162,17 @@ impl Store {
         let target = dir.join(STORAGE_FILE);
         let write = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
-            let mut file = std::fs::File::create(&tmp)?;
+            // Storage can hold site tokens: owner-only on Unix,
+            // and never write through a planted tmp symlink.
+            let _ = std::fs::remove_file(&tmp);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -173,6 +213,15 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
         return Err(format!(
             "localStorage quota exceeded for {origin} (5 MiB per origin)"
         ));
+    }
+    let total: usize = store
+        .origins
+        .values()
+        .flat_map(|entries| entries.iter())
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
+    if total - replaced + key.len() + value.len() > MAX_STORAGE_BYTES_TOTAL {
+        return Err("localStorage total quota exceeded (64 MiB)".to_string());
     }
     store
         .origins
