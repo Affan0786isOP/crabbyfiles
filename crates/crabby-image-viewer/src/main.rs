@@ -56,6 +56,7 @@ use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Fil
 use crabby_image_viewer::i18n::{strings, Locale};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 use crabby_image_viewer::recents::{default_recents_path, Recents};
+use crabby_image_viewer::safeio;
 use crabby_image_viewer::slideshow::{
     default_settings_path, ShuffleBag, SlideshowSettings, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS,
 };
@@ -63,8 +64,8 @@ use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
     apply_color_profile, apply_orientation, blit_fit, blit_transformed, color_info, decode_still,
     decode_still_page, decode_tiff_page, fit_scale, format_name, human_bytes, parse_exif_fields,
-    parse_orientation, scan_gallery, synthetic_photo, tiff_info, tiff_page_info, Rotation,
-    ViewTransform,
+    parse_orientation, scan_gallery, scan_gallery_capped, synthetic_photo, tiff_info,
+    tiff_page_info, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -432,11 +433,21 @@ impl App {
             .and_then(|p| p.parent().map(|d| d.join(".crabby-library")));
         self.rebuild_library();
         if let Some(path) = self.library_path.clone() {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                let applied = self.library.apply_sidecar(&text);
-                if applied > 0 {
-                    self.status = format!("Library curation loaded ({applied} photos)");
+            match safeio::read_text_bounded(
+                &path,
+                safeio::MAX_LIBRARY_SIDECAR_BYTES,
+                "library sidecar",
+            ) {
+                Ok(text) => {
+                    let applied = self.library.apply_sidecar(&text);
+                    if applied > 0 {
+                        self.status = format!("Library curation loaded ({applied} photos)");
+                    }
                 }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    self.status = format!("Library sidecar ignored: {e}");
+                }
+                Err(_) => {}
             }
         }
         if let Some(path) = self.items.get(self.index).and_then(|i| i.path.clone()) {
@@ -552,7 +563,11 @@ impl App {
         // later TIFF page would silently edit the wrong image.
         let sidecar = format!("{}.crabbyedit", path.display());
         if self.tiff_page == 0 {
-            if let Ok(text) = std::fs::read_to_string(&sidecar) {
+            if let Ok(text) = safeio::read_text_bounded(
+                std::path::Path::new(&sidecar),
+                safeio::MAX_EDIT_SIDECAR_BYTES,
+                "edit sidecar",
+            ) {
                 if let Some(stack) = EditStack::from_sidecar(&text) {
                     // The filter rides in the same sidecar as an
                     // extra line EditStack ignores (forward
@@ -576,7 +591,7 @@ impl App {
                 }
             }
         }
-        let data = match std::fs::read(path) {
+        let data = match safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file") {
             Ok(d) => d,
             Err(e) => {
                 self.error = Some(format!("Could not read {}: {e}", item.name));
@@ -754,7 +769,12 @@ impl App {
                 if let Some(seed) = item.demo {
                     Some(synthetic_photo(seed, 384, 256))
                 } else {
-                    let data = std::fs::read(item.path.as_ref()?).ok()?;
+                    let data = safeio::read_bounded(
+                        item.path.as_ref()?,
+                        safeio::MAX_IMAGE_BYTES,
+                        "image file",
+                    )
+                    .ok()?;
                     decode_still(&data).ok().map(|img| {
                         let img = match parse_orientation(&data) {
                             Some(o) if o != 1 => apply_orientation(img, o),
@@ -1074,7 +1094,7 @@ impl App {
     fn persist_library(&mut self) {
         match &self.library_path {
             Some(path) => {
-                if let Err(e) = std::fs::write(path, self.library.to_sidecar()) {
+                if let Err(e) = safeio::write_sidecar_atomic(path, &self.library.to_sidecar()) {
                     self.status = format!("Library sidecar not saved: {e}");
                 }
             }
@@ -1346,7 +1366,7 @@ impl App {
         if self.sidecar_written.as_deref() == Some(text.as_str()) {
             return false;
         }
-        if std::fs::write(&sidecar, &text).is_ok() {
+        if safeio::write_sidecar_atomic(std::path::Path::new(&sidecar), &text).is_ok() {
             self.sidecar_written = Some(text);
             true
         } else {
@@ -1397,7 +1417,7 @@ impl App {
                 if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
                     let sidecar = format!("{}.crabbyedit", path.display());
                     let text = self.edit_sidecar_text();
-                    if std::fs::write(&sidecar, &text).is_ok() {
+                    if safeio::write_sidecar_atomic(std::path::Path::new(&sidecar), &text).is_ok() {
                         self.sidecar_written = Some(text);
                     }
                 }
@@ -5244,7 +5264,7 @@ fn main() {
     let args = parse_args();
 
     if let Some(path) = &args.info {
-        match std::fs::read(path) {
+        match safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file") {
             Ok(data) => {
                 println!(
                     "{} ({}, {})",
@@ -5307,9 +5327,12 @@ fn main() {
         return;
     }
     if let Some(path) = &args.list {
-        let (paths, _) = scan_gallery(path);
+        let (paths, _, truncated) = scan_gallery_capped(path);
         for p in paths {
             println!("{}", p.display());
+        }
+        if truncated {
+            eprintln!("crabby-image-viewer: gallery truncated at cap");
         }
         return;
     }
@@ -5321,7 +5344,7 @@ fn main() {
     if args.demo {
         app.open_demo();
     } else if let Some(first) = args.paths.first() {
-        let (paths, index) = scan_gallery(first);
+        let (paths, index, gallery_truncated) = scan_gallery_capped(first);
         if paths.is_empty() {
             app.error = Some(format!("No images found at {}", first.display()));
             app.items = vec![Item {
@@ -5331,6 +5354,9 @@ fn main() {
             }];
         } else {
             app.open_paths(paths, index);
+            if gallery_truncated {
+                app.status = format!("{} (gallery truncated at cap)", app.status);
+            }
         }
         // Extra explicit paths join the gallery too.
         let mut joined = false;
@@ -5658,10 +5684,14 @@ fn main() {
             }
             Some(Event::DropFiles { paths, .. }) => {
                 if let Some(first) = paths.first() {
-                    let (gallery, index) = scan_gallery(first);
+                    let (gallery, index, truncated) = scan_gallery_capped(first);
                     if !gallery.is_empty() {
                         app.open_paths(gallery, index);
-                        app.status = format!("{} images", app.items.len());
+                        app.status = if truncated {
+                            format!("{} images (gallery truncated at cap)", app.items.len())
+                        } else {
+                            format!("{} images", app.items.len())
+                        };
                     }
                 }
                 dirty = true;

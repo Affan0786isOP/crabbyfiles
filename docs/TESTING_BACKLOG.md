@@ -377,6 +377,12 @@ app, the testing still owed before the app can be called done.
 
 ### Image Viewer (Tejaswi)
 
+- [ ] Hardening bundle (2026-12-17): planted-symlink sidecar
+      refusal, bounded image/sidecar reads, render 100M-pixel
+      caps, gallery truncation status — unit-tested; real
+      hostile-folder corpus + screen-reader pass still owed.
+      Status text changed (truncation/ignored-sidecar notes);
+      no new screenshots taken for text-only states.
 - [ ] Standard end gate for the completed app
 - [x] Format corpus (synthetic): TIFF multi-page/Deflate,
       animated WebP/GIF loops, QOI/TGA, ICC matrix/TRC
@@ -398,6 +404,11 @@ app, the testing still owed before the app can be called done.
       disk statistics — compile-checked only, never run on a Mac
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
       Run keys) on each real OS
+- [ ] Tasks/export hardening on real Windows/macOS: startup
+      scan caps, atomic toggle writes and canonical-parent
+      refusal are Linux-tested with temp dirs/symlinks only;
+      Windows ACLs for owner-only files are not set (Unix
+      `0600` only)
 
 ### Security Center (Tejaswi, next-phase system tools)
 
@@ -417,6 +428,13 @@ app, the testing still owed before the app can be called done.
       hits, focus order, modal containment, live announcements.
 - [ ] Vault master-password GUI entry; SHA-1 TOTP; per-app
       permission enumeration; IPC transport for write scopes.
+- [ ] Security persistence/quarantine hardening (2026-12-17)
+      on real Windows/macOS: `0600`/dir-fsync are unix-only,
+      case-insensitive-filesystem guard behavior and
+      cross-device quarantine/restore copy paths are
+      unit-tested on Linux only. Rename-phase mixed-generation
+      state save remains possible on failure (staged, each file
+      whole, verified on load; no transaction claimed).
 
 ### Recovery (Tejaswi, system-tools bundle)
 

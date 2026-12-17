@@ -80,19 +80,42 @@ fn sort_paths(paths: &mut [PathBuf]) {
     });
 }
 
-/// Images in `dir` (non-recursive), naturally sorted. Unreadable
-/// entries are skipped, never fatal.
-pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_image_path(p))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+/// Gallery cap, matching the agent facade's MAX_GALLERY.
+pub const MAX_GALLERY: usize = 5000;
+/// Directory entries examined per scan, so a huge/hostile
+/// folder cannot force unbounded iteration/allocation.
+pub const MAX_DIR_ENTRIES: usize = 100_000;
+
+/// Images in `dir` (non-recursive), naturally sorted, capped
+/// at [`MAX_GALLERY`]. Returns `(paths, truncated)` — callers
+/// surface truncation honestly in status. Unreadable entries
+/// are skipped, never fatal.
+pub fn scan_dir_capped(dir: &Path) -> (Vec<PathBuf>, bool) {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for (examined, entry) in entries.enumerate() {
+            if examined >= MAX_DIR_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            let p = entry.path();
+            if p.is_file() && is_image_path(&p) {
+                if out.len() >= MAX_GALLERY {
+                    truncated = true;
+                    break;
+                }
+                out.push(p);
+            }
+        }
+    }
     sort_paths(&mut out);
-    out
+    (out, truncated)
+}
+
+pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
+    scan_dir_capped(dir).0
 }
 
 /// Resolve a launch target to `(gallery, start_index)`:
@@ -102,12 +125,20 @@ pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
 ///   is never silently dropped);
 /// - anything else: empty gallery.
 pub fn scan_gallery(target: &Path) -> (Vec<PathBuf>, usize) {
+    let (paths, index, _) = scan_gallery_capped(target);
+    (paths, index)
+}
+
+/// Like [`scan_gallery`], plus whether the folder scan hit
+/// the gallery/entry cap (surfaced honestly in UI status).
+pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
     if target.is_dir() {
-        return (scan_dir(target), 0);
+        let (paths, truncated) = scan_dir_capped(target);
+        return (paths, 0, truncated);
     }
     if target.is_file() {
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let mut paths = scan_dir(parent);
+        let (mut paths, truncated) = scan_dir_capped(parent);
         let canon = target
             .canonicalize()
             .unwrap_or_else(|_| target.to_path_buf());
@@ -122,9 +153,9 @@ pub fn scan_gallery(target: &Path) -> (Vec<PathBuf>, usize) {
                 paths.iter().position(|p| p == target).unwrap_or(0)
             }
         };
-        return (paths, index);
+        return (paths, index, truncated);
     }
-    (Vec::new(), 0)
+    (Vec::new(), 0, false)
 }
 
 /// Ordered gallery with wrap-around navigation.

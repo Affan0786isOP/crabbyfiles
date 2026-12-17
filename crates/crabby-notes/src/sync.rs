@@ -64,7 +64,7 @@ const MAX_REMOTE_ATTACHMENT_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// `mint_sync_id` produces (plus `-conflict-<id>` copies):
 /// ASCII alphanumerics, `-`, `_`, starting alphanumeric. This
 /// rejects `../` traversal ids outright.
-fn valid_sync_id(id: &str) -> bool {
+pub(crate) fn valid_sync_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_SYNC_ID_BYTES
         && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -76,7 +76,7 @@ fn valid_sync_id(id: &str) -> bool {
 /// Device ids inside clocks/manifests may contain structural
 /// characters (escaped on the wire), but not controls, and are
 /// length-capped.
-fn valid_device_id(id: &str) -> bool {
+pub(crate) fn valid_device_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_DEVICE_ID_BYTES
         && !id

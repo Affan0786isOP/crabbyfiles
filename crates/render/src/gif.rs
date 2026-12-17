@@ -18,6 +18,14 @@ fn corrupt(msg: &'static str) -> ImageError {
     ImageError::Corrupt(msg)
 }
 
+/// Caps mirroring APNG (viewer anim.rs): canvas pixels aligned
+/// with the 100M still-image cap, plus frame-count and total
+/// composited-pixel caps so many-frame GIFs cannot force
+/// unbounded canvas clones.
+const GIF_MAX_PIXELS: u64 = 100_000_000;
+const GIF_MAX_FRAMES: usize = 10_000;
+const GIF_MAX_COMPOSITED_PIXELS: u64 = 128 * 1024 * 1024;
+
 /// One composited animation frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GifFrame {
@@ -195,6 +203,10 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(corrupt("GIF bad logical screen size"));
     }
+    let canvas_pixels = width as u64 * height as u64;
+    if canvas_pixels > GIF_MAX_PIXELS {
+        return Err(ImageError::Unsupported("GIF exceeds the 100M-pixel cap"));
+    }
     let packed = r.u8()?;
     let _bg_index = r.u8()?;
     let _aspect = r.u8()?;
@@ -204,7 +216,7 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
         None
     };
 
-    let mut canvas = vec![0u32; (width * height) as usize];
+    let mut canvas = vec![0u32; canvas_pixels as usize];
     let mut frames: Vec<GifFrame> = Vec::new();
     let mut loop_count: Option<u16> = None;
     let mut gce = GraphicControl::default();
@@ -251,6 +263,13 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                 }
             }
             0x2C => {
+                if frames.len() >= GIF_MAX_FRAMES
+                    || canvas_pixels * (frames.len() as u64 + 1) > GIF_MAX_COMPOSITED_PIXELS
+                {
+                    return Err(ImageError::Unsupported(
+                        "GIF exceeds frame/composited-pixel cap",
+                    ));
+                }
                 // Image descriptor.
                 let left = r.u16le()? as u32;
                 let top = r.u16le()? as u32;
@@ -436,6 +455,19 @@ mod tests {
         assert_eq!(anim.frames[2].image.pixel(0, 0), 0xFF14_1414);
         assert_eq!(anim.frames[2].image.pixel(7, 7), 0xFF00_00FF);
         assert_eq!(anim.frames[2].image.pixel(5, 5), 0xFF14_1414);
+    }
+
+    #[test]
+    fn crafted_huge_canvas_named_error() {
+        // 16384x16384 = 268M px > 100M cap, header only.
+        let mut d = b"GIF89a".to_vec();
+        d.extend_from_slice(&16384u16.to_le_bytes());
+        d.extend_from_slice(&16384u16.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0, 0x3B]);
+        assert_eq!(
+            decode_gif_animation(&d).unwrap_err(),
+            ImageError::Unsupported("GIF exceeds the 100M-pixel cap")
+        );
     }
 
     #[test]

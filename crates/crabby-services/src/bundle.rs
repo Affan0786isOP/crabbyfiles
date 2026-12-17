@@ -287,13 +287,21 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
 
 fn csv_field(s: &str) -> String {
     // Formula-injection guard: spreadsheet apps execute leading
-    // = + - @ (after optional tab/CR) as formulas.
-    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // = + - @ as formulas, and importers may trim leading
+    // whitespace (spaces, tabs, CR) first — so `" =cmd"`,
+    // `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
+    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
         format!("'{s}")
     } else {
         s.to_string()
     };
-    if guarded.contains([',', '"', '\n', '\r']) {
+    // RFC 4180 quoting; leading/trailing whitespace is quoted too
+    // so it survives parsers that trim unquoted fields, and a bare
+    // CR can never split the record.
+    if guarded.contains([',', '"', '\n', '\r'])
+        || s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace)
+    {
         format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
         guarded
@@ -391,6 +399,14 @@ mod tests {
         assert!(csv.contains("\"a, \"\"quoted\"\" desc\""));
         svcs[1].description = "=2+2".into();
         assert!(export_csv(&svcs).contains("'=2+2"));
+        // Whitespace-prefixed formulas + embedded CR quoting.
+        for evil in [" =cmd", "\t=cmd", "\r=cmd"] {
+            svcs[1].description = evil.into();
+            let csv = export_csv(&svcs);
+            assert!(csv.contains(&format!("\"'{evil}\"")), "{evil:?} in {csv:?}");
+        }
+        svcs[1].description = "a\rb".into();
+        assert!(export_csv(&svcs).contains("\"a\rb\""));
         let h = health(&svcs);
         assert_eq!(h.counts.total, svcs.len());
         assert!(h.verdict.contains("failed"));

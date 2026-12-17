@@ -73,21 +73,21 @@ impl Recents {
     /// a hostile or corrupted recents file must not force an
     /// unbounded allocation (12 short paths never need 64 KiB).
     pub fn load(path: &std::path::Path) -> Self {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let mut r = std::fs::File::open(path)
-            .and_then(|f| f.take(64 * 1024).read_to_end(&mut buf))
-            .map(|_| Self::from_text(&String::from_utf8_lossy(&buf)))
-            .unwrap_or_default();
+        // Bounded, all-or-nothing: oversized = defaults, never
+        // a partially-applied prefix.
+        let mut r =
+            crate::safeio::read_text_bounded(path, crate::safeio::MAX_PREFS_BYTES, "recents")
+                .map(|t| Self::from_text(&t))
+                .unwrap_or_default();
         r.paths.retain(|p| p.is_file());
         r
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.to_text())
+        crate::safeio::write_prefs_atomic(path, &self.to_text())
     }
 }
 
