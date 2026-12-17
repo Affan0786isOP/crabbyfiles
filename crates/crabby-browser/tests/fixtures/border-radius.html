@@ -1,0 +1,130 @@
+<!doctype html>
+<html><head><title>Border Radius Lab</title><style>
+body { background:#f7f3ec; color:#223; margin:0; font-size:15px; }
+.wrap { max-width:1020px; margin:0 auto; padding:10px 24px; }
+h1 { font-size:23px; color:#122238; margin:0 0 2px 0; }
+.lede { color:#556; margin:0 0 7px 0; }
+.cards { display:flex; gap:12px; margin:0 0 9px 0; }
+.card { flex:1; background:white; border:1px solid #d8d2c4; border-radius:14px;
+  padding:8px 14px; }
+.card h2 { font-size:16px; margin:0 0 4px 0; color:#122238; }
+.card p { margin:0 0 6px 0; color:#445; }
+.stripe { height:22px; margin:0 0 5px 0; padding:4px 10px; color:white;
+  font-weight:bold; }
+.s1 { background:#2e9e5b; } .s2 { background:#3a6ea5; }
+.s3 { background:#f06423; } .s4 { background:#7a4fa3; }
+.roundclip { height:68px; overflow:hidden; background:#fdf6e9;
+  border:3px solid #122238; border-radius:34px; }
+.ellipse { height:68px; overflow:hidden; background:#fdf6e9;
+  border:3px solid #7a4fa3; border-radius:90px 18px 90px 18px / 18px 60px 18px 60px; }
+.corners { height:68px; overflow:hidden; background:#fdf6e9;
+  border:3px solid #2e9e5b; border-radius:8px;
+  border-top-left-radius:52px 30px; border-bottom-right-radius:52px 30px; }
+.pill { height:34px; overflow:hidden; background:#3a6ea5; color:white;
+  font-weight:bold; padding:8px 22px; border-radius:999px; margin:0 0 8px 0; }
+.oval { height:32px; overflow:hidden; background:#f06423; color:white;
+  font-weight:bold; padding:7px 30px; border-radius:50% / 50%; }
+.scroller { height:68px; overflow:auto; background:#fdf6e9;
+  border:3px solid #122238; border-radius:28px; }
+.clipbox { height:68px; overflow:clip; background:#fdf6e9;
+  border:3px solid #c0392b; border-radius:28px 4px 28px 4px; }
+.nested-outer { height:68px; overflow:hidden; background:#eef4fb;
+  border:3px solid #3a6ea5; border-radius:40px; padding:10px; }
+.nested-inner { height:54px; overflow:hidden; background:#dbe9f7;
+  border:3px solid #122238; border-radius:26px; }
+.avatar { width:54px; height:54px; border-radius:50%; }
+.pillinput { width:190px; height:38px; border-radius:19px; }
+.chip { display:inline-block; width:124px; height:40px; overflow:hidden;
+  background:#fdf6e9; border:2px solid #122238; border-radius:22px; }
+.chip-auto { overflow:auto; }
+.note { background:#e7f4ec; border:1px solid #b9dcc6; border-radius:12px;
+  padding:10px 14px; color:#1d4d33; margin:0; }
+@media (prefers-color-scheme: dark) {
+  body { background:#101826; color:#dbe4f0; }
+  h1 { color:#f2f6fc; }
+  .lede { color:#9fb0c4; }
+  .card { background:#1a2638; border-color:#2c3d57; }
+  .card h2 { color:#f2f6fc; }
+  .card p { color:#b8c6da; }
+  .roundclip, .ellipse, .corners, .scroller, .clipbox, .chip {
+    background:#141f30; }
+  .roundclip, .scroller, .nested-inner, .chip { border-color:#8fb3d9; }
+  .nested-outer { background:#12203a; }
+  .nested-inner { background:#1a3358; }
+  .note { background:#14301f; border-color:#245c3a; color:#bfe6cf; }
+}
+</style></head><body><div class="wrap">
+<h1>Border radius and rounded clipping</h1>
+<p class="lede">Elliptical, percentage and longhand radii round background,
+border and the overflow clip curve.</p>
+<div class="cards">
+  <div class="card"><h2>overflow: hidden, 34px</h2>
+    <p>Stripes stop at the curve, not the corner.</p>
+    <div class="roundclip">
+      <div class="stripe s1">Stripe one</div>
+      <div class="stripe s2">Stripe two</div>
+      <div class="stripe s3">Stripe three</div>
+      <div class="stripe s4">Stripe four, cut</div>
+    </div></div>
+  <div class="card"><h2>Elliptical slash radii</h2>
+    <p>90px 18px / 18px 60px corners.</p>
+    <div class="ellipse">
+      <div class="stripe s2">Wide shallow top-left</div>
+      <div class="stripe s4">Narrow deep top-right</div>
+      <div class="stripe s1">Stripe three</div>
+      <div class="stripe s3">Stripe four, cut</div>
+    </div></div>
+  <div class="card"><h2>Corner longhands</h2>
+    <p>Two corners 52px 30px, rest 8px.</p>
+    <div class="corners">
+      <div class="stripe s1">Stripe one</div>
+      <div class="stripe s2">Stripe two</div>
+      <div class="stripe s3">Stripe three</div>
+      <div class="stripe s4">Stripe four, cut</div>
+    </div></div>
+</div>
+<div class="cards">
+  <div class="card"><h2>overflow: auto, rounded</h2>
+    <p>Scrolled partway; bars stay inside the curve.</p>
+    <div class="scroller">
+      <div class="stripe s1">Line 01 - top</div>
+      <div class="stripe s2">Line 02</div>
+      <div class="stripe s3">Line 03</div>
+      <div class="stripe s4">Line 04</div>
+      <div class="stripe s1">Line 05 - in view</div>
+      <div class="stripe s2">Line 06</div>
+      <div class="stripe s3">Line 07</div>
+      <div class="stripe s4">Line 08 - bottom</div>
+    </div></div>
+  <div class="card"><h2>overflow: clip, nested</h2>
+    <p>Clip box, then nested rounded boxes.</p>
+    <div class="clipbox">
+      <div class="stripe s3">Clipped at the curve</div>
+      <div class="stripe s2">Stripe two</div>
+      <div class="stripe s4">Stripe three, cut</div>
+    </div></div>
+  <div class="card"><h2>Nested rounded clips</h2>
+    <p>Inner curve inside the outer curve.</p>
+    <div class="nested-outer"><div class="nested-inner">
+      <div class="stripe s2">Nested stripe one</div>
+      <div class="stripe s3">Nested stripe two</div>
+      <div class="stripe s4">Nested stripe three, cut</div>
+    </div></div></div>
+</div>
+<div class="cards">
+  <div class="card"><h2>Pill and oval</h2>
+    <p>999px overlap-scales; 50% / 50% oval.</p>
+    <div class="pill">Pill button shape</div>
+    <div class="oval">Oval percentage radii</div></div>
+  <div class="card"><h2>Avatar and pill input</h2>
+    <p>Replaced and control content clip to 50% / 19px.</p>
+    <p><img class="avatar" alt="Crab avatar">
+    <input class="pillinput" type="text" value="Rounded input"></p></div>
+  <div class="card"><h2>Inline-block chips</h2>
+    <p>Rounded chips in the line: hidden, then auto.</p>
+    <p><span class="chip"><span class="stripe s1" style="display:block">Chip stripe</span><span class="stripe s3" style="display:block">Chip stripe two</span></span>
+    <span class="chip chip-auto"><span class="stripe s2" style="display:block">Auto chip</span><span class="stripe s4" style="display:block">Auto chip two</span><span class="stripe s1" style="display:block">Auto chip three</span></span></p></div>
+</div>
+<p class="note">Padding-box curve: children never paint over the border or into
+the corner cutouts; the border ring follows the outer curve.</p>
+</div></body></html>
