@@ -601,7 +601,7 @@ const UNIT_ALIASES: &[(&str, &str, &str)] = &[
 
 /// Find a unit inside one category by symbol, name, plural, or
 /// alias, case-insensitively.
-fn find_unit(cat: &Category, want: &str) -> Option<usize> {
+pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
     // Case-sensitive symbol first: `kN` is kilonewton, `kn`
     // is knot, and only case tells them apart.
     if let Some(idx) = cat.units.iter().position(|u| u.symbol == want.trim()) {

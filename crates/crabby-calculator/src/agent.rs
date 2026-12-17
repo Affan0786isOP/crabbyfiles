@@ -9,9 +9,13 @@
 //! transport + caller authentication exist; until then the GUI
 //! and tests are the only callers, which the README labels.
 
+use crate::analysis::{
+    breakdown_between, business_days_between, parse_dataset, summarize, Date, Summary,
+};
 use crate::calc::{Calculator, HistoryEntry};
-use crate::convert::convert_named;
+use crate::convert::{convert, convert_named, find_unit, parse_quantity, BitOp, WordSize};
 use crate::engine::{evaluate, AngleMode};
+use crate::graph::{find_roots, integrate};
 
 /// Shared suite types (crabby-agent-types), re-exported under the
 /// historical names. `can_read_sensitive` is unused by the
@@ -176,6 +180,194 @@ impl AgentApi {
         result
     }
 
+    fn read_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(now, action, "refused: read denied".into(), false, "no state changed");
+            return Err("permission denied: agent may not read the calculator".into());
+        }
+        Ok(())
+    }
+
+    fn bounded_expr(&mut self, action: &str, expr: &str, now: i64) -> Result<(), String> {
+        if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
+            self.log(now, action, "expression too large/deep".into(), false, "no state changed");
+            return Err("expression too large or too deeply nested".into());
+        }
+        Ok(())
+    }
+
+    /// Convert a typed quantity (`"26.2 mi"`, `"5 ft 9 in"`)
+    /// to a named unit in the same category.
+    pub fn convert_typed(&mut self, text: &str, to: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("convert_typed", now)?;
+        if text.len() > MAX_EXPRESSION_BYTES || to.len() > MAX_CONVERT_NAME_BYTES {
+            self.log(now, "convert_typed", "refused: input too long".into(), false, "no state changed");
+            return Err("input too long".into());
+        }
+        let result = parse_quantity(text).and_then(|(value, cat, from)| {
+            let to_idx = find_unit(cat, to)
+                .ok_or_else(|| format!("unknown unit {to:?} in {}", cat.name))?;
+            convert(cat, value, from, to_idx)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "conversion undefined or out of range".to_string())
+        });
+        self.log(
+            now,
+            "convert_typed",
+            format!("{text} -> {to}: {:?}", result.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| e.clone())),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Summary statistics for a typed dataset (bounded by the
+    /// dataset parser's own cap).
+    pub fn stats(&mut self, dataset: &str, now: i64) -> Result<Summary, String> {
+        self.read_gate("stats", now)?;
+        if dataset.len() > 64 * 1024 {
+            self.log(now, "stats", "refused: dataset too long".into(), false, "no state changed");
+            return Err("dataset too long".into());
+        }
+        let result = parse_dataset(dataset)
+            .and_then(|values| summarize(&values).ok_or_else(|| "dataset not summarisable".to_string()));
+        self.log(
+            now,
+            "stats",
+            match &result {
+                Ok(s) => format!("n={} mean={} median={}", s.count, s.mean, s.median),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Roots of an expression in x over [lo, hi] (numeric,
+    /// tangential touches included).
+    pub fn graph_roots(
+        &mut self,
+        expr: &str,
+        lo: f64,
+        hi: f64,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("graph_roots", now)?;
+        self.bounded_expr("graph_roots", expr, now)?;
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            self.log(now, "graph_roots", "refused: bad range".into(), false, "no state changed");
+            return Err("range must be finite with lo < hi".into());
+        }
+        let roots = find_roots(expr, lo, hi);
+        self.log(
+            now,
+            "graph_roots",
+            format!("{expr} on [{lo}, {hi}]: {} root(s)", roots.len()),
+            true,
+            "no state changed",
+        );
+        Ok(roots)
+    }
+
+    /// Definite integral of an expression in x (adaptive
+    /// Simpson; convergent endpoint singularities supported).
+    pub fn graph_integrate(
+        &mut self,
+        expr: &str,
+        lo: f64,
+        hi: f64,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("graph_integrate", now)?;
+        self.bounded_expr("graph_integrate", expr, now)?;
+        let result = integrate(expr, lo, hi)
+            .ok_or_else(|| "integral undefined, divergent, or out of range".to_string());
+        self.log(
+            now,
+            "graph_integrate",
+            format!("integral {expr} [{lo}, {hi}]: {:?}", result),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Date difference: (signed days, business days,
+    /// years/months/days breakdown when from <= to).
+    pub fn date_diff(
+        &mut self,
+        from: Date,
+        to: Date,
+        now: i64,
+    ) -> Result<(i64, i64, Option<(i64, i64, i64)>), String> {
+        self.read_gate("date_diff", now)?;
+        let out = (
+            from.days_until(to),
+            business_days_between(from, to),
+            breakdown_between(from, to),
+        );
+        self.log(
+            now,
+            "date_diff",
+            format!("{} -> {}: {} days", from.label(), to.label(), out.0),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Programmer-mode bitwise operation within a word size
+    /// (8/16/32/64). Op names match the GUI labels.
+    pub fn programmer(
+        &mut self,
+        op: &str,
+        a: u64,
+        b: u64,
+        bits: u32,
+        now: i64,
+    ) -> Result<u64, String> {
+        self.read_gate("programmer", now)?;
+        let word = match bits {
+            8 => WordSize::Bits8,
+            16 => WordSize::Bits16,
+            32 => WordSize::Bits32,
+            64 => WordSize::Bits64,
+            _ => {
+                self.log(now, "programmer", format!("refused: word size {bits}"), false, "no state changed");
+                return Err("word size must be 8, 16, 32 or 64".into());
+            }
+        };
+        let bit_op = match op.to_ascii_uppercase().as_str() {
+            "AND" => BitOp::And,
+            "OR" => BitOp::Or,
+            "XOR" => BitOp::Xor,
+            "NOT" => BitOp::Not,
+            "<<" | "SHL" => BitOp::Shl,
+            ">>" | "SHR" => BitOp::Shr,
+            ">>>" | "SAR" => BitOp::Sar,
+            "ROL" => BitOp::Rol,
+            "ROR" => BitOp::Ror,
+            "NAND" => BitOp::Nand,
+            "NOR" => BitOp::Nor,
+            "XNOR" => BitOp::Xnor,
+            "BSWAP" => BitOp::ByteSwap,
+            _ => {
+                self.log(now, "programmer", format!("refused: unknown op {op:?}"), false, "no state changed");
+                return Err(format!("unknown programmer op {op:?}"));
+            }
+        };
+        let value = bit_op.apply(a, b, word);
+        self.log(
+            now,
+            "programmer",
+            format!("{} {a} {b} ({bits}-bit) = {value}", bit_op.label()),
+            true,
+            "no state changed",
+        );
+        Ok(value)
+    }
+
     pub fn history(&self) -> Result<&[HistoryEntry], String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the calculator".into());
@@ -244,6 +436,48 @@ impl AgentApi {
                 } else {
                     "permission denied: agent may not read".into()
                 },
+            ),
+            ActionInfo::new(
+                "convert_typed",
+                "Convert a typed quantity to a named unit",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+            ),
+            ActionInfo::new(
+                "stats",
+                "Summary statistics for a typed dataset",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+            ),
+            ActionInfo::new(
+                "graph_roots",
+                "Roots of an expression in x over a range",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+            ),
+            ActionInfo::new(
+                "graph_integrate",
+                "Definite integral of an expression in x",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+            ),
+            ActionInfo::new(
+                "date_diff",
+                "Days, business days and breakdown between dates",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
+            ),
+            ActionInfo::new(
+                "programmer",
+                "Bitwise operation within a word size",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read { "allowed".into() } else { "permission denied: agent may not read".into() },
             ),
             ActionInfo::new(
                 "clear_history",
@@ -636,5 +870,40 @@ mod tests {
         // Denied: nothing allowed.
         let api = AgentApi::new(Calculator::new(), AgentPermissions::denied());
         assert!(api.actions().iter().all(|a| !a.allowed));
+    }
+    #[test]
+    fn extended_read_actions_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert!((api.convert_typed("26.2 mi", "km", 1).unwrap() - 42.1648128).abs() < 1e-9);
+        let s = api.stats("2, 4, 4, 4, 5, 5, 7, 9", 2).unwrap();
+        assert_eq!(s.count, 8);
+        assert!((s.mean - 5.0).abs() < 1e-12);
+        let roots = api.graph_roots("(x-1.373)^2", -5.0, 5.0, 3).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert!((api.graph_integrate("1/sqrt(x)", 0.0, 1.0, 4).unwrap() - 2.0).abs() < 1e-8);
+        let (days, business, breakdown) = api
+            .date_diff(
+                Date::new(2026, 12, 15).unwrap(),
+                Date::new(2027, 12, 25).unwrap(),
+                5,
+            )
+            .unwrap();
+        assert_eq!(days, 375);
+        assert!(business > 250 && business < 280, "{business}");
+        assert_eq!(breakdown, Some((1, 0, 10)));
+        assert_eq!(api.programmer("ROL", 0x81, 1, 8, 6).unwrap(), 0x03);
+        assert!(api.programmer("NOPE", 1, 1, 8, 7).is_err());
+        assert!(api.programmer("AND", 1, 1, 24, 8).is_err());
+        assert!(api.audit().len() >= 8);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for want in ["convert_typed", "stats", "graph_roots", "graph_integrate", "date_diff", "programmer"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        // No-read permission refuses every extended action.
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.convert_typed("1 mi", "km", 1).is_err());
+        assert!(denied.stats("1,2", 1).is_err());
+        assert!(denied.graph_roots("x", -1.0, 1.0, 1).is_err());
+        assert!(denied.programmer("AND", 1, 1, 8, 1).is_err());
     }
 }
