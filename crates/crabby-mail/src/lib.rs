@@ -39,15 +39,15 @@ pub use protocol::{
     apply_mailbox_events, attachment_refetch_blocker, compact_uid_set, drain_queue,
     format_imap_internal_date, imap_label, is_valid_smtp_address, needs_smtputf8, parse_imap_label,
     parse_uid_set, parse_untagged_event, pending_moves, push_pending_moves_with_client,
-    refetch_attachment_with_client, remote_attachment_ref, send_message, send_message_auth,
-    send_queued, send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth,
-    xtext_encode, AppendResult, AttachmentRefetch, AuthCredential, ChangedSinceVanished,
-    ConditionalStoreResult, ConnectionState, DrainReport, DsnNotify, DsnRet, EventApplyReport,
-    FlagStoreMode, IdleEvent, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
-    MovePushReport, MoveResult, OutgoingMessage, PendingMove, QresyncParams, QresyncSelect,
-    QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder, RemoteMessage, Secret,
-    SelectInfo, SmtpClient, SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
-    MAX_REFETCH_ATTACHMENT_BYTES,
+    push_pending_server_changes_with_client, refetch_attachment_with_client, remote_attachment_ref,
+    send_message, send_message_auth, send_queued, send_queued_auth, sync_account,
+    sync_account_auth, sync_with_client_auth, xtext_encode, AppendResult, AttachmentRefetch,
+    AuthCredential, ChangedSinceVanished, ConditionalStoreResult, ConnectionState, DrainReport,
+    DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, IdleEvent, ImapClient, ImapSearch,
+    MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage, PendingMove,
+    QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder,
+    RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient, SmtpReceipt,
+    SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS, MAX_REFETCH_ATTACHMENT_BYTES,
 };
 
 pub mod keychain;
@@ -483,13 +483,131 @@ pub struct Folder {
 
 // ---------- messages ----------
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Flags {
     pub read: bool,
     pub flagged: bool,
     pub answered: bool,
     pub draft: bool,
     pub deleted: bool,
+}
+
+impl Flags {
+    pub fn is_empty(self) -> bool {
+        self == Flags::default()
+    }
+    /// Flags in `self` that are not in `other`.
+    pub fn difference(self, other: Flags) -> Flags {
+        Flags {
+            read: self.read && !other.read,
+            flagged: self.flagged && !other.flagged,
+            answered: self.answered && !other.answered,
+            draft: self.draft && !other.draft,
+            deleted: self.deleted && !other.deleted,
+        }
+    }
+    pub fn intersection(self, other: Flags) -> Flags {
+        Flags {
+            read: self.read && other.read,
+            flagged: self.flagged && other.flagged,
+            answered: self.answered && other.answered,
+            draft: self.draft && other.draft,
+            deleted: self.deleted && other.deleted,
+        }
+    }
+    pub fn union(self, other: Flags) -> Flags {
+        Flags {
+            read: self.read || other.read,
+            flagged: self.flagged || other.flagged,
+            answered: self.answered || other.answered,
+            draft: self.draft || other.draft,
+            deleted: self.deleted || other.deleted,
+        }
+    }
+    /// Apply an add/remove delta (remove wins on overlap).
+    pub fn apply_delta(&mut self, add: Flags, remove: Flags) {
+        *self = self.union(add).difference(remove);
+    }
+}
+
+/// A local flag edit (read/unread, flag/star, rule or agent
+/// edits) on server mail that has not reached the server yet.
+/// Persisted in the store and coalesced per message: toggling
+/// a flag back before sync cancels the pending delta instead
+/// of queueing both directions. The remote folder/UID are
+/// resolved from the message's `imap:` label at push time, so
+/// a pending move pushed first carries the flag edit to the
+/// destination identity. `\Deleted` is never carried here;
+/// permanent deletion is [`PendingExpunge`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFlagChange {
+    pub account_id: AccountId,
+    pub message_id: MessageId,
+    pub add: Flags,
+    pub remove: Flags,
+}
+
+impl PendingFlagChange {
+    /// Compose a later delta into this one. Adding a flag
+    /// whose removal is pending (or removing one whose add is
+    /// pending) cancels both: the server state is already
+    /// what the user wants again.
+    pub fn absorb(&mut self, add: Flags, remove: Flags) {
+        let new_add = self
+            .add
+            .union(add)
+            .difference(remove)
+            .difference(self.remove);
+        let new_remove = self
+            .remove
+            .union(remove)
+            .difference(add)
+            .difference(self.add);
+        self.add = new_add;
+        self.remove = new_remove;
+    }
+}
+
+/// A permanent local deletion of server mail that has not
+/// reached the server yet. The message is already gone
+/// locally, so the remote identity (folder, UIDVALIDITY, UID)
+/// is captured at deletion time. Persisted until sync pushes
+/// `UID STORE +FLAGS (\Deleted)` + `UID EXPUNGE` (UIDPLUS);
+/// while it is pending, import skips that UID so the server
+/// copy cannot resurrect locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingExpunge {
+    pub account_id: AccountId,
+    pub remote_folder: String,
+    pub uid_validity: Option<u64>,
+    pub uid: u64,
+}
+
+/// Parse an `imap:` sync label into (remote folder, UIDVALIDITY,
+/// UID): `imap:<validity>:<uid>` is the Inbox, and
+/// `imap:<folder>:<validity>:<uid>` names its folder
+/// (lowercased when written). `None` for non-IMAP labels and
+/// malformed shapes, so a hostile store cannot smuggle a
+/// folder name with controls into a SELECT.
+pub fn parse_imap_label_identity(label: &str) -> Option<(String, Option<u64>, u64)> {
+    let rest = label.strip_prefix("imap:")?;
+    let (head, uid) = rest.rsplit_once(':')?;
+    let uid: u64 = uid.parse().ok()?;
+    if uid == 0 {
+        return None;
+    }
+    // Inbox shape: the head is the validity alone.
+    if head.is_empty() || head.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(("INBOX".to_string(), head.parse::<u64>().ok(), uid));
+    }
+    let (folder, validity) = head.rsplit_once(':')?;
+    if folder.is_empty()
+        || folder.chars().any(|c| c.is_control())
+        || (!validity.is_empty() && !validity.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((folder.to_string(), validity.parse::<u64>().ok(), uid))
 }
 
 /// Largest attachment body kept in the local store. Bigger
@@ -948,6 +1066,10 @@ pub struct MailStore {
     pub folder_sync: Vec<FolderSyncState>,
     /// Sent mail awaiting APPEND to the server Sent folder.
     pub pending_appends: Vec<PendingAppend>,
+    /// Local flag edits on server mail awaiting `UID STORE`.
+    pub pending_flag_changes: Vec<PendingFlagChange>,
+    /// Permanent local deletions awaiting `UID EXPUNGE`.
+    pub pending_expunges: Vec<PendingExpunge>,
     /// Locally snoozed messages (hidden until their deadline).
     pub snoozed: SnoozeQueue,
     next_id: u64,
@@ -1105,21 +1227,106 @@ impl MailStore {
         self.snoozed.wake_due(now_unix)
     }
 
-    pub fn mark_read(&mut self, id: &str, read: bool) -> bool {
-        match self.message_mut(id) {
-            Some(m) => {
-                m.flags.read = read;
-                true
-            }
-            None => false,
+    /// Record a flag delta for the next sync when the message
+    /// has a server copy (`imap:` label). Local/demo mail is
+    /// never queued. Deltas coalesce per message and cancel
+    /// out when the user toggles back before syncing.
+    fn enqueue_flag_delta(&mut self, id: &str, add: Flags, remove: Flags) {
+        let Some(msg) = self.message(id) else { return };
+        if !msg
+            .labels
+            .iter()
+            .any(|l| parse_imap_label_identity(l).is_some())
+        {
+            return;
         }
+        let account_id = msg.account_id.clone();
+        // \Deleted travels as a PendingExpunge, never a flag delta.
+        let add = Flags {
+            deleted: false,
+            ..add
+        };
+        let remove = Flags {
+            deleted: false,
+            ..remove
+        };
+        match self
+            .pending_flag_changes
+            .iter_mut()
+            .find(|c| c.account_id == account_id && c.message_id == id)
+        {
+            Some(existing) => existing.absorb(add, remove),
+            None => self.pending_flag_changes.push(PendingFlagChange {
+                account_id,
+                message_id: id.to_string(),
+                add,
+                remove,
+            }),
+        }
+        self.pending_flag_changes
+            .retain(|c| !(c.add.is_empty() && c.remove.is_empty()));
+    }
+
+    pub fn mark_read(&mut self, id: &str, read: bool) -> bool {
+        let Some(m) = self.message_mut(id) else {
+            return false;
+        };
+        if m.flags.read == read {
+            return true;
+        }
+        m.flags.read = read;
+        let seen = Flags {
+            read: true,
+            ..Flags::default()
+        };
+        if read {
+            self.enqueue_flag_delta(id, seen, Flags::default());
+        } else {
+            self.enqueue_flag_delta(id, Flags::default(), seen);
+        }
+        true
+    }
+
+    pub fn set_flagged(&mut self, id: &str, flagged: bool) -> bool {
+        let Some(m) = self.message_mut(id) else {
+            return false;
+        };
+        if m.flags.flagged == flagged {
+            return true;
+        }
+        m.flags.flagged = flagged;
+        let flag = Flags {
+            flagged: true,
+            ..Flags::default()
+        };
+        if flagged {
+            self.enqueue_flag_delta(id, flag, Flags::default());
+        } else {
+            self.enqueue_flag_delta(id, Flags::default(), flag);
+        }
+        true
     }
 
     /// Toggle the flag/star. Returns the new state.
     pub fn toggle_flag(&mut self, id: &str) -> Option<bool> {
-        let m = self.message_mut(id)?;
-        m.flags.flagged = !m.flags.flagged;
-        Some(m.flags.flagged)
+        let next = !self.message(id)?.flags.flagged;
+        self.set_flagged(id, next).then_some(next)
+    }
+
+    /// Re-apply still-pending local flag deltas on top of the
+    /// server flags a sync/IDLE refresh just wrote, so an
+    /// unpushed edit stays visible (and queued) instead of
+    /// appearing reverted until the next successful push.
+    pub fn reapply_pending_flag_changes(&mut self) {
+        for change in self.pending_flag_changes.clone() {
+            if let Some(msg) = self
+                .messages
+                .iter_mut()
+                .find(|m| m.id == change.message_id && m.account_id == change.account_id)
+            {
+                msg.flags.apply_delta(change.add, change.remove);
+            }
+        }
     }
 
     pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
@@ -1153,7 +1360,29 @@ impl MailStore {
         self.move_message(id, &trash)
     }
 
+    /// Delete locally for good. Server mail also queues a
+    /// [`PendingExpunge`] (capturing its remote identity
+    /// before the message goes) so the next sync removes the
+    /// server copy instead of re-importing it; any pending
+    /// flag delta for the message is dropped as moot.
     pub fn delete_permanently(&mut self, id: &str) -> bool {
+        let Some(msg) = self.message(id).cloned() else {
+            return false;
+        };
+        if let Some((remote_folder, uid_validity, uid)) =
+            msg.labels.iter().find_map(|l| parse_imap_label_identity(l))
+        {
+            let pending = PendingExpunge {
+                account_id: msg.account_id.clone(),
+                remote_folder,
+                uid_validity,
+                uid,
+            };
+            if !self.pending_expunges.contains(&pending) {
+                self.pending_expunges.push(pending);
+            }
+        }
+        self.pending_flag_changes.retain(|c| c.message_id != id);
         let before = self.messages.len();
         self.messages.retain(|m| m.id != id);
         self.messages.len() != before
@@ -2383,9 +2612,7 @@ pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
                     log.push(format!("{}: {}", rule.name, action.describe()));
                 }
                 RuleAction::Flag => {
-                    if let Some(m) = store.message_mut(message_id) {
-                        m.flags.flagged = true;
-                    }
+                    store.set_flagged(message_id, true);
                     log.push(format!("{}: {}", rule.name, action.describe()));
                 }
                 RuleAction::AddLabel(label) => {
@@ -3075,6 +3302,31 @@ fn attachments_from_json(j: Option<&Json>) -> Vec<Attachment> {
         .unwrap_or_default()
 }
 
+fn flags_json(f: Flags) -> Json {
+    Json::Obj(vec![
+        ("read".into(), Json::Bool(f.read)),
+        ("flagged".into(), Json::Bool(f.flagged)),
+        ("answered".into(), Json::Bool(f.answered)),
+        ("draft".into(), Json::Bool(f.draft)),
+        ("deleted".into(), Json::Bool(f.deleted)),
+    ])
+}
+
+fn flags_from_json(j: Option<&Json>) -> Flags {
+    let flag = |k: &str| {
+        j.and_then(|f| f.get(k))
+            .and_then(Json::as_bool)
+            .unwrap_or(false)
+    };
+    Flags {
+        read: flag("read"),
+        flagged: flag("flagged"),
+        answered: flag("answered"),
+        draft: flag("draft"),
+        deleted: flag("deleted"),
+    }
+}
+
 fn strings_json(list: &[String]) -> Json {
     Json::Arr(list.iter().cloned().map(Json::Str).collect())
 }
@@ -3454,6 +3706,43 @@ impl MailStore {
                         .collect(),
                 ),
             ),
+            (
+                "pending_flag_changes".into(),
+                Json::Arr(
+                    self.pending_flag_changes
+                        .iter()
+                        .map(|c| {
+                            Json::Obj(vec![
+                                ("account_id".into(), Json::Str(c.account_id.clone())),
+                                ("message_id".into(), Json::Str(c.message_id.clone())),
+                                ("add".into(), flags_json(c.add)),
+                                ("remove".into(), flags_json(c.remove)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "pending_expunges".into(),
+                Json::Arr(
+                    self.pending_expunges
+                        .iter()
+                        .map(|e| {
+                            Json::Obj(vec![
+                                ("account_id".into(), Json::Str(e.account_id.clone())),
+                                ("remote_folder".into(), Json::Str(e.remote_folder.clone())),
+                                (
+                                    "uid_validity".into(),
+                                    e.uid_validity
+                                        .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("uid".into(), Json::Num(e.uid as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -3668,6 +3957,74 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string),
             });
+        }
+        // Absent in older stores: no pending server changes.
+        // Malformed entries are dropped, never trusted: empty
+        // ids, empty/overlapping deltas, a smuggled \Deleted,
+        // control characters in a folder name, UID 0.
+        for c in j
+            .get("pending_flag_changes")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+        {
+            let account_id = c.str_or("account_id", "");
+            let message_id = c.str_or("message_id", "");
+            let mut add = flags_from_json(c.get("add"));
+            let mut remove = flags_from_json(c.get("remove"));
+            add.deleted = false;
+            remove.deleted = false;
+            // A flag in both deltas cancels out entirely.
+            let overlap = add.intersection(remove);
+            add = add.difference(overlap);
+            remove = remove.difference(overlap);
+            if account_id.is_empty()
+                || message_id.is_empty()
+                || (add.is_empty() && remove.is_empty())
+            {
+                continue;
+            }
+            // Coalesce duplicates a hand-edited store may carry.
+            match store
+                .pending_flag_changes
+                .iter_mut()
+                .find(|e| e.account_id == account_id && e.message_id == message_id)
+            {
+                Some(existing) => existing.absorb(add, remove),
+                None => store.pending_flag_changes.push(PendingFlagChange {
+                    account_id,
+                    message_id,
+                    add,
+                    remove,
+                }),
+            }
+        }
+        store
+            .pending_flag_changes
+            .retain(|c| !(c.add.is_empty() && c.remove.is_empty()));
+        for e in j
+            .get("pending_expunges")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+        {
+            let account_id = e.str_or("account_id", "");
+            let remote_folder = e.str_or("remote_folder", "");
+            let uid = e.get("uid").and_then(Json::as_u64).unwrap_or(0);
+            if account_id.is_empty()
+                || remote_folder.is_empty()
+                || remote_folder.chars().any(|c| c.is_control())
+                || uid == 0
+            {
+                continue;
+            }
+            let pending = PendingExpunge {
+                account_id,
+                remote_folder,
+                uid_validity: e.get("uid_validity").and_then(Json::as_u64),
+                uid,
+            };
+            if !store.pending_expunges.contains(&pending) {
+                store.pending_expunges.push(pending);
+            }
         }
         Ok(store)
     }
@@ -4706,6 +5063,89 @@ mod tests {
         assert_eq!(back.accounts[0].auth_method, AuthMethod::Password);
         assert!(back.folder_sync.is_empty());
         assert!(back.pending_appends.is_empty());
+    }
+
+    #[test]
+    fn pending_flag_changes_coalesce_persist_and_expunge_captures_identity() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let id = store.messages[0].id.clone();
+        // Local/demo mail (no imap: label) never queues.
+        let was_read = store.message(&id).unwrap().flags.read;
+        assert!(store.mark_read(&id, !was_read));
+        assert!(store.pending_flag_changes.is_empty());
+        assert!(store.mark_read(&id, was_read));
+
+        // Server mail queues coalesced deltas; toggling back
+        // before sync cancels instead of queueing both ways.
+        store
+            .message_mut(&id)
+            .unwrap()
+            .labels
+            .push("imap:777:41".into());
+        assert!(store.mark_read(&id, !was_read));
+        assert_eq!(store.toggle_flag(&id), Some(true));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+        let change = &store.pending_flag_changes[0];
+        assert_eq!(change.account_id, acc);
+        assert_eq!(change.message_id, id);
+        assert_eq!(change.add.read, !was_read);
+        assert_eq!(change.remove.read, was_read);
+        assert!(change.add.flagged);
+        assert_eq!(store.toggle_flag(&id), Some(false));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+        assert!(!store.pending_flag_changes[0].add.flagged);
+        assert!(store.mark_read(&id, was_read));
+        assert!(store.pending_flag_changes.is_empty());
+
+        // Persistence round-trips both queues; a hand-edited
+        // store cannot smuggle \Deleted, UID 0, or controls.
+        assert!(store.mark_read(&id, !was_read));
+        let other = store.messages[1].id.clone();
+        store
+            .message_mut(&other)
+            .unwrap()
+            .labels
+            .push("imap:projects:888:9".into());
+        assert!(store.delete_permanently(&other));
+        assert_eq!(store.pending_expunges.len(), 1);
+        assert_eq!(store.pending_expunges[0].remote_folder, "projects");
+        assert_eq!(store.pending_expunges[0].uid_validity, Some(888));
+        assert_eq!(store.pending_expunges[0].uid, 9);
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.pending_flag_changes, store.pending_flag_changes);
+        assert_eq!(back.pending_expunges, store.pending_expunges);
+
+        let hostile = r#"{"format":"crabby-mail-store","version":1,"next_id":1,
+            "accounts":[],"folders":[],"messages":[],"drafts":[],"rules":[],
+            "outbox_queue":[],
+            "pending_flag_changes":[
+              {"account_id":"a","message_id":"m",
+               "add":{"read":true,"deleted":true},"remove":{"read":true}},
+              {"account_id":"","message_id":"m","add":{"read":true},"remove":{}}],
+            "pending_expunges":[
+              {"account_id":"a","remote_folder":"INBOX","uid_validity":7,"uid":0},
+              {"account_id":"a","remote_folder":"IN\r\nBOX","uid":3},
+              {"account_id":"a","remote_folder":"INBOX","uid_validity":7,"uid":3},
+              {"account_id":"a","remote_folder":"INBOX","uid_validity":7,"uid":3}]}"#;
+        let back = MailStore::deserialize(hostile).unwrap();
+        // Overlapping add/remove cancels; \Deleted is stripped.
+        assert!(back.pending_flag_changes.is_empty());
+        assert_eq!(back.pending_expunges.len(), 1);
+        assert_eq!(back.pending_expunges[0].uid, 3);
+
+        // Label identity parsing shapes.
+        assert_eq!(
+            parse_imap_label_identity("imap:777:41"),
+            Some(("INBOX".to_string(), Some(777), 41))
+        );
+        assert_eq!(
+            parse_imap_label_identity("imap::41"),
+            Some(("INBOX".to_string(), None, 41))
+        );
+        assert_eq!(parse_imap_label_identity("imap:777:0"), None);
+        assert_eq!(parse_imap_label_identity("work"), None);
+        assert_eq!(parse_imap_label_identity("imap:bad\r\nfolder:7:3"), None);
     }
 
     #[test]

@@ -1027,6 +1027,25 @@ impl CycleOutcome {
             if sync.moves_pushed > 0 {
                 parts.push(format!("moved {} on the server", sync.moves_pushed));
             }
+            if sync.flags_pushed > 0 {
+                parts.push(format!(
+                    "pushed {} flag edit(s) to the server",
+                    sync.flags_pushed
+                ));
+            }
+            if sync.expunges_pushed > 0 {
+                parts.push(format!(
+                    "permanently deleted {} on the server",
+                    sync.expunges_pushed
+                ));
+            }
+            if !sync.server_change_errors.is_empty() {
+                parts.push(format!(
+                    "{} flag/deletion change(s) not pushed yet: {}",
+                    sync.server_change_errors.len(),
+                    sync.server_change_errors.join("; ")
+                ));
+            }
             if !sync.move_errors.is_empty() {
                 parts.push(format!(
                     "{} move(s) not pushed yet: {}",

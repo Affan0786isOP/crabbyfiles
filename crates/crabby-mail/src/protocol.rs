@@ -43,7 +43,13 @@
 //! mock-server tested below, and wired in `crate::wiring`
 //! (persistent IDLE session, incremental sync with CONDSTORE
 //! flag refresh + expunge reconciliation + UIDVALIDITY
-//! relabeling, pending-APPEND queue, draft upload). MOVE
+//! relabeling, pending-APPEND queue, draft upload). Local
+//! flag edits and permanent deletions are persisted as
+//! pending server changes and pushed before importing
+//! (batched `UID STORE +|-FLAGS` deltas; `+FLAGS (\\Deleted)`
+//! + `UID EXPUNGE`, refused without UIDPLUS so other
+//! clients' deleted mail is never plain-EXPUNGEd, with an
+//! import guard against resurrection while pending). MOVE
 //! (RFC 6851: `UID MOVE` with `[COPYUID ...]` destination
 //! labelling) is implemented with a `UID COPY` + `\Deleted` +
 //! `UID EXPUNGE` fallback for servers without it (refused
@@ -97,11 +103,7 @@
 //! negotiated. QRESYNC seq-match-data is never sent (the
 //! known-UIDs form is used; omitted when it would exceed the
 //! UID-set cap, in which case the server reports every
-//! expunge since the modseq), local flag changes and
-//! permanent deletions are not yet pushed to the server
-//! (moves/trash are; a message permanently deleted locally
-//! before its move was pushed can re-import from the server
-//! copy), no SASL-IR,
+//! expunge since the modseq), no SASL-IR,
 //! no CRAM-MD5, and TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
 //! handshake). Account setup and the credential source
@@ -117,9 +119,10 @@ use std::time::Duration;
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
 use crate::{
-    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_mime_message,
-    valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind, MailStore, Message,
-    ParsedMessage, ServerConfig, SyncState, TlsMode, MAX_STORED_ATTACHMENT_BYTES,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_imap_label_identity,
+    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
+    MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig, SyncState,
+    TlsMode, MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -1736,6 +1739,34 @@ impl<T: Transport> ImapClient<T> {
         Ok(last)
     }
 
+    /// Add/remove flags on a UID set in at most two commands
+    /// (`UID STORE <set> +FLAGS (...)` then `-FLAGS (...)`).
+    /// `\\Deleted` in either delta is refused: permanent
+    /// deletion goes through the expunge path, never a bare
+    /// flag delta that other clients would see half-done.
+    pub fn store_flags_set(
+        &mut self,
+        uid_set: &str,
+        add: &Flags,
+        remove: &Flags,
+    ) -> MailResult<()> {
+        validate_uid_set(uid_set)?;
+        if add.deleted || remove.deleted {
+            return invalid("UID STORE flag delta must not carry \\Deleted");
+        }
+        if self.selected.is_none() {
+            return invalid("UID STORE requires a selected folder");
+        }
+        for (sign, flags) in [('+', add), ('-', remove)] {
+            let list = flags_to_imap(flags);
+            if list == "()" {
+                continue;
+            }
+            self.command(&format!("UID STORE {uid_set} {sign}FLAGS {list}"), None)?;
+        }
+        Ok(())
+    }
+
     /// Conditional flag store (RFC 7162): `UID STORE set
     /// (UNCHANGEDSINCE m) [+|-]FLAGS (...)` applies only to
     /// messages whose modseq is still `<= m` (i.e. unchanged
@@ -3057,6 +3088,9 @@ pub fn apply_mailbox_events(
             }
         }
     }
+    // An unpushed local flag edit stays on top of the server
+    // flags just applied; it is still queued for the next sync.
+    store.reapply_pending_flag_changes();
     report
 }
 
@@ -4398,6 +4432,15 @@ pub struct SyncReport {
     /// cycle, and the import guard keeps the server copy
     /// from resurrecting in the source folder meanwhile.
     pub move_errors: Vec<String>,
+    /// Pending local flag edits pushed (`UID STORE` deltas).
+    pub flags_pushed: usize,
+    /// Pending permanent deletions pushed (`UID EXPUNGE`).
+    pub expunges_pushed: usize,
+    /// Pending flag/expunge pushes that could not complete
+    /// this cycle (secret-scrubbed); they stay pending (or
+    /// were dropped as unidentifiable) and the import guard
+    /// keeps a pending expunge from resurrecting meanwhile.
+    pub server_change_errors: Vec<String>,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -4555,6 +4598,22 @@ fn sync_with_client_auth_view<T: Transport>(
             .iter()
             .map(|e| scrub(e, Some(secret)))
             .collect();
+        // Then pending flag edits / permanent deletions, also
+        // before importing: a pushed expunge removes the
+        // server copy so import cannot resurrect it, and a
+        // pushed flag delta means the flag refresh below reads
+        // back the user's own edit instead of reverting it.
+        // Flag identity resolves after moves, so an edit on a
+        // just-moved message lands on its destination UID.
+        let changes =
+            push_pending_server_changes_with_client(store, account_id, client, &remote_folders);
+        report.flags_pushed = changes.flags_pushed;
+        report.expunges_pushed = changes.expunges_pushed;
+        report.server_change_errors = changes
+            .errors
+            .iter()
+            .map(|e| scrub(e, Some(secret)))
+            .collect();
         for remote in &remote_folders {
             if remote.kind == FolderKind::Outbox {
                 continue;
@@ -4594,6 +4653,10 @@ fn sync_with_client_auth_view<T: Transport>(
                 )),
             }
         }
+        // Flag refresh above wrote server flags over any edit
+        // whose push failed; put the still-pending delta back
+        // on top so it stays visible until it lands.
+        store.reapply_pending_flag_changes();
         Ok(())
     })();
     match result {
@@ -4911,6 +4974,265 @@ pub fn push_pending_moves_with_client<T: Transport>(
     report
 }
 
+/// Outcome of [`push_pending_server_changes_with_client`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerChangePushReport {
+    pub flags_pushed: usize,
+    pub expunges_pushed: usize,
+    /// Entries dropped because their server identity could no
+    /// longer be trusted (message/label gone, UIDVALIDITY
+    /// changed): pushing them could flag or expunge the wrong
+    /// message, so they are reported, not retried forever.
+    pub dropped: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
+/// Exact remote spelling for a label/queue folder name, when
+/// LIST knows it (labels keep non-Inbox names lowercased).
+fn exact_remote_name(name: &str, remote_folders: &[RemoteFolder]) -> String {
+    remote_folders
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(name))
+        .map(|f| f.name.clone())
+        .unwrap_or_else(|| name.to_string())
+}
+
+fn validity_matches(expected: Option<u64>, actual: Option<u64>) -> bool {
+    match (expected, actual) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => true,
+    }
+}
+
+/// Push pending local flag edits and permanent deletions to
+/// the server over an already-authenticated client.
+///
+/// Flag deltas are grouped by remote folder and delta shape,
+/// so each group is one SELECT plus at most two batched
+/// `UID STORE <set> +|-FLAGS (...)` commands (chunked at 200
+/// UIDs). Only the delta is sent, never a full flag replace,
+/// so flags another client changed meanwhile survive; there
+/// is no `UNCHANGEDSINCE` conflict check on this path (no
+/// per-message modseq is persisted), so a same-flag edit by
+/// another client is last-writer-wins. A UID the server no
+/// longer has is a silent no-op per RFC 3501, counted as
+/// pushed on the server's OK.
+///
+/// Permanent deletions group by folder: SELECT, verify
+/// UIDVALIDITY, `UID STORE <set> +FLAGS (\Deleted)`, then
+/// `UID EXPUNGE <set>`. Without UIDPLUS the push is refused
+/// and stays pending (a plain EXPUNGE would also remove
+/// other clients' `\Deleted` mail); the import guard keeps
+/// the server copy from resurrecting meanwhile.
+///
+/// SELECT/STORE/EXPUNGE failures stay pending for the next
+/// cycle. Entries whose message or label is gone, or whose
+/// UIDVALIDITY changed since the edit, are dropped with an
+/// error instead of acting on a UID that may now name a
+/// different message.
+pub fn push_pending_server_changes_with_client<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    remote_folders: &[RemoteFolder],
+) -> ServerChangePushReport {
+    let mut report = ServerChangePushReport::default();
+
+    // ---- flag deltas ----
+    // Resolve each entry to (folder, validity, uid) via the
+    // message's current label (post-move identity).
+    struct ResolvedFlag {
+        change: PendingFlagChange,
+        folder: String,
+        uid_validity: Option<u64>,
+        uid: u64,
+    }
+    let mut resolved: Vec<ResolvedFlag> = Vec::new();
+    let mut drop_flag_ids: Vec<String> = Vec::new();
+    for change in store
+        .pending_flag_changes
+        .iter()
+        .filter(|c| c.account_id == account_id)
+        .cloned()
+    {
+        let identity = store
+            .message(&change.message_id)
+            .filter(|m| m.account_id == account_id)
+            .and_then(|m| m.labels.iter().find_map(|l| parse_imap_label_identity(l)));
+        match identity {
+            Some((folder, uid_validity, uid)) => resolved.push(ResolvedFlag {
+                folder: exact_remote_name(&folder, remote_folders),
+                uid_validity,
+                uid,
+                change,
+            }),
+            None => {
+                report.dropped += 1;
+                report.errors.push(format!(
+                    "flag edit for message {} dropped: no server copy is recorded \
+                     for it anymore",
+                    change.message_id
+                ));
+                drop_flag_ids.push(change.message_id);
+            }
+        }
+    }
+    // Group by (folder, add, remove), first-seen order.
+    let mut groups: Vec<((String, Flags, Flags), Vec<ResolvedFlag>)> = Vec::new();
+    for entry in resolved {
+        let key = (entry.folder.clone(), entry.change.add, entry.change.remove);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, group)) => group.push(entry),
+            None => groups.push((key, vec![entry])),
+        }
+    }
+    let mut done_flag_ids: Vec<String> = Vec::new();
+    for ((folder, add, remove), group) in groups {
+        let info = match client.select(&folder) {
+            Ok(info) => info,
+            Err(e) => {
+                report.failed += group.len();
+                report.errors.push(format!("flag edit in {folder}: {e}"));
+                continue;
+            }
+        };
+        let (ready, mismatched): (Vec<ResolvedFlag>, Vec<ResolvedFlag>) = group
+            .into_iter()
+            .partition(|e| validity_matches(e.uid_validity, info.uid_validity));
+        if !mismatched.is_empty() {
+            report.dropped += mismatched.len();
+            report.errors.push(format!(
+                "flag edit in {folder}: UIDVALIDITY changed since sync; \
+                 {} edit(s) dropped rather than flagging the wrong mail",
+                mismatched.len()
+            ));
+            drop_flag_ids.extend(mismatched.into_iter().map(|e| e.change.message_id));
+        }
+        for chunk in ready.chunks(200) {
+            let uids: Vec<u64> = chunk.iter().map(|e| e.uid).collect();
+            let uid_set = compact_uid_set(&uids).unwrap_or_else(|| {
+                uids.iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            match client.store_flags_set(&uid_set, &add, &remove) {
+                Ok(()) => {
+                    report.flags_pushed += chunk.len();
+                    done_flag_ids.extend(chunk.iter().map(|e| e.change.message_id.clone()));
+                }
+                Err(e) => {
+                    report.failed += chunk.len();
+                    report.errors.push(format!("flag edit in {folder}: {e}"));
+                }
+            }
+        }
+    }
+    if !done_flag_ids.is_empty() || !drop_flag_ids.is_empty() {
+        store.pending_flag_changes.retain(|c| {
+            c.account_id != account_id
+                || !(done_flag_ids.contains(&c.message_id) || drop_flag_ids.contains(&c.message_id))
+        });
+    }
+
+    // ---- permanent deletions ----
+    let pending: Vec<PendingExpunge> = store
+        .pending_expunges
+        .iter()
+        .filter(|e| e.account_id == account_id)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return report;
+    }
+    if client.capabilities.is_empty() {
+        let _ = client.capability();
+    }
+    let mut groups: Vec<(String, Vec<PendingExpunge>)> = Vec::new();
+    for entry in pending {
+        let folder = exact_remote_name(&entry.remote_folder, remote_folders);
+        match groups.iter_mut().find(|(f, _)| *f == folder) {
+            Some((_, group)) => group.push(entry),
+            None => groups.push((folder, vec![entry])),
+        }
+    }
+    let mut done: Vec<PendingExpunge> = Vec::new();
+    for (folder, group) in groups {
+        if !client.supports_uidplus() {
+            report.failed += group.len();
+            report.errors.push(format!(
+                "permanent deletion in {folder}: server does not advertise \
+                 UIDPLUS; refusing a plain EXPUNGE that would also remove \
+                 other clients' deleted mail ({} deletion(s) stay pending)",
+                group.len()
+            ));
+            continue;
+        }
+        let info = match client.select(&folder) {
+            Ok(info) => info,
+            Err(e) => {
+                report.failed += group.len();
+                report
+                    .errors
+                    .push(format!("permanent deletion in {folder}: {e}"));
+                continue;
+            }
+        };
+        let (ready, mismatched): (Vec<PendingExpunge>, Vec<PendingExpunge>) = group
+            .into_iter()
+            .partition(|e| validity_matches(e.uid_validity, info.uid_validity));
+        if !mismatched.is_empty() {
+            report.dropped += mismatched.len();
+            report.errors.push(format!(
+                "permanent deletion in {folder}: UIDVALIDITY changed since \
+                 sync; {} deletion(s) dropped rather than expunging the \
+                 wrong mail (the old server copy is gone with the old \
+                 validity)",
+                mismatched.len()
+            ));
+            done.extend(mismatched);
+        }
+        let deleted = Flags {
+            deleted: true,
+            ..Flags::default()
+        };
+        for chunk in ready.chunks(200) {
+            let uids: Vec<u64> = chunk.iter().map(|e| e.uid).collect();
+            let uid_set = compact_uid_set(&uids).unwrap_or_else(|| {
+                uids.iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            let attempt = client
+                .command(
+                    &format!("UID STORE {uid_set} +FLAGS {}", flags_to_imap(&deleted)),
+                    None,
+                )
+                .and_then(|_| client.uid_expunge(&uid_set));
+            match attempt {
+                Ok(_) => {
+                    report.expunges_pushed += chunk.len();
+                    done.extend(chunk.iter().cloned());
+                }
+                Err(e) => {
+                    report.failed += chunk.len();
+                    report
+                        .errors
+                        .push(format!("permanent deletion in {folder}: {e}"));
+                }
+            }
+        }
+    }
+    if !done.is_empty() {
+        store
+            .pending_expunges
+            .retain(|e| e.account_id != account_id || !done.contains(e));
+    }
+    report
+}
+
 /// Import the newest `limit` messages of one selected folder,
 /// reconciling against what is already local:
 ///
@@ -5216,6 +5538,23 @@ fn sync_one_folder<T: Transport>(
     // Import new UIDs in the window.
     for uid in &window {
         if known.contains_key(uid) {
+            continue;
+        }
+        // Pending permanent deletion: the user deleted this
+        // server copy locally and the expunge has not landed
+        // yet (offline, or no UIDPLUS). Importing it would
+        // resurrect mail the user already deleted for good.
+        let pending_expunge = store.pending_expunges.iter().any(|e| {
+            e.account_id == account_id
+                && e.uid == *uid
+                && same_remote_folder(&e.remote_folder, &remote.name, remote.kind)
+                && match (e.uid_validity, info.uid_validity) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    _ => true,
+                }
+        });
+        if pending_expunge {
+            report.already_present += 1;
             continue;
         }
         let Some(message) = client.fetch_message(*uid)? else {
@@ -9426,6 +9765,165 @@ mod tests {
             last_uid: 42,
         });
         (store, acc, id)
+    }
+
+    #[test]
+    fn sync_pushes_flag_edits_and_permanent_deletion_before_import() {
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:777:41");
+        let gone = seeded_message(&mut store, &acc, &inbox, 42, "imap:777:42");
+        store.folder_sync.push(crate::FolderSyncState {
+            account_id: acc.clone(),
+            remote_folder: "INBOX".into(),
+            uid_validity: Some(777),
+            highest_modseq: None,
+            last_uid: 42,
+        });
+        assert!(store.mark_read(&keep, true));
+        assert_eq!(store.toggle_flag(&keep), Some(true));
+        assert!(store.delete_permanently(&gone));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+        assert_eq!(store.pending_expunges.len(), 1);
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.flags_pushed, 1, "{report:?}");
+        assert_eq!(report.expunges_pushed, 1, "{report:?}");
+        assert!(report.server_change_errors.is_empty(), "{report:?}");
+        assert_eq!(report.imported, 0, "{report:?}");
+        assert!(store.pending_flag_changes.is_empty());
+        assert!(store.pending_expunges.is_empty());
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.messages[0].id, keep);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let joined = sent.join("\n");
+        assert!(
+            joined.contains("UID STORE 41 +FLAGS (\\Seen \\Flagged)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("UID STORE 42 +FLAGS (\\Deleted)"),
+            "{joined}"
+        );
+        assert!(joined.contains("UID EXPUNGE 42"), "{joined}");
+        // Both pushes land before the import SEARCH.
+        let store_at = sent.iter().position(|l| l.contains("UID STORE")).unwrap();
+        let search_at = sent.iter().position(|l| l.contains("UID SEARCH")).unwrap();
+        assert!(store_at < search_at, "{joined}");
+        let st = state.lock().unwrap();
+        assert_eq!(st.folders["INBOX"], vec![(41, 41)]);
+    }
+
+    #[test]
+    fn sync_without_uidplus_keeps_expunge_pending_and_blocks_resurrection() {
+        let state = move_state("IMAP4rev1 MOVE");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:777:41");
+        let gone = seeded_message(&mut store, &acc, &inbox, 42, "imap:777:42");
+        store.folder_sync.push(crate::FolderSyncState {
+            account_id: acc.clone(),
+            remote_folder: "INBOX".into(),
+            uid_validity: Some(777),
+            highest_modseq: None,
+            last_uid: 42,
+        });
+        assert!(store.mark_read(&keep, true));
+        assert!(store.delete_permanently(&gone));
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // Flags still push; the deletion is refused honestly
+        // (no plain EXPUNGE) and stays pending.
+        assert_eq!(report.flags_pushed, 1, "{report:?}");
+        assert_eq!(report.expunges_pushed, 0, "{report:?}");
+        assert_eq!(report.server_change_errors.len(), 1, "{report:?}");
+        assert!(
+            report.server_change_errors[0].contains("UIDPLUS"),
+            "{report:?}"
+        );
+        assert_eq!(store.pending_expunges.len(), 1);
+        // The still-on-server copy does not resurrect locally.
+        assert_eq!(report.imported, 0, "{report:?}");
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.messages[0].id, keep);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let joined = transcript.lock().unwrap().join("\n");
+        assert!(!joined.contains("UID EXPUNGE"), "{joined}");
+        assert!(!joined.contains("\\Deleted"), "{joined}");
+        let st = state.lock().unwrap();
+        assert_eq!(st.folders["INBOX"], vec![(41, 41), (42, 42)]);
+    }
+
+    #[test]
+    fn pending_server_changes_drop_on_uidvalidity_mismatch() {
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        // Labels from validity 999; the mock server reports 777.
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:999:41");
+        let gone = seeded_message(&mut store, &acc, &inbox, 42, "imap:999:42");
+        assert!(store.mark_read(&keep, true));
+        assert!(store.delete_permanently(&gone));
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        // A bare \Deleted flag delta is refused locally.
+        client.select("INBOX").unwrap();
+        let deleted = Flags {
+            deleted: true,
+            ..Flags::default()
+        };
+        assert!(matches!(
+            client.store_flags_set("41", &deleted, &Flags::default()),
+            Err(MailError::InvalidInput(_))
+        ));
+        let remote = vec![RemoteFolder {
+            name: "INBOX".into(),
+            delimiter: Some("/".into()),
+            attributes: Vec::new(),
+            kind: FolderKind::Inbox,
+        }];
+        let report =
+            push_pending_server_changes_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.flags_pushed, 0, "{report:?}");
+        assert_eq!(report.expunges_pushed, 0, "{report:?}");
+        assert_eq!(report.dropped, 2, "{report:?}");
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(store.pending_flag_changes.is_empty());
+        assert!(store.pending_expunges.is_empty());
+        client.logout().unwrap();
+        server.join().unwrap();
+        let joined = transcript.lock().unwrap().join("\n");
+        assert!(!joined.contains("UID STORE"), "{joined}");
+        assert!(!joined.contains("UID EXPUNGE"), "{joined}");
+        let st = state.lock().unwrap();
+        assert_eq!(st.folders["INBOX"], vec![(41, 41), (42, 42)]);
     }
 
     #[test]
