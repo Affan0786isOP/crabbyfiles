@@ -40,6 +40,26 @@ dependencies; the library is pure `std`). Crate:
   and demos. It is never the default and never mixed with real
   sources.
 
+## Saved views, follow, i18n, accessibility
+
+- **Saved views**: Ctrl+S saves the current source/filter/sort as a
+  named view, F6 cycles views, `--list-views` / `--view <name>`
+  work from the CLI. Views persist atomically to
+  `$CRABBY_EV_VIEWS` or `$XDG_CONFIG_HOME/crabby/eventviewer-views.txt`
+  (plain text, hand-editable, tolerant parse, 64-view cap). Viewer
+  state only — never OS logs.
+- **Follow (live tail)**: Ctrl+F on a plain log file appends new
+  complete lines live; partial lines are held until their newline,
+  truncation/rotation is detected and labelled. Read-only.
+- **i18n**: chrome labels in English/French/German/Spanish
+  (`--locale`, `CRABBY_EV_LOCALE`, else `LC_ALL`/`LANG`). Event
+  messages are evidence and are never translated.
+- **Accessibility**: `access::describe_view` exposes sources, level
+  checkboxes (with counts), search, rows (level+time+provider+
+  message, never colour-only) and detail as semantic nodes;
+  the agent `describe` verb returns the same list. Platform
+  screen-reader bridge wiring is still owed (see backlog).
+
 ## Clear is gated
 
 "Clear view" asks for confirmation in an opaque dialog and only
@@ -54,7 +74,8 @@ through the agent API.
 ## Semantic agent API
 
 `crabby_eventviewer::AgentApi` is the non-pixel interface an agent
-drives: `list_sources`, `load`, `query`, `export`, `clear_view`,
+drives: `list_sources`, `load`, `query`, `export`, `list_views`,
+`save_view`, `apply_view`, `describe`, `clear_view`,
 `clear_system_logs`. Every call is permission-checked
 (`read_logs`, `export_logs`, `clear_view`, `clear_system_logs`)
 and appended to an audit log, including denials
@@ -86,9 +107,11 @@ visual QA.
   text (publisher metadata) is not rendered yet.
 - **macOS** unified log via `log show --style ndjson --last 10m`.
   Implemented and parser-tested, **unverified on hardware**.
-- No live tail/follow mode yet (Refresh reloads); no remote log
-  sources; journal timestamps are UTC rather than local time
-  (no timezone database dependency by design).
+- No remote log sources; journal timestamps are UTC rather than
+  local time (no timezone database dependency by design).
+- Follow mode covers plain log files only (journal/dmesg/Windows/
+  macOS sources refresh with F5); it polls, it does not use
+  inotify/FSEvents yet.
 - The headless PNG writer uses stored zlib blocks: correct but
   large (~3 MB at 1280x800). Screenshots for marketing should be
   recompressed, or the fixed-Huffman encoder from

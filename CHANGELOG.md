@@ -20,7 +20,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   depth/overnight4 trios removed, import/library/scale
   trios recaptured. Limits: no network sync protocol, sync
   folder not encrypted by the app, screen-reader proof owed.
-
+### PDF Leap-1 finalization (2026-12-17)
+- Inline embedded-filespec resolution, cross-run
+  glyph-weighted search rectangles, en/fr/de/es chrome
+  i18n (`--locale`), manifest copy/limits finalized.
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
@@ -45,6 +48,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   agent `post`/`health` verbs, `--summary`/`--dump-a11y`,
   En/Fr/De/Es chrome i18n, locale-fr screenshot trio.
 
+### Event Viewer whole-vertical bundle (2026-12-17)
+- Saved views (Ctrl+S/F6, `--list-views`/`--view`, atomic plain-text
+  persistence), live tail/follow for plain log files with
+  rotation detection (Ctrl+F), en/fr/de/es chrome i18n
+  (`--locale`), accessibility semantics model + agent `describe`,
+  and agent verbs `list_views`/`save_view`/`apply_view`/`describe`.
+  Filtered/empty/views/following/locale-fr screenshot states.
 
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files

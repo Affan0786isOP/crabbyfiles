@@ -1,0 +1,54 @@
+# Crabby Services
+
+Standalone service manager on the Crabby UI engine. Pure Rust, no
+new dependencies; the only external programs invoked are the
+platform's own service tools, always with an argument vector and a
+validated unit name. Nothing ever runs through sudo.
+
+## Backends (honest state)
+
+- **Linux systemd**: real via `systemctl list-units/list-unit-files/
+  show` and `systemctl start|stop|restart|enable|disable|...`.
+- **Linux offline** (no running systemd — container/rescue): unit
+  files enumerated from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib`,
+  `/lib` `systemd/system` with systemd precedence; masked units
+  (symlink to `/dev/null`), enablement links (`*.wants/`), and
+  `[Unit]/[Service]/[Install]` parsing incl. dependencies. State is
+  `Unknown` from files alone; a unique `/proc` cmdline match against
+  `ExecStart` is labelled `proc-match`, never systemd state.
+- **Linux SysV init**: `/etc/init.d` fallback when no unit files.
+- **Windows SCM** (advapi32 FFI) and **macOS launchd** (`launchctl`):
+  parsers fixture-tested, cross-checked, **not yet run on real
+  Windows/macOS hardware** — OS errors surface verbatim.
+
+Control actions go through a confirmation gate (GUI dialog or agent
+`confirmed` flag), every attempt is audit-logged, and privilege
+failures are reported, never escalated silently.
+
+## GUI / CLI / agent
+
+Search, state filters, detail pane (status, startup, PID, memory,
+exec, unit file, Requires/Wants/After/Conflicts), Tab focus ring over
+action buttons with Enter/Space to request (confirmation still
+required), Light/Dark/Glass, labels in en/fr/de/es
+(`--locale`, `CRABBY_SERVICES_LOCALE`), preferences persisted to
+`~/.config/crabby-services/prefs.txt` (theme/filter/query/selection/locale; bounded load, atomic 0600 save). Unit-file parsing is bounded/sanitised, `Environment=` is never read, and credential-looking `ExecStart` arguments are redacted before display.
+
+```
+crabby-services [--theme light|dark|glass] [--locale en|fr|de|es]
+crabby-services --once | --json | --export-csv
+crabby-services --detail <id>          # incl. dependencies
+crabby-services --render out.png [--demo] [--state dependencies|no-matches|failed|offline]
+```
+
+Agent verbs (bus): `services.list/get/actions_for/request_action`
+plus `services.health`, `services.dependencies`, `services.export`.
+Control is read-only by default in the facade; the live host grants
+control with per-action confirmation.
+
+## Limits
+
+Offline listing cannot prove a service is stopped (only unique
+/proc matches prove running). Template instances, user units
+(`systemctl --user`), socket/timer units, and journal logs are not
+covered yet. See `docs/TESTING_BACKLOG.md`.

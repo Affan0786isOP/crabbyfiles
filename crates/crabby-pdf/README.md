@@ -5,13 +5,20 @@ engine: own platform/render/text/ui crates, pure Rust, no C, no
 frameworks, no webview. Page rendering reuses `render::PdfDocument`
 read-only (xref streams, object streams, filters, fonts).
 
+Crabby PDF opens, searches, annotates, fills forms in, signs
+and prints PDFs with Crabby's own pure-Rust engine. It handles
+encrypted and linearized files, optional-content layers,
+embedded attachments (including inline filespecs) and
+AcroForms, with keyboard/screen-reader semantics and
+en/fr/de/es chrome. Editor-lite by design.
+
 Workspace member (`crates/crabby-pdf`); no dependencies beyond
 the Crabby engine crates.
 
 ## Run
 
 ```sh
-cargo run -- [file.pdf] [--theme light|dark|glass]
+cargo run -- [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]
 ```
 
 No file opens a generated 3-page sample document (real PDF bytes
