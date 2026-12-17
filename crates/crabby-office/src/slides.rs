@@ -843,7 +843,7 @@ impl Deck {
         s3.notes = "Numbers mirror the Sheets demo total.".into();
         deck.slides.push(s3);
 
-        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "Office files (.docx/.xlsx/.pptx,\n.odt/.ods/.odp) import read-only.\n\nSaving uses Crabby formats\nplus plain text exports.");
+        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "Office files (.docx/.xlsx/.pptx,\n.odt/.ods/.odp) import read-only.\n\nExport writes .docx / .xlsx;\nSlides exports an outline.");
         if let Some(second) = s4.shapes.get_mut(3) {
             second.text = "Next: richer editing,\nmore functions,\nprint layout.".into();
         }

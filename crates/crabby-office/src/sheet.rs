@@ -1,8 +1,9 @@
 //! Crabby Sheets model: sparse cells plus a real formula
 //! lexer/parser/evaluator (refs, ranges, operators, common
 //! functions, cycle detection), number formats, CSV and
-//! own-format (`CRABSHEET 1`) IO, plus read-only .xlsx/.ods
-//! import via `crate::import` (no .xlsx writing; see GAPS.md).
+//! own-format (`CRABSHEET 1`) IO, plus .xlsx/.ods import via
+//! `crate::import` and .xlsx writing via `crate::export`
+//! (see GAPS.md).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
