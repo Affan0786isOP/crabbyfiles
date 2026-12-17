@@ -2038,6 +2038,15 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 
 Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh text-editor`.
 
+### editor-folding-dark.png
+<img src="apps/text-editor/editor-folding-dark.png" width="720" alt="editor-folding-dark.png">
+
+### editor-folding-glass.png
+<img src="apps/text-editor/editor-folding-glass.png" width="720" alt="editor-folding-glass.png">
+
+### editor-folding-light.png
+<img src="apps/text-editor/editor-folding-light.png" width="720" alt="editor-folding-light.png">
+
 ### editor-goto-dark.png
 <img src="apps/text-editor/editor-goto-dark.png" width="720" alt="editor-goto-dark.png">
 

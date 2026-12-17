@@ -11,14 +11,20 @@
 //! outline\t0|1
 //! active\t<index>
 //! tab\t<path or empty for untitled>\t<cursor byte>\t<scroll line>
+//! folds\t<tab index>\t<line:fingerprint-hex,...>  (collapsed folds)
 //! recovery\t<tab index>\t<escaped unsaved buffer text>
+//! filefolds\t<path>\t<line:fingerprint-hex,...>  (closed files)
 //! recent\t<path>
 //! ```
 //! Honest scope: recovery stores the unsaved *text* of dirty tabs
 //! (capped, see [`MAX_RECOVERY_BYTES`]) so a crash or accidental
 //! quit does not lose work; it is not autosave — the file on disk
-//! is only written when the user saves. Undo history, folds,
-//! multi-cursor sets and find state are not restored. A file with
+//! is only written when the user saves. Collapsed folds are
+//! restored per tab and remembered per file path (capped) so
+//! reopening a file brings its folds back; undo history,
+//! multi-cursor sets and find state are not restored. The
+//! `folds`/`filefolds` records are additive within v1: older
+//! builds skip them as unknown lines. A file with
 //! a foreign header or newer version is refused whole (caller
 //! starts fresh) rather than half-applied; malformed individual
 //! lines are skipped.
@@ -31,6 +37,11 @@ use std::path::PathBuf;
 pub const MAX_RECOVERY_BYTES: usize = 2 * 1024 * 1024;
 /// Recent-files list length kept.
 pub const MAX_RECENT: usize = 12;
+/// Files whose collapsed folds are remembered after closing.
+pub const MAX_FILE_FOLDS: usize = 64;
+/// Collapsed folds kept per file (a pathological file cannot
+/// bloat the session).
+pub const MAX_FOLDS_PER_FILE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -65,6 +76,9 @@ pub struct TabState {
     pub scroll_line: usize,
     /// Unsaved buffer text when the tab was dirty at save time.
     pub recovery: Option<String>,
+    /// Collapsed folds as `(start_line, start_line_fingerprint)`
+    /// (see `folding.rs`); re-anchored by fingerprint on restore.
+    pub folds: Vec<(usize, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +90,9 @@ pub struct SessionState {
     pub active: usize,
     /// Most recent first.
     pub recent: Vec<PathBuf>,
+    /// Collapsed folds remembered per file path, most recent
+    /// first, so reopening a closed file restores its folds.
+    pub file_folds: Vec<(PathBuf, Vec<(usize, u64)>)>,
 }
 
 impl Default for SessionState {
@@ -87,6 +104,7 @@ impl Default for SessionState {
             tabs: Vec::new(),
             active: 0,
             recent: Vec::new(),
+            file_folds: Vec::new(),
         }
     }
 }
@@ -119,10 +137,24 @@ impl SessionState {
             ));
         }
         for (i, tab) in self.tabs.iter().enumerate() {
+            if !tab.folds.is_empty() {
+                out.push_str(&format!("folds\t{i}\t{}\n", encode_folds(&tab.folds)));
+            }
+        }
+        for (i, tab) in self.tabs.iter().enumerate() {
             if let Some(text) = &tab.recovery {
                 if text.len() <= MAX_RECOVERY_BYTES {
                     out.push_str(&format!("recovery\t{i}\t{}\n", escape(text)));
                 }
+            }
+        }
+        for (path, folds) in self.file_folds.iter().take(MAX_FILE_FOLDS) {
+            if !folds.is_empty() {
+                out.push_str(&format!(
+                    "filefolds\t{}\t{}\n",
+                    escape(&path.to_string_lossy()),
+                    encode_folds(folds)
+                ));
             }
         }
         for path in &self.recent {
@@ -145,6 +177,7 @@ impl SessionState {
         }
         let mut state = SessionState::default();
         let mut recoveries: Vec<(usize, String)> = Vec::new();
+        let mut tab_folds: Vec<(usize, Vec<(usize, u64)>)> = Vec::new();
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
@@ -171,6 +204,7 @@ impl SessionState {
                         cursor: cursor.parse().unwrap_or(0),
                         scroll_line: scroll.parse().unwrap_or(0),
                         recovery: None,
+                        folds: Vec::new(),
                     });
                 }
                 ["recovery", idx, text] => {
@@ -179,6 +213,18 @@ impl SessionState {
                         if text.len() <= MAX_RECOVERY_BYTES {
                             recoveries.push((idx, text));
                         }
+                    }
+                }
+                ["folds", idx, entries] => {
+                    if let Ok(idx) = idx.parse::<usize>() {
+                        tab_folds.push((idx, decode_folds(entries)));
+                    }
+                }
+                ["filefolds", path, entries] => {
+                    let path = PathBuf::from(unescape(path));
+                    let folds = decode_folds(entries);
+                    if !folds.is_empty() && !state.file_folds.iter().any(|(p, _)| *p == path) {
+                        state.file_folds.push((path, folds));
                     }
                 }
                 ["recent", path] => {
@@ -195,6 +241,12 @@ impl SessionState {
                 tab.recovery = Some(text);
             }
         }
+        for (idx, folds) in tab_folds {
+            if let Some(tab) = state.tabs.get_mut(idx) {
+                tab.folds = folds;
+            }
+        }
+        state.file_folds.truncate(MAX_FILE_FOLDS);
         state.recent.truncate(MAX_RECENT);
         if state.active >= state.tabs.len() {
             state.active = state.tabs.len().saturating_sub(1);
@@ -227,6 +279,36 @@ pub fn default_session_path() -> Option<PathBuf> {
         std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".config/crabby-text-editor/session.txt"))
     }
+}
+
+fn encode_folds(folds: &[(usize, u64)]) -> String {
+    folds
+        .iter()
+        .take(MAX_FOLDS_PER_FILE)
+        .map(|(line, fp)| format!("{line}:{fp:x}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Malformed entries are skipped; result is sorted/deduped/capped.
+/// A bare `line` (no fingerprint) decodes with fingerprint 0.
+fn decode_folds(s: &str) -> Vec<(usize, u64)> {
+    let mut out: Vec<(usize, u64)> = s
+        .split(',')
+        .filter_map(|entry| {
+            let (line, fp) = match entry.split_once(':') {
+                Some((line, fp)) => (line, u64::from_str_radix(fp, 16).ok()?),
+                None => (entry, 0),
+            };
+            Some((line.parse::<usize>().ok()?, fp))
+        })
+        .collect();
+    // Stable by line only: for duplicate lines the first entry
+    // in the file wins the dedup.
+    out.sort_by_key(|e| e.0);
+    out.dedup_by_key(|e| e.0);
+    out.truncate(MAX_FOLDS_PER_FILE);
+    out
 }
 
 fn escape(s: &str) -> String {
@@ -281,16 +363,22 @@ mod tests {
                     cursor: 42,
                     scroll_line: 3,
                     recovery: None,
+                    folds: vec![(3, 0xabc), (17, 0)],
                 },
                 TabState {
                     path: None,
                     cursor: 5,
                     scroll_line: 0,
                     recovery: Some("draft\twith\\escapes\nand lines\r\n".into()),
+                    folds: Vec::new(),
                 },
             ],
             active: 1,
             recent: vec![PathBuf::from("/home/u/dev/main.rs")],
+            file_folds: vec![(
+                PathBuf::from("/home/u/dev/lib.rs"),
+                vec![(0, 0x1234), (40, 0x5678)],
+            )],
         }
     }
 
@@ -332,6 +420,26 @@ mod tests {
                 .filter(|p| **p == PathBuf::from("/f5.txt"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn folds_old_format_and_malformed_entries() {
+        // A pre-folds v1 file parses with empty folds.
+        let old = "crabby-text-editor-session 1\ntab\t/a.rs\t1\t0\nrecent\t/a.rs\n";
+        let parsed = SessionState::parse(old).unwrap();
+        assert!(parsed.tabs[0].folds.is_empty());
+        assert!(parsed.file_folds.is_empty());
+        // Malformed fold entries are skipped, bare lines keep fp 0,
+        // duplicates collapse.
+        let text = "crabby-text-editor-session 1\ntab\t/a.rs\t1\t0\n\
+                    folds\t0\t5:ff,bogus,9,5:aa,3:zz\n\
+                    filefolds\t/b.rs\t2:10\n";
+        let parsed = SessionState::parse(text).unwrap();
+        assert_eq!(parsed.tabs[0].folds, vec![(5, 0xff), (9, 0)]);
+        assert_eq!(
+            parsed.file_folds,
+            vec![(PathBuf::from("/b.rs"), vec![(2, 0x10)])]
         );
     }
 
