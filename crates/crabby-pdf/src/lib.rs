@@ -71,6 +71,7 @@ pub mod decrypt;
 pub mod document;
 pub mod extract;
 pub mod forms;
+pub mod i18n;
 pub mod json;
 pub mod linearized;
 pub mod locale;
@@ -97,6 +98,7 @@ pub use extract::{
     layout_text, FormResolver, PropertyDictResolver, ResolvedForm, TextLine, TextRun, TextWord,
 };
 pub use forms::{parse_form, write_form_values, FieldKind, FieldValue, Form, FormField};
+pub use i18n::{tr as tr_chrome, Locale as UiLocale};
 pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
     SharedObjectHintTable, SharedReference,

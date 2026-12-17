@@ -24,6 +24,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   model (GUI chrome wiring owed), agent `diskmgr.health`/
   `diskmgr.fstab` read-only verbs (catalog 362 to 364).
   Destructive actions remain disabled and never execute.
+### PDF Leap-1 finalization (2026-12-17)
+- Inline embedded-filespec resolution, cross-run
+  glyph-weighted search rectangles, en/fr/de/es chrome
+  i18n (`--locale`), manifest copy/limits finalized.
+
+### Tasks Leap-1 finalization (2026-12-17)
+- **Task Manager i18n depth**: actions, confirmations, column
+  headers, search prompts, startup enable/disable and short
+  status labels now translated En/Fr/De/Es (was tabs/labels
+  only); locale-fr trio recaptured. Longer status sentences,
+  OS errors and the shared suite header remain English.
+- **Manifest**: `apps/tasks/app.toml` finalized — accent
+  confirmed, long copy hand-written in the crate README,
+  honest Windows/macOS/i18n limits recorded.
+
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 362 to 364).
+  Destructive actions remain disabled and never execute.
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
