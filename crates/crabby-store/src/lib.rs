@@ -77,6 +77,8 @@ use std::fmt;
 use std::path::Path;
 
 pub mod agent;
+pub mod i18n;
+pub use i18n::{availability_label, category_label, tr, Locale};
 pub mod plan;
 pub mod preflight;
 pub use plan::{

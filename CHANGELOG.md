@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Store Leap-1 finalization (chief, 2026-12-17)
+- **Store**: manifest completed (hand-written long description
+  — first in the suite, validator-enforced — honest no-claim
+  associations, expanded limits/owner todos), generated
+  listing/website JSON committed, `apps/store/README.md`.
+  Chrome i18n depth sections (nav/categories, catalog,
+  detail/install-plan, updates/library, channel/policy) in
+  en/es/fr/de wired through painted + semantic labels
+  (`--locale`/`CRABBY_LOCALE`); catalog content and engine
+  status text stay English. Agent `store.catalog` +
+  `store.install_plan` (plan-only, blockers mirror install
+  refusals; catalog 379 to 381); install stays
+  confirmation-gated and refuses without a host-pinned key —
+  no production key or remote catalog exists yet.
+
 ### Notes Leap-1 finalization (2026-12-17)
 - **Notes**: folder sync transport wired (manifest +
   hash-verified content-addressed blobs, three-way merge,

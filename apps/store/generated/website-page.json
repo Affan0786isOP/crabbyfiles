@@ -1,0 +1,30 @@
+{
+  "generated_from": "apps/store/app.toml",
+  "name": "Crabby Store",
+  "slug": "store",
+  "tier": 2,
+  "pitch": "The Crabby suite catalog and updater \u2014 signed manifests and verified install staging.",
+  "category": "app-store",
+  "accent": "#F97316",
+  "icon_master": "assets/icons/suite/crabby-store.svg",
+  "path": "/apps/store",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/store",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-store",
+  "honest_limits": [
+    "Catalog covers the Crabby suite (19 core apps + Shell/Widgets); not a general third-party app store.",
+    "No production signing key or remote catalog/update server yet; signed-manifest verification is proven locally with test keys, GUI downloads are labeled simulated, and agent installs refuse without a host-pinned key.",
+    "Not yet released as a standalone download; real Windows/macOS/Linux install, update and rollback proof is still owed.",
+    "Chrome is localized en/es/fr/de; catalog content, manifest/plan detail and engine status text stay English pending native-speaker review.",
+    "No file associations are claimed; signed manifests load only via explicit CLI flags with a pinned key."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Store is the catalog and updater for the Crabby suite: the 19 core apps plus Shell and Widgets, in one pure-Rust app on the suite's own UI engine, with no frameworks and no telemetry. Browse by category, search the catalog, and see each app's version, availability and install state before anything downloads. Updates are only offered from an Ed25519-signed manifest verified against a host-pinned key on the expected channel, with anti-rollback and publisher-expiry checks; artifacts must match the signed size and SHA-256 before staging, and staging never executes an installer. Staged rollout waves, update pin/skip/hold policy, signed security floors, version revocation and a library integrity audit are built in, and agents get the same catalog through confirmation-gated semantic verbs with a plan-only install preview. Honest limits: there is no production signing key or remote catalog server yet, so the shipped app pins no key, downloads stay clearly labeled simulated, and installs are refused until a verified manifest is configured. It is a suite catalog, not a general third-party app store, and it is not yet released as a standalone download."
+}
