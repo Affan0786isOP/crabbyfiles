@@ -230,9 +230,10 @@ fn every_facade_action_registered_exactly_once() {
     }
     let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
-    // Catalog verbs (incl. store.revoked_installed) + extras
-    // (incl. archive.probe); count exact after whole-app landing.
-    assert_eq!(actual.len(), 117);
+    // Catalog verbs (grown with the whole-app rounds) + 3
+    // extras (incl. archive.probe). Set equality above is
+    // the real check; this pins the total.
+    assert_eq!(actual.len(), 122);
 }
 
 #[test]
@@ -462,10 +463,8 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
     registry.grant("*");
     registry.set_trust_client_confirmation(true);
     for (id, args) in [
-        (
-            "browser.start_download",
-            obj(vec![("url", Json::s("https://x"))]),
-        ),
+        // browser.start_download is a real verb now (covered
+        // by the browser facade tests with local fixtures).
         ("browser.set_privacy_settings", obj(vec![])),
         ("mail.delete_permanently", obj(vec![("id", Json::s("m1"))])),
         ("mail.sync_account", obj(vec![])),
@@ -516,8 +515,7 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
         // refuse permission_denied until the host opts in.
         let expected = if matches!(
             id,
-            "browser.start_download"
-                | "browser.set_privacy_settings"
+            "browser.set_privacy_settings"
                 | "mail.delete_permanently"
                 | "mail.sync_account"
                 | "notes.purge_note"

@@ -113,6 +113,13 @@ impl FilesApp {
                 path: path("path")?,
                 max_bytes: opt_u64(args, "max_bytes").map(|n| n as usize),
             },
+            "hash" => AgentRequest::Hash {
+                path: path("path")?,
+            },
+            "usage" => AgentRequest::Usage {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+            },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
                 dest: path("dest")?,
@@ -196,6 +203,34 @@ fn response_json(r: &AgentResponse) -> Json {
         } => Json::obj(vec![
             ("path", Json::s(path.to_string_lossy())),
             ("text", Json::s(text)),
+            ("truncated", Json::Bool(*truncated)),
+        ]),
+        AgentResponse::Hashed {
+            path,
+            sha256_hex,
+            size,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("sha256", Json::s(sha256_hex)),
+            ("size", Json::Num(*size as f64)),
+        ]),
+        AgentResponse::Usage {
+            path,
+            files,
+            dirs,
+            symlinks,
+            bytes,
+            visited,
+            skipped,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("files", Json::Num(*files as f64)),
+            ("dirs", Json::Num(*dirs as f64)),
+            ("symlinks", Json::Num(*symlinks as f64)),
+            ("bytes", Json::Num(*bytes as f64)),
+            ("visited", Json::Num(*visited as f64)),
+            ("skipped", Json::Num(*skipped as f64)),
             ("truncated", Json::Bool(*truncated)),
         ]),
         AgentResponse::Copied { src, dest } => Json::obj(vec![
@@ -295,6 +330,25 @@ impl SemanticApp for FilesApp {
                 false,
                 false,
                 p(&[("path", "string", true), ("max_bytes", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "hash",
+                "SHA-256 of one regular file inside a granted root (credential-named files denied)",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "usage",
+                "Recursive folder totals (files/dirs/symlinks/bytes); denied/sensitive/hidden skipped and counted",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                ]),
             ),
             desc(
                 "files",

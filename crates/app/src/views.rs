@@ -414,8 +414,8 @@ impl App {
         // Empty deepest column reads as a state, not a blank pane.
         if let Some((_, rect)) = cols.last() {
             if self.columns.last().is_some_and(|c| c.entries.is_empty()) {
-                let label = "This folder is empty";
-                let lw = text.width(label, 13.0);
+                let label = i18n::t("common.empty_folder");
+                let lw = text.width(&label, 13.0);
                 crate::icons::entry(
                     p,
                     Rect::new(rect.center().x - 24.0, rect.top() + 84.0, 48.0, 48.0),
@@ -425,7 +425,7 @@ impl App {
                 );
                 text.draw(
                     p,
-                    label,
+                    &label,
                     rect.center().x - lw / 2.0,
                     rect.top() + 156.0,
                     13.0,
@@ -437,7 +437,10 @@ impl App {
         // count, instead of silently starting mid-path.
         if let Some((first_idx, rect)) = cols.first() {
             if *first_idx > 0 {
-                let label = format!("‹ {} more", first_idx);
+                let label = i18n::tf(
+                    "columns.more",
+                    &[("count", &i18n::fmt_int(*first_idx as i64))],
+                );
                 let pill_w = text.width(&label, 11.5) + 24.0;
                 let pill = Rect::new(rect.left() + 10.0, rect.bottom() - 38.0, pill_w, 26.0);
                 p.rounded_rect(pill, 13.0, t.dialog_surface());
@@ -675,14 +678,9 @@ impl App {
         let (main, strip) = self.gallery_layout(w, h);
         let tab = self.tab_ref();
         let Some((sel_vi, entry)) = self.gallery_entry() else {
-            text.draw(
-                p,
-                &i18n::t("common.empty_folder_period"),
-                main.center().x - 70.0,
-                main.center().y,
-                15.0,
-                t.text_muted,
-            );
+            if let Some(state) = self.content_state(tab, true) {
+                self.draw_content_state(p, text, main, &state);
+            }
             return;
         };
         // Main preview card

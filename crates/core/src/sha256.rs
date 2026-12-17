@@ -60,6 +60,29 @@ pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize())
 }
 
+/// Hash a file streaming, refusing once more than `cap` bytes
+/// have been read (the file may grow between a size check and
+/// the hash). Returns the digest and the exact byte count
+/// hashed, or `None` when the cap was exceeded.
+pub fn hash_file_capped(path: &Path, cap: u64) -> io::Result<Option<([u8; 32], u64)>> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > cap {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some((hasher.finalize(), total)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

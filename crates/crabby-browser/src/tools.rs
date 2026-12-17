@@ -478,6 +478,8 @@ impl PrivacySettings {
 pub struct DataStores {
     pub cookie_count: usize,
     pub cache_bytes: u64,
+    pub storage_origins: usize,
+    pub storage_entries: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,6 +488,7 @@ pub struct ClearSelection {
     pub downloads: bool,
     pub cookies: bool,
     pub cache: bool,
+    pub storage: bool,
 }
 
 impl Default for ClearSelection {
@@ -495,6 +498,7 @@ impl Default for ClearSelection {
             downloads: false,
             cookies: true,
             cache: true,
+            storage: true,
         }
     }
 }
@@ -505,6 +509,7 @@ pub struct ClearReport {
     pub downloads_removed: usize,
     pub cookies_removed: usize,
     pub cache_bytes_removed: u64,
+    pub storage_entries_removed: usize,
 }
 
 pub fn apply_clear(
@@ -527,6 +532,11 @@ pub fn apply_clear(
     if selection.cache {
         report.cache_bytes_removed = stores.cache_bytes;
         stores.cache_bytes = 0;
+    }
+    if selection.storage {
+        report.storage_entries_removed = stores.storage_entries;
+        stores.storage_origins = 0;
+        stores.storage_entries = 0;
     }
     report
 }
@@ -679,12 +689,15 @@ mod tests {
         let mut stores = DataStores {
             cookie_count: 42,
             cache_bytes: 1024,
+            storage_origins: 2,
+            storage_entries: 7,
         };
         let report = apply_clear(ClearSelection::default(), &mut h, &mut d, &mut stores);
         assert_eq!(report.history_removed, 1);
         assert_eq!(report.downloads_removed, 0); // not selected
         assert_eq!(report.cookies_removed, 42);
         assert_eq!(report.cache_bytes_removed, 1024);
+        assert_eq!(report.storage_entries_removed, 7);
         assert_eq!(d.len(), 1);
         assert_eq!(stores, DataStores::default());
     }

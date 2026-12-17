@@ -9,7 +9,7 @@
 //! completeness test asserts every catalog verb is registered
 //! exactly once (plus the documented extras below).
 //!
-//! Catalog verbs with no facade method (`browser.start_download`,
+//! Catalog verbs with no facade method (`browser.set_privacy_settings`,
 //! `mail.delete_permanently`, `notes.purge_note`, …) are still
 //! registered, listed `available: false`, and are never
 //! grantable (not even by `*`); calling one returns
@@ -209,7 +209,7 @@ fn unavailable(app: &str, name: &str, reason: &str) -> BusError {
 fn is_unavailable(app: &str, name: &str) -> bool {
     matches!(
         (app, name),
-        ("browser", "start_download" | "set_privacy_settings")
+        ("browser", "set_privacy_settings")
             | (
                 "mail",
                 "send_message" | "delete_permanently" | "sync_account"
@@ -503,6 +503,7 @@ impl SemanticApp for BrowserApp {
                         ("downloads", "boolean", false),
                         ("cookies", "boolean", false),
                         ("cache", "boolean", false),
+                        ("storage", "boolean", false),
                     ],
                 ),
                 destructive("start_download", &[("url", "string", true)]),
@@ -774,6 +775,7 @@ impl SemanticApp for BrowserApp {
                     downloads: opt_bool(args, "downloads", false),
                     cookies: opt_bool(args, "cookies", false),
                     cache: opt_bool(args, "cache", false),
+                    storage: opt_bool(args, "storage", false),
                 };
                 let report = self
                     .api
@@ -791,15 +793,39 @@ impl SemanticApp for BrowserApp {
                             "cache_bytes_removed",
                             Json::Num(report.cache_bytes_removed as f64),
                         ),
+                        (
+                            "storage_entries_removed",
+                            Json::Num(report.storage_entries_removed as f64),
+                        ),
                     ]),
                     "cleared browsing data cannot be restored",
                 )
             }
-            "start_download" => Err(unavailable(
-                "browser",
-                action,
-                "no web engine or network fetch yet",
-            )),
+            "start_download" => {
+                let url = arg_str(args, "url")?.to_string();
+                let done = self
+                    .api
+                    .start_download(&url, confirmed, now, None)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(done.id as f64)),
+                        ("filename", Json::s(&done.filename)),
+                        ("source_url", Json::s(&done.source_url)),
+                        ("received_bytes", Json::Num(done.received_bytes as f64)),
+                        ("state", Json::s(done.state.label())),
+                        (
+                            "saved_path",
+                            done.saved_path.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "error",
+                            done.error.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                    "delete the saved file to undo the download",
+                )
+            }
             "set_privacy_settings" => Err(unavailable(
                 "browser",
                 action,
@@ -826,6 +852,7 @@ impl SemanticApp for BrowserApp {
                     privacy: self.api.privacy.clone(),
                     session: Some(self.api.session.clone()),
                     theme: existing.theme,
+                    language: existing.language,
                     reader_prefs: existing.reader_prefs,
                     site_zoom: existing.site_zoom,
                     skipped_lines: 0,
@@ -4154,6 +4181,31 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                // Job management verbs: catalogued by the
+                // facade, gated there by can_manage_jobs
+                // (false on this bus until a host opts in).
+                destructive(
+                    "create_job",
+                    &[
+                        ("name", "string", true),
+                        ("destination", "string", true),
+                        ("source", "string", false),
+                    ],
+                ),
+                destructive(
+                    "update_job",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("destination", "string", true),
+                        ("source", "string", false),
+                    ],
+                ),
+                destructive(
+                    "set_job_enabled",
+                    &[("job_id", "string", true), ("enabled", "boolean", true)],
+                ),
+                destructive("delete_job", &[("job_id", "string", true)]),
             ],
             vec![
                 extra(
@@ -4394,6 +4446,57 @@ impl SemanticApp for BackupApp {
                         ("bytes", Json::Num(report.bytes as f64)),
                     ]),
                     "restored files are not undoable via the bus",
+                )
+            }
+            "create_job" | "update_job" => {
+                // Facade gates on can_manage_jobs (deny by
+                // default on this bus) before validating.
+                let draft = crabby_backup::JobDraft {
+                    name: arg_str(args, "name")?.to_string(),
+                    sources: opt_str(args, "source")
+                        .map(|src| vec![PathBuf::from(src)])
+                        .unwrap_or_default(),
+                    destination: PathBuf::from(arg_str(args, "destination")?),
+                    ..Default::default()
+                };
+                let job = if action == "create_job" {
+                    self.api.create_job(&draft, confirmed, now)
+                } else {
+                    self.api
+                        .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
+                }
+                .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::s(&job.id)), ("name", Json::s(&job.name))]),
+                    "job list change; snapshot data untouched",
+                )
+            }
+            "set_job_enabled" => {
+                let job = self
+                    .api
+                    .set_job_enabled(
+                        arg_str(args, "job_id")?,
+                        opt_bool(args, "enabled", true),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("enabled", Json::Bool(job.enabled)),
+                    ]),
+                    "toggle back to revert",
+                )
+            }
+            "delete_job" => {
+                let job = self
+                    .api
+                    .delete_job(arg_str(args, "job_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::s(&job.id))]),
+                    "snapshots under the destination stay on disk",
                 )
             }
             "apply_retention" => {
