@@ -263,6 +263,34 @@ wired into the surfaces instead of sitting beside them:
   text) but no caret/selection interface, an open inspector
   panel is not focus-trapped, and no real screen reader has
   verified any of it.
+- **Crabby Archive** (agent/archive-a11y, 2026-12-17, issue
+  #9): adopted `SuiteA11y` over a semantic hit registry
+  rebuilt each frame in Tab order — command bar (Extract
+  All/Selected, Test, Inspect, Format, Level, Create, Clear
+  Queue, Theme), create-queue remove controls, filter entry,
+  Sort/Preview/overwrite, visible entry rows as a roving
+  list (name/size/method/protection, selected state), and
+  the status bar, with honest disabled states (Create with
+  an empty queue, Extract Selected/Preview with no
+  selection). Tab/Shift+Tab traverse with a visible ring,
+  arrows/Home/End/PageUp/PageDown move within groups with
+  selection following focus in the entry list (paging and
+  edge arrows scroll so every entry is reachable),
+  Alt+E/T/I/P/F mnemonics focus, Enter/Space and AT
+  Action/EditableText/Selection commands activate through
+  the same `activate` path as pointer clicks, and the tree
+  is published to the AT-SPI bridge on Unix. Inspect,
+  preview and password dialogs are modal in the registry
+  (only their own controls reachable, focus lands inside on
+  open and returns on close; inspect/preview gained visible
+  Close buttons). The password field's accessible name
+  carries only a character count — the password never
+  reaches the tree, a status string, or a log, and AT
+  SetText lands in the masked prompt buffer only. Honest
+  limits: only visible entry/queue rows are in the tree,
+  the filter/password fields expose no caret/selection
+  interface, multi-select is pointer-only (Ctrl+click), and
+  no real screen reader has verified any of it.
 
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
