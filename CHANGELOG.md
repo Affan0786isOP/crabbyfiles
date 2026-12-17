@@ -8,9 +8,8 @@ version (currently 0.2.0, pre-release; packaging prep on
 ## [Unreleased]
 
 ### Integrated (chief round 13b staging, 2026-12-17)
-- **Chief integration**: eight finished round-13 depth
-  branches merged onto main 58ac8453 (Terminal/Store
-  round 13 still running, excluded/pending). Calculator
+- **Chief integration**: ten finished round-13 depth
+  branches merged onto main 58ac8453. Calculator
   graphing reports tangential-touch intersections
   (same-sign local minima of the difference,
   ternary-refined then derivative-bisected; near-misses
@@ -36,8 +35,22 @@ version (currently 0.2.0, pre-release; packaging prep on
   honestly absent); Image Viewer multi-page TIFF paging
   through every IFD plus Deflate compression (predictor
   honoured; BigTIFF/JPEG/CCITT/YCbCr/Lab still refused).
-  Gallery 1369 to 1390 PNGs (seven new Light/Dark/Glass
-  trios; Media added no shots), index recounted against
+  Terminal XTWINOPS reports (CSI Ps t: window state,
+  text-area/cell pixels, text-area cells, icon label /
+  window title; cell pixels follow font zoom, PTY
+  winsize carries pixels on Unix; window manipulation
+  from output not honoured, position/whole-screen
+  queries stay silent); Store signed staged-rollout
+  wave (optional signed `rollout-percent:` manifest
+  line, absent = 100 with pre-existing manifests
+  byte-identical; evaluated locally against a persisted
+  device id that is never transmitted, malformed ids
+  fail closed, fresh installs not wave-gated; no
+  production store server/signing key yet, so no real
+  publisher wave has been served).
+  Gallery 1369 to 1396 PNGs (nine new Light/Dark/Glass
+  trios; Media added no shots; Store trio losslessly
+  recompressed from raw dumps), index recounted against
   disk, refs == disk. No new dependencies, no telemetry.
 
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
