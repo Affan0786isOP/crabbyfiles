@@ -339,7 +339,7 @@ fn crc16_feed_bits(mut crc: u16, data: &[u8], start_bit: usize, len: usize) -> u
 /// bits of each SCE/CPE/LFE element, first 128 bits of a
 /// CPE's second ICS (fed again even where it overlaps the
 /// CPE's first 192 — the spec's double-protection quirk),
-/// and all of any DSE. Fill elements and the 3-bit
+/// and all of any DSE/PCE. Fill elements and the 3-bit
 /// `id_syn_ele` fields are excluded. Short elements are
 /// zero-padded to their protected length.
 fn crc16_feed_protected_block(
@@ -376,7 +376,7 @@ fn crc16_feed_protected_block(
                     crc = crc16_feed_bits(crc, &[], 0, 128usize.saturating_sub(second_len));
                 }
             }
-            AacElementKind::DataStream => {
+            AacElementKind::DataStream | AacElementKind::ProgramConfig => {
                 crc = crc16_feed_bits(crc, payload, element.content_start_bit, content_len);
             }
             AacElementKind::Fill => {}
@@ -1515,7 +1515,24 @@ impl Decoder for AacDecoder {
             }
         }
         if cue.frame_index > 0 && self.synthesis_gap().is_none() {
-            self.decode_next_frame()?;
+            // Priming PCM is discarded; a priming failure
+            // must not fail the seek (see Mp4AacDecoder).
+            // Reset partially-updated state and land
+            // unprimed; reading the landing frame surfaces
+            // its own decode error.
+            if self.decode_next_frame().is_err() {
+                for fb in &mut self.filterbanks {
+                    fb.reset();
+                }
+                for gen in &mut self.sbr_generators {
+                    gen.reset();
+                }
+                self.ps_synthesizer.reset();
+                self.last_ps = None;
+                self.last_sbr = None;
+                self.tools_state.reset();
+                self.next_frame = cue.frame_index;
+            }
             self.pending.clear();
             self.pending_pos = 0;
         } else {

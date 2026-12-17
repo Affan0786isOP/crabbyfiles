@@ -39,17 +39,53 @@ version (currently 0.2.0, pre-release; packaging prep on
   detection, and four new agent verbs (replace_all_regex,
   sort_lines, trim_trailing_whitespace, document_stats).
   Integration also wired the already-merged PDF
-  list_attachments/extract_attachment and Archive health
-  verbs into the crabby-agent adapter tables (registry
-  build panicked without them); registry catalog is 327
-  (319 + 4 editor + 2 PDF + 1 Archive + 1 Image Viewer
-  read_color_profile), verified by the bus registry test.
-- Gallery 1687 to 1737 PNGs (+41 from the five apps, plus
-  9 previously unindexed Archive/PDF trios from PRs
-  #217/#222 now indexed), index recounted refs == disk,
-  no missing/stale/duplicate refs. CI runs once on this
-  landing push; no real-Windows/Mac proof yet.
+  list_attachments/extract_attachment, Archive health,
+  Mail accounts/export/import/unsubscribe/invite/RSVP and
+  Media queue/next/previous verbs into the crabby-agent
+  adapter tables (registry build panicked without them);
+  registry catalog is 338 (319 + 4 editor + 2 PDF + 1
+  Archive + 1 Image Viewer read_color_profile + 8 Mail +
+  3 Media), verified by the bus registry test.
+- Gallery 1711 to 1752 PNGs (+41 from the five apps on
+  top of the Office/Mail/Media landings), index recounted
+  refs == disk, no missing/stale/duplicate refs. CI runs
+  once on this landing push; no real-Windows/Mac proof
+  yet.
 
+### Mail whole-app completion (chief, 2026-12-17)
+- **Multi-account**: account switcher (add/edit/switch),
+  persisted active account, per-account credential swap and
+  IDLE stop on switch.
+- **Interop**: .eml export, folder mbox export, .eml/mbox
+  import with Message-ID dedupe; List-Unsubscribe (mailto
+  draft, https shown never fetched); calendar invite card
+  with RSVP reply drafts (`METHOD:REPLY`).
+- **CONDSTORE depth**: per-message modseq persisted;
+  conditional `UNCHANGEDSINCE` flag push with conflict
+  adoption/reporting instead of silent overwrite; IDLE
+  auth-expiry now refreshes via a sync cycle and respawns.
+- **A11y/i18n/agent**: SuiteA11y registry over every
+  control (Tab/Enter, focus ring, announcements, clean
+  semantics publish); chrome catalog en/es/fr/de; agent
+  verbs for accounts, export/import, unsubscribe, invite
+  and RSVP drafts behind the existing permission model.
+- Screenshots: mail inbox/smart recaptured, accounts and
+  invite Light/Dark/Glass trios added (1675 to 1681).
+  Mock/local fixtures only; real-server, real-account,
+  screen-reader and native-speaker proof still owed
+  (docs/TESTING_BACKLOG.md).
+### Office whole-app run (chief, 2026-12-17)
+- **Office completed as one app run**: multi-tab Save now
+  writes the whole workbook (`.crabworkbook`, reopenable;
+  single-sheet keeps `.crabsheet`), Writer Replace-all GUI
+  (Ctrl+H), Slides presenter view (F5, notes hidden),
+  SuiteA11y keyboard focus/semantics/AT commands over every
+  control (Tab focus, Ctrl+Tab app cycle, high-contrast
+  palette), deny-by-default typed agent facade with audit log
+  (no file/network action), and an en/es/de/fr chrome i18n
+  catalog with English fallback. Honest limits in
+  `crates/crabby-office/GAPS.md`; owed real-hardware/screen-
+  reader checks in `docs/TESTING_BACKLOG.md`.
 ### Image Viewer whole-app run (2026-12-17)
 - **Image Viewer**: QOI + TGA own decoders (QOI lossless export
   joins PNG/JPEG/PPM/BMP; SVG/QOI/TGA join the gallery scan),
