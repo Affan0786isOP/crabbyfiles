@@ -12,8 +12,12 @@
 //!   directories and screen text are withheld: a title or screen
 //!   can contain paths, commands and secrets.
 //! - Screen text needs the separate default-off
-//!   `can_read_output` grant; every such read is audited with
-//!   line/character counts only, never the text itself.
+//!   `can_read_output` grant on top of `can_read` (it widens
+//!   the read grant, never replaces it); every such read is
+//!   audited with line/character counts only, never the text
+//!   itself. Returned titles/cwd/screen text have control
+//!   characters stripped: a title is untrusted shell output
+//!   and must not inject escapes into the host.
 //! - Starting a shell tab or running a program needs the
 //!   separate default-off `can_execute` grant **and** explicit
 //!   confirmation on every call, even when the host disabled
@@ -30,6 +34,10 @@
 //! - Audit details carry tab indexes, profile labels, program
 //!   basenames and argument counts. Argument values, typed
 //!   input and terminal output are never written to the audit.
+//!   The trail is bounded (`MAX_AUDIT_ENTRIES`, oldest drop
+//!   counted by `audit_dropped`), and spawning verbs refuse
+//!   past `MAX_TABS` tabs so confirmed calls cannot fork-bomb
+//!   the host.
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
@@ -45,6 +53,15 @@ pub const MAX_OUTPUT_CHARS: usize = 64 * 1024;
 /// Caps on one `run_argv` request.
 pub const MAX_ARGS: usize = 64;
 pub const MAX_ARG_BYTES: usize = 4096;
+pub const MAX_TOTAL_ARG_BYTES: usize = 128 * 1024;
+/// Cap on tabs the facade will hold open for spawning verbs:
+/// repeated confirmed `open_tab`/`run_argv` calls must not be
+/// a process fork bomb.
+pub const MAX_TABS: usize = 64;
+/// Audit trail bound; refusal spam must not grow memory
+/// without limit. Oldest entries drop, counted by
+/// [`AgentApi::audit_dropped`].
+pub const MAX_AUDIT_ENTRIES: usize = 1024;
 /// Default geometry for agent-opened tabs; the host window
 /// resizes via `TabSession::poll` when it adopts the tab set.
 pub const DEFAULT_COLS: usize = 80;
@@ -126,6 +143,7 @@ pub struct AgentApi {
     pub tabs: TabSet<TabSession>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -134,6 +152,7 @@ impl AgentApi {
             tabs,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
@@ -145,6 +164,12 @@ impl AgentApi {
         &self.audit
     }
 
+    /// Entries dropped from the head of the bounded audit
+    /// trail; nonzero means the trail is incomplete.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         self.audit.push(AuditEntry {
             at_unix: now,
@@ -153,6 +178,52 @@ impl AgentApi {
             ok,
             undo_note: undo.to_string(),
         });
+        if self.audit.len() > MAX_AUDIT_ENTRIES {
+            let excess = self.audit.len() - MAX_AUDIT_ENTRIES;
+            self.audit.drain(..excess);
+            self.audit_dropped += excess;
+        }
+    }
+
+    /// Output reads need both grants: `can_read_output` widens
+    /// `can_read`, it does not replace it. Screen text is more
+    /// sensitive than the metadata `can_read` alone withholds.
+    fn output_gate(&mut self, action: &str, index: usize, now: i64) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                format!("refused output read of tab {index}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        if !self.permissions.can_read_output {
+            self.log(
+                now,
+                action,
+                format!("refused output read of tab {index}: no output permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal output".into());
+        }
+        Ok(())
+    }
+
+    fn tab_cap_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.tabs.len() >= MAX_TABS {
+            self.log(
+                now,
+                action,
+                format!("refused: tab cap ({MAX_TABS}) reached"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("tab cap reached ({MAX_TABS}); close a tab first"));
+        }
+        Ok(())
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -173,8 +244,8 @@ impl AgentApi {
                     kind,
                     label: kind.label(),
                     installed: resolved.is_some(),
-                    program: if self.permissions.can_read_output {
-                        resolved.map(|r| r.program).unwrap_or_default()
+                    program: if self.permissions.can_read && self.permissions.can_read_output {
+                        sanitize_text(&resolved.map(|r| r.program).unwrap_or_default(), 4096)
                     } else {
                         String::new()
                     },
@@ -199,13 +270,17 @@ impl AgentApi {
                 cols: tab.cols(),
                 rows: tab.rows(),
                 scrollback_lines: tab.scrollback_len(),
+                // Titles are untrusted shell output (OSC): strip
+                // control characters so an escape sequence in a
+                // title cannot inject into the host's rendering
+                // or logs, and cap the length.
                 title: if self.permissions.can_read_output {
-                    tab.title()
+                    sanitize_text(&tab.title(), 256)
                 } else {
                     String::new()
                 },
                 cwd: if self.permissions.can_read_output {
-                    tab.cwd.display().to_string()
+                    sanitize_text(&tab.cwd.display().to_string(), 4096)
                 } else {
                     String::new()
                 },
@@ -223,16 +298,7 @@ impl AgentApi {
         max_lines: usize,
         now: i64,
     ) -> Result<Vec<String>, String> {
-        if !self.permissions.can_read_output {
-            self.log(
-                now,
-                "read_output",
-                format!("refused output read of tab {index}: no output permission"),
-                false,
-                "no state changed",
-            );
-            return Err("permission denied: agent may not read terminal output".into());
-        }
+        self.output_gate("read_output", index, now)?;
         let Some(tab) = self.tabs.iter().nth(index) else {
             self.log(
                 now,
@@ -243,7 +309,7 @@ impl AgentApi {
             );
             return Err(format!("no tab with index {index}"));
         };
-        let want = max_lines.clamp(1, MAX_OUTPUT_LINES).min(tab.rows());
+        let want = max_lines.min(MAX_OUTPUT_LINES).min(tab.rows());
         let mut lines: Vec<String> = Vec::new();
         let mut chars = 0usize;
         for row in 0..want {
@@ -251,12 +317,18 @@ impl AgentApi {
                 continue;
             };
             let text: String = cells.iter().map(|c| c.ch).collect();
-            let text = text.trim_end().to_string();
+            let text = sanitize_text(text.trim_end(), usize::MAX);
+            // Truncate the line that crosses the char cap at a
+            // char boundary instead of dropping it (or, as
+            // scrollback once did, returning past the cap).
+            let remaining = MAX_OUTPUT_CHARS.saturating_sub(chars);
+            let truncated = text.chars().count() > remaining;
+            let text: String = text.chars().take(remaining).collect();
             chars += text.chars().count();
-            if chars > MAX_OUTPUT_CHARS {
+            lines.push(text);
+            if truncated {
                 break;
             }
-            lines.push(text);
         }
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
@@ -290,16 +362,7 @@ impl AgentApi {
         max_lines: usize,
         now: i64,
     ) -> Result<(Vec<String>, usize), String> {
-        if !self.permissions.can_read_output {
-            self.log(
-                now,
-                "read_scrollback",
-                format!("refused scrollback read of tab {index}: no output permission"),
-                false,
-                "no state changed",
-            );
-            return Err("permission denied: agent may not read terminal output".into());
-        }
+        self.output_gate("read_scrollback", index, now)?;
         let Some(tab) = self.tabs.iter().nth(index) else {
             self.log(
                 now,
@@ -312,15 +375,19 @@ impl AgentApi {
         };
         let all = tab.search_lines();
         let total = all.len();
-        let want = max_lines.clamp(1, MAX_OUTPUT_LINES);
+        let want = max_lines.min(MAX_OUTPUT_LINES);
         let mut lines: Vec<String> = Vec::new();
         let mut chars = 0usize;
         for line in all.into_iter().skip(offset).take(want) {
+            let line = sanitize_text(&line, usize::MAX);
+            let remaining = MAX_OUTPUT_CHARS.saturating_sub(chars);
+            let truncated = line.chars().count() > remaining;
+            let line: String = line.chars().take(remaining).collect();
             chars += line.chars().count();
-            if chars > MAX_OUTPUT_CHARS && !lines.is_empty() {
+            lines.push(line);
+            if truncated {
                 break;
             }
-            lines.push(line);
         }
         let total_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
         self.log(
@@ -343,8 +410,11 @@ impl AgentApi {
         } else {
             "permission denied: agent may not read".to_string()
         };
-        let output_reason = if p.can_read_output {
+        let output_allowed = p.can_read && p.can_read_output;
+        let output_reason = if output_allowed {
             "allowed; every output read is audited".to_string()
+        } else if !p.can_read {
+            "permission denied: output widens read, which is not granted".to_string()
         } else {
             "permission denied: output needs its own grant".to_string()
         };
@@ -370,17 +440,19 @@ impl AgentApi {
         vec![
             info("list_profiles", "List shell profiles and install state", p.can_read, false, read_reason.clone()),
             info("list_tabs", "List tab metadata (titles/cwd need output grant)", p.can_read, false, read_reason),
-            info("read_output", "Read visible screen text of a tab (audited)", p.can_read_output, false, output_reason.clone()),
-            info("activate_tab", "Make a tab active", p.can_control, p.require_confirmation, control_reason.clone()),
-            info("scroll_tab", "Scroll a tab's scrollback view", p.can_control, p.require_confirmation, control_reason.clone()),
-            info("close_tab", "Close a tab (ends its shell/session)", p.can_control, true, if p.can_control { "allowed with explicit confirmation on every call".into() } else { control_reason }),
-            info("open_tab", "Open a new shell tab (starts a process)", p.can_execute, true, execute_reason.clone()),
-            info("run_argv", "Run one program with an argv array on a new tab, no shell", p.can_execute, true, execute_reason),
+            info("read_output", "Read visible screen text of a tab (audited)", output_allowed, false, output_reason.clone()),
+            info("read_scrollback", "Read a bounded page of scrollback history (audited)", output_allowed, false, output_reason),
+            // requires_confirmation is only meaningful on an
+            // allowed verb; a denied verb reports false.
+            info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
+            info("scroll_tab", "Scroll a tab's scrollback view", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
+            info("close_tab", "Close a tab (ends its shell/session)", p.can_control, p.can_control, if p.can_control { "allowed with explicit confirmation on every call".into() } else { control_reason }),
+            info("open_tab", "Open a new shell tab (starts a process)", p.can_execute, p.can_execute, execute_reason.clone()),
+            info("run_argv", "Run one program with an argv array on a new tab, no shell", p.can_execute, p.can_execute, execute_reason),
             info("execute_shell_string", "Run a shell command string", false, false,
                 "not available to agents: shell-string execution is never offered; use run_argv with an argv array".into()),
             info("send_input", "Type text or keys into a tab", false, false,
                 "not available to agents: keystroke injection into a shell is user-only".into()),
-            info("read_scrollback", "Read a bounded page of scrollback history (audited)", p.can_read_output, false, output_reason),
             info("change_settings", "Change terminal settings or profiles", false, false,
                 "not available to agents: settings are user-only".into()),
         ]
@@ -497,6 +569,10 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("scroll_tab", confirmed, now)?;
+        // Clamp before the session's offset arithmetic: an
+        // isize::MAX request would overflow it. Scrollback is
+        // capped far below this bound.
+        let lines = lines.clamp(-100_000, 100_000);
         let found = match self.tabs.iter_mut().nth(index) {
             Some(tab) => {
                 tab.scroll_by(lines);
@@ -567,6 +643,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<(usize, bool), String> {
         self.execute_gate("open_tab", confirmed, now)?;
+        self.tab_cap_gate("open_tab", now)?;
         let cwd = match cwd {
             Some(dir) if dir.is_dir() => dir.to_path_buf(),
             Some(dir) => {
@@ -612,6 +689,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<usize, String> {
         self.execute_gate("run_argv", confirmed, now)?;
+        self.tab_cap_gate("run_argv", now)?;
         if let Err(e) = validate_argv(program, args) {
             self.log(
                 now,
@@ -636,22 +714,32 @@ impl AgentApi {
             }
             None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
-        if !crate::profiles::program_exists(program) {
+        let Some(spawn_program) = resolve_program(program) else {
             self.log(
                 now,
                 "run_argv",
-                format!("program not found: {}", program_basename(program)),
+                format!(
+                    "program not found or not executable: {}",
+                    program_basename(program)
+                ),
                 false,
                 "no state changed",
             );
-            return Err(format!("program not found: {program}"));
-        }
+            return Err(format!(
+                "program not found or not executable: {}",
+                program_basename(program)
+            ));
+        };
         // The session kind is only the tab's profile label; the
-        // spawned program is exactly `program` + `args`.
+        // spawned program is exactly the resolved `program`
+        // plus `args`. On Unix a bare name is pinned to the
+        // PATH entry checked here, so a later PATH change (or
+        // a same-named file appearing in a PATH directory)
+        // cannot substitute a different program at spawn.
         let kind = ProfileKind::default_for(Os::current());
         let profile = ResolvedProfile {
             kind,
-            program: program.to_string(),
+            program: spawn_program,
             args: args.to_vec(),
         };
         let tab = TabSession::spawn(kind, Some(profile), &cwd, DEFAULT_COLS, DEFAULT_ROWS);
@@ -701,7 +789,51 @@ fn program_basename(program: &str) -> String {
     if base.is_empty() {
         "(empty)".into()
     } else {
-        base.to_string()
+        // Audit-bound: a hostile basename must not inject
+        // control characters (log/escape spoofing) or bloat
+        // the entry.
+        sanitize_text(base, 128)
+    }
+}
+
+/// Strip control characters (tab kept) to spaces and cap at
+/// `max_chars` characters. Applied to every string the facade
+/// returns that a shell or program could have influenced:
+/// titles, cwd, profile paths and screen/scrollback text.
+fn sanitize_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .collect()
+}
+
+/// Resolve `program` to the path that will actually spawn.
+/// Unix: a bare name is pinned to the first executable PATH
+/// entry; a path must be an executable file. Other platforms
+/// keep the existence check and spawn the name as given (the
+/// OS search order there is a documented limit).
+fn resolve_program(program: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = |path: &Path| {
+            std::fs::metadata(path)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        };
+        if program.contains('/') {
+            let path = Path::new(program);
+            return executable(path).then(|| program.to_string());
+        }
+        let paths = std::env::var_os("PATH")?;
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(program))
+            .find(|candidate| executable(candidate))
+            .map(|candidate| candidate.display().to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        crate::profiles::program_exists(program).then(|| program.to_string())
     }
 }
 
@@ -724,6 +856,19 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "command",
     "wsl",
     "busybox",
+    "toybox",
+    "nu",
+    "elvish",
+    "xonsh",
+    "osh",
+    "yash",
+    "ion",
+    "murex",
+    "screen",
+    "tmux",
+    "script",
+    "ssh",
+    "mosh",
     // interpreters with code-string flags
     "python",
     "python3",
@@ -742,6 +887,27 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "awk",
     "gawk",
     "mawk",
+    "pythonw",
+    "py",
+    "tclsh",
+    "wish",
+    "expect",
+    "guile",
+    "racket",
+    "sbcl",
+    "clisp",
+    "julia",
+    "rscript",
+    "octave",
+    "escript",
+    "elixir",
+    "raku",
+    "rakudo",
+    "groovy",
+    "scala",
+    "dotnet",
+    "mono",
+    "wine",
     // exec wrappers
     "env",
     "sudo",
@@ -759,14 +925,43 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "nsenter",
     "unshare",
     "find",
+    "parallel",
+    "watch",
+    "flock",
+    "taskset",
+    "chrt",
+    "prlimit",
+    "systemd-run",
+    "dbus-run-session",
+    "flatpak",
+    "snap",
+    "docker",
+    "podman",
+    "at",
+    "socat",
+    "ncat",
+    "nc",
+];
+
+/// Extensions that are scripts, not programs: running one is
+/// running a shell/interpreter string from a file.
+const REFUSED_EXTENSIONS: &[&str] = &[
+    "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash", "zsh",
+    "fish", "py", "pl", "rb", "php", "lua", "tcl", "awk",
 ];
 
 fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     if program.trim().is_empty() {
         return Err("program is empty".into());
     }
-    if program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
-        return Err("program and args must not contain NUL".into());
+    if program.trim() != program {
+        return Err("program must not have leading/trailing whitespace".into());
+    }
+    if program.chars().any(|c| c.is_control()) {
+        return Err("program must not contain control characters".into());
+    }
+    if args.iter().any(|a| a.contains('\0')) {
+        return Err("args must not contain NUL".into());
     }
     // The Windows ConPTY spawn builds a quoted command line;
     // refuse quotes rather than risk argument splitting there.
@@ -780,10 +975,45 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     if program.len() > MAX_ARG_BYTES || args.iter().any(|a| a.len() > MAX_ARG_BYTES) {
         return Err(format!("program/arg too long (max {MAX_ARG_BYTES} bytes)"));
     }
-    let base = program_basename(program).to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
-    // Versioned interpreters (python3.12) count as the stem.
-    let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if args.iter().map(|a| a.len()).sum::<usize>() > MAX_TOTAL_ARG_BYTES {
+        return Err(format!(
+            "args too long in total (max {MAX_TOTAL_ARG_BYTES} bytes)"
+        ));
+    }
+    // Windows strips trailing dots/spaces from a program name,
+    // and `.com`/`.scr`/`.pif` are executables like `.exe`:
+    // normalise all of that away before the denylist check so
+    // `cmd.com`, `bash.` and `bash ` cannot slip past it.
+    let base = program_basename(program)
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        if REFUSED_EXTENSIONS.contains(&ext) {
+            return Err(format!(
+                "refusing to run {base}: script files are not agent-runnable"
+            ));
+        }
+    }
+    let mut stem = base.as_str();
+    loop {
+        let stripped = stem
+            .strip_suffix(".exe")
+            .or_else(|| stem.strip_suffix(".com"))
+            .or_else(|| stem.strip_suffix(".scr"))
+            .or_else(|| stem.strip_suffix(".pif"))
+            .unwrap_or(stem)
+            .trim_end_matches(['.', ' ']);
+        // Versioned interpreters count as the stem:
+        // python3.12, python-3.12, ruby-3.2, node-18.
+        let unversioned = stripped
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .trim_end_matches('-')
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if unversioned == stem {
+            break;
+        }
+        stem = unversioned;
+    }
     if REFUSED_PROGRAMS.contains(&stem) || REFUSED_PROGRAMS.contains(&base.as_str()) {
         return Err(format!(
             "refusing to run {base}: shells, interpreters and exec-wrappers are not agent-runnable"
@@ -938,7 +1168,11 @@ mod tests {
         let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
         assert!(find("list_tabs").allowed);
         assert!(!find("read_output").allowed);
-        assert!(!find("run_argv").allowed && find("run_argv").requires_confirmation);
+        // Denied verbs report requires_confirmation=false; the
+        // confirmation requirement is meaningful only when
+        // the verb is allowed.
+        assert!(!find("run_argv").allowed && !find("run_argv").requires_confirmation);
+        assert!(!find("activate_tab").requires_confirmation);
         assert!(!find("execute_shell_string").allowed);
         assert!(!find("send_input").allowed);
     }
@@ -965,5 +1199,126 @@ mod tests {
             .audit()
             .iter()
             .all(|e| !e.detail.contains("not installed")));
+    }
+    #[test]
+    fn output_grant_widens_read_not_replaces_it() {
+        let now = 1_700_000_100;
+        let perms = AgentPermissions {
+            can_read: false,
+            can_read_output: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(missing_profile_tab(), perms);
+        assert!(api.read_output(0, 10, now).is_err());
+        assert!(api.read_scrollback(0, 0, 10, now).is_err());
+        assert!(api.list_tabs().is_err());
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
+        assert!(!find("read_output").allowed);
+        assert!(!find("read_scrollback").allowed);
+        // Zero lines requested is zero lines returned.
+        let perms = AgentPermissions {
+            can_read_output: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(missing_profile_tab(), perms);
+        assert!(api.read_output(0, 0, now).unwrap().is_empty());
+        assert!(api.read_scrollback(0, 0, 0, now).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_with_dropped_count() {
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let now = 1_700_000_100;
+        for _ in 0..(MAX_AUDIT_ENTRIES + 5) {
+            assert!(api.execute_shell_string("id", now).is_err());
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 5);
+    }
+
+    #[test]
+    fn argv_validation_closes_extension_and_version_bypasses() {
+        for prog in [
+            "cmd.com",
+            "bash.",
+            "bash ",
+            "powershell.scr",
+            "evil.bat",
+            "evil.cmd",
+            "script.ps1",
+            "script.py",
+            "run.sh",
+            "pythonw",
+            "pythonw.exe",
+            "py",
+            "python-3.12",
+            "ruby-3.2",
+            "nu",
+            "tmux",
+            "ssh",
+            "docker",
+            "/usr/bin/env",
+            "toybox",
+        ] {
+            assert!(validate_argv(prog, &[]).is_err(), "{prog}");
+        }
+        for prog in ["echo", "/bin/ls", "git", "my-tool2", "archive-extract"] {
+            assert!(validate_argv(prog, &[]).is_ok(), "{prog}");
+        }
+        assert!(validate_argv(" echo", &[]).is_err());
+        assert!(validate_argv("ec\u{1b}ho", &[]).is_err());
+        let big: Vec<String> = (0..40).map(|_| "x".repeat(4096)).collect();
+        assert!(validate_argv("echo", &big).is_err(), "total arg bytes");
+        // Hostile basename cannot inject controls into audit.
+        assert!(!program_basename("/tmp/evil\u{1b}[31m\nname").contains('\u{1b}'));
+        assert_eq!(sanitize_text("a\u{1b}b\tc\u{7f}d", 100), "a b\tc d");
+        assert_eq!(sanitize_text("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn tab_cap_and_scroll_clamp() {
+        let now = 1_700_000_100;
+        let perms = AgentPermissions {
+            can_control: true,
+            can_execute: true,
+            require_confirmation: false,
+            ..Default::default()
+        };
+        let mut tabs = TabSet::new();
+        for _ in 0..MAX_TABS {
+            tabs.push(TabSession::spawn(
+                ProfileKind::Bash,
+                None,
+                Path::new("."),
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+            ));
+        }
+        let mut api = AgentApi::new(tabs, perms);
+        assert!(api.open_tab(ProfileKind::Bash, None, true, now).is_err());
+        assert!(api.run_argv("echo", &[], None, true, now).is_err());
+        assert_eq!(api.list_tabs().unwrap().len(), MAX_TABS);
+        // Extreme scroll requests clamp instead of overflowing
+        // the session offset arithmetic.
+        api.scroll_tab(0, isize::MAX, false, now).unwrap();
+        api.scroll_tab(0, isize::MIN, false, now).unwrap();
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.detail.contains("scrolled 100000 lines")));
+    }
+
+    #[test]
+    fn resolve_program_pins_and_requires_executable() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            resolve_program(exe.to_str().unwrap()).as_deref(),
+            exe.to_str()
+        );
+        assert!(resolve_program("crabby-no-such-program-xyz").is_none());
+        assert!(resolve_program("/no/such/dir/program").is_none());
+        // A directory is not a program.
+        assert!(resolve_program(".").is_none() || cfg!(not(unix)));
     }
 }

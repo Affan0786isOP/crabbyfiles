@@ -23,7 +23,17 @@
 //!   evaluated against [`Document::media_env`], `@supports`
 //!   against the applied property set, `@layer` flattened, and
 //!   `@container` approximated against the viewport; cascade by
-//!   specificity then order; inherited text properties; box model
+//!   specificity then order; CSS custom properties (`--name`,
+//!   case-sensitive, inherited) with `var()` substitution,
+//!   fallbacks and cycle detection (CSS Variables 1: a cyclic or
+//!   unresolvable custom property is guaranteed-invalid, and a
+//!   declaration whose substitution fails is invalid at
+//!   computed-value time, i.e. `unset`); declaration-level
+//!   `calc()`/`min()`/`max()`/`clamp()` math (CSS Values 4
+//!   type rules, mixed length-percentage sums resolved at
+//!   layout; a `min`/`clamp` whose ordering needs the unknown
+//!   percentage basis is dropped, not approximated); inherited text
+//!   properties; box model
 //!   (margin/padding/width/height/max-width/border/background/
 //!   border-radius with elliptical/percentage radii, overlap
 //!   scaling, and rounded overflow clipping),
@@ -84,7 +94,13 @@
 //! not wired (SERVICE_WORKER.md); no transforms; flex
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
-//! synchronous fetch. SVG images decode via the render crate's
+//! synchronous fetch. Custom properties have no `@property`
+//! registration and no JS `getComputedStyle`/`style.setProperty`
+//! surface yet, `revert` on a custom property approximates as
+//! `inherit`, and a substituted value that is invalid for its
+//! property (e.g. `color: var(--length)`) leaves the earlier
+//! cascaded value instead of unsetting. SVG images decode via
+//! the render crate's
 //! SVG subset (shapes/paths/gradients/use; no text/filters). Form widgets are
 //! interactive and GET/POST (urlencoded) submission is wired in
 //! the shell; cookies/cache are real (see above).
@@ -160,37 +176,76 @@ impl CssColor {
                 _ => None,
             };
         }
-        if let Some(inner) = s
-            .strip_prefix("rgb(")
-            .or_else(|| s.strip_prefix("rgba("))
-            .and_then(|x| x.strip_suffix(')'))
-        {
-            let parts: Vec<&str> = inner.split([',', '/']).map(|p| p.trim()).collect();
-            if parts.len() < 3 {
+        // Functional notations (CSS Color 4): rgb()/rgba(),
+        // hsl()/hsla() and hwb(), each in the legacy comma form
+        // (`hsl(120, 100%, 25%)`) and the modern space form with
+        // an optional slash alpha (`hsl(120 100% 25% / 50%)`).
+        // `none` components read as zero, as the spec's missing-
+        // component rule requires for these sRGB notations.
+        for name in ["rgb", "rgba", "hsl", "hsla", "hwb"] {
+            let Some(inner) = s
+                .strip_prefix(name)
+                .and_then(|x| x.strip_prefix('('))
+                .and_then(|x| x.strip_suffix(')'))
+            else {
+                continue;
+            };
+            // hwb() has no legacy comma syntax (CSS Color 4
+            // section 8); rgb()/hsl() accept both forms.
+            if name == "hwb" && inner.contains(',') {
                 return None;
             }
-            let chan = |p: &str| -> Option<u8> {
-                if let Some(pct) = p.strip_suffix('%') {
-                    Some((pct.parse::<f32>().ok()? * 2.55).round().clamp(0.0, 255.0) as u8)
-                } else {
-                    Some(p.parse::<f32>().ok()?.round().clamp(0.0, 255.0) as u8)
-                }
+            let (parts, alpha) = split_color_args(inner)?;
+            if parts.len() != 3 {
+                return None;
+            }
+            let a = match alpha {
+                Some(text) => parse_alpha(text)?,
+                None => 255,
             };
-            let a = if parts.len() > 3 {
-                let p = parts[3];
-                if let Some(pct) = p.strip_suffix('%') {
-                    (pct.parse::<f32>().ok()? * 2.55).round().clamp(0.0, 255.0) as u8
-                } else {
-                    (p.parse::<f32>().ok()? * 255.0).round().clamp(0.0, 255.0) as u8
+            let to_u8 = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            return Some(match name {
+                "rgb" | "rgba" => CssColor {
+                    r: parse_rgb_channel(parts[0])?,
+                    g: parse_rgb_channel(parts[1])?,
+                    b: parse_rgb_channel(parts[2])?,
+                    a,
+                },
+                "hsl" | "hsla" => {
+                    let (r, g, b) = hsl_to_rgb(
+                        parse_hue(parts[0])?,
+                        parse_percent(parts[1])?.clamp(0.0, 1.0),
+                        parse_percent(parts[2])?.clamp(0.0, 1.0),
+                    );
+                    CssColor {
+                        r: to_u8(r),
+                        g: to_u8(g),
+                        b: to_u8(b),
+                        a,
+                    }
                 }
-            } else {
-                255
-            };
-            return Some(CssColor {
-                r: chan(parts[0])?,
-                g: chan(parts[1])?,
-                b: chan(parts[2])?,
-                a,
+                _ => {
+                    // hwb(): whiteness/blackness mix over the pure
+                    // hue; at w + b >= 100% the result is the gray
+                    // w / (w + b) (CSS Color 4 section 8).
+                    let hue = parse_hue(parts[0])?;
+                    let w = parse_percent(parts[1])?.clamp(0.0, 1.0);
+                    let bl = parse_percent(parts[2])?.clamp(0.0, 1.0);
+                    let (r, g, b) = if w + bl >= 1.0 {
+                        let gray = w / (w + bl);
+                        (gray, gray, gray)
+                    } else {
+                        let (r, g, b) = hsl_to_rgb(hue, 1.0, 0.5);
+                        let mix = |c: f32| c * (1.0 - w - bl) + w;
+                        (mix(r), mix(g), mix(b))
+                    };
+                    CssColor {
+                        r: to_u8(r),
+                        g: to_u8(g),
+                        b: to_u8(b),
+                        a,
+                    }
+                }
             });
         }
         Some(match s.as_str() {
@@ -233,6 +288,125 @@ impl CssColor {
             _ => return None,
         })
     }
+}
+
+/// Split a color function's arguments into its three components
+/// and optional alpha. Legacy comma syntax (`10, 20, 30, 0.5`)
+/// and modern space syntax (`10 20 30 / 50%`) are both accepted;
+/// mixing them (commas with a slash, or a fourth space-separated
+/// component) is invalid, as in browsers.
+fn split_color_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    if inner.contains(',') {
+        if inner.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+        {
+            return None;
+        }
+        match parts.len() {
+            3 => Some((parts, None)),
+            4 => Some((parts[..3].to_vec(), Some(parts[3]))),
+            _ => None,
+        }
+    } else {
+        let (main, alpha) = match inner.split_once('/') {
+            Some((main, alpha)) => {
+                let alpha = alpha.trim();
+                if alpha.is_empty() || alpha.contains(char::is_whitespace) {
+                    return None;
+                }
+                (main, Some(alpha))
+            }
+            None => (inner, None),
+        };
+        let parts: Vec<&str> = main.split_whitespace().collect();
+        (parts.len() == 3).then_some((parts, alpha))
+    }
+}
+
+/// One rgb() channel: a 0-255 number, a percentage, or `none`.
+fn parse_rgb_channel(text: &str) -> Option<u8> {
+    if text == "none" {
+        return Some(0);
+    }
+    let value = if let Some(pct) = text.strip_suffix('%') {
+        pct.parse::<f32>().ok()? * 2.55
+    } else {
+        text.parse::<f32>().ok()?
+    };
+    value
+        .is_finite()
+        .then(|| value.round().clamp(0.0, 255.0) as u8)
+}
+
+/// Alpha: a 0-1 number, a percentage, or `none` (fully
+/// transparent, per the missing-component rule).
+fn parse_alpha(text: &str) -> Option<u8> {
+    if text == "none" {
+        return Some(0);
+    }
+    let value = if let Some(pct) = text.strip_suffix('%') {
+        pct.parse::<f32>().ok()? * 2.55
+    } else {
+        text.parse::<f32>().ok()? * 255.0
+    };
+    value
+        .is_finite()
+        .then(|| value.round().clamp(0.0, 255.0) as u8)
+}
+
+/// A percentage component as a fraction (`50%` -> 0.5), or `none`
+/// as zero. Bare numbers are invalid here: hsl()/hwb() require
+/// percentages for saturation/lightness/whiteness/blackness.
+fn parse_percent(text: &str) -> Option<f32> {
+    if text == "none" {
+        return Some(0.0);
+    }
+    let value: f32 = text.strip_suffix('%')?.parse().ok()?;
+    value.is_finite().then_some(value / 100.0)
+}
+
+/// A hue angle in degrees, wrapped into [0, 360): a bare number
+/// (degrees) or an angle with a deg/grad/rad/turn unit, or `none`.
+fn parse_hue(text: &str) -> Option<f32> {
+    if text == "none" {
+        return Some(0.0);
+    }
+    let (number, factor) = if let Some(n) = text.strip_suffix("deg") {
+        (n, 1.0)
+    } else if let Some(n) = text.strip_suffix("grad") {
+        (n, 0.9)
+    } else if let Some(n) = text.strip_suffix("rad") {
+        (n, 180.0 / std::f32::consts::PI)
+    } else if let Some(n) = text.strip_suffix("turn") {
+        (n, 360.0)
+    } else {
+        (text, 1.0)
+    };
+    let degrees: f32 = number.parse::<f32>().ok()? * factor;
+    degrees.is_finite().then(|| degrees.rem_euclid(360.0))
+}
+
+/// HSL to sRGB components in [0, 1] (CSS Color 4 section 7):
+/// hue in degrees [0, 360), saturation/lightness in [0, 1].
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> (f32, f32, f32) {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let segment = hue / 60.0;
+    let x = chroma * (1.0 - (segment % 2.0 - 1.0).abs());
+    let (r, g, b) = match segment {
+        s if s < 1.0 => (chroma, x, 0.0),
+        s if s < 2.0 => (x, chroma, 0.0),
+        s if s < 3.0 => (0.0, chroma, x),
+        s if s < 4.0 => (0.0, x, chroma),
+        s if s < 5.0 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = lightness - chroma / 2.0;
+    (r + m, g + m, b + m)
 }
 
 // ------------------------------------------------------------------ DOM
@@ -3083,6 +3257,12 @@ fn supports_condition(cond: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Custom properties are supported (any `--name` test, and
+    // a `var()` value on a known property below, since the
+    // property check is what this evaluator decides).
+    if is_custom_property_name(&property) {
+        return true;
+    }
     // Properties apply_declarations understands (keep in sync).
     const KNOWN: &[&str] = &[
         "color",
@@ -3663,6 +3843,7 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
     // url(data:font/woff;base64,...) values survive intact.
     let mut decls: Vec<&str> = Vec::new();
     let mut depth = 0i32;
+    let mut brace_depth = 0i32;
     let mut quote: Option<char> = None;
     let mut start = 0usize;
     for (i, ch) in text.char_indices() {
@@ -3676,7 +3857,12 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
                 '"' | '\'' => quote = Some(ch),
                 '(' => depth += 1,
                 ')' => depth -= 1,
-                ';' if depth <= 0 => {
+                // A custom property value may carry a `{...}`
+                // block; semicolons inside it are value, not
+                // declaration separators.
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                ';' if depth <= 0 && brace_depth <= 0 => {
                     decls.push(&text[start..i]);
                     start = i + 1;
                 }
@@ -3689,17 +3875,31 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|decl| {
             let (name, value) = decl.split_once(':')?;
-            let name = name.trim().to_ascii_lowercase();
-            let value = value
-                .trim()
-                .strip_suffix("!important")
-                .unwrap_or(value.trim())
-                .trim()
-                .to_string();
-            if name.is_empty() || value.is_empty() {
+            let raw_name = name.trim();
+            // Custom property names are case-sensitive
+            // (`--Brand` is not `--brand`); every other
+            // property name is ASCII case-insensitive.
+            let name = if raw_name.starts_with("--") {
+                raw_name.to_string()
+            } else {
+                raw_name.to_ascii_lowercase()
+            };
+            let mut value = value.trim();
+            // `!important` / `! important`, any case. A quoted
+            // value ending in the literal text keeps it: the
+            // suffix check then sees the closing quote first.
+            let lower = value.to_ascii_lowercase();
+            if lower.ends_with("!important") {
+                value = value[..value.len() - "!important".len()].trim_end();
+            } else if lower.ends_with("! important") {
+                value = value[..value.len() - "! important".len()].trim_end();
+            }
+            // An empty custom property value (`--x:;`) is a
+            // real value; an empty ordinary value is not.
+            if name.is_empty() || (value.is_empty() && !name.starts_with("--")) {
                 None
             } else {
-                Some((name, value))
+                Some((name, value.to_string()))
             }
         })
         .collect()
@@ -3792,11 +3992,14 @@ pub enum Clear {
 
 /// A `top`/`right`/`bottom`/`left` offset. Percentages resolve
 /// against the containing block (width for left/right, height
-/// for top/bottom) at layout time.
+/// for top/bottom) at layout time. `Calc` is a mixed
+/// length-percentage sum (`calc(50% - 10px)`): the two
+/// components stay separate until the basis is known.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Offset {
     Px(f32),
     Pct(f32),
+    Calc { px: f32, pct: f32 },
 }
 
 impl Offset {
@@ -3804,6 +4007,7 @@ impl Offset {
         match self {
             Offset::Px(px) => *px,
             Offset::Pct(pct) => basis * pct / 100.0,
+            Offset::Calc { px, pct } => px + basis * pct / 100.0,
         }
     }
 }
@@ -4346,6 +4550,68 @@ pub struct ComputedStyle {
     /// overflow, the descendant clip shape.
     pub border_radius: BorderRadius,
     pub monospace: bool,
+    /// CSS custom properties in scope for this element
+    /// (inherited, then this element's cascade), already
+    /// `var()`-substituted at computed-value time. `None` is
+    /// the guaranteed-invalid value (`initial`, a reference
+    /// cycle, or an unresolvable reference with no fallback):
+    /// `var(--name, fallback)` uses the fallback and a bare
+    /// `var(--name)` makes its declaration invalid at
+    /// computed-value time. Names keep their authored case.
+    pub custom_properties: Vec<(String, Option<String>)>,
+}
+
+impl ComputedStyle {
+    /// Specified width resolved against the containing-block
+    /// width, when `width` was given. The px and percentage
+    /// components are both present for a mixed sum
+    /// (`width: calc(100% - 240px)`); a plain length sets only
+    /// `width`, a plain percentage only `width_pct`, as before.
+    pub fn used_width(&self, basis: f32) -> Option<f32> {
+        match (self.width, self.width_pct) {
+            // A calc() sum can resolve below zero
+            // (`calc(10% - 500px)`); the used width clamps at
+            // zero, per the property's range. A plain negative
+            // length keeps its pre-calc behavior.
+            (Some(px), Some(pct)) => Some((px + basis * pct / 100.0).max(0.0)),
+            (Some(px), None) => Some(px),
+            (None, Some(pct)) => Some((basis * pct / 100.0).max(0.0)),
+            (None, None) => None,
+        }
+    }
+
+    /// Specified `flex-basis` resolved against the flex
+    /// container's inner main size; same component split as
+    /// [`ComputedStyle::used_width`].
+    pub fn used_flex_basis(&self, basis: f32) -> Option<f32> {
+        match (self.flex_basis, self.flex_basis_pct) {
+            (Some(px), Some(pct)) => Some((px + basis * pct / 100.0).max(0.0)),
+            (Some(px), None) => Some(px),
+            (None, Some(pct)) => Some((basis * pct / 100.0).max(0.0)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Store a parsed length-percentage into a `(px, pct)` field
+/// pair: a plain percentage leaves the px field `None` (the
+/// pre-calc representation layout already understood), a mixed
+/// `calc()` sum sets both.
+fn store_length_pct(
+    px_field: &mut Option<f32>,
+    pct_field: &mut Option<f32>,
+    value: Option<(f32, f32)>,
+) {
+    match value {
+        Some((px, pct)) => {
+            *px_field = (pct == 0.0 || px != 0.0).then_some(px);
+            *pct_field = (pct != 0.0).then_some(pct);
+        }
+        None => {
+            *px_field = None;
+            *pct_field = None;
+        }
+    }
 }
 
 impl Default for ComputedStyle {
@@ -4413,6 +4679,7 @@ impl Default for ComputedStyle {
             border_color: None,
             border_radius: BorderRadius::default(),
             monospace: false,
+            custom_properties: Vec::new(),
         }
     }
 }
@@ -4480,6 +4747,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
         align: parent.align,
         line_height: parent.line_height,
         monospace: parent.monospace,
+        custom_properties: parent.custom_properties.clone(),
         ..ComputedStyle::default()
     };
     let tag = el.tag.as_str();
@@ -4587,13 +4855,17 @@ fn parse_offset(v: &str, font_size: f32) -> Option<Offset> {
     if t == "auto" {
         return None;
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        return pct
-            .parse::<f32>()
-            .ok()
-            .map(|p| Offset::Pct(p.clamp(-400.0, 400.0)));
-    }
-    parse_length(&t, font_size).map(|px| Offset::Px(px.clamp(-4000.0, 4000.0)))
+    let (px, pct) = parse_length_pct(&t, font_size)?;
+    Some(if pct == 0.0 {
+        Offset::Px(px.clamp(-4000.0, 4000.0))
+    } else if px == 0.0 {
+        Offset::Pct(pct.clamp(-400.0, 400.0))
+    } else {
+        Offset::Calc {
+            px: px.clamp(-4000.0, 4000.0),
+            pct: pct.clamp(-400.0, 400.0),
+        }
+    })
 }
 
 fn parse_align(v: &str) -> Option<Align> {
@@ -4605,12 +4877,446 @@ fn parse_align(v: &str) -> Option<Align> {
     }
 }
 
-/// CSS length to px. `em`/`rem` relative to 16px root (approx),
-/// `%` handled by callers that know the containing width.
-fn parse_length(v: &str, font_size: f32) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
-    if v == "0" {
-        return Some(0.0);
+/// Split a declaration value into top-level whitespace-separated
+/// tokens, keeping parenthesised functions (`calc(1px + 2px)`)
+/// and quoted strings whole. Shorthand parsers use this instead
+/// of `split_whitespace`, which would shred a `calc()` sum.
+fn split_value_tokens(v: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    for (i, c) in v.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    start.get_or_insert(i);
+                }
+                '(' => {
+                    depth += 1;
+                    start.get_or_insert(i);
+                }
+                ')' => depth = (depth - 1).max(0),
+                c if c.is_whitespace() && depth == 0 => {
+                    if let Some(s) = start.take() {
+                        out.push(&v[s..i]);
+                    }
+                }
+                _ => {
+                    start.get_or_insert(i);
+                }
+            },
+        }
+    }
+    if let Some(s) = start {
+        out.push(&v[s..]);
+    }
+    out
+}
+
+/// One evaluated `calc()`-family value (CSS Values 4 math
+/// functions). A length-percentage sum stays as separate px
+/// and percentage components (`calc(100% - 240px)` is
+/// `{ px: -240.0, pct: 100.0 }`) until a caller that knows the
+/// percentage basis resolves it; that linearity is exactly
+/// what `calc()` addition/subtraction and scaling by a number
+/// preserve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CalcValue {
+    Number(f32),
+    LengthPct { px: f32, pct: f32 },
+}
+
+impl CalcValue {
+    fn is_finite(self) -> bool {
+        match self {
+            CalcValue::Number(n) => n.is_finite(),
+            CalcValue::LengthPct { px, pct } => px.is_finite() && pct.is_finite(),
+        }
+    }
+
+    fn add(self, rhs: CalcValue, sign: f32) -> Option<CalcValue> {
+        // Adding a number to a length-percentage is a type
+        // error in CSS (`calc(1px + 2)` is invalid), never a
+        // coercion.
+        let out = match (self, rhs) {
+            (CalcValue::Number(a), CalcValue::Number(b)) => CalcValue::Number(a + sign * b),
+            (CalcValue::LengthPct { px: a, pct: ap }, CalcValue::LengthPct { px: b, pct: bp }) => {
+                CalcValue::LengthPct {
+                    px: a + sign * b,
+                    pct: ap + sign * bp,
+                }
+            }
+            _ => return None,
+        };
+        out.is_finite().then_some(out)
+    }
+
+    fn scale(self, factor: f32) -> Option<CalcValue> {
+        let out = match self {
+            CalcValue::Number(n) => CalcValue::Number(n * factor),
+            CalcValue::LengthPct { px, pct } => CalcValue::LengthPct {
+                px: px * factor,
+                pct: pct * factor,
+            },
+        };
+        out.is_finite().then_some(out)
+    }
+}
+
+/// Bounded evaluator for declaration-level `calc()` / `min()` /
+/// `max()` / `clamp()`. Type rules follow CSS Values 4: `+`/`-`
+/// need matching types and whitespace on both sides (so
+/// `calc(100%-20px)` stays invalid, as in browsers), `*` needs
+/// a number on one side, `/` a non-zero number divisor, and
+/// `min`/`max`/`clamp` arguments must share a type. Units:
+/// px, em (the passed font size), rem (16px root, as elsewhere
+/// in this engine), pt/pc/in/cm/mm/q anchored at 96px per inch,
+/// vw at the engine's existing 1200px-viewport approximation,
+/// and `%` as the percentage component. Viewport-height and
+/// font-metric units (vh/vmin/vmax/ch/ex) have no basis in
+/// `parse_length`'s callers and are invalid here rather than
+/// approximated; media queries keep their own evaluator, which
+/// knows the real viewport.
+struct CalcParser {
+    chars: Vec<char>,
+    pos: usize,
+    font_size: f32,
+    depth: usize,
+}
+
+impl CalcParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    /// Skip whitespace; reports whether any was present (the
+    /// `+`/`-` whitespace rule needs to know).
+    fn skip_ws(&mut self) -> bool {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn parse_sum(&mut self) -> Option<CalcValue> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            let save = self.pos;
+            let ws_before = self.skip_ws();
+            let sign = match self.peek() {
+                Some('+') => 1.0,
+                Some('-') => -1.0,
+                _ => {
+                    self.pos = save;
+                    break;
+                }
+            };
+            self.pos += 1;
+            let ws_after = self.skip_ws();
+            if !ws_before || !ws_after {
+                return None;
+            }
+            let rhs = self.parse_term()?;
+            lhs = lhs.add(rhs, sign)?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<CalcValue> {
+        let mut lhs = self.parse_factor()?;
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    let rhs = self.parse_factor()?;
+                    lhs = match (lhs, rhs) {
+                        (CalcValue::Number(n), other) => other.scale(n)?,
+                        (other, CalcValue::Number(n)) => other.scale(n)?,
+                        // Two lengths (or a length and a
+                        // percentage) cannot multiply.
+                        _ => return None,
+                    };
+                }
+                Some('/') => {
+                    self.pos += 1;
+                    let rhs = self.parse_factor()?;
+                    let CalcValue::Number(divisor) = rhs else {
+                        return None;
+                    };
+                    if divisor == 0.0 {
+                        return None;
+                    }
+                    lhs = lhs.scale(1.0 / divisor)?;
+                }
+                _ => {
+                    self.pos = save;
+                    break;
+                }
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_factor(&mut self) -> Option<CalcValue> {
+        self.depth += 1;
+        if self.depth > 32 {
+            return None;
+        }
+        let out = self.parse_factor_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<CalcValue> {
+        self.skip_ws();
+        match self.peek()? {
+            '(' => {
+                self.pos += 1;
+                let value = self.parse_sum()?;
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(value)
+            }
+            '-' => {
+                self.pos += 1;
+                self.parse_factor()?.scale(-1.0)
+            }
+            '+' => {
+                self.pos += 1;
+                self.parse_factor()
+            }
+            c if c.is_ascii_alphabetic() => {
+                let start = self.pos;
+                while self
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    self.pos += 1;
+                }
+                let name: String = self.chars[start..self.pos].iter().collect();
+                // A function token has no space before `(`:
+                // `calc (1px)` is not a calc.
+                if self.peek() != Some('(') {
+                    return None;
+                }
+                self.pos += 1;
+                let mut args = vec![self.parse_sum()?];
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(',') {
+                        self.pos += 1;
+                        args.push(self.parse_sum()?);
+                        if args.len() > 16 {
+                            return None;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                match name.as_str() {
+                    "calc" if args.len() == 1 => Some(args[0]),
+                    "min" | "max" => pick_min_max(&args, name == "min"),
+                    "clamp" if args.len() == 3 => {
+                        // clamp(MIN, VAL, MAX) =
+                        // max(MIN, min(VAL, MAX)).
+                        let capped = pick_min_max(&args[1..3], true)?;
+                        pick_min_max(&[args[0], capped], false)
+                    }
+                    _ => None,
+                }
+            }
+            _ => self.parse_number_unit(),
+        }
+    }
+
+    fn parse_number_unit(&mut self) -> Option<CalcValue> {
+        let start = self.pos;
+        let mut seen_digit = false;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '.' {
+                seen_digit |= c.is_ascii_digit();
+                self.pos += 1;
+            } else if (c == 'e' || c == 'E')
+                && self.pos > start
+                && self.chars[self.pos - 1].is_ascii_digit()
+            {
+                // Exponent, only when digits follow the optional
+                // sign (so `1em` stays a unit).
+                let mut look = self.pos + 1;
+                if matches!(self.chars.get(look), Some('+' | '-')) {
+                    look += 1;
+                }
+                if self.chars.get(look).is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos = look;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if !seen_digit {
+            return None;
+        }
+        let number: String = self.chars[start..self.pos].iter().collect();
+        let amount: f32 = number.parse().ok()?;
+        if !amount.is_finite() {
+            return None;
+        }
+        let unit_start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '%')
+        {
+            self.pos += 1;
+        }
+        let unit: String = self.chars[unit_start..self.pos].iter().collect();
+        let value = match unit.as_str() {
+            "" => CalcValue::Number(amount),
+            "%" => CalcValue::LengthPct {
+                px: 0.0,
+                pct: amount,
+            },
+            _ => {
+                let scale = match unit.as_str() {
+                    "px" => 1.0,
+                    "em" => self.font_size,
+                    "rem" => 16.0,
+                    "pt" => 96.0 / 72.0,
+                    "pc" => 16.0,
+                    "in" => 96.0,
+                    "cm" => 96.0 / 2.54,
+                    "mm" => 96.0 / 25.4,
+                    "q" => 96.0 / 101.6,
+                    // Existing engine approximation: a 1200px
+                    // viewport (see parse_length history).
+                    "vw" => 12.0,
+                    _ => return None,
+                };
+                CalcValue::LengthPct {
+                    px: amount * scale,
+                    pct: 0.0,
+                }
+            }
+        };
+        value.is_finite().then_some(value)
+    }
+}
+
+/// `min()`/`max()` over same-typed arguments. Length-percentage
+/// arguments only reduce to one linear sum when the ordering
+/// does not depend on the unknown percentage basis: all
+/// percentage components equal (order by px), or all px
+/// components equal (order by percentage, for the non-negative
+/// bases layout uses). `min(50%, 200px)` therefore does not
+/// reduce here and the declaration is dropped, rather than
+/// guessing a basis; `clamp(200px, 50%, 600px)` likewise.
+fn pick_min_max(args: &[CalcValue], want_min: bool) -> Option<CalcValue> {
+    if args.iter().all(|a| matches!(a, CalcValue::Number(_))) {
+        let mut best = match args[0] {
+            CalcValue::Number(n) => n,
+            _ => unreachable!(),
+        };
+        for arg in &args[1..] {
+            if let CalcValue::Number(n) = arg {
+                best = if want_min { best.min(*n) } else { best.max(*n) };
+            }
+        }
+        return Some(CalcValue::Number(best));
+    }
+    let mut parts: Vec<(f32, f32)> = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            CalcValue::LengthPct { px, pct } => parts.push((*px, *pct)),
+            CalcValue::Number(_) => return None,
+        }
+    }
+    let same_pct = parts.iter().all(|p| p.1 == parts[0].1);
+    let same_px = parts.iter().all(|p| p.0 == parts[0].0);
+    if !same_pct && !same_px {
+        return None;
+    }
+    let key = |p: &(f32, f32)| if same_pct { p.0 } else { p.1 };
+    let mut best = parts[0];
+    for part in &parts[1..] {
+        if (want_min && key(part) < key(&best)) || (!want_min && key(part) > key(&best)) {
+            best = *part;
+        }
+    }
+    Some(CalcValue::LengthPct {
+        px: best.0,
+        pct: best.1,
+    })
+}
+
+/// Evaluate a whole declaration value that is a `calc()` /
+/// `min()` / `max()` / `clamp()` function. Anything else
+/// (including trailing tokens after the closing paren) is
+/// `None`.
+fn eval_calc(v: &str, font_size: f32) -> Option<CalcValue> {
+    let t = v.trim().to_ascii_lowercase();
+    if !["calc(", "min(", "max(", "clamp("]
+        .iter()
+        .any(|f| t.starts_with(f))
+    {
+        return None;
+    }
+    let mut parser = CalcParser {
+        chars: t.chars().collect(),
+        pos: 0,
+        font_size,
+        depth: 0,
+    };
+    let value = parser.parse_factor()?;
+    parser.skip_ws();
+    (parser.pos == parser.chars.len()).then_some(value)
+}
+
+/// CSS length-percentage to `(px, pct)` components: a plain
+/// length, a plain percentage, or a `calc()`-family sum mixing
+/// the two. Callers with a percentage basis (width, offsets,
+/// flex-basis) resolve `px + basis * pct / 100` at layout;
+/// callers without one use [`parse_length`], which rejects a
+/// non-zero percentage component instead of inventing a basis.
+fn parse_length_pct(v: &str, font_size: f32) -> Option<(f32, f32)> {
+    let t = v.trim().to_ascii_lowercase();
+    if t.contains('(') {
+        return match eval_calc(&t, font_size)? {
+            CalcValue::LengthPct { px, pct } => Some((px, pct)),
+            // calc(10) is a <number>, not a length.
+            CalcValue::Number(_) => None,
+        };
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        let pct: f32 = pct.parse().ok()?;
+        return pct.is_finite().then_some((0.0, pct));
+    }
+    // Plain length. `em` is relative to the passed font size,
+    // `rem` to the 16px root (approx, as before); a unitless
+    // value is accepted as px for legacy pages, as before.
+    if t == "0" {
+        return Some((0.0, 0.0));
     }
     for (suffix, factor) in [
         ("px", 1.0),
@@ -4618,39 +5324,44 @@ fn parse_length(v: &str, font_size: f32) -> Option<f32> {
         ("rem", 16.0),
         ("em", font_size),
         ("vw", 12.0),
+        ("pc", 16.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
     ] {
-        if let Some(num) = v.strip_suffix(suffix) {
-            return num.trim().parse::<f32>().ok().map(|n| n * factor);
+        if let Some(num) = t.strip_suffix(suffix) {
+            let px = num.trim().parse::<f32>().ok()? * factor;
+            return px.is_finite().then_some((px, 0.0));
         }
     }
-    v.parse::<f32>().ok()
+    let px: f32 = t.parse().ok()?;
+    px.is_finite().then_some((px, 0.0))
+}
+
+/// CSS length to px, for properties with no percentage basis
+/// in this engine (margin/padding/gap/border/font-size...).
+/// A `calc()` whose percentage component cancels out
+/// (`calc(50% - 50% + 10px)`) still resolves; one that does
+/// not is invalid here, never approximated.
+fn parse_length(v: &str, font_size: f32) -> Option<f32> {
+    let (px, pct) = parse_length_pct(v, font_size)?;
+    (pct == 0.0).then_some(px)
 }
 
 /// One `border-radius` component token: a non-negative
-/// length or percentage. `calc()` and other functions are
-/// outside the subset and reject the whole declaration, as
-/// a negative radius does in CSS.
+/// length or percentage, including a `calc()` that reduces to
+/// one or the other. A mixed sum (`calc(50% - 4px)`) cannot be
+/// stored as a single radius component and rejects the whole
+/// declaration, as a negative radius does in CSS.
 fn parse_radius_value(token: &str, font_size: f32) -> Option<RadiusValue> {
-    let t = token.trim().to_ascii_lowercase();
-    if t.is_empty() || t.contains('(') {
+    let (px, pct) = parse_length_pct(token, font_size)?;
+    if px < 0.0 || pct < 0.0 || (px != 0.0 && pct != 0.0) {
         return None;
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        let pct: f32 = pct.parse().ok()?;
-        if !pct.is_finite() || pct < 0.0 {
-            return None;
-        }
-        return Some(if pct == 0.0 {
-            RadiusValue::Zero
-        } else {
-            RadiusValue::Pct(pct.min(1000.0))
-        });
-    }
-    let px = parse_length(&t, font_size)?;
-    if !px.is_finite() || px < 0.0 {
-        return None;
-    }
-    Some(if px == 0.0 {
+    Some(if pct != 0.0 {
+        RadiusValue::Pct(pct.min(1000.0))
+    } else if px == 0.0 {
         RadiusValue::Zero
     } else {
         RadiusValue::Px(px.min(10000.0))
@@ -4677,15 +5388,30 @@ fn expand_radius_values(values: &[RadiusValue]) -> Option<[RadiusValue; 4]> {
 /// its neighbors (`10px/20px`). Any invalid token rejects
 /// the declaration whole, leaving earlier values in place.
 fn parse_border_radius(v: &str, font_size: f32) -> Option<BorderRadius> {
-    let mut sides = v.split('/');
-    let horizontal = sides.next()?;
-    let vertical = sides.next();
-    if sides.next().is_some() {
-        return None;
+    // The separating slash is at paren depth 0; a slash inside
+    // `calc(20px / 2)` is division, not the separator.
+    let mut depth = 0i32;
+    let mut slash: Option<usize> = None;
+    for (i, c) in v.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '/' if depth == 0 => {
+                if slash.is_some() {
+                    return None;
+                }
+                slash = Some(i);
+            }
+            _ => {}
+        }
     }
+    let (horizontal, vertical) = match slash {
+        Some(i) => (&v[..i], Some(&v[i + 1..])),
+        None => (v, None),
+    };
     let parse_side = |side: &str| -> Option<[RadiusValue; 4]> {
-        let values: Option<Vec<RadiusValue>> = side
-            .split_whitespace()
+        let values: Option<Vec<RadiusValue>> = split_value_tokens(side)
+            .iter()
             .map(|t| parse_radius_value(t, font_size))
             .collect();
         expand_radius_values(&values?)
@@ -4705,8 +5431,8 @@ fn parse_border_radius(v: &str, font_size: f32) -> Option<BorderRadius> {
 /// Parse a corner longhand: `<length-percentage>{1,2}`
 /// (horizontal, then vertical when present).
 fn parse_corner_radius(v: &str, font_size: f32) -> Option<(RadiusValue, RadiusValue)> {
-    let values: Option<Vec<RadiusValue>> = v
-        .split_whitespace()
+    let values: Option<Vec<RadiusValue>> = split_value_tokens(v)
+        .iter()
         .map(|t| parse_radius_value(t, font_size))
         .collect();
     match values?.as_slice() {
@@ -4716,9 +5442,445 @@ fn parse_corner_radius(v: &str, font_size: f32) -> Option<(RadiusValue, RadiusVa
     }
 }
 
-fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
+/// A custom property name: `--` plus at least one ident
+/// character. Names are case-sensitive; escapes in names are
+/// outside this subset (such a declaration is dropped, and a
+/// `var()` naming one is invalid at computed-value time).
+fn is_custom_property_name(name: &str) -> bool {
+    name.len() > 2
+        && name.starts_with("--")
+        && name[2..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
+}
+
+/// Substitute every `var(--name)` / `var(--name, fallback)` in
+/// `value` (CSS Variables 1 section 3). `lookup` returns the
+/// custom property's computed value, or `None` when it is
+/// undefined or guaranteed-invalid, in which case the
+/// fallback (itself substituted, commas and nested `var()`
+/// included) is used. No fallback, a malformed `var()`, or
+/// nesting/output past the caps makes the whole substitution
+/// fail: the declaration is invalid at computed-value time.
+/// `var(` inside a quoted string is text, not a reference,
+/// and a longer function name ending in `var` is not `var()`.
+fn substitute_vars(
+    value: &str,
+    lookup: &mut dyn FnMut(&str) -> Option<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            // Copy the whole UTF-8 char, honouring backslash
+            // escapes so `\"` does not end the string.
+            let ch_len = utf8_len(b);
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+            if b == b'\\' && i < bytes.len() {
+                let esc_len = utf8_len(bytes[i]);
+                out.push_str(&value[i..i + esc_len]);
+                i += esc_len;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let is_var = (b == b'v' || b == b'V')
+            && value[i..].len() >= 4
+            && value[i + 1..i + 3].eq_ignore_ascii_case("ar")
+            && bytes[i + 3] == b'('
+            && !out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !is_var {
+            let ch_len = utf8_len(b);
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        // Parse `var( --name [, fallback] )`.
+        let mut j = i + 4;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let name_start = j;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric()
+                || bytes[j] == b'-'
+                || bytes[j] == b'_'
+                || bytes[j] >= 0x80)
+        {
+            j += 1;
+        }
+        let name = &value[name_start..j];
+        if !is_custom_property_name(name) {
+            return None;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let (fallback, end) = match bytes.get(j) {
+            Some(b')') => (None, j + 1),
+            Some(b',') => {
+                // Fallback runs to the matching close paren;
+                // it may contain commas and nested functions.
+                let fb_start = j + 1;
+                let mut depth_paren = 1i32;
+                let mut k = fb_start;
+                let mut fb_quote: Option<u8> = None;
+                while k < bytes.len() && depth_paren > 0 {
+                    let c = bytes[k];
+                    match fb_quote {
+                        Some(q) => {
+                            if c == b'\\' {
+                                k += 1;
+                            } else if c == q {
+                                fb_quote = None;
+                            }
+                        }
+                        None => match c {
+                            b'"' | b'\'' => fb_quote = Some(c),
+                            b'(' => depth_paren += 1,
+                            b')' => depth_paren -= 1,
+                            _ => {}
+                        },
+                    }
+                    k += 1;
+                }
+                if depth_paren != 0 {
+                    return None;
+                }
+                (Some(value[fb_start..k - 1].trim()), k)
+            }
+            _ => return None,
+        };
+        match lookup(name) {
+            Some(resolved) => out.push_str(&resolved),
+            None => {
+                let fallback = fallback?;
+                out.push_str(&substitute_vars(fallback, lookup, depth + 1)?);
+            }
+        }
+        if out.len() > 64 * 1024 {
+            // Doubling chains (`--a: var(--b) var(--b)` ...)
+            // must not expand without bound.
+            return None;
+        }
+        i = end;
+    }
+    Some(out)
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Resolve the custom properties declared on this element:
+/// substitute `var()` references in their values against the
+/// full in-scope map (inherited values arrive already
+/// substituted, so a child overriding `--b` does not change
+/// an inherited `--a: var(--b)`). Every property in a
+/// reference cycle becomes guaranteed-invalid, fallbacks at
+/// the reference site inside the cycle do not rescue it, and
+/// an unresolvable reference without a fallback does the
+/// same (CSS Variables 1 sections 2.2-2.3).
+fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &[String]) {
+    use std::collections::{HashMap, HashSet};
+    struct Resolver {
+        raw: Vec<(String, Option<String>)>,
+        memo: HashMap<String, Option<String>>,
+        cyclic: HashSet<String>,
+    }
+    impl Resolver {
+        fn resolve(&mut self, name: &str, stack: &mut Vec<String>) -> Option<String> {
+            if let Some(done) = self.memo.get(name) {
+                return done.clone();
+            }
+            if let Some(pos) = stack.iter().position(|n| n == name) {
+                for member in &stack[pos..] {
+                    self.cyclic.insert(member.clone());
+                }
+                return None;
+            }
+            let raw = self
+                .raw
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| v.clone());
+            let Some(raw) = raw else {
+                // Undefined or guaranteed-invalid already.
+                self.memo.insert(name.to_string(), None);
+                return None;
+            };
+            if stack.len() >= 128 {
+                return None;
+            }
+            stack.push(name.to_string());
+            let substituted = {
+                let mut lookup = |n: &str| self.resolve(n, stack);
+                substitute_vars(&raw, &mut lookup, 0)
+            };
+            stack.pop();
+            let result = if self.cyclic.contains(name) {
+                None
+            } else {
+                substituted
+            };
+            self.memo.insert(name.to_string(), result.clone());
+            result
+        }
+    }
+    let mut resolver = Resolver {
+        raw: props.to_vec(),
+        memo: HashMap::new(),
+        cyclic: HashSet::new(),
+    };
+    for name in declared {
+        let mut stack = Vec::new();
+        resolver.resolve(name, &mut stack);
+    }
+    for (name, value) in props.iter_mut() {
+        if declared.iter().any(|d| d == name) {
+            if let Some(resolved) = resolver.memo.get(name) {
+                *value = resolved.clone();
+            }
+        }
+    }
+}
+
+/// Invalid at computed-value time: the property computes to
+/// `unset` (inherited value for inherited properties, initial
+/// otherwise), and the earlier cascaded declaration does not
+/// revive. `snapshot` is the style before this element's
+/// declarations (UA + inherited), which is exactly that
+/// unset value in this engine's model.
+fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str) {
+    match name {
+        "color" => style.color = snapshot.color,
+        "background" | "background-color" => style.background = snapshot.background,
+        "font-size" => style.font_size = snapshot.font_size,
+        "font-weight" => style.bold = snapshot.bold,
+        "font-style" => style.italic = snapshot.italic,
+        "font-family" => {
+            style.font_family = snapshot.font_family.clone();
+            style.monospace = snapshot.monospace;
+        }
+        "text-align" => style.align = snapshot.align,
+        "text-decoration" | "text-decoration-line" => style.underline = snapshot.underline,
+        "display" | "visibility" => style.display = snapshot.display,
+        "margin" => {
+            style.margin = snapshot.margin;
+            style.margin_auto_lr = snapshot.margin_auto_lr;
+        }
+        "margin-top" => style.margin[0] = snapshot.margin[0],
+        "margin-right" => style.margin[1] = snapshot.margin[1],
+        "margin-bottom" => style.margin[2] = snapshot.margin[2],
+        "margin-left" => style.margin[3] = snapshot.margin[3],
+        "padding" => style.padding = snapshot.padding,
+        "padding-top" => style.padding[0] = snapshot.padding[0],
+        "padding-right" => style.padding[1] = snapshot.padding[1],
+        "padding-bottom" => style.padding[2] = snapshot.padding[2],
+        "padding-left" => style.padding[3] = snapshot.padding[3],
+        "width" => {
+            style.width = snapshot.width;
+            style.width_pct = snapshot.width_pct;
+        }
+        "height" | "max-height" => {
+            style.height = snapshot.height;
+            style.height_pct = snapshot.height_pct;
+        }
+        "max-width" => style.max_width = snapshot.max_width,
+        "min-width" => style.min_width = snapshot.min_width,
+        "min-height" => style.min_height = snapshot.min_height,
+        "line-height" => style.line_height = snapshot.line_height,
+        "border" | "border-top" | "border-bottom" | "border-width" | "border-color" => {
+            style.border_width = snapshot.border_width;
+            style.border_color = snapshot.border_color;
+        }
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-start-start-radius"
+        | "border-top-right-radius"
+        | "border-start-end-radius"
+        | "border-bottom-right-radius"
+        | "border-end-end-radius"
+        | "border-bottom-left-radius"
+        | "border-end-start-radius" => style.border_radius = snapshot.border_radius,
+        "flex-direction" | "flex-flow" => {
+            style.flex_direction = snapshot.flex_direction;
+            style.flex_wrap = snapshot.flex_wrap;
+        }
+        "flex-wrap" => style.flex_wrap = snapshot.flex_wrap,
+        "justify-content" | "place-content" => {
+            style.justify = snapshot.justify;
+            style.align_content = snapshot.align_content;
+        }
+        "align-items" => style.align_items = snapshot.align_items,
+        "align-self" => style.align_self = snapshot.align_self,
+        "align-content" => style.align_content = snapshot.align_content,
+        "justify-items" => style.justify_items = snapshot.justify_items,
+        "justify-self" => style.justify_self = snapshot.justify_self,
+        "place-items" => {
+            style.align_items = snapshot.align_items;
+            style.justify_items = snapshot.justify_items;
+        }
+        "place-self" => {
+            style.align_self = snapshot.align_self;
+            style.justify_self = snapshot.justify_self;
+        }
+        "gap" => {
+            style.gap_row = snapshot.gap_row;
+            style.gap_col = snapshot.gap_col;
+        }
+        "row-gap" => style.gap_row = snapshot.gap_row,
+        "column-gap" => style.gap_col = snapshot.gap_col,
+        "flex-grow" => style.flex_grow = snapshot.flex_grow,
+        "flex-shrink" => style.flex_shrink = snapshot.flex_shrink,
+        "flex-basis" => {
+            style.flex_basis = snapshot.flex_basis;
+            style.flex_basis_pct = snapshot.flex_basis_pct;
+        }
+        "flex" => {
+            style.flex_grow = snapshot.flex_grow;
+            style.flex_shrink = snapshot.flex_shrink;
+            style.flex_basis = snapshot.flex_basis;
+            style.flex_basis_pct = snapshot.flex_basis_pct;
+        }
+        "order" => style.order = snapshot.order,
+        "grid-template-columns" => style.grid_cols = snapshot.grid_cols.clone(),
+        "grid-template-rows" => style.grid_rows = snapshot.grid_rows.clone(),
+        "grid-column" => {
+            style.grid_col_start = snapshot.grid_col_start;
+            style.grid_col_end = snapshot.grid_col_end;
+            style.grid_col_span = snapshot.grid_col_span;
+        }
+        "grid-column-start" => style.grid_col_start = snapshot.grid_col_start,
+        "grid-column-end" => style.grid_col_end = snapshot.grid_col_end,
+        "grid-row" => {
+            style.grid_row_start = snapshot.grid_row_start;
+            style.grid_row_end = snapshot.grid_row_end;
+            style.grid_row_span = snapshot.grid_row_span;
+        }
+        "grid-row-start" => style.grid_row_start = snapshot.grid_row_start,
+        "grid-row-end" => style.grid_row_end = snapshot.grid_row_end,
+        "grid-area" => style.grid_area = snapshot.grid_area.clone(),
+        "grid-template-areas" => style.grid_areas = snapshot.grid_areas.clone(),
+        "grid-auto-flow" => {
+            style.grid_auto_flow_column = snapshot.grid_auto_flow_column;
+            style.grid_auto_flow_dense = snapshot.grid_auto_flow_dense;
+        }
+        "position" => style.position = snapshot.position,
+        "float" => style.float = snapshot.float,
+        "clear" => style.clear = snapshot.clear,
+        "top" => style.offsets[0] = snapshot.offsets[0],
+        "right" => style.offsets[1] = snapshot.offsets[1],
+        "bottom" => style.offsets[2] = snapshot.offsets[2],
+        "left" => style.offsets[3] = snapshot.offsets[3],
+        "inset" => style.offsets = snapshot.offsets,
+        "z-index" => style.z_index = snapshot.z_index,
+        "overflow" | "overflow-x" | "overflow-y" => {
+            style.overflow_x = snapshot.overflow_x;
+            style.overflow_y = snapshot.overflow_y;
+            style.overflow_bfc = snapshot.overflow_bfc;
+        }
+        "contain" => style.contain = snapshot.contain,
+        "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-size" => {
+            style.contain_intrinsic_w = snapshot.contain_intrinsic_w;
+            style.contain_intrinsic_h = snapshot.contain_intrinsic_h;
+        }
+        _ => {}
+    }
+}
+
+/// Apply one element's cascaded declarations (all matched
+/// rules in cascade order, then inline style). Custom
+/// properties are collected first regardless of declaration
+/// order, because `var()` substitution happens at
+/// computed-value time against the element's final custom
+/// property values: `.a { color: var(--c) } .a { --c: red }`
+/// is red. `inherited_custom` is the parent's computed map,
+/// for `inherit`/`unset` on a custom property.
+fn apply_declarations(
+    style: &mut ComputedStyle,
+    decls: &[(String, String)],
+    inherited_custom: &[(String, Option<String>)],
+) {
+    let mut declared: Vec<String> = Vec::new();
     for (name, value) in decls {
-        let v = value.as_str();
+        if !is_custom_property_name(name) {
+            continue;
+        }
+        if !declared.contains(name) {
+            declared.push(name.clone());
+        }
+        let set = |style: &mut ComputedStyle, v: Option<String>| {
+            if let Some(slot) = style.custom_properties.iter_mut().find(|(n, _)| n == name) {
+                slot.1 = v;
+            } else {
+                style.custom_properties.push((name.clone(), v));
+            }
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            // `initial` is the guaranteed-invalid value.
+            "initial" => set(style, None),
+            // Custom properties are inherited by default, so
+            // `unset` is `inherit`; `revert`/`revert-layer`
+            // approximate as `inherit` (no origin tracking).
+            "inherit" | "unset" | "revert" | "revert-layer" => {
+                match inherited_custom.iter().find(|(n, _)| n == name) {
+                    Some((_, v)) => set(style, v.clone()),
+                    None => style.custom_properties.retain(|(n, _)| n != name),
+                }
+            }
+            _ => set(style, Some(value.trim().to_string())),
+        }
+    }
+    if !declared.is_empty() {
+        resolve_custom_properties(&mut style.custom_properties, &declared);
+    }
+    let snapshot = style.clone();
+    for (name, value) in decls {
+        if is_custom_property_name(name) {
+            continue;
+        }
+        let substituted = {
+            let props = &style.custom_properties;
+            let mut lookup = |n: &str| {
+                props
+                    .iter()
+                    .find(|(p, _)| p == n)
+                    .and_then(|(_, v)| v.clone())
+            };
+            substitute_vars(value, &mut lookup, 0)
+        };
+        let Some(substituted) = substituted.filter(|v| !v.trim().is_empty()) else {
+            restore_unset(style, &snapshot, name);
+            continue;
+        };
+        let v = substituted.as_str();
         match name.as_str() {
             "color" => {
                 if let Some(c) = CssColor::parse(v) {
@@ -4754,7 +5916,13 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                     "large" => Some(18.0),
                     "x-large" => Some(24.0),
                     "xx-large" => Some(32.0),
-                    other => parse_length(other, style.font_size),
+                    // Percentages (plain or inside calc())
+                    // resolve against the inherited font size,
+                    // which style.font_size still holds here
+                    // unless an earlier font-size declaration
+                    // in this cascade already replaced it.
+                    other => parse_length_pct(other, style.font_size)
+                        .map(|(px, pct)| px + pct / 100.0 * style.font_size),
                 };
                 if let Some(size) = size {
                     style.font_size = size.clamp(8.0, 96.0);
@@ -4819,27 +5987,28 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
             "padding-bottom" => set_side(&mut style.padding[2], v, style.font_size),
             "padding-left" => set_side(&mut style.padding[3], v, style.font_size),
             "width" => {
-                if let Some(pct) = v.trim().strip_suffix('%') {
-                    style.width_pct = pct.parse::<f32>().ok();
-                    style.width = None;
-                } else {
-                    style.width = parse_length(v, style.font_size);
-                    style.width_pct = None;
-                }
+                // Plain length, plain percentage, or a mixed
+                // calc() sum; `auto`/invalid clears both, as
+                // before.
+                let parsed = parse_length_pct(v, style.font_size);
+                store_length_pct(&mut style.width, &mut style.width_pct, parsed);
             }
             "max-width" => style.max_width = parse_length(v, style.font_size),
             "line-height" => {
                 let t = v.trim();
                 if let Ok(n) = t.parse::<f32>() {
                     style.line_height = n.clamp(0.8, 3.0);
-                } else if let Some(px) = parse_length(t, style.font_size) {
+                } else if let Some((px, pct)) = parse_length_pct(t, style.font_size) {
+                    // Percentage line-height is relative to the
+                    // element's own font size.
                     if style.font_size > 0.0 {
-                        style.line_height = (px / style.font_size).clamp(0.8, 3.0);
+                        let resolved = px + pct / 100.0 * style.font_size;
+                        style.line_height = (resolved / style.font_size).clamp(0.8, 3.0);
                     }
                 }
             }
             "border" | "border-top" | "border-bottom" => {
-                for token in v.split_whitespace() {
+                for token in split_value_tokens(v) {
                     if let Some(w) = parse_length(token, style.font_size) {
                         if w > 0.0 && w < 40.0 {
                             style.border_width = w;
@@ -4886,15 +6055,27 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 }
             }
             "height" => {
-                if let Some(pct) = v.trim().strip_suffix('%') {
-                    style.height_pct = pct.parse::<f32>().ok();
-                    style.height = None;
-                } else if v.trim() == "auto" {
-                    style.height = None;
-                    style.height_pct = None;
-                } else {
-                    style.height = parse_length(v, style.font_size);
-                    style.height_pct = None;
+                // Layout does not yet resolve height
+                // percentages (no containing-block height is
+                // threaded through), so a value with a
+                // percentage component records the percentage
+                // and leaves the px height unset: storing the
+                // px part of `calc(100% - 10px)` alone would
+                // size the box at -10px. A pure-length calc()
+                // sizes the box normally.
+                match parse_length_pct(v, style.font_size) {
+                    Some((px, pct)) if pct == 0.0 => {
+                        style.height = Some(px);
+                        style.height_pct = None;
+                    }
+                    Some((_, pct)) => {
+                        style.height = None;
+                        style.height_pct = Some(pct);
+                    }
+                    None => {
+                        style.height = None;
+                        style.height_pct = None;
+                    }
                 }
             }
             "min-width" => style.min_width = parse_length(v, style.font_size),
@@ -4997,8 +6178,8 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 }
             }
             "gap" => {
-                let parts: Vec<f32> = v
-                    .split_whitespace()
+                let parts: Vec<f32> = split_value_tokens(v)
+                    .iter()
                     .filter_map(|p| parse_length(p, style.font_size))
                     .collect();
                 if let Some(first) = parts.first() {
@@ -5048,7 +6229,7 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                     }
                     _ => {
                         let mut numbers = Vec::new();
-                        for token in t.split_whitespace() {
+                        for token in split_value_tokens(&t) {
                             if let Ok(n) = token.parse::<f32>() {
                                 numbers.push(n);
                             } else {
@@ -5200,8 +6381,8 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
             "bottom" => style.offsets[2] = parse_offset(v, style.font_size),
             "left" => style.offsets[3] = parse_offset(v, style.font_size),
             "inset" => {
-                let parts: Vec<Option<Offset>> = v
-                    .split_whitespace()
+                let parts: Vec<Option<Offset>> = split_value_tokens(v)
+                    .iter()
                     .map(|p| parse_offset(p, style.font_size))
                     .collect();
                 style.offsets = match parts.len() {
@@ -5269,7 +6450,7 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 // One component sets both axes, two set
                 // width then height; each is `none`, a length,
                 // or `auto <length>`.
-                let parts: Vec<&str> = v.split_whitespace().collect();
+                let parts: Vec<&str> = split_value_tokens(v);
                 let (w, h) = match parts.as_slice() {
                     [one] => {
                         let one = parse_contain_intrinsic(one, style.font_size);
@@ -5345,12 +6526,9 @@ fn apply_flex_basis(style: &mut ComputedStyle, v: &str) {
     if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("content") {
         style.flex_basis = None;
         style.flex_basis_pct = None;
-    } else if let Some(pct) = t.strip_suffix('%') {
-        style.flex_basis_pct = pct.parse::<f32>().ok();
-        style.flex_basis = None;
     } else {
-        style.flex_basis = parse_length(t, style.font_size);
-        style.flex_basis_pct = None;
+        let parsed = parse_length_pct(t, style.font_size);
+        store_length_pct(&mut style.flex_basis, &mut style.flex_basis_pct, parsed);
     }
 }
 
@@ -5387,12 +6565,28 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
                 break;
             };
             let args = &inner[..close];
-            let upper = args.rsplit(',').next().unwrap_or("1fr").trim();
+            // Upper bound after the top-level comma; a comma
+            // inside a nested min()/clamp() is not the split.
+            let mut depth = 0i32;
+            let mut upper = args.trim();
+            for (i, c) in args.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => upper = args[i + 1..].trim(),
+                    _ => {}
+                }
+            }
             out.push(parse_track(upper, font_size));
             rest = inner[close + 1..].trim_start();
             continue;
         }
-        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        // One track token; whitespace inside a calc() sum does
+        // not end it.
+        let token_end = split_value_tokens(rest)
+            .first()
+            .map(|t| t.len())
+            .unwrap_or(rest.len());
         let token = &rest[..token_end];
         if !token.starts_with('[') {
             // Named lines `[name]` are skipped.
@@ -5502,12 +6696,13 @@ fn parse_track(token: &str, font_size: f32) -> TrackSize {
     if let Some(fr) = t.strip_suffix("fr") {
         return TrackSize::Fr(fr.parse::<f32>().unwrap_or(1.0).clamp(0.0, 100.0));
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        return TrackSize::Pct(pct.parse::<f32>().unwrap_or(0.0).clamp(0.0, 400.0));
-    }
-    match parse_length(&t, font_size) {
-        Some(px) => TrackSize::Px(px.max(0.0)),
-        None => TrackSize::Auto,
+    // Plain percentage, or a calc() reducing to a pure length
+    // or pure percentage. A mixed sum has no TrackSize form
+    // and degrades to auto, like other out-of-subset tracks.
+    match parse_length_pct(&t, font_size) {
+        Some((px, pct)) if pct == 0.0 => TrackSize::Px(px.max(0.0)),
+        Some((px, pct)) if px == 0.0 => TrackSize::Pct(pct.clamp(0.0, 400.0)),
+        _ => TrackSize::Auto,
     }
 }
 
@@ -5518,7 +6713,7 @@ fn set_side(side: &mut f32, v: &str, font_size: f32) {
 }
 
 fn apply_box(box4: &mut [f32; 4], auto_lr: &mut bool, v: &str, font_size: f32) {
-    let parts: Vec<&str> = v.split_whitespace().collect();
+    let parts: Vec<&str> = split_value_tokens(v);
     let vals: Vec<f32> = parts
         .iter()
         .map(|p| {
@@ -5559,12 +6754,17 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
         }
     }
     matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
-    for (_, _, decls) in matched {
-        apply_declarations(&mut style, decls);
+    // One cascade-ordered list, applied in a single call so
+    // `var()` sees custom properties from every matched rule
+    // and the inline style, wherever they were declared.
+    let mut decls: Vec<(String, String)> = Vec::new();
+    for (_, _, rule_decls) in matched {
+        decls.extend(rule_decls.iter().cloned());
     }
     if let Some(inline) = el.attr("style") {
-        apply_declarations(&mut style, &parse_declarations(inline));
+        decls.extend(parse_declarations(inline));
     }
+    apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
 }
 
@@ -7265,10 +8465,8 @@ impl Ctx<'_> {
             // Desired content-box width; avail_w stays the
             // containing-block width so percentage widths and
             // offsets inside resolve against it.
-            let content_w = if let Some(w) = style.width {
+            let content_w = if let Some(w) = style.used_width(cb_w) {
                 w
-            } else if let Some(pct) = style.width_pct {
-                cb_w * pct / 100.0
             } else if let (Some(l), Some(r)) = (left, right) {
                 (cb_w - l - r - margins_lr - padding_lr).max(20.0)
             } else {
@@ -7504,11 +8702,8 @@ impl Ctx<'_> {
         // overflow clips cut and what scrollable-overflow /
         // root horizontal scroll ranges measure. Flex/grid/
         // float/abspos sizing still imposes `forced_w` below.
-        if let Some(w) = style.width {
+        if let Some(w) = style.used_width(avail_w) {
             content_w = w;
-        }
-        if let Some(pct) = style.width_pct {
-            content_w = avail_w * pct / 100.0;
         }
         if let Some(max) = style.max_width {
             content_w = content_w.min(max);
@@ -7922,10 +9117,8 @@ impl Ctx<'_> {
                             + child_style.padding[3]
                             + child_style.border_width * 2.0;
                         let margins_lr = child_style.margin[1] + child_style.margin[3];
-                        let content_w = if let Some(cw) = child_style.width {
+                        let content_w = if let Some(cw) = child_style.used_width(w) {
                             cw
-                        } else if let Some(pct) = child_style.width_pct {
-                            w * pct / 100.0
                         } else if child_el.tag == "img" {
                             self.image_atomic(child_el, &child_style).w
                         } else {
@@ -8357,11 +9550,15 @@ impl Ctx<'_> {
         avail: f32,
     ) -> f32 {
         let style = computed_style(self.doc, path, parent);
-        if let Some(w) = style.width {
-            return w + style.padding[1] + style.padding[3];
-        }
-        if let Some(pct) = style.width_pct {
-            return avail * pct / 100.0;
+        if let Some(w) = style.used_width(avail) {
+            // A px component carries its padding with it (the
+            // pre-calc plain-length behavior); a pure
+            // percentage did not, and still does not.
+            return if style.width.is_some() {
+                w + style.padding[1] + style.padding[3]
+            } else {
+                w
+            };
         }
         // Size/inline-size containment: intrinsic inline size
         // is determined as if the element had no content
@@ -8657,14 +9854,10 @@ impl Ctx<'_> {
         let mut bases: Vec<f32> = items
             .iter()
             .map(|item| {
-                let base = if let Some(b) = item.style.flex_basis {
+                let base = if let Some(b) = item.style.used_flex_basis(w) {
                     b
-                } else if let Some(pct) = item.style.flex_basis_pct {
-                    w * pct / 100.0
-                } else if let Some(cw) = item.style.width {
+                } else if let Some(cw) = item.style.used_width(w) {
                     cw
-                } else if let Some(pct) = item.style.width_pct {
-                    w * pct / 100.0
                 } else {
                     match item.el {
                         Some(child_el) => self.intrinsic_width(child_el, &item.path, style, w),
@@ -10096,14 +11289,16 @@ impl Ctx<'_> {
             let padding_lr = style.padding[1] + style.padding[3];
             let border_lr = style.border_width * 2.0;
             let margin_lr = style.margin[1] + style.margin[3];
-            let (avail_w, forced_w) = if let Some(w) = style.width {
+            let (avail_w, forced_w) = if let (Some(w), None) = (style.width, style.width_pct) {
                 (w + padding_lr + border_lr + margin_lr, None)
-            } else if let Some(pct) = style.width_pct {
+            } else if let Some(content) = style.used_width(self.viewport_w) {
                 // Percentage against the containing block;
                 // collection does not know it yet, so the
                 // viewport stands in (labeled approximation,
-                // exact for top-level inline-blocks).
-                let content = (self.viewport_w * pct / 100.0).max(20.0);
+                // exact for top-level inline-blocks). A mixed
+                // calc() sum resolves its px part exactly and
+                // its percentage part against the viewport.
+                let content = content.max(20.0);
                 (content + padding_lr + border_lr + margin_lr, Some(content))
             } else {
                 // Shrink-to-fit, estimated like flex/grid items.
@@ -12117,6 +13312,80 @@ mod tests {
         );
         assert_eq!(CssColor::parse("navy"), Some(CssColor::rgb(0, 0, 128)));
         assert_eq!(CssColor::parse("not-a-color"), None);
+        // Modern space syntax, with and without slash alpha.
+        assert_eq!(
+            CssColor::parse("rgb(46 158 91)"),
+            Some(CssColor::rgb(46, 158, 91))
+        );
+        assert_eq!(
+            CssColor::parse("rgb(120 60 180 / 70%)"),
+            Some(CssColor {
+                r: 120,
+                g: 60,
+                b: 180,
+                a: 179
+            })
+        );
+        assert_eq!(
+            CssColor::parse("rgb(100% 0% 50%)"),
+            Some(CssColor::rgb(255, 0, 128))
+        );
+        // hsl()/hsla(), comma and space forms, hue units and wrap.
+        assert_eq!(
+            CssColor::parse("hsl(0, 100%, 50%)"),
+            Some(CssColor::rgb(255, 0, 0))
+        );
+        assert_eq!(
+            CssColor::parse("hsl(120 100% 25%)"),
+            Some(CssColor::rgb(0, 128, 0))
+        );
+        assert_eq!(
+            CssColor::parse("hsla(240, 100%, 50%, 0.5)"),
+            Some(CssColor {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 128
+            })
+        );
+        assert_eq!(
+            CssColor::parse("hsl(0.5turn 100% 50%)"),
+            Some(CssColor::rgb(0, 255, 255))
+        );
+        assert_eq!(
+            CssColor::parse("hsl(-120 100% 50%)"),
+            CssColor::parse("hsl(240 100% 50%)")
+        );
+        assert_eq!(
+            CssColor::parse("hsl(480 100% 50%)"),
+            CssColor::parse("hsl(120 100% 50%)")
+        );
+        // hwb(): pure hue, whiteness/blackness mix, and the gray
+        // rule when w + b >= 100% (60/120 = 50% gray -> 128).
+        assert_eq!(
+            CssColor::parse("hwb(30 0% 0%)"),
+            Some(CssColor::rgb(255, 128, 0))
+        );
+        assert_eq!(
+            CssColor::parse("hwb(0 50% 0%)"),
+            Some(CssColor::rgb(255, 128, 128))
+        );
+        assert_eq!(
+            CssColor::parse("hwb(200 60% 60%)"),
+            Some(CssColor::rgb(128, 128, 128))
+        );
+        // `none` components read as zero.
+        assert_eq!(
+            CssColor::parse("hsl(none none none)"),
+            Some(CssColor::rgb(0, 0, 0))
+        );
+        // Invalid forms stay invalid: bare-number saturation,
+        // mixed comma/slash syntax, wrong component counts.
+        assert_eq!(CssColor::parse("hsl(0, 100, 50)"), None);
+        assert_eq!(CssColor::parse("rgb(10, 20, 30 / 0.5)"), None);
+        assert_eq!(CssColor::parse("rgb(10 20)"), None);
+        assert_eq!(CssColor::parse("rgb(10 20 30 40)"), None);
+        assert_eq!(CssColor::parse("hwb(30, 0%, 0%)"), None);
         let (_d, layout) = laid_out(
             r#"<body><p style="color: #123456; font-size: 20px; text-align: center">Centered</p></body>"#,
             "https://example.com/",
@@ -14009,14 +15278,18 @@ mod tests {
         // Cascade: a later invalid declaration drops whole and
         // the earlier value stands; a later valid one wins.
         let mut style = ComputedStyle::default();
-        apply_declarations(&mut style, &parse_declarations("contain: layout paint"));
+        apply_declarations(
+            &mut style,
+            &parse_declarations("contain: layout paint"),
+            &[],
+        );
         assert!(style.contain.layout && style.contain.paint);
-        apply_declarations(&mut style, &parse_declarations("contain: bogus"));
+        apply_declarations(&mut style, &parse_declarations("contain: bogus"), &[]);
         assert!(
             style.contain.layout && style.contain.paint,
             "invalid dropped"
         );
-        apply_declarations(&mut style, &parse_declarations("contain: none"));
+        apply_declarations(&mut style, &parse_declarations("contain: none"), &[]);
         assert_eq!(style.contain, Containment::NONE);
         // Not inherited: a child of a contained parent computes
         // to none.
@@ -14054,6 +15327,377 @@ mod tests {
         // @supports knows the property now.
         assert!(supports_condition("(contain: layout)"));
         assert!(supports_condition("(contain-intrinsic-size: 10px)"));
+    }
+
+    #[test]
+    fn custom_properties_var_substitution_and_cycles() {
+        // Direct cascade: definition order does not matter,
+        // names are case-sensitive, fallbacks nest, and a
+        // multi-token value substitutes into a shorthand.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "color: var(--Brand); --brand: rgb(9, 9, 9); \
+                 --Brand: rgb(1, 2, 3); --pad: 4px 8px; \
+                 margin: var(--pad); \
+                 background-color: var(--missing, var(--also-missing, rgb(4, 5, 6))); \
+                 width: VAR(--w, 120px)",
+            ),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(1, 2, 3), "case-sensitive name");
+        assert_eq!(style.margin, [4.0, 8.0, 4.0, 8.0]);
+        assert_eq!(style.background, Some(CssColor::rgb(4, 5, 6)));
+        assert_eq!(style.width, Some(120.0), "VAR() is var()");
+
+        // A bare unresolvable var() is invalid at
+        // computed-value time: the property unsets and the
+        // earlier cascaded declaration does not revive.
+        let mut style = ComputedStyle {
+            color: CssColor::rgb(7, 7, 7),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations("color: rgb(200, 0, 0); color: var(--nope)"),
+            &[],
+        );
+        assert_eq!(
+            style.color,
+            CssColor::rgb(7, 7, 7),
+            "IACVT unsets to inherited, red does not revive"
+        );
+        // Empty custom value and empty fallback substitute to
+        // nothing, which is likewise IACVT for color.
+        let mut style = ComputedStyle {
+            color: CssColor::rgb(7, 7, 7),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations("--e:; color: rgb(200, 0, 0); color: var(--e)"),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(7, 7, 7));
+        // Malformed var() is IACVT, not a literal.
+        let mut style = ComputedStyle {
+            color: CssColor::rgb(7, 7, 7),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations("color: rgb(200, 0, 0); color: var(brand)"),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(7, 7, 7));
+        // A quoted var( is text.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations("--x: serif; font-family: \"var(--x)\""),
+            &[],
+        );
+        assert_eq!(style.font_family, vec!["var(--x)".to_string()]);
+
+        // Cycles: every member is guaranteed-invalid even
+        // with fallbacks inside the cycle; a fallback at the
+        // use site still rescues.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "--a: var(--b, rgb(1, 1, 1)); --b: var(--a, rgb(2, 2, 2)); \
+                 --self: var(--self, rgb(3, 3, 3)); \
+                 color: var(--a, rgb(10, 20, 30)); \
+                 background-color: var(--self, rgb(40, 50, 60))",
+            ),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(10, 20, 30));
+        assert_eq!(style.background, Some(CssColor::rgb(40, 50, 60)));
+        let lookup = |n: &str| {
+            style
+                .custom_properties
+                .iter()
+                .find(|(p, _)| p == n)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(lookup("--a"), Some(None), "cycle member invalid");
+        assert_eq!(lookup("--b"), Some(None), "cycle member invalid");
+        assert_eq!(lookup("--self"), Some(None), "self cycle invalid");
+
+        // Keywords: initial is guaranteed-invalid, inherit /
+        // unset take the parent's computed value.
+        let inherited = vec![("--c".to_string(), Some("rgb(11, 22, 33)".to_string()))];
+        let mut style = ComputedStyle {
+            custom_properties: inherited.clone(),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "--c: rgb(99, 99, 99); --c: inherit; \
+                 --d: initial; color: var(--c); \
+                 background-color: var(--d, rgb(1, 1, 1))",
+            ),
+            &inherited,
+        );
+        assert_eq!(style.color, CssColor::rgb(11, 22, 33));
+        assert_eq!(style.background, Some(CssColor::rgb(1, 1, 1)));
+
+        // Doubling chains hit the output cap and go invalid
+        // instead of expanding without bound.
+        let mut decls = String::from("--a0: xxxxxxxx;");
+        for i in 1..16 {
+            decls.push_str(&format!("--a{i}: var(--a{}) var(--a{});", i - 1, i - 1));
+        }
+        decls.push_str("color: var(--a15, rgb(5, 5, 5))");
+        let mut style = ComputedStyle::default();
+        apply_declarations(&mut style, &parse_declarations(&decls), &[]);
+        assert_eq!(style.color, CssColor::rgb(5, 5, 5), "cap -> fallback");
+
+        // @supports knows custom properties and var() values.
+        assert!(supports_condition("(--brand: red)"));
+        assert!(supports_condition("(color: var(--brand))"));
+    }
+
+    #[test]
+    fn custom_properties_inherit_resolved_values() {
+        // :root defines, descendants inherit; a child override
+        // applies to its subtree. An inherited --a: var(--b)
+        // keeps the value resolved where it was declared, so
+        // the child's --b override does not rewrite it.
+        let doc = parse_html(
+            "<html><head><style>\
+             :root { --b: rgb(255, 0, 0); --a: var(--b); --w: 90px; }\
+             .kid { --b: rgb(0, 0, 255); color: var(--a); \
+                    background-color: var(--b); width: var(--w); }\
+             .late { color: var(--c); } .late { --c: rgb(0, 128, 0); }\
+             </style></head><body>\
+             <div class=\"kid\">x</div><p class=\"late\">y</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let html = doc.root.find_first("html").unwrap();
+        let body = doc.body();
+        let root_style = computed_style(&doc, &[html], &ComputedStyle::default());
+        let body_style = computed_style(&doc, &[html, body], &root_style);
+        let kid = body
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::Element(e) if e.tag == "div" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let kid_style = computed_style(&doc, &[html, body, kid], &body_style);
+        assert_eq!(
+            kid_style.color,
+            CssColor::rgb(255, 0, 0),
+            "inherited --a resolved at :root"
+        );
+        assert_eq!(kid_style.background, Some(CssColor::rgb(0, 0, 255)));
+        assert_eq!(kid_style.width, Some(90.0), "inherited --w");
+        let late = body
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::Element(e) if e.tag == "p" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let late_style = computed_style(&doc, &[html, body, late], &body_style);
+        assert_eq!(
+            late_style.color,
+            CssColor::rgb(0, 128, 0),
+            "later rule defines the var an earlier rule uses"
+        );
+
+        // Layout/paint integration: themed box via variables,
+        // dark-scheme override through @media.
+        let layout = laid_out_vp(
+            "<html><head><style>body{margin:0}\
+             :root{--brand:rgb(18,52,86);--box:140px}\
+             .card{background:var(--brand);width:var(--box);height:40px;\
+                   border:var(--edge, 3px) solid var(--brand)}\
+             </style></head><body><div class=\"card\"></div></body></html>",
+            900.0,
+            800.0,
+            &ScrollState::default(),
+        );
+        let fill = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { w, color, .. } if *color == CssColor::rgb(18, 52, 86) => Some(*w),
+            _ => None,
+        });
+        assert_eq!(fill, Some(146.0), "140px width + 3px borders");
+    }
+
+    #[test]
+    fn calc_math_functions_in_declarations() {
+        // Evaluator: arithmetic, nesting, units, type rules.
+        assert_eq!(parse_length("calc(10px + 2 * 3px)", 16.0), Some(16.0));
+        assert_eq!(parse_length("calc((10px + 6px) / 2)", 16.0), Some(8.0));
+        assert_eq!(parse_length("calc(1rem + 0.5em)", 20.0), Some(26.0));
+        assert_eq!(parse_length("calc(1in - 24px)", 16.0), Some(72.0));
+        assert_eq!(parse_length("calc(-1 * 4px)", 16.0), Some(-4.0));
+        assert_eq!(
+            parse_length("min(300px, calc(180px + 60px))", 16.0),
+            Some(240.0)
+        );
+        assert_eq!(parse_length("max(10px, 2rem, 12px)", 16.0), Some(32.0));
+        assert_eq!(parse_length("clamp(220px, 34vw, 520px)", 16.0), Some(408.0));
+        assert_eq!(parse_length("clamp(220px, 10vw, 520px)", 16.0), Some(220.0));
+        // Mixed length-percentage stays split until layout.
+        assert_eq!(
+            parse_length_pct("calc(100% - 240px)", 16.0),
+            Some((-240.0, 100.0))
+        );
+        assert_eq!(
+            parse_length_pct("calc((50% + 10px) * 2)", 16.0),
+            Some((20.0, 100.0))
+        );
+        // A percentage that cancels resolves even with no basis.
+        assert_eq!(parse_length("calc(50% - 50% + 10px)", 16.0), Some(10.0));
+        // Same-percentage min() ordering is basis-independent.
+        assert_eq!(
+            parse_length_pct("min(calc(50% - 10px), calc(50% + 10px))", 16.0),
+            Some((-10.0, 50.0))
+        );
+        // Type errors and malformed sums are invalid, never
+        // coerced or approximated.
+        for bad in [
+            "calc(1px + 2)",    // length + number
+            "calc(2px * 3px)",  // length * length
+            "calc(10px / 2px)", // divide by a length
+            "calc(10px / 0)",   // divide by zero
+            "calc(100%-20px)",  // + / - need whitespace
+            "calc(100% -20px)",
+            "calc (10px)",     // function token has no space
+            "calc(10px) 20px", // trailing token
+            "calc(10)",        // a number is not a length
+            "calc(10vh)",      // no viewport-height basis here
+            "min(50%, 200px)", // ordering needs the basis
+            "clamp(200px, 50%, 600px)",
+            "calc(10px + )",
+            "calc()",
+        ] {
+            assert_eq!(parse_length_pct(bad, 16.0), None, "{bad}");
+        }
+        // Depth cap: deeply nested calc() is invalid, not a
+        // stack overflow.
+        let deep = format!("calc({}1px{})", "(".repeat(64), ")".repeat(64));
+        assert_eq!(parse_length(&deep, 16.0), None);
+
+        // Declarations: width/offset/flex-basis keep both
+        // components; shorthands keep calc() tokens whole;
+        // var() substitutes into the sum.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "--sidebar: 180px; width: calc(100% - var(--sidebar)); \
+                 left: calc(50% - 90px); flex-basis: calc(33% - 8px); \
+                 margin: calc(2 * 5px) calc(1rem + 4px); \
+                 padding: calc(0.5rem + 6px); gap: calc(8px + 4px) 6px; \
+                 border: calc(1px + 1px) solid red; \
+                 border-radius: calc(6px + 6px) / calc(20px / 2); \
+                 font-size: calc(1rem + 2px); line-height: calc(100% + 50%)",
+            ),
+            &[],
+        );
+        assert_eq!((style.width, style.width_pct), (Some(-180.0), Some(100.0)));
+        assert_eq!(style.used_width(900.0), Some(720.0));
+        assert_eq!(
+            style.offsets[3],
+            Some(Offset::Calc {
+                px: -90.0,
+                pct: 50.0
+            })
+        );
+        assert_eq!(style.offsets[3].unwrap().resolve(900.0), 360.0);
+        assert_eq!(style.used_flex_basis(900.0), Some(289.0));
+        assert_eq!(style.margin, [10.0, 20.0, 10.0, 20.0]);
+        assert_eq!(style.padding, [14.0, 14.0, 14.0, 14.0]);
+        assert_eq!((style.gap_row, style.gap_col), (12.0, 6.0));
+        assert_eq!(style.border_width, 2.0);
+        assert_eq!(
+            style.border_radius.corners[0],
+            (RadiusValue::Px(12.0), RadiusValue::Px(10.0))
+        );
+        assert_eq!(style.font_size, 18.0);
+        assert_eq!(style.line_height, 1.5);
+
+        // inset shorthand with a mixed sum; plain values keep
+        // their pre-calc representation.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations("inset: calc(10% + 5px) 20px; width: 50%"),
+            &[],
+        );
+        assert_eq!(style.offsets[0], Some(Offset::Calc { px: 5.0, pct: 10.0 }));
+        assert_eq!(style.offsets[1], Some(Offset::Px(20.0)));
+        assert_eq!((style.width, style.width_pct), (None, Some(50.0)));
+        // A mixed sum resolving below zero clamps at zero.
+        style.width = Some(-500.0);
+        style.width_pct = Some(10.0);
+        assert_eq!(style.used_width(900.0), Some(0.0));
+        // Height percentages are recorded, not resolved: the
+        // px part of a mixed sum must not size the box alone.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations("height: calc(100% - 10px)"),
+            &[],
+        );
+        assert_eq!((style.height, style.height_pct), (None, Some(100.0)));
+        apply_declarations(
+            &mut style,
+            &parse_declarations("height: calc(40px + 10px)"),
+            &[],
+        );
+        assert_eq!((style.height, style.height_pct), (Some(50.0), None));
+
+        // Grid tracks: calc() token with spaces, pure-percentage
+        // calc(), and a minmax() whose upper bound contains a
+        // nested comma.
+        assert_eq!(
+            parse_tracks("calc(120px + 40px) calc(25% + 0px) 1fr", 16.0),
+            vec![
+                TrackSize::Px(160.0),
+                TrackSize::Pct(25.0),
+                TrackSize::Fr(1.0)
+            ]
+        );
+        assert_eq!(
+            parse_tracks("minmax(100px, min(300px, 240px)) 1fr", 16.0),
+            vec![TrackSize::Px(240.0), TrackSize::Fr(1.0)]
+        );
+
+        // Layout: a mixed width resolves against the containing
+        // block (900px viewport, body margin 0), and a relative
+        // calc() offset shifts the painted box.
+        let layout = laid_out_vp(
+            "<html><head><style>body{margin:0}\
+             .a{width:calc(100% - 200px);height:40px;background:rgb(18,52,86)}\
+             .b{position:relative;left:calc(50% - 50px);width:100px;height:40px;\
+                background:rgb(86,52,18)}\
+             </style></head><body><div class=\"a\"></div><div class=\"b\"></div></body></html>",
+            900.0,
+            800.0,
+            &ScrollState::default(),
+        );
+        let a = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { w, color, .. } if *color == CssColor::rgb(18, 52, 86) => Some(*w),
+            _ => None,
+        });
+        assert_eq!(a, Some(700.0), "calc(100% - 200px) of 900px");
+        let b = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { x, color, .. } if *color == CssColor::rgb(86, 52, 18) => Some(*x),
+            _ => None,
+        });
+        assert_eq!(b, Some(400.0), "left: calc(50% - 50px) of 900px");
     }
 
     #[test]
@@ -15151,11 +16795,14 @@ mod tests {
             parse_corner_radius("12px 6px", 16.0),
             Some((px(12.0), px(6.0)))
         );
-        // Invalid declarations reject whole.
+        // Invalid declarations reject whole. A calc() that
+        // reduces to one component is valid now; a mixed
+        // length-percentage sum is not storable as one radius.
+        assert!(parse_border_radius("calc(10px)", 16.0).is_some());
         for bad in [
             "-4px",
             "10px 20px 30px 40px 50px",
-            "calc(10px)",
+            "calc(50% - 4px)",
             "10px /",
             "/ 10px",
             "10px / 20px / 30px",

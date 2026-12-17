@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -651,6 +651,12 @@ const MAP_SET_DEMO_HTML: &str = include_str!("../tests/fixtures/map-set.html");
 const MAP_SET_DEMO_URL: &str = "https://example.com/map-set.html";
 const MEDIA_QUERIES_DEMO_HTML: &str = include_str!("../tests/fixtures/media-queries.html");
 const MEDIA_QUERIES_DEMO_URL: &str = "https://example.com/media-queries.html";
+const CSS_VARIABLES_DEMO_HTML: &str = include_str!("../tests/fixtures/css-variables.html");
+const CSS_VARIABLES_DEMO_URL: &str = "https://example.com/css-variables.html";
+const CSS_CALC_DEMO_HTML: &str = include_str!("../tests/fixtures/css-calc.html");
+const CSS_CALC_DEMO_URL: &str = "https://example.com/css-calc.html";
+const CSS_COLORS_DEMO_HTML: &str = include_str!("../tests/fixtures/css-colors.html");
+const CSS_COLORS_DEMO_URL: &str = "https://example.com/css-colors.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -1099,6 +1105,24 @@ impl App {
     /// turn green only when their condition really matches.
     fn load_media_queries_demo_page(&mut self) {
         self.load_fixture_page(MEDIA_QUERIES_DEMO_HTML, MEDIA_QUERIES_DEMO_URL);
+    }
+
+    /// CSS custom properties fixture (--page cssvars): rows
+    /// turn green only when their var() really resolves.
+    fn load_css_variables_demo_page(&mut self) {
+        self.load_fixture_page(CSS_VARIABLES_DEMO_HTML, CSS_VARIABLES_DEMO_URL);
+    }
+
+    /// CSS calc() fixture (--page csscalc): bars sized only by
+    /// calc()/min()/clamp() expressions.
+    fn load_css_calc_demo_page(&mut self) {
+        self.load_fixture_page(CSS_CALC_DEMO_HTML, CSS_CALC_DEMO_URL);
+    }
+
+    /// CSS hsl()/hwb() fixture (--page csscolors): swatches
+    /// painted only by functional color notations.
+    fn load_css_colors_demo_page(&mut self) {
+        self.load_fixture_page(CSS_COLORS_DEMO_HTML, CSS_COLORS_DEMO_URL);
     }
 
     /// Map/Set collections fixture (--page mapset): rows only
@@ -5838,7 +5862,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -5909,6 +5933,9 @@ fn apply_page(app: &mut App, page: &str) {
         "promise" => app.load_promise_demo_page(),
         "mapset" => app.load_map_set_demo_page(),
         "mediaqueries" => app.load_media_queries_demo_page(),
+        "cssvars" => app.load_css_variables_demo_page(),
+        "csscalc" => app.load_css_calc_demo_page(),
+        "csscolors" => app.load_css_colors_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

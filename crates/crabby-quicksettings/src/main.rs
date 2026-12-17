@@ -8,7 +8,9 @@
 //!   crabby-quicksettings [--theme light|dark|glass] [--demo]
 //!                        [--view quick|tray|calendar|confirm|overflow]
 //!                        [--render out.png]
-//! Env equivalents: CRABBY_QS_THEME / CRABBY_QS_RENDER.
+//! Env equivalents: CRABBY_QS_THEME / CRABBY_QS_RENDER, plus
+//! CRABBY_QS_RENDER_STATE for the headless screenshot states
+//! (quick|tray|calendar|confirm|overflow).
 //!
 //! Honest limits, labelled in the window: readouts are real
 //! /proc + /sys values where the hardware exposes them and
@@ -1945,6 +1947,32 @@ fn draw_plan_modal(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
     app.hits.push(confirm, "plan-confirm");
 }
 
+/// Screenshot / start-view dispatch (issue #13): drive the
+/// demo app into a named state through the same fields and
+/// actions the window uses, so a render cannot show a state
+/// the app cannot reach. Returns false for unknown names and
+/// leaves the app untouched; callers decide whether that is
+/// a CLI error. `confirm` goes through `request`, so the
+/// pending plan is the real plan + confirm modal (airplane
+/// mode not yet applied), not a hand-built dialog.
+fn apply_render_state(app: &mut App, state: &str) -> bool {
+    match state {
+        "quick" => app.tab = 0,
+        "tray" => app.tab = 1,
+        "calendar" => app.tab = 2,
+        "confirm" => {
+            app.tab = 0;
+            app.request(Change::Toggle(Toggle::Airplane, true));
+        }
+        "overflow" => {
+            app.tab = 1;
+            app.overflow_open = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -2013,7 +2041,10 @@ Usage: crabby-quicksettings [--theme light|dark|glass] [--demo]
                    (loaded at start, saved after each change;
                    env CRABBY_QS_STORE too; ignored in demo)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (demo state; env CRABBY_QS_RENDER too)
+                   (demo state; env CRABBY_QS_RENDER too;
+                   CRABBY_QS_RENDER_STATE picks the same
+                   quick|tray|calendar|confirm|overflow state
+                   as --view for screenshot renders)
   --help           This text
 
 Honest limits: readouts are real /proc + /sys values where the
@@ -2086,21 +2117,22 @@ fn main() {
             }
         }
     }
-    match args.view.as_deref() {
-        None | Some("quick") => {}
-        Some("tray") => app.tab = 1,
-        Some("calendar") => app.tab = 2,
-        Some("confirm") => {
-            app.tab = 0;
-            app.request(Change::Toggle(Toggle::Airplane, true));
-        }
-        Some("overflow") => {
-            app.tab = 1;
-            app.overflow_open = true;
-        }
-        Some(other) => {
-            eprintln!("crabby-quicksettings: unknown view {other:?} (quick|tray|calendar|confirm|overflow)");
+    if let Some(view) = args.view.as_deref() {
+        if !apply_render_state(&mut app, view) {
+            eprintln!("crabby-quicksettings: unknown view {view:?} (quick|tray|calendar|confirm|overflow)");
             std::process::exit(2);
+        }
+    }
+    // Screenshot renders may pick the state by env instead of
+    // --view (same dispatch, so gallery shots stay reachable
+    // states). Unknown names are an error, not a silent
+    // canonical shot filed under the wrong name.
+    if render.is_some() && args.view.is_none() {
+        if let Ok(state) = std::env::var("CRABBY_QS_RENDER_STATE") {
+            if !apply_render_state(&mut app, &state) {
+                eprintln!("crabby-quicksettings: unknown render state {state:?} (quick|tray|calendar|confirm|overflow)");
+                std::process::exit(2);
+            }
         }
     }
     let text = Text::load();
@@ -2212,5 +2244,67 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo() -> App {
+        App::new(ThemeKind::Light, true)
+    }
+
+    #[test]
+    fn render_states_drive_real_demo_fields() {
+        let mut app = demo();
+        assert!(apply_render_state(&mut app, "quick"));
+        assert_eq!(app.tab, 0);
+        assert!(app.pending.is_none());
+
+        let mut app = demo();
+        assert!(apply_render_state(&mut app, "tray"));
+        assert_eq!(app.tab, 1);
+        assert!(!app.overflow_open);
+        // A real demo tray item is selected for the detail pane.
+        let selected = app.selected_tray.clone().expect("tray selection");
+        assert!(app.tray.ordered().iter().any(|i| i.key() == selected));
+
+        let mut app = demo();
+        assert!(apply_render_state(&mut app, "calendar"));
+        assert_eq!(app.tab, 2);
+        // Frozen demo clock: Tue 2026-12-15 at UTC-5.
+        assert_eq!((app.cal_year, app.cal_month), (2026, 12));
+        assert_eq!(app.selected_day, (2026, 12, 15));
+
+        let mut app = demo();
+        assert!(apply_render_state(&mut app, "overflow"));
+        assert_eq!(app.tab, 1);
+        assert!(app.overflow_open);
+    }
+
+    #[test]
+    fn confirm_render_state_is_a_real_pending_plan() {
+        let mut app = demo();
+        assert!(apply_render_state(&mut app, "confirm"));
+        assert_eq!(app.tab, 0);
+        // The plan is pending, not applied: airplane still off,
+        // Wi-Fi/Bluetooth still on, exact command shown.
+        assert!(!app.state.airplane);
+        assert!(app.state.wifi && app.state.bluetooth);
+        let plan = app.pending.as_ref().expect("pending plan");
+        assert_eq!(plan.change, Change::Toggle(Toggle::Airplane, true));
+        assert!(plan.title.contains("Airplane"), "{}", plan.title);
+        assert_eq!(plan.command, "rfkill block all");
+        assert!(app.status.contains("Review the plan"), "{}", app.status);
+    }
+
+    #[test]
+    fn unknown_render_state_is_inert() {
+        let mut app = demo();
+        assert!(!apply_render_state(&mut app, "no-such-state"));
+        assert_eq!(app.tab, 0);
+        assert!(app.pending.is_none());
+        assert!(!app.overflow_open);
     }
 }

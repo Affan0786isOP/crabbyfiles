@@ -57,7 +57,8 @@ pub use canvas::{
     rgb_to_hsv, Canvas, History, SelectionTransform,
 };
 pub use document::{
-    blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection, TextObject,
+    blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection,
+    SelectionHandle, TextObject,
 };
 pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
 pub use paint_ops::{
@@ -65,7 +66,10 @@ pub use paint_ops::{
     StrokePoint,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+pub use project::{
+    decode_project, encode_project, is_project, save_project_file, try_encode_project,
+    PROJECT_EXTENSION,
+};
 pub use text_tool::{
     clamp_text_size, commit_entry, commit_entry_with_font, entry_from_object, make_text_object,
     make_text_object_ui_font, measure_entry, rasterize_entry, CandidateList, CompositionState,

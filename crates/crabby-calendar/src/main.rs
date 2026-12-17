@@ -5175,6 +5175,72 @@ fn build_app(args: &Args) -> Result<App, String> {
                 }
             }
         }
+        Some("weekno") => {
+            // Screenshot QA: detail dialog for a BYWEEKNO yearly
+            // rule (every Monday in week 20, the RFC 5545
+            // example). The first timed demo event of the focus
+            // day becomes that series, so rendering on the week-20
+            // Monday (e.g. --date 2027-05-17) shows the occurrence
+            // in the month grid and "Every year on Mon in week 20
+            // of the year" in the dialog's Repeats row.
+            let from = DateTime::midnight(app.focus);
+            if let Some(occ) = app
+                .store
+                .occurrences_between(from, from.add_days(1))
+                .into_iter()
+                .find(|o| !o.all_day)
+            {
+                if let Some(event) = app.store.events.iter_mut().find(|e| e.id == occ.event_id) {
+                    event.title = "Week 20 planning".into();
+                    event.location = "Boardroom".into();
+                    event.description =
+                        "Annual planning, anchored to week 20 rather than a calendar date."
+                            .into();
+                    let mut rule = RecurrenceRule::new(Frequency::Yearly);
+                    rule.by_week_no = vec![20];
+                    rule.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+                    event.recurrence = Some(rule);
+                    event.exdates.clear();
+                    event.rdates.clear();
+                }
+                app.dialog = Some(Dialog::Detail {
+                    event_id: occ.event_id,
+                    occurrence_start: occ.start,
+                });
+            }
+        }
+        Some("byhour") => {
+            // Screenshot QA: detail dialog for a BYHOUR/BYMINUTE
+            // daily rule (twice-daily checks at 09:00 and 17:30).
+            // The first timed demo event of the focus day becomes
+            // that series, so the dialog's Repeats row shows the
+            // expanded times of day.
+            let from = DateTime::midnight(app.focus);
+            if let Some(occ) = app
+                .store
+                .occurrences_between(from, from.add_days(1))
+                .into_iter()
+                .find(|o| !o.all_day)
+            {
+                if let Some(event) = app.store.events.iter_mut().find(|e| e.id == occ.event_id) {
+                    event.title = "Twice-daily checks".into();
+                    event.location = "Operations".into();
+                    event.description =
+                        "Morning and evening checks, one series at two times of day.".into();
+                    let mut rule = RecurrenceRule::new(Frequency::Daily);
+                    rule.by_hour = vec![9, 17];
+                    rule.by_minute = vec![0, 30];
+                    rule.by_set_pos = vec![1, -1];
+                    event.recurrence = Some(rule);
+                    event.exdates.clear();
+                    event.rdates.clear();
+                }
+                app.dialog = Some(Dialog::Detail {
+                    event_id: occ.event_id,
+                    occurrence_start: occ.start,
+                });
+            }
+        }
         Some("detail") | Some("edit") => {
             let from = DateTime::midnight(app.focus);
             if let Some(occ) = app
@@ -5195,7 +5261,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|caldav|reminder)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder)"
             ))
         }
         None => {}

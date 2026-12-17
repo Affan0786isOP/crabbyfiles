@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart|attachment]
+//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart|attachment|foldercounts]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -2446,7 +2446,16 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 label_col,
             );
         }
-        let unread = app.store.unread_count_at(&folder_id, now_unix());
+        // Badge: the server-reported unseen count when the last
+        // sync carried LIST-STATUS counts (the local store may
+        // hold only a synced subset), else the local unread
+        // count. Likewise the plain total prefers the server's
+        // message count when known.
+        let server = folder.remote_status;
+        let unread = server
+            .and_then(|st| st.unseen)
+            .map(|n| n as usize)
+            .unwrap_or_else(|| app.store.unread_count_at(&folder_id, now_unix()));
         if unread > 0 {
             let label = unread.to_string();
             let w = text.width(&label, 11.5) + 14.0;
@@ -2460,12 +2469,16 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Color::WHITE,
             );
         } else {
-            let total = app
-                .store
-                .folder_messages(&folder_id)
-                .iter()
-                .filter(|m| !app.store.is_snoozed(&m.id, now_unix()))
-                .count();
+            let total = server
+                .and_then(|st| st.messages)
+                .map(|n| n as usize)
+                .unwrap_or_else(|| {
+                    app.store
+                        .folder_messages(&folder_id)
+                        .iter()
+                        .filter(|m| !app.store.is_snoozed(&m.id, now_unix()))
+                        .count()
+                });
             if total > 0 {
                 text.draw_right(
                     p,
@@ -4526,6 +4539,33 @@ fn main() {
             }
             app.status =
                 "Oversized attachment is metadata only locally - click to fetch it from the server (screenshot demo, nothing is contacted)."
+                    .into();
+        }
+        if args.view == ViewChoice::FolderCounts {
+            // Render-only: seed server-reported counts (as a
+            // LIST-STATUS sync would record them) on folders
+            // whose local contents differ, so the sidebar badges
+            // show the server numbers. Nothing is contacted.
+            let account_id = app.account_id.clone();
+            let seed = |app: &mut App, kind: FolderKind, messages: u64, unseen: u64| {
+                if let Some(folder) = app
+                    .store
+                    .folders
+                    .iter_mut()
+                    .find(|f| f.account_id == account_id && f.kind == kind)
+                {
+                    folder.remote_status = Some(FolderStatus {
+                        messages: Some(messages),
+                        unseen: Some(unseen),
+                        ..FolderStatus::default()
+                    });
+                }
+            };
+            seed(&mut app, FolderKind::Inbox, 128, 9);
+            seed(&mut app, FolderKind::Archive, 2048, 12);
+            seed(&mut app, FolderKind::Spam, 37, 0);
+            app.status =
+                "Folder badges from server-reported counts (LIST-STATUS; screenshot demo, nothing is contacted)."
                     .into();
         }
         if args.view == ViewChoice::Compose {
