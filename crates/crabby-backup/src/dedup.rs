@@ -40,11 +40,13 @@
 //!   where bit-rot in the store is caught.
 //! - Garbage collection is plan-first and never implicit:
 //!   [`plan_gc`] reports unreferenced chunks, [`execute_gc`]
-//!   re-plans and deletes only chunks still unreferenced then.
-//!   Retention pruning a snapshot does not delete chunks. There
-//!   is no inter-process lock: do not run GC while a backup of
-//!   the same job is running (a `.partial-` snapshot makes GC
-//!   refuse, which covers the common overlap).
+//!   re-plans under the per-job inter-process lock ([`crate::lock`],
+//!   shared with backup/restore/retention) and deletes only
+//!   chunks still unreferenced then, so a chunk a same-job backup
+//!   just ingested or is about to reuse can no longer be
+//!   collected from under it. Retention pruning a snapshot does
+//!   not delete chunks. Planning itself takes no lock and still
+//!   refuses on a `.partial-` snapshot.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -54,6 +56,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use foundation::crypto::Sha256;
 
+use crate::lock::JobLock;
 use crate::{hex, invalid, is_sha256_hex, BackupError, BackupJob, Result, SnapshotManifest};
 
 /// Smallest chunk the boundary search may emit (the final chunk of
@@ -371,6 +374,10 @@ pub struct GcChunk {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcPlan {
     pub job_id: String,
+    /// Job directory the plan was computed against; execute
+    /// refuses a plan made for a different destination that
+    /// happens to reuse the same job id.
+    pub job_dir: PathBuf,
     pub snapshots_scanned: usize,
     /// Distinct chunks referenced by at least one manifest.
     pub referenced_chunks: usize,
@@ -521,6 +528,7 @@ pub fn plan_gc(job: &BackupJob) -> Result<GcPlan> {
         .collect();
     Ok(GcPlan {
         job_id: job.id.clone(),
+        job_dir: job.job_dir(),
         snapshots_scanned: scanned,
         referenced_chunks: referenced.len(),
         missing_referenced,
@@ -539,19 +547,27 @@ pub struct GcReport {
     pub kept_chunks: usize,
 }
 
-/// Execute a previously computed plan. Re-plans first and deletes
-/// only the intersection — a chunk that became referenced since
-/// planning (a new snapshot) is kept. Every deletion revalidates
-/// the path inside the store and that the entry is still the
-/// regular file the fresh plan saw. Never deletes unrecognized
-/// store entries.
+/// Execute a previously computed plan. Takes the per-job lock
+/// first (refusing, deleting nothing, while a backup/restore/
+/// retention of this job holds it), then re-plans against the
+/// current manifests and deletes only the intersection — a chunk
+/// that became referenced since planning (a new snapshot) is
+/// kept, and no cooperating process can ingest/reuse a candidate
+/// between the fresh plan and the deletions. Every deletion
+/// revalidates the path inside the store and that the entry is
+/// still the regular file the fresh plan saw. Never deletes
+/// unrecognized store entries.
 pub fn execute_gc(job: &BackupJob, plan: &GcPlan) -> Result<GcReport> {
-    if plan.job_id != job.id {
+    if plan.job_id != job.id || plan.job_dir != job.job_dir() {
         return invalid(format!(
-            "chunk GC refused: plan is for job {:?}, not {:?}",
-            plan.job_id, job.id
+            "chunk GC refused: plan is for job {:?} at {}, not {:?} at {}",
+            plan.job_id,
+            plan.job_dir.display(),
+            job.id,
+            job.job_dir().display()
         ));
     }
+    let _job_lock = JobLock::acquire_for_job(job, "gc-execute")?;
     let fresh = plan_gc(job)?;
     let fresh_unreferenced: BTreeMap<&str, u64> = fresh
         .unreferenced
@@ -818,6 +834,30 @@ mod tests {
         let victim = snapshots.last().unwrap().dir.join(crate::MANIFEST_NAME);
         fs::write(&victim, "not a manifest\n").unwrap();
         assert!(plan_gc(&job).is_err());
+    }
+
+    #[test]
+    fn gc_execute_refuses_plan_for_other_destination() {
+        // Same job id, different destination: a plan computed
+        // against one store must never execute against another.
+        let (tmp, job, src) = job_fixture("gc-other-dest");
+        fs::write(src.join("a.txt"), "alpha").unwrap();
+        run_backup(&job, 1_765_000_000).unwrap();
+        let orphan_data = b"orphan bytes";
+        let orphan_hash = hex(&foundation::crypto::sha256(orphan_data));
+        let orphan_path = chunk_path(&job.chunk_store_dir(), &orphan_hash).unwrap();
+        fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        fs::write(&orphan_path, orphan_data).unwrap();
+        let plan = plan_gc(&job).unwrap();
+        assert_eq!(plan.job_dir, job.job_dir());
+        let elsewhere = BackupJob::new("Docs", vec![src.clone()], tmp.path().join("other-backups"));
+        assert_eq!(elsewhere.id, job.id);
+        let err = execute_gc(&elsewhere, &plan).unwrap_err();
+        assert!(err.to_string().contains("plan is for job"), "{err}");
+        assert!(orphan_path.exists());
+        // The right job still executes it.
+        assert_eq!(execute_gc(&job, &plan).unwrap().deleted_chunks, 1);
+        assert!(!orphan_path.exists());
     }
 
     #[test]
