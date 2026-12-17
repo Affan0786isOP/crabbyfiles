@@ -146,6 +146,8 @@ struct App {
     status: String,
     confirm: Option<(String, Action)>,
     permission: Permission,
+    locale: Locale,
+    problems_only: bool,
 }
 
 fn local_permission() -> Permission {
@@ -167,7 +169,8 @@ fn local_permission() -> Permission {
 }
 
 impl App {
-    fn new(theme: Theme, query: String, category: Option<Category>) -> Self {
+    fn new(theme: Theme, query: String, category: Option<Category>) -> Self { Self::with_locale(theme, query, category, Locale::En, false) }
+    fn with_locale(theme: Theme, query: String, category: Option<Category>, locale: Locale, problems_only: bool) -> Self {
         let mut app = Self {
             theme,
             mgr: DeviceManager::system(),
@@ -179,6 +182,8 @@ impl App {
             status: platform_note().into(),
             confirm: None,
             permission: local_permission(),
+            locale,
+            problems_only,
         };
         app.select_first_interesting();
         app
@@ -188,7 +193,31 @@ impl App {
             category: self.category,
             status: None,
             query: self.query.clone(),
-        })
+        }).into_iter().filter(|d| !self.problems_only || is_problem(d)).collect()
+    }
+    fn toggle_problems(&mut self) {
+        self.problems_only = !self.problems_only;
+        self.scroll = 0;
+        self.status = if self.problems_only {
+            format!("{}: {} devices need attention. Ctrl+P shows all.", self.locale.tr("problems_only"), self.visible().len())
+        } else { "Showing all devices.".into() };
+        if self.selected_device().map_or(true, |d| self.problems_only && !is_problem(d)) {
+            self.selected = self.visible().first().map(|d| d.id.clone());
+        }
+        self.save_prefs();
+    }
+    fn export_inventory(&mut self) {
+        let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("devmgr-inventory.csv"))
+            .unwrap_or_else(|| "devmgr-inventory.csv".into());
+        self.status = match std::fs::write(&path, export_csv(self.mgr.devices())) {
+            Ok(()) => format!("Exported {} devices to {}", self.mgr.devices().len(), path.display()),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+    fn save_prefs(&self) {
+        let prefs = Prefs { theme: match self.theme.kind { ThemeKind::Light => "light", ThemeKind::Dark => "dark", ThemeKind::Glass => "glass" }.into(),
+            locale: self.locale, category: self.category, problems_only: self.problems_only };
+        let _ = prefs.save();
     }
     fn selected_device(&self) -> Option<&Device> {
         self.selected
@@ -684,7 +713,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     suite::draw_os_header_ex(
         &mut p,
         w,
-        "Crabby Device Manager",
+        &format!("Crabby {}", app.locale.tr("title")),
         &sub,
         t.kind,
         &suite::palette(t.kind),
@@ -729,13 +758,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             t.text,
         );
     }
-    button(app, text, &mut p, l.refresh_btn, "Refresh", None, true);
+    button(app, text, &mut p, l.refresh_btn, app.locale.tr("refresh"), None, true);
     button(
         app,
         text,
         &mut p,
         l.rescan_btn,
-        "Scan for hardware changes",
+        app.locale.tr("rescan"),
         None,
         true,
     );
@@ -763,7 +792,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Footer status / hints.
     let hint = if app.status.is_empty() {
-        "Type to search · click a category · Up/Down select · F5 refresh · Ctrl+Z undo".to_string()
+        "Type to search · Up/Down select · F5 refresh · Ctrl+P problems · Ctrl+E export · Ctrl+Z undo".to_string()
     } else {
         app.status.clone()
     };
@@ -794,9 +823,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let counts = app.mgr.category_counts();
     let total: usize = counts.iter().map(|(_, n)| n).sum();
-    let mut rows: Vec<(Option<Category>, &str, usize)> = vec![(None, "All devices", total)];
+    let mut rows: Vec<(Option<Category>, &str, usize)> = vec![(None, app.locale.tr("all_devices"), total)];
     for (cat, n) in &counts {
-        rows.push((Some(*cat), cat.short_label(), *n));
+        rows.push((Some(*cat), app.locale.category(*cat), *n));
     }
     for (i, (cat, label, n)) in rows.iter().enumerate() {
         let r = Rect::new(
@@ -1307,7 +1336,13 @@ fn print_once(args: &Args) {
         status: None,
         query: args.search.clone(),
     };
-    let vis = mgr.list_devices(&filter);
+    let vis: Vec<&Device> = mgr.list_devices(&filter).into_iter()
+        .filter(|d| !args.problems_only || is_problem(d)).collect();
+    if let Some(kind) = &args.export {
+        let owned: Vec<Device> = vis.iter().map(|d| (*d).clone()).collect();
+        print!("{}", if kind == "csv" { export_csv(&owned) } else { export_text(&owned) });
+        return;
+    }
     if args.json {
         println!("{}", devices_to_json(&vis));
         return;
@@ -1354,19 +1389,23 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    if args.once || args.json {
+    if args.once || args.json || args.export.is_some() {
         print_once(&args);
         return;
     }
+    let prefs = Prefs::load();
     let choice = args
         .theme
+        .or_else(|| parse_theme(&prefs.theme))
         .or_else(|| {
             std::env::var("CRABBY_DEVMGR_THEME")
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
         .unwrap_or(ThemeChoice::Glass);
-    let app = App::new(theme_from(choice), args.search.clone(), args.category);
+    let locale = args.locale.unwrap_or(prefs.locale);
+    let app = App::with_locale(theme_from(choice), args.search.clone(),
+        args.category.or(prefs.category), locale, args.problems_only || prefs.problems_only);
     let text = Text::load();
 
     if let Some(path) = args
@@ -1465,6 +1504,8 @@ fn main() {
                     Key::F(5) => app.refresh(),
                     Key::Char('r') if modifiers.primary() => app.refresh(),
                     Key::Char('z') if modifiers.primary() => app.undo(),
+                    Key::Char('p') if modifiers.primary() => app.toggle_problems(),
+                    Key::Char('e') if modifiers.primary() => app.export_inventory(),
                     _ => dirty = false,
                 }
             }

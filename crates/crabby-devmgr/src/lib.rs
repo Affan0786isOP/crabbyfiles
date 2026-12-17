@@ -25,7 +25,9 @@
 
 use std::collections::BTreeMap;
 
+pub mod bundle;
 pub mod diagnosis;
+pub use bundle::{accessibility_tree, announcement, export_csv, export_text, is_problem, problem_devices, A11yNode, Locale, Prefs};
 mod winmac;
 pub use diagnosis::{
     diagnose, health_summary, Diagnosis, DriverUpdateState, HealthSummary, Severity,
@@ -495,6 +497,10 @@ fn driver_of(device_dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn driver_version(sys: &Path, driver: &Option<String>) -> Option<String> {
+    let d = driver.as_ref()?;
+    read_trim(&sys.join("module").join(d.replace('-', "_")).join("version"))
+}
 fn props(pairs: Vec<(&str, Option<String>)>) -> Vec<(String, String)> {
     pairs
         .into_iter()
@@ -515,6 +521,7 @@ pub fn enumerate_from(sys: &Path, proc_: &Path) -> Vec<Device> {
     enumerate_sound(sys, proc_, &mut out);
     enumerate_power(sys, &mut out);
     enumerate_thermal(sys, &mut out);
+    enumerate_bluetooth(sys, &mut out);
     enumerate_dmi(sys, &mut out);
     sort_devices(&mut out);
     out
@@ -564,6 +571,27 @@ pub fn platform_note() -> &'static str {
     }
 }
 
+fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
+    let base = sys.join("class/bluetooth");
+    for name in list_sorted(&base) {
+        if !name.starts_with("hci") || name.contains(':') { continue; }
+        let dir = base.join(&name);
+        let address = read_trim(&dir.join("address"));
+        out.push(Device {
+            id: format!("bluetooth:{name}"),
+            name: format!("Bluetooth adapter {name}"),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: None,
+            driver: driver_of(&dir),
+            bus: "bluetooth".into(),
+            location: format!("Bluetooth {name}"),
+            sysfs_path: Some(dir.to_string_lossy().into_owned()),
+            properties: props(vec![("Address", address),
+                ("Driver version", driver_version(sys, &driver_of(&dir)))]),
+        });
+    }
+}
 fn enumerate_cpus(proc_: &Path, out: &mut Vec<Device>) {
     let Some(text) = std::fs::read_to_string(proc_.join("cpuinfo")).ok() else {
         return;
@@ -646,7 +674,7 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
             category,
             status,
             manufacturer: Some(vendor_name),
-            driver,
+            driver: driver.clone(),
             bus: "pci".into(),
             location: pci_location(&addr),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -662,6 +690,7 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
                 ("Modalias", read_trim(&dir.join("modalias"))),
                 ("Enabled (sysfs)", enabled),
                 ("Revision", read_trim(&dir.join("revision"))),
+                ("Driver version", driver_version(sys, &driver)),
             ]),
         });
     }
@@ -1634,6 +1663,9 @@ pub struct Args {
     pub search: String,
     pub category: Option<Category>,
     pub help: bool,
+    pub locale: Option<Locale>,
+    pub problems_only: bool,
+    pub export: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -1652,6 +1684,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
             "--json" => a.json = true,
+            "--problems" => a.problems_only = true,
+            "--locale" => { let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?); }
+            "--export" => { let v = it.next().ok_or("--export needs csv|text")?;
+                if v != "csv" && v != "text" { return Err(format!("unknown export {v:?}")); } a.export = Some(v); }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -1697,6 +1734,9 @@ Usage: crabby-devmgr [--theme light|dark|glass] [--render out.png]
   --json             With --once: print devices as JSON (agent API)
   --search <query>   Filter --once output / initial GUI search
   --category <name>  Filter --once output (e.g. network, storage)
+  --locale <code>    Chrome labels en|fr|de|es (device names untranslated)
+  --problems         Only devices needing attention
+  --export csv|text  Print inventory export and exit
   --help             This text
 
 In the window: type to search, click a category to filter, Up/Down to
