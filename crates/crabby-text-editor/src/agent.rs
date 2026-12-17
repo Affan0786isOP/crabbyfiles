@@ -492,7 +492,7 @@ impl AgentApi {
                 "Search document bodies (audited)",
                 p.can_read_body,
                 false,
-                body_reason,
+                body_reason.clone(),
             ),
             info(
                 "new_tab",
@@ -604,7 +604,41 @@ impl AgentApi {
                 "Format whitespace in a tab (trim trailing space, collapse blank runs, final newline; in memory, undoable)",
                 p.can_control,
                 control_confirm,
-                control_reason,
+                control_reason.clone(),
+            ),
+            info(
+                "replace_all_regex",
+                "Replace all regex matches in a tab (in memory, undoable; $1 captures; match count needs the body grant)",
+                open_allowed,
+                control_confirm,
+                if open_allowed {
+                    control_reason.clone()
+                } else if !p.can_control {
+                    control_reason.clone()
+                } else {
+                    "permission denied: regex replace-all needs the body grant (match count is content)".into()
+                },
+            ),
+            info(
+                "sort_lines",
+                "Sort lines in a tab (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "trim_trailing_whitespace",
+                "Trim trailing whitespace in a tab (in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "document_stats",
+                "Line/word counts and detected indentation (audited, counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
             ),
             info(
                 "change_settings",
@@ -1257,6 +1291,175 @@ impl AgentApi {
             "undo in the editor to revert",
         );
         Ok(true)
+    }
+
+    /// Regex replace-all: same grants as `replace_all`
+    /// (control + body, since the count is content), same
+    /// caps, one undo step, audit carries counts only — never
+    /// the pattern or replacement.
+    pub fn replace_all_regex(
+        &mut self,
+        tab: usize,
+        pattern: &str,
+        replacement: &str,
+        case_sensitive: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("replace_all_regex", confirmed, now)?;
+        self.body_gate("replace_all_regex", tab, now)?;
+        if pattern.is_empty()
+            || pattern.len() > MAX_QUERY_BYTES
+            || replacement.len() > MAX_INSERT_BYTES
+        {
+            self.log(
+                now,
+                "replace_all_regex",
+                format!("refused regex replace on tab {tab}: empty or oversized pattern/replacement"),
+                false,
+                "no state changed",
+            );
+            return Err(if pattern.is_empty() {
+                "search pattern is empty".into()
+            } else {
+                format!(
+                    "pattern or replacement too large (max {MAX_QUERY_BYTES} / {MAX_INSERT_BYTES} bytes)"
+                )
+            });
+        }
+        self.doc_or_err("replace_all_regex", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        // Work on a clone so a size-cap refusal changes nothing.
+        let mut trial = crate::Document::untitled(0);
+        trial.text = self.editor.tabs[tab].text.clone();
+        let count = match trial.replace_all_regex(pattern, replacement, case_sensitive) {
+            Ok(count) => count,
+            Err(e) => {
+                self.log(
+                    now,
+                    "replace_all_regex",
+                    format!("refused regex replace on tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        if trial.text.len() > MAX_DOCUMENT_BYTES {
+            self.log(
+                now,
+                "replace_all_regex",
+                format!("refused regex replace on tab {tab}: document size cap"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "document would exceed agent size cap (max {MAX_DOCUMENT_BYTES} bytes)"
+            ));
+        }
+        if count == 0 || trial.text == self.editor.tabs[tab].text {
+            self.log(
+                now,
+                "replace_all_regex",
+                format!("replaced {count} matches in tab {tab} {title:?} (no text change)"),
+                true,
+                "no state changed",
+            );
+            return Ok(count);
+        }
+        let doc = &mut self.editor.tabs[tab];
+        let caret = doc.cursor.min(trial.text.len());
+        doc.apply_formatted_text(trial.text, caret, caret);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "replace_all_regex",
+            format!("replaced {count} matches in tab {tab} {title:?}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(count)
+    }
+
+    /// Sort the whole document's lines (in memory, undoable).
+    /// Selection-scoped sorting is a GUI concept; the agent
+    /// verb is document-scoped and says so in the catalog.
+    pub fn sort_lines(
+        &mut self,
+        tab: usize,
+        descending: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("sort_lines", confirmed, now)?;
+        self.doc_or_err("sort_lines", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let done = doc.sort_lines(descending);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "sort_lines",
+            format!(
+                "sorted tab {tab} {title:?} {}: {done}",
+                if descending { "descending" } else { "ascending" }
+            ),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(done)
+    }
+
+    /// Trim trailing whitespace on every line; returns lines
+    /// changed (in memory, undoable).
+    pub fn trim_trailing_whitespace(
+        &mut self,
+        tab: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("trim_trailing_whitespace", confirmed, now)?;
+        self.doc_or_err("trim_trailing_whitespace", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let changed = doc.trim_trailing_whitespace();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "trim_trailing_whitespace",
+            format!("trimmed {changed} lines in tab {tab} {title:?}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(changed)
+    }
+
+    /// Counts-only document statistics: (lines, words,
+    /// detected indentation label). Needs the body grant —
+    /// word count is content-derived — and audits counts only.
+    pub fn document_stats(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<(usize, usize, String), String> {
+        self.body_gate("document_stats", tab, now)?;
+        self.doc_or_err("document_stats", tab, now)?;
+        let doc = &self.editor.tabs[tab];
+        let stats = (
+            doc.line_count(),
+            doc.word_count(),
+            doc.detect_indent().label(),
+        );
+        self.log(
+            now,
+            "document_stats",
+            format!("stats for tab {tab}: {} lines, {} words", stats.0, stats.1),
+            true,
+            "no state changed",
+        );
+        Ok(stats)
     }
 
     /// Rename a file-backed tab's file within its own
@@ -1939,5 +2142,52 @@ mod tests {
         assert_eq!(api.open_path(&file, true, now).unwrap(), idx);
         assert_eq!(api.editor.tabs.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn regex_sort_trim_stats_verbs_and_grants() {
+        let now = 1_700_000_100;
+        // Read-only: every new verb refuses; stats needs body.
+        let mut api = AgentApi::new(
+            editor_with("b  \na\n"),
+            AgentPermissions::default(),
+        );
+        assert!(api.replace_all_regex(0, "a", "x", true, true, now).is_err());
+        assert!(api.sort_lines(0, false, true, now).is_err());
+        assert!(api.trim_trailing_whitespace(0, true, now).is_err());
+        assert!(api.document_stats(0, now).is_err());
+        // Control + body: verbs work, audit carries no pattern.
+        let perms = AgentPermissions {
+            can_control: true,
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("zebra9  \napple1\n"), perms);
+        assert_eq!(
+            api.replace_all_regex(0, r"([a-z]+)(\d)", "$2$1", true, true, now)
+                .unwrap(),
+            2
+        );
+        assert_eq!(api.editor.tabs[0].text, "9zebra  \n1apple\n");
+        assert_eq!(api.trim_trailing_whitespace(0, true, now).unwrap(), 1);
+        assert!(api.sort_lines(0, false, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "1apple\n9zebra\n");
+        let (lines, words, indent) = api.document_stats(0, now).unwrap();
+        assert_eq!((lines, words), (3, 2));
+        assert_eq!(indent, "no indent");
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("zebra") && !e.detail.contains("[a-z]")));
+        // Catalog lists the new verbs with honest grants.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "replace_all_regex",
+            "sort_lines",
+            "trim_trailing_whitespace",
+            "document_stats",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
     }
 }

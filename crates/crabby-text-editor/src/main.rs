@@ -52,7 +52,7 @@
 //!   edits land in tabs, unsaved, never written silently),
 //!   Shift+Alt+F format selection/document. See
 //!   lsp.rs for the exact protocol subset; no server is bundled.
-//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm
+//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex
 //!     demo screenshot states (issue #11)
 
 use std::cell::RefCell;
@@ -467,6 +467,14 @@ struct App {
     rename_text: String,
     palette_query: String,
     palette_selected: usize,
+    /// Render caches keyed by text hash: highlight spans,
+    /// find matches and outline count are recomputed only
+    /// when the text (or query/flags/language) changes, not
+    /// every frame — the large-file path.
+    highlight_cache: RefCell<Option<(u64, Language, Vec<Vec<crabby_text_editor::Span>>)>>,
+    matches_cache: RefCell<Option<(u64, String, bool, bool, bool, Vec<(usize, usize)>)>>,
+    outline_cache: RefCell<Option<(u64, usize)>>,
+    bracket_cache: RefCell<Option<(u64, usize, Option<usize>)>>, 
 }
 
 impl App {
@@ -523,6 +531,10 @@ impl App {
             rename_text: String::new(),
             palette_query: String::new(),
             palette_selected: 0,
+            highlight_cache: RefCell::new(None),
+            matches_cache: RefCell::new(None),
+            outline_cache: RefCell::new(None),
+            bracket_cache: RefCell::new(None),
         }
     }
 
@@ -863,22 +875,88 @@ impl App {
         (self.font_size * 1.45).round()
     }
 
+    fn text_hash(&self) -> u64 {
+        // FNV-1a over the active document; collisions only
+        // cost a stale frame of highlights, and length is
+        // mixed in to make that vanishingly unlikely.
+        let text = &self.editor.doc().text;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ text.len() as u64;
+        for &b in text.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
     fn matches(&self) -> Vec<(usize, usize)> {
         if !self.find_open || self.find_query.is_empty() {
             return Vec::new();
         }
-        if self.regex_find {
+        let key = (
+            self.text_hash(),
+            self.find_query.clone(),
+            self.case_sensitive,
+            self.whole_word,
+            self.regex_find,
+        );
+        if let Some((h, q, cs, ww, rx, cached)) = &*self.matches_cache.borrow() {
+            if (*h, q, *cs, *ww, *rx) == (key.0, &key.1, key.2, key.3, key.4) {
+                return cached.clone();
+            }
+        }
+        let found = if self.regex_find {
             // Invalid pattern: no highlights; do_find surfaces
             // the error in the status bar.
-            return self
-                .editor
+            self.editor
                 .doc()
                 .find_all_regex(&self.find_query, self.case_sensitive)
-                .unwrap_or_default();
+                .unwrap_or_default()
+        } else {
+            self.editor
+                .doc()
+                .find_all(&self.find_query, self.case_sensitive, self.whole_word)
+        };
+        *self.matches_cache.borrow_mut() =
+            Some((key.0, key.1, key.2, key.3, key.4, found.clone()));
+        found
+    }
+
+    fn highlight_cached(&self) -> Vec<Vec<crabby_text_editor::Span>> {
+        let doc = self.editor.doc();
+        let key = (self.text_hash(), doc.language());
+        if let Some((h, lang, cached)) = &*self.highlight_cache.borrow() {
+            if (*h, *lang) == key {
+                return cached.clone();
+            }
         }
-        self.editor
-            .doc()
-            .find_all(&self.find_query, self.case_sensitive, self.whole_word)
+        let spans = highlight(&doc.text, doc.language());
+        *self.highlight_cache.borrow_mut() = Some((key.0, key.1, spans.clone()));
+        spans
+    }
+
+    fn matching_bracket_cached(&self) -> Option<usize> {
+        let doc = self.editor.doc();
+        let key = (self.text_hash(), doc.cursor);
+        if let Some((h, cursor, cached)) = *self.bracket_cache.borrow() {
+            if (h, cursor) == key {
+                return cached;
+            }
+        }
+        let found = doc.matching_bracket();
+        *self.bracket_cache.borrow_mut() = Some((key.0, key.1, found));
+        found
+    }
+
+    fn outline_count_cached(&self) -> usize {
+        let hash = self.text_hash();
+        if let Some((h, count)) = *self.outline_cache.borrow() {
+            if h == hash {
+                return count;
+            }
+        }
+        let count = self.editor.doc().outline().len();
+        *self.outline_cache.borrow_mut() = Some((hash, count));
+        count
     }
 
     fn do_find(&mut self, forward: bool) {
@@ -3128,7 +3206,20 @@ fn draw(
     let (cur_line, cur_col) = doc.line_col(doc.cursor);
     let (sel_a, sel_b) = doc.selection();
     let matches = app.matches();
-    let spans = highlight(&doc.text, doc.language());
+    let spans = app.highlight_cached();
+    let bracket_pair = app.matching_bracket_cached().map(|other| {
+        // Probe char is at the caret or just before it.
+        let probe = if doc.cursor < doc.text.len()
+            && matches!(
+                doc.text[doc.cursor..].chars().next(),
+                Some('(' | '[' | '{' | ')' | ']' | '}')
+            ) {
+            doc.cursor
+        } else {
+            doc.cursor.saturating_sub(1)
+        };
+        (probe, other)
+    });
 
     p.fill_rect(Rect::new(0.0, area.y(), gutter_w, area.height()), t.surface);
     p.fill_rect(
@@ -3330,6 +3421,23 @@ fn draw(
         }
         draw_run(&mut p, plain_from, total_v, t.text);
 
+        // Matching-bracket boxes.
+        if let Some((probe, other)) = bracket_pair {
+            for off in [probe, other] {
+                let (l, c) = doc.line_col(off);
+                if l == line_idx
+                    && (!app.wrap || (c >= seg_start && c < seg_end.max(seg_start + 1)))
+                {
+                    let bx = x0 + visual_col(line, c) as f32 * char_w;
+                    p.border(
+                        Rect::new(bx - 1.0, y + 1.0, char_w + 2.0, lh - 2.0),
+                        3.0,
+                        1.2,
+                        hex(0xf06423).with_alpha(190),
+                    );
+                }
+            }
+        }
         // Caret (on the wrapped segment that contains it).
         let caret_here = !app.wrap
             || (cur_col >= seg_start
@@ -4467,12 +4575,19 @@ fn draw(
         String::new()
     };
     let right = format!(
-        "{lsp_seg}{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
+        "{lsp_seg}{}   ·   {}   ·   {}   ·   {}   ·   {} words   ·   {} symbols{}{}   ·   {}",
         doc.language().name(),
         doc.encoding.label(),
         doc.line_ending.label(),
+        doc.detect_indent().label(),
         doc.word_count(),
-        doc.outline().len(),
+        app.outline_count_cached(),
+        if app.wrap { "   ·   Wrap" } else { "" },
+        if app.regex_find && app.find_open {
+            "   ·   Regex"
+        } else {
+            ""
+        },
         if doc.dirty { "● Unsaved" } else { "Saved" }
     );
     let rw = ui_text.width(&right, 12.0);
@@ -4717,6 +4832,38 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.editor.doc_mut().move_to(off, false);
             app.status = "Markdown \u{b7} README.md \u{b7} outline + minimap".into();
         }
+        Some("wrap") => {
+            // Soft wrap on a long-line document: word-boundary
+            // breaks, caret on a wrapped row, bracket pair lit.
+            app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+                PathBuf::from("wrap_demo.rs"),
+                "// Word wrap: long lines break at word boundaries and the caret, selection, mouse and Up/Down all follow display rows.\nfn describe(editor: &CrabbyEditor) -> String {\n    format!(\"{} tabs open, active tab is {} with {} lines and a very long explanation that keeps going past the edge of the window so wrapping has something to do\", editor.tabs.len(), editor.doc().title(), editor.doc().line_count())\n}\n\nfn main() {\n    let editor = CrabbyEditor::new();\n    println!(\"{}\", describe(&editor));\n}\n".into(),
+            );
+            app.editor.active = 0;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            app.wrap = true;
+            let off = app.editor.doc().text.find("describe(&editor)").unwrap_or(0);
+            app.editor.doc_mut().move_to(off + 8, false);
+            app.status = "Word wrap on (Alt+Z) \u{b7} Up/Down follow display rows".into();
+        }
+        Some("palette") => {
+            app.find_open = false;
+            app.open_palette();
+            app.palette_query = "sort".into();
+            app.palette_selected = 0;
+        }
+        Some("regex") => {
+            app.editor.active = 0;
+            app.editor.doc_mut().move_to(0, false);
+            app.find_query = r"fn (\w+)".into();
+            app.replace_text = "fn $1".into();
+            app.regex_find = true;
+            app.case_sensitive = false;
+            app.whole_word = false;
+            app.run_action(Action::Replace);
+            app.status = "Regex find: fn (\\w+) \u{b7} $1 in replace".into();
+        }
         Some("close-confirm") => {
             // Closing the dirty untitled tab arms the discard
             // confirmation instead of dropping the buffer.
@@ -4741,7 +4888,8 @@ Usage: crabby-text-editor [FILE...]
 Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
 Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
 Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
-Ctrl+=/- font size. Session (tabs, settings, unsaved-buffer
+Ctrl+=/- font size, Ctrl+Shift+P command palette, Alt+Z word wrap,
+Ctrl+Alt+S save all, Ctrl+Shift+Up/Down move lines. Session (tabs, settings, unsaved-buffer
 recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ctrl+Shift+D add occurrence,
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
