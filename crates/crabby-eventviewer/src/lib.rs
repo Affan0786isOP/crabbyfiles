@@ -23,13 +23,24 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod access;
 pub mod analytics;
+pub mod i18n;
 pub mod retention;
+pub mod saved_views;
+pub mod tail;
 
+pub use access::{describe_view, event_label, Node as AccessNode, Role as AccessRole};
 pub use analytics::{
     collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
     provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
 };
+pub use i18n::{tr, Locale, Msg};
+pub use saved_views::{
+    default_views_path, delete_view, load_views, parse_views, save_views, serialize_views,
+    upsert_view, SavedView,
+};
+pub use tail::{TailBatch, TailWatcher};
 
 mod winmac;
 pub use winmac::{
@@ -480,15 +491,21 @@ fn load_dmesg(limit: usize) -> Result<Vec<Event>, String> {
 /// Read the tail of a log file (last ~2 MiB) and parse its lines.
 pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<Event>, String> {
     use std::io::{Read, Seek, SeekFrom};
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let mut f =
         std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = meta.len();
     const TAIL: u64 = 2 * 1024 * 1024;
     if len > TAIL {
         let _ = f.seek(SeekFrom::Start(len - TAIL));
     }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)
+    f.take(TAIL)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&buf);
     // If we seeked into the middle, drop the partial first line.
@@ -989,6 +1006,13 @@ impl ExportFormat {
 }
 
 fn csv_escape(s: &str) -> String {
+    // Formula-injection guard: log text is attacker-controlled.
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
+    let s = &s;
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -1146,6 +1170,7 @@ pub struct AgentApi {
     audit: Vec<AuditEntry>,
     sources: Vec<Source>,
     events: Vec<Event>,
+    views: Vec<SavedView>,
 }
 
 impl AgentApi {
@@ -1155,6 +1180,9 @@ impl AgentApi {
             audit: Vec::new(),
             sources: discover_sources(),
             events: Vec::new(),
+            views: default_views_path()
+                .and_then(|p| load_views(&p).ok())
+                .unwrap_or_default(),
         }
     }
 
@@ -1165,6 +1193,7 @@ impl AgentApi {
             audit: Vec::new(),
             sources,
             events,
+            views: Vec::new(),
         }
     }
 
@@ -1315,6 +1344,90 @@ impl AgentApi {
 
     pub fn events(&self) -> &[Event] {
         &self.events
+    }
+
+    /// Saved-view summaries (name + filter shape).
+    pub fn list_views(&mut self) -> Result<Vec<String>, String> {
+        self.require(Permission::ReadLogs, "list_views")?;
+        let out: Vec<String> = self.views.iter().map(|v| v.summary()).collect();
+        self.record("list_views", format!("{} views", out.len()), true);
+        Ok(out)
+    }
+
+    /// Save/replace a named view; persists to the default views
+    /// file when one is resolvable. Viewer state only.
+    pub fn save_view(&mut self, view: SavedView) -> Result<(), String> {
+        self.require(Permission::ClearView, "save_view")?;
+        let name = view.name.clone();
+        upsert_view(&mut self.views, view).map_err(|e| {
+            self.record("save_view", e.clone(), false);
+            e
+        })?;
+        if let Some(path) = default_views_path() {
+            save_views(&path, &self.views).map_err(|e| {
+                self.record("save_view", e.clone(), false);
+                e
+            })?;
+        }
+        self.record("save_view", format!("saved view {name:?}"), true);
+        Ok(())
+    }
+
+    pub fn delete_view(&mut self, name: &str) -> Result<bool, String> {
+        self.require(Permission::ClearView, "delete_view")?;
+        let removed = delete_view(&mut self.views, name);
+        if removed {
+            if let Some(path) = default_views_path() {
+                let _ = save_views(&path, &self.views);
+            }
+        }
+        self.record("delete_view", format!("{name:?} removed={removed}"), true);
+        Ok(removed)
+    }
+
+    /// Apply a saved view: returns its filter+sort and loads its
+    /// source when one is named and known.
+    pub fn apply_view(&mut self, name: &str, limit: usize) -> Result<(Filter, EventSort), String> {
+        self.require(Permission::ReadLogs, "apply_view")?;
+        let view = self
+            .views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+            .cloned()
+            .ok_or_else(|| {
+                let msg = format!("unknown saved view {name:?}");
+                self.record("apply_view", msg.clone(), false);
+                msg
+            })?;
+        if let Some(src) = &view.source {
+            if self.sources.iter().any(|s| &s.id == src) {
+                self.load(src, limit)?;
+            }
+        }
+        self.record("apply_view", format!("applied {:?}", view.name), true);
+        Ok((view.filter, view.sort))
+    }
+
+    /// Accessibility description of the current loaded view.
+    pub fn describe(
+        &mut self,
+        filter: &Filter,
+        current_source: &str,
+    ) -> Result<Vec<String>, String> {
+        self.require(Permission::ReadLogs, "describe")?;
+        let visible = query_events(&self.events, filter);
+        let counts = level_counts(&self.events);
+        let nodes = describe_view(
+            &self.sources,
+            current_source,
+            |l| filter.levels.contains(l),
+            &counts,
+            &filter.query,
+            &visible,
+            visible.first().map(|e| e.id),
+        );
+        self.record("describe", format!("{} nodes", nodes.len()), true);
+        Ok(nodes.iter().map(|n| n.describe()).collect())
     }
 }
 
@@ -1571,6 +1684,9 @@ pub struct Args {
     pub export: Option<ExportFormat>,
     pub out: Option<String>,
     pub limit: usize,
+    pub locale: Option<Locale>,
+    pub view: Option<String>,
+    pub list_views: bool,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -1603,6 +1719,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--once" => a.once = true,
             "--sample" => a.sample = true,
             "--list-sources" => a.list_sources = true,
+            "--list-views" => a.list_views = true,
+            "--view" => a.view = Some(value(&mut it, "--view")?),
+            "--locale" => {
+                let v = value(&mut it, "--locale")?;
+                a.locale =
+                    Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
+            }
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -1656,6 +1779,9 @@ Usage: crabby-eventviewer [--theme light|dark|glass] [--render out.png]
   --export <fmt>   Export matching events (with --once) as
                    text, csv or json; --out writes to a file
   --limit <n>      Most recent events to load (default 2000)
+  --locale <code>  UI language: en|fr|de|es (env CRABBY_EV_LOCALE)
+  --view <name>    Apply a saved view (see --list-views)
+  --list-views     List saved views and exit
   --sample         Preview with clearly labelled sample data
                    (visual QA / demos; never the default)
   --help           This text
@@ -1901,6 +2027,10 @@ mod tests {
         assert!(text.contains("[Info] systemd[1]:"), "{text}");
         assert_eq!(export_events(&[], ExportFormat::Text), "");
         assert_eq!(ExportFormat::parse("JSON"), Some(ExportFormat::Json));
+        // Formula injection: attacker-controlled log text.
+        e.message = "=cmd|calc".into();
+        let csv = export_events(&[&e], ExportFormat::Csv);
+        assert!(csv.contains("'=cmd|calc"), "{csv}");
     }
 
     #[test]

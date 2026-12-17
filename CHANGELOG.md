@@ -42,6 +42,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   agent `post`/`health` verbs, `--summary`/`--dump-a11y`,
   En/Fr/De/Es chrome i18n, locale-fr screenshot trio.
 
+### Event Viewer whole-vertical bundle (2026-12-17)
+- Saved views (Ctrl+S/F6, `--list-views`/`--view`, atomic plain-text
+  persistence), live tail/follow for plain log files with
+  rotation detection (Ctrl+F), en/fr/de/es chrome i18n
+  (`--locale`), accessibility semantics model + agent `describe`,
+  and agent verbs `list_views`/`save_view`/`apply_view`/`describe`.
+  Filtered/empty/views/following/locale-fr screenshot states.
 
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
@@ -172,6 +179,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   accessibility_tree. Enable/disable/uninstall privilege
   limits unchanged and honest (sysfs errors surfaced).
 
+### Services whole vertical bundle (2026-12-17)
+- **Services**: offline systemd unit-file enumeration (precedence,
+  masked/enablement links, dependency parsing) with honest Unknown
+  state and unique /proc process matches; dependencies in detail
+  pane, `--detail`, and `services.dependencies`; new agent verbs
+  `services.health`/`services.export` (CSV); preferences
+  persistence; en/fr/de/es labels; Tab focus ring over actions;
+  dependencies/no-matches/failed/offline screenshot states.
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
