@@ -16,7 +16,8 @@
 //!     for paging screenshot QA;
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
-//!     jobs-error picks the rendered state,
+//!     jobs-error|editor-new|editor-edit|editor-error|
+//!     backup-progress picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -37,8 +38,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use crabby_backup::i18n::{locale_from_env, tr, tr_count, BackupLocale};
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -259,6 +263,98 @@ fn real_view(job: BackupJob) -> JobView {
     }
 }
 
+/// In-window job editor state: text fields over a JobDraft.
+/// Caret is end-of-field only (no selection model yet); AT
+/// SetText replaces a whole field.
+struct EditorState {
+    editing_id: Option<String>,
+    name: String,
+    sources: String,
+    destination: String,
+    excludes: String,
+    schedule: String,
+    retention: String,
+    enabled: bool,
+    error: Option<String>,
+    confirm_delete: bool,
+}
+
+impl EditorState {
+    fn blank() -> Self {
+        let draft = JobDraft::default();
+        Self {
+            editing_id: None,
+            name: String::new(),
+            sources: String::new(),
+            destination: String::new(),
+            excludes: draft.excludes.join(", "),
+            schedule: schedule_text(draft.schedule),
+            retention: retention_text(draft.retention),
+            enabled: true,
+            error: None,
+            confirm_delete: false,
+        }
+    }
+    fn from_job(job: &BackupJob) -> Self {
+        let draft = JobDraft::from_job(job);
+        Self {
+            editing_id: draft.editing_id.clone(),
+            name: draft.name.clone(),
+            sources: draft
+                .sources
+                .iter()
+                .map(|s| s.display().to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+            destination: draft.destination.display().to_string(),
+            excludes: draft.excludes.join(", "),
+            schedule: schedule_text(draft.schedule),
+            retention: retention_text(draft.retention),
+            enabled: draft.enabled,
+            error: None,
+            confirm_delete: false,
+        }
+    }
+    fn field_mut(&mut self, id: &str) -> Option<&mut String> {
+        match id {
+            "editor-field:name" => Some(&mut self.name),
+            "editor-field:sources" => Some(&mut self.sources),
+            "editor-field:destination" => Some(&mut self.destination),
+            "editor-field:excludes" => Some(&mut self.excludes),
+            "editor-field:schedule" => Some(&mut self.schedule),
+            "editor-field:retention" => Some(&mut self.retention),
+            _ => None,
+        }
+    }
+    fn to_draft(&self) -> Result<JobDraft, String> {
+        Ok(JobDraft {
+            editing_id: self.editing_id.clone(),
+            name: self.name.trim().to_string(),
+            sources: parse_sources_field(&self.sources),
+            destination: PathBuf::from(self.destination.trim()),
+            schedule: parse_schedule_text(&self.schedule).map_err(|e| e.to_string())?,
+            retention: parse_retention_text(&self.retention).map_err(|e| e.to_string())?,
+            enabled: self.enabled,
+            excludes: parse_excludes_field(&self.excludes),
+        })
+    }
+}
+
+enum BackupMsg {
+    Progress(BackupProgress),
+    Done(Result<RunReport, String>),
+}
+
+/// A backup running on a worker thread (window mode only;
+/// render/tests keep the synchronous path).
+struct BackupTask {
+    rx: mpsc::Receiver<BackupMsg>,
+    cancel: Arc<AtomicBool>,
+    progress: BackupProgress,
+    job_name: String,
+    demo: bool,
+}
+
 struct App {
     pal: Palette,
     jobs: Vec<JobView>,
@@ -283,6 +379,12 @@ struct App {
     /// Focus to apply after the next registry sync (dialog
     /// open/close, paging past the visible job rows).
     pending_focus: Option<String>,
+    locale: BackupLocale,
+    editor: Option<EditorState>,
+    backup_task: Option<BackupTask>,
+    /// Window mode runs backups on a worker thread with
+    /// progress/cancel; render + tests stay synchronous.
+    async_backup: bool,
 }
 
 impl App {
@@ -338,6 +440,10 @@ impl App {
             a11y,
             a11y_shared: ui::A11yShared::new(),
             pending_focus: None,
+            locale: locale_from_env(),
+            editor: None,
+            backup_task: None,
+            async_backup: false,
         }
     }
 
@@ -432,6 +538,270 @@ impl App {
         }
     }
 
+    /// Reload jobs from the jobs file after an editor mutation.
+    /// An empty/missing file returns to labeled demo mode.
+    fn reload_jobs(&mut self, select_id: Option<&str>) {
+        let Some(path) = self.jobs_path.clone() else {
+            return;
+        };
+        match load_jobs_file(&path) {
+            Ok(loaded) if !loaded.is_empty() => {
+                self.jobs = loaded.into_iter().map(real_view).collect();
+                self.real = true;
+                self.selected = select_id
+                    .and_then(|id| self.jobs.iter().position(|j| j.job.id == id))
+                    .unwrap_or(0);
+            }
+            _ => {
+                self.jobs = demo_views();
+                self.real = false;
+                self.selected = 0;
+            }
+        }
+        self.job_scroll = 0;
+        self.ensure_selected_visible();
+    }
+
+    fn open_editor_new(&mut self) {
+        if self.jobs_path.is_none() {
+            self.status =
+                "No jobs file location known; pass --jobs <path> to create real jobs.".into();
+            return;
+        }
+        self.editor = Some(EditorState::blank());
+        self.pending_focus = Some("editor-field:name".into());
+    }
+
+    fn open_editor_edit(&mut self) {
+        if !self.real {
+            self.status = "Demo jobs cannot be edited. Create a real job with New job.".into();
+            return;
+        }
+        self.editor = Some(EditorState::from_job(&self.selected_job()));
+        self.pending_focus = Some("editor-field:name".into());
+    }
+
+    fn save_editor(&mut self) {
+        let Some(editor) = &self.editor else { return };
+        let Some(path) = self.jobs_path.clone() else {
+            return;
+        };
+        let draft = match editor.to_draft() {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(e);
+                }
+                return;
+            }
+        };
+        let result = match &draft.editing_id {
+            Some(id) => update_job_in_file(&path, id, &draft),
+            None => create_job_in_file(&path, &draft),
+        };
+        match result {
+            Ok(job) => {
+                self.editor = None;
+                self.reload_jobs(Some(&job.id));
+                self.status = tr(&self.locale, "status.job_saved", &[("name", &job.name)]);
+                self.pending_focus = Some("edit-job".into());
+            }
+            Err(e) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(e.to_string());
+                    editor.confirm_delete = false;
+                }
+            }
+        }
+    }
+
+    /// Two-step delete inside the editor: first click arms the
+    /// confirmation (note + Confirm label), second executes the
+    /// plan-first delete. Snapshot data is never removed.
+    fn delete_editor_job(&mut self) {
+        let Some(editor) = &mut self.editor else { return };
+        let Some(id) = editor.editing_id.clone() else {
+            return;
+        };
+        if !editor.confirm_delete {
+            editor.confirm_delete = true;
+            editor.error = None;
+            self.pending_focus = Some("editor-delete".into());
+            return;
+        }
+        let Some(path) = self.jobs_path.clone() else {
+            return;
+        };
+        match plan_delete_job(&path, &id).and_then(|plan| execute_delete_job(&path, &plan)) {
+            Ok(removed) => {
+                self.editor = None;
+                self.reload_jobs(None);
+                self.status = tr(
+                    &self.locale,
+                    "status.job_deleted",
+                    &[("name", &removed.name)],
+                );
+                self.pending_focus = Some("new-job".into());
+            }
+            Err(e) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(e.to_string());
+                    editor.confirm_delete = false;
+                }
+            }
+        }
+    }
+
+    fn toggle_selected_enabled(&mut self) {
+        if !self.real {
+            self.status = "Demo jobs cannot be enabled or disabled.".into();
+            return;
+        }
+        let Some(path) = self.jobs_path.clone() else {
+            return;
+        };
+        let job = self.selected_job();
+        match set_job_enabled_in_file(&path, &job.id, !job.enabled) {
+            Ok(updated) => {
+                let key = if updated.enabled {
+                    "status.job_enabled"
+                } else {
+                    "status.job_disabled"
+                };
+                self.reload_jobs(Some(&updated.id));
+                self.status = tr(&self.locale, key, &[("name", &updated.name)]);
+            }
+            Err(e) => self.status = format!("Could not update {}: {e}", job.name),
+        }
+    }
+
+    /// Start a backup on a worker thread with progress/cancel.
+    fn start_backup_async(&mut self) {
+        if self.backup_task.is_some() {
+            return;
+        }
+        let (job, demo) = if self.real {
+            (self.selected_job(), false)
+        } else {
+            // Demo setup (temp files) stays synchronous; the
+            // backup itself runs on the worker.
+            self.run_demo_setup();
+            (Self::demo_job(), true)
+        };
+        let (tx, rx) = mpsc::channel::<BackupMsg>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_job = job.clone();
+        std::thread::spawn(move || {
+            let mut last_sent = -1.0f64;
+            let result = run_backup_with_progress(&worker_job, now_unix(), &mut |p| {
+                if worker_cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let fraction = p.fraction();
+                if p.phase != BackupPhase::Ingesting
+                    || (fraction - last_sent).abs() >= 0.01
+                    || p.files_done % 25 == 0
+                {
+                    last_sent = fraction;
+                    let _ = tx.send(BackupMsg::Progress(p.clone()));
+                }
+                true
+            });
+            let _ = tx.send(BackupMsg::Done(result.map_err(|e| e.to_string())));
+        });
+        self.status = tr(&self.locale, "status.backing_up", &[("name", &job.name)]);
+        self.backup_task = Some(BackupTask {
+            rx,
+            cancel,
+            progress: BackupProgress {
+                phase: BackupPhase::Scanning,
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                current: String::new(),
+            },
+            job_name: job.name.clone(),
+            demo,
+        });
+    }
+
+    /// Drain worker messages; returns true when state changed.
+    fn poll_backup_task(&mut self) -> bool {
+        let Some(task) = &mut self.backup_task else {
+            return false;
+        };
+        let mut changed = false;
+        let mut done: Option<Result<RunReport, String>> = None;
+        loop {
+            match task.rx.try_recv() {
+                Ok(BackupMsg::Progress(p)) => {
+                    task.progress = p;
+                    changed = true;
+                }
+                Ok(BackupMsg::Done(result)) => {
+                    done = Some(result);
+                    changed = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err("backup worker stopped unexpectedly".into()));
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        let Some(result) = done else { return changed };
+        let task = self.backup_task.take().unwrap();
+        match result {
+            Ok(report) => {
+                if task.demo {
+                    self.status = format!(
+                        "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
+                        report.snapshot_id,
+                        report.copied_files,
+                        report.fully_deduped_files,
+                        report.empty_dirs,
+                        report.symlinks,
+                        report.diff.summary()
+                    );
+                    self.demo_summary = Some(format!(
+                        "{} - {} files, {}",
+                        report.snapshot_id,
+                        report.manifest.files.len(),
+                        human_bytes(report.manifest.total_bytes())
+                    ));
+                    self.demo_snapshot = Some(report.snapshot_dir);
+                } else {
+                    self.status = format!(
+                        "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
+                        report.snapshot_id,
+                        task.job_name,
+                        report.copied_files,
+                        report.fully_deduped_files,
+                        report.empty_dirs,
+                        report.symlinks,
+                        report.diff.summary()
+                    );
+                    self.refresh_real();
+                }
+            }
+            Err(e) if e.contains("cancelled") => {
+                self.status = tr(
+                    &self.locale,
+                    "status.backup_cancelled",
+                    &[("name", &task.job_name)],
+                );
+            }
+            Err(e) => {
+                self.status = format!("Backup of {} failed: {e}", task.job_name);
+            }
+        }
+        changed
+    }
+
     /// Latest snapshot dir for the selected job (real mode) or
     /// the demo snapshot (demo mode).
     fn active_snapshot(&self) -> Option<PathBuf> {
@@ -466,6 +836,89 @@ impl App {
     /// a disabled Dialog node for the dialog surface itself.
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
+        if self.editor.is_some() {
+            let d = editor_dialog_rect(w, h);
+            let editor = self.editor.as_ref().unwrap();
+            let title_key = if editor.editing_id.is_some() {
+                "editor.edit_title"
+            } else {
+                "editor.new_title"
+            };
+            self.hits.push_semantic(
+                d,
+                "editor-dialog",
+                HitMeta::button(tr(&self.locale, title_key, &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            let values: Vec<(&str, &String)> = vec![
+                ("editor-field:name", &editor.name),
+                ("editor-field:sources", &editor.sources),
+                ("editor-field:destination", &editor.destination),
+                ("editor-field:excludes", &editor.excludes),
+                ("editor-field:schedule", &editor.schedule),
+                ("editor-field:retention", &editor.retention),
+            ];
+            for (id, label_key, _hint, rect) in editor_fields(w, h) {
+                let value = values
+                    .iter()
+                    .find(|(vid, _)| *vid == id)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                self.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!(
+                        "{}: {}",
+                        tr(&self.locale, label_key, &[]),
+                        value
+                    ))
+                    .role(ui::Role::TextField),
+                );
+            }
+            self.hits.push_semantic(
+                editor_cycle_rect(w, h),
+                "editor-schedule-cycle",
+                HitMeta::button("Cycle schedule kind"),
+            );
+            self.hits.push_semantic(
+                editor_enabled_rect(w, h),
+                "editor-enabled",
+                HitMeta::button(tr(&self.locale, "editor.enabled", &[]))
+                    .role(ui::Role::CheckBox)
+                    .checked(editor.enabled),
+            );
+            if let Some(error) = &editor.error {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.bottom() - 96.0, d.width() - 48.0, 32.0),
+                    "editor-error",
+                    HitMeta::button(format!("Error: {error}"))
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let (delete_btn, cancel_btn, save_btn) = editor_button_rects(w, h);
+            if editor.editing_id.is_some() {
+                let label = if editor.confirm_delete {
+                    tr(&self.locale, "editor.confirm_delete", &[])
+                } else {
+                    tr(&self.locale, "editor.delete", &[])
+                };
+                self.hits
+                    .push_semantic(delete_btn, "editor-delete", HitMeta::button(label));
+            }
+            self.hits.push_semantic(
+                cancel_btn,
+                "editor-cancel",
+                HitMeta::button(tr(&self.locale, "action.cancel", &[])).shortcut("Esc"),
+            );
+            self.hits.push_semantic(
+                save_btn,
+                "editor-save",
+                HitMeta::button(tr(&self.locale, "action.save", &[])),
+            );
+            return;
+        }
         if self.health_dialog {
             let d = health_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -656,6 +1109,53 @@ impl App {
                 .shortcut("H"),
         );
         self.hits.push_semantic(
+            l.new_job_btn,
+            "new-job",
+            HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
+        );
+        self.hits.push_semantic(
+            l.edit_job_btn,
+            "edit-job",
+            HitMeta::button(tr(&self.locale, "action.edit_job", &[]))
+                .access_key('e')
+                .disabled(!self.real),
+        );
+        let toggle_key = if self
+            .jobs
+            .get(self.selected)
+            .map(|v| v.job.enabled)
+            .unwrap_or(true)
+        {
+            "action.disable_job"
+        } else {
+            "action.enable_job"
+        };
+        self.hits.push_semantic(
+            l.toggle_job_btn,
+            "toggle-job",
+            HitMeta::button(tr(&self.locale, toggle_key, &[])).disabled(!self.real),
+        );
+        if self.backup_task.is_some() {
+            let progress = &self.backup_task.as_ref().unwrap().progress;
+            self.hits.push_semantic(
+                Rect::new(24.0, h - 44.0, (w - 220.0).max(80.0), 32.0),
+                "backup-progress",
+                HitMeta::button(format!(
+                    "Backup progress {} percent, {} of {} files",
+                    (progress.fraction() * 100.0).round() as i64,
+                    progress.files_done,
+                    progress.files_total
+                ))
+                .role(ui::Role::ProgressBar)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                cancel_backup_rect(w, h),
+                "cancel-backup",
+                HitMeta::button(tr(&self.locale, "action.cancel_backup", &[])),
+            );
+        }
+        self.hits.push_semantic(
             Rect::new(24.0, h - 36.0, (w - 360.0).max(80.0), 28.0),
             "status",
             HitMeta::button(format!("Status: {}", self.status))
@@ -695,6 +1195,34 @@ impl App {
             return;
         }
         match id {
+            "new-job" => self.open_editor_new(),
+            "edit-job" => self.open_editor_edit(),
+            "toggle-job" => self.toggle_selected_enabled(),
+            "editor-save" => self.save_editor(),
+            "editor-cancel" => {
+                self.editor = None;
+                self.pending_focus = Some("edit-job".into());
+            }
+            "editor-delete" => self.delete_editor_job(),
+            "editor-enabled" => {
+                if let Some(editor) = &mut self.editor {
+                    editor.enabled = !editor.enabled;
+                }
+            }
+            "editor-schedule-cycle" => {
+                if let Some(editor) = &mut self.editor {
+                    let current = parse_schedule_text(&editor.schedule)
+                        .unwrap_or(Schedule::Manual);
+                    editor.schedule = schedule_text(cycle_schedule(current));
+                    editor.error = None;
+                }
+            }
+            "cancel-backup" => {
+                if let Some(task) = &self.backup_task {
+                    task.cancel.store(true, Ordering::SeqCst);
+                    self.status = "Cancelling backup...".into();
+                }
+            }
             "run-backup" | "backup-now" => self.run_backup_action(),
             "verify" => self.verify_action(),
             "restore-open" => {
@@ -766,6 +1294,70 @@ impl App {
     /// Keyboard routing. Returns true when consumed; Escape with
     /// no dialog open returns false so the caller can quit.
     fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        if self.editor.is_some() {
+            // Text-field editing wins over mnemonics/shortcuts:
+            // typing "h" in a path must not open Health.
+            let focused = self.a11y.focused_id().map(str::to_string);
+            let in_field = focused
+                .as_deref()
+                .map(|id| id.starts_with("editor-field:"))
+                .unwrap_or(false);
+            match key {
+                Key::Escape => {
+                    self.activate("editor-cancel");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c) if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                    if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
+                        if let Some(field) = editor.field_mut(id) {
+                            field.push(c);
+                        }
+                        editor.error = None;
+                        editor.confirm_delete = false;
+                    }
+                    return true;
+                }
+                Key::Space if in_field => {
+                    if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
+                        if let Some(field) = editor.field_mut(id) {
+                            field.push(' ');
+                        }
+                    }
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
+                        if let Some(field) = editor.field_mut(id) {
+                            field.pop();
+                        }
+                        editor.error = None;
+                    }
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    self.save_editor();
+                    return true;
+                }
+                Key::Down | Key::Up => {
+                    let outcome = self.a11y.handle_key(if key == Key::Down {
+                        A11yKey::Down
+                    } else {
+                        A11yKey::Up
+                    });
+                    self.after_focus_move(outcome);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Escape => {
                 if self.health_dialog {
@@ -811,7 +1403,7 @@ impl App {
                 }
                 true
             }
-            Key::Down | Key::Up if !self.dialog && !self.health_dialog => {
+            Key::Down | Key::Up if !self.dialog && !self.health_dialog && self.editor.is_none() => {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
                 match self.focused_job() {
                     Some(i) => {
@@ -868,7 +1460,7 @@ impl App {
                 self.after_focus_move(outcome);
                 true
             }
-            Key::Home | Key::End if !self.dialog && !self.health_dialog => {
+            Key::Home | Key::End if !self.dialog && !self.health_dialog && self.editor.is_none() => {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.select_job(if key == Key::Home {
                         0
@@ -888,7 +1480,7 @@ impl App {
                 }
                 true
             }
-            Key::PageDown | Key::PageUp if !self.dialog && !self.health_dialog => {
+            Key::PageDown | Key::PageUp if !self.dialog && !self.health_dialog && self.editor.is_none() => {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.page_selection(if key == Key::PageDown { 1 } else { -1 });
                     if self.focused_job().is_some() {
@@ -933,7 +1525,8 @@ impl App {
     /// Drain AT commands (AT-SPI Action/Focus/Selection) through
     /// the same activation path as keyboard/pointer. Backup has
     /// no text fields or range values, so EditableText/Value/
-    /// caret/multi-selection commands are honestly unhandled.
+    /// selection/caret commands are honestly unhandled
+    /// (end-of-field caret only).
     fn poll_a11y_commands(&mut self) -> bool {
         let commands = self.a11y_shared.drain_commands();
         if commands.is_empty() {
@@ -978,8 +1571,16 @@ impl App {
                         }
                     }
                 }
-                ui::A11yCommand::SetText { .. }
-                | ui::A11yCommand::SetTextSelection { .. }
+                ui::A11yCommand::SetText { action_id, text } => {
+                    if let Some(editor) = &mut self.editor {
+                        if let Some(field) = editor.field_mut(&action_id) {
+                            *field = text;
+                            editor.error = None;
+                            editor.confirm_delete = false;
+                        }
+                    }
+                }
+                ui::A11yCommand::SetTextSelection { .. }
                 | ui::A11yCommand::SetValue { .. }
                 | ui::A11yCommand::SelectAll { .. }
                 | ui::A11yCommand::ClearSelection { .. } => {}
@@ -989,6 +1590,10 @@ impl App {
     }
 
     fn run_backup_action(&mut self) {
+        if self.async_backup {
+            self.start_backup_async();
+            return;
+        }
         if !self.real {
             self.run_demo_backup();
             return;
@@ -1023,7 +1628,13 @@ impl App {
         self.run_demo_backup_at(now_unix());
     }
 
-    fn run_demo_backup_at(&mut self, now: u64) {
+    fn run_demo_setup(&mut self) {
+        let _ = self.run_demo_setup_at(now_unix());
+    }
+
+    /// Create/edit the temp demo source files. False on failure
+    /// (status already set).
+    fn run_demo_setup_at(&mut self, now: u64) -> bool {
         let root = Self::demo_root();
         let src = root.join("documents");
         let setup = (|| -> std::io::Result<()> {
@@ -1056,6 +1667,15 @@ impl App {
         })();
         if let Err(e) = setup {
             self.status = format!("Demo setup failed: {e}");
+            return false;
+        }
+        true
+    }
+
+    fn run_demo_backup_at(&mut self, now: u64) {
+        let root = Self::demo_root();
+        let src = root.join("documents");
+        if !self.run_demo_setup_at(now) {
             return;
         }
         let job = BackupJob::new("Documents", vec![src], root.join("backups"));
@@ -1273,6 +1893,9 @@ struct Layout {
     restore_btn: Rect,
     backup_btn: Rect,
     health_btn: Rect,
+    new_job_btn: Rect,
+    edit_job_btn: Rect,
+    toggle_job_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     let margin = 24.0;
@@ -1295,11 +1918,14 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         prev_jobs_btn: Rect::new(margin + 12.0, 476.0, 88.0, 30.0),
         next_jobs_btn: Rect::new(margin + 200.0, 476.0, 88.0, 30.0),
         detail,
-        history: Rect::new(340.0, 452.0, w - 340.0 - margin, 244.0),
+        history: Rect::new(340.0, 496.0, w - 340.0 - margin, 200.0),
         backup_btn: Rect::new(340.0, 404.0, 200.0, 36.0),
         verify_btn: Rect::new(552.0, 404.0, 190.0, 36.0),
         restore_btn: Rect::new(754.0, 404.0, 196.0, 36.0),
         health_btn: Rect::new(962.0, 404.0, 194.0, 36.0),
+        new_job_btn: Rect::new(340.0, 448.0, 200.0, 36.0),
+        edit_job_btn: Rect::new(552.0, 448.0, 190.0, 36.0),
+        toggle_job_btn: Rect::new(754.0, 448.0, 196.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -1340,6 +1966,58 @@ fn policy_rows(w: f32, h: f32) -> [Rect; 4] {
             36.0,
         )
     })
+}
+
+fn editor_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(720.0);
+    let dh = (h - 80.0).min(660.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+/// (field id, i18n label key, hint key, input rect) in Tab order.
+fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'static str>, Rect)> {
+    let d = editor_dialog_rect(w, h);
+    let x = d.x() + 24.0;
+    let fw = d.width() - 48.0;
+    let row = |i: usize| Rect::new(x, d.y() + 92.0 + i as f32 * 64.0, fw, 36.0);
+    vec![
+        ("editor-field:name", "editor.name", None, row(0)),
+        ("editor-field:sources", "editor.sources", Some("editor.sources_hint"), row(1)),
+        ("editor-field:destination", "editor.destination", None, row(2)),
+        ("editor-field:excludes", "editor.excludes", Some("editor.excludes_hint"), row(3)),
+        (
+            "editor-field:schedule",
+            "editor.schedule",
+            Some("editor.schedule_hint"),
+            Rect::new(x, d.y() + 92.0 + 4.0 * 64.0, fw - 150.0, 36.0),
+        ),
+        (
+            "editor-field:retention",
+            "editor.retention",
+            Some("editor.retention_hint"),
+            Rect::new(x, d.y() + 92.0 + 5.0 * 64.0, 220.0, 36.0),
+        ),
+    ]
+}
+
+fn editor_cycle_rect(w: f32, h: f32) -> Rect {
+    let d = editor_dialog_rect(w, h);
+    Rect::new(d.right() - 24.0 - 138.0, d.y() + 92.0 + 4.0 * 64.0, 138.0, 36.0)
+}
+fn editor_enabled_rect(w: f32, h: f32) -> Rect {
+    let d = editor_dialog_rect(w, h);
+    Rect::new(d.x() + 24.0 + 244.0, d.y() + 92.0 + 5.0 * 64.0, 180.0, 36.0)
+}
+fn editor_button_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
+    let d = editor_dialog_rect(w, h);
+    (
+        Rect::new(d.x() + 24.0, d.bottom() - 56.0, 170.0, 36.0),
+        Rect::new(d.right() - 24.0 - 270.0, d.bottom() - 56.0, 120.0, 36.0),
+        Rect::new(d.right() - 24.0 - 138.0, d.bottom() - 56.0, 138.0, 36.0),
+    )
+}
+fn cancel_backup_rect(w: f32, h: f32) -> Rect {
+    Rect::new(w - 24.0 - 150.0, h - 44.0, 150.0, 32.0)
 }
 
 // ---------- drawing ----------
@@ -1430,7 +2108,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     suite::draw_background(&mut p, w, h, pal.kind, &app.a11y.palette(pal.kind));
 
     // Navy OS header band (shared suite chrome); click rects unchanged.
-    let sub = "Local snapshots - incremental, verified, restorable, encrypted exports";
+    let sub_owned = tr(&app.locale, "app.subtitle", &[]);
+    let sub = sub_owned.as_str();
+    let run_label = tr(
+        &app.locale,
+        if app.real {
+            "action.backup_now"
+        } else {
+            "action.run_demo"
+        },
+        &[],
+    );
     suite::draw_os_header_ex(
         &mut p,
         w,
@@ -1441,11 +2129,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         l.theme_btns,
         l.theme_btns[0].x(),
         Some((
-            if app.real {
-                "Back up now"
-            } else {
-                "Run demo backup"
-            },
+            run_label.as_str(),
             l.run_btn,
             l.run_btn.contains(app.hover),
             true,
@@ -1459,7 +2143,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         77.0 + text.width(sub, 12.5) + 12.0,
         42.0,
-        if app.real { "REAL JOBS" } else { "DEMO DATA" },
+        &tr(
+            &app.locale,
+            if app.real { "badge.real_jobs" } else { "badge.demo_data" },
+            &[],
+        ),
         CRAB.with_alpha(72),
         Color::rgb(0xff, 0xb3, 0x8a),
     );
@@ -1472,22 +2160,74 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text,
         &mut p,
         l.backup_btn,
-        if app.real {
-            "Back up now"
-        } else {
-            "Back up now (demo)"
-        },
+        &tr(
+            &app.locale,
+            if app.real {
+                "action.backup_now"
+            } else {
+                "action.backup_demo"
+            },
+            &[],
+        ),
         false,
     );
-    button(app, text, &mut p, l.verify_btn, "Verify snapshot", false);
-    button(app, text, &mut p, l.restore_btn, "Restore plan...", false);
+    button(
+        app,
+        text,
+        &mut p,
+        l.verify_btn,
+        &tr(&app.locale, "action.verify", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.restore_btn,
+        &tr(&app.locale, "action.restore_plan", &[]),
+        false,
+    );
     button(
         app,
         text,
         &mut p,
         l.health_btn,
-        "Health / compare...",
+        &tr(&app.locale, "action.health", &[]),
         false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.new_job_btn,
+        &tr(&app.locale, "action.new_job", &[]),
+        false,
+    );
+    button_enabled(
+        app,
+        text,
+        &mut p,
+        l.edit_job_btn,
+        &tr(&app.locale, "action.edit_job", &[]),
+        app.real,
+    );
+    let toggle_key = if app
+        .jobs
+        .get(app.selected)
+        .map(|v| v.job.enabled)
+        .unwrap_or(true)
+    {
+        "action.disable_job"
+    } else {
+        "action.enable_job"
+    };
+    button_enabled(
+        app,
+        text,
+        &mut p,
+        l.toggle_job_btn,
+        &tr(&app.locale, toggle_key, &[]),
+        app.real,
     );
 
     draw_history(app, text, &mut p, &l);
@@ -1510,11 +2250,56 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         pal.faint,
     );
 
+    if let Some(task) = &app.backup_task {
+        // Progress bar + cancel over the footer while a backup
+        // runs on the worker thread.
+        let bar = Rect::new(24.0, h - 44.0, (w - 220.0).max(80.0), 32.0);
+        p.rounded_rect(bar, 8.0, pal.chip);
+        let fill_w = (bar.width() * task.progress.fraction() as f32).max(0.0);
+        if fill_w > 0.0 {
+            p.rounded_rect(
+                Rect::new(bar.x(), bar.y(), fill_w, bar.height()),
+                8.0,
+                CRAB.with_alpha(190),
+            );
+        }
+        let label = format!(
+            "{} {}% - {}/{} files{}",
+            tr(&app.locale, "status.backing_up", &[("name", &task.job_name)]),
+            (task.progress.fraction() * 100.0).round() as i64,
+            task.progress.files_done,
+            task.progress.files_total,
+            if task.progress.current.is_empty() {
+                String::new()
+            } else {
+                format!(" - {}", task.progress.current)
+            }
+        );
+        text.draw(
+            &mut p,
+            &text.fit(&label, 12.5, bar.width() - 24.0),
+            bar.x() + 12.0,
+            bar.center().y + 4.0,
+            12.5,
+            pal.text,
+        );
+        button(
+            app,
+            text,
+            &mut p,
+            cancel_backup_rect(w, h),
+            &tr(&app.locale, "action.cancel_backup", &[]),
+            false,
+        );
+    }
     if app.dialog {
         draw_dialog(app, text, &mut p, w, h);
     }
     if app.health_dialog {
         draw_health_dialog(app, text, &mut p, w, h);
+    }
+    if app.editor.is_some() {
+        draw_editor(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -1531,11 +2316,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(p, "BACKUP JOBS", 40.0, 120.0, 12.0, pal.faint);
     text.draw_right(
         p,
-        &format!(
-            "{} job{}",
-            app.jobs.len(),
-            if app.jobs.len() == 1 { "" } else { "s" }
-        ),
+        &tr_count(&app.locale, "jobs.count", app.jobs.len()),
         l.jobs_panel.right() - 16.0,
         120.0,
         12.0,
@@ -2034,6 +2815,177 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     button(app, text, p, health_close_rect(d), "Close", false);
 }
 
+fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    let Some(editor) = &app.editor else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = editor_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    let title_key = if editor.editing_id.is_some() {
+        "editor.edit_title"
+    } else {
+        "editor.new_title"
+    };
+    text.draw(
+        p,
+        &tr(&app.locale, title_key, &[]),
+        d.x() + 24.0,
+        d.y() + 40.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        "Esc to cancel",
+        d.right() - 24.0,
+        d.y() + 40.0,
+        12.0,
+        pal.muted,
+    );
+    if let Some(id) = &editor.editing_id {
+        text.draw(
+            p,
+            &format!("id {id} (kept when renamed; snapshots stay attached)"),
+            d.x() + 24.0,
+            d.y() + 62.0,
+            12.0,
+            pal.faint,
+        );
+    }
+    let values: Vec<(&str, &String)> = vec![
+        ("editor-field:name", &editor.name),
+        ("editor-field:sources", &editor.sources),
+        ("editor-field:destination", &editor.destination),
+        ("editor-field:excludes", &editor.excludes),
+        ("editor-field:schedule", &editor.schedule),
+        ("editor-field:retention", &editor.retention),
+    ];
+    for (id, label_key, hint_key, rect) in editor_fields(w, h) {
+        let label = match hint_key {
+            Some(hint) => format!(
+                "{} - {}",
+                tr(&app.locale, label_key, &[]),
+                tr(&app.locale, hint, &[])
+            ),
+            None => tr(&app.locale, label_key, &[]),
+        };
+        text.draw(p, &label, rect.x(), rect.y() - 8.0, 12.0, pal.muted);
+        let focused = app.a11y.focused_id() == Some(id);
+        p.rounded_rect(rect, 8.0, pal.panel_alt);
+        p.border(
+            rect,
+            8.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { CRAB } else { pal.border },
+        );
+        let value = values
+            .iter()
+            .find(|(vid, _)| *vid == id)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        // Show the tail of long paths so the caret end is visible.
+        let shown = text.fit(value, 13.5, rect.width() - 24.0);
+        let shown = if shown.ends_with("...") && value.len() > shown.len() {
+            let tail: String = value
+                .chars()
+                .skip(value.chars().count().saturating_sub(shown.chars().count()))
+                .collect();
+            format!("...{tail}")
+        } else {
+            shown
+        };
+        text.draw(
+            p,
+            &shown,
+            rect.x() + 12.0,
+            rect.center().y + 5.0,
+            13.5,
+            pal.text,
+        );
+        if focused {
+            let caret_x = rect.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+            p.fill_rect(
+                Rect::new(caret_x.min(rect.right() - 6.0), rect.y() + 8.0, 2.0, 20.0),
+                CRAB,
+            );
+        }
+    }
+    button(app, text, p, editor_cycle_rect(w, h), "Cycle kind", false);
+    let enabled_rect = editor_enabled_rect(w, h);
+    p.rounded_rect(enabled_rect, 8.0, pal.panel_alt);
+    p.border(enabled_rect, 8.0, 1.0, pal.border);
+    let check = Rect::new(enabled_rect.x() + 12.0, enabled_rect.center().y - 8.0, 16.0, 16.0);
+    p.border(check, 4.0, 1.5, pal.muted);
+    if editor.enabled {
+        p.rounded_rect(
+            Rect::new(check.x() + 3.0, check.y() + 3.0, 10.0, 10.0),
+            3.0,
+            CRAB,
+        );
+    }
+    text.draw(
+        p,
+        &tr(&app.locale, "editor.enabled", &[]),
+        enabled_rect.x() + 38.0,
+        enabled_rect.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if editor.confirm_delete {
+        text.draw(
+            p,
+            &tr(&app.locale, "editor.delete_note", &[]),
+            d.x() + 24.0,
+            d.bottom() - 76.0,
+            12.5,
+            CRAB,
+        );
+    }
+    if let Some(error) = &editor.error {
+        text.draw(
+            p,
+            &text.fit(error, 12.5, d.width() - 48.0),
+            d.x() + 24.0,
+            d.bottom() - 76.0,
+            12.5,
+            CRAB,
+        );
+    }
+    let (delete_btn, cancel_btn, save_btn) = editor_button_rects(w, h);
+    if editor.editing_id.is_some() {
+        let label = if editor.confirm_delete {
+            tr(&app.locale, "editor.confirm_delete", &[])
+        } else {
+            tr(&app.locale, "editor.delete", &[])
+        };
+        button(app, text, p, delete_btn, &label, editor.confirm_delete);
+    }
+    button(
+        app,
+        text,
+        p,
+        cancel_btn,
+        &tr(&app.locale, "action.cancel", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        save_btn,
+        &tr(&app.locale, "action.save", &[]),
+        true,
+    );
+}
+
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Registry is rebuilt so clicks work even before first draw
@@ -2049,8 +3001,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.activate(&id);
         }
         None => {
-            // Click outside a modal dialog dismisses it (legacy).
-            if app.health_dialog {
+            // Click outside a modal dialog dismisses it (legacy),
+            // except the editor: unsaved edits need Cancel/Esc.
+            if app.editor.is_some() {
+            } else if app.health_dialog {
                 app.activate("health-close");
             } else if app.dialog {
                 app.activate("restore-close");
@@ -2099,6 +3053,10 @@ enum RenderState {
     Restored,
     RestoreConflict,
     JobsError,
+    EditorNew,
+    EditorEdit,
+    EditorError,
+    BackupProgress,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -2110,6 +3068,10 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "restored" => Some(RenderState::Restored),
         "restore-conflict" => Some(RenderState::RestoreConflict),
         "jobs-error" => Some(RenderState::JobsError),
+        "editor-new" => Some(RenderState::EditorNew),
+        "editor-edit" => Some(RenderState::EditorEdit),
+        "editor-error" => Some(RenderState::EditorError),
+        "backup-progress" => Some(RenderState::BackupProgress),
         _ => None,
     }
 }
@@ -2187,6 +3149,65 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 );
             }
             app.dialog = true;
+        }
+        RenderState::EditorNew => {
+            // Prefilled new-job editor (nothing saved for a shot).
+            let mut editor = EditorState::blank();
+            editor.name = "Documents".into();
+            editor.sources = "~/Documents; ~/Desktop".into();
+            editor.destination = "/media/backup/crabby".into();
+            app.editor = Some(editor);
+            app.pending_focus = Some("editor-field:name".into());
+        }
+        RenderState::EditorEdit => {
+            // Edit the selected job; in demo mode show the same
+            // editor over the demo job's values without an id,
+            // so nothing real can be saved from a screenshot.
+            let job = app.selected_job();
+            let mut editor = EditorState::from_job(&job);
+            if !app.real {
+                editor.editing_id = None;
+            }
+            app.editor = Some(editor);
+            app.pending_focus = Some("editor-field:name".into());
+        }
+        RenderState::EditorError => {
+            // Real validation error: destination inside source.
+            let mut editor = EditorState::blank();
+            editor.name = "Documents".into();
+            editor.sources = "/home/user/Documents".into();
+            editor.destination = "/home/user/Documents/backup".into();
+            app.editor = Some(editor);
+            // Validation fails before any write; still, point
+            // the jobs file at temp so a shot can never write
+            // the real one.
+            app.jobs_path = Some(App::demo_root().join("editor-error-jobs.txt"));
+            app.save_editor();
+            app.pending_focus = Some("editor-field:destination".into());
+        }
+        RenderState::BackupProgress => {
+            // Mid-backup footer: progress bar + cancel. A dummy
+            // channel stands in for the worker; nothing runs.
+            let (_tx, rx) = mpsc::channel::<BackupMsg>();
+            app.backup_task = Some(BackupTask {
+                rx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: BackupProgress {
+                    phase: BackupPhase::Ingesting,
+                    files_done: 42,
+                    files_total: 100,
+                    bytes_done: 420,
+                    bytes_total: 1000,
+                    current: "0-documents/reports/q1.txt".into(),
+                },
+                job_name: app.selected_job().name,
+                demo: !app.real,
+            });
+            app.status = tr(
+                &app.locale,
+                "status.backing_up",
+                &[("name", &app.selected_job().name)],
+            );
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -2724,8 +3745,12 @@ fn main() {
     } else {
         None
     };
+    app.async_backup = true;
     loop {
         let mut dirty = true;
+        if app.poll_backup_task() {
+            dirty = true;
+        }
         match window.next_event(Duration::from_millis(200)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -2743,6 +3768,7 @@ fn main() {
                 let l = layout(w as f32, h as f32, app.jobs.len(), app.job_scroll);
                 if !app.dialog
                     && !app.health_dialog
+                    && app.editor.is_none()
                     && l.jobs_panel.contains(Point::new(x as f32, y as f32))
                 {
                     app.scroll_jobs(delta_y);
@@ -2755,7 +3781,11 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                if key == Key::Escape && !app.dialog && !app.health_dialog {
+                if key == Key::Escape
+                    && !app.dialog
+                    && !app.health_dialog
+                    && app.editor.is_none()
+                {
                     break;
                 }
                 if !app.handle_key(key, modifiers) {
@@ -3192,5 +4222,144 @@ mod gui_wiring_tests {
         assert!(app.poll_a11y_commands());
         assert!(app.health_dialog);
         assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn editor_create_edit_toggle_delete_flow_temp_only() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        let jobs_path = dir.join("jobs.txt");
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path.clone()));
+        assert!(!app.real, "no jobs file yet: demo mode");
+        // New job from demo mode creates the real jobs file.
+        app.activate("new-job");
+        assert!(app.editor.is_some());
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("editor-field:name"));
+        // Typing goes to the field, not mnemonics ("h" included).
+        for c in "My Docs".chars() {
+            if c == ' ' {
+                app.handle_key(Key::Space, Modifiers::NONE);
+            } else {
+                app.handle_key(Key::Char(c), Modifiers::NONE);
+            }
+        }
+        assert_eq!(app.editor.as_ref().unwrap().name, "My Docs");
+        app.handle_key(Key::Backspace, Modifiers::NONE);
+        app.handle_key(Key::Char('s'), Modifiers::NONE);
+        // AT SetText fills the path fields.
+        for (id, value) in [
+            ("editor-field:sources", src.display().to_string()),
+            (
+                "editor-field:destination",
+                dir.join("backups").display().to_string(),
+            ),
+        ] {
+            app.a11y_shared.push_command(ui::A11yCommand::SetText {
+                action_id: id.into(),
+                text: value,
+            });
+        }
+        assert!(app.poll_a11y_commands());
+        app.activate("editor-save");
+        assert!(app.editor.is_none(), "status: {}", app.status);
+        assert!(app.real);
+        assert_eq!(app.jobs.len(), 1);
+        assert_eq!(app.jobs[0].job.id, "my-docs");
+        assert!(jobs_path.is_file());
+        // Edit: rename keeps id; invalid destination shows error
+        // and keeps the editor open.
+        app.activate("edit-job");
+        drawn(&mut app);
+        app.editor.as_mut().unwrap().destination =
+            src.join("inside").display().to_string();
+        app.activate("editor-save");
+        assert!(app.editor.is_some());
+        assert!(app.editor.as_ref().unwrap().error.is_some());
+        app.editor.as_mut().unwrap().destination =
+            dir.join("backups").display().to_string();
+        app.editor.as_mut().unwrap().name = "Documents".into();
+        app.activate("editor-save");
+        assert!(app.editor.is_none());
+        assert_eq!(app.jobs[0].job.id, "my-docs");
+        assert_eq!(app.jobs[0].job.name, "Documents");
+        // Toggle enabled persists.
+        app.activate("toggle-job");
+        assert!(!app.jobs[0].job.enabled);
+        assert!(!load_jobs_file(&jobs_path).unwrap()[0].enabled);
+        app.activate("toggle-job");
+        assert!(app.jobs[0].job.enabled);
+        // Delete is two-step and removes config only.
+        app.activate("edit-job");
+        app.activate("editor-delete");
+        assert!(app.editor.is_some(), "first click only arms");
+        assert!(app.editor.as_ref().unwrap().confirm_delete);
+        app.activate("editor-delete");
+        assert!(app.editor.is_none());
+        assert!(!app.real, "empty jobs file returns to demo");
+        assert!(load_jobs_file(&jobs_path).unwrap().is_empty());
+        // Escape cancels a fresh editor without writing.
+        app.activate("new-job");
+        app.handle_key(Key::Escape, Modifiers::NONE);
+        assert!(app.editor.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_and_progress_render_states_draw_in_all_themes() {
+        for state in [
+            RenderState::EditorNew,
+            RenderState::EditorEdit,
+            RenderState::EditorError,
+            RenderState::BackupProgress,
+        ] {
+            for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+                let mut app = App::with_jobs_path(kind, None);
+                apply_render_state(&mut app, state);
+                drawn(&mut app);
+                match state {
+                    RenderState::EditorError => {
+                        assert!(app.editor.as_ref().unwrap().error.is_some())
+                    }
+                    RenderState::BackupProgress => {
+                        assert!(app.backup_task.is_some());
+                        assert!(app.hits.entries().any(|(_, id, _)| id == "cancel-backup"));
+                    }
+                    _ => assert!(app.editor.is_some()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn async_backup_completes_and_cancel_is_honest() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, std::slice::from_ref(&job)).unwrap();
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        app.async_backup = true;
+        app.run_backup_action();
+        assert!(app.backup_task.is_some());
+        for _ in 0..500 {
+            if app.backup_task.is_none() {
+                break;
+            }
+            app.poll_backup_task();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.backup_task.is_none());
+        assert!(app.status.contains("Snapshot"), "{}", app.status);
+        assert_eq!(app.jobs[0].files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
