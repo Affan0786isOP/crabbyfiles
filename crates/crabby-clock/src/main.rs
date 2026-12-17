@@ -40,9 +40,9 @@ use crabby_clock::time::{
     format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    backup_path, day_part, deserialize_store, effective_offset, encode_png_argb, load_store,
-    missed_alarms, relative_day_label, save_store_full, serialize_store_full, ClockPrefs, DayPart,
-    Store,
+    backup_path, deserialize_store, effective_offset, encode_png_argb, format_sun_minute,
+    load_store, missed_alarms, relative_day_label, save_store_full, serialize_store_full,
+    sun_times, ClockPrefs, DayPart, Store, SunTimes,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -216,6 +216,9 @@ struct App {
     /// World-clock city search (name/country substring).
     city_query: String,
     city_search_focus: bool,
+    /// World-clock list page (the 85-city catalogue does not
+    /// fit one screen; Prev/Next page through it).
+    city_page: usize,
     // Custom timer
     custom_minutes: i64,
 }
@@ -312,6 +315,7 @@ impl App {
             focus_label: false,
             city_query: String::new(),
             city_search_focus: false,
+            city_page: 0,
             custom_minutes: 5,
         };
         app.last_tick_unix = app.time.now_unix();
@@ -727,6 +731,7 @@ impl App {
         match key {
             PKey::Backspace if self.city_search_focus => {
                 self.city_query.pop();
+                self.city_page = 0;
                 true
             }
             PKey::Enter if self.city_search_focus => {
@@ -853,6 +858,7 @@ impl App {
                 ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
                     "city-search" => {
                         self.city_query = sanitize_input(&text, MAX_QUERY_CHARS);
+                        self.city_page = 0;
                         self.tab = 0;
                     }
                     "edit-label" => {
@@ -957,17 +963,27 @@ impl App {
             }
             "city-search-clear" => {
                 self.city_query.clear();
+                self.city_page = 0;
                 self.city_search_focus = false;
                 self.status = "City search cleared.".into();
             }
             "sort-offset" => {
                 self.sort_by_offset = !self.sort_by_offset;
+                self.city_page = 0;
                 self.status = if self.sort_by_offset {
                     "World clock sorted west to east by effective offset (pinned first).".into()
                 } else {
                     "World clock in curated order (pinned first).".into()
                 };
                 self.persist();
+            }
+            "city-page-prev" => {
+                self.city_page = self.city_page.saturating_sub(1);
+                self.status = format!("World clock page {}.", self.city_page + 1);
+            }
+            "city-page-next" => {
+                self.city_page = self.city_page.saturating_add(1);
+                self.status = format!("World clock page {}.", self.city_page + 1);
             }
             "hour12" => {
                 self.hour12 = !self.hour12;
@@ -1794,6 +1810,43 @@ fn draw_clock_tab(
                 pal.muted,
                 false,
             );
+            // Approximate sunrise/sunset for the selected city
+            // today (NOAA estimate from city-centre coords).
+            let (city_offset, _) = effective_offset(city, now);
+            let city_civil = civil_from_unix(now, city_offset);
+            let sun_line = match sun_times(
+                city,
+                city_civil.year,
+                city_civil.month,
+                city_civil.day,
+                city_offset,
+            ) {
+                SunTimes::RiseSet {
+                    sunrise_min,
+                    sunset_min,
+                } => format!(
+                    "{} sunrise ~{} sunset ~{} (day {})",
+                    city.name,
+                    format_sun_minute(sunrise_min),
+                    format_sun_minute(sunset_min),
+                    format_remaining(((sunset_min - sunrise_min) * 60.0) as i64)
+                ),
+                SunTimes::PolarDay => format!("{}: polar day (sun up all day)", city.name),
+                SunTimes::PolarNight => {
+                    format!("{}: polar night (sun down all day)", city.name)
+                }
+            };
+            if dy + 46.0 < y + h - 54.0 {
+                text.draw_center(
+                    p,
+                    &text.fit(&sun_line, 12.0, left_w - 28.0),
+                    x + left_w / 2.0,
+                    dy + 44.0,
+                    12.0,
+                    pal.muted,
+                    false,
+                );
+            }
         }
     }
     let toggle = Rect::new(x + left_w / 2.0 - 62.0, y + h - 52.0, 124.0, 34.0);
@@ -1946,26 +1999,64 @@ fn draw_clock_tab(
         );
         return;
     }
-    let cols = 2;
-    let rows = ((ordered.len() + cols - 1) / cols).max(1);
+    let cols = 2usize;
     let gap = 10.0;
     let cw = (ww - gap) / cols as f32;
-    let chh = ((h - 76.0) / rows as f32 - gap).clamp(40.0, 74.0);
-    if !app.city_query.trim().is_empty() {
-        text.draw(
-            p,
-            &format!(
-                "Showing {} of {} cities — Clear to see all.",
+    // Fixed card height with paging: the full catalogue is
+    // far taller than one screen, so page through it with
+    // Prev/Next instead of shrinking cards off-screen.
+    let chh = 62.0f32;
+    let rows_fit = (((h - 74.0 - 44.0 + gap) / (chh + gap)).floor() as usize).max(1);
+    let per_page = rows_fit * cols;
+    let pages = ((ordered.len() + per_page - 1) / per_page).max(1);
+    if app.city_page >= pages {
+        app.city_page = pages - 1;
+    }
+    let page = app.city_page;
+    let start = page * per_page;
+    let end = (start + per_page).min(ordered.len());
+    // Footer: page indicator + Prev/Next (always shown when
+    // more than one page, so the rest of the catalogue is
+    // discoverable; search narrows to fewer pages).
+    {
+        let fy = y + h - 38.0;
+        let label = if app.city_query.trim().is_empty() {
+            format!(
+                "Page {} of {} \u{b7} {} cities \u{b7} {}-{} shown",
+                page + 1,
+                pages,
+                ordered.len(),
+                if ordered.is_empty() { 0 } else { start + 1 },
+                end
+            )
+        } else {
+            format!(
+                "Page {} of {} \u{b7} {} of {} cities match \u{2014} Clear to see all",
+                page + 1,
+                pages,
                 ordered.len(),
                 WORLD_CITIES.len()
-            ),
-            wx + 4.0,
-            y + 74.0 + rows as f32 * (chh + gap) + 22.0,
-            12.5,
-            pal.muted,
-        );
+            )
+        };
+        text.draw(p, &text.fit(&label, 12.5, ww - 190.0), wx + 4.0, fy + 22.0, 12.5, pal.muted);
+        if pages > 1 {
+            let prev_r = Rect::new(x + w - 176.0, fy, 84.0, 34.0);
+            let next_r = Rect::new(x + w - 84.0, fy, 84.0, 34.0);
+            chrome::button(text, p, prev_r, "Prev", Btn::Normal, pal, prev_r.contains(app.hover), 12.5);
+            chrome::button(text, p, next_r, "Next", Btn::Normal, pal, next_r.contains(app.hover), 12.5);
+            app.hits.push_semantic(
+                prev_r,
+                "city-page-prev",
+                HitMeta::button("Previous page of world cities"),
+            );
+            app.hits.push_semantic(
+                next_r,
+                "city-page-next",
+                HitMeta::button("Next page of world cities"),
+            );
+        }
     }
-    for (slot, (i, city)) in ordered.iter().enumerate() {
+    for (slot, (i, city)) in ordered[start..end].iter().enumerate() {
         let i = *i;
         let city = *city;
         let col = slot % cols;
@@ -1990,12 +2081,22 @@ fn draw_clock_tab(
         );
         let (offset_min, is_dst) = effective_offset(city, now);
         let civil = civil_from_unix(now, offset_min);
-        day_part_icon(
-            p,
-            Point::new(r.x() + 26.0, r.y() + chh / 2.0),
-            day_part(civil.hour),
-            pal,
-        );
+        // Day/night marker from the solar estimate for this
+        // city today, not a fixed hour bucket (a 17:00 winter
+        // sunset and a 21:00 summer sunset differ).
+        let minute_of_day = civil.hour as f64 * 60.0 + civil.minute as f64;
+        let daylight = sun_times(city, civil.year, civil.month, civil.day, offset_min)
+            .is_daylight(minute_of_day);
+        let part = if daylight {
+            match civil.hour {
+                5..=10 => DayPart::Morning,
+                11..=16 => DayPart::Afternoon,
+                _ => DayPart::Evening,
+            }
+        } else {
+            DayPart::Night
+        };
+        day_part_icon(p, Point::new(r.x() + 26.0, r.y() + chh / 2.0), part, pal);
         let compact = chh < 58.0;
         text.draw_bold(
             p,
