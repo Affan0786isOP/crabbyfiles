@@ -44,7 +44,9 @@
 //!   signed, but does not validate). They will show this
 //!   signature as unknown/unsupported. That is a reader-support
 //!   limit, not a fake signature: the bytes are a real CMS
-//!   signature, independently verifiable (see the dump test).
+//!   signature, independently verifiable with `openssl
+//!   pkeyutl` over the signed attributes (re-verified
+//!   2026-12-17; see `tests/fixtures/README.md`).
 //! - Encrypted PDFs, an existing `/AcroForm` whose `/Fields`
 //!   is an indirect reference, and duplicate field names are
 //!   refused. Catalog/page/AcroForm dictionaries inside object
@@ -64,7 +66,7 @@ use std::fmt;
 use crate::annotations::PageRect;
 use crate::bake::{
     existing_annots, fmt_num, page_height, parse_objects, parse_ref, pdf_string, strip_annots,
-    trailer_value,
+    trailer_carry_forward, trailer_value,
 };
 use crate::scan::scan;
 
@@ -124,10 +126,13 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// PDF date string body, e.g. `D:20261216194252Z00'00'`.
+/// PDF date string body, e.g. `D:20261216194252Z` (ISO 32000
+/// §7.9.4: `Z` already means UTC, so no `00'00'` offset may
+/// follow it — the earlier `Z00'00'` form was malformed and
+/// strict readers may reject the signature `/M` date).
 fn pdf_date(unix: i64) -> String {
     let (y, mo, d, h, mi, s) = civil_utc(unix);
-    format!("D:{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z00'00'")
+    format!("D:{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z")
 }
 
 // -------------------------------------------------------- DER encode
@@ -764,17 +769,12 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         i = j + 1;
     }
     let new_size = next_obj.max(size);
-    let mut trailer = format!("<< /Size {new_size} /Root {root} 0 R /Prev {prev_xref}");
-    // Preserve document identity across the incremental update.
-    if let Some(info) = trailer_value(data, "Info").and_then(|v| parse_ref(&v)) {
-        trailer.push_str(&format!(" /Info {info} 0 R"));
-    }
-    if let Some(id) = trailer_value(data, "ID") {
-        if let Some(close) = id.find(']') {
-            trailer.push_str(&format!(" /ID {}", &id[..=close]));
-        }
-    }
-    trailer.push_str(" >>");
+    // Preserve document identity (/Info, /ID) across the
+    // incremental update; shared with bake.
+    let trailer = format!(
+        "<< /Size {new_size} /Root {root} 0 R /Prev {prev_xref}{} >>",
+        trailer_carry_forward(data)
+    );
     xref.push_str(&format!(
         "trailer\n{trailer}\nstartxref\n{xref_at}\n%%EOF\n"
     ));
@@ -1274,7 +1274,7 @@ mod tests {
         assert_eq!(civil_utc(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(civil_utc(1_700_000_000), (2023, 11, 14, 22, 13, 20));
         assert_eq!(civil_utc(SIGNING_TIME), (2026, 12, 16, 19, 42, 52));
-        assert_eq!(pdf_date(SIGNING_TIME), "D:20261216194252Z00'00'");
+        assert_eq!(pdf_date(SIGNING_TIME), "D:20261216194252Z");
         for unix in [0, 1_700_000_000, SIGNING_TIME, -1, 4_102_444_800] {
             let (y, mo, d, h, mi, s) = civil_utc(unix);
             let back =

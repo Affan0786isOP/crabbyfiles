@@ -121,8 +121,14 @@ the plain one.
   yet (model is shaped for baking real `/Annots` later).
 - Print is a validated setup model; OS spooler output (GDI/CUPS/
   macOS) is a later platform slice.
-- No signatures or text editing; form filling is model + XFDF/FDF
+- No text editing; form filling is model + XFDF/FDF
   hand-off until appearance-stream write-back lands.
+  Signatures are Ed25519 detached CMS (RFC 8419): real and
+  independently verifiable, but readers without RFC 8419
+  support (poppler/NSS and OpenSSL 3.0 on the QA VM) parse
+  the field/ranges yet cannot validate the CMS. An
+  ECDSA/RSA path needs a new audited dependency (`p256` is
+  in-tree for ECDH only). See `tests/fixtures/README.md`.
 
 ## Layout
 
@@ -165,3 +171,16 @@ model; `BakeMode::ReplaceExisting` makes that a true edit
 round-trip. Baking/signing into an encrypted original is
 refused loudly (decryption is read-only, in memory). See
 `src/bake.rs` and `src/decrypt.rs`.
+
+Crabby-written updates are checked against third-party
+readers (poppler/Ghostscript/LibreOffice) and third-party
+producer files against Crabby; fixtures, provenance,
+passwords and the repeatable external check script live in
+`tests/fixtures/` (`README.md` + `check-third-party.sh`).
+That check (2026-12-17) fixed the bake trailer dropping
+`/Info`/`/ID`, missing annotation `/AP` appearance
+streams, and a malformed signature `/M` date. An
+Acrobat/qpdf producer corpus (AES-256 R6, linearized,
+hybrid) is still owed: no tool on the QA VM can produce
+those (Ghostscript pdfwrite encryption is R2/R3 only,
+LibreOffice writes R3).

@@ -1,0 +1,75 @@
+#!/bin/sh
+# Third-party reader checks for the crabby-pdf fixtures.
+# Not part of `cargo test`: CI images are not required to
+# carry poppler/Ghostscript. Each check runs when its tool
+# exists and prints SKIP when it does not, so a green run
+# never silently means "nothing was checked" -- read the
+# output. Provenance and the known Ed25519-CMS validation
+# limit are documented in README.md next to this script.
+set -u
+cd "$(dirname "$0")"
+fail=0
+
+check() { # name, then command...; fails on nonzero exit or stderr noise
+    name=$1; shift
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "SKIP $name ($1 not installed)"
+        return
+    fi
+    out=$("$@" 2>&1 >/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ] || [ -n "$out" ]; then
+        echo "FAIL $name (exit $rc): $out"
+        fail=1
+    else
+        echo "OK   $name"
+    fi
+}
+
+expect() { # name, needle, then command producing stdout
+    name=$1; needle=$2; shift 2
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "SKIP $name ($1 not installed)"
+        return
+    fi
+    if "$@" 2>/dev/null | grep -qF "$needle"; then
+        echo "OK   $name"
+    else
+        echo "FAIL $name (missing: $needle)"
+        fail=1
+    fi
+}
+
+for f in gs-r3-128-empty-user.pdf libreoffice-producer.pdf \
+         crabby-baked.pdf crabby-signed.pdf; do
+    check "pdfinfo $f" pdfinfo "$f"
+    check "gs render $f" gs -q -dBATCH -dNOPAUSE -sDEVICE=nullpage "$f"
+done
+
+# Metadata must survive Crabby's incremental updates: the
+# newest trailer carries /Info forward (regression check;
+# poppler does not fall back through /Prev for it).
+expect "baked title" "Title:           Crabby PDF Sample" pdfinfo crabby-baked.pdf
+expect "signed title" "Title:           Crabby PDF Sample" pdfinfo crabby-signed.pdf
+expect "baked annotation text" "Margin thought" pdftotext crabby-baked.pdf -
+
+# Encrypted producer fixtures open with their passwords and
+# report the expected handler.
+expect "gs r2 encrypted" "algorithm:RC4" pdfinfo -upw userpw gs-r2-40-user.pdf
+expect "lo encrypted r3" "print:no copy:no change:no addNotes:no algorithm:RC4" \
+    pdfinfo -upw crabby-user libreoffice-encrypted-r3.pdf
+expect "lo encrypted title" "CrabbyFiles Encrypted Producer Corpus" \
+    pdfinfo -opw crabby-owner libreoffice-encrypted-r3.pdf
+
+# Signature structure parses in poppler. CMS validation is
+# expected to fail on readers without RFC 8419 Ed25519 CMS
+# support (NSS/OpenSSL 3.0); that is reported, not hidden,
+# and does not fail this script -- see README.md.
+expect "pdfsig field" "Signature Field Name: Signature1" pdfsig crabby-signed.pdf
+expect "pdfsig coverage" "Total document signed" pdfsig crabby-signed.pdf
+if command -v pdfsig >/dev/null 2>&1; then
+    pdfsig crabby-signed.pdf 2>/dev/null | grep "Signature Validation" \
+        | sed 's/^/NOTE pdfsig /'
+fi
+
+exit $fail

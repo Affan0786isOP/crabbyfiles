@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fixed (PDF third-party-reader interop, 2026-12-17)
+- **PDF**: Crabby-written incremental updates checked
+  against poppler 24.02, Ghostscript 10.02.1 and
+  LibreOffice 24.2 (bake over the sample, object-stream,
+  hybrid, linearized and LibreOffice-producer documents;
+  sign over sample and LibreOffice documents). Three real
+  defects found and fixed: the bake trailer dropped
+  `/Info`/`/ID`, so poppler showed no Title/Author for
+  baked files (now carried forward, shared with signing);
+  baked annotations had no `/AP` appearance streams, so
+  rendering depended on each reader generating its own
+  (highlight multiply-blend, underline/strikeout rules,
+  free-text box + wrapped text, note icon now written);
+  the signature `/M` date was malformed (`D:...Z00'00'`,
+  now `D:...Z`). Committed fixtures with provenance in
+  `crates/crabby-pdf/tests/fixtures/` (Crabby-baked,
+  Crabby-signed, plus a LibreOffice encrypted R3 producer
+  fixture with restricted permissions — the first
+  encrypted fixture not from Ghostscript), in-repo
+  reopen/decrypt/import/verify tests, and a repeatable
+  external check script that skips absent tools honestly.
+  Honest limit unchanged: poppler `pdfsig`/NSS and OpenSSL
+  3.0 cannot validate Ed25519 CMS (RFC 8419) signatures —
+  field, signer, ranges and coverage parse, and the CMS
+  math verifies via `openssl pkeyutl`; an ECDSA/RSA path
+  needs a new audited dependency. Acrobat/qpdf corpus
+  (AES-256 R6, linearized, hybrid) still owed: no producer
+  for those exists on the QA VM. No UI change, no
+  screenshots, no new dependencies.
+
 ### Added / Fixed (core-suite round 6 + worker PRs #32-40, 2026-12-17)
 - **Archive**: RAR4 unpack-version-29 compressed entry
   decoding (LZSS + Huffman; PPMd/VM-filter/solid and older
