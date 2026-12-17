@@ -657,7 +657,16 @@ impl App {
             // Replace the relative reminder from the form, but
             // keep absolute reminders: the form cannot represent
             // them and silently dropping an imported one-shot
-            // alarm on any edit would lose it.
+            // alarm on any edit would lose it. Likewise the
+            // edited reminder's REPEAT/DURATION schedule (which
+            // the form also cannot represent) is carried over
+            // when a reminder remains, instead of being silently
+            // dropped by an unrelated edit.
+            let preserved_repeat = event
+                .reminders
+                .iter()
+                .find(|r| !r.is_absolute())
+                .and_then(|r| r.repeat);
             let mut reminders: Vec<Reminder> = event
                 .reminders
                 .iter()
@@ -665,7 +674,9 @@ impl App {
                 .cloned()
                 .collect();
             if let Some(m) = reminder {
-                reminders.push(Reminder::display(m));
+                let mut edited = Reminder::display(m);
+                edited.repeat = preserved_repeat;
+                reminders.push(edited);
             }
             event.reminders = reminders;
             self.store.add_event(event)
@@ -1301,9 +1312,20 @@ fn draw_reminder_banner(app: &App, text: &Text, p: &mut Painter, w: f32) {
         Color::WHITE,
     );
     let when = format!(
-        "Starts {} {} UTC{}",
+        "Starts {} {} UTC{}{}",
         due.occurrence_start.date.weekday().short(),
         due.occurrence_start.time.hhmm(),
+        // A repeating alarm's banner says which firing this is,
+        // so a repeat is not mistaken for a duplicate alert.
+        if due.repeat_count > 0 {
+            format!(
+                "  ·  firing {} of {}",
+                due.repeat_index + 1,
+                due.repeat_count + 1
+            )
+        } else {
+            String::new()
+        },
         if app.due_reminders.len() > 1 {
             format!("  ·  +{} more", app.due_reminders.len() - 1)
         } else {
@@ -1489,18 +1511,48 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if y + 30.0 > sb.bottom() - 190.0 {
                 break;
             }
+            // A relative repeating firing carries its place in
+            // the schedule on the title line ("Design review
+            // (1/3)"): the when-line below has no room for it
+            // next to the offset without truncating.
+            let title = if !r.absolute && r.repeat_count > 0 {
+                format!(
+                    "{} ({}/{})",
+                    r.title,
+                    r.repeat_index + 1,
+                    r.repeat_count + 1
+                )
+            } else {
+                r.title.clone()
+            };
             text.draw(
                 p,
-                &text.fit(&r.title, 13.0, sb.width() - 32.0),
+                &text.fit(&title, 13.0, sb.width() - 32.0),
                 sb.x() + 16.0,
                 y,
                 13.0,
                 fg,
             );
-            // ReminderDue::label phrases absolute firings as
-            // "once, at ..." so the list never implies they
-            // repeat with the series.
-            let lead = r.label().to_lowercase();
+            // Compact lead for the narrow sidebar (the full
+            // ReminderDue::label would truncate): the line
+            // already shows the trigger weekday/day/time, so an
+            // absolute firing only needs "once" — or its place
+            // in a REPEAT/DURATION schedule, "firing 1/3" — and
+            // never implies it repeats with the series.
+            let lead = if r.absolute {
+                if r.repeat_count == 0 {
+                    "once".to_string()
+                } else {
+                    format!("firing {}/{}", r.repeat_index + 1, r.repeat_count + 1)
+                }
+            } else if r.repeat_count == 0 {
+                r.label().to_lowercase()
+            } else {
+                let full = r.label().to_lowercase();
+                full.rsplit_once(" (firing ")
+                    .map(|(base, _)| base.to_string())
+                    .unwrap_or(full)
+            };
             let when = format!(
                 "{} {} · {} · {}",
                 r.trigger.date.weekday().short(),

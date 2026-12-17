@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use crate::datetime::{DateTime, TimeZone, TzKind, Weekday};
 use crate::ics::{format_rrule, parse_rrule};
 use crate::model::{
-    Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction, ReminderTrigger,
+    Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction, ReminderRepeat,
+    ReminderTrigger,
 };
 
 #[derive(Debug)]
@@ -265,27 +266,39 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
         for reminder in &event.reminders {
+            // A repeating alarm (VALARM REPEAT/DURATION) appends
+            // count + interval seconds to either record shape;
+            // a plain alarm keeps the original v1 shape exactly,
+            // so older files and plain reminders are unchanged.
+            // Stored losslessly even if the pair is invalid as a
+            // schedule (validate() reports it) — the store must
+            // never silently rewrite the model.
+            let repeat_suffix = match reminder.repeat {
+                Some(r) => format!("\t{}\t{}", r.count, r.interval_seconds),
+                None => String::new(),
+            };
             match &reminder.trigger {
-                // Relative keeps the original v1 record shape.
                 ReminderTrigger::Relative { minutes_before } => {
                     out.push_str(&format!(
-                        "reminder\t{}\t{}\t{}\n",
+                        "reminder\t{}\t{}\t{}{}\n",
                         escape(&event.id),
                         minutes_before,
                         reminder.action.ics_name(),
+                        repeat_suffix,
                     ));
                 }
                 // Absolute: wall epoch seconds (in its own zone,
                 // stored alongside like event times) + zone + action.
                 ReminderTrigger::Absolute { at, timezone } => {
                     out.push_str(&format!(
-                        "reminder-absolute\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                        "reminder-absolute\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
                         escape(&event.id),
                         at.epoch_seconds_as_utc(),
                         tz_kind_name(timezone.kind),
                         timezone.offset_minutes,
                         escape(&timezone.id),
                         reminder.action.ics_name(),
+                        repeat_suffix,
                     ));
                 }
             }
@@ -313,6 +326,23 @@ fn parse_flag(s: &str) -> Result<bool> {
 }
 fn parse_wall(s: &str, what: &str) -> Result<DateTime> {
     Ok(DateTime::from_epoch_seconds_utc(parse_i64(s, what)?))
+}
+
+/// Optional trailing REPEAT/DURATION pair on a reminder record
+/// (count + interval seconds starting at `at`); absent on plain
+/// alarms and in older store files.
+fn parse_repeat(fields: &[&str], at: usize) -> Result<Option<ReminderRepeat>> {
+    if fields.len() == at {
+        return Ok(None);
+    }
+    let count: u32 = fields[at]
+        .parse()
+        .map_err(|_| fmt_err(format!("bad reminder repeat count: {:?}", fields[at])))?;
+    let interval_seconds = parse_i64(fields[at + 1], "reminder repeat interval")?;
+    Ok(Some(ReminderRepeat {
+        count,
+        interval_seconds,
+    }))
 }
 
 pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
@@ -470,13 +500,14 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     event.rdates.push(when);
                 }
             }
-            "reminder" if fields.len() == 4 => {
+            "reminder" if fields.len() == 4 || fields.len() == 6 => {
                 let id = event_mut(&mut store, fields[1])?;
                 let minutes_before = parse_i64(fields[2], "reminder minutes").map_err(&at)?;
                 let action = match fields[3] {
                     "DISPLAY" | "EMAIL" | "AUDIO" => ReminderAction::from_ics_name(fields[3]),
                     other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
                 };
+                let repeat = parse_repeat(&fields, 4).map_err(&at)?;
                 store
                     .events
                     .iter_mut()
@@ -486,9 +517,10 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .push(Reminder {
                         trigger: ReminderTrigger::Relative { minutes_before },
                         action,
+                        repeat,
                     });
             }
-            "reminder-absolute" if fields.len() == 7 => {
+            "reminder-absolute" if fields.len() == 7 || fields.len() == 9 => {
                 let id = event_mut(&mut store, fields[1])?;
                 let when = parse_wall(fields[2], "absolute reminder time").map_err(&at)?;
                 // Same legacy "named" re-resolution as event zones.
@@ -515,6 +547,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     "DISPLAY" | "EMAIL" | "AUDIO" => ReminderAction::from_ics_name(fields[6]),
                     other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
                 };
+                let repeat = parse_repeat(&fields, 7).map_err(&at)?;
                 store
                     .events
                     .iter_mut()
@@ -531,6 +564,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                             },
                         },
                         action,
+                        repeat,
                     });
             }
             "attendee" if fields.len() == 3 => {
@@ -706,10 +740,11 @@ mod tests {
         event.exdates = vec![dt(2027, 1, 29, 9, 30)];
         event.rdates = vec![dt(2026, 12, 20, 9, 30)];
         event.reminders = vec![
-            Reminder::display(15),
+            Reminder::display(15).with_repeat(2, 300),
             Reminder {
                 trigger: ReminderTrigger::Relative { minutes_before: -5 },
                 action: ReminderAction::Email,
+                repeat: None,
             },
             // Absolute trigger in its own zone (with seconds)
             // survives the store round-trip exactly.
@@ -719,6 +754,10 @@ mod tests {
                     timezone: TimeZone::named("America/New_York"),
                 },
                 action: ReminderAction::Audio,
+                repeat: Some(ReminderRepeat {
+                    count: 4,
+                    interval_seconds: 900,
+                }),
             },
         ];
         event.attendees = vec!["a@example.com".into(), "B\tC".into()];
@@ -738,6 +777,48 @@ mod tests {
         let loaded = back.event("ev\\1").unwrap();
         assert_eq!(loaded.timezone.kind, TzKind::NamedResolved);
         assert!(loaded.timezone.offset_is_known());
+    }
+
+    #[test]
+    fn reminder_repeat_suffix_and_old_shape() {
+        // Plain alarms keep the original v1 record shape; a
+        // repeating alarm appends count + interval seconds.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut event = Event::new(
+            "ev",
+            "work",
+            "Review",
+            dt(2026, 12, 15, 9, 30),
+            dt(2026, 12, 15, 10, 30),
+        );
+        event.reminders = vec![
+            Reminder::display(15),
+            Reminder::display(60).with_repeat(2, 300),
+        ];
+        store.add_event(event);
+        let text = serialize_store(&store);
+        assert!(text.contains("reminder\tev\t15\tDISPLAY\n"), "{text}");
+        assert!(
+            text.contains("reminder\tev\t60\tDISPLAY\t2\t300\n"),
+            "{text}"
+        );
+        assert_eq!(deserialize_store(&text).unwrap(), store);
+        // An old store file (no repeat fields) still loads.
+        let old = format!(
+            "{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\n\
+             event\te1\ta\t0\tCONFIRMED\t0\t3600\tfloating\t0\tFloating\tT\t\t\n\
+             reminder\te1\t15\tDISPLAY\n"
+        );
+        let loaded = deserialize_store(&old).unwrap();
+        assert_eq!(loaded.events[0].reminders, vec![Reminder::display(15)]);
+        // A malformed repeat suffix is corruption, not a guess.
+        let bad = format!(
+            "{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\n\
+             event\te1\ta\t0\tCONFIRMED\t0\t3600\tfloating\t0\tFloating\tT\t\t\n\
+             reminder\te1\t15\tDISPLAY\tmany\t300\n"
+        );
+        assert!(deserialize_store(&bad).is_err());
     }
 
     #[test]

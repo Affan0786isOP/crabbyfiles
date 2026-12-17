@@ -6,13 +6,20 @@
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/
 //! BYMONTHDAY/BYMONTH), EXDATE / RDATE (multi-value), and `VALARM`
 //! with ACTION + relative (`TRIGGER:-PT15M`, `RELATED=END`) or
-//! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER. A relative
-//! trigger repeats with every occurrence of a recurring event; an
-//! absolute trigger names one instant and fires exactly once at
-//! that instant (RFC 5545 §3.8.6.3), so it is modelled as such
+//! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER, plus
+//! `REPEAT` + `DURATION` repeated firings after the initial
+//! trigger (RFC 5545 §3.8.6.2/§3.8.6.3, modelled as
+//! [`crate::model::ReminderRepeat`] and written back on export).
+//! A relative trigger repeats with every occurrence of a
+//! recurring event; an absolute trigger names one instant and
+//! fires at that instant (plus any `REPEAT` repeats after it),
+//! not per occurrence, so it is modelled as such
 //! ([`crate::model::ReminderTrigger::Absolute`]) and export writes
 //! it back as `VALUE=DATE-TIME` in its imported form (UTC `Z`,
-//! `TZID=`, or floating), seconds included. Line unfolding and
+//! `TZID=`, or floating), seconds included. `REPEAT` without
+//! `DURATION` or vice versa is invalid per the RFC: import warns
+//! and keeps only the initial firing, never inventing the missing
+//! half. Line unfolding and
 //! text escaping
 //! follow the RFC. Unknown properties/components are skipped, not
 //! fatal; malformed known values produce an error naming the line.
@@ -29,7 +36,8 @@
 use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind};
 use crate::model::{
     absolute_trigger_wall, Calendar, CalendarStore, Event, EventStatus, Frequency, RecurrenceRule,
-    Reminder, ReminderAction, ReminderTrigger, WeekdayRule,
+    Reminder, ReminderAction, ReminderRepeat, ReminderTrigger, WeekdayRule, MAX_REMINDER_REPEATS,
+    MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
 };
 use std::fmt;
 
@@ -212,7 +220,11 @@ pub fn parse_ics_duration(value: &str) -> Option<i64> {
     };
     let v = v.strip_prefix('P')?;
     if let Some(weeks) = v.strip_suffix('W') {
-        return Some(sign * weeks.parse::<i64>().ok()? * 7 * 86_400);
+        return weeks
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(7 * 86_400)
+            .map(|secs| sign * secs);
     }
     let (date_part, time_part) = match v.split_once('T') {
         Some((d, t)) => (d, t),
@@ -224,7 +236,7 @@ pub fn parse_ics_duration(value: &str) -> Option<i64> {
         if c.is_ascii_digit() {
             num.push(c);
         } else if c == 'D' {
-            total += num.parse::<i64>().ok()? * 86_400;
+            total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(86_400)?)?;
             num.clear();
         } else {
             return None;
@@ -243,7 +255,7 @@ pub fn parse_ics_duration(value: &str) -> Option<i64> {
                 'S' => 1,
                 _ => return None,
             };
-            total += num.parse::<i64>().ok()? * mult;
+            total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(mult)?)?;
             num.clear();
         }
     }
@@ -646,19 +658,111 @@ fn build_event(
             .find(|p| p.name == "ACTION")
             .map(|p| ReminderAction::from_ics_name(&p.value))
             .unwrap_or(ReminderAction::Display);
-        if alarm.iter().any(|p| p.name == "REPEAT") {
-            // VALARM REPEAT/DURATION (repeated firings) is not
-            // modelled; the alarm fires once. Say so, never
-            // silently under-fire.
-            warnings.push("VALARM REPEAT is not supported; reminder fires once".to_string());
-        }
         if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
             if let Some(trigger) = parse_trigger(trigger, &event, warnings) {
-                event.reminders.push(Reminder { trigger, action });
+                // REPEAT/DURATION only mean anything on an alarm
+                // that actually fires; parse them after the
+                // trigger so a skipped trigger does not also
+                // produce a misleading "fires once" warning.
+                let repeat = parse_alarm_repeat(alarm, warnings);
+                event.reminders.push(Reminder {
+                    trigger,
+                    action,
+                    repeat,
+                });
             }
         }
     }
     Ok(event)
+}
+
+/// Resolve VALARM `REPEAT` + `DURATION` (RFC 5545
+/// §3.8.6.2/§3.8.6.3) to a [`ReminderRepeat`]: `REPEAT` counts
+/// the additional firings after the initial trigger, `DURATION`
+/// is the (positive) interval between successive firings. The
+/// RFC requires the two together, so either one alone — like a
+/// duplicate, a negative/non-integer count, or a non-positive or
+/// unparseable interval — warns and returns `None` (the alarm
+/// fires once at its trigger), never inventing the missing or
+/// broken half. A count above [`MAX_REMINDER_REPEATS`] warns and
+/// is capped there instead of expanding without bound.
+fn parse_alarm_repeat(alarm: &[Prop], warnings: &mut Vec<String>) -> Option<ReminderRepeat> {
+    let repeats: Vec<&Prop> = alarm.iter().filter(|p| p.name == "REPEAT").collect();
+    let durations: Vec<&Prop> = alarm.iter().filter(|p| p.name == "DURATION").collect();
+    if repeats.is_empty() && durations.is_empty() {
+        return None;
+    }
+    if repeats.len() > 1 || durations.len() > 1 {
+        let line = repeats
+            .get(1)
+            .or_else(|| durations.get(1))
+            .map(|p| p.line)
+            .unwrap_or(0);
+        warnings.push(format!(
+            "line {line}: duplicate VALARM REPEAT/DURATION; reminder fires once"
+        ));
+        return None;
+    }
+    let (Some(repeat_prop), Some(duration_prop)) = (repeats.first(), durations.first()) else {
+        if let Some(p) = repeats.first() {
+            warnings.push(format!(
+                "line {}: VALARM REPEAT without DURATION is invalid (RFC 5545 requires both); reminder fires once",
+                p.line
+            ));
+        } else if let Some(p) = durations.first() {
+            warnings.push(format!(
+                "line {}: VALARM DURATION without REPEAT is invalid (RFC 5545 requires both); reminder fires once",
+                p.line
+            ));
+        }
+        return None;
+    };
+    // REPEAT is a non-negative integer (additional firings).
+    let raw_count = repeat_prop.value.trim();
+    let digits = raw_count.strip_prefix('+').unwrap_or(raw_count);
+    let count: u32 = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        match digits.parse::<u64>() {
+            Ok(n) if n <= u64::from(MAX_REMINDER_REPEATS) => n as u32,
+            _ => {
+                warnings.push(format!(
+                    "line {}: VALARM REPEAT {raw_count:?} exceeds the cap of {MAX_REMINDER_REPEATS}; repeats capped there",
+                    repeat_prop.line
+                ));
+                MAX_REMINDER_REPEATS
+            }
+        }
+    } else {
+        warnings.push(format!(
+            "line {}: invalid VALARM REPEAT {raw_count:?} (want a non-negative integer); reminder fires once",
+            repeat_prop.line
+        ));
+        return None;
+    };
+    let Some(interval_seconds) = parse_ics_duration(&duration_prop.value) else {
+        warnings.push(format!(
+            "line {}: unparseable VALARM DURATION {:?}; reminder fires once",
+            duration_prop.line, duration_prop.value
+        ));
+        return None;
+    };
+    if interval_seconds <= 0 {
+        warnings.push(format!(
+            "line {}: VALARM DURATION {:?} is not a positive interval; reminder fires once",
+            duration_prop.line, duration_prop.value
+        ));
+        return None;
+    }
+    if interval_seconds > MAX_REMINDER_REPEAT_INTERVAL_SECONDS {
+        warnings.push(format!(
+            "line {}: VALARM DURATION {:?} exceeds the maximum repeat interval; reminder fires once",
+            duration_prop.line, duration_prop.value
+        ));
+        return None;
+    }
+    Some(ReminderRepeat {
+        count,
+        interval_seconds,
+    })
 }
 
 /// Resolve one VALARM `TRIGGER` to a model [`ReminderTrigger`].
@@ -1013,6 +1117,24 @@ fn write_ics_method(
             push_prop(&mut out, "BEGIN:VALARM".into());
             push_prop(&mut out, format!("ACTION:{}", reminder.action.ics_name()));
             push_prop(&mut out, trigger_prop(reminder));
+            // REPEAT + DURATION always together (RFC 5545), and
+            // only for a schedule that actually re-fires as
+            // modelled: the count is capped to what expansion
+            // will do, and an invalid interval (fires once,
+            // validate() reports it) exports as a plain alarm
+            // rather than invalid ICS.
+            if let Some(repeat) = reminder.repeat {
+                if repeat.interval_seconds > 0 {
+                    push_prop(
+                        &mut out,
+                        format!("REPEAT:{}", repeat.count.min(MAX_REMINDER_REPEATS)),
+                    );
+                    push_prop(
+                        &mut out,
+                        format!("DURATION:{}", format_ics_duration(repeat.interval_seconds)),
+                    );
+                }
+            }
             push_prop(
                 &mut out,
                 format!("DESCRIPTION:{}", escape_text(&event.title)),
@@ -1159,6 +1281,9 @@ END:VCALENDAR\r\n";
         assert_eq!(parse_ics_duration("P2W"), Some(1_209_600));
         assert_eq!(parse_ics_duration("PT0S"), Some(0));
         assert_eq!(parse_ics_duration("nonsense"), None);
+        // Absurd magnitudes overflow-check to None, never wrap.
+        assert_eq!(parse_ics_duration("P999999999999999999D"), None);
+        assert_eq!(parse_ics_duration("P999999999999999999W"), None);
         assert_eq!(format_ics_duration(-900), "-PT15M");
         assert_eq!(format_ics_duration(86_400), "P1D");
         assert_eq!(format_ics_duration(5400), "PT1H30M");
@@ -1496,6 +1621,205 @@ END:VCALENDAR\r\n";
         let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
         assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
         assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
+    }
+
+    /// One UTC event 15:00-16:00 on 2026-12-16 with one VALARM
+    /// whose property lines are given verbatim.
+    fn import_alarm(alarm_lines: &str) -> IcsImport {
+        let doc = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:alarm-1\n\
+             DTSTART:20261216T150000Z\nDTEND:20261216T160000Z\n\
+             SUMMARY:Review\nBEGIN:VALARM\nACTION:DISPLAY\n{alarm_lines}\n\
+             END:VALARM\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        parse_ics(&doc, "c", "Cal", "#2563EB").unwrap()
+    }
+
+    fn store_of(imp: &IcsImport) -> CalendarStore {
+        let mut store = CalendarStore::new();
+        store.add_calendar(imp.calendar.clone());
+        for event in &imp.events {
+            store.add_event(event.clone());
+        }
+        store
+    }
+
+    #[test]
+    fn valarm_repeat_relative_round_trips_and_fires() {
+        // REPEAT:2 = two *additional* firings after the initial
+        // trigger, DURATION apart: 14:45, 14:50, 14:55.
+        let imp = import_alarm("TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT5M");
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![Reminder::display(15).with_repeat(2, 300)]
+        );
+        let due = store_of(&imp).reminders_between(
+            DateTime::at(d(2026, 12, 16), 0, 0),
+            DateTime::at(d(2026, 12, 17), 0, 0),
+        );
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec!["2026-12-16 14:45", "2026-12-16 14:50", "2026-12-16 14:55"]
+        );
+        // Export writes REPEAT + DURATION together; re-import is
+        // the identical reminder.
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("TRIGGER:-PT15M"), "{text}");
+        assert!(text.contains("REPEAT:2"), "{text}");
+        assert!(text.contains("DURATION:PT5M"), "{text}");
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+        assert!(imp2.warnings.is_empty(), "{:?}", imp2.warnings);
+    }
+
+    #[test]
+    fn valarm_repeat_absolute_and_recurring_round_trip() {
+        // Absolute trigger with repeats: firings after the named
+        // instant, exported back in absolute form with the pair.
+        let imp =
+            import_alarm("TRIGGER;VALUE=DATE-TIME:20261216T143000Z\nREPEAT:3\nDURATION:PT10M");
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![utc_at(14, 30).with_repeat(3, 600)]
+        );
+        let due = store_of(&imp).reminders_between(
+            DateTime::at(d(2026, 12, 16), 0, 0),
+            DateTime::at(d(2026, 12, 17), 0, 0),
+        );
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec![
+                "2026-12-16 14:30",
+                "2026-12-16 14:40",
+                "2026-12-16 14:50",
+                "2026-12-16 15:00"
+            ]
+        );
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(
+            text.contains("TRIGGER;VALUE=DATE-TIME:20261216T143000Z"),
+            "{text}"
+        );
+        assert!(text.contains("REPEAT:3"), "{text}");
+        assert!(text.contains("DURATION:PT10M"), "{text}");
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+
+        // Relative repeating alarm on a recurring event: the
+        // whole schedule repeats per occurrence.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:weekly-r\n\
+                   DTSTART:20261214T150000Z\nDTEND:20261214T160000Z\n\
+                   SUMMARY:Weekly\nRRULE:FREQ=WEEKLY;COUNT=2\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\n\
+                   REPEAT:1\nDURATION:PT5M\nEND:VALARM\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#2563EB").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let due = store_of(&imp).reminders_between(
+            DateTime::at(d(2026, 12, 1), 0, 0),
+            DateTime::at(d(2027, 1, 15), 0, 0),
+        );
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec![
+                "2026-12-14 14:45",
+                "2026-12-14 14:50",
+                "2026-12-21 14:45",
+                "2026-12-21 14:50"
+            ]
+        );
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+        assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
+    }
+
+    #[test]
+    fn valarm_repeat_invalid_combos_warn_and_fire_once() {
+        // RFC 5545 requires REPEAT and DURATION together, a
+        // non-negative count and a positive interval. Every
+        // broken combo keeps the initial firing, drops the
+        // repeat, and says so — never silently wrong.
+        for alarm in [
+            "TRIGGER:-PT15M\nREPEAT:2",
+            "TRIGGER:-PT15M\nDURATION:PT5M",
+            "TRIGGER:-PT15M\nREPEAT:-1\nDURATION:PT5M",
+            "TRIGGER:-PT15M\nREPEAT:two\nDURATION:PT5M",
+            "TRIGGER:-PT15M\nREPEAT:2.5\nDURATION:PT5M",
+            "TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT0S",
+            "TRIGGER:-PT15M\nREPEAT:2\nDURATION:-PT5M",
+            "TRIGGER:-PT15M\nREPEAT:2\nDURATION:nonsense",
+            "TRIGGER:-PT15M\nREPEAT:2\nREPEAT:3\nDURATION:PT5M",
+            "TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT5M\nDURATION:PT10M",
+        ] {
+            let imp = import_alarm(alarm);
+            assert_eq!(imp.events[0].reminders.len(), 1, "{alarm}");
+            assert_eq!(
+                imp.events[0].reminders[0].repeat, None,
+                "{alarm}: repeat must be dropped"
+            );
+            assert!(
+                imp.warnings.iter().any(|w| w.contains("fires once")),
+                "{alarm}: {:?}",
+                imp.warnings
+            );
+            let due = store_of(&imp).reminders_between(
+                DateTime::at(d(2026, 12, 16), 0, 0),
+                DateTime::at(d(2026, 12, 17), 0, 0),
+            );
+            assert_eq!(due.len(), 1, "{alarm}");
+            assert_eq!(due[0].trigger.iso(), "2026-12-16 14:45");
+        }
+        // REPEAT:0 with a DURATION is valid and round-trips: it
+        // simply never re-fires.
+        let imp = import_alarm("TRIGGER:-PT15M\nREPEAT:0\nDURATION:PT5M");
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(
+            imp.events[0].reminders[0].repeat,
+            Some(ReminderRepeat {
+                count: 0,
+                interval_seconds: 300
+            })
+        );
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("REPEAT:0"), "{text}");
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+    }
+
+    #[test]
+    fn valarm_repeat_count_is_capped_with_a_warning() {
+        for raw in ["5000", "99999999999999999999999999"] {
+            let imp = import_alarm(&format!("TRIGGER:-PT15M\nREPEAT:{raw}\nDURATION:PT1M"));
+            assert_eq!(
+                imp.events[0].reminders[0].repeat_count(),
+                MAX_REMINDER_REPEATS,
+                "REPEAT:{raw}"
+            );
+            assert!(
+                imp.warnings.iter().any(|w| w.contains("cap")),
+                "REPEAT:{raw}: {:?}",
+                imp.warnings
+            );
+        }
     }
 
     #[test]
