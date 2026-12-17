@@ -134,6 +134,15 @@ impl<A> PasswordPrompt<A> {
         }
     }
 
+    /// Replace the whole input (AT EditableText SetTextContents):
+    /// the old bytes are scrubbed before the new text lands, and
+    /// the same control-character/length rules as typing apply.
+    /// The replacement is never echoed back through any getter.
+    pub fn replace(&mut self, text: &str) {
+        self.scrub_input();
+        self.push_str(text);
+    }
+
     pub fn backspace(&mut self) {
         // Scrub the last character's bytes before truncating,
         // so a deleted character does not linger in the
@@ -278,6 +287,17 @@ mod tests {
         let mut q = prompt();
         q.backspace();
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn replace_scrubs_old_and_applies_typing_rules() {
+        let mut p = prompt();
+        p.push_str("old-password");
+        p.replace("new\npass");
+        assert_eq!(p.char_count(), 7);
+        assert_eq!(p.take_password(), b"newpass");
+        p.replace("");
+        assert!(p.is_empty());
     }
 
     #[test]
