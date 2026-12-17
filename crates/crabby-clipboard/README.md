@@ -75,6 +75,17 @@ entries and retention with a prune-now action.
   neither file can be read is the store left untouched
   with saving disabled for the session rather than
   overwritten.
+- `transform` — 33 pure text transforms (case incl.
+  Pascal/CONSTANT, slug/snake/camel, line sort/dedupe/
+  natural sort/blank/trim/join, HTML strip/escape/unescape
+  with single-pass entity decoding, URL/email/number
+  extraction, JSON pretty-print, base64/base64url and URL
+  encode/decode with strict padding/alphabet validation,
+  quoting, Markdown link, line-ending normalisation).
+  Sensitive entries are refused, re-detected from the text
+  rather than trusting the stored flag; input/output caps
+  bound expansion. Results are added as new entries, the
+  original is never destroyed.
 - `agent` — semantic facade: masked list/search, audited
   sensitive reads, add/delete/clear behind permissions +
   confirmation.
