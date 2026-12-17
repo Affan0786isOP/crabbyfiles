@@ -74,7 +74,8 @@ right; click an entry to reuse its result.
   (`2+3` then `sqrt` gives `sqrt(2+3)`), or insert an open
   call at an operand start. Equals auto-closes parentheses.
 - Units: Length, Mass, Temperature (affine), Area, Volume,
-  Speed, Data, Time, Energy.
+  Speed, Data, Time, Energy, Pressure, Power, Force, Angle,
+  Frequency (Hz, kHz, MHz, GHz, THz, rpm), Fuel economy.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
   two's-complement DEC display, AND/OR/XOR/NOT/shifts, and a
   64-bit grid you can click to toggle bits in the word.
