@@ -68,8 +68,12 @@ controls are dropped), and Backspace deletes a whole
 grapheme cluster (combining marks, flags, ZWJ emoji,
 keycaps, Indic conjuncts) rather than half of one.
 The font button opens a picker
-over the system family catalog (search, arrow keys, live
-preview rasterized in the chosen face, Use font to apply).
+ over the system family catalog (search with a live match
+count, arrow keys, preview rasterized in the chosen face,
+Use font to apply; a search with no matches says so, Enter
+refuses and keeps the picker open instead of applying a
+hidden family, and families omitted from the catalog are
+counted in the status line).
 Zooming past fit clips the canvas, checkerboard, selection
 outline/handles and text overlays to the canvas viewport
 (the card area above the zoom controls); pointer mapping

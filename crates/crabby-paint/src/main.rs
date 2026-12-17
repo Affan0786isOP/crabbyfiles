@@ -364,6 +364,88 @@ struct App {
     glyph_cache: GlyphCache,
 }
 
+/// Bound + de-control text interpolated into the status line
+/// or picker chrome (family names and search queries come
+/// from font files / paste / AT SetText, so they can carry
+/// bidi overrides, zero-width marks and control characters
+/// that would spoof the status text). UNION with
+/// remy/paint-font-picker-depth: the catalog sanitizes family
+/// names there; this display-side guard stays harmless.
+fn status_safe(text: &str, max_chars: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}')
+        })
+        .take(max_chars)
+        .collect();
+    if text.chars().count() > max_chars {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Picker-open status: family/face counts plus what was left
+/// out, so omission is never silent. UNION with
+/// remy/paint-font-picker-depth: add `catalog.dropped_faces`
+/// here (and in the picker footer note) alongside
+/// `omitted_color_families`, e.g. "N faces dropped
+/// (unreadable or over the catalog cap)".
+fn font_catalog_status(families: usize, faces: usize, omitted_color: usize) -> String {
+    let mut status = format!(
+        "Font: {} from {}.",
+        plural(families, "family", "families"),
+        plural(faces, "face", "faces")
+    );
+    if omitted_color > 0 {
+        status.push_str(&format!(
+            " {} omitted (colour-bitmap only, rasterize empty).",
+            plural(omitted_color, "family", "families")
+        ));
+    }
+    status.push_str(" Type to search, arrows to browse, Enter to use.");
+    status
+}
+
+/// Search status after a query edit: match count, or an
+/// explicit no-match line naming the (de-controlled) query.
+fn font_match_status(query: &str, matches: usize, total: usize) -> String {
+    let query = query.trim();
+    if query.is_empty() {
+        return format!(
+            "Font: {} to browse. Enter to use, Esc cancels.",
+            plural(total, "family", "families")
+        );
+    }
+    if matches == 0 {
+        format!(
+            "No families match \"{}\". Backspace edits the search, Esc cancels.",
+            status_safe(query, 48)
+        )
+    } else {
+        format!(
+            "{} match \"{}\". Enter to use, Esc cancels.",
+            plural(matches, "family", "families"),
+            status_safe(query, 48)
+        )
+    }
+}
+
 impl App {
     fn new(kind: ThemeKind, demo: bool) -> Self {
         let mut app = Self {
@@ -943,10 +1025,7 @@ impl App {
                     query.push(c);
                 }
             }
-            if let Some(catalog) = &self.font_catalog {
-                let families = catalog.families().to_vec();
-                self.font_picker.set_query(&families, query);
-            }
+            self.set_font_query(query);
         } else if let Some(entry) = &mut self.text_entry {
             entry.commit_text(s);
         } else if self.focus_path {
@@ -1016,6 +1095,36 @@ impl App {
         }
     }
 
+    /// True when the highlighted family is among the current
+    /// search matches. False covers the no-match search (the
+    /// model keeps a stale selection there) and, after union
+    /// with remy/paint-font-picker-depth, its NO_SELECTION
+    /// sentinel — either way Enter must not confirm a family
+    /// the user cannot see in the list.
+    fn font_picker_has_match(&self) -> bool {
+        self.font_catalog.as_ref().is_some_and(|catalog| {
+            self.font_picker
+                .visible(catalog.families())
+                .contains(&self.font_picker.selected)
+        })
+    }
+
+    /// Set the picker search query (typing, Backspace, AT
+    /// SetText) and report the match count honestly. Query is
+    /// capped so a pasted/AT-supplied string cannot grow the
+    /// status line or the search field without bound.
+    fn set_font_query(&mut self, query: String) {
+        let query: String = query.chars().take(128).collect();
+        if let Some(catalog) = &self.font_catalog {
+            let families = catalog.families().to_vec();
+            self.font_picker.set_query(&families, query);
+            let matches = self.font_picker.visible(&families).len();
+            self.status = font_match_status(&self.font_picker.query, matches, families.len());
+        } else {
+            self.font_picker.query = query;
+        }
+    }
+
     fn open_font_picker(&mut self) {
         self.ensure_font_catalog();
         if let Some(catalog) = &self.font_catalog {
@@ -1027,9 +1136,10 @@ impl App {
                 .unwrap_or_else(|| catalog.default_family());
             let families = catalog.families();
             self.font_picker.ensure_visible(families, FONT_PICKER_ROWS);
-            self.status = format!(
-                "Font: {} families. Type to search, arrows to browse, Enter to use.",
-                families.len()
+            self.status = font_catalog_status(
+                families.len(),
+                catalog.face_total,
+                catalog.omitted_color_families,
             );
         }
         self.font_picker_open = true;
@@ -1040,15 +1150,44 @@ impl App {
     /// face that fails to load falls back to the UI font and
     /// the status line says so rather than mislabelling.
     fn close_font_picker(&mut self, confirm: bool) {
-        self.font_picker_open = false;
         if !confirm {
+            self.font_picker_open = false;
             self.status = format!("Font unchanged: {}.", self.text_family_label());
             return;
         }
+        // No matching family (or a stale selection outside the
+        // matches): confirming would silently apply a hidden
+        // family, and closing silently would look like the
+        // keypress was swallowed. Stay open and say so.
+        if !self.font_picker_has_match() {
+            let query = self.font_picker.query.trim().to_string();
+            self.status = if query.is_empty() {
+                format!(
+                    "No family is selected; font unchanged: {}. Esc cancels.",
+                    self.text_family_label()
+                )
+            } else {
+                format!(
+                    "No families match \"{}\"; font unchanged: {}. Backspace edits the search, Esc cancels.",
+                    status_safe(&query, 48),
+                    self.text_family_label()
+                )
+            };
+            return;
+        }
+        self.font_picker_open = false;
         let Some(catalog) = &self.font_catalog else {
+            self.status = format!(
+                "Font catalog unavailable; font unchanged: {}.",
+                self.text_family_label()
+            );
             return;
         };
         let Some(family) = catalog.families().get(self.font_picker.selected) else {
+            self.status = format!(
+                "Selected family is no longer in the catalog; font unchanged: {}.",
+                self.text_family_label()
+            );
             return;
         };
         let requested = family.name.clone();
@@ -1059,13 +1198,14 @@ impl App {
                 self.glyph_cache.retain(|(key, _, _), _| *key != usize::MAX);
                 self.status = if resolved.fell_back {
                     format!(
-                        "{requested} could not be loaded; using {} instead.",
-                        resolved.family
+                        "{} could not be loaded; using {} instead.",
+                        status_safe(&requested, 64),
+                        status_safe(&resolved.family, 64)
                     )
                 } else {
                     format!(
                         "Font: {}. Preview and commit use this face; bold is synthetic.",
-                        resolved.family
+                        status_safe(&resolved.family, 64)
                     )
                 };
                 // Persist the explicit choice for next session;
@@ -1079,7 +1219,10 @@ impl App {
                 }
             }
             None => {
-                self.status = "No font could be loaded; keeping the UI font.".into();
+                self.status = format!(
+                    "No font could be loaded; font unchanged: {}.",
+                    self.text_family_label()
+                );
             }
         }
     }
@@ -1720,10 +1863,7 @@ impl App {
                         self.apply_hex();
                     }
                     "font-search" if self.font_picker_open => {
-                        if let Some(catalog) = &self.font_catalog {
-                            let families = catalog.families().to_vec();
-                            self.font_picker.set_query(&families, text);
-                        }
+                        self.set_font_query(text);
                     }
                     _ => {}
                 },
@@ -1925,18 +2065,27 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("font:") {
             if let Ok(i) = n.parse::<usize>() {
-                if self
+                // Only families in the current match list can be
+                // highlighted; a stale id must not select a
+                // family the search is hiding.
+                let visible = self
                     .font_catalog
                     .as_ref()
-                    .is_some_and(|c| i < c.families().len())
-                {
+                    .is_some_and(|c| self.font_picker.visible(c.families()).contains(&i));
+                if visible {
                     self.font_picker.selected = i;
                     if let Some(family) =
                         self.font_catalog.as_ref().and_then(|c| c.families().get(i))
                     {
-                        self.status =
-                            format!("Previewing {}. Enter or Use font to apply.", family.name);
+                        self.status = format!(
+                            "Previewing {}. Enter or Use font to apply.",
+                            status_safe(&family.name, 64)
+                        );
                     }
+                } else if self.font_picker_open {
+                    self.status =
+                        "That family is not in the current search matches; selection unchanged."
+                            .into();
                 }
             }
             return;
@@ -2030,6 +2179,8 @@ impl App {
                     self.selected_text = None;
                     self.refresh();
                     self.status = "Undone.".into();
+                } else {
+                    self.status = "Nothing to undo.".into();
                 }
             }
             "redo" => {
@@ -2039,6 +2190,8 @@ impl App {
                     self.selected_text = None;
                     self.refresh();
                     self.status = "Redone.".into();
+                } else {
+                    self.status = "Nothing to redo.".into();
                 }
             }
             "new" => {
@@ -2603,6 +2756,10 @@ impl App {
     }
 
     fn save_project(&mut self) {
+        if self.path.trim().is_empty() {
+            self.status = "Type a file path first; nothing saved.".into();
+            return;
+        }
         // Typed-but-uncommitted text is part of what the user
         // sees; commit it so the project contains it.
         if self.text_entry.is_some() && !self.commit_text_entry() {
@@ -2630,6 +2787,10 @@ impl App {
     }
 
     fn open_path(&mut self) {
+        if self.path.trim().is_empty() {
+            self.status = "Type a file path first; nothing opened.".into();
+            return;
+        }
         self.cancel_text_entry();
         self.selected_text = None;
         let path = PathBuf::from(self.path.trim());
@@ -2673,6 +2834,10 @@ impl App {
     }
 
     fn save_path(&mut self, ext: &str) {
+        if self.path.trim().is_empty() {
+            self.status = "Type a file path first; nothing saved.".into();
+            return;
+        }
         if self.text_entry.is_some() && !self.commit_text_entry() {
             return; // status already explains; do not export without the text
         }
@@ -4379,6 +4544,9 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     let visible = app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
     let scroll = app.font_picker.scroll;
     let selected = app.font_picker.selected;
+    // A stale selection outside the matches (no-match search)
+    // must not preview as if it were chosen.
+    let has_match = visible.contains(&selected);
     let query = app.font_picker.query.clone();
     let confirmed = app.text_family.clone();
     let hover = app.hover;
@@ -4415,9 +4583,9 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     text.draw(
         p,
         &format!(
-            "Text tool typeface · {} families from {} faces",
-            families.len(),
-            face_total
+            "Text tool typeface · {} from {}",
+            plural(families.len(), "family", "families"),
+            plural(face_total, "face", "faces")
         ),
         ix + 36.0,
         d.y() + 57.0,
@@ -4485,7 +4653,7 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     if visible.is_empty() {
         text.draw_center(
             p,
-            &format!("No families match \"{}\"", query.trim()),
+            &format!("No families match \"{}\"", status_safe(query.trim(), 48)),
             list_r.center().x,
             list_r.center().y,
             13.0,
@@ -4654,7 +4822,16 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
     p.rounded_rect(sample_r, 12.0, pal.field);
     p.border(sample_r, 12.0, 1.0, pal.border);
     text.draw(p, "PREVIEW", ix + 14.0, sample_y + 20.0, 10.0, pal.faint);
-    if let Some(family) = families.get(selected) {
+    if !has_match {
+        text.draw(
+            p,
+            "No family selected. Edit the search or press Esc to cancel.",
+            ix + 14.0,
+            sample_y + 58.0,
+            14.5,
+            pal.muted,
+        );
+    } else if let Some(family) = families.get(selected) {
         text.draw_right(
             p,
             &text.fit(&family.name, 11.5, iw * 0.55),
@@ -4768,12 +4945,24 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         p,
         use_r,
         "Use font",
-        Btn::Accent,
+        if has_match {
+            Btn::Accent
+        } else {
+            Btn::Disabled
+        },
         pal,
-        use_r.contains(hover),
+        has_match && use_r.contains(hover),
     );
-    app.hits
-        .push_semantic(use_r, "font-use", HitMeta::button("Use selected font"));
+    app.hits.push_semantic(
+        use_r,
+        "font-use",
+        HitMeta::button(if has_match {
+            "Use selected font"
+        } else {
+            "Use selected font (no matching family)"
+        })
+        .disabled(!has_match),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5436,7 +5625,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|rotate|a11y-focus|zoom]
+                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom]
                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|blank|rotate-doc|mask-paint|zoom]
                     [--render out.png]
 
@@ -5547,6 +5736,17 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.zoom = 3.0;
             app.selection = Some(Selection::from_corners(300, 200, 660, 440));
             app.status = "Zoom 300%: canvas and selection clipped to the canvas viewport.".into();
+            true
+        }
+        "font-no-match" => {
+            // Picker with a search that matches nothing, after
+            // an Enter that must refuse honestly and stay open.
+            // Embedded-only catalog: deterministic everywhere.
+            app.tool = Tool::Text;
+            app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+            app.open_font_picker();
+            app.set_font_query("zzzz-no-match".into());
+            app.close_font_picker(true);
             true
         }
         "picker" => {
@@ -5925,10 +6125,7 @@ fn main() {
                         PKey::Backspace => {
                             let mut query = app.font_picker.query.clone();
                             query.pop();
-                            if let Some(catalog) = &app.font_catalog {
-                                let families = catalog.families().to_vec();
-                                app.font_picker.set_query(&families, query);
-                            }
+                            app.set_font_query(query);
                         }
                         PKey::Up | PKey::Down | PKey::PageUp | PKey::PageDown => {
                             let delta = match key {
@@ -6491,7 +6688,7 @@ mod gui_wiring_tests {
         // select the only family, confirm with Use font.
         app.activate("font-open");
         assert!(app.font_picker_open);
-        assert!(app.status.contains("1 families"), "{}", app.status);
+        assert!(app.status.contains("1 family from"), "{}", app.status);
         app.activate("font:0");
         assert_eq!(app.font_picker.selected, 0);
         app.activate("font-use");
@@ -6624,6 +6821,70 @@ mod gui_wiring_tests {
         );
         assert!(app.status.contains(&label), "{}", app.status);
         let _ = embedded;
+    }
+
+    #[test]
+
+    #[test]
+    fn font_picker_no_match_enter_refuses_and_stays_open() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        app.activate("font-open");
+        assert!(app.status.contains("1 family from"), "{}", app.status);
+        // Search that matches nothing: status says so, Enter /
+        // Use font refuse instead of confirming the hidden
+        // stale selection or closing silently.
+        app.set_font_query("zzzz-no-match".into());
+        assert!(app.status.contains("No families match"), "{}", app.status);
+        assert!(!app.font_picker_has_match());
+        app.activate("font-use");
+        assert!(app.font_picker_open, "picker stays open on no-match Enter");
+        assert!(app.text_family.is_none(), "hidden family not applied");
+        assert!(app.status.contains("font unchanged"), "{}", app.status);
+        // A stale row id cannot select outside the matches.
+        app.activate("font:0");
+        assert!(
+            app.status.contains("not in the current search matches"),
+            "{}",
+            app.status
+        );
+        // Clearing the search restores a confirmable selection.
+        app.set_font_query(String::new());
+        assert!(app.font_picker_has_match());
+        app.activate("font-use");
+        assert!(!app.font_picker_open);
+        assert!(app.text_family.is_some());
+    }
+
+    #[test]
+    fn status_helpers_are_honest_and_de_controlled() {
+        assert_eq!(
+            font_catalog_status(3, 9, 2),
+            "Font: 3 families from 9 faces. 2 families omitted \
+             (colour-bitmap only, rasterize empty). Type to search, \
+             arrows to browse, Enter to use."
+        );
+        assert!(font_catalog_status(1, 1, 0).starts_with("Font: 1 family from 1 face."));
+        assert!(font_match_status("serif", 2, 10).contains("2 families match"));
+        assert!(font_match_status("serif", 0, 10).contains("No families match"));
+        // Bidi/control spoofing is stripped, length bounded.
+        let spoof = status_safe("a\u{202e}b\u{200b}c\u{0007}", 48);
+        assert_eq!(spoof, "abc");
+        assert_eq!(status_safe(&"x".repeat(100), 10).chars().count(), 11);
+    }
+
+    #[test]
+    fn empty_undo_redo_and_empty_path_say_so() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.activate("undo");
+        assert_eq!(app.status, "Nothing to undo.");
+        app.activate("redo");
+        assert_eq!(app.status, "Nothing to redo.");
+        app.path = "  ".into();
+        app.activate("save-png");
+        assert!(app.status.contains("nothing saved"), "{}", app.status);
+        app.open_path();
+        assert!(app.status.contains("nothing opened"), "{}", app.status);
     }
 
     #[test]
@@ -7052,6 +7313,8 @@ mod gui_wiring_tests {
         assert!(matches!(app.tool, Tool::Picker));
         assert_eq!(app.recent.first(), Some(&0xfff7_c948));
         assert!(!apply_screenshot_view(&mut app, "nope"));
+        assert!(apply_screenshot_view(&mut app, "font-no-match"));
+        assert!(app.font_picker_open && !app.font_picker_has_match());
 
         let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "rotate"));
