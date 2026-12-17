@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Text Editor screenshot states, issue #11)
+- **Text Editor**: `editor-{replace,markdown,close-confirm}-
+  {light,dark,glass}.png` (case/whole-word replace ready with
+  first match selected, Markdown README tab with heading
+  outline, dirty-tab close-confirmation armed), deliberately
+  distinct from the find/snippet/open set. New tested
+  `CRABBY_EDIT_RENDER_STATE` hook drives the same fields/
+  actions as the window; unknown names inert.
+  Text Editor 19 to 28 shots, gallery 1090 to 1099.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
