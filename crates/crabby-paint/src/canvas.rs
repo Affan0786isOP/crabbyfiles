@@ -805,9 +805,15 @@ impl Canvas {
         let t = degrees.to_radians().tan();
         let (w, h) = (self.width as f32, self.height as f32);
         let (dw, dh) = if horizontal {
-            (((w + t.abs() * (h - 1.0)) - 1e-4).ceil().max(1.0) as u32, self.height)
+            (
+                ((w + t.abs() * (h - 1.0)) - 1e-4).ceil().max(1.0) as u32,
+                self.height,
+            )
         } else {
-            (self.width, ((h + t.abs() * (w - 1.0)) - 1e-4).ceil().max(1.0) as u32)
+            (
+                self.width,
+                ((h + t.abs() * (w - 1.0)) - 1e-4).ceil().max(1.0) as u32,
+            )
         };
         let (dw, dh) = (dw.min(MAX_CANVAS_DIM), dh.min(MAX_CANVAS_DIM));
         let mut out = Canvas::new(dw, dh, 0);
@@ -1266,6 +1272,73 @@ impl Canvas {
     ) -> Option<crate::document::Selection> {
         let transform = transform.canonical();
         let sel = sel.clipped(self.width, self.height)?;
+        // Refuse before resampling: a hostile ScaleTo/Rotate/
+        // Skew must not allocate a huge fragment only to be
+        // refused for leaving the canvas (and rotated/skewed
+        // clamp at MAX_CANVAS_DIM, which would silently crop
+        // instead of refusing).
+        let dest_dims: Option<(u32, u32)> = match transform {
+            SelectionTransform::Rotate(degrees) if degrees.is_finite() && degrees != 180.0 => {
+                let rad = degrees.to_radians();
+                let (sin, cos) = rad.sin_cos();
+                let (w, h) = (sel.width as f32, sel.height as f32);
+                Some((
+                    ((w * cos.abs() + h * sin.abs()) - 1e-4).ceil().max(1.0) as u32,
+                    ((w * sin.abs() + h * cos.abs()) - 1e-4).ceil().max(1.0) as u32,
+                ))
+            }
+            SelectionTransform::SkewHorizontal(degrees)
+                if degrees.is_finite() && degrees.abs() < 80.0 =>
+            {
+                let t = degrees.to_radians().tan().abs();
+                Some((
+                    ((sel.width as f32 + t * (sel.height as f32 - 1.0)) - 1e-4)
+                        .ceil()
+                        .max(1.0) as u32,
+                    sel.height,
+                ))
+            }
+            SelectionTransform::SkewVertical(degrees)
+                if degrees.is_finite() && degrees.abs() < 80.0 =>
+            {
+                let t = degrees.to_radians().tan().abs();
+                Some((
+                    sel.width,
+                    ((sel.height as f32 + t * (sel.width as f32 - 1.0)) - 1e-4)
+                        .ceil()
+                        .max(1.0) as u32,
+                ))
+            }
+            SelectionTransform::Scale(factor) if factor.is_finite() && factor > 0.0 => Some((
+                ((sel.width as f32 * factor).round() as u32).max(1),
+                ((sel.height as f32 * factor).round() as u32).max(1),
+            )),
+            SelectionTransform::ScaleTo(dest) => Some((dest.width, dest.height)),
+            _ => None,
+        };
+        if let Some((dw, dh)) = dest_dims {
+            if dw > self.width || dh > self.height {
+                return None;
+            }
+            if let SelectionTransform::ScaleTo(dest) = transform {
+                if dest.x < 0
+                    || dest.y < 0
+                    || dest.x as i64 + dest.width as i64 > self.width as i64
+                    || dest.y as i64 + dest.height as i64 > self.height as i64
+                {
+                    return None;
+                }
+            } else {
+                let dest = centred(sel, dw, dh);
+                if dest.x < 0
+                    || dest.y < 0
+                    || dest.x as i64 + dest.width as i64 > self.width as i64
+                    || dest.y as i64 + dest.height as i64 > self.height as i64
+                {
+                    return None;
+                }
+            }
+        }
         let mut frag = self.copy_region(sel)?;
         let mut composite = false;
         let dest = match transform {
@@ -2329,11 +2402,24 @@ mod tests {
         // rows shift right, upper rows left.
         let mut c = Canvas::new(20, 20, WHITE);
         c.rect_shape(8, 8, 11, 11, 1.0, RED, true);
-        let sel = Selection { x: 8, y: 8, width: 4, height: 4 };
+        let sel = Selection {
+            x: 8,
+            y: 8,
+            width: 4,
+            height: 4,
+        };
         let dest = c
             .transform_region(sel, SelectionTransform::SkewHorizontal(45.0), WHITE)
             .unwrap();
-        assert_eq!(dest, Selection { x: 7, y: 8, width: 7, height: 4 });
+        assert_eq!(
+            dest,
+            Selection {
+                x: 7,
+                y: 8,
+                width: 7,
+                height: 4
+            }
+        );
         assert_eq!(c.get(7, 8), Some(RED), "top row shifted left");
         assert_eq!(c.get(13, 11), Some(RED), "bottom row shifted right");
         assert_eq!(c.get(13, 8), Some(WHITE), "top-right corner uncovered");
@@ -2344,7 +2430,15 @@ mod tests {
         let dest = c
             .transform_region(sel, SelectionTransform::SkewVertical(45.0), WHITE)
             .unwrap();
-        assert_eq!(dest, Selection { x: 8, y: 7, width: 4, height: 7 });
+        assert_eq!(
+            dest,
+            Selection {
+                x: 8,
+                y: 7,
+                width: 4,
+                height: 7
+            }
+        );
         assert_eq!(c.get(8, 7), Some(RED), "left column shifted up");
         assert_eq!(c.get(11, 13), Some(RED), "right column shifted down");
         // Zero degrees is identity; hostile angles and a
@@ -2365,7 +2459,12 @@ mod tests {
         }
         assert_eq!(
             c.transform_region(
-                Selection { x: 0, y: 0, width: 4, height: 4 },
+                Selection {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4
+                },
                 SelectionTransform::SkewHorizontal(45.0),
                 WHITE
             ),

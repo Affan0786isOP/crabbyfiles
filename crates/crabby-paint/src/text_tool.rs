@@ -1659,12 +1659,7 @@ mod tests {
     #[test]
     fn ime_indices_remap_through_sanitizing_filter() {
         // Empty first item filtered: selected=1 meant "A".
-        let c = CandidateList::new(
-            vec!["".into(), "A".into(), "B".into()],
-            1,
-            1,
-            0,
-        );
+        let c = CandidateList::new(vec!["".into(), "A".into(), "B".into()], 1, 1, 0);
         assert_eq!(c.items, vec!["A", "B"]);
         assert_eq!(c.selected, 0);
         assert_eq!(c.page()[0].1, "A");
@@ -1675,5 +1670,4 @@ mod tests {
         assert_eq!(comp.cursor, 3);
         assert_eq!(comp.selection, Some((0, 2)));
     }
-
 }

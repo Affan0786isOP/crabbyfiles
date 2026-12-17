@@ -249,12 +249,8 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 ));
             }
             max_text_id = max_text_id.max(obj.id);
-            if has_forbidden_chars(&obj.text, true)
-                || has_forbidden_chars(&obj.family, false)
-            {
-                return Err(
-                    "a text object carries control characters and cannot be saved".into(),
-                );
+            if has_forbidden_chars(&obj.text, true) || has_forbidden_chars(&obj.family, false) {
+                return Err("a text object carries control characters and cannot be saved".into());
             }
             if !obj.size.is_finite() || obj.size != clamp_text_size(obj.size) {
                 return Err("a text object size is out of range".into());
@@ -349,7 +345,13 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
         out.extend_from_slice(&(layer.text_objects.len() as u32).to_le_bytes());
         for obj in &layer.text_objects {
             out.extend_from_slice(&obj.id.to_le_bytes());
-            for v in [obj.x, obj.y, clamp_text_size(obj.size), obj.width, obj.height] {
+            for v in [
+                obj.x,
+                obj.y,
+                clamp_text_size(obj.size),
+                obj.width,
+                obj.height,
+            ] {
                 out.extend_from_slice(&v.to_bits().to_le_bytes());
             }
             out.push(obj.bold as u8);
@@ -1129,9 +1131,7 @@ mod tests {
         // decode with the dimension error, not pixel mismatch.
         let bytes = encode_project(&sample());
         let patched = patched(bytes, MAGIC.len(), &(MAX_DIM + 1).to_le_bytes());
-        assert!(decode_project(&patched)
-            .unwrap_err()
-            .contains("dimensions"));
+        assert!(decode_project(&patched).unwrap_err().contains("dimensions"));
         // Bidi override in a layer name: encoder refuses,
         // decoder sanitizes a crafted file.
         let mut doc = sample();
@@ -1140,10 +1140,7 @@ mod tests {
         let mut doc = sample();
         doc.layers[0].name = "Skyline12".into();
         let bytes = encode_project(&doc);
-        let at = bytes
-            .windows(9)
-            .position(|w| w == b"Skyline12")
-            .unwrap();
+        let at = bytes.windows(9).position(|w| w == b"Skyline12").unwrap();
         // Replace "12" with U+202E (3 bytes) is length-changing;
         // instead patch first char to a control byte.
         let patched = patched(bytes, at, &[0x07]);
@@ -1162,9 +1159,7 @@ mod tests {
         obj.raster_origin_x = 100_000;
         doc.layers[0].text_objects.push(obj);
         doc.next_text_id = 2;
-        assert!(try_encode_project(&doc)
-            .unwrap_err()
-            .contains("disjoint"));
+        assert!(try_encode_project(&doc).unwrap_err().contains("disjoint"));
         // Future version with >u32 digits routes to the
         // newer-version error, not the image decoder.
         let future = b"CRABBYPAINT99999999999999999999\nrest";
@@ -1173,5 +1168,4 @@ mod tests {
             .unwrap_err()
             .contains("newer Crabby Paint"));
     }
-
 }

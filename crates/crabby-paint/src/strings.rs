@@ -12,8 +12,20 @@ use foundation::i18n::Locale;
 const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
     ("new", "New", "Nuevo", "Nouveau", "Neu"),
     ("open", "Open", "Abrir", "Ouvrir", "Öffnen"),
-    ("save_png", "Save PNG", "Guardar PNG", "Enregistrer PNG", "PNG speichern"),
-    ("save_bmp", "Save BMP", "Guardar BMP", "Enregistrer BMP", "BMP speichern"),
+    (
+        "save_png",
+        "Save PNG",
+        "Guardar PNG",
+        "Enregistrer PNG",
+        "PNG speichern",
+    ),
+    (
+        "save_bmp",
+        "Save BMP",
+        "Guardar BMP",
+        "Enregistrer BMP",
+        "BMP speichern",
+    ),
     (
         "save_project",
         "Save Project",
@@ -28,25 +40,97 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
     ("tools", "Tools", "Herramientas", "Outils", "Werkzeuge"),
     ("layers", "Layers", "Capas", "Calques", "Ebenen"),
     ("adjust", "Adjust", "Ajustar", "Ajuster", "Anpassen"),
-    ("selection", "Selection", "Selección", "Sélection", "Auswahl"),
-    ("transform", "Transform", "Transformar", "Transformer", "Transformieren"),
-    ("brush_size", "Brush size", "Tamaño del pincel", "Taille du pinceau", "Pinselgröße"),
-    ("recent_files", "Recent files", "Archivos recientes", "Fichiers récents", "Zuletzt verwendet"),
-    ("layer_name", "Layer name", "Nombre de capa", "Nom du calque", "Ebenenname"),
-    ("brush_dynamics", "Brush dynamics", "Dinámica del pincel", "Dynamique du pinceau", "Pinseldynamik"),
+    (
+        "selection",
+        "Selection",
+        "Selección",
+        "Sélection",
+        "Auswahl",
+    ),
+    (
+        "transform",
+        "Transform",
+        "Transformar",
+        "Transformer",
+        "Transformieren",
+    ),
+    (
+        "brush_size",
+        "Brush size",
+        "Tamaño del pincel",
+        "Taille du pinceau",
+        "Pinselgröße",
+    ),
+    (
+        "recent_files",
+        "Recent files",
+        "Archivos recientes",
+        "Fichiers récents",
+        "Zuletzt verwendet",
+    ),
+    (
+        "layer_name",
+        "Layer name",
+        "Nombre de capa",
+        "Nom du calque",
+        "Ebenenname",
+    ),
+    (
+        "brush_dynamics",
+        "Brush dynamics",
+        "Dinámica del pincel",
+        "Dynamique du pinceau",
+        "Pinseldynamik",
+    ),
     ("tool_pencil", "Pencil", "Lápiz", "Crayon", "Stift"),
     ("tool_brush", "Brush", "Pincel", "Pinceau", "Pinsel"),
-    ("tool_spray", "Spray", "Aerógrafo", "Aérographe", "Sprühdose"),
+    (
+        "tool_spray",
+        "Spray",
+        "Aerógrafo",
+        "Aérographe",
+        "Sprühdose",
+    ),
     ("tool_eraser", "Eraser", "Borrador", "Gomme", "Radierer"),
     ("tool_fill", "Fill", "Relleno", "Remplissage", "Füllen"),
-    ("tool_gradient", "Gradient", "Degradado", "Dégradé", "Verlauf"),
+    (
+        "tool_gradient",
+        "Gradient",
+        "Degradado",
+        "Dégradé",
+        "Verlauf",
+    ),
     ("tool_line", "Line", "Línea", "Ligne", "Linie"),
-    ("tool_rect", "Rectangle", "Rectángulo", "Rectangle", "Rechteck"),
-    ("tool_rounded", "Rounded", "Redondeado", "Arrondi", "Abgerundet"),
+    (
+        "tool_rect",
+        "Rectangle",
+        "Rectángulo",
+        "Rectangle",
+        "Rechteck",
+    ),
+    (
+        "tool_rounded",
+        "Rounded",
+        "Redondeado",
+        "Arrondi",
+        "Abgerundet",
+    ),
     ("tool_ellipse", "Ellipse", "Elipse", "Ellipse", "Ellipse"),
-    ("tool_triangle", "Triangle", "Triángulo", "Triangle", "Dreieck"),
+    (
+        "tool_triangle",
+        "Triangle",
+        "Triángulo",
+        "Triangle",
+        "Dreieck",
+    ),
     ("tool_star", "Star", "Estrella", "Étoile", "Stern"),
-    ("tool_select", "Select", "Seleccionar", "Sélectionner", "Auswählen"),
+    (
+        "tool_select",
+        "Select",
+        "Seleccionar",
+        "Sélectionner",
+        "Auswählen",
+    ),
     ("tool_picker", "Picker", "Cuentagotas", "Pipette", "Pipette"),
     ("tool_text", "Text", "Texto", "Texte", "Text"),
 ];
@@ -92,7 +176,10 @@ mod tests {
         assert_eq!(tr("es", "no-such-key"), "");
         // Every key has all four languages non-empty.
         for (k, en, es, fr, de) in STRINGS {
-            assert!(!en.is_empty() && !es.is_empty() && !fr.is_empty() && !de.is_empty(), "{k}");
+            assert!(
+                !en.is_empty() && !es.is_empty() && !fr.is_empty() && !de.is_empty(),
+                "{k}"
+            );
         }
     }
 }

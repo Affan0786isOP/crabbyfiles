@@ -585,7 +585,13 @@ impl AgentApi {
     ) -> Result<(), String> {
         self.gate("draw_line", confirmed, now)?;
         if !width.is_finite() || width <= 0.0 || width > 512.0 {
-            self.log(now, "draw_line", "refused: width out of range".into(), false, "no state changed");
+            self.log(
+                now,
+                "draw_line",
+                "refused: width out of range".into(),
+                false,
+                "no state changed",
+            );
             return Err("line width must be finite and within 0..=512".into());
         }
         self.history.push(&self.canvas);
@@ -613,7 +619,13 @@ impl AgentApi {
     ) -> Result<usize, String> {
         self.gate("flood_fill", confirmed, now)?;
         if self.canvas.get(x, y).is_none() {
-            self.log(now, "flood_fill", format!("refused: ({x},{y}) outside"), false, "no state changed");
+            self.log(
+                now,
+                "flood_fill",
+                format!("refused: ({x},{y}) outside"),
+                false,
+                "no state changed",
+            );
             return Err(format!("({x}, {y}) is outside the canvas"));
         }
         self.history.push(&self.canvas);
@@ -642,21 +654,34 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("resize", confirmed, now)?;
-        if width == 0 || height == 0 || width > MAX_AGENT_CANVAS_DIM || height > MAX_AGENT_CANVAS_DIM
+        if width == 0
+            || height == 0
+            || width > MAX_AGENT_CANVAS_DIM
+            || height > MAX_AGENT_CANVAS_DIM
         {
-            self.log(now, "resize", format!("refused: {width}x{height}"), false, "no state changed");
+            self.log(
+                now,
+                "resize",
+                format!("refused: {width}x{height}"),
+                false,
+                "no state changed",
+            );
             return Err(format!(
                 "canvas size {width}x{height} out of range (1..={MAX_AGENT_CANVAS_DIM})"
             ));
         }
         let (ow, oh) = (self.canvas.width, self.canvas.height);
         let (ox, oy) = if centre {
-            ((width as i32 - ow as i32) / 2, (height as i32 - oh as i32) / 2)
+            (
+                (width as i32 - ow as i32) / 2,
+                (height as i32 - oh as i32) / 2,
+            )
         } else {
             (0, 0)
         };
         self.history.push(&self.canvas);
-        self.canvas.resize_anchored(width, height, background, ox, oy);
+        self.canvas
+            .resize_anchored(width, height, background, ox, oy);
         self.log(
             now,
             "resize",
@@ -666,7 +691,6 @@ impl AgentApi {
         );
         Ok(())
     }
-
 
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
@@ -827,23 +851,32 @@ mod tests {
             require_confirmation: true,
         };
         let mut api = AgentApi::new(Canvas::new(10, 10, 0xffff_ffff), perms);
-        assert!(api.draw_rect(1, 1, 3, 3, 0xffff_0000, true, false, 1).is_err());
-        api.draw_rect(1, 1, 3, 3, 0xffff_0000, true, true, 2).unwrap();
+        assert!(api
+            .draw_rect(1, 1, 3, 3, 0xffff_0000, true, false, 1)
+            .is_err());
+        api.draw_rect(1, 1, 3, 3, 0xffff_0000, true, true, 2)
+            .unwrap();
         assert_eq!(api.pick(2, 2).unwrap(), 0xffff_0000);
-        api.draw_line(0, 9, 9, 9, 1.0, 0xff00_00ff, true, 3).unwrap();
+        api.draw_line(0, 9, 9, 9, 1.0, 0xff00_00ff, true, 3)
+            .unwrap();
         assert!(api.draw_line(0, 0, 1, 1, f32::NAN, 0, true, 4).is_err());
         let changed = api.flood_fill(9, 0, 0xff00_ff00, 0, true, 5).unwrap();
         assert!(changed > 0);
         assert_eq!(api.pick(9, 0).unwrap(), 0xff00_ff00);
         api.resize(20, 6, true, 0xffff_ffff, true, 6).unwrap();
-        assert_eq!((api.info().unwrap().width, api.info().unwrap().height), (20, 6));
+        assert_eq!(
+            (api.info().unwrap().width, api.info().unwrap().height),
+            (20, 6)
+        );
         assert!(api.resize(0, 6, true, 0, true, 7).is_err());
         // Host undo goes through gate + audit.
         let audit_before = api.audit().len();
         api.host_undo(8).unwrap();
-        assert_eq!((api.info().unwrap().width, api.info().unwrap().height), (10, 10));
+        assert_eq!(
+            (api.info().unwrap().width, api.info().unwrap().height),
+            (10, 10)
+        );
         assert_eq!(api.audit().len(), audit_before + 1);
         assert!(api.actions().iter().any(|a| a.name == "draw_rect"));
     }
-
 }
