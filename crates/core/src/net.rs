@@ -1549,8 +1549,49 @@ impl FtpClient {
     }
 
     pub fn retr(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.retr_from(path, 0)
+    }
+
+    /// Download `path` starting at byte `offset` (RFC 959 `REST`,
+    /// the resume mechanism): `TYPE I`, then `REST offset` must be
+    /// accepted with 350 before the `RETR`. A server that refuses
+    /// `REST` (502/504/550...) surfaces that refusal as an error —
+    /// the transfer is never silently restarted from zero, which
+    /// would corrupt a caller appending to a partial file.
+    /// `offset == 0` is a plain [`FtpClient::retr`] and sends no
+    /// `REST`. The returned bytes are only the tail from `offset`;
+    /// verifying the total against [`FtpClient::size`] (or the
+    /// listing size) is the caller's job, as in
+    /// [`FtpClient::download_dir`].
+    pub fn retr_from(&mut self, path: &str, offset: u64) -> Result<Vec<u8>> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
         self.expect("TYPE I", &[200])?;
+        if offset > 0 {
+            self.expect(&format!("REST {offset}"), &[350])?;
+        }
         self.transfer(&format!("RETR {path}"))
+    }
+
+    /// Size of `path` in bytes via RFC 3659 `SIZE` (`213 <bytes>`),
+    /// measured in binary mode (`TYPE I` first, since the RFC makes
+    /// the answer type-dependent) so it matches what
+    /// [`FtpClient::retr`] would transfer. A 213 reply whose size
+    /// does not parse as a non-negative integer is an error, never
+    /// a guessed size; a server without `SIZE` surfaces its
+    /// refusal code.
+    pub fn size(&mut self, path: &str) -> Result<u64> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        self.expect("TYPE I", &[200])?;
+        let (_, message) = self.expect(&format!("SIZE {path}"), &[213])?;
+        message
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or_else(|| NetError::Invalid(format!("bad SIZE reply: {message:?}")))
     }
 
     pub fn stor(&mut self, path: &str, data: &[u8]) -> Result<()> {
@@ -2002,10 +2043,32 @@ impl FtpClient {
                     return false;
                 }
             } else if child_local.exists() {
-                report.errors.push(format!(
-                    "{}: skipped, local file already exists",
-                    child_local.display()
-                ));
+                // Resume, never overwrite: a local regular file
+                // strictly smaller than the listed remote size is
+                // treated as a partial download of this file (the
+                // standard FTP resume assumption — the prefix cannot
+                // be verified without a hash the protocol does not
+                // offer) and completed with REST + append. Anything
+                // else (same size, larger, not a regular file, or a
+                // listing with no usable size) is left untouched and
+                // reported, exactly as before.
+                let local_len = std::fs::metadata(&child_local)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                match local_len {
+                    Some(len) if len > 0 && len < entry.size => {
+                        if !self.resume_download(&child_remote, &child_local, len, &entry, report) {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        report.errors.push(format!(
+                            "{}: skipped, local file already exists",
+                            child_local.display()
+                        ));
+                    }
+                }
             } else {
                 match self.retr(&child_remote) {
                     Ok(data) => match std::fs::write(&child_local, &data) {
@@ -2044,6 +2107,72 @@ impl FtpClient {
                         return false;
                     }
                 }
+            }
+        }
+        true
+    }
+
+    /// Complete a partial local file (`local_len` bytes already on
+    /// disk) from `remote` with `REST` + append. Returns false only
+    /// on a transport failure, where the session can no longer be
+    /// trusted and the walk must stop. The completed length is
+    /// verified against the listed remote size: a short or overlong
+    /// tail is a per-item error and the file is left as-is (still
+    /// resumable), never counted as downloaded. A refused `REST`
+    /// likewise leaves the partial file untouched.
+    fn resume_download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        local_len: u64,
+        entry: &FtpEntry,
+        report: &mut FtpDownloadReport,
+    ) -> bool {
+        use std::io::Write as _;
+        let tail = match self.retr_from(remote, local_len) {
+            Ok(tail) => tail,
+            Err(e @ NetError::Ftp { .. }) => {
+                report
+                    .errors
+                    .push(format!("{remote}: resume refused, partial file kept: {e}"));
+                return true;
+            }
+            Err(e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return false;
+            }
+        };
+        if local_len + tail.len() as u64 != entry.size {
+            report.errors.push(format!(
+                "{remote}: resume sent {} bytes for a {}-byte file with {local_len} already present; partial file kept",
+                tail.len(),
+                entry.size
+            ));
+            return true;
+        }
+        let appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(local)
+            .and_then(|mut f| f.write_all(&tail));
+        match appended {
+            Ok(()) => {
+                report.files_downloaded += 1;
+                report.files_resumed += 1;
+                report.bytes_downloaded += tail.len() as u64;
+                if let Some(unix) = entry.modified_unix {
+                    match set_local_mtime(local, unix) {
+                        Ok(()) => report.mtimes_preserved += 1,
+                        Err(e) => report.errors.push(format!(
+                            "{}: downloaded, timestamp not preserved: {e}",
+                            local.display()
+                        )),
+                    }
+                }
+            }
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{}: resume append failed: {e}", local.display()));
             }
         }
         true
@@ -2198,6 +2327,10 @@ pub struct FtpUploadReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FtpDownloadReport {
     pub files_downloaded: usize,
+    /// Subset of `files_downloaded` completed by resuming a
+    /// partial local file with `REST` instead of downloading
+    /// from byte zero.
+    pub files_resumed: usize,
     pub dirs_created: usize,
     /// Local directories that already existed and were merged into.
     pub dirs_existing: usize,
@@ -4168,6 +4301,172 @@ mod tests {
         ));
         assert!(ftp.mdtm("/pub/x\r\nDELE y").is_err());
         ftp.quit();
+    }
+
+    /// Mock FTP server for SIZE/REST resume: `/pub/Docs` lists
+    /// a.txt (5) and b.txt (4); RETR honours a preceding REST
+    /// offset when `rest_ok`, else REST is refused with 502.
+    /// SIZE answers 213 for a.txt, garbage for bad.txt, 550 else.
+    fn mock_ftp_resume(rest_ok: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            let mut rest_offset: usize = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if let Some(arg) = line.strip_prefix("REST ") {
+                    if rest_ok {
+                        rest_offset = arg.parse().unwrap_or(0);
+                        reply("350 restart position accepted\r\n");
+                    } else {
+                        reply("502 REST not implemented\r\n");
+                    }
+                } else if line == "SIZE /pub/Docs/a.txt" {
+                    reply("213 5\r\n");
+                } else if line == "SIZE /pub/Docs/bad.txt" {
+                    reply("213 plenty\r\n");
+                } else if line.starts_with("SIZE ") {
+                    reply("550 no such file\r\n");
+                } else if line.starts_with("LIST ") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(
+                        concat!(
+                            "-rw-r--r-- 1 a b 5 Dec 13 2026 a.txt\r\n",
+                            "-rw-r--r-- 1 a b 4 Dec 13 2026 b.txt\r\n",
+                        )
+                        .as_bytes(),
+                    );
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if let Some(path) = line.strip_prefix("RETR ") {
+                    let content: &[u8] = match path {
+                        "/pub/Docs/a.txt" => b"alpha",
+                        "/pub/Docs/b.txt" => b"beta",
+                        _ => b"",
+                    };
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(&content[rest_offset.min(content.len())..]);
+                    drop(data);
+                    rest_offset = 0;
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn ftp_size_and_resume_download() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-resume");
+        let target = local.mkdir("Docs");
+        // Partial download of a.txt; b.txt already present at the
+        // full listed size (different bytes) must stay untouched.
+        std::fs::write(target.join("a.txt"), b"al").unwrap();
+        std::fs::write(target.join("b.txt"), b"keep").unwrap();
+        let (port, commands) = mock_ftp_resume(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        assert_eq!(ftp.size("/pub/Docs/a.txt").unwrap(), 5);
+        assert!(ftp.size("/pub/Docs/bad.txt").is_err());
+        assert!(matches!(
+            ftp.size("/pub/Docs/missing.txt"),
+            Err(NetError::Ftp { code: 550, .. })
+        ));
+        assert!(ftp.size("/pub/x\r\nDELE y").is_err());
+        assert_eq!(ftp.retr_from("/pub/Docs/a.txt", 2).unwrap(), b"pha");
+        let report = ftp.download_dir("/pub/Docs", &target).unwrap();
+        ftp.quit();
+        assert_eq!(report.files_downloaded, 1, "{report:?}");
+        assert_eq!(report.files_resumed, 1, "{report:?}");
+        assert_eq!(report.bytes_downloaded, 3, "{report:?}");
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(report.errors[0].contains("b.txt"), "{report:?}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"keep");
+        let commands = commands.lock().unwrap();
+        assert_eq!(
+            commands.iter().filter(|c| *c == "REST 2").count(),
+            2,
+            "direct retr_from + download resume: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn ftp_resume_refused_keeps_partial_file() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-resume-refused");
+        let target = local.mkdir("Docs");
+        std::fs::write(target.join("a.txt"), b"al").unwrap();
+        let (port, commands) = mock_ftp_resume(false);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Direct retr_from surfaces the refusal; no RETR follows it.
+        assert!(matches!(
+            ftp.retr_from("/pub/Docs/a.txt", 2),
+            Err(NetError::Ftp { code: 502, .. })
+        ));
+        let report = ftp.download_dir("/pub/Docs", &target).unwrap();
+        ftp.quit();
+        // b.txt downloads fresh; a.txt's partial file is kept and
+        // reported, never restarted from zero or appended to.
+        assert_eq!(report.files_downloaded, 1, "{report:?}");
+        assert_eq!(report.files_resumed, 0, "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("a.txt") && e.contains("resume refused")),
+            "{report:?}"
+        );
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"al");
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"beta");
+        let commands = commands.lock().unwrap();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| *c == "RETR /pub/Docs/a.txt")
+                .count(),
+            0,
+            "refused REST must not fall through to RETR: {commands:?}"
+        );
     }
 
     #[test]
