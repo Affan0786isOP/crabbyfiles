@@ -8,7 +8,7 @@
 //!   crabby-clock --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CLOCK_THEME / _RENDER / _STORE.
 //!
-//! World-clock DST uses current rule families (US/EU/AU/NZ),
+//! World-clock DST uses current rule families (US/EU/AU/NZ/Egypt),
 //! not a full timezone database. Honest limit, labelled in the
 //! window: alarms ring only while Crabby Clock is running.
 //!
@@ -2836,7 +2836,7 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_CLOCK_RENDER too)
   --help           This text
 
-World-clock DST uses current US/EU/AU/NZ rule families, not a
+World-clock DST uses current US/EU/AU/NZ/Egypt rule families, not a
 full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; the star pins a city to
 the top of the world list; stopwatch laps show the
@@ -3173,6 +3173,17 @@ mod gui_wiring_tests {
         // Engine DST detail for the selected city resolves.
         let city = &WORLD_CITIES[app.selected_city];
         assert!(next_transition(city, DEMO_NOW_UNIX).is_some());
+    }
+    #[test]
+    fn help_lists_every_dst_family_including_egypt() {
+        // dst.rs implements US/EU/Australia/NewZealand/Egypt;
+        // the help text must not omit Egypt (Cairo) again.
+        assert!(HELP.contains("US/EU/AU/NZ/Egypt"), "{HELP}");
+        let cairo = WORLD_CITIES
+            .iter()
+            .find(|c| c.name == "Cairo")
+            .expect("Cairo world-clock entry");
+        assert!(next_transition(cairo, DEMO_NOW_UNIX).is_some());
     }
     #[test]
     fn city_search_filters_and_upcoming_alarms_sort() {
