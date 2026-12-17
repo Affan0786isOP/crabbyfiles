@@ -7,6 +7,18 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Clock screenshot states, issue #11)
+- **Clock**: `CRABBY_CLOCK_RENDER_STATE` gains
+  `city-no-matches` (honest empty world-clock search),
+  `alarm-snoozed` (ringing medication alarm snoozed 10 min
+  through the real snooze action) and `focus-break` (short
+  break running at 02:57), rendered Light/Dark/Glass
+  (Clock 27 to 36 shots, gallery 1090 to 1099) and visually
+  inspected. Render-state selection is now a tested
+  `apply_render_state` helper; unknown names stay inert.
+  Demo data only; no behaviour change outside headless
+  rendering, no new dependencies.
+
 ### Integrated (chief round 9 + worker PRs #59/#60, 2026-12-17)
 - **Chief integration**: worker PR #59 Text Editor
   replace/markdown/close-confirm and #60 Task Manager

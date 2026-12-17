@@ -1021,6 +1021,15 @@ Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with
 ### clock-a11y-focus-light.png
 <img src="apps/clock/clock-a11y-focus-light.png" width="720" alt="clock-a11y-focus-light.png">
 
+### clock-alarm-snoozed-dark.png
+<img src="apps/clock/clock-alarm-snoozed-dark.png" width="720" alt="clock-alarm-snoozed-dark.png">
+
+### clock-alarm-snoozed-glass.png
+<img src="apps/clock/clock-alarm-snoozed-glass.png" width="720" alt="clock-alarm-snoozed-glass.png">
+
+### clock-alarm-snoozed-light.png
+<img src="apps/clock/clock-alarm-snoozed-light.png" width="720" alt="clock-alarm-snoozed-light.png">
+
 ### clock-alarms-dark.png
 <img src="apps/clock/clock-alarms-dark.png" width="720" alt="clock-alarms-dark.png">
 
@@ -1039,6 +1048,15 @@ Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with
 ### clock-city-detail-light.png
 <img src="apps/clock/clock-city-detail-light.png" width="720" alt="clock-city-detail-light.png">
 
+### clock-city-no-matches-dark.png
+<img src="apps/clock/clock-city-no-matches-dark.png" width="720" alt="clock-city-no-matches-dark.png">
+
+### clock-city-no-matches-glass.png
+<img src="apps/clock/clock-city-no-matches-glass.png" width="720" alt="clock-city-no-matches-glass.png">
+
+### clock-city-no-matches-light.png
+<img src="apps/clock/clock-city-no-matches-light.png" width="720" alt="clock-city-no-matches-light.png">
+
 ### clock-city-search-dark.png
 <img src="apps/clock/clock-city-search-dark.png" width="720" alt="clock-city-search-dark.png">
 
@@ -1050,6 +1068,15 @@ Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with
 
 ### clock-dark.png
 <img src="apps/clock/clock-dark.png" width="720" alt="clock-dark.png">
+
+### clock-focus-break-dark.png
+<img src="apps/clock/clock-focus-break-dark.png" width="720" alt="clock-focus-break-dark.png">
+
+### clock-focus-break-glass.png
+<img src="apps/clock/clock-focus-break-glass.png" width="720" alt="clock-focus-break-glass.png">
+
+### clock-focus-break-light.png
+<img src="apps/clock/clock-focus-break-light.png" width="720" alt="clock-focus-break-light.png">
 
 ### clock-focus-dark.png
 <img src="apps/clock/clock-focus-dark.png" width="720" alt="clock-focus-dark.png">

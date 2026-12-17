@@ -2808,12 +2808,114 @@ is running. Search filters cities; the star pins a city to
 the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
-ringing|a11y-focus|world-sorted|world-pinned|timer-finished|
-focus-finished
+city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
+world-sorted|world-pinned|timer-finished|focus-finished
 renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
 ";
+
+/// Drive the frozen demo app into a named screenshot state
+/// (issue #11). Unknown names leave the demo untouched. Each
+/// state goes through the same fields/actions the window uses,
+/// so the render cannot show a state the app cannot reach.
+fn apply_render_state(app: &mut App, state: &str) {
+    match state {
+        "stopwatch" => app.tab = 1,
+        "alarms" => {
+            app.tab = 3;
+            if let Some(first) = app.alarms.first().map(|a| a.id) {
+                app.activate(&format!("alarm-edit:{first}"));
+            }
+        }
+        "city-search" => {
+            app.tab = 0;
+            app.city_query = "aus".into();
+            app.city_search_focus = true;
+            if let Some((i, _)) = app.visible_cities().first() {
+                app.selected_city = *i;
+            }
+            app.status =
+                "City search: name or country substring, Enter selects first match.".into();
+        }
+        "a11y-focus" => {
+            app.tab = 1;
+            app.status =
+                "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
+                    .into();
+        }
+        "ringing" => {
+            app.tab = 3;
+            app.ringing = app
+                .alarms
+                .iter()
+                .find(|a| a.label.contains("medication"))
+                .map(|a| a.id);
+            app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
+        }
+        "world-sorted" => {
+            app.tab = 0;
+            app.activate("sort-offset");
+        }
+        "world-pinned" => {
+            app.tab = 0;
+            // Pin through the real activation path so the
+            // order and status are the user's, not staged.
+            for name in ["Tokyo", "Mumbai"] {
+                if let Some(i) = WORLD_CITIES.iter().position(|c| c.name == name) {
+                    app.activate(&format!("pin:{i}"));
+                }
+            }
+            app.status =
+                "Tokyo and Mumbai pinned: pinned cities stay at the top and persist with --store."
+                    .into();
+        }
+        "timer-finished" => {
+            app.tab = 2;
+            // Run the demo Tea timer past its end through the
+            // real tick/poll path so the finished banner and
+            // status are the ones a user would see.
+            let now_ms = app.time.now_ms();
+            if let Some(tea) = app.timers.iter_mut().find(|t| t.label == "Tea") {
+                tea.start(now_ms - tea.duration_ms - 1_000);
+            }
+            app.tick();
+        }
+        "focus-finished" => {
+            app.tab = 4;
+            // Restart the demo focus phase already elapsed and
+            // tick, so poll advances to the break and raises
+            // the finished banner through the real path.
+            let now_ms = app.time.now_ms();
+            app.focus
+                .start(now_ms - app.focus.phase_duration_ms() - 1_000);
+            app.tick();
+        }
+        "city-no-matches" => {
+            app.tab = 0;
+            app.city_query = "atlantis".into();
+            app.city_search_focus = true;
+            app.status = "No cities match that search. Clear it to see every city.".into();
+        }
+        "alarm-snoozed" => {
+            app.tab = 3;
+            app.ringing = app
+                .alarms
+                .iter()
+                .find(|a| a.label.contains("medication"))
+                .map(|a| a.id);
+            app.activate("alarm-snooze:10");
+        }
+        "focus-break" => {
+            app.tab = 4;
+            app.activate("focus-skip");
+            let now_ms = app.time.now_ms();
+            app.focus.start(now_ms - 123_000);
+            app.status = "Short break running. It waits for you to start the next focus.".into();
+        }
+        _ => {}
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -2860,78 +2962,8 @@ fn main() {
     let text = Text::load();
 
     if render.is_some() {
-        match std::env::var("CRABBY_CLOCK_RENDER_STATE").as_deref() {
-            Ok("stopwatch") => app.tab = 1,
-            Ok("alarms") => {
-                app.tab = 3;
-                if let Some(first) = app.alarms.first().map(|a| a.id) {
-                    app.activate(&format!("alarm-edit:{first}"));
-                }
-            }
-            Ok("city-search") => {
-                app.tab = 0;
-                app.city_query = "aus".into();
-                app.city_search_focus = true;
-                if let Some((i, _)) = app.visible_cities().first() {
-                    app.selected_city = *i;
-                }
-                app.status =
-                    "City search: name or country substring, Enter selects first match.".into();
-            }
-            Ok("a11y-focus") => {
-                app.tab = 1;
-                app.status =
-                    "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
-                        .into();
-            }
-            Ok("ringing") => {
-                app.tab = 3;
-                app.ringing = app
-                    .alarms
-                    .iter()
-                    .find(|a| a.label.contains("medication"))
-                    .map(|a| a.id);
-                app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
-            }
-            Ok("world-sorted") => {
-                app.tab = 0;
-                app.activate("sort-offset");
-            }
-            Ok("world-pinned") => {
-                app.tab = 0;
-                // Pin through the real activation path so the
-                // order and status are the user's, not staged.
-                for name in ["Tokyo", "Mumbai"] {
-                    if let Some(i) = WORLD_CITIES.iter().position(|c| c.name == name) {
-                        app.activate(&format!("pin:{i}"));
-                    }
-                }
-                app.status =
-                    "Tokyo and Mumbai pinned: pinned cities stay at the top and persist with --store."
-                        .into();
-            }
-            Ok("timer-finished") => {
-                app.tab = 2;
-                // Run the demo Tea timer past its end through the
-                // real tick/poll path so the finished banner and
-                // status are the ones a user would see.
-                let now_ms = app.time.now_ms();
-                if let Some(tea) = app.timers.iter_mut().find(|t| t.label == "Tea") {
-                    tea.start(now_ms - tea.duration_ms - 1_000);
-                }
-                app.tick();
-            }
-            Ok("focus-finished") => {
-                app.tab = 4;
-                // Restart the demo focus phase already elapsed and
-                // tick, so poll advances to the break and raises
-                // the finished banner through the real path.
-                let now_ms = app.time.now_ms();
-                app.focus
-                    .start(now_ms - app.focus.phase_duration_ms() - 1_000);
-                app.tick();
-            }
-            _ => {}
+        if let Ok(state) = std::env::var("CRABBY_CLOCK_RENDER_STATE") {
+            apply_render_state(&mut app, &state);
         }
     }
     if let Some(path) = render {
@@ -3194,6 +3226,51 @@ mod gui_wiring_tests {
         );
         assert_eq!(again.pinned_cities, vec!["Mumbai"]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn render_states_drive_real_demo_fields() {
+        let demo = || {
+            App::new(
+                ThemeKind::Light,
+                true,
+                -300,
+                OffsetSource::Explicit,
+                None,
+                None,
+            )
+        };
+        let mut app = demo();
+        apply_render_state(&mut app, "city-no-matches");
+        assert_eq!(app.tab, 0);
+        assert!(app.visible_cities().is_empty());
+        assert!(app.city_search_focus);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "alarm-snoozed");
+        assert_eq!(app.tab, 3);
+        assert!(app.ringing.is_none());
+        let meds = app
+            .alarms
+            .iter()
+            .find(|a| a.label.contains("medication"))
+            .unwrap();
+        assert_eq!(meds.snooze_until_unix, Some(DEMO_NOW_UNIX + 10 * 60));
+        assert!(app.status.contains("Snoozed"), "{}", app.status);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "focus-break");
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.focus.phase, FocusPhase::ShortBreak);
+        assert_eq!(app.focus.state, TimerState::Running);
+        assert_eq!(app.focus.remaining_ms(app.time.now_ms()), 177_000);
+
+        // Unknown names are inert.
+        let mut app = demo();
+        let tab = app.tab;
+        apply_render_state(&mut app, "no-such-state");
+        assert_eq!(app.tab, tab);
+        assert!(app.city_query.is_empty());
     }
 
     fn drawn_app(tab: usize) -> App {
