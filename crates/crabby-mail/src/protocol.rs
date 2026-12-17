@@ -38,7 +38,16 @@
 //! mock-server tested below, and wired in `crate::wiring`
 //! (persistent IDLE session, incremental sync with CONDSTORE
 //! flag refresh + expunge reconciliation + UIDVALIDITY
-//! relabeling, pending-APPEND queue, draft upload). SASL
+//! relabeling, pending-APPEND queue, draft upload). MOVE
+//! (RFC 6851: `UID MOVE` with `[COPYUID ...]` destination
+//! labelling) is implemented with a `UID COPY` + `\Deleted` +
+//! `UID EXPUNGE` fallback for servers without it (refused
+//! honestly when neither MOVE nor UIDPLUS is offered, since a
+//! plain EXPUNGE would also remove other clients' deleted
+//! mail), and sync pushes pending local moves/trash to the
+//! server before importing, so a message filed or trashed
+//! locally does not resurrect in its old folder on the next
+//! cycle. SASL
 //! XOAUTH2 is implemented for IMAP and SMTP and driven by the
 //! OAuth2 flow in `crate::oauth` (docs/CRABBY_MAIL_OAUTH.md),
 //! which completes with a configured client id until Crabby
@@ -83,7 +92,11 @@
 //! negotiated. QRESYNC seq-match-data is never sent (the
 //! known-UIDs form is used; omitted when it would exceed the
 //! UID-set cap, in which case the server reports every
-//! expunge since the modseq), no SASL-IR,
+//! expunge since the modseq), local flag changes and
+//! permanent deletions are not yet pushed to the server
+//! (moves/trash are; a message permanently deleted locally
+//! before its move was pushed can re-import from the server
+//! copy), no SASL-IR,
 //! no CRAM-MD5, no LITERAL+ (APPEND always uses a synchronizing
 //! literal), and TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
@@ -827,6 +840,54 @@ pub struct AppendResult {
     pub uid: Option<u64>,
 }
 
+/// Result of a `UID MOVE` (RFC 6851) or `UID COPY` (RFC 3501).
+/// `source_uids`/`dest_uids` come from the UIDPLUS
+/// `[COPYUID <dest-validity> <source-set> <dest-set>]` response
+/// code and are parallel (same length, same order); both are
+/// empty when the server sent no COPYUID (no UIDPLUS), in
+/// which case a tagged OK is the only evidence and the caller
+/// re-labels by Message-ID on the next sync of the destination.
+/// A requested UID missing from a present COPYUID source set
+/// was not moved (it no longer exists in the source folder).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveResult {
+    /// UIDVALIDITY of the destination folder, from COPYUID.
+    pub dest_uid_validity: Option<u64>,
+    pub source_uids: Vec<u64>,
+    pub dest_uids: Vec<u64>,
+    /// Sequence numbers expunged from the source folder, in
+    /// arrival order (each valid only as reported).
+    pub expunged: Vec<u32>,
+    /// True when the server performed a real MOVE; false for
+    /// the COPY + `\Deleted` + UID EXPUNGE fallback.
+    pub used_move: bool,
+    /// False for a plain COPY (source copies stay by design)
+    /// and on the fallback path when the COPY landed but
+    /// marking/expunging the source copy then failed: the
+    /// destination copy exists (relabel to it; retrying the
+    /// whole move would file a duplicate), and the source copy
+    /// remains until another client expunges it.
+    pub source_removed: bool,
+    /// Scrubbed reason when `source_removed` is false.
+    pub source_removal_error: Option<String>,
+}
+
+impl MoveResult {
+    /// Destination UID for a moved source UID, when COPYUID
+    /// reported one.
+    pub fn dest_uid_for(&self, source_uid: u64) -> Option<u64> {
+        self.source_uids
+            .iter()
+            .position(|u| *u == source_uid)
+            .and_then(|i| self.dest_uids.get(i).copied())
+    }
+    /// True when COPYUID was reported at all, so absence of a
+    /// UID from `source_uids` means "not moved", not "unknown".
+    pub fn has_copyuid(&self) -> bool {
+        self.dest_uid_validity.is_some()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteMessage {
     pub seq: u32,
@@ -1173,6 +1234,9 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_uidplus(&self) -> bool {
         self.has_cap("UIDPLUS")
     }
+    pub fn supports_move(&self) -> bool {
+        self.has_cap("MOVE")
+    }
     pub fn supports_condstore(&self) -> bool {
         self.has_cap("CONDSTORE")
     }
@@ -1222,6 +1286,7 @@ impl<T: Transport> ImapClient<T> {
                 "IDLE" => "server does not advertise IMAP IDLE",
                 "CONDSTORE" => "server does not advertise CONDSTORE",
                 "UIDPLUS" => "server does not advertise UIDPLUS",
+                "MOVE" => "server does not advertise MOVE",
                 "QRESYNC" => "server does not advertise QRESYNC",
                 "ENABLE" => "server does not advertise ENABLE",
                 _ => "server does not advertise a required IMAP extension",
@@ -2228,6 +2293,146 @@ impl<T: Transport> ImapClient<T> {
             .collect())
     }
 
+    /// Shared `UID MOVE`/`UID COPY <set> <dest>` runner: parses
+    /// the `[COPYUID ...]` response code from the tagged OK
+    /// and collects untagged EXPUNGE sequence numbers. MOVE
+    /// untagged EXPUNGE/VANISHED records are returned here,
+    /// not also queued for [`ImapClient::take_events`], so a
+    /// move the caller itself requested is never re-applied
+    /// as another client's expunge.
+    fn uid_move_or_copy(
+        &mut self,
+        verb: &str,
+        uid_set: &str,
+        dest_folder: &str,
+    ) -> MailResult<MoveResult> {
+        if self.selected.is_none() {
+            return invalid(format!("UID {verb} requires a selected folder"));
+        }
+        validate_uid_set(uid_set)?;
+        if uid_set.contains('*') {
+            return invalid(format!(
+                "UID {verb} needs concrete UIDs, not an open-ended set"
+            ));
+        }
+        if let Some(selected) = &self.selected {
+            // Only INBOX is case-insensitive (RFC 3501); other
+            // folder names differing in case are distinct.
+            let same = selected == dest_folder
+                || (selected.eq_ignore_ascii_case("INBOX")
+                    && dest_folder.eq_ignore_ascii_case("INBOX"));
+            if same {
+                return invalid(format!(
+                    "UID {verb} destination is the selected folder itself"
+                ));
+            }
+        }
+        let queued_before = self.pending_events.len();
+        let (lines, tagged) = self.command_with_tagged(
+            &format!("UID {verb} {uid_set} {}", imap_quote(dest_folder)?),
+            None,
+        )?;
+        self.pending_events.truncate(queued_before);
+        let mut result = parse_copyuid(&tagged);
+        result.used_move = verb == "MOVE";
+        result.source_removed = verb == "MOVE";
+        result.expunged = lines
+            .iter()
+            .filter_map(|l| parse_untagged_event(&l.text))
+            .filter_map(|e| match e {
+                MailboxEvent::Expunge { seq } => Some(seq),
+                _ => None,
+            })
+            .collect();
+        Ok(result)
+    }
+
+    /// `UID MOVE` (RFC 6851): atomically move `uid_set` from
+    /// the selected folder to `dest_folder`, preserving flags
+    /// and INTERNALDATE. Refused locally when the server is
+    /// known not to advertise MOVE, so the caller can fall
+    /// back knowingly. A `[TRYCREATE]` refusal surfaces as
+    /// [`MailError::Server`] with the code in its text, like
+    /// APPEND, so the caller can CREATE and retry once.
+    pub fn uid_move(&mut self, uid_set: &str, dest_folder: &str) -> MailResult<MoveResult> {
+        self.require_cap("MOVE")?;
+        self.uid_move_or_copy("MOVE", uid_set, dest_folder)
+    }
+
+    /// `UID COPY` (RFC 3501 section 6.4.7): copy `uid_set`
+    /// from the selected folder to `dest_folder`, leaving the
+    /// source copies in place. The COPYUID result shape is
+    /// the same as MOVE's.
+    pub fn uid_copy(&mut self, uid_set: &str, dest_folder: &str) -> MailResult<MoveResult> {
+        self.uid_move_or_copy("COPY", uid_set, dest_folder)
+    }
+
+    /// Move `uid_set` to `dest_folder` by the best mechanism
+    /// the server offers: `UID MOVE` (RFC 6851) when
+    /// advertised (or when capabilities are unknown and the
+    /// attempt is not refused as an unknown command), else
+    /// `UID COPY` + `UID STORE +FLAGS (\Deleted)` +
+    /// `UID EXPUNGE`. The fallback needs UIDPLUS for the
+    /// targeted expunge; without MOVE or UIDPLUS this refuses
+    /// with [`MailError::Unsupported`] rather than issuing a
+    /// plain EXPUNGE that would also permanently remove other
+    /// clients' `\Deleted` mail. A `[TRYCREATE]` refusal from
+    /// either mechanism propagates before anything is copied,
+    /// so the caller can CREATE the destination and retry the
+    /// whole move once. If the fallback COPY lands but the
+    /// source removal then fails, the result reports
+    /// `source_removed: false` instead of erroring, so the
+    /// caller relabels to the destination copy rather than
+    /// retrying into a duplicate.
+    pub fn move_messages(&mut self, uid_set: &str, dest_folder: &str) -> MailResult<MoveResult> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if self.supports_move() || self.capabilities.is_empty() {
+            match self.uid_move(uid_set, dest_folder) {
+                Ok(result) => return Ok(result),
+                // Capabilities were unknown and the server
+                // rejected MOVE as an unknown command: fall
+                // through to the COPY sequence. Any other
+                // refusal (TRYCREATE, quota, read-only) would
+                // hit COPY too, so it propagates as-is.
+                Err(MailError::Server(text)) if text.to_ascii_uppercase().starts_with("BAD") => {
+                    self.capabilities.retain(|c| c != "MOVE");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !self.supports_uidplus() {
+            return Err(MailError::Unsupported(
+                "server offers neither MOVE nor UIDPLUS; refusing a plain EXPUNGE \
+                 that would also remove other clients' deleted mail"
+                    .into(),
+            ));
+        }
+        let mut result = self.uid_copy(uid_set, dest_folder)?;
+        let deleted = Flags {
+            deleted: true,
+            ..Flags::default()
+        };
+        let removal = self
+            .command(
+                &format!("UID STORE {uid_set} +FLAGS {}", flags_to_imap(&deleted)),
+                None,
+            )
+            .and_then(|_| self.uid_expunge(uid_set));
+        match removal {
+            Ok(expunged) => {
+                result.expunged = expunged;
+                result.source_removed = true;
+            }
+            Err(e) => {
+                result.source_removed = false;
+                result.source_removal_error = Some(e.to_string());
+            }
+        }
+        Ok(result)
+    }
+
     /// CONDSTORE flag sync (RFC 7162): `UID FETCH set (UID FLAGS
     /// MODSEQ) (CHANGEDSINCE modseq)` returns only messages
     /// whose flags changed after `modseq` (from a previous
@@ -2625,6 +2830,45 @@ fn parse_appenduid(text: &str) -> AppendResult {
     AppendResult {
         uid_validity: nums.next(),
         uid: nums.next(),
+    }
+}
+
+/// `[COPYUID <dest-validity> <source-set> <dest-set>]` from a
+/// tagged MOVE/COPY OK (RFC 4315/6851). Malformed or
+/// length-mismatched sets yield the default (no COPYUID)
+/// rather than a partial mapping a caller might trust.
+fn parse_copyuid(text: &str) -> MoveResult {
+    let upper = text.to_ascii_uppercase();
+    let Some(i) = upper.find("[COPYUID") else {
+        return MoveResult::default();
+    };
+    let rest = &text[i + 8..];
+    let end = rest.find(']').unwrap_or(rest.len());
+    let mut parts = rest[..end].split_whitespace();
+    let (Some(validity), Some(source), Some(dest)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return MoveResult::default();
+    };
+    let Ok(validity) = validity.parse::<u64>() else {
+        return MoveResult::default();
+    };
+    if validate_uid_set(source).is_err()
+        || validate_uid_set(dest).is_err()
+        || source.contains('*')
+        || dest.contains('*')
+    {
+        return MoveResult::default();
+    }
+    let source_uids = parse_uid_set(source);
+    let dest_uids = parse_uid_set(dest);
+    if source_uids.is_empty() || source_uids.len() != dest_uids.len() {
+        return MoveResult::default();
+    }
+    MoveResult {
+        dest_uid_validity: Some(validity),
+        source_uids,
+        dest_uids,
+        ..MoveResult::default()
     }
 }
 
@@ -4090,6 +4334,18 @@ pub struct SyncReport {
     /// modseqs): flag sync fell back to batched header FETCH
     /// and any stored modseq for the folder was cleared.
     pub nomodseq_folders: usize,
+    /// Pending local moves/trash pushed to the server
+    /// (UID MOVE, or COPY+delete fallback) before importing.
+    pub moves_pushed: usize,
+    /// Pending moves whose server copy was already gone from
+    /// the source folder (moved/expunged by another client);
+    /// the stale label was dropped, the local copy kept.
+    pub moves_already_gone: usize,
+    /// Pending moves that could not be pushed this cycle
+    /// (secret-scrubbed); they stay pending and retry next
+    /// cycle, and the import guard keeps the server copy
+    /// from resurrecting in the source folder meanwhile.
+    pub move_errors: Vec<String>,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -4233,6 +4489,20 @@ fn sync_with_client_auth_view<T: Transport>(
         }
         // Inbox first so a partial failure still lands new mail.
         remote_folders.sort_by_key(|f| if f.kind == FolderKind::Inbox { 0 } else { 1 });
+        // Push pending local moves/trash before importing, so
+        // the server copy leaves its old folder first and the
+        // import below cannot resurrect it there as a
+        // duplicate of the locally filed copy. A failed push
+        // is reported, not fatal: the import guard in
+        // sync_one_folder covers the still-pending copy.
+        let moves = push_pending_moves_with_client(store, account_id, client, &remote_folders);
+        report.moves_pushed = moves.moved;
+        report.moves_already_gone = moves.already_gone;
+        report.move_errors = moves
+            .errors
+            .iter()
+            .map(|e| scrub(e, Some(secret)))
+            .collect();
         for remote in &remote_folders {
             if remote.kind == FolderKind::Outbox {
                 continue;
@@ -4321,6 +4591,272 @@ pub fn parse_imap_label(label: &str, remote: &RemoteFolder) -> Option<(String, u
         return None;
     }
     Some((validity.to_string(), uid.parse::<u64>().ok()?))
+}
+
+/// A local move/trash of server mail that has not reached the
+/// server yet: the message sits in a different local folder
+/// than the remote folder its `imap:` sync label names. This
+/// is derived state (no separate queue to persist): filing,
+/// trashing, archiving and rule moves all become pending
+/// moves automatically, and a pushed move rewrites the label
+/// to the destination so it stops being pending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMove {
+    pub message_id: String,
+    pub source_remote_folder: String,
+    pub source_uid: u64,
+    pub source_uid_validity: Option<u64>,
+    pub dest_remote_folder: String,
+    pub dest_kind: FolderKind,
+}
+
+/// Outcome of [`push_pending_moves_with_client`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MovePushReport {
+    pub moved: usize,
+    pub already_gone: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
+/// Remote name + kind a local folder maps to, given the
+/// server's LIST. System folders map by kind (so Trash finds
+/// `[Gmail]/Trash` or `Deleted Items`), custom folders by
+/// case-insensitive name with the server's exact spelling
+/// winning. `None` for the local-only Outbox: mail filed
+/// there is never pushed. A system/custom folder the server
+/// does not list yet maps to its conventional/local name, so
+/// the push can CREATE it on `[TRYCREATE]`.
+fn dest_remote_for(
+    folder: &crate::Folder,
+    remote_folders: &[RemoteFolder],
+) -> Option<(String, FolderKind)> {
+    match folder.kind {
+        FolderKind::Outbox => None,
+        FolderKind::Inbox => Some((
+            remote_folders
+                .iter()
+                .find(|f| f.kind == FolderKind::Inbox)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "INBOX".to_string()),
+            FolderKind::Inbox,
+        )),
+        kind if kind != FolderKind::Custom => Some((
+            remote_folders
+                .iter()
+                .find(|f| f.kind == kind)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| kind.label().to_string()),
+            kind,
+        )),
+        _ => Some((
+            remote_folders
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&folder.name))
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| folder.name.clone()),
+            FolderKind::Custom,
+        )),
+    }
+}
+
+/// True when `source` and `dest` name the same remote folder.
+/// Exact match, INBOX in any case, or a legacy lowercased
+/// label folder (`imap:sent:...` written before folder-sync
+/// state existed) against the server's spelling. Two custom
+/// folders differing only in case stay distinct when the
+/// source spelling is exact.
+fn same_remote_folder(source: &str, dest: &str, dest_kind: FolderKind) -> bool {
+    if source == dest {
+        return true;
+    }
+    if dest_kind == FolderKind::Inbox && source.eq_ignore_ascii_case("INBOX") {
+        return true;
+    }
+    source == source.to_ascii_lowercase() && source.eq_ignore_ascii_case(dest)
+}
+
+/// Every pending local move for the account, in store order.
+/// Local/demo mail without an `imap:` label, mail already in
+/// the folder its label names, and mail filed into the
+/// Outbox are not pending.
+pub fn pending_moves(
+    store: &MailStore,
+    account_id: &str,
+    remote_folders: &[RemoteFolder],
+) -> Vec<PendingMove> {
+    let mut out = Vec::new();
+    for msg in store.messages.iter().filter(|m| m.account_id == account_id) {
+        let Some(folder) = store.folder(&msg.folder_id) else {
+            continue;
+        };
+        if folder.account_id != account_id {
+            continue;
+        }
+        let Some((dest_remote_folder, dest_kind)) = dest_remote_for(folder, remote_folders) else {
+            continue;
+        };
+        let Some(mut source) = remote_attachment_ref(store, msg) else {
+            continue;
+        };
+        // A legacy label only kept the lowercased folder name;
+        // SELECT needs the server's exact spelling when LIST
+        // knows it.
+        if let Some(exact) = remote_folders
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&source.remote_folder))
+        {
+            source.remote_folder = exact.name.clone();
+        }
+        if same_remote_folder(&source.remote_folder, &dest_remote_folder, dest_kind) {
+            continue;
+        }
+        out.push(PendingMove {
+            message_id: msg.id.clone(),
+            source_remote_folder: source.remote_folder,
+            source_uid: source.uid,
+            source_uid_validity: source.uid_validity,
+            dest_remote_folder,
+            dest_kind,
+        });
+    }
+    out
+}
+
+/// Push every pending local move to the server over an
+/// already-authenticated client, grouped by source ->
+/// destination so each group is one SELECT + one UID MOVE
+/// (or COPY fallback) with a batched UID set. The source
+/// folder's UIDVALIDITY is verified against the sync label
+/// before moving: on a mismatch the UID may name a different
+/// message, so that move stays pending with an error instead
+/// of moving the wrong mail. `[TRYCREATE]` creates the
+/// destination and retries the group once. Successful moves
+/// rewrite the message label to the COPYUID destination
+/// identity (or drop it when the server sent no COPYUID, so
+/// destination sync re-labels by Message-ID); UIDs COPYUID
+/// omits were already gone from the source and just lose
+/// their stale label. Failures leave messages pending for
+/// the next cycle; nothing local is deleted either way.
+pub fn push_pending_moves_with_client<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    remote_folders: &[RemoteFolder],
+) -> MovePushReport {
+    let pending = pending_moves(store, account_id, remote_folders);
+    let mut report = MovePushReport::default();
+    // Group by (source, dest, kind), preserving first-seen order.
+    let mut groups: Vec<((String, String, FolderKind), Vec<PendingMove>)> = Vec::new();
+    for mv in pending {
+        let key = (
+            mv.source_remote_folder.clone(),
+            mv.dest_remote_folder.clone(),
+            mv.dest_kind,
+        );
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, group)) => group.push(mv),
+            None => groups.push((key, vec![mv])),
+        }
+    }
+    for ((source, dest, dest_kind), group) in groups {
+        let info = match client.select(&source) {
+            Ok(info) => info,
+            Err(e) => {
+                report.failed += group.len();
+                report.errors.push(format!("move {source} -> {dest}: {e}"));
+                continue;
+            }
+        };
+        let (ready, mismatched): (Vec<PendingMove>, Vec<PendingMove>) = group
+            .into_iter()
+            .partition(|mv| match (mv.source_uid_validity, info.uid_validity) {
+                (Some(expected), Some(actual)) => expected == actual,
+                _ => true,
+            });
+        if !mismatched.is_empty() {
+            report.failed += mismatched.len();
+            report.errors.push(format!(
+                "move {source} -> {dest}: UIDVALIDITY of {source} changed since \
+                 sync; {} message(s) left pending rather than moving the wrong mail",
+                mismatched.len()
+            ));
+        }
+        if ready.is_empty() {
+            continue;
+        }
+        let uids: Vec<u64> = ready.iter().map(|mv| mv.source_uid).collect();
+        let uid_set = compact_uid_set(&uids).unwrap_or_else(|| {
+            uids.iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        let attempt = client.move_messages(&uid_set, &dest);
+        let attempt = match attempt {
+            Err(e) if e.to_string().to_ascii_uppercase().contains("TRYCREATE") => {
+                match client.create_folder(&dest) {
+                    Ok(()) => client.move_messages(&uid_set, &dest),
+                    Err(create_err) => Err(create_err),
+                }
+            }
+            other => other,
+        };
+        let result = match attempt {
+            Ok(result) => result,
+            Err(e) => {
+                report.failed += ready.len();
+                report.errors.push(format!("move {source} -> {dest}: {e}"));
+                continue;
+            }
+        };
+        if !result.source_removed {
+            report.errors.push(format!(
+                "move {source} -> {dest}: copied, but the source copy could not \
+                 be removed ({})",
+                result
+                    .source_removal_error
+                    .as_deref()
+                    .unwrap_or("unknown error")
+            ));
+        }
+        let source_remote = RemoteFolder {
+            name: source.clone(),
+            delimiter: None,
+            attributes: Vec::new(),
+            kind: if source.eq_ignore_ascii_case("INBOX") {
+                FolderKind::Inbox
+            } else {
+                FolderKind::Custom
+            },
+        };
+        let dest_remote = RemoteFolder {
+            name: dest.clone(),
+            delimiter: None,
+            attributes: Vec::new(),
+            kind: dest_kind,
+        };
+        for mv in &ready {
+            let dest_uid = result.dest_uid_for(mv.source_uid);
+            let gone = result.has_copyuid() && dest_uid.is_none();
+            if let Some(msg) = store.messages.iter_mut().find(|m| m.id == mv.message_id) {
+                msg.labels
+                    .retain(|label| parse_imap_label(label, &source_remote).is_none());
+                if let (Some(uid), Some(validity)) = (dest_uid, result.dest_uid_validity) {
+                    let label = imap_label(&dest_remote, Some(validity), uid);
+                    if !msg.labels.contains(&label) {
+                        msg.labels.push(label);
+                    }
+                }
+            }
+            if gone {
+                report.already_gone += 1;
+            } else {
+                report.moved += 1;
+            }
+        }
+    }
+    report
 }
 
 /// Import the newest `limit` messages of one selected folder,
@@ -4648,6 +5184,24 @@ fn sync_one_folder<T: Transport>(
                     store.messages[pos].labels.push(label);
                 }
                 store.messages[pos].flags = flags;
+                report.already_present += 1;
+                continue;
+            }
+            // Pending local move: the same Message-ID sits in
+            // another local folder carrying this folder's sync
+            // label (filed/trashed locally, push failed or not
+            // yet run). Importing the server copy here would
+            // resurrect it beside the filed copy; skip it and
+            // let the move push settle the server state.
+            let pending_elsewhere = store.messages.iter().any(|m| {
+                m.account_id == account_id
+                    && m.folder_id != local_id
+                    && m.message_id_header.as_deref() == Some(mid.as_str())
+                    && m.labels
+                        .iter()
+                        .any(|label| parse_imap_label(label, remote).is_some())
+            });
+            if pending_elsewhere {
                 report.already_present += 1;
                 continue;
             }
@@ -8334,5 +8888,567 @@ mod tests {
         let sent = transcript.lock().unwrap().join("\n");
         assert!(sent.contains("SMTPUTF8"), "{sent}");
         assert!(sent.contains("NOTIFY=SUCCESS,FAILURE"), "{sent}");
+    }
+    // ---------------- MOVE / pending local moves ----------------
+
+    /// Stateful multi-folder IMAP mock for MOVE tests. Each
+    /// folder holds (uid, message-id-number) pairs so a moved
+    /// copy keeps its original Message-ID under its new UID,
+    /// like a real server. Destination UIDs are 500 + source.
+    #[derive(Clone)]
+    struct MoveState {
+        caps: &'static str,
+        folders: std::collections::HashMap<String, Vec<(u64, u64)>>,
+        expunge_fails: bool,
+    }
+
+    fn move_state(caps: &'static str) -> std::sync::Arc<std::sync::Mutex<MoveState>> {
+        let mut folders = std::collections::HashMap::new();
+        folders.insert("INBOX".to_string(), vec![(41, 41), (42, 42)]);
+        folders.insert("Trash".to_string(), Vec::new());
+        folders.insert("Projects".to_string(), Vec::new());
+        std::sync::Arc::new(std::sync::Mutex::new(MoveState {
+            caps,
+            folders,
+            expunge_fails: false,
+        }))
+    }
+
+    fn move_handler(
+        state: std::sync::Arc<std::sync::Mutex<MoveState>>,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "* OK mock ready\r\n");
+            let mut selected: Option<String> = None;
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                let mut st = state.lock().unwrap();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {}\r\n", st.caps));
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    if st.folders.contains_key("Trash") {
+                        send(w, "* LIST (\\HasNoChildren \\Trash) \"/\" \"Trash\"\r\n");
+                    }
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"Projects\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" CREATE") {
+                    let name = line.split('"').nth(1).unwrap_or_default().to_string();
+                    st.folders.entry(name).or_default();
+                    send(w, &format!("{tag} OK created\r\n"));
+                } else if upper.contains(" SELECT") || upper.contains(" EXAMINE") {
+                    let name = line.split('"').nth(1).unwrap_or_default().to_string();
+                    match st.folders.get(&name) {
+                        Some(msgs) => {
+                            let validity = if name == "Trash" { 888 } else { 777 };
+                            send(w, &format!("* {} EXISTS\r\n", msgs.len()));
+                            send(w, &format!("* OK [UIDVALIDITY {validity}] validity\r\n"));
+                            send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                            selected = Some(name);
+                        }
+                        None => send(w, &format!("{tag} NO no such folder\r\n")),
+                    }
+                } else if upper.contains("UID MOVE") || upper.contains("UID COPY") {
+                    let is_move = upper.contains("UID MOVE");
+                    if is_move && !st.caps.contains("MOVE") {
+                        send(w, &format!("{tag} BAD unknown command\r\n"));
+                        continue;
+                    }
+                    let dest = line.split('"').nth(1).unwrap_or_default().to_string();
+                    if !st.folders.contains_key(&dest) {
+                        send(
+                            w,
+                            &format!("{tag} NO [TRYCREATE] destination does not exist\r\n"),
+                        );
+                        continue;
+                    }
+                    let set = line.split_whitespace().nth(3).unwrap_or_default();
+                    let wanted = parse_uid_set(set);
+                    let source = selected.clone().unwrap_or_default();
+                    let present: Vec<(u64, u64)> = st
+                        .folders
+                        .get(&source)
+                        .map(|msgs| {
+                            msgs.iter()
+                                .copied()
+                                .filter(|(uid, _)| wanted.contains(uid))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let dest_validity = if dest == "Trash" { 888 } else { 777 };
+                    let mut copyuid = String::new();
+                    if st.caps.contains("UIDPLUS") && !present.is_empty() {
+                        let srcs = present
+                            .iter()
+                            .map(|(uid, _)| uid.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let dsts = present
+                            .iter()
+                            .map(|(uid, _)| (500 + uid).to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        copyuid = format!("[COPYUID {dest_validity} {srcs} {dsts}] ");
+                    }
+                    for (uid, mid) in &present {
+                        st.folders.get_mut(&dest).unwrap().push((500 + uid, *mid));
+                    }
+                    if is_move {
+                        if let Some(msgs) = st.folders.get_mut(&source) {
+                            msgs.retain(|(uid, _)| !wanted.contains(uid));
+                        }
+                        for (i, _) in present.iter().enumerate() {
+                            send(w, &format!("* {} EXPUNGE\r\n", i + 1));
+                        }
+                    }
+                    send(w, &format!("{tag} OK {copyuid}done\r\n"));
+                } else if upper.contains("UID STORE") {
+                    send(w, &format!("{tag} OK store done\r\n"));
+                } else if upper.contains("UID EXPUNGE") {
+                    if st.expunge_fails {
+                        send(w, &format!("{tag} NO expunge refused\r\n"));
+                        continue;
+                    }
+                    let set = line.split_whitespace().nth(3).unwrap_or_default();
+                    let wanted = parse_uid_set(set);
+                    if let Some(source) = &selected {
+                        if let Some(msgs) = st.folders.get_mut(source) {
+                            msgs.retain(|(uid, _)| !wanted.contains(uid));
+                        }
+                    }
+                    send(w, "* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK expunge done\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    let list = selected
+                        .as_ref()
+                        .and_then(|s| st.folders.get(s))
+                        .map(|msgs| {
+                            msgs.iter()
+                                .map(|(uid, _)| uid.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    send(w, &format!("* SEARCH {list}\r\n"));
+                    send(w, &format!("{tag} OK search done\r\n"));
+                } else if upper.contains("UID FETCH") {
+                    // UID FETCH <set> (...): serve each present UID.
+                    let set = line.split_whitespace().nth(3).unwrap_or_default();
+                    let wanted = parse_uid_set(set);
+                    let msgs: Vec<(u64, u64)> = selected
+                        .as_ref()
+                        .and_then(|s| st.folders.get(s))
+                        .map(|msgs| {
+                            msgs.iter()
+                                .copied()
+                                .filter(|(uid, _)| wanted.contains(uid))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let headers_only = upper.contains("HEADER.FIELDS");
+                    for (uid, mid) in msgs {
+                        let raw = format!(
+                            "From: Maya Chen <maya@example.com>\r\n\
+                             To: demo@crabby.local\r\n\
+                             Subject: Message {mid}\r\n\
+                             Date: Tue, 15 Dec 2026 10:00:00 +0000\r\n\
+                             Message-ID: <msg-{mid}@example.com>\r\n\
+                             \r\nBody {mid}\r\n"
+                        );
+                        let body = if headers_only {
+                            raw.split("\r\n\r\n").next().unwrap().to_string() + "\r\n"
+                        } else {
+                            raw
+                        };
+                        let item = if headers_only {
+                            "BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID \
+                             IN-REPLY-TO REFERENCES)]"
+                        } else {
+                            "BODY[]"
+                        };
+                        send(
+                            w,
+                            &format!(
+                                "* 1 FETCH (UID {uid} FLAGS () {item} {{{}}}\r\n",
+                                body.len()
+                            ),
+                        );
+                        send(w, &body);
+                        send(w, ")\r\n");
+                    }
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn seeded_message(
+        store: &mut MailStore,
+        acc: &str,
+        folder_id: &str,
+        mid: u64,
+        label: &str,
+    ) -> String {
+        store.add_message(Message {
+            id: format!("local-{mid}"),
+            account_id: acc.to_string(),
+            folder_id: folder_id.to_string(),
+            message_id_header: Some(format!("msg-{mid}@example.com")),
+            in_reply_to: None,
+            references: Vec::new(),
+            from: Address::new(Some("Maya Chen"), "maya@example.com"),
+            to: vec![Address::new(None, "demo@crabby.local")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: format!("Message {mid}"),
+            date_unix: 1_700_000_000,
+            body_text: format!("Body {mid}"),
+            body_html: None,
+            flags: Flags::default(),
+            attachments: Vec::new(),
+            labels: vec![label.to_string()],
+        })
+    }
+
+    /// Store with UID 42 already trashed locally (label still
+    /// names INBOX) plus INBOX folder-sync state.
+    fn trashed_store() -> (MailStore, String, String) {
+        let (mut store, acc) = incremental_store();
+        let trash = store
+            .system_folder(&acc, FolderKind::Trash)
+            .unwrap()
+            .id
+            .clone();
+        let id = seeded_message(&mut store, &acc, &trash, 42, "imap:777:42");
+        store.folder_sync.push(crate::FolderSyncState {
+            account_id: acc.clone(),
+            remote_folder: "INBOX".into(),
+            uid_validity: Some(777),
+            highest_modseq: None,
+            last_uid: 42,
+        });
+        (store, acc, id)
+    }
+
+    #[test]
+    fn pending_moves_derived_from_labels_and_folder_kinds() {
+        let (mut store, acc, id) = trashed_store();
+        let remote = vec![
+            RemoteFolder {
+                name: "INBOX".into(),
+                delimiter: Some("/".into()),
+                attributes: Vec::new(),
+                kind: FolderKind::Inbox,
+            },
+            RemoteFolder {
+                name: "[Gmail]/Trash".into(),
+                delimiter: Some("/".into()),
+                attributes: vec!["\\Trash".into()],
+                kind: FolderKind::Trash,
+            },
+        ];
+        let pending = pending_moves(&store, &acc, &remote);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message_id, id);
+        assert_eq!(pending[0].source_remote_folder, "INBOX");
+        assert_eq!(pending[0].source_uid, 42);
+        assert_eq!(pending[0].source_uid_validity, Some(777));
+        // System kind maps to the server's actual Trash name.
+        assert_eq!(pending[0].dest_remote_folder, "[Gmail]/Trash");
+        assert_eq!(pending[0].dest_kind, FolderKind::Trash);
+
+        // Back in the Inbox it is no longer pending; filed
+        // into the local-only Outbox it never pushes.
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        assert!(store.move_message(&id, &inbox));
+        assert!(pending_moves(&store, &acc, &remote).is_empty());
+        let outbox = store
+            .system_folder(&acc, FolderKind::Outbox)
+            .unwrap()
+            .id
+            .clone();
+        assert!(store.move_message(&id, &outbox));
+        assert!(pending_moves(&store, &acc, &remote).is_empty());
+    }
+
+    #[test]
+    fn uid_move_copyuid_and_refusals() {
+        // Malformed COPYUID never yields a partial mapping.
+        assert!(!parse_copyuid("a001 OK [COPYUID 888 41:42 541] done").has_copyuid());
+        assert!(!parse_copyuid("a001 OK [COPYUID x 41 541] done").has_copyuid());
+        assert!(!parse_copyuid("a001 OK done").has_copyuid());
+        let parsed = parse_copyuid("a001 OK [COPYUID 888 41:42 541:542] done");
+        assert_eq!(parsed.dest_uid_for(42), Some(542));
+        assert_eq!(parsed.dest_uid_for(99), None);
+
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        assert!(client.supports_move());
+        // No selected folder / open-ended set / same-folder dest
+        // are refused before anything is sent.
+        assert!(matches!(
+            client.uid_move("42", "Trash"),
+            Err(MailError::InvalidInput(_))
+        ));
+        client.select("INBOX").unwrap();
+        assert!(matches!(
+            client.uid_move("42:*", "Trash"),
+            Err(MailError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.uid_move("42", "inbox"),
+            Err(MailError::InvalidInput(_))
+        ));
+        let _ = client.take_events();
+        let result = client.uid_move("41:42", "Trash").unwrap();
+        assert!(result.used_move);
+        assert!(result.source_removed);
+        assert_eq!(result.dest_uid_validity, Some(888));
+        assert_eq!(result.dest_uid_for(41), Some(541));
+        assert_eq!(result.expunged.len(), 2);
+        // Own EXPUNGE records are returned, not re-queued.
+        assert!(client.take_events().is_empty());
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("UID MOVE 41:42 \"Trash\""), "{sent}");
+        let st = state.lock().unwrap();
+        assert!(st.folders["INBOX"].is_empty());
+        assert_eq!(st.folders["Trash"], vec![(541, 41), (542, 42)]);
+    }
+
+    #[test]
+    fn sync_pushes_trashed_move_before_import_no_resurrection() {
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc, id) = trashed_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.moves_pushed, 1);
+        assert!(report.move_errors.is_empty(), "{:?}", report.move_errors);
+        // Only UID 41 imports into Inbox; the trashed copy is
+        // recognised in Trash by its COPYUID label, not
+        // duplicated in either folder.
+        assert_eq!(report.imported, 1, "{report:?}");
+        assert_eq!(store.messages.len(), 2);
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let inbox_subjects: Vec<&str> = store
+            .folder_messages(&inbox)
+            .iter()
+            .map(|m| m.subject.as_str())
+            .collect();
+        assert_eq!(inbox_subjects, vec!["Message 41"]);
+        let trashed = store.message(&id).unwrap();
+        assert_eq!(trashed.labels, vec!["imap:trash:888:542".to_string()]);
+        // No longer pending after the push.
+        assert!(pending_moves(&store, &acc, &[]).is_empty());
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let move_at = sent.iter().position(|l| l.contains("UID MOVE")).unwrap();
+        let search_at = sent.iter().position(|l| l.contains("UID SEARCH")).unwrap();
+        assert!(move_at < search_at, "push precedes import: {sent:?}");
+        let st = state.lock().unwrap();
+        assert_eq!(st.folders["INBOX"], vec![(41, 41)]);
+        assert_eq!(st.folders["Trash"], vec![(542, 42)]);
+    }
+
+    #[test]
+    fn sync_move_fallback_copy_delete_expunge_without_move_cap() {
+        let state = move_state("IMAP4rev1 UIDPLUS");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc, id) = trashed_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.moves_pushed, 1);
+        assert!(report.move_errors.is_empty(), "{:?}", report.move_errors);
+        assert_eq!(store.messages.len(), 2);
+        assert_eq!(
+            store.message(&id).unwrap().labels,
+            vec!["imap:trash:888:542".to_string()]
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("UID MOVE"), "{sent}");
+        assert!(sent.contains("UID COPY 42 \"Trash\""), "{sent}");
+        assert!(sent.contains("UID STORE 42 +FLAGS (\\Deleted)"), "{sent}");
+        assert!(sent.contains("UID EXPUNGE 42"), "{sent}");
+        let st = state.lock().unwrap();
+        assert_eq!(st.folders["INBOX"], vec![(41, 41)]);
+        assert_eq!(st.folders["Trash"], vec![(542, 42)]);
+    }
+
+    #[test]
+    fn sync_without_move_or_uidplus_refuses_and_guard_blocks_resurrection() {
+        let state = move_state("IMAP4rev1");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc, id) = trashed_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.moves_pushed, 0);
+        assert_eq!(report.move_errors.len(), 1, "{:?}", report.move_errors);
+        assert!(
+            report.move_errors[0].contains("neither MOVE nor UIDPLUS"),
+            "{:?}",
+            report.move_errors
+        );
+        // UID 41 imports; UID 42's server copy is not
+        // resurrected in Inbox beside the trashed local copy.
+        assert_eq!(report.imported, 1, "{report:?}");
+        assert_eq!(store.messages.len(), 2);
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(store.folder_messages(&inbox).len(), 1);
+        // Still pending (label untouched) for a later cycle.
+        assert_eq!(store.message(&id).unwrap().labels, vec!["imap:777:42"]);
+        assert_eq!(pending_moves(&store, &acc, &[]).len(), 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("UID COPY"), "{sent}");
+        assert!(!sent.contains("EXPUNGE"), "{sent}");
+    }
+
+    #[test]
+    fn move_push_trycreate_creates_destination_and_retries() {
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        state.lock().unwrap().folders.remove("Trash");
+        let (port, transcript, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc, id) = trashed_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        let remote = client.list_folders().unwrap();
+        let report = push_pending_moves_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(
+            store.message(&id).unwrap().labels,
+            vec!["imap:trash:888:542".to_string()]
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("UID MOVE").count(), 2, "{sent}");
+        assert!(sent.contains("CREATE \"Trash\""), "{sent}");
+    }
+
+    #[test]
+    fn move_push_already_gone_and_validity_mismatch() {
+        // UID 42 already expunged by another client: COPYUID
+        // omits it, the stale label drops, local copy stays.
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        state
+            .lock()
+            .unwrap()
+            .folders
+            .insert("INBOX".into(), vec![(41, 41)]);
+        let (port, _t, server) = mock_server(move_handler(state));
+        let (mut store, acc) = incremental_store();
+        let trash = store
+            .system_folder(&acc, FolderKind::Trash)
+            .unwrap()
+            .id
+            .clone();
+        let gone = seeded_message(&mut store, &acc, &trash, 42, "imap:777:42");
+        let kept = seeded_message(&mut store, &acc, &trash, 41, "imap:777:41");
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        let remote = client.list_folders().unwrap();
+        let report = push_pending_moves_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(report.already_gone, 1, "{report:?}");
+        assert!(store.message(&gone).unwrap().labels.is_empty());
+        assert_eq!(
+            store.message(&kept).unwrap().labels,
+            vec!["imap:trash:888:541".to_string()]
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        // UIDVALIDITY changed since sync: never move what may
+        // be a different message; stays pending with an error.
+        let state = move_state("IMAP4rev1 UIDPLUS MOVE");
+        let (port, transcript, server) = mock_server(move_handler(state));
+        let (mut store, acc, id) = trashed_store();
+        store.messages[0].labels = vec!["imap:999:42".to_string()];
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.login("demo@crabby.local", &secret).unwrap();
+        let remote = client.list_folders().unwrap();
+        let report = push_pending_moves_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.moved, 0);
+        assert_eq!(report.failed, 1);
+        assert!(report.errors[0].contains("UIDVALIDITY"), "{report:?}");
+        assert_eq!(store.message(&id).unwrap().labels, vec!["imap:999:42"]);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("UID MOVE"), "{sent}");
+    }
+
+    #[test]
+    fn move_fallback_copy_landed_expunge_failed_relabels_and_warns() {
+        let state = move_state("IMAP4rev1 UIDPLUS");
+        state.lock().unwrap().expunge_fails = true;
+        let (port, _t, server) = mock_server(move_handler(state.clone()));
+        let (mut store, acc, id) = trashed_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        let remote = client.list_folders().unwrap();
+        let report = push_pending_moves_with_client(&mut store, &acc, &mut client, &remote);
+        // Copy landed: counted moved + relabelled (no retry
+        // into a duplicate), source-removal failure reported.
+        assert_eq!(report.moved, 1, "{report:?}");
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(
+            report.errors[0].contains("source copy could not be removed"),
+            "{report:?}"
+        );
+        assert_eq!(
+            store.message(&id).unwrap().labels,
+            vec!["imap:trash:888:542".to_string()]
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let st = state.lock().unwrap();
+        assert_eq!(st.folders["Trash"], vec![(542, 42)]);
     }
 }
