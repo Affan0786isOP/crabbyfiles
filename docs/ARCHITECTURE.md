@@ -90,7 +90,7 @@ failure learning) — each under `crates/<name>`.
 | Crate | Role |
 |---|---|
 | `crates/crabby-agent-types` | Shared vocabulary: permission levels, action info, plans/confirmation, audit entries, error taxonomy, quotas (zero dependencies) |
-| `crates/crabby-agent` | Semantic action bus: unified registry (311 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
+| `crates/crabby-agent` | Semantic action bus: unified registry (318 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
 | `crates/crabby-agent-host` | GUI approval window + MCP stdio hosting against live suite app state |
 
 Excluded from the workspace (quarantined, own lockfiles):
@@ -149,7 +149,7 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 Workspace: **50 crates, ~528k lines of Rust, 2,878 tests
 green** (measured on `main` 2026-12-16; latest published release
 is still v0.1.3, v0.2.0 in packaging prep), 772 screenshots in
-`screenshots/`, agent registry at 311 actions. The vision these
+`screenshots/`, agent registry at 318 actions. The vision these
 counts serve is itemized as 296 components / 53,280 planning
 sub-tasks — a scope denominator, not a completion claim.
 Windows runs on real hardware; macOS runs in CI on Apple

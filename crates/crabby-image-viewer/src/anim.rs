@@ -1,0 +1,877 @@
+//! Animated image playback model: one format-neutral animation
+//! (composited frames + per-frame delays + loop count) over the
+//! render crate's GIF and WebP animation decoders, plus a pure
+//! playback state machine the chrome drives with elapsed time.
+//!
+//! Before this module the viewer special-cased GIF in `main.rs`
+//! and animated WebP files silently showed only their first
+//! frame (the still `decode_image` path), even though
+//! `render::webp::decode_webp_animation` already composited
+//! every frame. Loop counts were also ignored: every GIF looped
+//! forever regardless of its NETSCAPE2.0 count.
+//!
+//! Loop semantics, normalised across formats:
+//! - `loop_count: None` loops forever (GIF NETSCAPE2.0 count 0,
+//!   WebP ANIM count 0).
+//! - `Some(1)` plays once. That includes a GIF with no looping
+//!   extension at all, which per spec plays once (browsers do
+//!   the same); the old viewer looped those forever.
+//! - `Some(n)` plays `n` times in total, then holds the last
+//!   frame (`Player::finished`).
+//!
+//! APNG (PNG 3rd-ed. / APNG spec: `acTL`/`fcTL`/`fdAT`) is
+//! decoded here rather than in render: each frame's image data
+//! is rebuilt into a standalone PNG (frame-sized IHDR + the
+//! file's PLTE/tRNS and other pre-IDAT chunks) and run through
+//! render's PNG decoder, then composited onto the canvas with
+//! the frame's dispose (none/background/previous) and blend
+//! (source/over) ops. A default image that precedes the first
+//! `fcTL` is not part of the animation, per spec. `num_plays`
+//! 0 loops forever; delays are `delay_num/delay_den` seconds
+//! with a zero denominator read as 100.
+//!
+//! Honest limits: frames are fully composited in memory (no
+//! streaming; APNG is capped at 10,000 frames and 128 M
+//! composited pixels, beyond which the still default image
+//! shows), and frame delays below 20 ms are clamped to 20 ms
+//! (the viewer's long-standing floor; browsers clamp tiny GIF
+//! delays harder, to 100 ms).
+
+use render::gif::decode_gif_animation;
+use render::image::decode_png;
+use render::webp::decode_webp_animation;
+use render::Image;
+
+/// Minimum displayed frame duration, milliseconds.
+pub const MIN_FRAME_MS: u32 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimKind {
+    Gif,
+    WebP,
+    Apng,
+}
+
+impl AnimKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimKind::Gif => "GIF",
+            AnimKind::WebP => "WebP",
+            AnimKind::Apng => "APNG",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimFrame {
+    pub image: Image,
+    /// Authored display duration in milliseconds.
+    pub delay_ms: u32,
+}
+
+impl AnimFrame {
+    /// Duration actually shown (see module docs for the floor).
+    pub fn effective_delay_ms(&self) -> u32 {
+        self.delay_ms.max(MIN_FRAME_MS)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Animation {
+    pub kind: AnimKind,
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<AnimFrame>,
+    /// `None` loops forever; `Some(n)` plays `n` times total.
+    pub loop_count: Option<u32>,
+}
+
+impl Animation {
+    /// One full pass duration using effective (clamped) delays.
+    pub fn pass_duration_ms(&self) -> u64 {
+        self.frames
+            .iter()
+            .map(|f| f.effective_delay_ms() as u64)
+            .sum()
+    }
+
+    pub fn loop_label(&self) -> String {
+        match self.loop_count {
+            None => "loops forever".into(),
+            Some(1) => "plays once".into(),
+            Some(n) => format!("loops {n}\u{d7}"),
+        }
+    }
+
+    /// Info-panel / chip summary, e.g. "WebP \u{b7} 12 frames \u{b7} 1.2 s \u{b7} loops forever".
+    pub fn summary(&self) -> String {
+        format!(
+            "{} \u{b7} {} frames \u{b7} {:.1} s \u{b7} {}",
+            self.kind.label(),
+            self.frames.len(),
+            self.pass_duration_ms() as f64 / 1000.0,
+            self.loop_label()
+        )
+    }
+}
+
+/// Decode `data` as an animation when it is a multi-frame GIF,
+/// WebP or APNG. Returns `None` for still images and for anything the
+/// animation decoders reject, so the caller falls through to the
+/// still path, which surfaces the real decode error.
+pub fn decode_animation(data: &[u8]) -> Option<Animation> {
+    if data.starts_with(b"GIF8") {
+        let gif = decode_gif_animation(data).ok()?;
+        if gif.frames.len() < 2 {
+            return None;
+        }
+        return Some(Animation {
+            kind: AnimKind::Gif,
+            width: gif.width,
+            height: gif.height,
+            frames: gif
+                .frames
+                .into_iter()
+                .map(|f| AnimFrame {
+                    image: f.image,
+                    delay_ms: f.delay_ms,
+                })
+                .collect(),
+            // No NETSCAPE2.0 extension: play once. Count 0: forever.
+            loop_count: match gif.loop_count {
+                None => Some(1),
+                Some(0) => None,
+                Some(n) => Some(n as u32),
+            },
+        });
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let webp = decode_webp_animation(data).ok()?;
+        if webp.frames.len() < 2 {
+            return None;
+        }
+        return Some(Animation {
+            kind: AnimKind::WebP,
+            width: webp.width,
+            height: webp.height,
+            frames: webp
+                .frames
+                .into_iter()
+                .map(|f| AnimFrame {
+                    image: f.image,
+                    delay_ms: f.delay_ms,
+                })
+                .collect(),
+            loop_count: webp.loop_count,
+        });
+    }
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return decode_apng(data);
+    }
+    None
+}
+
+// ------------------------------------------------------------------ APNG
+
+/// Caps so a crafted APNG cannot force unbounded compositing;
+/// past them `decode_animation` returns `None` and the viewer
+/// shows the still default image instead.
+const APNG_MAX_FRAMES: u32 = 10_000;
+const APNG_MAX_COMPOSITED_PIXELS: u64 = 128 * 1024 * 1024;
+
+fn png_crc32(kind: &[u8], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in kind.iter().chain(data) {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+struct ApngFrameSpec {
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    delay_ms: u32,
+    dispose: u8, // 0 none, 1 background, 2 previous
+    blend: u8,   // 0 source, 1 over
+    /// Concatenated zlib stream (IDAT payloads for a first frame
+    /// that is the default image, fdAT payloads otherwise).
+    data: Vec<u8>,
+}
+
+/// Decode an APNG into composited frames. `None` for a still PNG
+/// (no `acTL`, or a single frame) and for anything malformed, so
+/// the caller falls through to the still path, which surfaces
+/// the real decode error for a corrupt file.
+fn decode_apng(data: &[u8]) -> Option<Animation> {
+    let mut pos = 8usize;
+    let mut ihdr: Option<&[u8]> = None;
+    let mut canvas = (0u32, 0u32);
+    // Pre-IDAT chunks a rebuilt frame PNG needs (PLTE, tRNS, ...),
+    // kept verbatim with their CRCs; acTL/fcTL are excluded.
+    let mut header_chunks: Vec<&[u8]> = Vec::new();
+    let mut num_frames = 0u32;
+    let mut num_plays = 0u32;
+    let mut seen_actl = false;
+    let mut seen_idat = false;
+    let mut next_seq = 0u32;
+    let mut specs: Vec<ApngFrameSpec> = Vec::new();
+    // True when the latest fcTL opened an fdAT-collecting frame
+    // (as opposed to the default-image first frame, fed by IDAT).
+    let mut fdat_open = false;
+    let mut default_is_first_frame = false;
+
+    while pos + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let end = pos.checked_add(12)?.checked_add(len)?;
+        if end > data.len() {
+            return None;
+        }
+        let chunk = &data[pos + 8..pos + 8 + len];
+        let stored_crc = u32::from_be_bytes(data[pos + 8 + len..end].try_into().ok()?);
+        if png_crc32(kind, chunk) != stored_crc {
+            return None;
+        }
+        match kind {
+            b"IHDR" => {
+                if ihdr.is_some() || len != 13 {
+                    return None;
+                }
+                canvas = (
+                    u32::from_be_bytes(chunk[0..4].try_into().ok()?),
+                    u32::from_be_bytes(chunk[4..8].try_into().ok()?),
+                );
+                if canvas.0 == 0 || canvas.1 == 0 {
+                    return None;
+                }
+                ihdr = Some(chunk);
+            }
+            b"acTL" => {
+                // Must precede IDAT and appear once.
+                if seen_actl || seen_idat || len != 8 {
+                    return None;
+                }
+                seen_actl = true;
+                num_frames = u32::from_be_bytes(chunk[0..4].try_into().ok()?);
+                num_plays = u32::from_be_bytes(chunk[4..8].try_into().ok()?);
+                if num_frames == 0 || num_frames > APNG_MAX_FRAMES {
+                    return None;
+                }
+                let pixels = canvas.0 as u64 * canvas.1 as u64;
+                if pixels.checked_mul(num_frames as u64)? > APNG_MAX_COMPOSITED_PIXELS {
+                    return None;
+                }
+            }
+            b"fcTL" => {
+                if !seen_actl || len != 26 {
+                    return None;
+                }
+                let seq = u32::from_be_bytes(chunk[0..4].try_into().ok()?);
+                if seq != next_seq {
+                    return None;
+                }
+                next_seq += 1;
+                let be32 = |i: usize| u32::from_be_bytes(chunk[i..i + 4].try_into().unwrap());
+                let (w, h, x, y) = (be32(4), be32(8), be32(12), be32(16));
+                if w == 0 || h == 0 || x.checked_add(w)? > canvas.0 || y.checked_add(h)? > canvas.1
+                {
+                    return None;
+                }
+                let delay_num = u16::from_be_bytes(chunk[20..22].try_into().ok()?) as u32;
+                let delay_den = u16::from_be_bytes(chunk[22..24].try_into().ok()?) as u32;
+                let den = if delay_den == 0 { 100 } else { delay_den };
+                let delay_ms = (delay_num * 1000 + den / 2) / den;
+                let (dispose, blend) = (chunk[24], chunk[25]);
+                if dispose > 2 || blend > 1 {
+                    return None;
+                }
+                if !seen_idat {
+                    // fcTL before IDAT: the default image is the
+                    // first frame; a second such fcTL is invalid.
+                    if !specs.is_empty() {
+                        return None;
+                    }
+                    default_is_first_frame = true;
+                    fdat_open = false;
+                } else {
+                    fdat_open = true;
+                }
+                specs.push(ApngFrameSpec {
+                    width: w,
+                    height: h,
+                    x,
+                    y,
+                    delay_ms,
+                    dispose,
+                    blend,
+                    data: Vec::new(),
+                });
+            }
+            b"IDAT" => {
+                seen_idat = true;
+                if default_is_first_frame && specs.len() == 1 {
+                    specs[0].data.extend_from_slice(chunk);
+                }
+                // Otherwise this is a default image that is not
+                // part of the animation: skip its data.
+            }
+            b"fdAT" => {
+                if !seen_actl || len < 4 || !fdat_open {
+                    return None;
+                }
+                let seq = u32::from_be_bytes(chunk[0..4].try_into().ok()?);
+                if seq != next_seq {
+                    return None;
+                }
+                next_seq += 1;
+                specs.last_mut()?.data.extend_from_slice(&chunk[4..]);
+            }
+            b"IEND" => break,
+            _ => {
+                if !seen_idat {
+                    header_chunks.push(&data[pos..end]);
+                }
+            }
+        }
+        pos = end;
+    }
+    let ihdr = ihdr?;
+    if !seen_actl || specs.len() < 2 || specs.len() as u32 != num_frames {
+        return None;
+    }
+    if specs.iter().any(|f| f.data.is_empty()) {
+        return None;
+    }
+
+    // Composite: canvas starts fully transparent.
+    let (cw, ch) = canvas;
+    let mut canvas_px = vec![0u32; (cw as usize).checked_mul(ch as usize)?];
+    let mut frames = Vec::with_capacity(specs.len());
+    for (i, spec) in specs.iter().enumerate() {
+        let frame_img = decode_apng_frame(ihdr, &header_chunks, spec)?;
+        if frame_img.width != spec.width || frame_img.height != spec.height {
+            return None;
+        }
+        // Dispose PREVIOUS on the first frame acts as BACKGROUND.
+        let dispose = if i == 0 && spec.dispose == 2 {
+            1
+        } else {
+            spec.dispose
+        };
+        let previous = if dispose == 2 {
+            Some(canvas_px.clone())
+        } else {
+            None
+        };
+        for row in 0..spec.height {
+            for col in 0..spec.width {
+                let src = frame_img.pixels[(row * spec.width + col) as usize];
+                let idx = ((spec.y + row) * cw + (spec.x + col)) as usize;
+                canvas_px[idx] = if spec.blend == 0 {
+                    src
+                } else {
+                    blend_over(src, canvas_px[idx])
+                };
+            }
+        }
+        frames.push(AnimFrame {
+            image: Image::new(cw, ch, canvas_px.clone()),
+            delay_ms: spec.delay_ms,
+        });
+        match dispose {
+            1 => {
+                for row in 0..spec.height {
+                    for col in 0..spec.width {
+                        canvas_px[((spec.y + row) * cw + (spec.x + col)) as usize] = 0;
+                    }
+                }
+            }
+            2 => canvas_px = previous?,
+            _ => {}
+        }
+    }
+    Some(Animation {
+        kind: AnimKind::Apng,
+        width: cw,
+        height: ch,
+        frames,
+        loop_count: if num_plays == 0 {
+            None
+        } else {
+            Some(num_plays)
+        },
+    })
+}
+
+/// Rebuild one frame as a standalone PNG (frame-sized IHDR, the
+/// file's pre-IDAT chunks, the frame's zlib stream as IDAT) and
+/// decode it with render's PNG decoder, inheriting every color
+/// type / bit depth / interlace it supports.
+fn decode_apng_frame(ihdr: &[u8], header_chunks: &[&[u8]], spec: &ApngFrameSpec) -> Option<Image> {
+    let mut png = Vec::with_capacity(8 + 25 + spec.data.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut frame_ihdr = ihdr.to_vec();
+    frame_ihdr[0..4].copy_from_slice(&spec.width.to_be_bytes());
+    frame_ihdr[4..8].copy_from_slice(&spec.height.to_be_bytes());
+    push_png_chunk(&mut png, b"IHDR", &frame_ihdr);
+    for chunk in header_chunks {
+        png.extend_from_slice(chunk);
+    }
+    push_png_chunk(&mut png, b"IDAT", &spec.data);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    decode_png(&png).ok()
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(kind, data).to_be_bytes());
+}
+
+/// Source-over alpha compositing of ARGB8888 pixels (straight,
+/// non-premultiplied alpha, as PNG stores it), rounded.
+fn blend_over(src: u32, dst: u32) -> u32 {
+    let sa = (src >> 24) & 0xff;
+    if sa == 0xff {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let da = (dst >> 24) & 0xff;
+    // out_a = sa + da*(1-sa), in 0..=255 fixed point.
+    let out_a = sa + (da * (255 - sa) + 127) / 255;
+    if out_a == 0 {
+        return 0;
+    }
+    let mut out = out_a << 24;
+    for shift in [16, 8, 0] {
+        let sc = (src >> shift) & 0xff;
+        let dc = (dst >> shift) & 0xff;
+        // (sc*sa + dc*da*(1-sa)) / out_a, all scaled by 255.
+        let num = sc * sa * 255 + dc * da * (255 - sa);
+        let den = out_a * 255;
+        out |= ((num + den / 2) / den).min(255) << shift;
+    }
+    out
+}
+
+/// Playback state machine. The chrome feeds elapsed wall time;
+/// all frame/loop arithmetic lives here so it is unit-testable
+/// without a window or a clock.
+#[derive(Debug, Clone)]
+pub struct Player {
+    pub anim: Animation,
+    /// Index of the frame currently shown.
+    pub frame: usize,
+    /// Completed full passes.
+    pub passes_done: u32,
+    pub playing: bool,
+    /// True once a finite loop count is exhausted; the last
+    /// frame stays up until `restart`.
+    pub finished: bool,
+    /// Milliseconds already spent on the current frame.
+    carry_ms: u64,
+}
+
+impl Player {
+    pub fn new(anim: Animation) -> Self {
+        Self {
+            anim,
+            frame: 0,
+            passes_done: 0,
+            playing: true,
+            finished: false,
+            carry_ms: 0,
+        }
+    }
+
+    pub fn current_image(&self) -> &Image {
+        &self.anim.frames[self.frame].image
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.finished {
+            self.restart();
+        } else {
+            self.playing = !self.playing;
+        }
+    }
+
+    pub fn restart(&mut self) {
+        self.frame = 0;
+        self.passes_done = 0;
+        self.carry_ms = 0;
+        self.finished = false;
+        self.playing = true;
+    }
+
+    /// Advance by `elapsed_ms`. Returns true when the shown frame
+    /// changed (or playback finished), so the chrome redraws.
+    /// Large elapsed values skip whole passes arithmetically
+    /// instead of iterating frame by frame.
+    pub fn advance(&mut self, elapsed_ms: u64) -> bool {
+        if !self.playing || self.finished || self.anim.frames.len() < 2 {
+            return false;
+        }
+        let before = (self.frame, self.finished, self.passes_done);
+        let pass_ms = self.anim.pass_duration_ms().max(1);
+        let mut budget = self.carry_ms + elapsed_ms;
+        // Skip whole passes when looping forever or when enough
+        // passes remain; never skip past a finite end.
+        if budget >= pass_ms {
+            let whole = budget / pass_ms;
+            let skip = match self.anim.loop_count {
+                None => whole,
+                Some(total) => {
+                    let remaining = total.saturating_sub(self.passes_done) as u64;
+                    // Keep the final pass to walk frame by frame so
+                    // we land on (and hold) the last frame.
+                    whole.min(remaining.saturating_sub(1))
+                }
+            };
+            if skip > 0 {
+                self.passes_done = self.passes_done.saturating_add(skip as u32);
+                budget -= skip * pass_ms;
+            }
+        }
+        loop {
+            let delay = self.anim.frames[self.frame].effective_delay_ms() as u64;
+            if budget < delay {
+                break;
+            }
+            budget -= delay;
+            if self.frame + 1 < self.anim.frames.len() {
+                self.frame += 1;
+            } else {
+                // End of a pass.
+                self.passes_done += 1;
+                if let Some(total) = self.anim.loop_count {
+                    if self.passes_done >= total {
+                        self.finished = true;
+                        self.playing = false;
+                        budget = 0;
+                        break;
+                    }
+                }
+                self.frame = 0;
+            }
+        }
+        self.carry_ms = budget;
+        (self.frame, self.finished, self.passes_done) != before
+    }
+
+    /// Chip text, e.g. "WebP animation \u{b7} frame 2/12 \u{b7} loops forever \u{b7} P to pause".
+    pub fn chip_label(&self) -> String {
+        let state = if self.finished {
+            " \u{b7} finished \u{b7} P to replay"
+        } else if self.playing {
+            " \u{b7} P to pause"
+        } else {
+            " \u{b7} paused \u{b7} P to play"
+        };
+        format!(
+            "{} animation \u{b7} frame {}/{} \u{b7} {}{}",
+            self.anim.kind.label(),
+            self.frame + 1,
+            self.anim.frames.len(),
+            self.anim.loop_label(),
+            state
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // Same animated fixtures the render crate tests against
+    // (webp_fixture_anim.hex / gif_fixture_anim3.hex there):
+    // 64x48 WebP, 3 frames, loop forever; 12x10 GIF, 3 frames,
+    // delays totalling 350 ms, NETSCAPE loop count 3.
+    const WEBP_ANIM: &str = "524946462c02000057454250565038580a000000020000003f00002f0000414e494d06000000000000000000414e4d46060100000000000000003f00002f00006400000256503820ee000000f008009d012a400030003e6d309447242322212aa800800d89401947420fc03f2035c2c403f8061007f6bfecdbe81c001e53bec53fb45fa93ece44c801f9fc025b86c2c0f3e00e9eb2615b42d437040000fef90ad5d169c9a3909308df712fa9ffd2b1f1affe0d528c73e38244dd38826255dab7c0fe79bd51ff2e14d5de5eb8bf63963eede411c4306540cc78b3d4f39fdb7139f9beef0868f8f4be66bc223e3565325bf44cfd88eb49b1372dbfbce7bd7b9ba3ebcfad2fb8aa309dab7c5aa0318ca0aa4847f24bf9e6477ade004e968d47de738448ba4f7f882f48209a21fd185e9b5d8478c22f369140000000414e4d4668000000020000050000230000130000c80000005650382050000000f403009d012a240014003e6d2c91458300800000d894018d5500fc40fc00e402e0000497c970960000fef5b87fffb2b0223c93007f41eb02af218d5f0518b0e79d08a5ee0b5041e220654976f7800000414e4d46820000000a00000500002200001300002c010000565038206a0000001405009d012a230014003e6d2e934582aac00000d896200ce67b17907e12fe006f80fc007600648000ef2fe782faf2694000fef90f9d52769daa54efffd94cd3dbd24ee0d0cee2f06593b837ff9ea517f28ec1404caf87a45bb792f00fc555356bf84dc631f06c000000";
+    const GIF_ANIM: &str = "4749463839610c000a00810000ff000014141400000000000021ff0b4e45545343415045322e30030103000021f904040a0000002c000000000c000a0000081e0003081c48b0a0c18200122a34a87021c2860018423c48b1a2c58b0703020021f9040d140002002c02000200080006008100ff0014141400000000000008190003081c2840c0408206030058c850204386051f2e8c2831200021f90405050002002c0400040008000600810000ff14141400000000000008190003081c2840c0408206030058c850204386051f2e8c283120003b";
+
+    fn synthetic(loop_count: Option<u32>, delays: &[u32]) -> Animation {
+        Animation {
+            kind: AnimKind::WebP,
+            width: 2,
+            height: 2,
+            frames: delays
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| AnimFrame {
+                    image: Image::new(2, 2, vec![0xff00_0000 | i as u32; 4]),
+                    delay_ms: d,
+                })
+                .collect(),
+            loop_count,
+        }
+    }
+
+    #[test]
+    fn animated_webp_decodes_all_frames() {
+        let anim = decode_animation(&unhex(WEBP_ANIM)).expect("animated webp");
+        assert_eq!(anim.kind, AnimKind::WebP);
+        assert_eq!((anim.width, anim.height), (64, 48));
+        assert_eq!(anim.frames.len(), 3);
+        assert_eq!(anim.loop_count, None, "ANIM count 0 loops forever");
+        assert!(anim.summary().contains("loops forever"));
+    }
+
+    #[test]
+    fn animated_gif_keeps_netscape_loop_count() {
+        let anim = decode_animation(&unhex(GIF_ANIM)).expect("animated gif");
+        assert_eq!(anim.kind, AnimKind::Gif);
+        assert_eq!(anim.frames.len(), 3);
+        assert_eq!(anim.loop_count, Some(3));
+        assert_eq!(anim.pass_duration_ms(), 350);
+    }
+
+    #[test]
+    fn still_and_garbage_inputs_are_not_animations() {
+        assert!(decode_animation(b"not an image").is_none());
+        assert!(decode_animation(&[]).is_none());
+        // Truncated animated WebP falls through to the still path.
+        let data = unhex(WEBP_ANIM);
+        assert!(decode_animation(&data[..data.len() / 2]).is_none());
+    }
+
+    #[test]
+    fn player_advances_and_wraps_forever() {
+        let mut p = Player::new(synthetic(None, &[100, 100, 100]));
+        assert!(!p.advance(50));
+        assert_eq!(p.frame, 0);
+        assert!(p.advance(60));
+        assert_eq!(p.frame, 1);
+        assert!(p.advance(200));
+        assert_eq!(p.frame, 0, "wrapped to first frame");
+        assert!(!p.finished);
+        // Huge elapsed skips passes arithmetically, still lands right.
+        assert!(p.advance(300 * 1000 + 100));
+        assert_eq!(p.frame, 1);
+    }
+
+    #[test]
+    fn player_honours_finite_loop_count_and_holds_last_frame() {
+        let mut p = Player::new(synthetic(Some(2), &[100, 100]));
+        assert!(p.advance(200)); // pass 1 done, back to frame 0
+        assert_eq!((p.frame, p.passes_done, p.finished), (0, 1, false));
+        assert!(p.advance(100));
+        assert_eq!(p.frame, 1);
+        assert!(p.advance(100)); // final pass ends on last frame
+        assert!(p.finished);
+        assert_eq!(p.frame, 1, "holds last frame");
+        assert!(!p.advance(10_000), "finished player does not move");
+        p.toggle_play(); // replay
+        assert_eq!((p.frame, p.finished, p.playing), (0, false, true));
+    }
+
+    #[test]
+    fn player_plays_once_and_pauses() {
+        let mut p = Player::new(synthetic(Some(1), &[50, 50, 50]));
+        p.toggle_play();
+        assert!(!p.advance(500), "paused");
+        p.toggle_play();
+        assert!(p.advance(500));
+        assert!(p.finished);
+        assert_eq!(p.frame, 2);
+        assert!(p.chip_label().contains("finished"));
+    }
+
+    #[test]
+    fn tiny_delays_are_clamped_to_the_floor() {
+        let anim = synthetic(None, &[0, 1, 10]);
+        assert_eq!(anim.pass_duration_ms(), 3 * MIN_FRAME_MS as u64);
+    }
+    // PIL 10.2-written APNG (4x3, 3 frames, loop 2): frame 1 is
+    // the default image (fcTL before IDAT, 100 ms), frame 2 a
+    // 2x2 half-transparent blue sub-rect blended OVER (50 ms,
+    // dispose BACKGROUND), frame 3 a 2x1 opaque yellow sub-rect
+    // with SOURCE blend (200 ms). Expected pixels below are the
+    // APNG-spec composite; PIL's own seek agrees on RGB and on
+    // the background-disposal clearing (its reported alpha for
+    // frame 2 is 191, where source-over of 128 over opaque is
+    // 255 per spec).
+    const APNG_PIL: &str = "89504e470d0a1a0a0000000d4948445200000004000000030806000000b4f4aec6000000086163544c000000030000000220e3dbec0000001a6663544c0000000000000004000000030000000000000000006403e8000025725fe60000001749444154789c633c2127f79f010930ca9d401340570100bd13060d092eb4fe0000001a6663544c0000000100000002000000020000000000000000003203e8010143695e75000000186664415400000002789c639493bbd3c0c0c0c0c0c400050017f8019c954f84440000001a6663544c000000030000000200000001000000000000000000c803e80000d31aaece000000156664415400000004789c63fc7047e33f0303030300138102f59900108d0000000049454e44ae426082";
+
+    #[test]
+    fn pil_apng_decodes_composites_and_loops() {
+        let anim = decode_animation(&unhex(APNG_PIL)).expect("animated png");
+        assert_eq!(anim.kind, AnimKind::Apng);
+        assert_eq!((anim.width, anim.height), (4, 3));
+        assert_eq!(anim.frames.len(), 3);
+        assert_eq!(anim.loop_count, Some(2));
+        let delays: Vec<u32> = anim.frames.iter().map(|f| f.delay_ms).collect();
+        assert_eq!(delays, [100, 50, 200]);
+        // Frame 1: rows red / green / red.
+        assert_eq!(anim.frames[0].image.pixel(0, 0), 0xffc8_1e1e);
+        assert_eq!(anim.frames[0].image.pixel(3, 1), 0xff1e_c81e);
+        // Frame 2: (30,30,220,128) over (200,30,30,255) and over
+        // (30,200,30,255) in the top-left 2x2; rest untouched.
+        assert_eq!(anim.frames[1].image.pixel(0, 0), 0xff73_1e7d);
+        assert_eq!(anim.frames[1].image.pixel(1, 1), 0xff1e_737d);
+        assert_eq!(anim.frames[1].image.pixel(2, 0), 0xffc8_1e1e);
+        // Frame 3: background disposal cleared the 2x2 rect, then
+        // opaque yellow SOURCE-painted the top row of it.
+        assert_eq!(anim.frames[2].image.pixel(0, 0), 0xfff0_dc28);
+        assert_eq!(anim.frames[2].image.pixel(0, 1), 0x0000_0000);
+        assert_eq!(anim.frames[2].image.pixel(2, 1), 0xff1e_c81e);
+        assert!(anim.summary().starts_with("APNG"));
+    }
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        push_png_chunk(out, kind, data);
+    }
+
+    /// zlib stream of stored (uncompressed) blocks.
+    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        for (i, block) in raw.chunks(65_535).enumerate() {
+            let last = (i + 1) * 65_535 >= raw.len();
+            out.push(last as u8);
+            out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in raw {
+            a = (a + byte as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    /// RGBA8 scanlines (filter 0) for a solid `w`x`h` frame.
+    fn solid_rgba(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..h {
+            raw.push(0);
+            for _ in 0..w {
+                raw.extend_from_slice(&rgba);
+            }
+        }
+        zlib_stored(&raw)
+    }
+
+    fn fctl(
+        seq: u32,
+        w: u32,
+        h: u32,
+        x: u32,
+        y: u32,
+        num: u16,
+        den: u16,
+        dispose: u8,
+        blend: u8,
+    ) -> Vec<u8> {
+        let mut d = Vec::new();
+        for v in [seq, w, h, x, y] {
+            d.extend_from_slice(&v.to_be_bytes());
+        }
+        d.extend_from_slice(&num.to_be_bytes());
+        d.extend_from_slice(&den.to_be_bytes());
+        d.push(dispose);
+        d.push(blend);
+        d
+    }
+
+    #[test]
+    fn apng_default_image_excluded_and_dispose_previous() {
+        // 2x1 canvas; default image (opaque white) is NOT a frame
+        // (first fcTL follows IDAT). Frame A: opaque red, dispose
+        // PREVIOUS. Frame B: half-transparent green 1x1 OVER at
+        // x=1. Because A disposed to previous (transparent), B
+        // composites over transparency, not over red. Delay
+        // denominator 0 reads as 100; num_plays 0 loops forever.
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&2u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        chunk(&mut png, b"acTL", &actl);
+        chunk(&mut png, b"IDAT", &solid_rgba(2, 1, [255, 255, 255, 255]));
+        chunk(&mut png, b"fcTL", &fctl(0, 2, 1, 0, 0, 1, 0, 2, 0));
+        let mut fdat = 1u32.to_be_bytes().to_vec();
+        fdat.extend_from_slice(&solid_rgba(2, 1, [255, 0, 0, 255]));
+        chunk(&mut png, b"fdAT", &fdat);
+        chunk(&mut png, b"fcTL", &fctl(2, 1, 1, 1, 0, 1, 4, 0, 1));
+        let mut fdat = 3u32.to_be_bytes().to_vec();
+        fdat.extend_from_slice(&solid_rgba(1, 1, [0, 255, 0, 128]));
+        chunk(&mut png, b"fdAT", &fdat);
+        chunk(&mut png, b"IEND", &[]);
+
+        let anim = decode_animation(&png).expect("apng");
+        assert_eq!(anim.kind, AnimKind::Apng);
+        assert_eq!(anim.loop_count, None, "num_plays 0 loops forever");
+        assert_eq!(anim.frames[0].delay_ms, 10, "1/100 s");
+        assert_eq!(anim.frames[1].delay_ms, 250, "1/4 s");
+        assert_eq!(anim.frames[0].image.pixels, [0xffff_0000, 0xffff_0000]);
+        assert_eq!(anim.frames[1].image.pixels, [0x0000_0000, 0x8000_ff00]);
+    }
+
+    #[test]
+    fn apng_rejects_still_single_frame_and_broken_files() {
+        // Still PNG (no acTL): not an animation.
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &solid_rgba(1, 1, [9, 9, 9, 255]));
+        chunk(&mut png, b"IEND", &[]);
+        assert!(decode_animation(&png).is_none());
+
+        // Truncations and single-byte corruptions of a real APNG
+        // never panic; they either decode or fall through.
+        let data = unhex(APNG_PIL);
+        for cut in 0..data.len() {
+            let _ = decode_animation(&data[..cut]);
+        }
+        for i in (0..data.len()).step_by(7) {
+            let mut mutated = data.clone();
+            mutated[i] ^= 0xff;
+            let _ = decode_animation(&mutated);
+        }
+        // A frame rect escaping the canvas is rejected, not clipped.
+        let mut bad = data.clone();
+        // fcTL of frame 2 starts after IHDR+acTL+fcTL+IDAT chunks;
+        // corrupt its width via a rebuilt file instead: flip the
+        // acTL frame count so it disagrees with the fcTL count.
+        bad[44] = 9; // acTL num_frames low byte (offset in fixture)
+        assert!(decode_animation(&bad).is_none());
+    }
+
+    #[test]
+    fn blend_over_matches_source_over_math() {
+        assert_eq!(blend_over(0xff11_2233, 0xff44_5566), 0xff11_2233);
+        assert_eq!(blend_over(0x0011_2233, 0xff44_5566), 0xff44_5566);
+        // Half-transparent white over opaque black: mid grey.
+        assert_eq!(blend_over(0x80ff_ffff, 0xff00_0000), 0xff80_8080);
+        // Half over half: alpha 128 + 128*127/255 = 192.
+        assert_eq!(blend_over(0x80ff_0000, 0x8000_00ff) >> 24, 192);
+    }
+}

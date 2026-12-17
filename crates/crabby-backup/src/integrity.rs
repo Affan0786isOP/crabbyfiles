@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use crate::dedup;
 use crate::{
     hash_file, invalid, list_snapshots, verify_snapshot, BackupJob, ChunkRef, Result, SnapshotInfo,
+    SymlinkEntry,
 };
 
 // ---------------------------------------------------------------- chain
@@ -341,6 +342,10 @@ pub struct RepairPlan {
     pub empty_dirs_to_recreate: Vec<String>,
     /// Unlisted directories found in the snapshot. Reported only.
     pub extra_empty_dirs: Vec<String>,
+    /// Stored symlinks missing or retargeted under `files/`.
+    /// No donor is needed: the manifest record itself is the
+    /// repair (recreate the link with exactly this target).
+    pub symlinks_to_recreate: Vec<SymlinkEntry>,
 }
 
 impl RepairPlan {
@@ -358,7 +363,7 @@ impl RepairPlan {
             if self.empty_dirs_to_recreate.len() == 1 { "y" } else { "ies" },
             self.extra_empty_dirs.len(),
             if self.extra_empty_dirs.len() == 1 { "y" } else { "ies" }
-        )
+        ) + &format!(", {} symlink(s) to recreate", self.symlinks_to_recreate.len())
     }
 }
 
@@ -398,6 +403,10 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
         ..Default::default()
     };
     for rel in damaged {
+        if let Some(link) = target.manifest.get_link(rel) {
+            plan.symlinks_to_recreate.push(link.clone());
+            continue;
+        }
         let Some(entry) = target.manifest.get(rel) else {
             // Corrupt entry with no manifest record (e.g. unreadable
             // directory): nothing authoritative to repair toward.
@@ -515,6 +524,7 @@ mod tests {
                 parent_manifest_sha256: None,
                 sources: vec!["/src".into()],
                 empty_dirs: vec![],
+                symlinks: vec![],
                 files,
             },
         }
@@ -527,6 +537,7 @@ mod tests {
             modified_unix: 1,
             sha256_hex: hash_byte.repeat(32),
             chunks: Vec::new(),
+            mode: None,
         }
     }
 
@@ -658,12 +669,14 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec![],
             empty_dirs: vec![],
+            symlinks: vec![],
             files: vec![FileEntry {
                 rel_path: "0-docs/a.txt".into(),
                 size: 5,
                 modified_unix: 1,
                 sha256_hex: crate::hex(&foundation::crypto::sha256(b"alpha")),
                 chunks: Vec::new(),
+                mode: None,
             }],
         };
         fs::write(

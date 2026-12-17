@@ -19,3 +19,8 @@ render = { path = "../render" }
 crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
+
+[dev-dependencies]
+# Encrypted-ZIP fixture builders for tests only; the shipped
+# binary never enables core's test-fixtures feature.
+crabby-core = { path = "../core", features = ["test-fixtures"] }

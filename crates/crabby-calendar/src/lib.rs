@@ -40,9 +40,10 @@ pub use agent::{
     EventSummary, Invitation,
 };
 pub use caldav::{
-    calendar_list_request, calendar_multiget_request, calendar_query_request, classify_status,
-    parse_multistatus, plan_sync, CalDavRequest, LocalState, MultiStatus, RemoteResource,
-    ResponseClass, ServerUrl, SyncAction,
+    calendar_list_request, calendar_multiget_request, calendar_query_request,
+    calendar_sync_token_request, classify_status, parse_multistatus, plan_sync,
+    sync_collection_request, CalDavRequest, LocalState, MultiStatus, RemoteResource, ResponseClass,
+    ServerUrl, SyncAction,
 };
 pub use caldav_sync::{
     event_content_hash, parse_http_response, sync_once as caldav_sync_once, CalDavResponse,

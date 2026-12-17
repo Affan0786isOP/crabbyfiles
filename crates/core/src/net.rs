@@ -2,7 +2,8 @@
 //! chunked transfer decoding, Basic auth), a WebDAV client built on it
 //! (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/conditional
 //! PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and bounded recursive listing),
-//! and an FTP client (passive mode).
+//! and an FTP client (passive mode, incl. recursive folder
+//! upload/download/delete).
 //!
 //! `https://` URLs run over our own TLS 1.3 client
 //! ([`foundation::tls_client`]: ChaCha20-Poly1305 + X25519, chain
@@ -1588,6 +1589,271 @@ impl FtpClient {
         }
     }
 
+    /// Recursively download the remote directory `remote` into the
+    /// local directory `local` (created if needed, merged into if it
+    /// already exists; parents before children, entries in name
+    /// order). The mirror of [`FtpClient::upload_dir`].
+    ///
+    /// Server-supplied names are untrusted: an entry whose name is
+    /// empty or contains a path separator, CR/LF, or NUL is skipped
+    /// with an error rather than allowed to escape `local` or inject
+    /// FTP commands, `.`/`..` listing rows are ignored, symlinks are
+    /// never followed (skipped with an error, so cycles cannot
+    /// loop), and a duplicate name within one listing is skipped
+    /// after the first. Existing local files are never overwritten:
+    /// they land in [`FtpDownloadReport::errors`] and siblings still
+    /// download. A server-refused LIST/RETR is likewise per-item; a
+    /// transport-level failure aborts the rest of the walk, since
+    /// the session can no longer be trusted. Depth is capped at 64
+    /// and the walk at 100,000 entries. Only upfront validation
+    /// (empty or CR/LF remote path, local path is an existing file)
+    /// returns `Err`. Files are held whole in memory, like
+    /// [`FtpClient::retr`].
+    pub fn download_dir(&mut self, remote: &str, local: &Path) -> Result<FtpDownloadReport> {
+        if remote.is_empty() || remote.contains(['\r', '\n']) {
+            return invalid(format!("bad remote download path: {remote:?}"));
+        }
+        if let Ok(metadata) = std::fs::metadata(local) {
+            if !metadata.is_dir() {
+                return invalid(format!("not a directory: {}", local.display()));
+            }
+        }
+        let remote = remote.trim_end_matches('/');
+        let remote = if remote.is_empty() { "/" } else { remote };
+        let mut report = FtpDownloadReport::default();
+        let mut budget = FtpWalkBudget::default();
+        self.download_dir_inner(remote, local, 0, &mut budget, &mut report);
+        Ok(report)
+    }
+
+    /// Returns false when the walk must stop (broken session).
+    fn download_dir_inner(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        depth: usize,
+        budget: &mut FtpWalkBudget,
+        report: &mut FtpDownloadReport,
+    ) -> bool {
+        if depth > FTP_WALK_MAX_DEPTH {
+            report.errors.push(format!(
+                "{remote}: skipped, deeper than {FTP_WALK_MAX_DEPTH} levels"
+            ));
+            return true;
+        }
+        let existed = local.is_dir();
+        if let Err(e) = std::fs::create_dir_all(local) {
+            report.errors.push(format!("{}: {e}", local.display()));
+            return true;
+        }
+        if existed {
+            report.dirs_existing += 1;
+        } else {
+            report.dirs_created += 1;
+        }
+        let mut entries = match self.list(Some(remote)) {
+            Ok(entries) => entries,
+            Err(e @ NetError::Ftp { .. }) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return true;
+            }
+            Err(e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return false;
+            }
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut seen: Vec<String> = Vec::new();
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if !budget.take() {
+                report.errors.push(format!(
+                    "{remote}: stopped, more than {FTP_WALK_MAX_ENTRIES} entries"
+                ));
+                return false;
+            }
+            if !ftp_child_name_ok(&entry.name) {
+                report.errors.push(format!(
+                    "{remote}: skipped entry with unsafe name {:?}",
+                    entry.name
+                ));
+                continue;
+            }
+            if seen.contains(&entry.name) {
+                report.errors.push(format!(
+                    "{remote}/{}: skipped, duplicate name in listing",
+                    entry.name
+                ));
+                continue;
+            }
+            seen.push(entry.name.clone());
+            let child_remote = ftp_join(remote, &entry.name);
+            let child_local = local.join(&entry.name);
+            if entry.is_symlink {
+                report
+                    .errors
+                    .push(format!("{child_remote}: skipped, symlink not followed"));
+            } else if entry.is_dir {
+                if !self.download_dir_inner(&child_remote, &child_local, depth + 1, budget, report)
+                {
+                    return false;
+                }
+            } else if child_local.exists() {
+                report.errors.push(format!(
+                    "{}: skipped, local file already exists",
+                    child_local.display()
+                ));
+            } else {
+                match self.retr(&child_remote) {
+                    Ok(data) => match std::fs::write(&child_local, &data) {
+                        Ok(()) => {
+                            report.files_downloaded += 1;
+                            report.bytes_downloaded += data.len() as u64;
+                        }
+                        Err(e) => {
+                            // Never leave a partial file claiming
+                            // to be the download.
+                            let _ = std::fs::remove_file(&child_local);
+                            report
+                                .errors
+                                .push(format!("{}: {e}", child_local.display()));
+                        }
+                    },
+                    Err(e @ NetError::Ftp { .. }) => {
+                        report.errors.push(format!("{child_remote}: {e}"));
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{child_remote}: {e}"));
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Recursively delete the remote directory `remote`: children
+    /// first (DELE for files and symlinks — a link itself is
+    /// removed, never followed — then RMD for each emptied
+    /// sub-directory), and `remote` itself last. A directory whose
+    /// contents could not all be removed is left in place and
+    /// reported, never claimed deleted; siblings of a failed item
+    /// still proceed. Unsafe server-supplied names (separator,
+    /// CR/LF, NUL) are skipped with an error instead of being sent
+    /// back as commands, `.`/`..` rows are ignored, and depth /
+    /// entry caps match [`FtpClient::download_dir`]. Only upfront
+    /// validation returns `Err`: empty, CR/LF, `.`/`..`, or the
+    /// server root `/` (refused outright — recursive delete must
+    /// name a real folder).
+    pub fn remove_dir_recursive(&mut self, remote: &str) -> Result<FtpDeleteReport> {
+        let trimmed = remote.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || remote.contains(['\r', '\n'])
+        {
+            return invalid(format!("bad remote delete path: {remote:?}"));
+        }
+        let mut report = FtpDeleteReport::default();
+        let mut budget = FtpWalkBudget::default();
+        self.remove_dir_recursive_inner(trimmed, 0, &mut budget, &mut report);
+        Ok(report)
+    }
+
+    /// Returns false when the walk must stop (broken session).
+    /// Whether this directory itself was removed is visible in the
+    /// report counts/errors, so callers do not need a second flag.
+    fn remove_dir_recursive_inner(
+        &mut self,
+        remote: &str,
+        depth: usize,
+        budget: &mut FtpWalkBudget,
+        report: &mut FtpDeleteReport,
+    ) -> bool {
+        if depth > FTP_WALK_MAX_DEPTH {
+            report.errors.push(format!(
+                "{remote}: skipped, deeper than {FTP_WALK_MAX_DEPTH} levels"
+            ));
+            return true;
+        }
+        let errors_before = report.errors.len();
+        let mut entries = match self.list(Some(remote)) {
+            Ok(entries) => entries,
+            Err(e @ NetError::Ftp { .. }) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return true;
+            }
+            Err(e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return false;
+            }
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut seen: Vec<String> = Vec::new();
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if !budget.take() {
+                report.errors.push(format!(
+                    "{remote}: stopped, more than {FTP_WALK_MAX_ENTRIES} entries"
+                ));
+                return false;
+            }
+            if !ftp_child_name_ok(&entry.name) {
+                report.errors.push(format!(
+                    "{remote}: skipped entry with unsafe name {:?}",
+                    entry.name
+                ));
+                continue;
+            }
+            if seen.contains(&entry.name) {
+                report.errors.push(format!(
+                    "{remote}/{}: skipped, duplicate name in listing",
+                    entry.name
+                ));
+                continue;
+            }
+            seen.push(entry.name.clone());
+            let child = ftp_join(remote, &entry.name);
+            if entry.is_dir && !entry.is_symlink {
+                if !self.remove_dir_recursive_inner(&child, depth + 1, budget, report) {
+                    return false;
+                }
+            } else {
+                match self.delete(&child) {
+                    Ok(()) => report.files_deleted += 1,
+                    Err(e @ NetError::Ftp { .. }) => {
+                        report.errors.push(format!("{child}: {e}"));
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{child}: {e}"));
+                        return false;
+                    }
+                }
+            }
+        }
+        if report.errors.len() > errors_before {
+            report
+                .errors
+                .push(format!("{remote}: not removed, contents remain"));
+            return true;
+        }
+        match self.remove_dir(remote) {
+            Ok(()) => {
+                report.dirs_deleted += 1;
+                true
+            }
+            Err(e @ NetError::Ftp { .. }) => {
+                report.errors.push(format!("{remote}: {e}"));
+                true
+            }
+            Err(e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                false
+            }
+        }
+    }
+
     pub fn quit(mut self) {
         let _ = self.command("QUIT");
     }
@@ -1605,6 +1871,62 @@ pub struct FtpUploadReport {
     pub dirs_existing: usize,
     pub bytes_uploaded: u64,
     pub errors: Vec<String>,
+}
+
+/// Outcome of a recursive FTP folder download; see
+/// [`FtpClient::download_dir`]. `errors` holds one entry per
+/// skipped/failed item, so a non-empty list means the download
+/// was partial even when counts are > 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FtpDownloadReport {
+    pub files_downloaded: usize,
+    pub dirs_created: usize,
+    /// Local directories that already existed and were merged into.
+    pub dirs_existing: usize,
+    pub bytes_downloaded: u64,
+    pub errors: Vec<String>,
+}
+
+/// Outcome of a recursive FTP folder delete; see
+/// [`FtpClient::remove_dir_recursive`]. `errors` holds one entry
+/// per item left behind, so a non-empty list means the folder
+/// (or part of it) is still on the server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FtpDeleteReport {
+    pub files_deleted: usize,
+    pub dirs_deleted: usize,
+    pub errors: Vec<String>,
+}
+
+const FTP_WALK_MAX_DEPTH: usize = 64;
+const FTP_WALK_MAX_ENTRIES: usize = 100_000;
+
+/// Entry budget shared across one recursive walk, so a hostile or
+/// looping listing cannot keep the client busy forever.
+#[derive(Default)]
+struct FtpWalkBudget {
+    taken: usize,
+}
+
+impl FtpWalkBudget {
+    fn take(&mut self) -> bool {
+        self.taken += 1;
+        self.taken <= FTP_WALK_MAX_ENTRIES
+    }
+}
+
+/// A server-supplied child name is safe to join onto a remote path
+/// and a local path only when it is a single plain component.
+fn ftp_child_name_ok(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\r', '\n', '\0'])
+}
+
+fn ftp_join(remote: &str, name: &str) -> String {
+    if remote == "/" {
+        format!("/{name}")
+    } else {
+        format!("{remote}/{name}")
+    }
 }
 
 enum DirOutcome {
@@ -2367,6 +2689,267 @@ mod tests {
         assert_eq!(report.dirs_created, 1);
         assert_eq!(report.files_uploaded, 0);
         assert!(report.errors.is_empty(), "{report:?}");
+        ftp.quit();
+    }
+
+    /// Mock FTP server with a fixed two-tree filesystem for the
+    /// recursive download/delete walks. `/pub/Photos` is the messy
+    /// tree (duplicate + unsafe names, a symlink, a file the server
+    /// refuses to RETR/DELE); `/pub/Clean` deletes cleanly. RMD of
+    /// a path still holding the refused file answers 550 like a
+    /// real server, so a walk that wrongly attempts it is visible.
+    fn mock_ftp_tree() -> (u16, Arc<Mutex<Vec<String>>>) {
+        fn listing(path: &str) -> Option<&'static str> {
+            Some(match path {
+                "/pub/Photos" => concat!(
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 .\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 ..\r\n",
+                    "-rw-r--r-- 1 a b 5 Dec 13 2026 a.txt\r\n",
+                    "-rw-r--r-- 1 a b 5 Dec 13 2026 a.txt\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 empty\r\n",
+                    "-rw-r--r-- 1 a b 4 Dec 13 2026 evil/name.txt\r\n",
+                    "lrwxrwxrwx 1 a b 11 Dec 13 2026 link -> /etc/passwd\r\n",
+                    "-rw-r--r-- 1 a b 2 Dec 13 2026 refused.txt\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 sub\r\n",
+                    "-rw-r--r-- 1 a b 1 Dec 13 2026 z.txt\r\n",
+                ),
+                "/pub/Photos/empty" => "",
+                "/pub/Photos/sub" => concat!(
+                    "-rw-r--r-- 1 a b 3 Dec 13 2026 b.bin\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 deep\r\n",
+                ),
+                "/pub/Photos/sub/deep" => "-rw-r--r-- 1 a b 4 Dec 13 2026 c.txt\r\n",
+                "/pub/Clean" => concat!(
+                    "-rw-r--r-- 1 a b 1 Dec 13 2026 a.txt\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 empty\r\n",
+                    "lrwxrwxrwx 1 a b 6 Dec 13 2026 link -> a.txt\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 sub\r\n",
+                ),
+                "/pub/Clean/empty" => "",
+                "/pub/Clean/sub" => concat!(
+                    "-rw-r--r-- 1 a b 1 Dec 13 2026 b.txt\r\n",
+                    "drwxr-xr-x 2 a b 4096 Dec 13 2026 deep\r\n",
+                ),
+                "/pub/Clean/sub/deep" => "-rw-r--r-- 1 a b 1 Dec 13 2026 c.txt\r\n",
+                _ => return None,
+            })
+        }
+        fn content(path: &str) -> Option<&'static [u8]> {
+            Some(match path {
+                "/pub/Photos/a.txt" => b"alpha",
+                "/pub/Photos/sub/b.bin" => &[0u8, 1, 2],
+                "/pub/Photos/sub/deep/c.txt" => b"deep",
+                "/pub/Photos/z.txt" => b"z",
+                _ => return None,
+            })
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if let Some(path) = line.strip_prefix("LIST ") {
+                    match listing(path) {
+                        Some(text) => {
+                            reply("150 listing\r\n");
+                            let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                            let _ = data.write_all(text.as_bytes());
+                            drop(data);
+                            reply("226 done\r\n");
+                        }
+                        None => reply("550 no such directory\r\n"),
+                    }
+                } else if let Some(path) = line.strip_prefix("RETR ") {
+                    match content(path) {
+                        Some(bytes) => {
+                            reply("150 sending\r\n");
+                            let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                            let _ = data.write_all(bytes);
+                            drop(data);
+                            reply("226 done\r\n");
+                        }
+                        None => reply("550 permission denied\r\n"),
+                    }
+                } else if line.starts_with("DELE ") {
+                    if line.contains("refused") {
+                        reply("550 permission denied\r\n");
+                    } else {
+                        reply("250 deleted\r\n");
+                    }
+                } else if line.starts_with("RMD ") {
+                    if line == "RMD /pub/Photos" {
+                        reply("550 directory not empty\r\n");
+                    } else {
+                        reply("250 directory removed\r\n");
+                    }
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn ftp_download_dir_against_mock() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-download");
+        // Pre-existing local file must never be overwritten.
+        let target = local.mkdir("Photos");
+        std::fs::write(target.join("z.txt"), b"keep me").unwrap();
+
+        let (port, commands) = mock_ftp_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.download_dir("/pub/Photos", &target).unwrap();
+        ftp.quit();
+
+        assert_eq!(report.files_downloaded, 3, "{report:?}");
+        assert_eq!(report.bytes_downloaded, 5 + 3 + 4);
+        // empty, sub, sub/deep created; Photos itself merged into.
+        assert_eq!(report.dirs_created, 3, "{report:?}");
+        assert_eq!(report.dirs_existing, 1, "{report:?}");
+        // duplicate a.txt, unsafe evil/name.txt, symlink, refused
+        // RETR, pre-existing z.txt: partial, honest.
+        assert_eq!(report.errors.len(), 5, "{report:?}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(target.join("sub/b.bin")).unwrap(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            std::fs::read(target.join("sub/deep/c.txt")).unwrap(),
+            b"deep"
+        );
+        assert!(target.join("empty").is_dir());
+        assert_eq!(std::fs::read(target.join("z.txt")).unwrap(), b"keep me");
+        // The unsafe name never escaped the target directory.
+        assert!(!target.join("evil").exists());
+        assert!(!local.path().join("evil").exists());
+        assert!(!target.join("link").exists());
+        assert!(!target.join("refused.txt").exists());
+
+        let commands = commands.lock().unwrap();
+        // Parents are listed before children are fetched, and the
+        // symlink / unsafe / duplicate entries are never RETR'd.
+        let list_sub = commands
+            .iter()
+            .position(|c| c == "LIST /pub/Photos/sub")
+            .expect("LIST sub");
+        let retr_b = commands
+            .iter()
+            .position(|c| c == "RETR /pub/Photos/sub/b.bin")
+            .expect("RETR b.bin");
+        assert!(list_sub < retr_b, "{commands:?}");
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| *c == "RETR /pub/Photos/a.txt")
+                .count(),
+            1
+        );
+        assert!(!commands.iter().any(|c| c.contains("evil")));
+        assert!(!commands.iter().any(|c| c.contains("link")));
+    }
+
+    #[test]
+    fn ftp_remove_dir_recursive_against_mock() {
+        let (port, commands) = mock_ftp_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+
+        // Clean tree: everything goes, children before parents,
+        // the symlink is DELE'd itself and never listed.
+        let report = ftp.remove_dir_recursive("/pub/Clean").unwrap();
+        assert_eq!(report.files_deleted, 4, "{report:?}"); // a, b, c, link
+        assert_eq!(report.dirs_deleted, 4, "{report:?}"); // deep, sub, empty, Clean
+        assert!(report.errors.is_empty(), "{report:?}");
+
+        // Messy tree: refused/unsafe/duplicate items stay, the
+        // emptied sub-directories still go, and the root folder is
+        // reported left behind instead of RMD'd into a 550.
+        let report = ftp.remove_dir_recursive("/pub/Photos/").unwrap();
+        assert_eq!(report.files_deleted, 5, "{report:?}"); // a, link, z, b, c
+        assert_eq!(report.dirs_deleted, 3, "{report:?}"); // empty, deep, sub
+                                                          // duplicate, unsafe name, refused DELE, root not removed.
+        assert_eq!(report.errors.len(), 4, "{report:?}");
+        assert!(
+            report.errors.iter().any(|e| e.contains("not removed")),
+            "{report:?}"
+        );
+        ftp.quit();
+
+        let commands = commands.lock().unwrap();
+        let pos = |want: &str| {
+            commands
+                .iter()
+                .position(|c| c == want)
+                .unwrap_or_else(|| panic!("missing {want} in {commands:?}"))
+        };
+        assert!(pos("DELE /pub/Clean/sub/deep/c.txt") < pos("RMD /pub/Clean/sub/deep"));
+        assert!(pos("RMD /pub/Clean/sub/deep") < pos("RMD /pub/Clean/sub"));
+        assert!(pos("RMD /pub/Clean/sub") < pos("RMD /pub/Clean"));
+        assert!(commands.iter().any(|c| c == "DELE /pub/Clean/link"));
+        assert!(!commands.iter().any(|c| c == "LIST /pub/Clean/link"));
+        assert!(!commands.iter().any(|c| c == "RMD /pub/Photos"));
+        assert!(!commands.iter().any(|c| c.contains("evil")));
+    }
+
+    #[test]
+    fn ftp_recursive_validation() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-recursive-validation");
+        let file = local.write("plain.txt", b"x");
+        let (port, _commands) = mock_ftp_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Recursive delete refuses the root and dot paths outright.
+        for bad in ["", "/", ".", "..", "/pub/x\r\nDELE y"] {
+            assert!(ftp.remove_dir_recursive(bad).is_err(), "{bad:?}");
+        }
+        assert!(ftp.download_dir("", local.path()).is_err());
+        assert!(ftp.download_dir("/pub/x\r\nDELE y", local.path()).is_err());
+        assert!(ftp.download_dir("/pub/Photos", &file).is_err());
+        // A missing remote folder is a partial report, not a fake
+        // success: local dir created, LIST error recorded.
+        let target = local.path().join("gone");
+        let report = ftp.download_dir("/pub/missing", &target).unwrap();
+        assert_eq!(report.files_downloaded, 0);
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(report.errors[0].contains("550"), "{report:?}");
         ftp.quit();
     }
 

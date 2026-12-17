@@ -1,7 +1,8 @@
-//! Interchange writing: Writer documents as `.docx`, Sheets
-//! workbooks as `.xlsx` (OOXML) or `.ods` (ODF) and Slides
-//! decks as `.pptx` (OOXML) or `.odp` (ODF), built
-//! from the same models [`crate::import`] reads into. Packages
+//! Interchange writing: Writer documents as `.docx` (OOXML)
+//! or `.odt` (ODF), Sheets workbooks as `.xlsx` (OOXML) or
+//! `.ods` (ODF) and Slides decks as `.pptx` (OOXML) or
+//! `.odp` (ODF), built from the same models [`crate::import`]
+//! reads into. Packages
 //! are real zip files (OPC content types / relationships for
 //! OOXML; stored-first `mimetype`, manifest, content / styles /
 //! meta / settings for ODF) written with `crabby-core`'s own
@@ -10,15 +11,15 @@
 //! Honest limits (no fidelity claim): only what the Crabby
 //! models hold is written. There are no images, headers /
 //! footers, footnotes, comments, hyperlinks, charts,
-//! conditional formatting or defined names; Writer has no
-//! `.odt` writer yet. The `.pptx` writer emits one master,
-//! the five Crabby layouts and a minimal theme; the `.odp`
+//! conditional formatting or defined names. The `.pptx`
+//! writer emits one master, the five Crabby layouts and a
+//! minimal theme; the `.odp`
 //! writer emits one master page and a 16:9 page layout. In
 //! both, bar charts become labelled shapes, not an editable
 //! chart part/object, and there are no transitions,
 //! animations or image shapes to write (the model has none). Merged cells and column widths are
-//! written to `.ods` (the `.xlsx` writer does not emit merges
-//! yet). XLSX formula text is written as typed in Sheets, so
+//! written to both `.xlsx` (`<mergeCells>` after `<sheetData>`,
+//! covered cells style-only) and `.ods`. XLSX formula text is written as typed in Sheets, so
 //! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
 //! until edited; ODS formulas are converted to OpenFormula
 //! (`of:=SUM([.A1:.A3])`, `AVG` -> `AVERAGE`). Cached values
@@ -789,6 +790,24 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     let mut sheet = sheet.clone();
     sheet.recalc();
 
+    // Merges fully inside the Excel grid; a merge reaching past
+    // it is dropped rather than written invalid.
+    let mut merges: Vec<(CellAddr, CellAddr)> = sheet
+        .merges
+        .iter()
+        .copied()
+        .filter(|(a, b)| a.col <= b.col && a.row <= b.row && b.col <= 16_383 && b.row <= 1_048_575)
+        .collect();
+    merges.sort_by_key(|(a, _)| (a.row, a.col));
+    let covered = |addr: CellAddr| {
+        merges.iter().any(|(a, b)| {
+            addr != *a
+                && addr.col >= a.col
+                && addr.col <= b.col
+                && addr.row >= a.row
+                && addr.row <= b.row
+        })
+    };
     let mut cells: Vec<(CellAddr, &crate::sheet::Cell)> = sheet
         .cells
         .iter()
@@ -802,14 +821,29 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
          xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
          xmlns:r=\"{OFFICE_REL}\">"
     );
-    if let (Some(first), Some(last)) = (cells.first(), cells.last()) {
-        let min_col = cells.iter().map(|(a, _)| a.col).min().unwrap_or(0);
-        let max_col = cells.iter().map(|(a, _)| a.col).max().unwrap_or(0);
-        out.push_str(&format!(
-            "<dimension ref=\"{}:{}\"/>",
-            CellAddr::new(min_col, first.0.row).name(),
-            CellAddr::new(max_col, last.0.row).name()
-        ));
+    {
+        // Dimension spans cells and merges (a merge anchor may
+        // be empty while its covered range still extends the
+        // used area, as Excel writes it).
+        let mut lo: Option<CellAddr> = None;
+        let mut hi: Option<CellAddr> = None;
+        for addr in cells
+            .iter()
+            .map(|(a, _)| *a)
+            .chain(merges.iter().flat_map(|(a, b)| [*a, *b]))
+        {
+            lo = Some(match lo {
+                None => addr,
+                Some(l) => CellAddr::new(l.col.min(addr.col), l.row.min(addr.row)),
+            });
+            hi = Some(match hi {
+                None => addr,
+                Some(h) => CellAddr::new(h.col.max(addr.col), h.row.max(addr.row)),
+            });
+        }
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            out.push_str(&format!("<dimension ref=\"{}:{}\"/>", lo.name(), hi.name()));
+        }
     }
     out.push_str("<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>");
     out.push_str("<sheetFormatPr defaultRowHeight=\"15\"/>");
@@ -841,7 +875,13 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         let xf = styles.xf_index(&cell.format);
         let value = sheet.value(*addr);
-        if cell.is_formula() {
+        if covered(*addr) {
+            // Only the merge anchor carries a value in Excel;
+            // covered cells keep formatting only.
+            if xf != 0 {
+                out.push_str(&format!("<c r=\"{}\" s=\"{xf}\"/>", addr.name()));
+            }
+        } else if cell.is_formula() {
             // Formula text as typed (without the leading =),
             // plus the cached result. A text result is t="str"
             // with the literal string, not a shared string.
@@ -856,7 +896,10 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             if let Some(t) = t {
                 out.push_str(&format!(" t=\"{t}\""));
             }
-            out.push_str(&format!("><f>{}</f>", esc_text(cell.input[1..].trim())));
+            out.push_str(&format!(
+                "><f>{}</f>",
+                esc_text(&xlsx_formula_text(cell.input[1..].trim()))
+            ));
             if let Some(v) = v {
                 out.push_str(&format!("<v>{v}</v>"));
             }
@@ -883,7 +926,70 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     if current_row.is_some() {
         out.push_str("</row>");
     }
-    out.push_str("</sheetData></worksheet>");
+    out.push_str("</sheetData>");
+    if !merges.is_empty() {
+        // CT_Worksheet sequence: mergeCells follows sheetData
+        // (before conditionalFormatting etc., which we never
+        // emit).
+        out.push_str(&format!("<mergeCells count=\"{}\">", merges.len()));
+        for (a, b) in &merges {
+            out.push_str(&format!("<mergeCell ref=\"{}:{}\"/>", a.name(), b.name()));
+        }
+        out.push_str("</mergeCells>");
+    }
+    out.push_str("</worksheet>");
+    out
+}
+
+/// Formula text for an XLSX `<f>` element. XLOOKUP is a
+/// post-2007 function, so Excel stores (and expects) it with
+/// the `_xlfn.` future-function prefix; writing the bare name
+/// would show `#NAME?` in Excel. The importer strips the
+/// prefix back off. Occurrences inside string literals and
+/// longer identifiers (e.g. `MYXLOOKUP`) are left alone.
+fn xlsx_formula_text(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        i += 1;
+                        if chars.get(i) == Some(&'"') {
+                            out.push('"');
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.'))
+                {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                if ident.eq_ignore_ascii_case("XLOOKUP") && chars.get(i) == Some(&'(') {
+                    out.push_str("_xlfn.XLOOKUP");
+                } else {
+                    out.push_str(&ident);
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
     out
 }
 
@@ -1144,35 +1250,7 @@ fn odf_paragraph_styled(line: &str, style_name: Option<&str>) -> String {
         Some(name) => format!("<text:p text:style-name=\"{name}\">"),
         None => String::from("<text:p>"),
     };
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            ' ' => {
-                let start = i;
-                while i < chars.len() && chars[i] == ' ' {
-                    i += 1;
-                }
-                let run = i - start;
-                if run == 1 && start > 0 && i < chars.len() {
-                    out.push(' ');
-                } else {
-                    out.push_str(&format!("<text:s text:c=\"{run}\"/>"));
-                }
-            }
-            '\t' => {
-                out.push_str("<text:tab/>");
-                i += 1;
-            }
-            _ => {
-                let start = i;
-                while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
-                    i += 1;
-                }
-                out.push_str(&esc_text(&chars[start..i].iter().collect::<String>()));
-            }
-        }
-    }
+    out.push_str(&odf_inline_text(line));
     out.push_str("</text:p>");
     out
 }
@@ -3374,7 +3452,7 @@ fn odp_styles_xml() -> String {
     )
 }
 
-fn odp_settings_xml() -> String {
+fn odf_settings_xml() -> String {
     format!(
         "{XML_DECL}<office:document-settings {ODF_NS} \
          xmlns:config=\"urn:oasis:names:tc:opendocument:xmlns:config:1.0\" \
@@ -3416,14 +3494,661 @@ pub fn export_odp(deck: &Deck) -> Vec<u8> {
     );
     zip.add_file("styles.xml", odp_styles_xml().as_bytes(), true);
     zip.add_file("meta.xml", odf_meta_xml(&deck.title).as_bytes(), true);
-    zip.add_file("settings.xml", odp_settings_xml().as_bytes(), true);
+    zip.add_file("settings.xml", odf_settings_xml().as_bytes(), true);
+    zip.finish()
+}
+
+// ---------------- ODT ----------------
+//
+// Real ODF package (stored-first `mimetype`, manifest,
+// content / styles / meta / settings) from the same Writer
+// model the `.docx` writer uses: named paragraph styles in
+// `styles.xml` (Standard / Title / Heading 1-3 / Quotations /
+// Caption, Letter page layout + Default master page),
+// deduplicated automatic paragraph / text / list / table
+// styles in `content.xml`, headings as `text:h` with outline
+// levels, bullet/numbered lists as nested `text:list` (one
+// list style per contiguous group, so numbering restarts
+// where the model restarts it, as in `.docx`), tables with
+// column widths from the model weights and the header row in
+// `table:table-header-rows`. Every run carries an explicit
+// text style (bold/italic/underline/strike/size/colour, both
+// on and off) so a run that differs from its paragraph style
+// survives in LibreOffice and in our own importer, which
+// starts from the style defaults. The model has no images,
+// headers/footers, footnotes or hyperlinks, so none are
+// written (stated in GAPS.md, not faked).
+
+const ODT_MIME: &str = "application/vnd.oasis.opendocument.text";
+/// Letter page (21.59cm) minus 2.54cm margins each side, the
+/// same text width the `.docx` writer's section describes.
+const ODT_TEXT_WIDTH_CM: f64 = 16.51;
+
+/// Point length with trailing zeros trimmed (`11pt`, `9.5pt`).
+fn odt_pt(v: f32) -> String {
+    let v = if v.is_finite() { v } else { 0.0 };
+    let s = format!("{v:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}pt")
+}
+
+/// Named style in `styles.xml` a paragraph style maps to. ODF
+/// style names cannot hold spaces, so `Heading 1` is
+/// `Heading_20_1` with a display name, as LibreOffice writes
+/// it; Quote uses LibreOffice's own `Quotations`.
+fn odt_parent_style(style: ParaStyle) -> &'static str {
+    match style {
+        ParaStyle::Normal => "Standard",
+        ParaStyle::Title => "Title",
+        ParaStyle::Heading1 => "Heading_20_1",
+        ParaStyle::Heading2 => "Heading_20_2",
+        ParaStyle::Heading3 => "Heading_20_3",
+        ParaStyle::Quote => "Quotations",
+        ParaStyle::Caption => "Caption",
+    }
+}
+
+/// Inline run text with ODF whitespace encoding: leading,
+/// trailing and repeated spaces become `text:s`, tabs become
+/// `text:tab`, line breaks become `text:line-break` (literal
+/// runs would collapse in LibreOffice).
+fn odf_inline_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            ' ' => {
+                let start = i;
+                while i < chars.len() && chars[i] == ' ' {
+                    i += 1;
+                }
+                let run = i - start;
+                if run == 1 && start > 0 && i < chars.len() {
+                    out.push(' ');
+                } else {
+                    out.push_str(&format!("<text:s text:c=\"{run}\"/>"));
+                }
+            }
+            '\t' => {
+                out.push_str("<text:tab/>");
+                i += 1;
+            }
+            '\n' | '\r' => {
+                if chars[i] == '\r' && chars.get(i + 1) == Some(&'\n') {
+                    i += 1;
+                }
+                out.push_str("<text:line-break/>");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < chars.len() && !matches!(chars[i], ' ' | '\t' | '\n' | '\r') {
+                    i += 1;
+                }
+                out.push_str(&esc_text(&chars[start..i].iter().collect::<String>()));
+            }
+        }
+    }
+    out
+}
+
+/// Deduplicated automatic styles for `content.xml`: paragraph
+/// styles (`P1`..) keyed by paragraph style / alignment /
+/// indent / space-after, text styles (`T1`..) keyed by the
+/// full run style, list styles (`L1`..) keyed by the bullet/
+/// numbered kind at each of the five levels, table column
+/// styles (`Co1`..) keyed by width, and table cell styles
+/// (`Ce1`..) keyed by header-or-body.
+#[derive(Default)]
+struct OdtStyles {
+    paras: Vec<(ParaStyle, Align, u8, String)>,
+    texts: Vec<(bool, bool, bool, bool, String, Option<u32>)>,
+    lists: Vec<[ListKind; 5]>,
+    columns: Vec<String>,
+    cells: Vec<bool>,
+}
+
+impl OdtStyles {
+    fn para_style(&mut self, para: &Paragraph) -> String {
+        // Indent only applies outside lists (the list style
+        // carries it inside one), matching the `.docx` writer.
+        let indent = if para.list == ListKind::None {
+            para.level.min(4)
+        } else {
+            0
+        };
+        let key = (
+            para.style,
+            para.align,
+            indent,
+            odt_pt(para.space_after_pt.clamp(0.0, 72.0)),
+        );
+        let idx = match self.paras.iter().position(|k| *k == key) {
+            Some(i) => i,
+            None => {
+                self.paras.push(key);
+                self.paras.len() - 1
+            }
+        };
+        format!("P{}", idx + 1)
+    }
+
+    fn text_style(&mut self, style: &CharStyle) -> String {
+        let key = (
+            style.bold,
+            style.italic,
+            style.underline,
+            style.strike,
+            odt_pt(style.size_pt.clamp(4.0, 96.0)),
+            style.color.map(|c| c & 0xFF_FFFF),
+        );
+        let idx = match self.texts.iter().position(|k| *k == key) {
+            Some(i) => i,
+            None => {
+                self.texts.push(key);
+                self.texts.len() - 1
+            }
+        };
+        format!("T{}", idx + 1)
+    }
+
+    fn list_style(&mut self, kinds: [ListKind; 5]) -> String {
+        let idx = match self.lists.iter().position(|k| *k == kinds) {
+            Some(i) => i,
+            None => {
+                self.lists.push(kinds);
+                self.lists.len() - 1
+            }
+        };
+        format!("L{}", idx + 1)
+    }
+
+    fn column_style(&mut self, width_cm: String) -> String {
+        let idx = match self.columns.iter().position(|w| *w == width_cm) {
+            Some(i) => i,
+            None => {
+                self.columns.push(width_cm);
+                self.columns.len() - 1
+            }
+        };
+        format!("Co{}", idx + 1)
+    }
+
+    fn cell_style(&mut self, header: bool) -> String {
+        let idx = match self.cells.iter().position(|h| *h == header) {
+            Some(i) => i,
+            None => {
+                self.cells.push(header);
+                self.cells.len() - 1
+            }
+        };
+        format!("Ce{}", idx + 1)
+    }
+
+    fn automatic_styles_xml(&self) -> String {
+        let mut out = String::from("<office:automatic-styles>");
+        for (i, (style, align, indent, after)) in self.paras.iter().enumerate() {
+            let text_align = match align {
+                Align::Left => "start",
+                Align::Center => "center",
+                Align::Right => "end",
+                Align::Justify => "justify",
+            };
+            out.push_str(&format!(
+                "<style:style style:name=\"P{}\" style:family=\"paragraph\" \
+                 style:parent-style-name=\"{}\">\
+                 <style:paragraph-properties fo:text-align=\"{text_align}\" \
+                 fo:margin-bottom=\"{after}\"",
+                i + 1,
+                odt_parent_style(*style)
+            ));
+            if *indent > 0 {
+                out.push_str(&format!(
+                    " fo:margin-left=\"{:.3}cm\"",
+                    f64::from(*indent) * 0.635
+                ));
+            }
+            out.push_str("/></style:style>");
+        }
+        for (i, (bold, italic, underline, strike, size, color)) in self.texts.iter().enumerate() {
+            out.push_str(&format!(
+                "<style:style style:name=\"T{}\" style:family=\"text\">\
+                 <style:text-properties style:font-name=\"Liberation Sans\" \
+                 fo:font-size=\"{size}\" fo:font-weight=\"{}\" \
+                 fo:font-style=\"{}\" style:text-underline-style=\"{}\" \
+                 style:text-underline-width=\"auto\" \
+                 style:text-underline-color=\"font-color\" \
+                 style:text-line-through-style=\"{}\"",
+                i + 1,
+                if *bold { "bold" } else { "normal" },
+                if *italic { "italic" } else { "normal" },
+                if *underline { "solid" } else { "none" },
+                if *strike { "solid" } else { "none" },
+            ));
+            if let Some(color) = color {
+                out.push_str(&format!(" fo:color=\"#{color:06X}\""));
+            }
+            out.push_str("/></style:style>");
+        }
+        for (i, kinds) in self.lists.iter().enumerate() {
+            out.push_str(&format!("<text:list-style style:name=\"L{}\">", i + 1));
+            for (level, kind) in kinds.iter().enumerate() {
+                let n = level + 1;
+                let indent_cm = 0.635 * n as f64;
+                let props = format!(
+                    "<style:list-level-properties \
+                     text:list-level-position-and-space-mode=\"label-alignment\" \
+                     text:min-label-width=\"0.635cm\">\
+                     <style:list-level-label-alignment \
+                     text:label-followed-by=\"listtab\" \
+                     text:list-tab-stop-position=\"{indent_cm:.3}cm\" \
+                     fo:text-indent=\"-0.635cm\" \
+                     fo:margin-left=\"{indent_cm:.3}cm\"/>\
+                     </style:list-level-properties>\
+                     <style:text-properties style:font-name=\"Liberation Sans\"/>"
+                );
+                match kind {
+                    ListKind::Numbered => out.push_str(&format!(
+                        "<text:list-level-style-number text:level=\"{n}\" \
+                         style:num-format=\"1\" style:num-suffix=\".\">\
+                         {props}</text:list-level-style-number>"
+                    )),
+                    _ => out.push_str(&format!(
+                        "<text:list-level-style-bullet text:level=\"{n}\" \
+                         text:bullet-char=\"{}\">\
+                         {props}</text:list-level-style-bullet>",
+                        if level % 2 == 0 {
+                            "\u{2022}"
+                        } else {
+                            "\u{2013}"
+                        }
+                    )),
+                }
+            }
+            out.push_str("</text:list-style>");
+        }
+        // One table style: full text width, aligned to margins.
+        out.push_str(&format!(
+            "<style:style style:name=\"Ta1\" style:family=\"table\">\
+             <style:table-properties style:width=\"{ODT_TEXT_WIDTH_CM}cm\" \
+             table:align=\"margins\"/></style:style>"
+        ));
+        for (i, width) in self.columns.iter().enumerate() {
+            out.push_str(&format!(
+                "<style:style style:name=\"Co{}\" style:family=\"table-column\">\
+                 <style:table-column-properties style:column-width=\"{width}\"/>\
+                 </style:style>",
+                i + 1
+            ));
+        }
+        for (i, header) in self.cells.iter().enumerate() {
+            out.push_str(&format!(
+                "<style:style style:name=\"Ce{}\" style:family=\"table-cell\">\
+                 <style:table-cell-properties fo:padding=\"0.097cm\" \
+                 fo:border=\"0.05pt solid #b0b7c3\" style:vertical-align=\"top\"",
+                i + 1
+            ));
+            if *header {
+                out.push_str(" fo:background-color=\"#d9e2f3\"");
+            }
+            out.push_str("/></style:style>");
+        }
+        out.push_str("</office:automatic-styles>");
+        out
+    }
+}
+
+fn odt_runs_xml(para: &Paragraph, styles: &mut OdtStyles) -> String {
+    // Effective run style, matching the Writer surface: a run
+    // at the default 11pt inherits the paragraph style's size
+    // (so a Title/Heading run is not exported at body size),
+    // and paragraph-style boldness cannot be un-bolded.
+    let (base_pt, style_bold) = para.style.defaults();
+    let mut out = String::new();
+    for run in &para.runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let mut effective = run.style;
+        if effective.size_pt == 11.0 {
+            effective.size_pt = base_pt;
+        }
+        effective.bold = effective.bold || style_bold;
+        let name = styles.text_style(&effective);
+        out.push_str(&format!(
+            "<text:span text:style-name=\"{name}\">{}</text:span>",
+            odf_inline_text(&run.text)
+        ));
+    }
+    out
+}
+
+/// One paragraph. Headings outside lists are `text:h` with an
+/// outline level; inside a list the paragraph style name
+/// carries the heading (a `text:h` list item would lose its
+/// list membership in our importer).
+fn odt_paragraph_xml(para: &Paragraph, styles: &mut OdtStyles, in_list: bool) -> String {
+    let name = styles.para_style(para);
+    let runs = odt_runs_xml(para, styles);
+    let outline = match para.style {
+        ParaStyle::Heading1 => Some(1),
+        ParaStyle::Heading2 => Some(2),
+        ParaStyle::Heading3 => Some(3),
+        _ => None,
+    };
+    match outline {
+        Some(level) if !in_list => {
+            if runs.is_empty() {
+                format!("<text:h text:style-name=\"{name}\" text:outline-level=\"{level}\"/>")
+            } else {
+                format!(
+                    "<text:h text:style-name=\"{name}\" text:outline-level=\"{level}\">\
+                     {runs}</text:h>"
+                )
+            }
+        }
+        _ => {
+            if runs.is_empty() {
+                format!("<text:p text:style-name=\"{name}\"/>")
+            } else {
+                format!("<text:p text:style-name=\"{name}\">{runs}</text:p>")
+            }
+        }
+    }
+}
+
+/// Nested `text:list` for one contiguous group of list
+/// paragraphs. Levels deeper than the previous item nest
+/// inside its `text:list-item`; a level jump (or a group
+/// starting above level 0) nests through paragraph-less
+/// wrapper items so the model level round-trips exactly
+/// (LibreOffice shows those wrappers as empty bullets).
+fn odt_list_xml(items: &[&Paragraph], style_name: &str, styles: &mut OdtStyles) -> String {
+    fn level_of(para: &Paragraph) -> u8 {
+        para.level.min(4)
+    }
+    fn build(
+        items: &[&Paragraph],
+        pos: &mut usize,
+        level: u8,
+        style_name: &str,
+        styles: &mut OdtStyles,
+        out: &mut String,
+    ) {
+        out.push_str(&format!("<text:list text:style-name=\"{style_name}\">"));
+        while *pos < items.len() && level_of(items[*pos]) >= level {
+            out.push_str("<text:list-item>");
+            if level_of(items[*pos]) == level {
+                out.push_str(&odt_paragraph_xml(items[*pos], styles, true));
+                *pos += 1;
+            }
+            if *pos < items.len() && level_of(items[*pos]) > level {
+                build(items, pos, level + 1, style_name, styles, out);
+            }
+            out.push_str("</text:list-item>");
+        }
+        out.push_str("</text:list>");
+    }
+    let mut out = String::new();
+    let mut pos = 0;
+    build(items, &mut pos, 0, style_name, styles, &mut out);
+    out
+}
+
+fn odt_table_xml(table: &Table, index: usize, styles: &mut OdtStyles) -> String {
+    let cols = table.cols().max(1);
+    // Column weights -> cm across the text width.
+    let total: f32 = (0..cols)
+        .map(|c| table.col_weights.get(c).copied().unwrap_or(1.0).max(0.05))
+        .sum();
+    let mut out = format!(
+        "<table:table table:name=\"Table{}\" table:style-name=\"Ta1\">",
+        index + 1
+    );
+    for c in 0..cols {
+        let w = table.col_weights.get(c).copied().unwrap_or(1.0).max(0.05);
+        let cm = format!("{:.3}cm", f64::from(w / total) * ODT_TEXT_WIDTH_CM);
+        let name = styles.column_style(cm);
+        out.push_str(&format!(
+            "<table:table-column table:style-name=\"{name}\"/>"
+        ));
+    }
+    let row_xml = |ri: usize, row: &[String], styles: &mut OdtStyles| -> String {
+        let header = ri == 0 && table.header_row;
+        let cell_name = styles.cell_style(header);
+        let mut out = String::from("<table:table-row>");
+        for c in 0..cols {
+            let text = row.get(c).map(|s| s.as_str()).unwrap_or("");
+            out.push_str(&format!(
+                "<table:table-cell table:style-name=\"{cell_name}\">"
+            ));
+            // Cell text is plain in the model; newlines become
+            // separate cell paragraphs, header cells are bold.
+            let style = CharStyle {
+                bold: header,
+                ..Default::default()
+            };
+            for line in text.split('\n') {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if line.is_empty() {
+                    out.push_str("<text:p/>");
+                } else {
+                    let name = styles.text_style(&style);
+                    out.push_str(&format!(
+                        "<text:p><text:span text:style-name=\"{name}\">{}</text:span></text:p>",
+                        odf_inline_text(line)
+                    ));
+                }
+            }
+            out.push_str("</table:table-cell>");
+        }
+        out.push_str("</table:table-row>");
+        out
+    };
+    if table.cells.is_empty() {
+        out.push_str(&row_xml(0, &[], styles));
+    } else {
+        for (ri, row) in table.cells.iter().enumerate() {
+            if ri == 0 && table.header_row {
+                out.push_str("<table:table-header-rows>");
+                out.push_str(&row_xml(ri, row, styles));
+                out.push_str("</table:table-header-rows>");
+            } else {
+                out.push_str(&row_xml(ri, row, styles));
+            }
+        }
+    }
+    out.push_str("</table:table>");
+    out
+}
+
+fn odt_content_xml(doc: &Document) -> String {
+    let mut styles = OdtStyles::default();
+    // Body first so every referenced style is collected, then
+    // assemble with the automatic-styles block.
+    let mut body = String::new();
+    let mut table_index = 0usize;
+    let mut i = 0;
+    while i < doc.blocks.len() {
+        match &doc.blocks[i] {
+            Block::Para(p) if p.list != ListKind::None => {
+                // One list per contiguous group; a kind change
+                // at a level the group already uses starts a
+                // new list (numbering restarts, bullet ->
+                // numbered transitions stay honest).
+                let mut kinds = [ListKind::Bullet; 5];
+                let mut seen = [false; 5];
+                let mut items: Vec<&Paragraph> = Vec::new();
+                while i < doc.blocks.len() {
+                    let Block::Para(q) = &doc.blocks[i] else {
+                        break;
+                    };
+                    if q.list == ListKind::None {
+                        break;
+                    }
+                    let level = usize::from(q.level.min(4));
+                    if seen[level] && kinds[level] != q.list {
+                        break;
+                    }
+                    seen[level] = true;
+                    kinds[level] = q.list;
+                    items.push(q);
+                    i += 1;
+                }
+                // Levels the group never uses inherit the
+                // nearest shallower kind (bullet by default).
+                for level in 1..5 {
+                    if !seen[level] {
+                        kinds[level] = kinds[level - 1];
+                    }
+                }
+                let name = styles.list_style(kinds);
+                body.push_str(&odt_list_xml(&items, &name, &mut styles));
+            }
+            Block::Para(p) => {
+                body.push_str(&odt_paragraph_xml(p, &mut styles, false));
+                i += 1;
+            }
+            Block::Table(t) => {
+                body.push_str(&odt_table_xml(t, table_index, &mut styles));
+                table_index += 1;
+                i += 1;
+            }
+        }
+    }
+    if body.is_empty() {
+        body.push_str("<text:p/>");
+    }
+    format!(
+        "{XML_DECL}<office:document-content {ODF_NS} office:version=\"1.2\">\
+         <office:scripts/>\
+         <office:font-face-decls>\
+         <style:font-face style:name=\"Liberation Sans\" \
+         svg:font-family=\"&apos;Liberation Sans&apos;\" \
+         style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
+         </office:font-face-decls>{}\
+         <office:body><office:text>\
+         <text:sequence-decls>\
+         <text:sequence-decl text:display-outline-level=\"0\" text:name=\"Illustration\"/>\
+         <text:sequence-decl text:display-outline-level=\"0\" text:name=\"Table\"/>\
+         <text:sequence-decl text:display-outline-level=\"0\" text:name=\"Text\"/>\
+         <text:sequence-decl text:display-outline-level=\"0\" text:name=\"Drawing\"/>\
+         </text:sequence-decls>{body}</office:text></office:body>\
+         </office:document-content>",
+        styles.automatic_styles_xml()
+    )
+}
+
+fn odt_styles_xml() -> String {
+    // Named paragraph styles mirroring the `.docx` styles
+    // (same sizes; no colour, so a run with no colour of its
+    // own round-trips as none instead of inheriting one).
+    format!(
+        "{XML_DECL}<office:document-styles {ODF_NS} office:version=\"1.2\">\
+         <office:font-face-decls>\
+         <style:font-face style:name=\"Liberation Sans\" \
+         svg:font-family=\"&apos;Liberation Sans&apos;\" \
+         style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
+         </office:font-face-decls>\
+         <office:styles>\
+         <style:default-style style:family=\"paragraph\">\
+         <style:paragraph-properties style:tab-stop-distance=\"1.25cm\"/>\
+         <style:text-properties style:font-name=\"Liberation Sans\" \
+         fo:font-size=\"11pt\" fo:language=\"en\" fo:country=\"US\"/>\
+         </style:default-style>\
+         <style:style style:name=\"Standard\" style:family=\"paragraph\" \
+         style:class=\"text\"/>\
+         <style:style style:name=\"Title\" style:display-name=\"Title\" \
+         style:family=\"paragraph\" style:parent-style-name=\"Standard\" \
+         style:next-style-name=\"Standard\" style:class=\"chapter\">\
+         <style:paragraph-properties fo:margin-top=\"0cm\" \
+         fo:margin-bottom=\"0.35cm\" fo:keep-with-next=\"always\"/>\
+         <style:text-properties fo:font-size=\"26pt\" fo:font-weight=\"bold\"/>\
+         </style:style>\
+         <style:style style:name=\"Heading\" style:family=\"paragraph\" \
+         style:parent-style-name=\"Standard\" \
+         style:next-style-name=\"Standard\" style:class=\"text\">\
+         <style:paragraph-properties fo:margin-top=\"0.42cm\" \
+         fo:margin-bottom=\"0.21cm\" fo:keep-with-next=\"always\"/>\
+         <style:text-properties fo:font-size=\"14pt\" fo:font-weight=\"bold\"/>\
+         </style:style>\
+         <style:style style:name=\"Heading_20_1\" \
+         style:display-name=\"Heading 1\" style:family=\"paragraph\" \
+         style:parent-style-name=\"Heading\" \
+         style:next-style-name=\"Standard\" style:class=\"text\" \
+         style:default-outline-level=\"1\">\
+         <style:text-properties fo:font-size=\"17pt\" fo:font-weight=\"bold\"/>\
+         </style:style>\
+         <style:style style:name=\"Heading_20_2\" \
+         style:display-name=\"Heading 2\" style:family=\"paragraph\" \
+         style:parent-style-name=\"Heading\" \
+         style:next-style-name=\"Standard\" style:class=\"text\" \
+         style:default-outline-level=\"2\">\
+         <style:text-properties fo:font-size=\"14pt\" fo:font-weight=\"bold\"/>\
+         </style:style>\
+         <style:style style:name=\"Heading_20_3\" \
+         style:display-name=\"Heading 3\" style:family=\"paragraph\" \
+         style:parent-style-name=\"Heading\" \
+         style:next-style-name=\"Standard\" style:class=\"text\" \
+         style:default-outline-level=\"3\">\
+         <style:text-properties fo:font-size=\"12pt\" fo:font-weight=\"bold\"/>\
+         </style:style>\
+         <style:style style:name=\"Quotations\" \
+         style:display-name=\"Quotations\" style:family=\"paragraph\" \
+         style:parent-style-name=\"Standard\" \
+         style:next-style-name=\"Standard\" style:class=\"text\">\
+         <style:paragraph-properties fo:margin-left=\"1cm\" \
+         fo:margin-right=\"1cm\" fo:margin-top=\"0.21cm\" \
+         fo:margin-bottom=\"0.21cm\"/>\
+         <style:text-properties fo:font-style=\"italic\"/>\
+         </style:style>\
+         <style:style style:name=\"Caption\" style:display-name=\"Caption\" \
+         style:family=\"paragraph\" style:parent-style-name=\"Standard\" \
+         style:next-style-name=\"Standard\" style:class=\"text\">\
+         <style:paragraph-properties fo:margin-top=\"0.21cm\" \
+         fo:margin-bottom=\"0.21cm\"/>\
+         <style:text-properties fo:font-size=\"9.5pt\" fo:font-style=\"italic\"/>\
+         </style:style>\
+         </office:styles>\
+         <office:automatic-styles>\
+         <style:page-layout style:name=\"PM1\">\
+         <style:page-layout-properties fo:page-width=\"21.59cm\" \
+         fo:page-height=\"27.94cm\" style:print-orientation=\"portrait\" \
+         fo:margin-top=\"2.54cm\" fo:margin-bottom=\"2.54cm\" \
+         fo:margin-left=\"2.54cm\" fo:margin-right=\"2.54cm\"/>\
+         </style:page-layout></office:automatic-styles>\
+         <office:master-styles>\
+         <style:master-page style:name=\"Default\" \
+         style:page-layout-name=\"PM1\"/></office:master-styles>\
+         </office:document-styles>"
+    )
+}
+
+/// Export a Writer document as `.odt` bytes.
+pub fn export_odt(doc: &Document) -> Vec<u8> {
+    let mut zip = ZipWriter::new();
+    // ODF package rule: `mimetype` first and stored
+    // (uncompressed, no extra field) so the type is sniffable.
+    zip.add_file("mimetype", ODT_MIME.as_bytes(), false);
+    zip.add_file(
+        "META-INF/manifest.xml",
+        odf_manifest_xml(ODT_MIME).as_bytes(),
+        true,
+    );
+    zip.add_file("content.xml", odt_content_xml(doc).as_bytes(), true);
+    zip.add_file("styles.xml", odt_styles_xml().as_bytes(), true);
+    zip.add_file("meta.xml", odf_meta_xml(&doc.title).as_bytes(), true);
+    zip.add_file("settings.xml", odf_settings_xml().as_bytes(), true);
     zip.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import::{detect_kind, import_docx_bytes, import_xlsx_bytes, ImportKind};
+    use crate::import::{
+        detect_kind, import_docx_bytes, import_odt_bytes, import_xlsx_bytes, ImportKind,
+    };
     use crate::writer::{Run, Table};
 
     fn part(bytes: &[u8], name: &str) -> String {
@@ -3754,6 +4479,61 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_merges_round_trip() {
+        let mut sheet = Sheet::new("Merged");
+        sheet.set(CellAddr::new(0, 0), "Quarterly report");
+        sheet.set(CellAddr::new(1, 0), "dropped by merge");
+        sheet.set(CellAddr::new(0, 1), "Region");
+        sheet.set(CellAddr::new(3, 3), "42");
+        assert!(sheet.merge_cells(CellAddr::new(0, 0), CellAddr::new(2, 0)));
+        // Vertical merge with a styled covered cell, and an
+        // empty-anchor merge extending past the last cell.
+        assert!(sheet.merge_cells(CellAddr::new(3, 1), CellAddr::new(3, 3)));
+        sheet.set_format(
+            CellAddr::new(3, 2),
+            CellFormat {
+                fill: Some(0xFFF2CC),
+                ..Default::default()
+            },
+        );
+        assert!(sheet.merge_cells(CellAddr::new(0, 5), CellAddr::new(4, 6)));
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains(
+                "<mergeCells count=\"3\"><mergeCell ref=\"A1:C1\"/>\
+                 <mergeCell ref=\"D2:D4\"/><mergeCell ref=\"A6:E7\"/></mergeCells>"
+            ),
+            "{xml}"
+        );
+        // Schema order: mergeCells after sheetData.
+        assert!(
+            xml.find("</sheetData>").unwrap() < xml.find("<mergeCells").unwrap(),
+            "{xml}"
+        );
+        // Dimension spans the empty-anchor merge.
+        assert!(xml.contains("<dimension ref=\"A1:E7\"/>"), "{xml}");
+        // Covered value never written; covered style kept.
+        assert!(!xml.contains("dropped by merge"), "{xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport merges");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            back[0].merges,
+            vec![
+                // Model order is (col, row) sorted.
+                (CellAddr::new(0, 0), CellAddr::new(2, 0)),
+                (CellAddr::new(0, 5), CellAddr::new(4, 6)),
+                (CellAddr::new(3, 1), CellAddr::new(3, 3)),
+            ]
+        );
+        assert_eq!(
+            back[0].value(CellAddr::new(0, 0)),
+            CellValue::Text("Quarterly report".into())
+        );
+        assert_eq!(back[0].format(CellAddr::new(3, 2)).fill, Some(0xFFF2CC));
+    }
+
+    #[test]
     fn xlsx_sheet_names_sanitised_and_empty_workbook() {
         let sheets = vec![
             Sheet::new("Bad/Name: [x]"),
@@ -3783,6 +4563,14 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(back.title, "Harbor Launch Brief");
         assert!(back.plain_text().contains("Writer, Sheets and Slides"));
+
+        let bytes = export_odt(&Document::demo());
+        assert_odf_package(&bytes, "application/vnd.oasis.opendocument.text");
+        let (back, report) = import_odt_bytes(&bytes).expect("demo odt");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back.title, "Harbor Launch Brief");
+        assert_eq!(back.blocks.len(), Document::demo().blocks.len());
+        assert_eq!(back.plain_text(), Document::demo().plain_text());
 
         let bytes = export_xlsx(&[Sheet::demo()], 0);
         let (sheets, report) = import_xlsx_bytes(&bytes).expect("demo xlsx");
@@ -4130,6 +4918,59 @@ mod tests {
             "CONCAT(\"say \"\"hi\"\"\";[.A1])"
         );
     }
+    #[test]
+    fn xlsx_xlookup_written_with_future_prefix_and_round_trips() {
+        // Bare XLOOKUP would be #NAME? in Excel; the file format
+        // spelling is _xlfn.XLOOKUP, and our importer strips it.
+        assert_eq!(
+            xlsx_formula_text("XLOOKUP(A1,B1:B3,C1:C3)"),
+            "_xlfn.XLOOKUP(A1,B1:B3,C1:C3)"
+        );
+        assert_eq!(
+            xlsx_formula_text("xlookup(A1,B1:B3,C1:C3)+SUM(A1:A3)"),
+            "_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+SUM(A1:A3)"
+        );
+        // String literals and longer identifiers are untouched.
+        assert_eq!(
+            xlsx_formula_text("CONCAT(\"XLOOKUP(\",A1)"),
+            "CONCAT(\"XLOOKUP(\",A1)"
+        );
+        assert_eq!(xlsx_formula_text("MYXLOOKUP(A1)"), "MYXLOOKUP(A1)");
+
+        let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");
+        sheet.set(
+            CellAddr::parse("D1").unwrap(),
+            "=XLOOKUP(\"pear\",A1:A2,B1:B2)",
+        );
+        sheet.set(
+            CellAddr::parse("D2").unwrap(),
+            "=HLOOKUP(\"pear\",A1:B2,2,FALSE)",
+        );
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("_xlfn.XLOOKUP("), "{xml}");
+        assert!(xml.contains("HLOOKUP("), "{xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlookup");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D1").unwrap()),
+            "=XLOOKUP(\"pear\",A1:A2,B1:B2)"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D1").unwrap()),
+            CellValue::Number(4.0)
+        );
+        // ODS carries the plain OpenFormula name.
+        assert_eq!(
+            crabby_formula_to_odf("XLOOKUP(A1,B1:B3,C1:C3)"),
+            "XLOOKUP([.A1];[.B1:.B3];[.C1:.C3])"
+        );
+    }
+
     #[test]
     fn pptx_round_trips_through_importer() {
         use crate::import::import_pptx_bytes;
@@ -4630,6 +5471,291 @@ mod tests {
             texts.contains(&"Up") && texts.contains(&"Down"),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn odt_round_trips_through_importer() {
+        let mut doc = Document::new("Quarterly <Report> & Notes");
+        doc.blocks = vec![
+            Block::Para(Paragraph::styled("Quarterly Report", ParaStyle::Title)),
+            Block::Para(Paragraph::from_runs(
+                vec![
+                    Run::new("Revenue grew "),
+                    Run::bold("12%"),
+                    Run::styled(
+                        " — see notes.\tDetails\nsecond line",
+                        CharStyle {
+                            italic: true,
+                            underline: true,
+                            color: Some(0xC00000),
+                            size_pt: 10.0,
+                            ..Default::default()
+                        },
+                    ),
+                    Run::styled(
+                        " struck",
+                        CharStyle {
+                            strike: true,
+                            ..Default::default()
+                        },
+                    ),
+                ],
+                ParaStyle::Normal,
+            )),
+            Block::Para(Paragraph::styled("Findings", ParaStyle::Heading1)),
+            Block::Para(Paragraph::styled("Detail", ParaStyle::Heading2)),
+            Block::Para(Paragraph::styled("Fine print", ParaStyle::Heading3)),
+            Block::Para({
+                let mut p = Paragraph::new("First finding");
+                p.list = ListKind::Bullet;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Nested finding");
+                p.list = ListKind::Bullet;
+                p.level = 1;
+                p
+            }),
+            // Bullet -> numbered at the same level starts a new
+            // list, as does the restart after the table below.
+            Block::Para({
+                let mut p = Paragraph::new("Step one");
+                p.list = ListKind::Numbered;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Step two");
+                p.list = ListKind::Numbered;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::styled("Centered quote", ParaStyle::Quote);
+                p.align = Align::Center;
+                p.space_after_pt = 12.0;
+                p
+            }),
+            Block::Table({
+                let mut t = Table::new(2, 2);
+                t.col_weights = vec![2.0, 1.0];
+                t.set(0, 0, "Region");
+                t.set(0, 1, "Sales");
+                t.set(1, 0, "North\n(second line)");
+                t.set(1, 1, "42");
+                t
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Restarted step");
+                p.list = ListKind::Numbered;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::styled("Figure 1", ParaStyle::Caption);
+                p.align = Align::Right;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Justified body text.");
+                p.align = Align::Justify;
+                p
+            }),
+        ];
+
+        let bytes = export_odt(&doc);
+        assert_eq!(detect_kind(&bytes).unwrap(), ImportKind::Odt);
+        assert_odf_package(&bytes, "application/vnd.oasis.opendocument.text");
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("<text:h "), "{content}");
+        assert!(content.contains("text:outline-level=\"1\""), "{content}");
+        assert!(content.contains("<text:tab/>"), "{content}");
+        assert!(content.contains("<text:line-break/>"), "{content}");
+        assert!(content.contains("<table:table-header-rows>"), "{content}");
+        // Bullet group + numbered group + restarted numbered
+        // group: two deduplicated list styles, and four list
+        // elements (the bullet group nests one level).
+        assert_eq!(content.matches("<text:list-style ").count(), 2, "{content}");
+        assert_eq!(content.matches("<text:list ").count(), 4, "{content}");
+        let styles = part(&bytes, "styles.xml");
+        assert!(styles.contains("Heading_20_1"), "{styles}");
+        assert!(styles.contains("Quotations"), "{styles}");
+
+        let (back, report) = import_odt_bytes(&bytes).expect("reimport odt");
+        assert_eq!(report.title.as_deref(), Some("Quarterly <Report> & Notes"));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back.blocks.len(), doc.blocks.len());
+        assert_eq!(back.plain_text(), doc.plain_text());
+
+        let Block::Para(title) = &back.blocks[0] else {
+            panic!("title block");
+        };
+        assert_eq!(title.style, ParaStyle::Title);
+        assert_eq!(title.text(), "Quarterly Report");
+
+        let Block::Para(body) = &back.blocks[1] else {
+            panic!("body block");
+        };
+        assert_eq!(
+            body.text(),
+            "Revenue grew 12% — see notes.\tDetails\nsecond line struck"
+        );
+        assert!(body.runs.iter().any(|r| r.text == "12%" && r.style.bold));
+        let styled = body
+            .runs
+            .iter()
+            .find(|r| r.text.contains("see notes"))
+            .unwrap();
+        assert!(styled.style.italic && styled.style.underline);
+        assert_eq!(styled.style.color, Some(0xC00000));
+        assert_eq!(styled.style.size_pt, 10.0);
+        assert!(body.runs.last().unwrap().style.strike);
+        // A run with no colour of its own stays colourless.
+        assert_eq!(body.runs[0].style.color, None);
+
+        for (idx, style) in [
+            (2, ParaStyle::Heading1),
+            (3, ParaStyle::Heading2),
+            (4, ParaStyle::Heading3),
+        ] {
+            let Block::Para(heading) = &back.blocks[idx] else {
+                panic!("heading block {idx}");
+            };
+            assert_eq!(heading.style, style);
+        }
+        // Heading runs export at the paragraph style's size
+        // and boldness (the model run itself is default 11pt),
+        // so they do not render at body size in LibreOffice.
+        let Block::Para(heading) = &back.blocks[2] else {
+            panic!("heading block");
+        };
+        assert!(heading.runs[0].style.bold);
+        assert_eq!(heading.runs[0].style.size_pt, 17.0);
+
+        let lists: Vec<(ListKind, u8)> = back.blocks[5..9]
+            .iter()
+            .map(|b| match b {
+                Block::Para(p) => (p.list, p.level),
+                _ => panic!("list block"),
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                (ListKind::Bullet, 0),
+                (ListKind::Bullet, 1),
+                (ListKind::Numbered, 0),
+                (ListKind::Numbered, 0),
+            ]
+        );
+
+        let Block::Para(quote) = &back.blocks[9] else {
+            panic!("quote block");
+        };
+        assert_eq!(quote.style, ParaStyle::Quote);
+        assert_eq!(quote.align, Align::Center);
+        assert_eq!(quote.space_after_pt, 12.0);
+
+        let Block::Table(table) = &back.blocks[10] else {
+            panic!("table block");
+        };
+        assert!(table.header_row);
+        assert_eq!(table.get(0, 0), Some("Region"));
+        assert_eq!(table.get(1, 0), Some("North\n(second line)"));
+        assert_eq!(table.get(1, 1), Some("42"));
+        assert!(table.col_weights[0] > table.col_weights[1] * 1.9);
+
+        let Block::Para(restarted) = &back.blocks[11] else {
+            panic!("restarted block");
+        };
+        assert_eq!(restarted.list, ListKind::Numbered);
+
+        let Block::Para(caption) = &back.blocks[12] else {
+            panic!("caption block");
+        };
+        assert_eq!(caption.style, ParaStyle::Caption);
+        assert_eq!(caption.align, Align::Right);
+
+        let Block::Para(justified) = &back.blocks[13] else {
+            panic!("justified block");
+        };
+        assert_eq!(justified.align, Align::Justify);
+    }
+
+    #[test]
+    fn odt_empty_document_escaping_and_whitespace() {
+        let mut doc = Document::new("Empty");
+        doc.blocks.clear();
+        let bytes = export_odt(&doc);
+        assert_odf_package(&bytes, "application/vnd.oasis.opendocument.text");
+        let (back, _) = import_odt_bytes(&bytes).expect("reimport empty");
+        assert_eq!(back.blocks.len(), 1);
+
+        // Leading/trailing/repeated spaces survive via text:s;
+        // XML-illegal controls are stripped.
+        let doc = Document::from_plain_text(
+            "Escapes",
+            "  a < b & c > d  \"quoted\" \u{1}bell\n\tindented",
+        );
+        let bytes = export_odt(&doc);
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("a &lt; b &amp; c &gt; d"), "{content}");
+        assert!(content.contains("<text:s text:c=\"2\"/>"), "{content}");
+        assert!(!content.contains('\u{1}'), "control char stripped");
+        let (back, _) = import_odt_bytes(&bytes).expect("reimport escapes");
+        assert_eq!(
+            back.plain_text(),
+            "  a < b & c > d  \"quoted\" bell\n\tindented"
+        );
+    }
+
+    #[test]
+    fn odt_list_level_jumps_and_mixed_levels() {
+        let mut doc = Document::new("Lists");
+        let item = |text: &str, list: ListKind, level: u8| {
+            let mut p = Paragraph::new(text);
+            p.list = list;
+            p.level = level;
+            Block::Para(p)
+        };
+        doc.blocks = vec![
+            // Group starting above level 0, then a jump back.
+            item("deep first", ListKind::Bullet, 2),
+            item("shallow", ListKind::Bullet, 0),
+            // Numbered parent with bullet children in one list.
+            item("parent", ListKind::Numbered, 0),
+            item("child", ListKind::Bullet, 1),
+            item("parent two", ListKind::Numbered, 0),
+        ];
+        let bytes = export_odt(&doc);
+        let (back, report) = import_odt_bytes(&bytes).expect("reimport lists");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let lists: Vec<(String, ListKind, u8)> = back
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Para(p) => (p.text(), p.list, p.level),
+                _ => panic!("list block"),
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                ("deep first".to_string(), ListKind::Bullet, 2),
+                ("shallow".to_string(), ListKind::Bullet, 0),
+                ("parent".to_string(), ListKind::Numbered, 0),
+                ("child".to_string(), ListKind::Bullet, 1),
+                ("parent two".to_string(), ListKind::Numbered, 0),
+            ]
+        );
+    }
+
+    /// Writes a rich `.odt` fixture for external validation
+    /// (e.g. LibreOffice headless conversion) when
+    /// `CRABBY_ODT_FIXTURE` names a path; a no-op otherwise.
+    #[test]
+    fn odt_fixture_for_external_validation() {
+        let Ok(path) = std::env::var("CRABBY_ODT_FIXTURE") else {
+            return;
+        };
+        std::fs::write(path, export_odt(&Document::demo())).expect("write odt fixture");
     }
 
     /// Writes a rich `.odp` fixture for external validation

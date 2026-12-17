@@ -65,6 +65,25 @@ impl Source {
             Source::Demo => "Demo",
         }
     }
+    /// Stable lowercase token for the on-disk store (v2+).
+    /// Never localise or rename these: old stores must load.
+    pub fn token(self) -> &'static str {
+        match self {
+            Source::Captured => "captured",
+            Source::Manual => "manual",
+            Source::Agent => "agent",
+            Source::Demo => "demo",
+        }
+    }
+    pub fn from_token(token: &str) -> Option<Source> {
+        match token {
+            "captured" => Some(Source::Captured),
+            "manual" => Some(Source::Manual),
+            "agent" => Some(Source::Agent),
+            "demo" => Some(Source::Demo),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -590,25 +609,121 @@ impl History {
     }
 
     /// Insert a fully-formed entry (persistence/demo load).
+    /// Invalid entries are refused rather than trusted: empty
+    /// or oversized text, a zero/duplicate id, or text that is
+    /// already present (the existing copy absorbs the pin and
+    /// the larger copy count, mirroring `add`'s dedupe). This
+    /// keeps a hand-edited or corrupt store from breaking the
+    /// id/text uniqueness the rest of the model relies on.
     pub fn insert_entry(&mut self, mut entry: Entry) {
         // Never trust a stored flag: re-detect so a hand-edited
         // or legacy store cannot smuggle a secret in unmasked.
         entry.sensitive = entry.sensitive || looks_sensitive(&entry.text);
-        self.next_id = self.next_id.max(entry.id + 1);
+        if entry.id == 0
+            || entry.text.trim().is_empty()
+            || entry.text.len() > MAX_ENTRY_BYTES
+            || self.entries.iter().any(|e| e.id == entry.id)
+        {
+            return;
+        }
+        self.next_id = self.next_id.max(entry.id.saturating_add(1));
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.text == entry.text) {
+            existing.pinned |= entry.pinned;
+            existing.copy_count = existing.copy_count.max(entry.copy_count);
+            existing.sensitive |= entry.sensitive;
+            return;
+        }
         self.entries.push(entry);
-        self.entries.sort_by_key(|e| -e.created_unix);
+        self.sort_newest_first();
         self.enforce_cap();
     }
 
+    /// Bulk-load fully-formed entries (store recovery): one
+    /// sort and one cap pass instead of `insert_entry` per
+    /// entry. Newest copy wins each id and each exact text;
+    /// a dropped duplicate still contributes its pin and copy
+    /// count to the survivor. Returns how many entries were
+    /// dropped as duplicates (invalid entries are dropped
+    /// silently, as in `insert_entry`).
+    pub fn load_entries(&mut self, entries: Vec<Entry>) -> usize {
+        let mut incoming: Vec<Entry> = entries
+            .into_iter()
+            .filter(|e| e.id != 0 && !e.text.trim().is_empty() && e.text.len() <= MAX_ENTRY_BYTES)
+            .map(|mut e| {
+                e.sensitive = e.sensitive || looks_sensitive(&e.text);
+                e
+            })
+            .collect();
+        // Newest first; id breaks ties so the result does not
+        // depend on file order for same-second entries.
+        incoming.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then(b.id.cmp(&a.id)));
+        // Hash indexes keep a full-store load linear; the
+        // naive per-entry scan is quadratic at the store
+        // bound (5,000 entries, most of them pinned-exempt).
+        let mut seen_ids: std::collections::HashSet<u64> =
+            self.entries.iter().map(|e| e.id).collect();
+        let mut index_by_text: std::collections::HashMap<String, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.text.clone(), i))
+            .collect();
+        let mut duplicates = 0;
+        for entry in incoming {
+            self.next_id = self.next_id.max(entry.id.saturating_add(1));
+            if !seen_ids.insert(entry.id) {
+                duplicates += 1;
+                continue;
+            }
+            if let Some(&index) = index_by_text.get(&entry.text) {
+                let existing = &mut self.entries[index];
+                existing.pinned |= entry.pinned;
+                existing.copy_count = existing.copy_count.max(entry.copy_count);
+                existing.sensitive |= entry.sensitive;
+                duplicates += 1;
+                continue;
+            }
+            index_by_text.insert(entry.text.clone(), self.entries.len());
+            self.entries.push(entry);
+        }
+        self.sort_newest_first();
+        self.enforce_cap();
+        duplicates
+    }
+
+    fn sort_newest_first(&mut self) {
+        // Comparator form, not `-created_unix`: a corrupt
+        // store can carry i64::MIN, which would overflow.
+        self.entries
+            .sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then(b.id.cmp(&a.id)));
+    }
+
     fn enforce_cap(&mut self) {
-        // Pinned entries are exempt; drop oldest unpinned first.
-        while self.entries.iter().filter(|e| !e.pinned).count() > self.cap {
-            if let Some(pos) = self.entries.iter().rposition(|e| !e.pinned) {
-                self.entries.remove(pos);
-            } else {
+        // Pinned entries are exempt; drop oldest unpinned
+        // first. Entries are newest-first, so the excess
+        // unpinned entries are the last ones; one linear
+        // pass (bulk load can arrive thousands over cap).
+        let unpinned = self.entries.iter().filter(|e| !e.pinned).count();
+        let mut excess = unpinned.saturating_sub(self.cap);
+        if excess == 0 {
+            return;
+        }
+        let mut drop = vec![false; self.entries.len()];
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            if excess == 0 {
                 break;
             }
+            if !entry.pinned {
+                drop[index] = true;
+                excess -= 1;
+            }
         }
+        let mut index = 0;
+        self.entries.retain(|_| {
+            let keep = !drop[index];
+            index += 1;
+            keep
+        });
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -1316,5 +1431,44 @@ mod tests {
         assert_eq!((added, skipped), (1, 2));
         assert!(h.entries.iter().all(|e| !e.sensitive));
         assert!(h.search("three").len() == 1);
+    }
+
+    #[test]
+    fn insert_entry_refuses_invalid_and_merges_duplicates() {
+        fn entry(id: u64, text: &str, pinned: bool, copies: u32) -> Entry {
+            Entry {
+                id,
+                text: text.into(),
+                kind: classify(text),
+                pinned,
+                created_unix: id as i64,
+                source: Source::Manual,
+                sensitive: false,
+                copy_count: copies,
+            }
+        }
+        let mut h = History::new(50);
+        h.insert_entry(entry(1, "note", false, 1));
+        // Duplicate text merges pin/copy count, no second row.
+        h.insert_entry(entry(2, "note", true, 5));
+        assert_eq!(h.entries.len(), 1);
+        assert!(h.entries[0].pinned);
+        assert_eq!(h.entries[0].copy_count, 5);
+        // Duplicate id, zero id, empty and oversized refused.
+        h.insert_entry(entry(1, "other", false, 0));
+        h.insert_entry(entry(0, "zero", false, 0));
+        h.insert_entry(entry(3, "   ", false, 0));
+        h.insert_entry(entry(4, &"x".repeat(MAX_ENTRY_BYTES + 1), false, 0));
+        assert_eq!(h.entries.len(), 1);
+        // Source tokens round-trip for the v2 store.
+        for source in [
+            Source::Captured,
+            Source::Manual,
+            Source::Agent,
+            Source::Demo,
+        ] {
+            assert_eq!(Source::from_token(source.token()), Some(source));
+        }
+        assert_eq!(Source::from_token("nowhere"), None);
     }
 }

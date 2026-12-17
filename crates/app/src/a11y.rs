@@ -781,6 +781,7 @@ impl App {
             || self.settings_dlg.is_some()
             || self.properties.is_some()
             || self.confirm_delete.is_some()
+            || self.archive.prompt.is_some()
             || self.wizard.is_some()
             || self.compare.is_some()
             || self.organize.is_some()
@@ -882,6 +883,16 @@ impl App {
                 "field.rename" => match &mut self.rename {
                     Some((_, field)) => {
                         field.set_text(text.clone());
+                        true
+                    }
+                    None => false,
+                },
+                // The masked prompt buffer: replacement is
+                // scrubbed-in like typing and never echoed back
+                // (the tree publishes bullets only).
+                "field.archive-password" => match &mut self.archive.prompt {
+                    Some(prompt) => {
+                        prompt.replace(text);
                         true
                     }
                     None => false,
@@ -1054,6 +1065,14 @@ impl App {
             }
             "dialog.confirm.cancel" => {
                 self.confirm_delete_key(Key::Escape);
+                return true;
+            }
+            "dialog.archive-password.unlock" => {
+                self.submit_archive_prompt();
+                return true;
+            }
+            "dialog.archive-password.cancel" => {
+                self.cancel_archive_prompt();
                 return true;
             }
             _ => {}
@@ -1665,6 +1684,51 @@ impl App {
                                 ..Default::default()
                             }),
                     ]),
+            );
+        }
+        if let Some(prompt) = &self.archive.prompt {
+            let (r, field, unlock, cancel) =
+                Self::archive_prompt_rects(w, h, prompt.error().is_some());
+            let mut dialog_children = vec![
+                b.node(
+                    Role::Label,
+                    prompt.detail.clone(),
+                    Rect::new(r.left() + 24.0, r.top() + 52.0, r.width() - 48.0, 20.0),
+                ),
+                b.node(Role::TextField, i18n::t("common.password"), field)
+                    .action_id("field.archive-password")
+                    .value(prompt.masked())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    }),
+                b.node(Role::Button, i18n::t("dialog.cancel"), cancel)
+                    .action_id("dialog.archive-password.cancel"),
+                b.node(Role::Button, i18n::t("archive.password_unlock"), unlock)
+                    .action_id("dialog.archive-password.unlock"),
+            ];
+            if let Some(error) = prompt.error() {
+                dialog_children.insert(
+                    2,
+                    b.node(
+                        Role::Label,
+                        error.to_string(),
+                        Rect::new(
+                            r.left() + 24.0,
+                            field.bottom() + 8.0,
+                            r.width() - 48.0,
+                            20.0,
+                        ),
+                    ),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, prompt.title.clone(), r)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(dialog_children),
             );
         }
         if self.nearby.is_some() {

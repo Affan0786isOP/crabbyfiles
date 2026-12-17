@@ -1,5 +1,6 @@
 //! Resource Monitor model: network / disk I/O / pressure sampling
 //! (Linux `/proc`, Windows IP Helper + disk performance counters
+//! and macOS NET_RT_IFLIST2 + IOKit block-storage statistics
 //! via `platform::system_io`), fixed-capacity history ring
 //! buffers, rate deltas, and sortable/filterable rows. Read-only:
 //! this module never writes to `/proc` or signals anything.
@@ -361,8 +362,8 @@ pub fn parse_proc_io(text: &str) -> ProcIo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CounterSource {
     Available,
-    /// No sampler exists for this platform yet (macOS and others;
-    /// Linux and Windows have one).
+    /// No sampler exists for this platform yet (Linux, Windows
+    /// and macOS have one).
     UnsupportedPlatform,
     /// The platform could report counters, but none were readable
     /// (missing/unreadable file, no parseable rows, or a Windows
@@ -462,11 +463,17 @@ pub fn sample_resources() -> ResourceSnapshot {
             platform::system_io::sample_windows_disks(),
         )
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS and others: no counter sampler yet (network would
-        // need getifaddrs/NET_RT_IFLIST2, disk IOKit block-storage
-        // statistics). Say so per source; invent nothing.
+        macos_resource_snapshot(
+            platform::system_io::sample_macos_network(),
+            platform::system_io::sample_macos_disks(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        // No counter sampler on this platform yet. Say so per
+        // source; invent nothing.
         ResourceSnapshot {
             net_source: CounterSource::UnsupportedPlatform,
             disk_source: CounterSource::UnsupportedPlatform,
@@ -541,6 +548,84 @@ pub fn windows_resource_snapshot(
             Vec::new(),
             CounterSource::Unreadable,
             Some("no physical drives reported counters".to_string()),
+        ),
+        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+    };
+    ResourceSnapshot {
+        available: net_source.is_available() || disk_source.is_available(),
+        net,
+        disks,
+        net_source,
+        disk_source,
+        net_reason,
+        disk_reason,
+        ..Default::default()
+    }
+}
+
+/// Convert macOS counter samples into the cross-platform
+/// model. Pure and compiled everywhere, like
+/// [`windows_resource_snapshot`]: each source converts
+/// independently, and an empty-but-OK sample is unavailable
+/// with a reason, never an "available" source with no rows.
+/// macOS has no PSI and IOKit reports no queue depth, so
+/// pressure stays `None` and `io_in_progress` stays 0
+/// (unreported, not a measured idle queue).
+pub fn macos_resource_snapshot(
+    net: Result<Vec<platform::system_io::MacNetInterface>, String>,
+    disks: Result<Vec<platform::system_io::MacDiskCounters>, String>,
+) -> ResourceSnapshot {
+    let (net, net_source, net_reason) = match net {
+        Ok(rows) if !rows.is_empty() => (
+            rows.into_iter()
+                .map(|i| NetDev {
+                    name: i.name,
+                    loopback: i.loopback,
+                    rx_bytes: i.rx_bytes,
+                    rx_packets: i.rx_packets,
+                    rx_errors: i.rx_errors,
+                    rx_drops: i.rx_drops,
+                    tx_bytes: i.tx_bytes,
+                    tx_packets: i.tx_packets,
+                    tx_errors: i.tx_errors,
+                    tx_drops: i.tx_drops,
+                })
+                .collect(),
+            CounterSource::Available,
+            None,
+        ),
+        Ok(_) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some("NET_RT_IFLIST2 reported no up interfaces".to_string()),
+        ),
+        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+    };
+    let (disks, disk_source, disk_reason) = match disks {
+        Ok(rows) if !rows.is_empty() => (
+            rows.into_iter()
+                .map(|d| DiskStat {
+                    name: d.name.clone(),
+                    whole_disk: true,
+                    reads: d.read_count,
+                    sectors_read: d.read_bytes / 512,
+                    read_ms: d.read_ms(),
+                    writes: d.write_count,
+                    sectors_written: d.write_bytes / 512,
+                    write_ms: d.write_ms(),
+                    io_in_progress: 0,
+                    io_ms: d.busy_ms(),
+                    read_bytes_total: Some(d.read_bytes),
+                    write_bytes_total: Some(d.write_bytes),
+                })
+                .collect(),
+            CounterSource::Available,
+            None,
+        ),
+        Ok(_) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some("no IOBlockStorageDriver reported Statistics".to_string()),
         ),
         Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
     };
@@ -1416,6 +1501,83 @@ mod tests {
         t.update(&s3, 1.0);
         assert_eq!(t.total_rx_bps(), Some(2000.0));
         assert_eq!(t.total_read_bps(), Some(4000.0));
+    }
+
+    fn mac_net(
+        name: &str,
+        loopback: bool,
+        rx: u64,
+        tx: u64,
+    ) -> platform::system_io::MacNetInterface {
+        platform::system_io::MacNetInterface {
+            name: name.into(),
+            loopback,
+            rx_bytes: rx,
+            tx_bytes: tx,
+            ..Default::default()
+        }
+    }
+    fn mac_disk(name: &str, read: u64, write: u64) -> platform::system_io::MacDiskCounters {
+        platform::system_io::MacDiskCounters {
+            name: name.into(),
+            read_bytes: read,
+            write_bytes: write,
+            read_count: 10,
+            write_count: 20,
+            read_time_ns: 300_000_000,
+            write_time_ns: 700_000_000,
+        }
+    }
+
+    #[test]
+    fn macos_snapshot_maps_counters_and_excludes_loopback() {
+        let snap = macos_resource_snapshot(
+            Ok(vec![
+                mac_net("en0", false, 5_000_000, 2_000_000),
+                mac_net("lo0", true, 9_000_000, 9_000_000),
+            ]),
+            Ok(vec![mac_disk("disk0", 40_960_001, 81_920_000)]),
+        );
+        assert!(snap.available);
+        assert_eq!(snap.net_source, CounterSource::Available);
+        assert_eq!(snap.disk_source, CounterSource::Available);
+        assert!(snap.net[1].is_loopback());
+        assert_eq!(snap.disks[0].read_bytes(), 40_960_001);
+        assert!(snap.disks[0].is_whole_disk());
+        assert_eq!(snap.disks[0].io_ms, 1000);
+        assert_eq!(snap.cpu_pressure, None, "no PSI on macOS");
+
+        let mut t = ResourceTracker::new();
+        t.update(&snap, 1.0);
+        assert_eq!(t.total_rx_bps(), None, "first sample primes");
+        let snap2 = macos_resource_snapshot(
+            Ok(vec![
+                mac_net("en0", false, 7_000_000, 3_000_000),
+                mac_net("lo0", true, 99_000_000, 99_000_000),
+            ]),
+            Ok(vec![mac_disk("disk0", 42_008_577, 81_920_000)]),
+        );
+        t.update(&snap2, 2.0);
+        assert_eq!(t.total_rx_bps(), Some(1_000_000.0));
+        assert_eq!(t.total_read_bps(), Some(524_288.0));
+        assert_eq!(t.total_write_bps(), Some(0.0), "measured idle disk");
+    }
+
+    #[test]
+    fn macos_snapshot_failures_are_per_source_with_reasons() {
+        let snap = macos_resource_snapshot(
+            Err("NET_RT_IFLIST2 query failed: errno 1".into()),
+            Ok(vec![mac_disk("disk0", 1000, 2000)]),
+        );
+        assert!(snap.available, "disk half still live");
+        assert_eq!(snap.net_source, CounterSource::Unreadable);
+        assert!(snap.net_reason.unwrap().contains("NET_RT_IFLIST2"));
+        assert_eq!(snap.disk_reason, None);
+
+        let snap = macos_resource_snapshot(Ok(vec![]), Ok(vec![]));
+        assert!(!snap.available);
+        assert!(snap.net_reason.unwrap().contains("no up interfaces"));
+        assert!(snap.disk_reason.unwrap().contains("IOBlockStorageDriver"));
     }
 
     #[test]

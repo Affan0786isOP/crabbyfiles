@@ -8,3 +8,10 @@ license = "MIT"
 [dependencies]
 foundation = { path = "../foundation" }
 crabby-agent-types = { path = "../crabby-agent-types" }
+
+[features]
+# Exposes zipcrypto::test_fixtures (programmatic encrypted-ZIP
+# builders) to downstream crates' tests. Never enable in a
+# shipped binary: there is deliberately no public
+# encrypted-ZIP writer (see zipcrypto module docs).
+test-fixtures = []

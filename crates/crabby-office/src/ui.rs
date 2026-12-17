@@ -9,7 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-use crate::export::{export_docx, export_odp, export_ods, export_pptx, export_xlsx};
+use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
@@ -89,6 +89,10 @@ pub struct OfficeApp {
     pub notes_focus: bool,
     /// Sheets Sort direction toggles per click.
     sort_ascending: bool,
+    /// Sheets range-selection anchor (Shift+click / Shift+arrow
+    /// extends from here to `sheet.selected`); `None` is a
+    /// single-cell selection.
+    pub sheet_anchor: Option<CellAddr>,
 }
 
 impl OfficeApp {
@@ -131,6 +135,7 @@ impl OfficeApp {
             find_cursor: 0,
             notes_focus: false,
             sort_ascending: false,
+            sheet_anchor: None,
         }
     }
 
@@ -299,6 +304,7 @@ impl OfficeApp {
         self.extra_sheets.sort_by_key(|(i, _)| *i);
         self.sheet_index = index;
         self.sheet_edit = None;
+        self.sheet_anchor = None;
         self.status = format!(
             "Sheet {} of {}: {}. Save writes this sheet; Export writes all sheets as .xlsx and .ods.",
             index + 1,
@@ -346,11 +352,13 @@ impl OfficeApp {
         };
     }
 
-    /// Interchange export payload: Writer `.docx`, Sheets
-    /// `.xlsx` (every worksheet tab, active tab preserved;
-    /// `export_to_disk` also writes the same workbook as
-    /// `.ods`), Slides `.pptx` (`export_to_disk` also writes
-    /// the same deck as `.odp` and the outline text next to it).
+    /// Interchange export payload: Writer `.docx`
+    /// (`export_to_disk` also writes the same document as
+    /// `.odt`), Sheets `.xlsx` (every worksheet tab, active
+    /// tab preserved; `export_to_disk` also writes the same
+    /// workbook as `.ods`), Slides `.pptx` (`export_to_disk`
+    /// also writes the same deck as `.odp` and the outline
+    /// text next to it).
     pub fn export_payload(&self) -> (String, Vec<u8>) {
         let (name, _) = self.save_payload();
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
@@ -373,12 +381,17 @@ impl OfficeApp {
 
     pub fn export_to_disk(&mut self) {
         let (name, payload) = self.export_payload();
-        // Sheets export also writes the workbook as .ods next
-        // to the .xlsx, and Slides export also writes the deck
-        // as .odp plus the outline text next to the .pptx, so
-        // both interchange forms are one click away.
+        // Writer export also writes the document as .odt next
+        // to the .docx, Sheets export also writes the workbook
+        // as .ods next to the .xlsx, and Slides export also
+        // writes the deck as .odp plus the outline text next
+        // to the .pptx, so both interchange forms are one
+        // click away.
         let mut secondaries: Vec<(String, Vec<u8>)> = Vec::new();
-        if self.mode == AppMode::Sheets {
+        if self.mode == AppMode::Writer {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            secondaries.push((format!("{stem}.odt"), export_odt(&self.doc)));
+        } else if self.mode == AppMode::Sheets {
             let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
             let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
             ordered.push((self.sheet_index, self.sheet.clone()));
@@ -551,6 +564,83 @@ impl OfficeApp {
         }
     }
 
+    /// Shift+click: extend the Sheets range selection to the
+    /// clicked cell (other surfaces behave as a plain click).
+    pub fn click_extend(&mut self, pt: Point) {
+        let id = self.hits.hit(pt).map(str::to_string);
+        match id.as_deref().and_then(|i| i.strip_prefix("cell:")) {
+            Some(name) if self.mode == AppMode::Sheets => {
+                if let Some(addr) = CellAddr::parse(name) {
+                    self.extend_selection_to(addr);
+                }
+            }
+            _ => {
+                if let Some(id) = id {
+                    self.activate(&id);
+                }
+            }
+        }
+    }
+
+    /// The selected Sheets range as normalized (lo, hi), or
+    /// `None` for a single cell.
+    pub fn sheet_range(&self) -> Option<(CellAddr, CellAddr)> {
+        let anchor = self.sheet_anchor?;
+        let sel = self.sheet.selected;
+        let lo = CellAddr::new(anchor.col.min(sel.col), anchor.row.min(sel.row));
+        let hi = CellAddr::new(anchor.col.max(sel.col), anchor.row.max(sel.row));
+        (lo != hi).then_some((lo, hi))
+    }
+
+    fn range_status(&self) -> String {
+        match self.sheet_range() {
+            Some((lo, hi)) => {
+                let (sum, count, avg) = self.sheet.range_stats(lo, hi);
+                match avg {
+                    Some(avg) => format!(
+                        "{}:{} selected — sum {sum}, count {count}, average {avg:.2}. Merge joins them.",
+                        lo.name(),
+                        hi.name()
+                    ),
+                    None => format!(
+                        "{}:{} selected. Merge joins them into one cell.",
+                        lo.name(),
+                        hi.name()
+                    ),
+                }
+            }
+            None => format!(
+                "{}  {}",
+                self.sheet.selected.name(),
+                self.sheet.display(self.sheet.selected)
+            ),
+        }
+    }
+
+    /// Extend the range selection so its active end is `addr`.
+    pub fn extend_selection_to(&mut self, addr: CellAddr) {
+        if self.mode != AppMode::Sheets {
+            return;
+        }
+        self.sheet_anchor.get_or_insert(self.sheet.selected);
+        self.sheet.selected = addr;
+        self.sheet_edit = None;
+        self.status = self.range_status();
+    }
+
+    /// Shift+arrow: extend the range selection by one cell.
+    pub fn extend_selection(&mut self, dx: i32, dy: i32) {
+        if self.mode != AppMode::Sheets {
+            self.move_selection(dx, dy);
+            return;
+        }
+        let sel = self.sheet.selected;
+        self.extend_selection_to(CellAddr::new(
+            (sel.col as i32 + dx).clamp(0, 51) as u32,
+            (sel.row as i32 + dy).clamp(0, 999) as u32,
+        ));
+    }
+
     pub fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
@@ -575,6 +665,7 @@ impl OfficeApp {
         if let Some(n) = id.strip_prefix("cell:") {
             if let Some(addr) = CellAddr::parse(n) {
                 self.sheet.selected = addr;
+                self.sheet_anchor = None;
                 self.sheet_edit = None;
                 let v = self.sheet.display(addr);
                 self.status = if self.sheet.is_formula(addr) {
@@ -887,6 +978,47 @@ impl OfficeApp {
             (AppMode::Sheets, "recalc") => {
                 self.sheet.recalc();
                 self.status = "Recalculated all formulas.".into();
+            }
+            (AppMode::Sheets, "merge") => match self.sheet_range() {
+                Some((lo, hi)) => {
+                    if self.sheet.merge_cells(lo, hi) {
+                        self.sheet.selected = lo;
+                        self.sheet_anchor = None;
+                        self.sheet_edit = None;
+                        self.status = format!(
+                            "Merged {}:{} — value lives in {}. Unmerge splits it; undo reverts.",
+                            lo.name(),
+                            hi.name(),
+                            lo.name()
+                        );
+                    } else {
+                        self.dirty = was_dirty;
+                        self.status = "Merge: that range overlaps an existing merged cell.".into();
+                    }
+                }
+                None => {
+                    self.dirty = was_dirty;
+                    self.status =
+                        "Merge: select a range first (Shift+click or Shift+arrow keys).".into();
+                }
+            },
+            (AppMode::Sheets, "unmerge") => {
+                let sel = self.sheet.selected;
+                match self.sheet.merge_at(sel) {
+                    Some((lo, hi)) => {
+                        self.sheet.unmerge_at(sel);
+                        self.sheet_anchor = None;
+                        self.status = format!(
+                            "Unmerged {}:{} back into single cells. Undo reverts.",
+                            lo.name(),
+                            hi.name()
+                        );
+                    }
+                    None => {
+                        self.dirty = was_dirty;
+                        self.status = format!("{} is not part of a merged cell.", sel.name());
+                    }
+                }
             }
             (AppMode::Sheets, "currency")
             | (AppMode::Sheets, "percent")
@@ -1204,6 +1336,7 @@ impl OfficeApp {
                     self.sheet.set(sel, edit);
                     self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
                 }
+                self.sheet_anchor = None;
                 self.sheet.selected.row = (self.sheet.selected.row + 1).min(999);
             }
             AppMode::Slides => {
@@ -1217,6 +1350,7 @@ impl OfficeApp {
         match self.mode {
             AppMode::Sheets => {
                 self.sheet_edit = None;
+                self.sheet_anchor = None;
                 self.sheet.selected.col = (self.sheet.selected.col as i32 + dx).clamp(0, 51) as u32;
                 self.sheet.selected.row =
                     (self.sheet.selected.row as i32 + dy).clamp(0, 999) as u32;
@@ -1265,6 +1399,7 @@ impl OfficeApp {
             }
             AppMode::Sheets => {
                 self.sheet_edit = None;
+                self.sheet_anchor = None;
                 if end {
                     if let Some((max_col, _)) = self.sheet.used_range() {
                         self.sheet.selected.col = max_col;
@@ -1367,7 +1502,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
     // (File > Open is the in-window path prompt; Save writes
-    // the Crabby format and Export writes .docx/.xlsx+.ods/.pptx+.odp+outline
+    // the Crabby format and Export writes .docx+.odt/.xlsx+.ods/.pptx+.odp+outline
     // to the working directory; no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
@@ -1461,6 +1596,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:delete-row", "Delete row", "trash"),
                     b("act:delete-col", "Delete col", "trash"),
                     b("act:sort", "Sort", "sort"),
+                    b("act:merge", "Merge", "merge"),
+                    b("act:unmerge", "Unmerge", "unmerge"),
                 ],
             },
             RibbonGroup {
@@ -1484,6 +1621,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sort", "Sort", "sort"),
                     b("act:insert-row", "Insert row", "row"),
+                    b("act:merge", "Merge", "merge"),
+                    b("act:unmerge", "Unmerge", "unmerge"),
                 ],
             },
             RibbonGroup {
@@ -1755,6 +1894,38 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                 ],
                 CRAB,
             );
+        }
+        "merge" | "unmerge" => {
+            // Two-cell grid; merge fills the joined span, unmerge
+            // shows the split lines again.
+            let r = Rect::new(cx - 11.0, cy - 8.0, 22.0, 16.0);
+            p.border(r, 2.0, 1.6, ink);
+            if kind == "merge" {
+                p.fill_rect(
+                    Rect::new(cx - 8.0, cy - 3.0, 16.0, 6.0),
+                    CRAB.with_alpha(200),
+                );
+                p.line(
+                    Point::new(cx, cy - 8.0),
+                    Point::new(cx, cy - 3.0),
+                    1.2,
+                    ink.with_alpha(120),
+                );
+                p.line(
+                    Point::new(cx, cy + 3.0),
+                    Point::new(cx, cy + 8.0),
+                    1.2,
+                    ink.with_alpha(120),
+                );
+            } else {
+                p.line(Point::new(cx, cy - 8.0), Point::new(cx, cy + 8.0), 1.6, ink);
+                p.line(
+                    Point::new(cx - 11.0, cy),
+                    Point::new(cx + 11.0, cy),
+                    1.2,
+                    ink.with_alpha(140),
+                );
+            }
         }
         "sum" => {
             text.draw_center(p, "fx", cx, cy + 6.0, 16.0, ink, true);
@@ -2743,7 +2914,7 @@ fn draw_writer(
     p.border(note, 10.0, 1.0, CRAB.with_alpha(110));
     for (i, line) in text
         .wrap(
-            "Export writes .docx (Ctrl+E). Import is read-only.",
+            "Export writes .docx + .odt (Ctrl+E). Import is read-only.",
             11.5,
             insp_w - 48.0,
             3,
@@ -2778,12 +2949,16 @@ fn draw_sheets(
     let sel = app.sheet.selected;
     let name_box = Rect::new(bar.x() + 12.0, bar.y() + 7.0, 74.0, 28.0);
     chrome::field_surface(p, name_box, pal, false);
+    let name_label = match app.sheet_range() {
+        Some((lo, hi)) => format!("{}:{}", lo.name(), hi.name()),
+        None => sel.name(),
+    };
     text.draw_center(
         p,
-        &sel.name(),
+        &name_label,
         name_box.center().x,
         name_box.center().y + 4.5,
-        13.0,
+        if name_label.len() > 5 { 11.0 } else { 13.0 },
         pal.ink,
         true,
     );
@@ -2906,12 +3081,14 @@ fn draw_sheets(
     }
 
     // Rows.
+    let mut row_ys: Vec<f32> = Vec::new();
     for vis_row in 0..rows {
         let row = first_row + vis_row;
         let ry = grid.y() + 6.0 + col_head_h + vis_row as f32 * row_h;
         if ry + row_h > grid.bottom() - 34.0 {
             break;
         }
+        row_ys.push(ry);
         let head = Rect::new(grid.x() + 6.0, ry, row_head_w, row_h);
         let active_row = row == sel.row;
         p.fill_rect(
@@ -2948,15 +3125,24 @@ fn draw_sheets(
                 col_ws[vis_col as usize],
                 row_h,
             );
-            let fmt = app.sheet.format(addr);
+            let merge = app.sheet.merge_at(addr);
+            // Covered cells take the anchor's fill so the merged
+            // span reads as one cell; borders/text are drawn in
+            // the merge pass below.
+            let fmt = match merge {
+                Some((anchor, _)) => app.sheet.format(anchor),
+                None => app.sheet.format(addr),
+            };
             let value = app.sheet.value(addr);
             if let Some(fill) = fmt.fill {
                 p.fill_rect(r, hex(fill));
-            } else if row % 2 == 1 {
+            } else if row % 2 == 1 && merge.is_none() {
                 p.fill_rect(r, pal.chip.with_alpha(48));
             }
-            p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
-            if addr == sel {
+            if merge.is_none() {
+                p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
+            }
+            if addr == sel && merge.is_none() && app.sheet_range().is_none() {
                 p.border(r.inflate(-1.0), 3.0, 2.4, CRAB);
                 p.fill_rect(Rect::new(r.right() - 6.0, r.bottom() - 6.0, 7.0, 7.0), CRAB);
                 p.border(
@@ -2966,7 +3152,7 @@ fn draw_sheets(
                     Color::WHITE,
                 );
             }
-            if app.sheet.is_formula(addr) {
+            if merge.is_none() && app.sheet.is_formula(addr) {
                 p.polygon(
                     &[
                         Point::new(r.right() - 8.0, r.y() + 2.0),
@@ -2976,7 +3162,11 @@ fn draw_sheets(
                     pal.info.with_alpha(200),
                 );
             }
-            let display = app.sheet.display(addr);
+            let display = if merge.is_none() {
+                app.sheet.display(addr)
+            } else {
+                String::new()
+            };
             if !display.is_empty() {
                 let ink = match fmt.ink {
                     Some(c) => hex(c),
@@ -3008,6 +3198,81 @@ fn draw_sheets(
                 }
             }
             app.hits.push(r, format!("cell:{}", addr.name()));
+        }
+    }
+
+    // Merge + range-selection pass: merged spans get one outer
+    // border and the anchor's text across the whole span; the
+    // Shift-selected range gets a translucent overlay + border.
+    {
+        let rect_for = |lo: CellAddr, hi: CellAddr| -> Option<Rect> {
+            let c0 = lo.col.max(first_col);
+            let c1 = hi.col.min(first_col + cols - 1);
+            let r0 = lo.row.max(first_row);
+            let r1 = hi
+                .row
+                .min(first_row + row_ys.len().saturating_sub(1) as u32);
+            if c0 > c1 || r0 > r1 || row_ys.is_empty() {
+                return None;
+            }
+            let x = col_xs[(c0 - first_col) as usize];
+            let right = col_xs[(c1 - first_col) as usize] + col_ws[(c1 - first_col) as usize];
+            let y = row_ys[(r0 - first_row) as usize];
+            let bottom = row_ys[(r1 - first_row) as usize] + row_h;
+            Some(Rect::new(x, y, right - x, bottom - y))
+        };
+        for (lo, hi) in app.sheet.merges.clone() {
+            let Some(r) = rect_for(lo, hi) else { continue };
+            p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
+            let fmt = app.sheet.format(lo);
+            let display = app.sheet.display(lo);
+            if !display.is_empty() {
+                let ink = match fmt.ink {
+                    Some(c) => hex(c),
+                    None => match fmt.fill {
+                        Some(fill) => ink_on(fill, pal),
+                        None => pal.ink,
+                    },
+                };
+                let fitted = text.fit(&display, 13.0, r.width() - 16.0);
+                if fmt.align_right || matches!(app.sheet.value(lo), CellValue::Number(_)) {
+                    text.draw_right(
+                        p,
+                        &fitted,
+                        r.right() - 9.0,
+                        r.center().y + 4.5,
+                        13.0,
+                        ink,
+                        fmt.bold,
+                    );
+                } else if fmt.bold {
+                    text.draw_bold(p, &fitted, r.x() + 9.0, r.center().y + 4.5, 13.0, ink);
+                } else {
+                    text.draw(p, &fitted, r.x() + 9.0, r.center().y + 4.5, 13.0, ink);
+                }
+            }
+            if app.sheet_range().is_none()
+                && sel.col >= lo.col
+                && sel.col <= hi.col
+                && sel.row >= lo.row
+                && sel.row <= hi.row
+            {
+                p.border(r.inflate(-1.0), 3.0, 2.4, CRAB);
+                p.fill_rect(Rect::new(r.right() - 6.0, r.bottom() - 6.0, 7.0, 7.0), CRAB);
+            }
+        }
+        if let Some((lo, hi)) = app.sheet_range() {
+            if let Some(r) = rect_for(lo, hi) {
+                p.fill_rect(r, pal.accent_soft.with_alpha(72));
+                p.border(r.inflate(-1.0), 3.0, 2.4, CRAB);
+                p.fill_rect(Rect::new(r.right() - 6.0, r.bottom() - 6.0, 7.0, 7.0), CRAB);
+                p.border(
+                    Rect::new(r.right() - 6.0, r.bottom() - 6.0, 7.0, 7.0),
+                    1.0,
+                    1.0,
+                    Color::WHITE,
+                );
+            }
         }
     }
 
@@ -4259,6 +4524,13 @@ mod gui_wiring_tests {
         assert!(name.ends_with(".docx"), "{name}");
         let (doc, _) = crate::import::import_docx_bytes(&docx).expect("exported docx reimports");
         assert_eq!(doc.title, app.doc.title);
+        // The same document also exports as .odt (written next
+        // to the .docx by export_to_disk).
+        let odt = crate::export::export_odt(&app.doc);
+        let (doc, _) = crate::import::import_odt_bytes(&odt).expect("exported odt reimports");
+        assert_eq!(doc.title, app.doc.title);
+        assert_eq!(doc.blocks.len(), app.doc.blocks.len());
+        assert_eq!(doc.plain_text(), app.doc.plain_text());
         app.mode = AppMode::Slides;
         let (name, pptx) = app.export_payload();
         assert!(name.ends_with(".pptx"), "{name}");
@@ -4371,6 +4643,67 @@ mod gui_wiring_tests {
             app.sheet.display(CellAddr::parse("A2").unwrap()),
             "Formula engine"
         );
+    }
+
+    #[test]
+    fn range_selection_merge_and_unmerge_gui() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        app.sheet = Sheet::from_csv("t", "Title,x,y\n1,2,3\n4,5,6\n");
+        // Merge with no range is an honest hint, not a no-op edit.
+        app.activate("cell:A1");
+        app.activate("act:merge");
+        assert!(app.sheet.merges.is_empty());
+        assert!(app.status.contains("Shift+click"), "{}", app.status);
+        assert!(!app.dirty);
+        // Shift+arrows extend; status carries range stats.
+        app.extend_selection(2, 0);
+        assert_eq!(
+            app.sheet_range(),
+            Some((CellAddr::new(0, 0), CellAddr::new(2, 0)))
+        );
+        app.activate("act:merge");
+        assert_eq!(
+            app.sheet.merges,
+            vec![(CellAddr::new(0, 0), CellAddr::new(2, 0))]
+        );
+        assert_eq!(app.sheet.selected, CellAddr::new(0, 0));
+        assert!(app.sheet_range().is_none());
+        assert_eq!(app.sheet.display(CellAddr::new(0, 0)), "Title");
+        assert_eq!(
+            app.sheet.display(CellAddr::new(1, 0)),
+            "",
+            "covered cleared"
+        );
+        assert!(app.dirty);
+        // Overlapping merge refused with the range kept.
+        app.activate("cell:B1");
+        app.extend_selection_to(CellAddr::new(2, 1));
+        app.activate("act:merge");
+        assert_eq!(app.sheet.merges.len(), 1);
+        assert!(app.status.contains("overlaps"), "{}", app.status);
+        // Plain move collapses the range; unmerge from a covered
+        // cell splits, undo restores the merge.
+        app.move_selection(0, 1);
+        assert!(app.sheet_range().is_none());
+        app.activate("cell:C1");
+        app.activate("act:unmerge");
+        assert!(app.sheet.merges.is_empty());
+        assert!(app.status.contains("Unmerged A1:C1"), "{}", app.status);
+        app.activate("act:undo");
+        assert_eq!(app.sheet.merges.len(), 1);
+        // Unmerge outside a merge is a hint, not an edit.
+        app.activate("cell:A3");
+        app.activate("act:unmerge");
+        assert!(
+            app.status.contains("not part of a merged cell"),
+            "{}",
+            app.status
+        );
+        // Range stats in the extend status.
+        app.activate("cell:A2");
+        app.extend_selection_to(CellAddr::new(2, 2));
+        assert!(app.status.contains("A2:C3 selected"), "{}", app.status);
+        assert!(app.status.contains("sum 21"), "{}", app.status);
     }
 
     #[test]

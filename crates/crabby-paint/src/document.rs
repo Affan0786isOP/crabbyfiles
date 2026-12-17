@@ -28,7 +28,7 @@
 //! but keep glyphs upright/readable rather than mirroring/rotating
 //! them; brush/eraser paint the layer beneath text objects.
 
-use crate::canvas::{blend_over, Canvas};
+use crate::canvas::{blend_over, Canvas, SelectionTransform};
 
 /// How a layer combines with the composite beneath it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,12 +365,213 @@ impl Layer {
         }
         n
     }
+    /// Transform the contents of `sel` on this layer as one
+    /// unit: pixels, the layer mask, and every text object
+    /// lying *fully* inside the (clipped) selection move
+    /// together, so a masked / captioned region stays masked
+    /// and captioned after flip/rotate/scale/nudge instead of
+    /// the mask and text being left behind at the old place.
+    ///
+    /// Semantics mirror [`Canvas::transform_region`]: the
+    /// original rectangle is cleared (pixels to `clear`, mask
+    /// to 255 = reveal, so the cleared background shows) and
+    /// the transformed fragment replaces its new bounding
+    /// box. Returns `None` without mutating anything when the
+    /// canvas transform is refused (result would leave the
+    /// canvas, bad scale, selection misses).
+    ///
+    /// Text objects keep readable upright glyphs on
+    /// flip/rotate (repositioned only, as document flip/rotate
+    /// do); scale rescales position, bounds, em size and the
+    /// glyph raster together. Objects only partly inside the
+    /// selection are left untouched rather than split.
+    pub fn transform_selection(
+        &mut self,
+        sel: Selection,
+        transform: SelectionTransform,
+        clear: u32,
+    ) -> Option<Selection> {
+        let clipped = sel.clipped(self.canvas.width, self.canvas.height)?;
+        // Lift the mask fragment before mutating anything.
+        let mask_frag = if self.has_mask() {
+            let mask = self.mask.as_ref().unwrap();
+            let w = self.canvas.width as usize;
+            let mut frag = Vec::with_capacity((clipped.width * clipped.height) as usize);
+            for y in 0..clipped.height as usize {
+                let row = (clipped.y as usize + y) * w + clipped.x as usize;
+                frag.extend_from_slice(&mask[row..row + clipped.width as usize]);
+            }
+            Some(frag)
+        } else {
+            None
+        };
+        // Canvas first: it refuses without mutating, which
+        // keeps the whole layer atomic.
+        let dest = self.canvas.transform_region(sel, transform, clear)?;
+        if let Some(frag) = mask_frag {
+            let (frag, fw, fh) = transform_mask_fragment(
+                frag,
+                clipped.width,
+                clipped.height,
+                transform,
+                dest.width,
+                dest.height,
+            );
+            debug_assert_eq!((fw, fh), (dest.width, dest.height));
+            let w = self.canvas.width as usize;
+            let mask = self.mask.as_mut().unwrap();
+            for y in 0..clipped.height as usize {
+                let row = (clipped.y as usize + y) * w + clipped.x as usize;
+                mask[row..row + clipped.width as usize].fill(255);
+            }
+            for y in 0..dest.height as usize {
+                let row = (dest.y as usize + y) * w + dest.x as usize;
+                let src = y * dest.width as usize;
+                mask[row..row + dest.width as usize]
+                    .copy_from_slice(&frag[src..src + dest.width as usize]);
+            }
+        }
+        for obj in &mut self.text_objects {
+            let inside = obj.x >= clipped.x as f32
+                && obj.y >= clipped.y as f32
+                && obj.x + obj.width <= (clipped.x + clipped.width as i32) as f32
+                && obj.y + obj.height <= (clipped.y + clipped.height as i32) as f32;
+            if !inside {
+                continue;
+            }
+            let (rx, ry) = (obj.x - clipped.x as f32, obj.y - clipped.y as f32);
+            let (orx, ory) = (
+                obj.raster_origin_x - clipped.x,
+                obj.raster_origin_y - clipped.y,
+            );
+            let (sw, sh) = (clipped.width as f32, clipped.height as f32);
+            let (rw, rh) = (obj.raster.width as i32, obj.raster.height as i32);
+            match transform {
+                SelectionTransform::Move(dx, dy) => {
+                    obj.x += dx as f32;
+                    obj.y += dy as f32;
+                    obj.raster_origin_x += dx;
+                    obj.raster_origin_y += dy;
+                }
+                SelectionTransform::FlipHorizontal => {
+                    obj.x = clipped.x as f32 + (sw - rx - obj.width);
+                    obj.raster_origin_x = clipped.x + (clipped.width as i32 - orx - rw);
+                }
+                SelectionTransform::FlipVertical => {
+                    obj.y = clipped.y as f32 + (sh - ry - obj.height);
+                    obj.raster_origin_y = clipped.y + (clipped.height as i32 - ory - rh);
+                }
+                SelectionTransform::Rotate90Cw => {
+                    obj.x = dest.x as f32 + (sh - ry - obj.height);
+                    obj.y = dest.y as f32 + rx;
+                    obj.raster_origin_x = dest.x + (clipped.height as i32 - ory - rh);
+                    obj.raster_origin_y = dest.y + orx;
+                }
+                SelectionTransform::Rotate90Ccw => {
+                    obj.x = dest.x as f32 + ry;
+                    obj.y = dest.y as f32 + (sw - rx - obj.width);
+                    obj.raster_origin_x = dest.x + ory;
+                    obj.raster_origin_y = dest.y + (clipped.width as i32 - orx - rw);
+                }
+                SelectionTransform::Scale(f) => {
+                    obj.x = dest.x as f32 + rx * f;
+                    obj.y = dest.y as f32 + ry * f;
+                    obj.width *= f;
+                    obj.height *= f;
+                    obj.size *= f;
+                    let nw = ((rw as f32 * f).round() as u32).max(1);
+                    let nh = ((rh as f32 * f).round() as u32).max(1);
+                    obj.raster = obj.raster.scaled(nw, nh);
+                    obj.raster_origin_x = dest.x + (orx as f32 * f).round() as i32;
+                    obj.raster_origin_y = dest.y + (ory as f32 * f).round() as i32;
+                }
+            }
+        }
+        Some(dest)
+    }
+
     /// Effective opacity of one pixel: layer opacity x mask.
     fn effective_opacity(&self, index: usize) -> f32 {
         if self.has_mask() {
             self.opacity * self.mask.as_ref().unwrap()[index] as f32 / 255.0
         } else {
             self.opacity
+        }
+    }
+}
+
+/// Apply a selection transform to a lifted grayscale mask
+/// fragment. Flips/rotations/moves are exact; scale is
+/// bilinear to the destination size (mask values are plain
+/// coverage, no premultiplication needed).
+fn transform_mask_fragment(
+    frag: Vec<u8>,
+    w: u32,
+    h: u32,
+    transform: SelectionTransform,
+    dest_w: u32,
+    dest_h: u32,
+) -> (Vec<u8>, u32, u32) {
+    let at = |x: u32, y: u32| frag[(y * w + x) as usize];
+    match transform {
+        SelectionTransform::Move(..) => (frag, w, h),
+        SelectionTransform::FlipHorizontal => (
+            (0..h)
+                .flat_map(|y| (0..w).rev().map(move |x| at(x, y)))
+                .collect(),
+            w,
+            h,
+        ),
+        SelectionTransform::FlipVertical => (
+            (0..h)
+                .rev()
+                .flat_map(|y| (0..w).map(move |x| at(x, y)))
+                .collect(),
+            w,
+            h,
+        ),
+        // CW: (x, y) -> (h-1-y, x) in an h-wide fragment.
+        SelectionTransform::Rotate90Cw => {
+            let mut out = vec![255u8; frag.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    out[(x * h + (h - 1 - y)) as usize] = at(x, y);
+                }
+            }
+            (out, h, w)
+        }
+        // CCW: (x, y) -> (y, w-1-x) in an h-wide fragment.
+        SelectionTransform::Rotate90Ccw => {
+            let mut out = vec![255u8; frag.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    out[((w - 1 - x) * h + y) as usize] = at(x, y);
+                }
+            }
+            (out, h, w)
+        }
+        SelectionTransform::Scale(_) => {
+            let mut out = vec![255u8; (dest_w * dest_h) as usize];
+            for dy in 0..dest_h {
+                let sy =
+                    ((dy as f32 + 0.5) * h as f32 / dest_h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+                let y0 = sy.floor() as u32;
+                let y1 = (y0 + 1).min(h - 1);
+                let fy = sy - y0 as f32;
+                for dx in 0..dest_w {
+                    let sx = ((dx as f32 + 0.5) * w as f32 / dest_w as f32 - 0.5)
+                        .clamp(0.0, (w - 1) as f32);
+                    let x0 = sx.floor() as u32;
+                    let x1 = (x0 + 1).min(w - 1);
+                    let fx = sx - x0 as f32;
+                    let v = at(x0, y0) as f32 * (1.0 - fx) * (1.0 - fy)
+                        + at(x1, y0) as f32 * fx * (1.0 - fy)
+                        + at(x0, y1) as f32 * (1.0 - fx) * fy
+                        + at(x1, y1) as f32 * fx * fy;
+                    out[(dy * dest_w + dx) as usize] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            (out, dest_w, dest_h)
         }
     }
 }
@@ -1127,5 +1328,157 @@ mod tests {
         assert!(doc2.merge_down());
         assert_eq!(doc2.flatten().get(0, 0), Some(WHITE));
         assert_eq!(doc2.flatten().get(1, 0), Some(RED));
+    }
+
+    fn text_obj(x: f32, y: f32, w: f32, h: f32) -> TextObject {
+        TextObject {
+            id: 7,
+            x,
+            y,
+            text: "Hi".into(),
+            size: 20.0,
+            bold: false,
+            color: RED,
+            family: String::new(),
+            width: w,
+            height: h,
+            raster_origin_x: x as i32,
+            raster_origin_y: y as i32,
+            raster: Canvas::new(w as u32, h as u32, RED),
+        }
+    }
+
+    #[test]
+    fn selection_transform_moves_mask_and_text_with_pixels() {
+        // 10x8 layer, selection 2,1 4x3; mask hides one corner
+        // of the selection, text sits fully inside it.
+        let mut layer = Layer::new("L", Canvas::new(10, 8, WHITE));
+        layer.canvas.set(2, 1, RED);
+        layer.add_mask(255);
+        layer.mask.as_mut().unwrap()[1 * 10 + 2] = 0; // hidden at (2,1)
+        layer.text_objects.push(text_obj(3.0, 2.0, 2.0, 1.0));
+        let sel = Selection {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 3,
+        };
+        let dest = layer
+            .transform_selection(sel, SelectionTransform::Move(3, 2), WHITE)
+            .unwrap();
+        assert_eq!(
+            dest,
+            Selection {
+                x: 5,
+                y: 3,
+                width: 4,
+                height: 3
+            }
+        );
+        assert_eq!(layer.canvas.get(5, 3), Some(RED));
+        assert_eq!(layer.canvas.get(2, 1), Some(WHITE));
+        // Mask hole travelled; cleared origin reveals again.
+        assert_eq!(layer.mask_at(5, 3), 0);
+        assert_eq!(layer.mask_at(2, 1), 255);
+        let obj = &layer.text_objects[0];
+        assert_eq!((obj.x, obj.y), (6.0, 4.0));
+        assert_eq!((obj.raster_origin_x, obj.raster_origin_y), (6, 4));
+    }
+
+    #[test]
+    fn selection_flip_and_rotate_reposition_mask_and_text() {
+        let mut layer = Layer::new("L", Canvas::new(10, 8, WHITE));
+        layer.add_mask(255);
+        layer.mask.as_mut().unwrap()[0] = 0; // (0,0)
+        layer.text_objects.push(text_obj(0.0, 0.0, 2.0, 1.0));
+        let sel = Selection {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 2,
+        };
+        layer
+            .transform_selection(sel, SelectionTransform::FlipHorizontal, WHITE)
+            .unwrap();
+        assert_eq!(layer.mask_at(3, 0), 0);
+        assert_eq!(layer.mask_at(0, 0), 255);
+        assert_eq!(layer.text_objects[0].x, 2.0);
+        // Rotate the 4x2 selection CW about its centre: dest
+        // 2x4 centred on (2,1) -> (1,-1) leaves canvas, refused
+        // atomically (mask/text/pixels unchanged).
+        let before = layer.clone();
+        assert_eq!(
+            layer.transform_selection(sel, SelectionTransform::Rotate90Cw, WHITE),
+            None
+        );
+        assert_eq!(layer, before);
+        // A rotate that fits: selection 1,2 4x2 -> dest 2x4 at (2,1).
+        let sel2 = Selection {
+            x: 1,
+            y: 2,
+            width: 4,
+            height: 2,
+        };
+        layer.mask.as_mut().unwrap()[2 * 10 + 1] = 0; // (1,2) top-left
+        layer.text_objects[0] = text_obj(1.0, 2.0, 2.0, 1.0);
+        let dest = layer
+            .transform_selection(sel2, SelectionTransform::Rotate90Cw, WHITE)
+            .unwrap();
+        assert_eq!(
+            dest,
+            Selection {
+                x: 2,
+                y: 1,
+                width: 2,
+                height: 4
+            }
+        );
+        // CW: top-left of fragment -> top-right of dest.
+        assert_eq!(layer.mask_at(3, 1), 0);
+        let obj = &layer.text_objects[0];
+        assert_eq!((obj.x, obj.y), (3.0, 1.0));
+    }
+
+    #[test]
+    fn selection_scale_rescales_mask_and_text_partials_stay() {
+        let mut layer = Layer::new("L", Canvas::new(12, 12, WHITE));
+        layer.add_mask(0); // hide all: scaled fragment stays 0
+        layer.text_objects.push(text_obj(4.0, 4.0, 4.0, 2.0));
+        // Partly outside the selection: must not move.
+        layer.text_objects.push(text_obj(9.0, 4.0, 4.0, 2.0));
+        let sel = Selection {
+            x: 4,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
+        let dest = layer
+            .transform_selection(sel, SelectionTransform::Scale(2.0), WHITE)
+            .unwrap();
+        assert_eq!(
+            dest,
+            Selection {
+                x: 2,
+                y: 2,
+                width: 8,
+                height: 8
+            }
+        );
+        assert_eq!(layer.mask_at(2, 2), 0);
+        assert_eq!(layer.mask_at(0, 0), 0); // outside dest untouched
+        let obj = &layer.text_objects[0];
+        assert_eq!(
+            (obj.x, obj.y, obj.width, obj.height, obj.size),
+            (2.0, 2.0, 8.0, 4.0, 40.0)
+        );
+        assert_eq!((obj.raster.width, obj.raster.height), (8, 4));
+        assert_eq!(layer.text_objects[1].x, 9.0);
+        // Refused scale mutates nothing.
+        let before = layer.clone();
+        assert_eq!(
+            layer.transform_selection(dest, SelectionTransform::Scale(4.0), WHITE),
+            None
+        );
+        assert_eq!(layer, before);
     }
 }

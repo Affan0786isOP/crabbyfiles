@@ -9,7 +9,8 @@
 //!   thumbnails, page rendering delegation
 //! - [`scan`] — xref tables/streams + object streams,
 //!   outline/bookmarks, Info metadata and page-text extraction
-//!   (honest scope in the module docs)
+//!   including recursive Form XObject (`Do`) entry (honest
+//!   scope in the module docs)
 //! - [`decrypt`] — Standard security handler decryption
 //!   (R2-R6, RC4/AES-128/AES-256): encrypted PDFs are
 //!   authenticated (empty/user/owner password) and rewritten

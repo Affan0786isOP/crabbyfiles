@@ -25,22 +25,30 @@
 //! Matroska `CodecPrivate`, and LATM, so this is the shared
 //! configuration layer for a future synthesis stage.
 //!
-//! What is not: PCM playback from a bitstream. The IMDCT +
-//! window/overlap-add filterbank and inverse quantization
-//! exist in [`crate::aac_synth`], and Huffman spectral/
-//! scalefactor decoding, section/grouping data, element
-//! parsing, pulse data and mid/side stereo now exist in
-//! [`crate::aac_spectral`] (ffmpeg AAC-LC fixtures decode
-//! through both stages to reference-matching PCM). What
-//! remains before playback is honest: TNS filtering, PNS
-//! noise generation and intensity-stereo reconstruction are
-//! parsed and flagged but not applied, and the decoder is
-//! not yet wired to synthesize — so [`AacDecoder`] stays
-//! indexed-only (`decodable()` is false, `read_frames`
-//! returns an honest `Unsupported` naming the missing
-//! stage), exactly like Ogg Opus. ADTS CRC-16 values are
-//! located (header length accounts for them) but not verified,
-//! and LATM/LOAS framing is not parsed.
+//! Playback: [`AacDecoder`] synthesizes PCM for AAC-LC
+//! mono/stereo ADTS streams — Huffman spectral/scalefactor
+//! decoding, section/grouping data, element parsing, pulse
+//! data, mid/side stereo, PNS noise generation,
+//! intensity-stereo reconstruction and TNS filtering in
+//! [`crate::aac_spectral`], then the IMDCT +
+//! window/overlap-add filterbank in [`crate::aac_synth`]
+//! (ffmpeg AAC-LC fixtures decode to reference-matching PCM;
+//! see the spectral fixture test for tolerances). Other
+//! profiles (Main/SSR/LTP) and multichannel or
+//! program-config layouts stay indexed-only with the gap
+//! named; HE-AAC SBR/PS data is skipped, so implicit-SBR
+//! streams play their LC core without band replication.
+//! MP4/M4A AAC remains probe/indexed-only. ADTS CRC-16
+//! values are
+//! verified by [`verify_adts_frame_crc`] over the spec's
+//! protected bits (header plus the first 192 bits of each
+//! SCE/CPE/LFE, the first 128 bits of a CPE's second ICS,
+//! and all of any DSE; multi-block frames carry a header CRC
+//! over the block-position table plus one CRC per block).
+//! Verification needs the element walk in
+//! [`crate::aac_spectral`], so blocks carrying coupling or
+//! program-config elements report `Unsupported` rather than
+//! a guessed verdict. LATM/LOAS framing is not parsed.
 
 use crate::decoder::{AudioFormat, DecodeError, DecodeResult, Decoder};
 
@@ -142,8 +150,11 @@ impl AacProfile {
     }
 }
 
-/// One parsed ADTS header (fixed + variable, 7 bytes, plus a
-/// 2-byte CRC-16 when `protection_absent` is false).
+/// One parsed ADTS header (fixed + variable, 7 bytes). When
+/// `protection_absent` is false a CRC-16 follows: directly
+/// for single-block frames, or after a table of 16-bit
+/// raw-data-block positions for multi-block frames (which
+/// then also carry one CRC-16 after each block).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdtsHeader {
     /// True for MPEG-2 ADTS (ID = 1), false for MPEG-4 (ID = 0).
@@ -172,12 +183,17 @@ pub struct AdtsHeader {
 }
 
 impl AdtsHeader {
-    /// Header size in bytes: 7, or 9 with the CRC-16.
+    /// Header size in bytes, i.e. where the first raw data
+    /// block starts: 7 unprotected; 9 with a single-block
+    /// CRC-16; for protected multi-block frames 7 plus a
+    /// 16-bit position per extra block plus the header
+    /// CRC-16. (Per-block CRCs in multi-block frames sit
+    /// after each block, inside the frame body.)
     pub fn header_length(&self) -> usize {
         if self.protection_absent {
             7
         } else {
-            9
+            9 + 2 * self.raw_data_blocks as usize
         }
     }
     /// Coded samples per channel in this frame: 1024 per raw
@@ -267,6 +283,261 @@ pub fn parse_adts_header(bytes: &[u8]) -> Option<AdtsHeader> {
 /// from the MPEG-audio parser.
 pub fn looks_like_adts(bytes: &[u8]) -> bool {
     parse_adts_header(bytes).is_some()
+}
+
+// ------------------------------------------------------------------
+// ADTS CRC-16 verification
+// ------------------------------------------------------------------
+
+/// Feed one bit into the MPEG CRC-16 (generator
+/// x^16 + x^15 + x^2 + 1, i.e. polynomial 0x8005, register
+/// initialised to 0xFFFF, MSB-first, no reflection or final
+/// xor — ISO/IEC 11172-3 §2.4.3.1 as referenced by the ADTS
+/// error-check definitions).
+fn crc16_feed_bit(crc: u16, bit: bool) -> u16 {
+    let top = crc & 0x8000 != 0;
+    let shifted = (crc << 1) | u16::from(bit);
+    if top {
+        shifted ^ 0x8005
+    } else {
+        shifted
+    }
+}
+
+/// MPEG CRC-16 of a byte string (see [`crc16_feed_bit`]).
+/// ADTS protected regions are not byte-aligned in general,
+/// so frame verification feeds bits; this byte form exists
+/// for whole-byte regions and as a checkable reference.
+pub fn adts_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &byte in data {
+        for i in (0..8).rev() {
+            crc = crc16_feed_bit(crc, byte & (1 << i) != 0);
+        }
+    }
+    crc
+}
+
+/// Feed `len` bits of `data` starting at `start_bit`. Bits
+/// past the end of `data` are fed as zero, which is exactly
+/// the spec's zero-padding rule for elements shorter than
+/// their protected length.
+fn crc16_feed_bits(mut crc: u16, data: &[u8], start_bit: usize, len: usize) -> u16 {
+    for i in 0..len {
+        let pos = start_bit + i;
+        let bit = pos < data.len() * 8 && data[pos / 8] & (1 << (7 - (pos % 8))) != 0;
+        crc = crc16_feed_bit(crc, bit);
+    }
+    crc
+}
+
+/// Feed the protected bits of one raw data block: first 192
+/// bits of each SCE/CPE/LFE element, first 128 bits of a
+/// CPE's second ICS (fed again even where it overlaps the
+/// CPE's first 192 — the spec's double-protection quirk),
+/// and all of any DSE. Fill elements and the 3-bit
+/// `id_syn_ele` fields are excluded. Short elements are
+/// zero-padded to their protected length.
+fn crc16_feed_protected_block(
+    mut crc: u16,
+    payload: &[u8],
+    elements: &[crate::aac_spectral::AacElementSpan],
+) -> u16 {
+    use crate::aac_spectral::AacElementKind;
+    for element in elements {
+        let content_len = element
+            .content_end_bit
+            .saturating_sub(element.content_start_bit);
+        match element.kind {
+            AacElementKind::SingleChannel | AacElementKind::Lfe => {
+                crc = crc16_feed_bits(
+                    crc,
+                    payload,
+                    element.content_start_bit,
+                    192.min(content_len),
+                );
+                crc = crc16_feed_bits(crc, &[], 0, 192usize.saturating_sub(content_len));
+            }
+            AacElementKind::ChannelPair => {
+                crc = crc16_feed_bits(
+                    crc,
+                    payload,
+                    element.content_start_bit,
+                    192.min(content_len),
+                );
+                crc = crc16_feed_bits(crc, &[], 0, 192usize.saturating_sub(content_len));
+                if let Some(second) = element.second_ics_start_bit {
+                    let second_len = element.content_end_bit.saturating_sub(second);
+                    crc = crc16_feed_bits(crc, payload, second, 128.min(second_len));
+                    crc = crc16_feed_bits(crc, &[], 0, 128usize.saturating_sub(second_len));
+                }
+            }
+            AacElementKind::DataStream => {
+                crc = crc16_feed_bits(crc, payload, element.content_start_bit, content_len);
+            }
+            AacElementKind::Fill => {}
+        }
+    }
+    crc
+}
+
+/// Outcome of [`verify_adts_frame_crc`]. `Mismatch` is a
+/// definite CRC failure; `Unsupported`/`Malformed` mean no
+/// verdict could be reached (the element walk hit syntax
+/// this decoder does not implement, or the block did not
+/// parse), which must not be read as either pass or fail.
+/// Note the protected regions are located by parsing the
+/// block, so corruption that breaks the syntax itself
+/// yields `Malformed`, not `Mismatch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdtsCrcStatus {
+    /// `protection_absent` is set; the frame carries no CRC.
+    NotPresent,
+    /// Every CRC in the frame (header and/or per-block)
+    /// matches its protected bits.
+    Valid,
+    /// A CRC does not match; the string names which one.
+    Mismatch(String),
+    /// Verification needs syntax that is not implemented
+    /// (coupling/program-config elements, Main prediction,
+    /// LTP, SSR gain control).
+    Unsupported(String),
+    /// The frame or a raw data block did not parse, so the
+    /// protected regions cannot be located.
+    Malformed(String),
+}
+
+/// Raw-data-block start offsets (from the frame start) for a
+/// protected multi-block frame, read from its position
+/// table. `None` for unprotected or single-block frames and
+/// when the table does not fit in `frame`.
+pub fn adts_raw_block_offsets(frame: &[u8], header: &AdtsHeader) -> Option<Vec<usize>> {
+    if header.protection_absent || header.raw_data_blocks == 0 {
+        return None;
+    }
+    let first = header.header_length();
+    if frame.len() < first {
+        return None;
+    }
+    let mut offsets = vec![first];
+    for i in 0..header.raw_data_blocks as usize {
+        let at = 7 + 2 * i;
+        let position = u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]) as usize;
+        offsets.push(first + position);
+    }
+    Some(offsets)
+}
+
+/// Verify the CRC-16(s) of one complete ADTS frame
+/// (`frame` may be longer than the frame; only
+/// `frame_length` bytes are examined). Single-block frames
+/// carry one CRC over the header plus the block's protected
+/// bits; protected multi-block frames carry a header CRC
+/// over the header plus position table and one CRC after
+/// each block over that block's protected bits.
+pub fn verify_adts_frame_crc(frame: &[u8]) -> AdtsCrcStatus {
+    use crate::decoder::DecodeError;
+    let Some(header) = parse_adts_header(frame) else {
+        return AdtsCrcStatus::Malformed("not a valid ADTS header".into());
+    };
+    if header.protection_absent {
+        return AdtsCrcStatus::NotPresent;
+    }
+    if frame.len() < header.frame_length {
+        return AdtsCrcStatus::Malformed(format!(
+            "frame truncated: {} of {} bytes present",
+            frame.len(),
+            header.frame_length
+        ));
+    }
+    let frame = &frame[..header.frame_length];
+    let decode_block = |payload: &[u8]| {
+        crate::aac_spectral::decode_raw_data_block(
+            payload,
+            header.profile,
+            header.sampling_frequency_index,
+        )
+    };
+    let block_status = |err: DecodeError| match err {
+        DecodeError::Unsupported(m) => AdtsCrcStatus::Unsupported(m),
+        other => AdtsCrcStatus::Malformed(other.to_string()),
+    };
+
+    if header.raw_data_blocks == 0 {
+        let stored = u16::from_be_bytes([frame[7], frame[8]]);
+        let payload = &frame[header.header_length()..];
+        let block = match decode_block(payload) {
+            Ok(block) => block,
+            Err(e) => return block_status(e),
+        };
+        let mut crc = crc16_feed_bits(0xFFFF, frame, 0, 56);
+        crc = crc16_feed_protected_block(crc, payload, &block.elements);
+        return if crc == stored {
+            AdtsCrcStatus::Valid
+        } else {
+            AdtsCrcStatus::Mismatch(format!(
+                "ADTS CRC mismatch: stored {stored:#06x}, computed {crc:#06x}"
+            ))
+        };
+    }
+
+    // Protected multi-block: header CRC covers the fixed +
+    // variable header and every raw_data_block_position.
+    let Some(offsets) = adts_raw_block_offsets(frame, &header) else {
+        return AdtsCrcStatus::Malformed("raw data block position table truncated".into());
+    };
+    let header_crc_at = 7 + 2 * header.raw_data_blocks as usize;
+    let stored = u16::from_be_bytes([frame[header_crc_at], frame[header_crc_at + 1]]);
+    let crc = crc16_feed_bits(0xFFFF, frame, 0, header_crc_at * 8);
+    if crc != stored {
+        return AdtsCrcStatus::Mismatch(format!(
+            "ADTS header CRC mismatch: stored {stored:#06x}, computed {crc:#06x}"
+        ));
+    }
+    for (i, &start) in offsets.iter().enumerate() {
+        let end = offsets.get(i + 1).copied().unwrap_or(header.frame_length);
+        if start >= end || end > header.frame_length || (i > 0 && start <= offsets[i - 1]) {
+            return AdtsCrcStatus::Malformed(format!(
+                "raw data block {i} position {start} out of order or out of frame"
+            ));
+        }
+        let slice = &frame[start..end];
+        let block = match decode_block(slice) {
+            Ok(block) => block,
+            Err(e) => return block_status(e),
+        };
+        if !block.terminated {
+            return AdtsCrcStatus::Malformed(format!(
+                "raw data block {i} has no END element; its CRC cannot be located"
+            ));
+        }
+        // The block CRC follows the END element immediately
+        // (not byte-aligned), then byte_alignment pads to the
+        // next block / frame end.
+        let crc_bit = block.bits_consumed;
+        if crc_bit + 16 > slice.len() * 8 {
+            return AdtsCrcStatus::Malformed(format!("raw data block {i} CRC truncated"));
+        }
+        let expected_len = (crc_bit + 16).div_ceil(8);
+        if expected_len != slice.len() {
+            return AdtsCrcStatus::Malformed(format!(
+                "raw data block {i} occupies {} bytes, syntax + CRC + alignment is {expected_len}",
+                slice.len()
+            ));
+        }
+        let mut stored = 0u16;
+        for j in 0..16 {
+            let pos = crc_bit + j;
+            stored = (stored << 1) | u16::from(slice[pos / 8] & (1 << (7 - (pos % 8))) != 0);
+        }
+        let crc = crc16_feed_protected_block(0xFFFF, slice, &block.elements);
+        if crc != stored {
+            return AdtsCrcStatus::Mismatch(format!(
+                "ADTS raw data block {i} CRC mismatch: stored {stored:#06x}, computed {crc:#06x}"
+            ));
+        }
+    }
+    AdtsCrcStatus::Valid
 }
 
 // ------------------------------------------------------------------
@@ -487,6 +758,10 @@ impl AdtsFrameEntry {
     pub fn end_sample(&self) -> u64 {
         self.start_sample + self.header.samples_per_frame() as u64
     }
+    /// Frame body after the header (and header CRC /
+    /// position table). For protected multi-block frames
+    /// this still contains the per-block CRCs between
+    /// blocks; use [`adts_raw_block_offsets`] to split it.
     pub fn payload_range(&self) -> std::ops::Range<usize> {
         self.offset + self.header.header_length()..self.offset + self.header.frame_length
     }
@@ -522,6 +797,11 @@ pub struct AdtsIndex {
     /// True when any frame signals VBR (`buffer_fullness`
     /// 0x7FF) or frame lengths vary.
     pub variable_bitrate: bool,
+    /// Frames carrying CRC-16 protection
+    /// (`protection_absent` clear). Indexing does not verify
+    /// them — that needs the element walk; call
+    /// [`verify_adts_frame_crc`] per frame for a verdict.
+    pub crc_protected_frames: usize,
 }
 
 impl AdtsIndex {
@@ -611,6 +891,10 @@ impl AdtsIndex {
             || frames
                 .iter()
                 .any(|f| f.header.frame_length != first.frame_length);
+        let crc_protected_frames = frames
+            .iter()
+            .filter(|f| !f.header.protection_absent)
+            .count();
         Ok(Self {
             frames,
             total_samples,
@@ -619,6 +903,7 @@ impl AdtsIndex {
             truncated_tail_bytes,
             format_changes,
             variable_bitrate,
+            crc_protected_frames,
         })
     }
 
@@ -714,8 +999,11 @@ impl AdtsIndex {
                     sample: frame.start_sample,
                     secs: frame.start_secs,
                 });
-                while next <= frame.start_secs {
-                    next += every_secs;
+                // Jump arithmetically: stepping by a tiny
+                // interval would loop ~start_secs/every times.
+                next = every_secs * (frame.start_secs / every_secs).floor() + every_secs;
+                if next <= frame.start_secs {
+                    next = frame.start_secs + every_secs;
                 }
             }
         }
@@ -724,35 +1012,151 @@ impl AdtsIndex {
 }
 
 // ------------------------------------------------------------------
-// Indexed-only decoder
+// Streaming decoder
 // ------------------------------------------------------------------
 
-/// ADTS AAC as a [`Decoder`]: frame index, duration and seek
-/// position are real; PCM synthesis is not implemented and
-/// `read_frames` says so instead of emitting silence.
+/// ADTS AAC as a [`Decoder`]. AAC-LC mono/stereo streams
+/// synthesize interleaved f32 PCM frame by frame (Huffman
+/// spectral decoding, M/S + PNS + intensity + TNS tools,
+/// IMDCT filterbank with overlap state carried across
+/// frames). Other profiles (Main/SSR/LTP) and channel
+/// configurations (multichannel, program-config-defined)
+/// stay indexed-only: duration/seek are real and
+/// `read_frames` names the missing stage instead of
+/// emitting silence. HE-AAC SBR/PS extension data in fill
+/// elements is skipped, so an implicit-SBR stream plays
+/// its LC core at the ADTS rate without band replication —
+/// named in the module docs, not hidden.
 pub struct AacDecoder {
+    data: Vec<u8>,
     index: AdtsIndex,
+    /// Next ADTS frame to decode.
+    next_frame: usize,
+    /// Decoded interleaved PCM not yet handed out, and the
+    /// frame offset of its first sample per channel.
+    pending: Vec<f32>,
+    pending_pos: usize,
+    /// Sample position of the next frame `read_frames`
+    /// will return (per channel).
     position_sample: u64,
+    filterbanks: Vec<crate::aac_synth::AacFilterbank>,
+    tools_state: crate::aac_spectral::AacToolsState,
 }
 
 impl AacDecoder {
     pub fn new(data: Vec<u8>) -> DecodeResult<Self> {
+        let index = AdtsIndex::parse(&data)?;
+        let channels = index.format().channels as usize;
         Ok(Self {
-            index: AdtsIndex::parse(&data)?,
+            data,
+            index,
+            next_frame: 0,
+            pending: Vec::new(),
+            pending_pos: 0,
             position_sample: 0,
+            filterbanks: (0..channels)
+                .map(|_| crate::aac_synth::AacFilterbank::new())
+                .collect(),
+            tools_state: crate::aac_spectral::AacToolsState::new(),
         })
     }
     pub fn index(&self) -> &AdtsIndex {
         &self.index
     }
-    fn synthesis_gap(&self) -> String {
-        format!(
-            "{} playback is not implemented yet (ADTS frames are indexed \
-             for duration/seek; Huffman spectral/scalefactor decoding and \
-             the IMDCT filterbank exist, but TNS/PNS/intensity tools are \
-             parsed-not-applied and synthesis is not wired to playback)",
-            self.index.first_header().profile.label()
-        )
+    /// Why this stream does not synthesize, when it doesn't.
+    fn synthesis_gap(&self) -> Option<String> {
+        let header = self.index.first_header();
+        if header.profile != AacProfile::Lc {
+            return Some(format!(
+                "{} playback is not implemented yet (ADTS frames are indexed \
+                 for duration/seek; only AAC-LC synthesis is wired)",
+                header.profile.label()
+            ));
+        }
+        match header.channels {
+            Some(1) | Some(2) => None,
+            Some(ch) => Some(format!(
+                "AAC-LC {ch}-channel playback is not implemented yet \
+                 (ADTS frames are indexed for duration/seek; mono/stereo \
+                 synthesis is wired, multichannel is not)"
+            )),
+            None => Some(
+                "AAC-LC with program-config-defined layout is not implemented \
+                 yet (ADTS frames are indexed for duration/seek)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Decode the next ADTS frame into `pending`. Returns
+    /// false at end of stream.
+    fn decode_next_frame(&mut self) -> DecodeResult<bool> {
+        let Some(entry) = self.index.frames().get(self.next_frame).copied() else {
+            return Ok(false);
+        };
+        let first = self.index.first_header();
+        if entry.header.profile != first.profile
+            || entry.header.sample_rate != first.sample_rate
+            || entry.header.channel_configuration != first.channel_configuration
+        {
+            return Err(DecodeError::Unsupported(format!(
+                "AAC stream changes format at frame {} ({} {} Hz config {} after \
+                 {} {} Hz config {}); mid-stream format changes are not decoded",
+                self.next_frame,
+                entry.header.profile.label(),
+                entry.header.sample_rate,
+                entry.header.channel_configuration,
+                first.profile.label(),
+                first.sample_rate,
+                first.channel_configuration
+            )));
+        }
+        let channels = first.channels.unwrap_or(0) as usize;
+        let payload = &self.data[entry.payload_range()];
+        // One ADTS frame can carry several raw data blocks,
+        // each byte-aligned after the previous.
+        let mut offset = 0usize;
+        let mut interleaved: Vec<f32> = Vec::new();
+        for _block in 0..=entry.header.raw_data_blocks {
+            if offset >= payload.len() {
+                return Err(DecodeError::Invalid(format!(
+                    "AAC frame {} truncated before raw data block",
+                    self.next_frame
+                )));
+            }
+            let block = crate::aac_spectral::decode_raw_data_block_with_state(
+                &payload[offset..],
+                entry.header.profile,
+                entry.header.sampling_frequency_index,
+                &mut self.tools_state,
+            )?;
+            if block.channels.len() != channels {
+                return Err(DecodeError::Invalid(format!(
+                    "AAC frame {} has {} channels, header says {channels}",
+                    self.next_frame,
+                    block.channels.len()
+                )));
+            }
+            let mut frame_pcm: Vec<[f32; 1024]> = Vec::with_capacity(channels);
+            for (c, ch) in block.channels.iter().enumerate() {
+                let pcm = self.filterbanks[c]
+                    .process(ch.ics.window_sequence, ch.ics.window_shape, &ch.spectrum)
+                    .ok_or_else(|| {
+                        DecodeError::Invalid("AAC filterbank rejected spectrum".into())
+                    })?;
+                frame_pcm.push(pcm);
+            }
+            for i in 0..1024 {
+                for c in 0..channels {
+                    interleaved.push(frame_pcm[c][i]);
+                }
+            }
+            offset += block.bits_consumed.div_ceil(8);
+        }
+        self.pending = interleaved;
+        self.pending_pos = 0;
+        self.next_frame += 1;
+        Ok(true)
     }
 }
 
@@ -770,23 +1174,64 @@ impl Decoder for AacDecoder {
         self.position_sample
     }
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()> {
-        // Seek lands on the containing frame's first sample:
-        // without synthesis there is no finer honest position.
-        self.position_sample = if frame >= self.index.total_samples() {
-            self.index.total_samples()
+        if frame >= self.index.total_samples() {
+            self.next_frame = self.index.frames().len();
+            self.pending.clear();
+            self.pending_pos = 0;
+            self.position_sample = self.index.total_samples();
+            return Ok(());
+        }
+        let cue = self.index.cue_for_sample(frame);
+        for fb in &mut self.filterbanks {
+            fb.reset();
+        }
+        self.tools_state.reset();
+        self.pending.clear();
+        self.pending_pos = 0;
+        // Prime the overlap state with the previous frame so
+        // the landing frame is not missing its overlap tail.
+        // Its PCM is discarded; PNS noise after a seek still
+        // differs from continuous playback (decoder-chosen
+        // generator, reset here).
+        self.next_frame = cue.frame_index.saturating_sub(1);
+        self.position_sample = self.index.frames()[self.next_frame].start_sample;
+        if cue.frame_index > 0 && self.synthesis_gap().is_none() {
+            self.decode_next_frame()?;
+            self.pending.clear();
+            self.pending_pos = 0;
         } else {
-            self.index.cue_for_sample(frame).sample
-        };
+            self.next_frame = cue.frame_index;
+        }
+        self.position_sample = cue.sample;
         Ok(())
     }
-    fn read_frames(&mut self, _out: &mut Vec<f32>, _max_frames: usize) -> DecodeResult<usize> {
-        Err(DecodeError::Unsupported(self.synthesis_gap()))
+    fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize> {
+        if let Some(gap) = self.synthesis_gap() {
+            return Err(DecodeError::Unsupported(gap));
+        }
+        let channels = self.format().channels as usize;
+        let mut written = 0usize;
+        while written < max_frames {
+            if self.pending_pos >= self.pending.len() {
+                if !self.decode_next_frame()? {
+                    break;
+                }
+            }
+            let available = (self.pending.len() - self.pending_pos) / channels;
+            let take = available.min(max_frames - written);
+            let start = self.pending_pos;
+            out.extend_from_slice(&self.pending[start..start + take * channels]);
+            self.pending_pos += take * channels;
+            written += take;
+        }
+        self.position_sample += written as u64;
+        Ok(written)
     }
     fn decodable(&self) -> bool {
-        false
+        self.synthesis_gap().is_none()
     }
     fn unsupported_reason(&self) -> Option<String> {
-        Some(self.synthesis_gap())
+        self.synthesis_gap()
     }
 }
 
@@ -806,7 +1251,13 @@ pub(crate) mod test_fixtures {
         raw_blocks: u8,
         payload_len: usize,
     ) -> Vec<u8> {
-        let header_len = if protection_absent { 7 } else { 9 };
+        // Protected multi-block frames carry a 16-bit
+        // position per extra block before the header CRC.
+        let header_len = if protection_absent {
+            7
+        } else {
+            9 + 2 * raw_blocks as usize
+        };
         let frame_length = header_len + payload_len;
         let mut bits: Vec<u8> = Vec::new();
         let push = |value: u32, width: usize, bits: &mut Vec<u8>| {
@@ -835,6 +1286,14 @@ pub(crate) mod test_fixtures {
             out[i / 8] |= bit << (7 - (i % 8));
         }
         if !protection_absent {
+            // Position table (even split of the filler
+            // payload), then the CRC-16 slot. The CRC value
+            // is a placeholder; these frames exercise header
+            // parsing, not verification.
+            for i in 1..=raw_blocks as usize {
+                let position = (payload_len * i / (raw_blocks as usize + 1)) as u16;
+                out.extend_from_slice(&position.to_be_bytes());
+            }
             out.extend_from_slice(&[0x12, 0x34]); // CRC-16 slot
         }
         out.extend(std::iter::repeat_n(0xA5, payload_len));
@@ -884,8 +1343,9 @@ mod tests {
         assert_eq!(header.profile, AacProfile::Main);
         assert_eq!(header.sample_rate, 48_000);
         assert_eq!(header.channels, Some(6));
-        assert_eq!(header.header_length(), 9);
-        assert_eq!(header.frame_length, 59);
+        // Protected multi-block: 7 header + 2 position + 2 CRC.
+        assert_eq!(header.header_length(), 11);
+        assert_eq!(header.frame_length, 61);
         assert_eq!(header.samples_per_frame(), 2048);
         assert!(!header.is_vbr());
 
@@ -1141,7 +1601,10 @@ mod tests {
     }
 
     #[test]
-    fn aac_decoder_is_indexed_only_and_honest() {
+    fn aac_lc_stereo_decoder_is_decodable_and_honest() {
+        // Header-only filler payload: the stream is in the
+        // supported subset, but reading the filler must fail
+        // honestly rather than emit faked PCM.
         let mut data = Vec::new();
         for _ in 0..10 {
             data.extend(lc_stereo(50));
@@ -1151,21 +1614,331 @@ mod tests {
         assert_eq!(dec.format().sample_rate, 44_100);
         assert_eq!(dec.format().channels, 2);
         assert_eq!(dec.total_frames(), Some(10 * 1024));
-        assert!(!dec.decodable());
-        let reason = dec.unsupported_reason().unwrap();
-        assert!(reason.contains("AAC LC"), "{reason}");
-        assert!(reason.contains("TNS/PNS/intensity"), "{reason}");
+        assert!(dec.decodable());
+        assert!(dec.unsupported_reason().is_none());
         let mut out = Vec::new();
-        match dec.read_frames(&mut out, 1024) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented"), "{m}"),
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
+        assert!(dec.read_frames(&mut out, 1024).is_err());
         assert!(out.is_empty(), "no faked silence");
-        // Seek lands on frame boundaries and clamps at the end.
-        dec.seek_frame(3 * 1024 + 17).unwrap();
-        assert_eq!(dec.position_frames(), 3 * 1024);
-        dec.seek_frame(u64::MAX).unwrap();
-        assert_eq!(dec.position_frames(), 10 * 1024);
         assert_eq!(dec.index().frames().len(), 10);
+    }
+
+    #[test]
+    fn aac_unsupported_subsets_stay_indexed_only() {
+        // AAC Main profile and 5.1-channel LC: indexed for
+        // duration/seek, read_frames names the gap.
+        for (profile, config, needle) in [(0u8, 2u8, "AAC Main"), (1, 6, "6-channel")] {
+            let mut data = Vec::new();
+            for _ in 0..4 {
+                data.extend(adts_frame(false, profile, 4, config, true, 0x7FF, 0, 50));
+            }
+            let mut dec = AacDecoder::new(data).unwrap();
+            assert!(!dec.decodable(), "{needle}");
+            let reason = dec.unsupported_reason().unwrap();
+            assert!(reason.contains(needle), "{reason}");
+            assert_eq!(dec.total_frames(), Some(4 * 1024));
+            let mut out = Vec::new();
+            match dec.read_frames(&mut out, 1024) {
+                Err(DecodeError::Unsupported(m)) => {
+                    assert!(m.contains("not implemented"), "{m}")
+                }
+                other => panic!("expected Unsupported, got {other:?}"),
+            }
+            assert!(out.is_empty(), "no faked silence");
+            dec.seek_frame(2 * 1024 + 17).unwrap();
+            assert_eq!(dec.position_frames(), 2 * 1024);
+            dec.seek_frame(u64::MAX).unwrap();
+            assert_eq!(dec.position_frames(), 4 * 1024);
+        }
+    }
+
+    #[test]
+    fn aac_decoder_streams_fixture_pcm_and_seeks() {
+        // Real ffmpeg AAC-LC stereo fixture (see
+        // aac_spectral fixture test for provenance): stream
+        // it in odd-sized chunks, then seek and re-read.
+        let data = include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.aac").to_vec();
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.decodable());
+        assert_eq!(dec.total_frames(), Some(88 * 1024));
+        let mut pcm: Vec<f32> = Vec::new();
+        loop {
+            let n = dec.read_frames(&mut pcm, 1000).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(n <= 1000);
+        }
+        assert_eq!(pcm.len(), 88 * 1024 * 2);
+        assert_eq!(dec.position_frames(), 88 * 1024);
+        let rms =
+            (pcm.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!((0.29..0.32).contains(&rms), "fixture RMS {rms}");
+        // Seek to a frame boundary and confirm the same
+        // samples come back (PNS noise may differ after the
+        // reset, so compare RMS, not exact samples).
+        dec.seek_frame(40 * 1024).unwrap();
+        assert_eq!(dec.position_frames(), 40 * 1024);
+        let mut tail: Vec<f32> = Vec::new();
+        let n = dec.read_frames(&mut tail, 1024).unwrap();
+        assert_eq!(n, 1024);
+        let tail_rms =
+            (tail.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+        let orig = &pcm[40 * 1024 * 2..41 * 1024 * 2];
+        let orig_rms =
+            (orig.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / orig.len() as f64).sqrt();
+        assert!(
+            (tail_rms - orig_rms).abs() < 0.02,
+            "seek RMS {tail_rms} vs continuous {orig_rms}"
+        );
+        dec.seek_frame(u64::MAX).unwrap();
+        assert_eq!(dec.position_frames(), 88 * 1024);
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 0);
+    }
+
+    #[test]
+    fn crc16_reference_value_and_bit_feeding() {
+        // MPEG CRC-16 (poly 0x8005, init 0xFFFF, MSB-first)
+        // check value for the ASCII string "123456789",
+        // computed independently of this implementation.
+        assert_eq!(adts_crc16(b"123456789"), 0x8521);
+        assert_eq!(adts_crc16(&[]), 0xFFFF);
+        // Bit feeding at a non-byte offset matches feeding
+        // the same bits as a byte string.
+        let data = [0b1010_1100u8, 0b0110_0011, 0b1111_0000];
+        let shifted = crc16_feed_bits(0xFFFF, &data, 3, 16);
+        let mut bytes = [0u8; 2];
+        for i in 0..16 {
+            let pos = 3 + i;
+            if data[pos / 8] & (1 << (7 - (pos % 8))) != 0 {
+                bytes[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        assert_eq!(shifted, adts_crc16(&bytes));
+        // Zero-padding past the end is explicit, not a panic.
+        let _ = crc16_feed_bits(0xFFFF, &data, 20, 192);
+    }
+
+    // CRC fixtures: the first four frames of the ffmpeg
+    // AAC-LC fixtures with protection_absent cleared and a
+    // CRC-16 inserted, computed by an independent Python
+    // implementation of the spec's protected-bit rules
+    // (element spans read from this parser). No encoder on
+    // the VM writes ADTS CRCs (ffmpeg's adts muxer has no
+    // such option), so these are derived, not
+    // encoder-produced; ffmpeg's decoder accepts and
+    // decodes both single-block fixtures. The multi-block
+    // fixture packs mono raw blocks 1+2 into one protected
+    // frame (position table + header CRC + per-block CRCs);
+    // ffmpeg's ADTS parser cannot skip the position table
+    // and rejects it, which is an ffmpeg limitation, not
+    // evidence about the layout.
+    const MONO_CRC: &[u8] = include_bytes!("../tests/fixtures/aac-lc-mono-crc.aac");
+    const STEREO_CRC: &[u8] = include_bytes!("../tests/fixtures/aac-lc-stereo-crc.aac");
+    const MULTIBLOCK_CRC: &[u8] =
+        include_bytes!("../tests/fixtures/aac-lc-mono-multiblock-crc.aac");
+
+    #[test]
+    fn crc_fixtures_verify_and_index_counts_them() {
+        for (name, data, frames) in [("mono", MONO_CRC, 4), ("stereo", STEREO_CRC, 4)] {
+            let index = AdtsIndex::parse(data).unwrap();
+            assert_eq!(index.frames().len(), frames, "{name}");
+            assert_eq!(index.crc_protected_frames, frames, "{name}");
+            assert_eq!(index.skipped_bytes, 0, "{name}");
+            for frame in index.frames() {
+                assert!(!frame.header.protection_absent, "{name}");
+                assert_eq!(frame.header.header_length(), 9, "{name}");
+                let bytes = &data[frame.offset..frame.offset + frame.header.frame_length];
+                assert_eq!(verify_adts_frame_crc(bytes), AdtsCrcStatus::Valid, "{name}");
+            }
+        }
+        // Unprotected fixture: no CRC to verify.
+        let plain = include_bytes!("../tests/fixtures/aac-lc-mono-ffmpeg.aac");
+        let index = AdtsIndex::parse(plain).unwrap();
+        assert_eq!(index.crc_protected_frames, 0);
+        let first = index.frames()[0];
+        assert_eq!(
+            verify_adts_frame_crc(&plain[..first.header.frame_length]),
+            AdtsCrcStatus::NotPresent
+        );
+    }
+
+    #[test]
+    fn crc_mismatch_protected_vs_unprotected_bits() {
+        let index = AdtsIndex::parse(MONO_CRC).unwrap();
+        // Frame 1 is a lone SCE: content starts at payload
+        // bit 3, protected bits are payload bits 3..195.
+        let frame = index.frames()[1];
+        let bytes = &MONO_CRC[frame.offset..frame.offset + frame.header.frame_length];
+        // Flip a protected payload bit (payload bytes
+        // 0..24 cover the 192 protected bits). Some flips
+        // break the syntax itself and yield Malformed (no
+        // verdict); at least one parse-preserving flip must
+        // yield a definite Mismatch.
+        let mut protected_flip_mismatched = false;
+        for at in 9..33 {
+            let mut bad = bytes.to_vec();
+            bad[at] ^= 0x01;
+            if matches!(verify_adts_frame_crc(&bad), AdtsCrcStatus::Mismatch(_)) {
+                protected_flip_mismatched = true;
+                break;
+            }
+        }
+        assert!(protected_flip_mismatched);
+        // Flip the stored CRC itself.
+        let mut bad = bytes.to_vec();
+        bad[7] ^= 0x01;
+        assert!(matches!(
+            verify_adts_frame_crc(&bad),
+            AdtsCrcStatus::Mismatch(_)
+        ));
+        // Flip a header bit that keeps the header parseable
+        // (buffer_fullness): header is protected too. But
+        // frame_length lives in the header, so pick a bit
+        // outside it: home bit in byte 3.
+        let mut bad = bytes.to_vec();
+        bad[3] ^= 0x10;
+        assert!(matches!(
+            verify_adts_frame_crc(&bad),
+            AdtsCrcStatus::Mismatch(_)
+        ));
+        // Flip a spectral bit far past the protected 192:
+        // CRC still verifies (that is the spec's coverage,
+        // not a bug), as long as the block still parses.
+        // Search from the end for a flip that keeps parsing.
+        let mut unprotected_flip_verified = false;
+        for at in (60..bytes.len()).rev() {
+            let mut mutated = bytes.to_vec();
+            mutated[at] ^= 0x01;
+            if verify_adts_frame_crc(&mutated) == AdtsCrcStatus::Valid {
+                unprotected_flip_verified = true;
+                break;
+            }
+        }
+        assert!(unprotected_flip_verified);
+        // Truncated / garbage frames: malformed, never panic.
+        assert!(matches!(
+            verify_adts_frame_crc(&bytes[..20]),
+            AdtsCrcStatus::Malformed(_)
+        ));
+        assert!(matches!(
+            verify_adts_frame_crc(b"not adts"),
+            AdtsCrcStatus::Malformed(_)
+        ));
+        assert!(matches!(
+            verify_adts_frame_crc(&[]),
+            AdtsCrcStatus::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn crc_multiblock_frame_layout_and_verification() {
+        let index = AdtsIndex::parse(MULTIBLOCK_CRC).unwrap();
+        assert_eq!(index.frames().len(), 1);
+        assert_eq!(index.crc_protected_frames, 1);
+        let frame = index.frames()[0];
+        assert_eq!(frame.header.raw_data_blocks, 1);
+        assert_eq!(frame.header.samples_per_frame(), 2048);
+        // 7 header + 2 position + 2 header CRC.
+        assert_eq!(frame.header.header_length(), 11);
+        assert_eq!(index.total_samples(), 2048);
+        let offsets = adts_raw_block_offsets(MULTIBLOCK_CRC, &frame.header).unwrap();
+        assert_eq!(offsets.len(), 2);
+        assert_eq!(offsets[0], 11);
+        assert!(offsets[1] > offsets[0] && offsets[1] < frame.header.frame_length);
+        assert_eq!(verify_adts_frame_crc(MULTIBLOCK_CRC), AdtsCrcStatus::Valid);
+        // Corrupt the position table: header CRC must catch
+        // it before any block is trusted.
+        let mut bad = MULTIBLOCK_CRC.to_vec();
+        bad[8] ^= 0x01;
+        assert!(matches!(
+            verify_adts_frame_crc(&bad),
+            AdtsCrcStatus::Mismatch(_)
+        ));
+        // Corrupt a protected bit of the second block
+        // (parse-preserving flip; syntax-breaking flips
+        // yield Malformed instead of a verdict).
+        let mut second_block_flip_mismatched = false;
+        for at in offsets[1]..offsets[1] + 24 {
+            let mut bad = MULTIBLOCK_CRC.to_vec();
+            bad[at] ^= 0x01;
+            if matches!(verify_adts_frame_crc(&bad), AdtsCrcStatus::Mismatch(_)) {
+                second_block_flip_mismatched = true;
+                break;
+            }
+        }
+        assert!(second_block_flip_mismatched);
+        // Unprotected / single-block frames have no table.
+        let plain = parse_adts_header(&lc_stereo(40)).unwrap();
+        assert!(adts_raw_block_offsets(&lc_stereo(40), &plain).is_none());
+    }
+
+    #[test]
+    fn truncation_and_mutation_sweeps_never_panic() {
+        // Every truncation of the CRC fixtures through the
+        // index, header parser, CRC verifier and decoder.
+        for data in [MONO_CRC, STEREO_CRC, MULTIBLOCK_CRC] {
+            for cut in 0..=data.len() {
+                let slice = &data[..cut];
+                let _ = parse_adts_header(slice);
+                let _ = verify_adts_frame_crc(slice);
+                if let Ok(index) = AdtsIndex::parse(slice) {
+                    for frame in index.frames() {
+                        let end = frame.offset + frame.header.frame_length;
+                        assert!(end <= cut);
+                        let _ = verify_adts_frame_crc(&slice[frame.offset..end]);
+                    }
+                }
+                let _ = AacDecoder::new(slice.to_vec());
+            }
+        }
+        // Single-byte mutations (xor 0xFF and zeroing) of a
+        // stereo CRC frame and a plain stereo frame through
+        // every entry point. Any verdict is acceptable;
+        // panicking or looping is not.
+        let stereo = AdtsIndex::parse(STEREO_CRC).unwrap();
+        let f = stereo.frames()[1];
+        let frame = &STEREO_CRC[f.offset..f.offset + f.header.frame_length];
+        for at in 0..frame.len() {
+            for mutated_byte in [frame[at] ^ 0xFF, 0] {
+                let mut mutated = frame.to_vec();
+                mutated[at] = mutated_byte;
+                let _ = parse_adts_header(&mutated);
+                let _ = verify_adts_frame_crc(&mutated);
+                let _ = AdtsIndex::parse(&mutated);
+                if let Some(header) = parse_adts_header(&mutated) {
+                    if header.frame_length <= mutated.len() {
+                        let payload = &mutated[header.header_length()..header.frame_length];
+                        let _ = crate::aac_spectral::decode_raw_data_block(
+                            payload,
+                            header.profile,
+                            header.sampling_frequency_index,
+                        );
+                    }
+                }
+            }
+        }
+        // AudioSpecificConfig truncations and mutations.
+        let configs: [&[u8]; 3] = [
+            &[0x12, 0x10],
+            &[0x2B, 0x92, 0x08, 0x00],
+            &[0xFF, 0xFF, 0xFF],
+        ];
+        for config in configs {
+            for cut in 0..=config.len() {
+                let _ = parse_audio_specific_config(&config[..cut]);
+            }
+            for at in 0..config.len() {
+                for value in 0..=255u8 {
+                    let mut mutated = config.to_vec();
+                    mutated[at] = value;
+                    let _ = parse_audio_specific_config(&mutated);
+                }
+            }
+        }
+        // Tiny cue intervals must not loop.
+        let index = AdtsIndex::parse(MONO_CRC).unwrap();
+        assert!(index.cues_every(1e-12).len() <= index.frames().len());
+        assert!(index.cues_every(f64::MIN_POSITIVE).len() <= index.frames().len());
     }
 }

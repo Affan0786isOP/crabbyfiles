@@ -16,7 +16,7 @@
 
 use crate::{
     plan_restore, BackupError, ConflictPolicy, RestoreActionKind, RestoreDirActionKind,
-    RestorePlan, Result, SnapshotManifest, MANIFEST_NAME,
+    RestoreLinkActionKind, RestorePlan, Result, SnapshotManifest, MANIFEST_NAME,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,6 +38,11 @@ pub struct SnapshotDiff {
     /// appears in `deleted_empty_dirs` alongside its added files.
     pub added_empty_dirs: Vec<String>,
     pub deleted_empty_dirs: Vec<String>,
+    /// Symlinks added / retargeted / deleted (target or kind;
+    /// the stored flag is storage, not source state).
+    pub added_links: Vec<String>,
+    pub changed_links: Vec<String>,
+    pub deleted_links: Vec<String>,
     pub added_bytes: u64,
     pub changed_bytes: u64,
     pub deleted_bytes: u64,
@@ -52,6 +57,9 @@ impl SnapshotDiff {
             && self.deleted.is_empty()
             && self.added_empty_dirs.is_empty()
             && self.deleted_empty_dirs.is_empty()
+            && self.added_links.is_empty()
+            && self.changed_links.is_empty()
+            && self.deleted_links.is_empty()
     }
 
     pub fn summary(&self) -> String {
@@ -76,6 +84,17 @@ impl SnapshotDiff {
                 "; empty dirs +{} -{}",
                 self.added_empty_dirs.len(),
                 self.deleted_empty_dirs.len()
+            );
+        }
+        if !self.added_links.is_empty()
+            || !self.changed_links.is_empty()
+            || !self.deleted_links.is_empty()
+        {
+            s += &format!(
+                "; links +{} ~{} -{}",
+                self.added_links.len(),
+                self.changed_links.len(),
+                self.deleted_links.len()
             );
         }
         s
@@ -112,7 +131,13 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
                 diff.added.push(f.rel_path.clone());
                 diff.added_bytes += f.size;
             }
-            Some(old) if old.sha256_hex != f.sha256_hex || old.size != f.size => {
+            // Mode-only changes count too (both sides known);
+            // legacy manifests without modes invent no diff.
+            Some(old)
+                if old.sha256_hex != f.sha256_hex
+                    || old.size != f.size
+                    || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
+            {
                 diff.changed.push(f.rel_path.clone());
                 diff.changed_bytes += f.size;
             }
@@ -135,11 +160,28 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
             diff.deleted_empty_dirs.push(dir.clone());
         }
     }
+    for link in &to.symlinks {
+        match from.get_link(&link.rel_path) {
+            None => diff.added_links.push(link.rel_path.clone()),
+            Some(old) if old.target != link.target || old.target_kind != link.target_kind => {
+                diff.changed_links.push(link.rel_path.clone())
+            }
+            Some(_) => {}
+        }
+    }
+    for link in &from.symlinks {
+        if to.get_link(&link.rel_path).is_none() {
+            diff.deleted_links.push(link.rel_path.clone());
+        }
+    }
     diff.added.sort();
     diff.changed.sort();
     diff.deleted.sort();
     diff.added_empty_dirs.sort();
     diff.deleted_empty_dirs.sort();
+    diff.added_links.sort();
+    diff.changed_links.sort();
+    diff.deleted_links.sort();
     diff.net_bytes = to.total_bytes() as i64 - from.total_bytes() as i64;
     diff
 }
@@ -199,9 +241,15 @@ pub struct RestoreEstimate {
     pub overwrites: usize,
     pub renamed: usize,
     pub skipped_identical_or_existing: usize,
+    /// Identical-byte files needing only mode/mtime re-applied.
+    pub metadata_only: usize,
     pub conflicts: usize,
     /// Recorded empty directories the plan would create.
     pub empty_dirs_to_create: usize,
+    /// Recorded symlinks the plan would create/replace/rename.
+    pub links_to_create: usize,
+    pub links_to_replace: usize,
+    pub links_renamed: usize,
     /// Selected paths that matched nothing in the snapshot —
     /// surfaced instead of silently restoring less than asked.
     pub unmatched: Vec<String>,
@@ -220,11 +268,20 @@ impl RestoreEstimate {
         if self.renamed > 0 {
             s += &format!(", {} kept-both rename(s)", self.renamed);
         }
+        if self.metadata_only > 0 {
+            s += &format!(", {} metadata-only", self.metadata_only);
+        }
         if self.skipped_identical_or_existing > 0 {
             s += &format!(", {} skipped", self.skipped_identical_or_existing);
         }
         if self.conflicts > 0 {
             s += &format!(", {} conflict(s) block restore", self.conflicts);
+        }
+        if self.links_to_create + self.links_to_replace + self.links_renamed > 0 {
+            s += &format!(
+                ", {} symlink(s) to create, {} to replace, {} renamed",
+                self.links_to_create, self.links_to_replace, self.links_renamed
+            );
         }
         if self.empty_dirs_to_create > 0 {
             s += &format!(
@@ -266,6 +323,7 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
                 est.renamed += 1;
             }
             RestoreActionKind::Skip => est.skipped_identical_or_existing += 1,
+            RestoreActionKind::Metadata => est.metadata_only += 1,
             RestoreActionKind::Fail => est.conflicts += 1,
         }
     }
@@ -274,6 +332,15 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
             RestoreDirActionKind::Create => est.empty_dirs_to_create += 1,
             RestoreDirActionKind::Fail => est.conflicts += 1,
             RestoreDirActionKind::Skip => {}
+        }
+    }
+    for l in &plan.links {
+        match l.kind {
+            RestoreLinkActionKind::Create => est.links_to_create += 1,
+            RestoreLinkActionKind::Replace => est.links_to_replace += 1,
+            RestoreLinkActionKind::Rename => est.links_renamed += 1,
+            RestoreLinkActionKind::Skip => est.skipped_identical_or_existing += 1,
+            RestoreLinkActionKind::Fail => est.conflicts += 1,
         }
     }
     est
@@ -291,7 +358,10 @@ pub fn plan_selective_restore(
     let manifest = load_manifest(snapshot_dir)?;
     let mut unmatched: Vec<String> = Vec::new();
     for p in &selection.paths {
-        if manifest.get(p).is_none() && !manifest.empty_dirs.contains(p) {
+        if manifest.get(p).is_none()
+            && manifest.get_link(p).is_none()
+            && !manifest.empty_dirs.contains(p)
+        {
             unmatched.push(p.clone());
         }
     }
@@ -301,6 +371,10 @@ pub fn plan_selective_restore(
             prefixes: vec![prefix.clone()],
         };
         if !manifest.files.iter().any(|f| probe.includes(&f.rel_path))
+            && !manifest
+                .symlinks
+                .iter()
+                .any(|l| probe.includes(&l.rel_path))
             && !manifest.empty_dirs.iter().any(|d| probe.includes(d))
         {
             unmatched.push(prefix.clone());
@@ -309,6 +383,7 @@ pub fn plan_selective_restore(
     let mut plan = plan_restore(snapshot_dir, target_root, policy)?;
     plan.actions.retain(|a| selection.includes(&a.rel_path));
     plan.empty_dirs.retain(|d| selection.includes(&d.rel_path));
+    plan.links.retain(|l| selection.includes(&l.rel_path));
     let estimate = estimate_plan(&plan, unmatched);
     Ok((plan, estimate))
 }
@@ -329,6 +404,7 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec![],
             empty_dirs: vec![],
+            symlinks: vec![],
             files: files
                 .iter()
                 .map(|(rel, size, hash)| FileEntry {
@@ -337,6 +413,7 @@ mod tests {
                     modified_unix: 0,
                     sha256_hex: hash.to_string(),
                     chunks: Vec::new(),
+                    mode: None,
                 })
                 .collect(),
         }
@@ -437,6 +514,73 @@ mod tests {
             "keep me"
         );
         assert!(!target.join("0-src/sub/skip.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_classifies_symlinks() {
+        let link = |rel: &str, target: &str| crate::SymlinkEntry {
+            rel_path: rel.into(),
+            target: target.into(),
+            target_kind: crate::LinkTargetKind::File,
+            stored: true,
+        };
+        let mut from = manifest("a", &[("0-docs/a.txt", 1, "aa")]);
+        from.symlinks = vec![link("0-docs/keep", "a.txt"), link("0-docs/gone", "a.txt")];
+        let mut to = manifest("b", &[("0-docs/a.txt", 1, "aa")]);
+        to.symlinks = vec![
+            link("0-docs/keep", "other.txt"),
+            link("0-docs/new", "a.txt"),
+        ];
+        let diff = compare_manifests(&from, &to);
+        assert_eq!(diff.added_links, vec!["0-docs/new"]);
+        assert_eq!(diff.changed_links, vec!["0-docs/keep"]);
+        assert_eq!(diff.deleted_links, vec!["0-docs/gone"]);
+        assert!(!diff.is_identical());
+        assert!(diff.summary().contains("links +1 ~1 -1"));
+        // Stored-flag-only difference is not a source change.
+        to.symlinks[0].stored = false;
+        to.symlinks[0].target = "a.txt".into();
+        to.symlinks.retain(|l| l.rel_path == "0-docs/keep");
+        from.symlinks.retain(|l| l.rel_path == "0-docs/keep");
+        assert!(compare_manifests(&from, &to).is_identical());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selective_restore_of_a_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-backup-compare-links-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+        let job = crate::BackupJob::new("Docs", vec![src], root.join("dest"));
+        let report = crate::run_backup(&job, 1_700_000_000).unwrap();
+        let target = root.join("restore");
+        let selection = RestoreSelection {
+            paths: vec!["0-src/link".into()],
+            prefixes: vec![],
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(plan.actions.len(), 0);
+        assert_eq!(plan.links.len(), 1);
+        assert_eq!(estimate.links_to_create, 1);
+        assert!(estimate.unmatched.is_empty());
+        assert_eq!(execute_restore(&plan).unwrap().links_created, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link")).unwrap().to_str(),
+            Some("a.txt")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -35,7 +35,35 @@
 //!   backup, and restore never deletes anything.
 //! - A destination inside a source (or a source inside the
 //!   destination) is rejected, so a job cannot back itself up.
-//! - Symlinks in sources are skipped and counted, never followed.
+//! - Symlinks in sources are preserved as links, never followed:
+//!   each is recorded verbatim (relative, absolute or dangling
+//!   target, plus whether it pointed at a file/directory when
+//!   scanned, which Windows needs to recreate it) in a `symlink`
+//!   manifest record and, where the OS allows creating it, also
+//!   materialized under the snapshot's `files/` so verify can
+//!   cross-check it (`stored` in the record says which; Windows
+//!   without symlink privilege records manifest-only rather than
+//!   failing the whole backup). A directory holding only links
+//!   is not empty. Restore recreates links plan-first: an
+//!   identical existing link is skipped, a different link is
+//!   replaced only under Overwrite (the link itself, never its
+//!   target), and a regular file/directory blocking a link is
+//!   never deleted to make room. Limits: non-UTF-8 link targets
+//!   are skipped and counted, link mtimes/ownership are not
+//!   recorded, and special files (FIFO/socket/device) are
+//!   skipped and counted, not backed up.
+//! - File metadata is part of the snapshot: each file's permission
+//!   mode is recorded in a `mode` manifest record (Unix bits incl.
+//!   the executable bit; on Windows the read-only flag maps to
+//!   `0444`/`0666`) and restore re-applies it together with the
+//!   recorded modification time. Setuid/setgid/sticky bits are
+//!   recorded but never re-applied by an unprivileged restore
+//!   (masked to `0777`). A target file whose bytes already match
+//!   but whose mode/mtime drifted is a metadata-only restore
+//!   action, not a silent skip. Manifests written before `mode`
+//!   records parse unchanged (`mode: None`: mtime still applies,
+//!   permissions are left as the OS default). Directory modes and
+//!   ownership/xattrs are not recorded.
 //! - Mutating operations on one job (backup, chunk-GC execute,
 //!   restore execute, retention) serialize on a per-job
 //!   inter-process lock ([`lock`]): atomic `create_new`, owner
@@ -47,6 +75,16 @@
 //! - Retention pruning only removes snapshot directories that live
 //!   directly under this job's `snapshots/` folder and contain a
 //!   parseable manifest; it is never run implicitly by a backup.
+//! - Restore landing is staged and verified: chunked and legacy
+//!   plain files alike are written to a temp file beside the
+//!   destination, checked against the manifest SHA-256, fsynced,
+//!   and renamed into place (on Windows the replaced file is
+//!   renamed aside first and removed only once the new file is
+//!   in place, with rollback on failure), so corrupt snapshot
+//!   content or a crash mid-restore never truncates or replaces
+//!   a good target file. Limit: landing replaces the destination
+//!   inode, so hard links to an overwritten target keep the old
+//!   bytes (the previous copy-over preserved the inode).
 //! - Restore is plan-first: [`plan_restore`] classifies every file
 //!   against the target (copy / overwrite / skip / keep-both / fail)
 //!   before [`execute_restore`] touches anything. Directories that
@@ -452,6 +490,11 @@ pub struct FileEntry {
     /// (manifests written before dedup); a chunked empty file has
     /// one zero-length chunk, so the two are never ambiguous.
     pub chunks: Vec<ChunkRef>,
+    /// Recorded permission mode (Unix bits `0o0000..=0o7777`,
+    /// incl. executable and setuid/setgid/sticky; Windows maps
+    /// read-only to `0o444`, writable to `0o666`). `None` on
+    /// manifests written before `mode` records existed.
+    pub mode: Option<u32>,
 }
 
 impl FileEntry {
@@ -459,6 +502,56 @@ impl FileEntry {
         !self.chunks.is_empty()
     }
 }
+
+/// What a symlink pointed at when scanned. Unix links carry no
+/// such distinction, but Windows must choose file- vs
+/// directory-symlink at creation, and a dangling link's kind is
+/// honestly `Unknown` (restore then tries file, then directory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkTargetKind {
+    File,
+    Dir,
+    Unknown,
+}
+
+impl LinkTargetKind {
+    fn code(&self) -> &'static str {
+        match self {
+            LinkTargetKind::File => "file",
+            LinkTargetKind::Dir => "dir",
+            LinkTargetKind::Unknown => "unknown",
+        }
+    }
+    fn from_code(s: &str) -> Option<Self> {
+        Some(match s {
+            "file" => LinkTargetKind::File,
+            "dir" => LinkTargetKind::Dir,
+            "unknown" => LinkTargetKind::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// One preserved symlink: snapshot-relative path plus the exact
+/// target text read from the source link (never resolved).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymlinkEntry {
+    pub rel_path: String,
+    /// Verbatim target: relative, absolute or dangling.
+    pub target: String,
+    pub target_kind: LinkTargetKind,
+    /// True when the link was also materialized under the
+    /// snapshot's `files/` (verify cross-checks it there).
+    /// False is the manifest-only record left when the OS
+    /// refused link creation during backup (e.g. Windows
+    /// without symlink privilege); restore uses the manifest
+    /// either way.
+    pub stored: bool,
+}
+
+/// Longest link target a manifest may record. Real targets are
+/// bounded by the OS path limit; anything longer is splicing.
+pub const MAX_LINK_TARGET_LEN: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotManifest {
@@ -484,6 +577,10 @@ pub struct SnapshotManifest {
     /// Empty for manifests written before `empty-dir` records
     /// existed: those parse exactly as before.
     pub empty_dirs: Vec<String>,
+    /// Preserved symlinks, sorted by rel_path. Empty for
+    /// manifests written before `symlink` records existed:
+    /// those parse exactly as before.
+    pub symlinks: Vec<SymlinkEntry>,
     pub files: Vec<FileEntry>,
 }
 
@@ -497,6 +594,9 @@ impl SnapshotManifest {
     }
     pub fn get(&self, rel_path: &str) -> Option<&FileEntry> {
         self.files.iter().find(|f| f.rel_path == rel_path)
+    }
+    pub fn get_link(&self, rel_path: &str) -> Option<&SymlinkEntry> {
+        self.symlinks.iter().find(|l| l.rel_path == rel_path)
     }
 
     /// Tab-separated text with percent-escaping: readable in any
@@ -524,6 +624,15 @@ impl SnapshotManifest {
         for dir in &self.empty_dirs {
             s.push_str(&format!("empty-dir\t{}\n", escape(dir)));
         }
+        for link in &self.symlinks {
+            s.push_str(&format!(
+                "symlink\t{}\t{}\t{}\t{}\n",
+                escape(&link.rel_path),
+                link.target_kind.code(),
+                if link.stored { 1 } else { 0 },
+                escape(&link.target)
+            ));
+        }
         for f in &self.files {
             s.push_str(&format!(
                 "file\t{}\t{}\t{}\t{}\n",
@@ -541,6 +650,9 @@ impl SnapshotManifest {
                     c.len
                 ));
             }
+            if let Some(mode) = f.mode {
+                s.push_str(&format!("mode\t{}\t{mode:04o}\n", escape(&f.rel_path)));
+            }
         }
         s
     }
@@ -554,6 +666,7 @@ impl SnapshotManifest {
         // their file records after the parse; indices must run
         // 0,1,2,... per file exactly as the writer emits them.
         let mut chunk_records: Vec<(String, usize, ChunkRef)> = Vec::new();
+        let mut mode_records: Vec<(String, u32)> = Vec::new();
         let mut m = SnapshotManifest {
             version: 0,
             snapshot_id: String::new(),
@@ -564,6 +677,7 @@ impl SnapshotManifest {
             parent_manifest_sha256: None,
             sources: Vec::new(),
             empty_dirs: Vec::new(),
+            symlinks: Vec::new(),
             files: Vec::new(),
         };
         for (lineno, line) in text.lines().enumerate() {
@@ -635,6 +749,36 @@ impl SnapshotManifest {
                     }
                     m.empty_dirs.push(rel_path);
                 }
+                "symlink" => {
+                    if parts.len() != 5 {
+                        return Err(bad("symlink needs rel, kind, stored, target"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    let target_kind = LinkTargetKind::from_code(parts[2])
+                        .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
+                    let stored = match parts[3] {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(bad("symlink stored flag is not 0/1")),
+                    };
+                    let target = unescape(parts[4]);
+                    if target.is_empty()
+                        || target.len() > MAX_LINK_TARGET_LEN
+                        || target.contains('\0')
+                    {
+                        return Err(bad("symlink target is empty, over-long or NUL-bearing"));
+                    }
+                    if m.symlinks.iter().any(|l| l.rel_path == rel_path) {
+                        return Err(bad(&format!("duplicate symlink record {rel_path:?}")));
+                    }
+                    m.symlinks.push(SymlinkEntry {
+                        rel_path,
+                        target,
+                        target_kind,
+                        stored,
+                    });
+                }
                 "file" => {
                     if parts.len() != 5 {
                         return Err(bad("file needs rel, size, mtime, sha256"));
@@ -653,6 +797,7 @@ impl SnapshotManifest {
                         modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
                         sha256_hex: parts[4].to_ascii_lowercase(),
                         chunks: Vec::new(),
+                        mode: None,
                     });
                 }
                 "chunk" => {
@@ -685,6 +830,30 @@ impl SnapshotManifest {
                             len,
                         },
                     ));
+                }
+                "mode" => {
+                    if parts.len() != 3 {
+                        return Err(bad("mode needs rel and octal mode"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    // Strict octal, no sign/prefix, within the
+                    // recorded range: anything else is splicing.
+                    if parts[2].is_empty()
+                        || parts[2].len() > 4
+                        || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    {
+                        return Err(bad("mode is not octal permission bits"));
+                    }
+                    let mode = u32::from_str_radix(parts[2], 8)
+                        .map_err(|_| bad("mode is not octal permission bits"))?;
+                    if mode > 0o7777 {
+                        return Err(bad("mode exceeds 07777"));
+                    }
+                    if mode_records.iter().any(|(rel, _)| *rel == rel_path) {
+                        return Err(bad(&format!("duplicate mode record {rel_path:?}")));
+                    }
+                    mode_records.push((rel_path, mode));
                 }
                 other => return Err(bad(&format!("unknown record {other:?}"))),
             }
@@ -728,6 +897,14 @@ impl SnapshotManifest {
                 ));
             }
         }
+        for (rel_path, mode) in mode_records {
+            let Some(file) = m.files.iter_mut().find(|f| f.rel_path == rel_path) else {
+                return invalid(format!(
+                    "manifest mode record for unknown file {rel_path:?}"
+                ));
+            };
+            file.mode = Some(mode);
+        }
         // An empty-dir record must not contradict the file list: the
         // same path cannot be both, a directory claimed empty cannot
         // hold a recorded file, and nothing can live under a file.
@@ -744,7 +921,46 @@ impl SnapshotManifest {
                 }
             }
         }
+        // A symlink record must not contradict the rest of the
+        // namespace: one path is exactly one thing, and nothing
+        // lives under a link (the scan never follows one), just
+        // as nothing lives under a file.
+        for link in &m.symlinks {
+            for f in &m.files {
+                if f.rel_path == link.rel_path
+                    || f.rel_path.starts_with(&format!("{}/", link.rel_path))
+                    || link.rel_path.starts_with(&format!("{}/", f.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest symlink {:?} contradicts file record {:?}",
+                        link.rel_path, f.rel_path
+                    ));
+                }
+            }
+            for dir in &m.empty_dirs {
+                if *dir == link.rel_path
+                    || link.rel_path.starts_with(&format!("{dir}/"))
+                    || dir.starts_with(&format!("{}/", link.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest symlink {:?} contradicts empty-dir {dir:?}",
+                        link.rel_path
+                    ));
+                }
+            }
+            for other in &m.symlinks {
+                if other.rel_path != link.rel_path
+                    && other.rel_path.starts_with(&format!("{}/", link.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest symlink {:?} lives under symlink {:?}",
+                        other.rel_path, link.rel_path
+                    ));
+                }
+            }
+        }
         m.empty_dirs.sort();
+        m.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         m.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(m)
     }
@@ -831,12 +1047,20 @@ pub struct ScanResult {
     /// (entry, absolute source path), sorted by rel_path.
     pub files: Vec<(FileEntry, PathBuf)>,
     /// Directories (snapshot-relative, sorted) with no backed-up
-    /// file anywhere under them. A directory containing only
-    /// excluded files or skipped symlinks counts: nothing of its
-    /// content is in the snapshot, so restore recreates it empty
-    /// rather than dropping the structure.
+    /// file or preserved symlink anywhere under them. A
+    /// directory containing only excluded files or unrecordable
+    /// symlinks counts: nothing of its content is in the
+    /// snapshot, so restore recreates it empty rather than
+    /// dropping the structure.
     pub empty_dirs: Vec<String>,
+    /// Preserved symlinks (never followed), sorted by rel_path.
+    /// `stored` is tentatively true; `run_backup` clears it for
+    /// any link the OS refuses to materialize in the snapshot.
+    pub symlinks: Vec<SymlinkEntry>,
+    /// Symlinks that could not be recorded (non-UTF-8 target).
     pub skipped_symlinks: usize,
+    /// Special files (FIFO/socket/device) seen and not backed up.
+    pub skipped_special: usize,
     pub skipped_excluded: usize,
 }
 
@@ -863,7 +1087,11 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             .unwrap_or_else(|| "root".into());
         let prefix = format!("{index}-{base}");
         if md.file_type().is_symlink() {
-            scan.skipped_symlinks += 1;
+            if job.excluded(&base) {
+                scan.skipped_excluded += 1;
+            } else {
+                push_link(&mut scan, prefix, source)?;
+            }
         } else if md.is_file() {
             if job.excluded(&base) {
                 scan.skipped_excluded += 1;
@@ -874,11 +1102,14 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             check_rel_path(&prefix)?;
             dirs.push(prefix.clone());
             walk_dir(job, source, &prefix, &mut scan, &mut dirs)?;
+        } else {
+            scan.skipped_special += 1;
         }
     }
     scan.files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
     dirs.sort();
     dirs.dedup();
+    scan.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     scan.empty_dirs = dirs
         .into_iter()
         .filter(|dir| {
@@ -886,6 +1117,10 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 .files
                 .iter()
                 .any(|(f, _)| f.rel_path.starts_with(&format!("{dir}/")))
+                && !scan
+                    .symlinks
+                    .iter()
+                    .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
         })
         .collect();
     Ok(scan)
@@ -905,7 +1140,11 @@ fn walk_dir(
         let name = entry.file_name().to_string_lossy().into_owned();
         let ft = entry.file_type()?;
         if ft.is_symlink() {
-            scan.skipped_symlinks += 1;
+            if job.excluded(&name) {
+                scan.skipped_excluded += 1;
+            } else {
+                push_link(scan, format!("{prefix}/{name}"), &path)?;
+            }
         } else if ft.is_dir() {
             let rel = format!("{prefix}/{name}");
             check_rel_path(&rel)?;
@@ -917,9 +1156,98 @@ fn walk_dir(
             } else {
                 push_file(scan, format!("{prefix}/{name}"), path)?;
             }
+        } else {
+            // FIFO/socket/device: not a file, not a link, and
+            // recreating one is not a backup's job. Counted so
+            // the run report never silently drops it.
+            scan.skipped_special += 1;
         }
     }
     Ok(())
+}
+
+/// Record one symlink without following it. The target is kept
+/// verbatim; only its kind (file/dir/dangling) is probed, for
+/// Windows recreation. A non-UTF-8 target cannot ride the text
+/// manifest, so it is counted as skipped, never lossy-mangled.
+fn push_link(scan: &mut ScanResult, rel_path: String, path: &Path) -> Result<()> {
+    check_rel_path(&rel_path)?;
+    let target = fs::read_link(path)?;
+    let Some(target) = target.to_str().map(|t| t.to_string()) else {
+        scan.skipped_symlinks += 1;
+        return Ok(());
+    };
+    if target.is_empty() || target.len() > MAX_LINK_TARGET_LEN {
+        scan.skipped_symlinks += 1;
+        return Ok(());
+    }
+    let target_kind = match fs::metadata(path) {
+        Ok(md) if md.is_dir() => LinkTargetKind::Dir,
+        Ok(md) if md.is_file() => LinkTargetKind::File,
+        _ => LinkTargetKind::Unknown,
+    };
+    scan.symlinks.push(SymlinkEntry {
+        rel_path,
+        target,
+        target_kind,
+        stored: true,
+    });
+    Ok(())
+}
+
+/// Create a symlink with exactly `target` text. Windows needs
+/// the file/dir distinction (and usually privilege/developer
+/// mode); an `Unknown` (dangling) target tries file first.
+pub fn create_symlink(target: &str, kind: LinkTargetKind, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = kind;
+        std::os::unix::fs::symlink(target, path)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        match kind {
+            LinkTargetKind::Dir => std::os::windows::fs::symlink_dir(target, path)?,
+            LinkTargetKind::File => std::os::windows::fs::symlink_file(target, path)?,
+            LinkTargetKind::Unknown => {
+                if std::os::windows::fs::symlink_file(target, path).is_err() {
+                    std::os::windows::fs::symlink_dir(target, path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, kind, path);
+        invalid("symlinks are not supported on this platform")
+    }
+}
+
+/// Permission mode to record for a source file. Unix exposes the
+/// full bits; Windows only a read-only flag, mapped onto the
+/// conventional modes so a cross-OS restore does the sane thing
+/// (executable bits simply do not exist there to record).
+fn recorded_mode(md: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(md.permissions().mode() & 0o7777)
+    }
+    #[cfg(windows)]
+    {
+        Some(if md.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = md;
+        None
+    }
 }
 
 fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<()> {
@@ -933,6 +1261,7 @@ fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<(
             modified_unix: modified_unix(&md),
             sha256_hex,
             chunks: Vec::new(),
+            mode: recorded_mode(&md),
         },
         path,
     ));
@@ -955,6 +1284,13 @@ pub struct Diff {
     /// gone now — including one that gained files, which stops
     /// being empty and is implied by its file paths instead.
     pub deleted_empty_dirs: Vec<String>,
+    /// Symlinks added / retargeted (target or kind changed) /
+    /// deleted / unchanged. The `stored` flag is a snapshot
+    /// storage artifact, not source state, so it never diffs.
+    pub added_links: Vec<String>,
+    pub changed_links: Vec<String>,
+    pub deleted_links: Vec<String>,
+    pub unchanged_links: Vec<String>,
 }
 
 impl Diff {
@@ -964,6 +1300,9 @@ impl Diff {
             && self.deleted.is_empty()
             && self.added_empty_dirs.is_empty()
             && self.deleted_empty_dirs.is_empty()
+            && self.added_links.is_empty()
+            && self.changed_links.is_empty()
+            && self.deleted_links.is_empty()
     }
     pub fn summary(&self) -> String {
         let mut s = format!(
@@ -978,6 +1317,17 @@ impl Diff {
                 "; empty dirs +{} -{}",
                 self.added_empty_dirs.len(),
                 self.deleted_empty_dirs.len()
+            );
+        }
+        if !self.added_links.is_empty()
+            || !self.changed_links.is_empty()
+            || !self.deleted_links.is_empty()
+        {
+            s += &format!(
+                "; links +{} ~{} -{}",
+                self.added_links.len(),
+                self.changed_links.len(),
+                self.deleted_links.len()
             );
         }
         s
@@ -1002,6 +1352,19 @@ pub fn diff_against_with_empty_dirs(
     current: &[FileEntry],
     current_empty_dirs: &[String],
 ) -> Diff {
+    // Links assumed unchanged, as with `diff_against`.
+    let current_links: Vec<SymlinkEntry> = previous.map(|m| m.symlinks.clone()).unwrap_or_default();
+    diff_against_full(previous, current, current_empty_dirs, &current_links)
+}
+
+/// [`diff_against_with_empty_dirs`] plus the symlink diff
+/// between the previous manifest and the current scan.
+pub fn diff_against_full(
+    previous: Option<&SnapshotManifest>,
+    current: &[FileEntry],
+    current_empty_dirs: &[String],
+    current_links: &[SymlinkEntry],
+) -> Diff {
     let prev: BTreeMap<&str, &FileEntry> = previous
         .map(|m| m.files.iter().map(|f| (f.rel_path.as_str(), f)).collect())
         .unwrap_or_default();
@@ -1011,7 +1374,15 @@ pub fn diff_against_with_empty_dirs(
         seen.push(&f.rel_path);
         match prev.get(f.rel_path.as_str()) {
             None => diff.added.push(f.rel_path.clone()),
-            Some(old) if old.sha256_hex != f.sha256_hex || old.size != f.size => {
+            // A mode-only change (chmod +x a script) is a real
+            // change the new snapshot must record, even though
+            // the bytes (and chunks) are reused. Legacy manifests
+            // have no mode: unknown-vs-known is not a change.
+            Some(old)
+                if old.sha256_hex != f.sha256_hex
+                    || old.size != f.size
+                    || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
+            {
                 diff.changed.push(f.rel_path.clone())
             }
             Some(_) => diff.unchanged.push(f.rel_path.clone()),
@@ -1037,6 +1408,30 @@ pub fn diff_against_with_empty_dirs(
     }
     diff.added_empty_dirs.sort();
     diff.deleted_empty_dirs.sort();
+    let prev_links: BTreeMap<&str, &SymlinkEntry> = previous
+        .map(|m| {
+            m.symlinks
+                .iter()
+                .map(|l| (l.rel_path.as_str(), l))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen_links: Vec<&str> = Vec::new();
+    for link in current_links {
+        seen_links.push(&link.rel_path);
+        match prev_links.get(link.rel_path.as_str()) {
+            None => diff.added_links.push(link.rel_path.clone()),
+            Some(old) if old.target != link.target || old.target_kind != link.target_kind => {
+                diff.changed_links.push(link.rel_path.clone())
+            }
+            Some(_) => diff.unchanged_links.push(link.rel_path.clone()),
+        }
+    }
+    for rel in prev_links.keys() {
+        if !seen_links.contains(rel) {
+            diff.deleted_links.push((*rel).to_string());
+        }
+    }
     diff
 }
 
@@ -1216,7 +1611,13 @@ pub struct RunReport {
     /// Empty directories recorded in the manifest (and created
     /// under `files/`), nested ones included.
     pub empty_dirs: usize,
+    /// Symlinks recorded in the manifest.
+    pub symlinks: usize,
+    /// Recorded symlinks the OS refused to materialize under
+    /// `files/` (manifest-only records; restore still works).
+    pub symlinks_not_stored: usize,
     pub skipped_symlinks: usize,
+    pub skipped_special: usize,
     pub skipped_excluded: usize,
 }
 
@@ -1238,10 +1639,11 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     let scan = scan_sources(job)?;
     let previous = list_snapshots(job).into_iter().last();
     let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
-    let diff = diff_against_with_empty_dirs(
+    let diff = diff_against_full(
         previous.as_ref().map(|p| &p.manifest),
         &current,
         &scan.empty_dirs,
+        &scan.symlinks,
     );
 
     // Unique snapshot id even for two runs in the same second.
@@ -1269,13 +1671,28 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     let mut stats = dedup::IngestStats::default();
     let (mut copied_files, mut fully_deduped_files) = (0usize, 0usize);
     let mut current = current;
+    let mut symlinks = scan.symlinks.clone();
     let build = |current: &mut Vec<FileEntry>,
+                 symlinks: &mut Vec<SymlinkEntry>,
                  stats: &mut dedup::IngestStats,
                  copied_files: &mut usize,
                  fully_deduped_files: &mut usize|
      -> Result<()> {
         for dir in &scan.empty_dirs {
             fs::create_dir_all(files_root.join(dir))?;
+        }
+        for link in symlinks.iter_mut() {
+            let dest = files_root.join(&link.rel_path);
+            let made = dest
+                .parent()
+                .map(fs::create_dir_all)
+                .transpose()
+                .map_err(BackupError::from)
+                .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
+            // Manifest-only fallback: a platform that refuses
+            // link creation (Windows privilege) must not fail
+            // the whole backup, and the record says so honestly.
+            link.stored = made.is_ok();
         }
         for ((_, src), entry) in scan.files.iter().zip(current.iter_mut()) {
             // Unchanged file whose previous references are still
@@ -1322,6 +1739,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     };
     if let Err(e) = build(
         &mut current,
+        &mut symlinks,
         &mut stats,
         &mut copied_files,
         &mut fully_deduped_files,
@@ -1359,6 +1777,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
             .map(|s| s.display().to_string())
             .collect(),
         empty_dirs: scan.empty_dirs.clone(),
+        symlinks: symlinks.clone(),
         files: current,
     };
     fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
@@ -1391,7 +1810,10 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         new_chunk_bytes: stats.new_bytes,
         reused_chunk_bytes: stats.reused_bytes,
         empty_dirs: scan.empty_dirs.len(),
+        symlinks: symlinks.len(),
+        symlinks_not_stored: symlinks.iter().filter(|l| !l.stored).count(),
         skipped_symlinks: scan.skipped_symlinks,
+        skipped_special: scan.skipped_special,
         skipped_excluded: scan.skipped_excluded,
     })
 }
@@ -1430,6 +1852,13 @@ pub struct VerifyReport {
     pub chunks_ok: usize,
     pub missing_chunks: Vec<String>,
     pub corrupt_chunks: Vec<String>,
+    /// Stored symlink records checked / found under `files/`
+    /// with exactly the recorded target. A missing or
+    /// retargeted stored link also flags its path in
+    /// `missing`/`corrupt` above. Manifest-only (`stored=0`)
+    /// links have nothing on disk to check.
+    pub links_checked: usize,
+    pub links_ok: usize,
 }
 
 impl VerifyReport {
@@ -1442,14 +1871,14 @@ impl VerifyReport {
     }
     pub fn summary(&self) -> String {
         if self.is_healthy() {
+            let mut s = format!("{} files verified OK", self.ok);
             if self.empty_dirs_checked > 0 {
-                format!(
-                    "{} files verified OK, {} empty directories OK",
-                    self.ok, self.empty_dirs_ok
-                )
-            } else {
-                format!("{} files verified OK", self.ok)
+                s += &format!(", {} empty directories OK", self.empty_dirs_ok);
             }
+            if self.links_checked > 0 {
+                s += &format!(", {} symlinks OK", self.links_ok);
+            }
+            s
         } else {
             format!(
                 "{} ok, {} missing, {} corrupt, {} unlisted, {} empty dirs missing, {} empty dirs unlisted",
@@ -1557,13 +1986,44 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             Err(_) => report.corrupt.push(dir.clone()),
         }
     }
-    // Only legacy plain files belong under `files/`; a plain copy
-    // of a chunked file there is unlisted content, not the file.
+    for link in manifest.symlinks.iter().filter(|l| l.stored) {
+        report.links_checked += 1;
+        let path = snapshot_dir.join("files").join(&link.rel_path);
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.file_type().is_symlink() => {
+                match fs::read_link(&path) {
+                    Ok(target) if target.to_str() == Some(link.target.as_str()) => {
+                        report.links_ok += 1
+                    }
+                    // Retargeted (or non-UTF-8) since backup:
+                    // the snapshot no longer holds what the
+                    // manifest records.
+                    _ => report.corrupt.push(link.rel_path.clone()),
+                }
+            }
+            Ok(_) => report.corrupt.push(link.rel_path.clone()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                report.missing.push(link.rel_path.clone())
+            }
+            Err(_) => report.corrupt.push(link.rel_path.clone()),
+        }
+    }
+    // Only legacy plain files and stored symlinks belong under
+    // `files/`; a plain copy of a chunked file there is unlisted
+    // content, not the file, and so is a link the manifest
+    // records as manifest-only (or does not record at all).
     let listed: std::collections::BTreeSet<&str> = manifest
         .files
         .iter()
         .filter(|f| !f.is_chunked())
         .map(|f| f.rel_path.as_str())
+        .chain(
+            manifest
+                .symlinks
+                .iter()
+                .filter(|l| l.stored)
+                .map(|l| l.rel_path.as_str()),
+        )
         .collect();
     let mut on_disk = Vec::new();
     let mut dirs_on_disk = Vec::new();
@@ -1596,6 +2056,11 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
                 .empty_dirs
                 .iter()
                 .any(|d| d.starts_with(&format!("{dir}/")))
+            || manifest
+                .symlinks
+                .iter()
+                .filter(|l| l.stored)
+                .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
     };
     report.missing_chunks.sort();
     report.missing_chunks.dedup();
@@ -1682,6 +2147,10 @@ pub enum RestoreActionKind {
     Overwrite,
     Skip,
     Rename,
+    /// Bytes already match the manifest; only the recorded
+    /// permission mode and/or modification time drifted, so
+    /// restore re-applies metadata and writes no content.
+    Metadata,
     Fail,
 }
 
@@ -1700,6 +2169,12 @@ pub struct RestoreAction {
     pub sha256_hex: String,
     /// Ordered chunk references; empty for a legacy plain file.
     pub chunks: Vec<ChunkRef>,
+    /// Recorded modification time (unix seconds; 0 = unknown,
+    /// not applied).
+    pub modified_unix: u64,
+    /// Recorded permission mode; `None` on legacy manifests.
+    /// Applied masked to `0o777` (see crate docs).
+    pub mode: Option<u32>,
 }
 
 /// What restore does about one recorded empty directory.
@@ -1724,6 +2199,38 @@ pub struct RestoreDirAction {
     pub kind: RestoreDirActionKind,
 }
 
+/// What restore does about one recorded symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreLinkActionKind {
+    /// Nothing there yet: create the link.
+    Create,
+    /// A different symlink sits there and the policy is
+    /// Overwrite: replace the link itself (its target, wherever
+    /// it points, is never touched).
+    Replace,
+    /// An identical link is already there, or SkipExisting
+    /// leaves whatever is there alone.
+    Skip,
+    /// KeepBoth: create the link beside the existing entry as
+    /// `name.restored[-n]`.
+    Rename,
+    /// A regular file/directory blocks the path, an ancestor is
+    /// a file/symlink, or the policy is FailOnConflict. Restore
+    /// never deletes a file/directory to make room for a link,
+    /// Overwrite included.
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreLinkAction {
+    pub rel_path: String,
+    pub destination: PathBuf,
+    /// Verbatim target from the manifest record.
+    pub target: String,
+    pub target_kind: LinkTargetKind,
+    pub kind: RestoreLinkActionKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct RestorePlan {
     pub snapshot_id: String,
@@ -1737,18 +2244,31 @@ pub struct RestorePlan {
     /// Recorded empty directories, parents before children.
     /// Empty for legacy snapshots without `empty-dir` records.
     pub empty_dirs: Vec<RestoreDirAction>,
+    /// Recorded symlinks. Empty for legacy snapshots without
+    /// `symlink` records.
+    pub links: Vec<RestoreLinkAction>,
 }
 
 impl RestorePlan {
     pub fn conflicts(&self) -> usize {
         self.actions
             .iter()
-            .filter(|a| a.kind != RestoreActionKind::Copy)
+            .filter(|a| {
+                !matches!(
+                    a.kind,
+                    RestoreActionKind::Copy | RestoreActionKind::Metadata
+                )
+            })
             .count()
             + self
                 .empty_dirs
                 .iter()
                 .filter(|d| d.kind == RestoreDirActionKind::Fail)
+                .count()
+            + self
+                .links
+                .iter()
+                .filter(|l| l.kind == RestoreLinkActionKind::Fail)
                 .count()
     }
     pub fn writable_bytes(&self) -> u64 {
@@ -1775,6 +2295,12 @@ impl RestorePlan {
             count(RestoreActionKind::Skip),
             count(RestoreActionKind::Fail)
         );
+        if count(RestoreActionKind::Metadata) > 0 {
+            s += &format!(
+                "; {} metadata-only (mode/mtime)",
+                count(RestoreActionKind::Metadata)
+            );
+        }
         if !self.empty_dirs.is_empty() {
             let dirs =
                 |k: RestoreDirActionKind| self.empty_dirs.iter().filter(|d| d.kind == k).count();
@@ -1785,14 +2311,61 @@ impl RestorePlan {
                 dirs(RestoreDirActionKind::Fail)
             );
         }
+        if !self.links.is_empty() {
+            let links =
+                |k: RestoreLinkActionKind| self.links.iter().filter(|l| l.kind == k).count();
+            s += &format!(
+                "; symlinks: {} to create, {} to replace, {} renamed, {} skipped, {} blocked",
+                links(RestoreLinkActionKind::Create),
+                links(RestoreLinkActionKind::Replace),
+                links(RestoreLinkActionKind::Rename),
+                links(RestoreLinkActionKind::Skip),
+                links(RestoreLinkActionKind::Fail)
+            );
+        }
         s
     }
 }
 
+/// True when an existing target file's mode/mtime already match
+/// what restore would apply for `f`, so identical bytes really
+/// mean nothing to do. Mode compares the effective (masked to
+/// `0o777`) recorded bits; mtime compares whole seconds, and a
+/// recorded 0 (unknown) never counts as drift.
+fn metadata_matches(f: &FileEntry, destination: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(destination) else {
+        return false;
+    };
+    if !md.is_file() || md.file_type().is_symlink() {
+        return false;
+    }
+    if let Some(mode) = f.mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o777 != mode & 0o777 {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if md.permissions().readonly() != (mode & 0o222 == 0) {
+                return false;
+            }
+        }
+    }
+    if f.modified_unix != 0 && modified_unix(&md) != f.modified_unix {
+        return false;
+    }
+    true
+}
+
 /// Classify every snapshot file against `target_root` without
-/// writing anything. An existing target file with identical content
-/// (same hash) is a `Skip` under every policy - there is nothing to
-/// restore.
+/// writing anything. An existing target file with identical
+/// content (same hash) and matching mode/mtime is a `Skip` under
+/// every policy; identical bytes with drifted metadata are a
+/// `Metadata` action under every policy (no content is
+/// overwritten either way, so no conflict policy is engaged).
 pub fn plan_restore(
     snapshot_dir: &Path,
     target_root: &Path,
@@ -1823,7 +2396,11 @@ pub fn plan_restore(
             .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
             .unwrap_or(false)
         {
-            RestoreActionKind::Skip
+            if metadata_matches(f, &destination) {
+                RestoreActionKind::Skip
+            } else {
+                RestoreActionKind::Metadata
+            }
         } else {
             match policy {
                 ConflictPolicy::Overwrite => RestoreActionKind::Overwrite,
@@ -1843,6 +2420,8 @@ pub fn plan_restore(
             size: f.size,
             sha256_hex: f.sha256_hex.clone(),
             chunks: f.chunks.clone(),
+            modified_unix: f.modified_unix,
+            mode: f.mode,
         });
     }
     // Empty directories: create what is missing, skip a directory
@@ -1870,6 +2449,60 @@ pub fn plan_restore(
             kind,
         });
     }
+    // Symlinks: create what is missing, skip an identical link,
+    // and let the conflict policy decide about a different
+    // existing entry — except that a regular file/directory is
+    // never deleted to make room (Fail under Overwrite too),
+    // and a symlinked/file ancestor is a hard conflict.
+    let mut links = Vec::new();
+    for link in &manifest.symlinks {
+        check_rel_path(&link.rel_path)?;
+        let mut destination = target_root.join(&link.rel_path);
+        let kind = if restore_ancestor_has_symlink(target_root, &destination)
+            || restore_ancestor_is_file(target_root, &destination)
+        {
+            RestoreLinkActionKind::Fail
+        } else {
+            match fs::symlink_metadata(&destination) {
+                Err(_) => RestoreLinkActionKind::Create,
+                Ok(md) if md.file_type().is_symlink() => {
+                    let same = fs::read_link(&destination)
+                        .map(|t| t.to_str() == Some(link.target.as_str()))
+                        .unwrap_or(false);
+                    if same {
+                        RestoreLinkActionKind::Skip
+                    } else {
+                        match policy {
+                            ConflictPolicy::Overwrite => RestoreLinkActionKind::Replace,
+                            ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
+                            ConflictPolicy::FailOnConflict => RestoreLinkActionKind::Fail,
+                            ConflictPolicy::KeepBoth => {
+                                destination = keep_both_name(&destination);
+                                RestoreLinkActionKind::Rename
+                            }
+                        }
+                    }
+                }
+                Ok(_) => match policy {
+                    ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
+                    ConflictPolicy::KeepBoth => {
+                        destination = keep_both_name(&destination);
+                        RestoreLinkActionKind::Rename
+                    }
+                    ConflictPolicy::Overwrite | ConflictPolicy::FailOnConflict => {
+                        RestoreLinkActionKind::Fail
+                    }
+                },
+            }
+        };
+        links.push(RestoreLinkAction {
+            rel_path: link.rel_path.clone(),
+            destination,
+            target: link.target.clone(),
+            target_kind: link.target_kind,
+            kind,
+        });
+    }
     Ok(RestorePlan {
         snapshot_id: manifest.snapshot_id,
         snapshot_dir: snapshot_dir.to_path_buf(),
@@ -1877,6 +2510,7 @@ pub fn plan_restore(
         policy,
         actions,
         empty_dirs,
+        links,
     })
 }
 
@@ -1906,13 +2540,15 @@ fn keep_both_name(path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    // symlink_metadata, not exists(): a dangling link occupying
+    // the candidate name is still occupying it.
     let first = parent.join(format!("{name}.restored"));
-    if !first.exists() {
+    if fs::symlink_metadata(&first).is_err() {
         return first;
     }
     for n in 2.. {
         let cand = parent.join(format!("{name}.restored-{n}"));
-        if !cand.exists() {
+        if fs::symlink_metadata(&cand).is_err() {
             return cand;
         }
     }
@@ -1925,10 +2561,17 @@ pub struct RestoreReport {
     pub overwritten: usize,
     pub renamed: usize,
     pub skipped: usize,
+    /// Identical-byte files whose mode/mtime were re-applied.
+    pub metadata_updated: usize,
     pub bytes: u64,
     /// Recorded empty directories created / already present.
     pub empty_dirs_created: usize,
     pub empty_dirs_skipped: usize,
+    /// Recorded symlinks created / replaced / renamed / skipped.
+    pub links_created: usize,
+    pub links_replaced: usize,
+    pub links_renamed: usize,
+    pub links_skipped: usize,
 }
 
 /// True if any existing component of `destination` below
@@ -1954,20 +2597,35 @@ fn restore_path_has_symlink(target_root: &Path, destination: &Path) -> bool {
     false
 }
 
-/// Assemble a chunked file to a temp file beside its destination,
-/// verify the whole-file hash against the manifest, then land it:
-/// rename when the destination is absent, copy-over when it exists
-/// (rename-over-existing is not portable). Any failure removes
-/// the temp file and leaves the destination untouched.
-fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+/// True if any existing ancestor of `destination` below
+/// `target_root` (excluding the final component, which for a
+/// link action is the link itself) is a symlink.
+fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool {
+    let Ok(rel) = destination.strip_prefix(target_root) else {
+        return true;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = target_root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+/// Create the staging temp file beside a restore destination
+/// (same directory, so landing is a same-filesystem rename).
+fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent = a
-        .destination
+    let parent = destination
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let mut temp = None;
     for _ in 0..100 {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let candidate = parent.join(format!(".crabby-restore-{}-{seq}", std::process::id()));
@@ -1976,17 +2634,152 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(file) => {
-                temp = Some((candidate, file));
-                break;
-            }
+            Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    let Some((temp_path, mut temp_file)) = temp else {
-        return invalid("restore refused: cannot create a temp file beside the destination");
-    };
+    invalid("restore refused: cannot create a temp file beside the destination")
+}
+
+/// Land a hash-verified, fsynced staging temp at its destination
+/// without ever truncating the destination in place: a crash or
+/// copy failure mid-restore leaves either the old file or the
+/// new file, never a half-written mixture. Unix rename replaces
+/// atomically; elsewhere (Windows rename refuses an existing
+/// destination) the old file is first renamed aside under a
+/// unique staging name, the new file renamed in, and the old
+/// copy removed only after the new one is in place — if landing
+/// the new file fails, the old copy is renamed back. The parent
+/// directory is fsynced best-effort on Unix so the rename itself
+/// is durable; some filesystems refuse directory fsync, and the
+/// file data was already synced before landing.
+fn land_staged_restore(temp_path: &Path, destination: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::rename(temp_path, destination)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(destination).is_err() {
+            fs::rename(temp_path, destination)?;
+        } else {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let parent = destination
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut aside = None;
+            for _ in 0..100 {
+                let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+                let candidate =
+                    parent.join(format!(".crabby-restore-old-{}-{seq}", std::process::id()));
+                if fs::symlink_metadata(&candidate).is_err() {
+                    aside = Some(candidate);
+                    break;
+                }
+            }
+            let Some(aside) = aside else {
+                return invalid(
+                    "restore refused: cannot find a free staging name beside the destination",
+                );
+            };
+            fs::rename(destination, &aside)?;
+            if let Err(e) = fs::rename(temp_path, destination) {
+                // Roll the old file back; if even that fails, name
+                // where its bytes survive instead of losing them.
+                return match fs::rename(&aside, destination) {
+                    Ok(()) => Err(e.into()),
+                    Err(_) => invalid(format!(
+                        "restore failed landing {} ({e}); previous file preserved at {}",
+                        destination.display(),
+                        aside.display()
+                    )),
+                };
+            }
+            if let Err(e) = fs::remove_file(&aside) {
+                return invalid(format!(
+                    "restore landed {} but could not remove the replaced copy at {}: {e}",
+                    destination.display(),
+                    aside.display()
+                ));
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(parent) = destination.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Restore a legacy plain (pre-dedup) file with the same safety
+/// as a chunked one: stream it to a staging temp beside the
+/// destination while hashing, refuse (destination untouched,
+/// temp removed) if size or SHA-256 differs from the manifest,
+/// fsync, then land atomically. Before this, legacy files were
+/// `fs::copy`d straight over the destination unverified, so a
+/// corrupt snapshot file silently replaced a good target and a
+/// crash mid-copy truncated it. With no recorded mode, the
+/// landed file keeps the permissions `fs::copy` would have
+/// produced: the existing destination's on overwrite, else the
+/// snapshot file's.
+fn restore_plain_file(a: &RestoreAction) -> Result<()> {
+    let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
+    let outcome = (|| -> Result<()> {
+        let mut source = fs::File::open(&a.source)?;
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            temp_file.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        if size != a.size || hex(&hasher.finalize()) != a.sha256_hex.to_ascii_lowercase() {
+            return invalid(format!(
+                "restore refused: snapshot file {:?} does not match its manifest hash; destination untouched",
+                a.rel_path
+            ));
+        }
+        temp_file.sync_all()?;
+        if a.mode.is_none() {
+            let perms = match fs::symlink_metadata(&a.destination) {
+                Ok(md) => md.permissions(),
+                Err(_) => fs::symlink_metadata(&a.source)?.permissions(),
+            };
+            fs::set_permissions(&temp_path, perms)?;
+        }
+        Ok(())
+    })();
+    drop(temp_file);
+    if let Err(e) = outcome {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    if let Err(e) = land_staged_restore(&temp_path, &a.destination) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Assemble a chunked file to a temp file beside its destination,
+/// verify the whole-file hash against the manifest, fsync, then
+/// land it atomically (see [`land_staged_restore`]; previously an
+/// overwrite copy-overed the temp onto the destination, so a
+/// crash or disk-full mid-copy truncated the old file). Any
+/// failure removes the temp file and leaves the destination
+/// untouched.
+fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+    let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
     let assembled = dedup::assemble_chunks(&a.source, &a.chunks, Some(&mut temp_file));
     let outcome = match assembled {
         Ok((size, hash)) if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() => {
@@ -2006,15 +2799,11 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    let landed = if a.destination.exists() {
-        fs::copy(&temp_path, &a.destination).map(|_| ())
-    } else {
-        fs::rename(&temp_path, &a.destination)
-    };
-    if landed.is_ok() && a.destination.exists() {
+    if let Err(e) = land_staged_restore(&temp_path, &a.destination) {
         let _ = fs::remove_file(&temp_path);
+        return Err(e);
     }
-    landed.map_err(BackupError::from)
+    Ok(())
 }
 
 /// Job directory owning a restore plan's snapshot, when the
@@ -2035,6 +2824,56 @@ fn restore_job_dir(plan: &RestorePlan) -> Option<PathBuf> {
     }
 }
 
+/// Re-apply a restored file's recorded mtime and permission
+/// mode. Order matters: mtime first (setting it needs a writable
+/// handle), mode last (it may make the file read-only). A
+/// read-only existing file is temporarily made owner-writable
+/// for the mtime set, then the recorded mode lands. Setuid/
+/// setgid/sticky bits are never applied. On Windows the mode
+/// collapses to the read-only flag (no write bits = read-only).
+fn apply_restored_metadata(a: &RestoreAction) -> Result<()> {
+    if a.modified_unix != 0 {
+        let set = |path: &Path| -> io::Result<()> {
+            let file = fs::OpenOptions::new().write(true).open(path)?;
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(a.modified_unix))
+        };
+        if let Err(_e) = set(&a.destination) {
+            // Read-only target (recorded mode may itself be
+            // read-only): owner-writable just long enough to set
+            // the time; the recorded mode is applied right after.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let md = fs::symlink_metadata(&a.destination)?;
+                let cur = md.permissions().mode() & 0o777;
+                fs::set_permissions(&a.destination, fs::Permissions::from_mode(cur | 0o200))?;
+                if let Err(e2) = set(&a.destination) {
+                    let _ = fs::set_permissions(&a.destination, fs::Permissions::from_mode(cur));
+                    return Err(e2.into());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(_e.into());
+            }
+        }
+    }
+    if let Some(mode) = a.mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&a.destination, fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&a.destination)?.permissions();
+            perms.set_readonly(mode & 0o222 == 0);
+            fs::set_permissions(&a.destination, perms)?;
+        }
+    }
+    Ok(())
+}
+
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
 /// `Fail` file or empty-directory action, if any action's destination is not the one
 /// `plan_restore` would have produced under `plan.target_root`
@@ -2047,10 +2886,12 @@ fn restore_job_dir(plan: &RestorePlan) -> Option<PathBuf> {
 /// planning (a `Copy` /
 /// `Rename` destination that now exists, an `Overwrite` target
 /// that vanished). All checks run before the first write.
-/// Never deletes. Chunked files are assembled to a temp file in
-/// the destination folder and hash-verified against the manifest
-/// before landing, so a corrupt chunk never leaves partial or
-/// wrong bytes at the destination.
+/// Never deletes. Every file — chunked assembly and legacy
+/// plain alike — is staged to a temp file in the destination
+/// folder, hash-verified against the manifest and fsynced
+/// before landing by rename, so corrupt snapshot content never
+/// leaves partial or wrong bytes at the destination and an
+/// overwrite never truncates the old file in place.
 pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     // Serialize against backup/GC/retention of the same job for
     // the whole preflight+write, so chunks/snapshot files cannot
@@ -2073,12 +2914,18 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
         .iter()
         .filter(|d| d.kind == RestoreDirActionKind::Fail)
         .count();
-    if failed_files + failed_dirs > 0 {
+    let failed_links = plan
+        .links
+        .iter()
+        .filter(|l| l.kind == RestoreLinkActionKind::Fail)
+        .count();
+    if failed_files + failed_dirs + failed_links > 0 {
         return invalid(format!(
-            "restore refused: {} file(s) and {} empty director{} would conflict under {:?}",
+            "restore refused: {} file(s), {} empty director{} and {} symlink(s) would conflict under {:?}",
             failed_files,
             failed_dirs,
             if failed_dirs == 1 { "y" } else { "ies" },
+            failed_links,
             plan.policy
         ));
     }
@@ -2144,6 +2991,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     ))
                 }
             }
+            if !is_sha256_hex(&a.sha256_hex) {
+                return invalid(format!(
+                    "restore refused: malformed manifest hash for {:?}",
+                    a.rel_path
+                ));
+            }
         } else {
             // Chunked file: source must be the chunk store that
             // belongs to this snapshot's job, references must be
@@ -2175,8 +3028,30 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 ));
             }
         }
+        if a.mode.is_some_and(|m| m > 0o7777) {
+            return invalid(format!(
+                "restore refused: recorded mode for {:?} exceeds 07777",
+                a.rel_path
+            ));
+        }
         let dest_exists = fs::symlink_metadata(&a.destination).is_ok();
         match a.kind {
+            RestoreActionKind::Metadata => {
+                // Metadata-only is only honest while the bytes
+                // still match the manifest; if the target changed
+                // since planning, touching its mode/mtime would
+                // bless content the snapshot does not hold.
+                let identical = dest_exists
+                    && hash_file(&a.destination)
+                        .map(|(size, hash)| size == a.size && hash == a.sha256_hex)
+                        .unwrap_or(false);
+                if !identical {
+                    return invalid(format!(
+                        "restore refused: {} changed since planning; re-plan",
+                        a.destination.display()
+                    ));
+                }
+            }
             RestoreActionKind::Copy | RestoreActionKind::Rename if dest_exists => {
                 return invalid(format!(
                     "restore refused: {} appeared since planning; re-plan",
@@ -2240,6 +3115,135 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             _ => {}
         }
     }
+    // Preflight symlinks the same way, plus one check files do
+    // not need: every link action must match a `symlink` record
+    // in the snapshot's own manifest exactly, so a fabricated
+    // plan cannot plant an arbitrary link anywhere.
+    if !plan.links.is_empty() {
+        let text = fs::read_to_string(plan.snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
+            BackupError::NotFound(format!("manifest in {}: {e}", plan.snapshot_dir.display()))
+        })?;
+        let manifest = SnapshotManifest::from_text(&text)?;
+        for (i, l) in plan.links.iter().enumerate() {
+            check_rel_path(&l.rel_path)?;
+            if l.target.is_empty()
+                || l.target.len() > MAX_LINK_TARGET_LEN
+                || l.target.contains('\0')
+            {
+                return invalid(format!(
+                    "restore refused: malformed symlink target for {:?}",
+                    l.rel_path
+                ));
+            }
+            match manifest.get_link(&l.rel_path) {
+                Some(rec) if rec.target == l.target && rec.target_kind == l.target_kind => {}
+                _ => {
+                    return invalid(format!(
+                        "restore refused: symlink {:?} is not recorded in the snapshot manifest",
+                        l.rel_path
+                    ))
+                }
+            }
+            let expected = plan.target_root.join(&l.rel_path);
+            let dest_ok = if l.kind == RestoreLinkActionKind::Rename {
+                let orig = expected
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                l.destination.parent() == expected.parent()
+                    && l.destination
+                        .file_name()
+                        .map(|n| {
+                            let n = n.to_string_lossy();
+                            n == format!("{orig}.restored")
+                                || n.strip_prefix(&format!("{orig}.restored-"))
+                                    .map(|rest| {
+                                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+            } else {
+                l.destination == expected
+            };
+            if !dest_ok {
+                return invalid(format!(
+                    "restore refused: symlink destination {} is not under target {} for {:?}",
+                    l.destination.display(),
+                    plan.target_root.display(),
+                    l.rel_path
+                ));
+            }
+            if plan.links[..i].iter().any(|o| o.rel_path == l.rel_path)
+                || plan.actions.iter().any(|a| {
+                    a.rel_path == l.rel_path
+                        || a.rel_path.starts_with(&format!("{}/", l.rel_path))
+                        || l.rel_path.starts_with(&format!("{}/", a.rel_path))
+                })
+                || plan.empty_dirs.iter().any(|d| {
+                    d.rel_path == l.rel_path
+                        || d.rel_path.starts_with(&format!("{}/", l.rel_path))
+                        || l.rel_path.starts_with(&format!("{}/", d.rel_path))
+                })
+            {
+                return invalid(format!(
+                    "restore refused: duplicate or conflicting symlink {:?}",
+                    l.rel_path
+                ));
+            }
+            if restore_ancestor_has_symlink(&plan.target_root, &l.destination)
+                || restore_ancestor_is_file(&plan.target_root, &l.destination)
+            {
+                return invalid(format!(
+                    "restore refused: {} is or passes through a symlink or file",
+                    l.destination.display()
+                ));
+            }
+            let existing = fs::symlink_metadata(&l.destination).ok();
+            let same_link = existing
+                .as_ref()
+                .is_some_and(|md| md.file_type().is_symlink())
+                && fs::read_link(&l.destination)
+                    .map(|t| t.to_str() == Some(l.target.as_str()))
+                    .unwrap_or(false);
+            match l.kind {
+                RestoreLinkActionKind::Create | RestoreLinkActionKind::Rename
+                    if existing.is_some() =>
+                {
+                    return invalid(format!(
+                        "restore refused: {} appeared since planning; re-plan",
+                        l.destination.display()
+                    ))
+                }
+                RestoreLinkActionKind::Replace => {
+                    // Only a different symlink may be replaced;
+                    // if it became a file/dir (or the recorded
+                    // link) since planning, re-plan.
+                    if !existing
+                        .as_ref()
+                        .is_some_and(|md| md.file_type().is_symlink())
+                        || same_link
+                    {
+                        return invalid(format!(
+                            "restore refused: {} changed since planning; re-plan",
+                            l.destination.display()
+                        ));
+                    }
+                }
+                RestoreLinkActionKind::Skip => {
+                    let honest_skip = same_link
+                        || (plan.policy == ConflictPolicy::SkipExisting && existing.is_some());
+                    if !honest_skip {
+                        return invalid(format!(
+                            "restore refused: {} changed since planning; re-plan",
+                            l.destination.display()
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut report = RestoreReport::default();
     // Directories first (parents sort before children), then files.
     for d in &plan.empty_dirs {
@@ -2255,21 +3259,85 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     for a in &plan.actions {
         match a.kind {
             RestoreActionKind::Skip => report.skipped += 1,
+            RestoreActionKind::Metadata => {
+                apply_restored_metadata(a)?;
+                report.metadata_updated += 1;
+            }
             RestoreActionKind::Fail => unreachable!("checked above"),
             kind => {
                 if let Some(parent) = a.destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                if kind == RestoreActionKind::Overwrite {
+                    // A previous restore may have left the target
+                    // read-only (its recorded mode); Overwrite was
+                    // explicitly planned, so make it writable to
+                    // land the new bytes — the new recorded mode
+                    // is applied immediately after.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(md) = fs::symlink_metadata(&a.destination) {
+                            let cur = md.permissions().mode() & 0o777;
+                            if cur & 0o200 == 0 {
+                                fs::set_permissions(
+                                    &a.destination,
+                                    fs::Permissions::from_mode(cur | 0o200),
+                                )?;
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        if let Ok(md) = fs::metadata(&a.destination) {
+                            let mut perms = md.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                fs::set_permissions(&a.destination, perms)?;
+                            }
+                        }
+                    }
+                }
                 if a.chunks.is_empty() {
-                    fs::copy(&a.source, &a.destination)?;
+                    restore_plain_file(a)?;
                 } else {
                     restore_chunked_file(a)?;
                 }
+                apply_restored_metadata(a)?;
                 report.bytes += a.size;
                 match kind {
                     RestoreActionKind::Copy => report.copied += 1,
                     RestoreActionKind::Overwrite => report.overwritten += 1,
                     RestoreActionKind::Rename => report.renamed += 1,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    // Links last: their parent directories exist by now, and no
+    // file write can be redirected through a link this restore
+    // just planted (file preflight already refused symlinked
+    // destination chains).
+    for l in &plan.links {
+        match l.kind {
+            RestoreLinkActionKind::Skip => report.links_skipped += 1,
+            RestoreLinkActionKind::Fail => unreachable!("checked above"),
+            kind => {
+                if let Some(parent) = l.destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if kind == RestoreLinkActionKind::Replace {
+                    // Preflight proved this is a different
+                    // symlink; removing it cannot touch its
+                    // target. If creation then fails, the error
+                    // says so and no file content was lost.
+                    fs::remove_file(&l.destination)?;
+                }
+                create_symlink(&l.target, l.target_kind, &l.destination)?;
+                match kind {
+                    RestoreLinkActionKind::Create => report.links_created += 1,
+                    RestoreLinkActionKind::Replace => report.links_replaced += 1,
+                    RestoreLinkActionKind::Rename => report.links_renamed += 1,
                     _ => unreachable!(),
                 }
             }
@@ -2394,6 +3462,7 @@ pub struct DemoJob {
     pub last_snapshot: &'static str,
     pub last_run: &'static str,
     pub files: usize,
+    pub links: usize,
     pub size_bytes: u64,
     pub status: &'static str,
     pub diff: Diff,
@@ -2436,10 +3505,12 @@ pub fn demo_jobs() -> Vec<DemoJob> {
             last_snapshot: "20261215-020000",
             last_run: "Today 02:00 UTC",
             files: 1_284,
+            links: 3,
             size_bytes: 842 * 1024 * 1024,
             status: "Verified OK",
             diff: Diff {
                 added: vec!["a".into(); 12],
+                added_links: vec!["l".into()],
                 changed: vec!["c".into(); 5],
                 deleted: vec!["d".into(); 2],
                 unchanged: vec!["u".into(); 1_265],
@@ -2451,6 +3522,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
             last_snapshot: "20261213-033000",
             last_run: "Sun 03:30 UTC",
             files: 8_431,
+            links: 0,
             size_bytes: 24 * 1024 * 1024 * 1024,
             status: "Verified OK",
             diff: Diff {
@@ -2466,6 +3538,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
             last_snapshot: "20261215-160000",
             last_run: "16:00 UTC",
             files: 3_902,
+            links: 17,
             size_bytes: 1_150 * 1024 * 1024,
             status: "Due soon",
             diff: Diff {
@@ -2668,7 +3741,9 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_BACKUP_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (env CRABBY_BACKUP_RENDER works too)
+                   (env CRABBY_BACKUP_RENDER works too;
+                   CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+                   restore-empty|verified picks the state)
   --once           Print the demo job list to stdout and exit
   --daemon-once <jobs-file>
                    Run every due job from the jobs file once and
@@ -2706,6 +3781,16 @@ shows clearly-labeled demo jobs; 'Run demo backup' performs a
 real incremental backup of sample files in your temp folder, so
 the copy/verify/restore-plan paths are exercised for real
 without touching your documents.
+
+Keyboard: Tab/Shift+Tab move through every control with a
+visible focus ring, arrows move within the theme, job list
+and conflict-policy groups (selection follows focus),
+Alt+B/V/R/H/P/N activate Back up/Verify/Restore/Health/
+Previous/Next, Enter or Space activates the focused control,
+Up/Down/PageUp/PageDown/Home/End page the job list, H opens
+Health and Esc closes dialogs. Controls publish names/roles
+to the AT-SPI bridge on Unix (CRABBY_A11Y_DISABLE=1 opts out);
+not yet verified with a real screen reader.
 ";
 
 fn crc32(data: &[u8]) -> u32 {
@@ -2896,12 +3981,19 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec!["/home/x/Documents".into()],
             empty_dirs: vec!["0-documents/empty".into()],
+            symlinks: vec![SymlinkEntry {
+                rel_path: "0-documents/latest".into(),
+                target: "../a b\t%100.txt".into(),
+                target_kind: LinkTargetKind::File,
+                stored: true,
+            }],
             files: vec![FileEntry {
                 rel_path: "0-documents/a b.txt".into(),
                 size: 5,
                 modified_unix: 42,
                 sha256_hex: "ab".repeat(32),
                 chunks: Vec::new(),
+                mode: Some(0o755),
             }],
         };
         let parsed = SnapshotManifest::from_text(&m.to_text()).unwrap();
@@ -2966,6 +4058,7 @@ mod tests {
             modified_unix: 1,
             sha256_hex: hex(&foundation::crypto::sha256(body)),
             chunks: Vec::new(),
+            mode: None,
         };
         let legacy = SnapshotManifest {
             version: MANIFEST_VERSION,
@@ -2977,6 +4070,7 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec![],
             empty_dirs: vec![],
+            symlinks: vec![],
             files: vec![
                 entry("0-documents/a.txt", b"alpha"),
                 entry("0-documents/sub/b.txt", b"bravo bravo"),
@@ -3020,6 +4114,128 @@ mod tests {
         let gc = dedup::plan_gc(&job).unwrap();
         assert_eq!(gc.snapshots_scanned, 2);
         assert!(gc.unreferenced.is_empty(), "{}", gc.summary());
+    }
+
+    fn legacy_snapshot(job: &BackupJob, body: &[u8]) -> PathBuf {
+        let legacy_id = snapshot_id_for(1_700_000_000);
+        let legacy_dir = job.snapshots_dir().join(&legacy_id);
+        write(
+            &legacy_dir.join("files/0-documents/a.txt"),
+            std::str::from_utf8(body).unwrap(),
+        );
+        let legacy = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: legacy_id,
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-documents/a.txt".into(),
+                size: body.len() as u64,
+                modified_unix: 1,
+                sha256_hex: hex(&foundation::crypto::sha256(body)),
+                chunks: Vec::new(),
+                mode: None,
+            }],
+        };
+        fs::write(legacy_dir.join(MANIFEST_NAME), legacy.to_text()).unwrap();
+        legacy_dir
+    }
+
+    fn assert_no_restore_temps(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".crabby-restore"),
+                "staging temp left behind: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_legacy_snapshot_never_overwrites_good_target() {
+        let (tmp, job) = fixture();
+        let legacy_dir = legacy_snapshot(&job, b"alpha");
+        let target = tmp.path().join("target");
+        write(&target.join("0-documents/a.txt"), "good local copy");
+        // Same size, wrong bytes: only the hash catches this.
+        write(&legacy_dir.join("files/0-documents/a.txt"), "ALPHA");
+        let plan = plan_restore(&legacy_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let err = execute_restore(&plan).unwrap_err().to_string();
+        assert!(err.contains("does not match its manifest hash"), "{err}");
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/a.txt")).unwrap(),
+            "good local copy",
+            "corrupt legacy file must not replace the target"
+        );
+        assert_no_restore_temps(&target.join("0-documents"));
+        // Truncated snapshot file restoring to an absent target:
+        // refused, and nothing lands at the destination.
+        write(&legacy_dir.join("files/0-documents/a.txt"), "alp");
+        let fresh = tmp.path().join("fresh");
+        let plan = plan_restore(&legacy_dir, &fresh, ConflictPolicy::FailOnConflict).unwrap();
+        assert!(execute_restore(&plan).is_err());
+        assert!(!fresh.join("0-documents/a.txt").exists());
+        assert_no_restore_temps(&fresh.join("0-documents"));
+    }
+
+    #[test]
+    fn legacy_overwrite_lands_verified_bytes_and_keeps_target_permissions() {
+        let (tmp, job) = fixture();
+        let legacy_dir = legacy_snapshot(&job, b"alpha");
+        let target = tmp.path().join("target");
+        write(&target.join("0-documents/a.txt"), "stale longer content");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                target.join("0-documents/a.txt"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+        let plan = plan_restore(&legacy_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().overwritten, 1);
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/a.txt")).unwrap(),
+            "alpha"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // No recorded mode: overwrite keeps the destination's
+            // permissions, as the old copy-over did.
+            assert_eq!(
+                fs::metadata(target.join("0-documents/a.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
+        assert_no_restore_temps(&target.join("0-documents"));
+    }
+
+    #[test]
+    fn chunked_overwrite_lands_without_staging_leftovers() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("target");
+        write(&target.join("0-documents/a.txt"), "alpha");
+        write(&target.join("0-documents/sub/b.txt"), "local edits");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().overwritten, 1);
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/sub/b.txt")).unwrap(),
+            "bravo bravo"
+        );
+        assert_no_restore_temps(&target.join("0-documents/sub"));
     }
 
     #[test]
@@ -3216,6 +4432,154 @@ mod tests {
         assert!(matches!(run_backup(&job, 1), Err(BackupError::NotFound(_))));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mode_and_mtime_recorded_restored_and_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, job) = fixture();
+        let src = &job.sources[0];
+        let set_meta = |path: &Path, mode: u32, mtime: u64| {
+            let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                .unwrap();
+            drop(f);
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode_of =
+            |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+        // Executable script, private file, read-only file.
+        set_meta(&src.join("a.txt"), 0o751, 1_600_000_001);
+        set_meta(&src.join("sub/b.txt"), 0o600, 1_600_000_002);
+        write(&src.join("ro.txt"), "locked");
+        set_meta(&src.join("ro.txt"), 0o444, 1_600_000_003);
+
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let text = report.manifest.to_text();
+        assert!(text.contains("mode\t0-documents/a.txt\t0751\n"), "{text}");
+        assert!(text.contains("mode\t0-documents/ro.txt\t0444\n"), "{text}");
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), report.manifest);
+        // Pre-mode manifests: stripping the records parses as
+        // mode-unknown and re-emits byte-identically.
+        let legacy: String = text
+            .lines()
+            .filter(|l| !l.starts_with("mode\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let parsed = SnapshotManifest::from_text(&legacy).unwrap();
+        assert!(parsed.files.iter().all(|f| f.mode.is_none()));
+        assert_eq!(parsed.to_text(), legacy);
+
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.copied, 3);
+        assert_eq!(mode_of(&target.join("0-documents/a.txt")), 0o751);
+        assert_eq!(mode_of(&target.join("0-documents/sub/b.txt")), 0o600);
+        assert_eq!(mode_of(&target.join("0-documents/ro.txt")), 0o444);
+        for (rel, mtime) in [
+            ("0-documents/a.txt", 1_600_000_001),
+            ("0-documents/sub/b.txt", 1_600_000_002),
+            ("0-documents/ro.txt", 1_600_000_003),
+        ] {
+            let md = fs::symlink_metadata(target.join(rel)).unwrap();
+            assert_eq!(modified_unix(&md), mtime, "{rel}");
+        }
+        // Fully matching target: nothing to do.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(plan
+            .actions
+            .iter()
+            .all(|a| a.kind == RestoreActionKind::Skip));
+
+        // Drift mode+mtime on identical bytes: metadata-only
+        // repair, no content write, under FailOnConflict too.
+        set_meta(&target.join("0-documents/a.txt"), 0o644, 1_700_000_000);
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        let drifted: Vec<_> = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == RestoreActionKind::Metadata)
+            .collect();
+        assert_eq!(drifted.len(), 1);
+        assert_eq!(drifted[0].rel_path, "0-documents/a.txt");
+        assert_eq!(plan.writable_bytes(), 0);
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.metadata_updated, 1);
+        assert_eq!(done.bytes, 0);
+        assert_eq!(mode_of(&target.join("0-documents/a.txt")), 0o751);
+        let md = fs::symlink_metadata(target.join("0-documents/a.txt")).unwrap();
+        assert_eq!(modified_unix(&md), 1_600_000_001);
+
+        // Content tampered after a Metadata plan: execute must
+        // refuse rather than bless foreign bytes with old metadata.
+        set_meta(&target.join("0-documents/a.txt"), 0o644, 1_700_000_000);
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        fs::write(target.join("0-documents/a.txt"), "tampered!").unwrap();
+        assert!(execute_restore(&plan).is_err());
+
+        // Overwriting a read-only restored file works when the
+        // snapshot content changed (explicit Overwrite policy).
+        fs::set_permissions(src.join("ro.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(src.join("ro.txt"), "unlocked v2").unwrap();
+        set_meta(&src.join("ro.txt"), 0o444, 1_600_000_009);
+        let report2 = run_backup(&job, 1_765_000_100).unwrap();
+        let plan = plan_restore(&report2.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read(target.join("0-documents/ro.txt")).unwrap(),
+            b"unlocked v2"
+        );
+        assert_eq!(mode_of(&target.join("0-documents/ro.txt")), 0o444);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_only_change_is_changed_and_mode_splices_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, job) = fixture();
+        let first = run_backup(&job, 1_765_000_000).unwrap();
+        fs::set_permissions(
+            job.sources[0].join("a.txt"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let second = run_backup(&job, 1_765_000_100).unwrap();
+        assert_eq!(second.diff.changed, vec!["0-documents/a.txt"]);
+        assert_eq!(second.new_chunks, 0, "bytes reused, only mode changed");
+        assert_eq!(
+            second.manifest.get("0-documents/a.txt").unwrap().mode,
+            Some(0o755)
+        );
+        let _ = first;
+        let text = second.manifest.to_text();
+        for evil in [
+            format!("{text}mode\t0-documents/nope.txt\t0644\n"),
+            format!("{text}mode\t0-documents/a.txt\t0644\n"),
+            text.replacen(
+                "mode\t0-documents/a.txt\t0755",
+                "mode\t0-documents/a.txt\t0999",
+                1,
+            ),
+            text.replacen(
+                "mode\t0-documents/a.txt\t0755",
+                "mode\t0-documents/a.txt\t10000",
+                1,
+            ),
+            text.replacen(
+                "mode\t0-documents/a.txt\t0755",
+                "mode\t0-documents/a.txt\t-755",
+                1,
+            ),
+        ] {
+            assert!(SnapshotManifest::from_text(&evil).is_err(), "{evil}");
+        }
+    }
+
     #[test]
     fn diff_and_formatting_helpers() {
         let entry = |rel: &str, hash: &str| FileEntry {
@@ -3224,6 +4588,7 @@ mod tests {
             modified_unix: 0,
             sha256_hex: hash.into(),
             chunks: Vec::new(),
+            mode: None,
         };
         let prev = SnapshotManifest {
             version: 1,
@@ -3235,6 +4600,7 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec![],
             empty_dirs: vec![],
+            symlinks: vec![],
             files: vec![entry("a", "1"), entry("b", "2"), entry("c", "3")],
         };
         let cur = vec![entry("a", "1"), entry("b", "changed"), entry("d", "4")];
@@ -3329,8 +4695,11 @@ mod agent_audit_tests {
                 size: 5,
                 sha256_hex: "ab".repeat(32),
                 chunks: vec![],
+                modified_unix: 0,
+                mode: None,
             }],
             empty_dirs: vec![],
+            links: vec![],
         };
         assert!(execute_restore(&evil).is_err());
         assert!(!root.join("escaped.txt").exists());
@@ -3808,6 +5177,346 @@ mod empty_dir_tests {
         fs::remove_dir_all(&partial).unwrap();
         dedup::execute_gc(&job, &plan).unwrap();
         let _ = tmp;
+    }
+
+    #[cfg(unix)]
+    fn link(target: &str, path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_preserved_verified_restored_and_diffed() {
+        let tmp = TempDir::new("links");
+        let src = tmp.path().join("documents");
+        write(&src.join("a.txt"), "alpha");
+        write(&src.join("sub/b.txt"), "bravo");
+        link("a.txt", &src.join("link-file"));
+        link("sub", &src.join("link-dir"));
+        link("no/such/place", &src.join("dangling"));
+        let abs_target = src.join("a.txt").display().to_string();
+        link(&abs_target, &src.join("abs"));
+        link("../a.txt", &src.join("only-links/inner"));
+        link("a.txt", &src.join("skip.tmp"));
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+        let mut job = BackupJob::new("Documents", vec![src.clone()], tmp.path().join("backups"));
+        job.excludes = vec!["*.tmp".into()];
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(report.symlinks, 5, "{:?}", report.manifest.symlinks);
+        assert_eq!(report.symlinks_not_stored, 0);
+        assert_eq!(report.skipped_excluded, 1);
+        assert_eq!(report.skipped_special, 1);
+        assert_eq!(report.skipped_symlinks, 0);
+        // A directory holding only a link is not empty.
+        assert!(!report
+            .manifest
+            .empty_dirs
+            .contains(&"0-documents/only-links".to_string()));
+        let get = |rel: &str| report.manifest.get_link(rel).unwrap();
+        assert_eq!(get("0-documents/link-file").target, "a.txt");
+        assert_eq!(
+            get("0-documents/link-file").target_kind,
+            LinkTargetKind::File
+        );
+        assert_eq!(get("0-documents/link-dir").target_kind, LinkTargetKind::Dir);
+        assert_eq!(
+            get("0-documents/dangling").target_kind,
+            LinkTargetKind::Unknown
+        );
+        assert_eq!(get("0-documents/abs").target, abs_target);
+        assert!(report.manifest.symlinks.iter().all(|l| l.stored));
+
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+        assert_eq!((verify.links_checked, verify.links_ok), (5, 5));
+        assert!(verify.summary().contains("5 symlinks OK"));
+
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(plan.links.len(), 5);
+        assert!(plan
+            .links
+            .iter()
+            .all(|l| l.kind == RestoreLinkActionKind::Create));
+        assert!(plan.summary().contains("symlinks: 5 to create"));
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.links_created, 5);
+        let read = |rel: &str| {
+            fs::read_link(target.join(rel))
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(read("0-documents/link-file"), "a.txt");
+        assert_eq!(read("0-documents/link-dir"), "sub");
+        assert_eq!(read("0-documents/dangling"), "no/such/place");
+        assert_eq!(read("0-documents/abs"), abs_target);
+        assert_eq!(read("0-documents/only-links/inner"), "../a.txt");
+        // Restoring again over identical links skips them all.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(plan
+            .links
+            .iter()
+            .all(|l| l.kind == RestoreLinkActionKind::Skip));
+        assert_eq!(execute_restore(&plan).unwrap().links_skipped, 5);
+
+        // Retarget + delete + add: the diff names each.
+        fs::remove_file(src.join("link-file")).unwrap();
+        link("sub/b.txt", &src.join("link-file"));
+        fs::remove_file(src.join("dangling")).unwrap();
+        link("a.txt", &src.join("new-link"));
+        let report2 = run_backup(&job, 1_765_003_600).unwrap();
+        assert_eq!(report2.diff.changed_links, vec!["0-documents/link-file"]);
+        assert_eq!(report2.diff.deleted_links, vec!["0-documents/dangling"]);
+        assert_eq!(report2.diff.added_links, vec!["0-documents/new-link"]);
+        assert!(report2
+            .diff
+            .unchanged_links
+            .contains(&"0-documents/link-dir".to_string()));
+        assert!(report2.diff.summary().contains("links +1 ~1 -1"));
+
+        // Tamper with the stored copies: retargeted, missing and
+        // unlisted links are all caught, and repair planning
+        // offers recreation from the manifest record.
+        let files = report2.snapshot_dir.join("files/0-documents");
+        fs::remove_file(files.join("link-dir")).unwrap();
+        link("elsewhere", &files.join("link-dir"));
+        fs::remove_file(files.join("abs")).unwrap();
+        link("a.txt", &files.join("planted"));
+        let verify = verify_snapshot(&report2.snapshot_dir).unwrap();
+        assert!(!verify.is_healthy());
+        assert!(verify.corrupt.contains(&"0-documents/link-dir".to_string()));
+        assert!(verify.missing.contains(&"0-documents/abs".to_string()));
+        assert!(verify.extra.contains(&"0-documents/planted".to_string()));
+        let repair = integrity::plan_repair(&job, &report2.snapshot_id).unwrap();
+        let recreate: Vec<&str> = repair
+            .symlinks_to_recreate
+            .iter()
+            .map(|l| l.rel_path.as_str())
+            .collect();
+        assert!(recreate.contains(&"0-documents/link-dir"), "{recreate:?}");
+        assert!(recreate.contains(&"0-documents/abs"), "{recreate:?}");
+        assert!(!repair
+            .unrecoverable
+            .contains(&"0-documents/link-dir".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_link_conflict_policies_and_fabrication() {
+        let tmp = TempDir::new("link-policies");
+        let src = tmp.path().join("src");
+        write(&src.join("a.txt"), "alpha");
+        link("a.txt", &src.join("link"));
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        write(&target.join("0-src/other.txt"), "other");
+        link("other.txt", &target.join("0-src/link"));
+
+        // Overwrite replaces the different link, never its target.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Replace);
+        assert_eq!(execute_restore(&plan).unwrap().links_replaced, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link")).unwrap().to_str(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("0-src/other.txt")).unwrap(),
+            "other"
+        );
+
+        // SkipExisting leaves a different link; KeepBoth renames
+        // beside it; FailOnConflict refuses everything.
+        fs::remove_file(target.join("0-src/link")).unwrap();
+        link("other.txt", &target.join("0-src/link"));
+        let plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Skip);
+        assert_eq!(execute_restore(&plan).unwrap().links_skipped, 1);
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::KeepBoth).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Rename);
+        assert_eq!(execute_restore(&plan).unwrap().links_renamed, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link.restored"))
+                .unwrap()
+                .to_str(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            fs::read_link(target.join("0-src/link")).unwrap().to_str(),
+            Some("other.txt")
+        );
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Fail);
+        assert!(execute_restore(&plan).is_err());
+        assert!(fs::symlink_metadata(target.join("0-src/link.restored-2")).is_err());
+
+        // A regular file blocking the link is never deleted,
+        // Overwrite included; KeepBoth goes beside it (past the
+        // dangling-name check: link.restored is taken).
+        fs::remove_file(target.join("0-src/link")).unwrap();
+        write(&target.join("0-src/link"), "mine");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Fail);
+        assert!(execute_restore(&plan).is_err());
+        assert_eq!(
+            fs::read_to_string(target.join("0-src/link")).unwrap(),
+            "mine"
+        );
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::KeepBoth).unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().links_renamed, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link.restored-2"))
+                .unwrap()
+                .to_str(),
+            Some("a.txt")
+        );
+
+        // A symlinked ancestor is a hard conflict.
+        let target2 = tmp.path().join("restore2");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&target2).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, target2.join("0-src")).unwrap();
+        let plan = plan_restore(&report.snapshot_dir, &target2, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Fail);
+        assert!(execute_restore(&plan).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // Fabricated link target (not in the manifest) refused;
+        // destination appearing after planning refused.
+        let target3 = tmp.path().join("restore3");
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target3, ConflictPolicy::Overwrite).unwrap();
+        plan.links[0].target = "/etc/passwd".into();
+        assert!(execute_restore(&plan).is_err());
+        assert!(fs::symlink_metadata(target3.join("0-src/link")).is_err());
+        let plan = plan_restore(&report.snapshot_dir, &target3, ConflictPolicy::Overwrite).unwrap();
+        link("a.txt", &target3.join("0-src/link"));
+        assert!(execute_restore(&plan).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_source_root_and_non_utf8_target() {
+        let tmp = TempDir::new("link-root");
+        let real = tmp.path().join("real");
+        write(&real.join("a.txt"), "alpha");
+        let root_link = tmp.path().join("linked-docs");
+        std::os::unix::fs::symlink(&real, &root_link).unwrap();
+        let job = BackupJob::new("Docs", vec![root_link], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(report.manifest.files.len(), 0);
+        assert_eq!(report.symlinks, 1);
+        assert_eq!(report.manifest.symlinks[0].rel_path, "0-linked-docs");
+        assert_eq!(report.manifest.symlinks[0].target_kind, LinkTargetKind::Dir);
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().links_created, 1);
+        assert_eq!(fs::read_link(target.join("0-linked-docs")).unwrap(), real);
+
+        // Non-UTF-8 target: counted as skipped, never mangled.
+        use std::os::unix::ffi::OsStrExt;
+        let src = tmp.path().join("src2");
+        fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(
+            std::ffi::OsStr::from_bytes(b"bad\xfftarget"),
+            src.join("bad"),
+        )
+        .unwrap();
+        let job2 = BackupJob::new("Docs2", vec![src], tmp.path().join("backups2"));
+        let scan = scan_sources(&job2).unwrap();
+        assert_eq!(scan.symlinks.len(), 0);
+        assert_eq!(scan.skipped_symlinks, 1);
+    }
+
+    #[test]
+    fn symlink_manifest_splices_rejected() {
+        let m = SnapshotManifest {
+            version: 1,
+            snapshot_id: "20261215-020000".into(),
+            job_id: "docs".into(),
+            job_name: "Docs".into(),
+            created_unix: 1,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec!["0-docs/empty".into()],
+            symlinks: vec![SymlinkEntry {
+                rel_path: "0-docs/link".into(),
+                target: "a.txt".into(),
+                target_kind: LinkTargetKind::File,
+                stored: true,
+            }],
+            files: vec![FileEntry {
+                rel_path: "0-docs/a.txt".into(),
+                size: 1,
+                modified_unix: 1,
+                sha256_hex: "ab".repeat(32),
+                chunks: Vec::new(),
+                mode: None,
+            }],
+        };
+        let text = m.to_text();
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), m);
+        for evil in [
+            // duplicate record
+            format!("{text}symlink\t0-docs/link\tfile\t1\ta.txt\n"),
+            // bad kind / stored flag / empty target
+            text.replace(
+                "symlink\t0-docs/link\tfile\t1",
+                "symlink\t0-docs/link\tweird\t1",
+            ),
+            text.replace(
+                "symlink\t0-docs/link\tfile\t1",
+                "symlink\t0-docs/link\tfile\t2",
+            ),
+            text.replace(
+                "symlink\t0-docs/link\tfile\t1\ta.txt",
+                "symlink\t0-docs/link\tfile\t1\t",
+            ),
+            // link colliding with / under / above other records
+            text.replace("0-docs/link", "0-docs/a.txt"),
+            text.replace("0-docs/link", "0-docs/a.txt/inner"),
+            text.replace("0-docs/link", "0-docs/empty/inner"),
+            format!("{text}file\t0-docs/link/inner\t1\t1\t{}\n", "cd".repeat(32)),
+            // unsafe rel path
+            text.replace("0-docs/link", "../escape"),
+        ] {
+            assert!(
+                SnapshotManifest::from_text(&evil).is_err(),
+                "accepted splice: {evil}"
+            );
+        }
+        // Legacy manifest without symlink records parses empty.
+        let legacy: String = text
+            .lines()
+            .filter(|l| !l.starts_with("symlink\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(SnapshotManifest::from_text(&legacy)
+            .unwrap()
+            .symlinks
+            .is_empty());
     }
 
     #[test]

@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clock::dst::{business_overlap, cities_by_offset, next_transition};
 use crabby_clock::model::{
-    search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch, TimerState,
-    TIMER_PRESETS, WORLD_CITIES,
+    pinned_first, search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch,
+    TimerState, TIMER_PRESETS, WORLD_CITIES,
 };
 use crabby_clock::time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
@@ -41,7 +41,7 @@ use crabby_clock::time::{
 };
 use crabby_clock::{
     day_part, effective_offset, encode_png_argb, load_store, missed_alarms, relative_day_label,
-    save_store, DayPart,
+    save_store_full, ClockPrefs, DayPart, Store,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -106,6 +106,8 @@ struct App {
     selected_city: usize,
     /// World list sorted west-to-east by effective offset.
     sort_by_offset: bool,
+    /// Pinned world cities by name, in pin order; shown first.
+    pinned_cities: Vec<String>,
     stopwatch: Stopwatch,
     timers: Vec<CountdownTimer>,
     alarms: Vec<Alarm>,
@@ -160,6 +162,7 @@ impl App {
             hour12: true,
             selected_city: 9,
             sort_by_offset: false,
+            pinned_cities: Vec::new(),
             stopwatch: Stopwatch::new(),
             timers: Vec::new(),
             alarms: Vec::new(),
@@ -226,18 +229,34 @@ impl App {
                     if let Some(focus) = store.focus {
                         app.focus = focus;
                     }
+                    app.hour12 = store.prefs.hour12;
+                    app.sort_by_offset = store.prefs.sort_by_offset;
+                    app.custom_minutes = store.prefs.custom_minutes;
+                    if let Some(name) = &store.prefs.selected_city {
+                        if let Some(i) = WORLD_CITIES.iter().position(|c| c.name == name) {
+                            app.selected_city = i;
+                        }
+                    }
+                    app.pinned_cities = store.pinned_cities;
+                    if let Some(stopwatch) = store.stopwatch {
+                        app.stopwatch = stopwatch;
+                    }
                     app.status = missed_note.unwrap_or_else(|| {
-                        format!("Alarms, timers and focus loaded from {}.", path.display())
+                        format!(
+                            "Alarms, timers, focus, stopwatch, pins and preferences loaded from {}.",
+                            path.display()
+                        )
                     });
                 }
                 Err(_) => {
                     app.status =
-                        "No store yet; alarms, timers and focus you add will be saved.".into();
+                        "No store yet; alarms, timers, focus, stopwatch, pins and preferences will be saved."
+                            .into();
                 }
             }
         } else {
             app.status =
-                "Alarms ring while Crabby Clock runs. Start with --store PATH to persist alarms, timers and focus."
+                "Alarms ring while Crabby Clock runs. Start with --store PATH to persist alarms, timers, focus, stopwatch, pins and preferences."
                     .into();
         }
         app
@@ -292,6 +311,7 @@ impl App {
         } else {
             matched
         };
+        let ordered = pinned_first(ordered, &self.pinned_cities);
         ordered
             .into_iter()
             .map(|c| {
@@ -335,8 +355,23 @@ impl App {
     fn persist(&mut self) {
         if let Some(path) = &self.store_path {
             let now_ms = self.time.now_ms();
-            if let Err(e) = save_store(&self.alarms, &self.timers, Some(&self.focus), now_ms, path)
-            {
+            let store = Store {
+                alarms: self.alarms.clone(),
+                timers: self.timers.clone(),
+                focus: Some(self.focus.clone()),
+                last_seen_unix: now_ms / 1000,
+                prefs: ClockPrefs {
+                    hour12: self.hour12,
+                    sort_by_offset: self.sort_by_offset,
+                    selected_city: WORLD_CITIES
+                        .get(self.selected_city)
+                        .map(|c| c.name.to_string()),
+                    custom_minutes: self.custom_minutes,
+                },
+                pinned_cities: self.pinned_cities.clone(),
+                stopwatch: Some(self.stopwatch.clone()),
+            };
+            if let Err(e) = save_store_full(&store, now_ms, path) {
                 self.status = format!("Could not save store: {e}");
             }
         }
@@ -346,11 +381,16 @@ impl App {
     fn tick(&mut self) {
         let now_ms = self.time.now_ms();
         let now_unix = self.time.now_unix();
+        let mut timer_finished = false;
         for timer in &mut self.timers {
             if timer.poll(now_ms) {
                 self.finished_timer = Some(timer.id);
                 self.status = format!("Timer finished: {}.", timer.label);
+                timer_finished = true;
             }
+        }
+        if timer_finished {
+            self.persist();
         }
         if let Some(finished) = self.focus.poll(now_ms) {
             self.focus_finished = Some(finished);
@@ -584,6 +624,23 @@ impl App {
                         "{} selected. DST detail under the local clock.",
                         WORLD_CITIES[i].name
                     );
+                    self.persist();
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("pin:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(city) = WORLD_CITIES.get(i) {
+                    if let Some(pos) = self.pinned_cities.iter().position(|p| p == city.name) {
+                        self.pinned_cities.remove(pos);
+                        self.status = format!("{} unpinned.", city.name);
+                    } else {
+                        self.pinned_cities.push(city.name.to_string());
+                        self.status =
+                            format!("{} pinned. Pinned cities stay at the top.", city.name);
+                    }
+                    self.persist();
                 }
             }
             return;
@@ -609,10 +666,11 @@ impl App {
             "sort-offset" => {
                 self.sort_by_offset = !self.sort_by_offset;
                 self.status = if self.sort_by_offset {
-                    "World clock sorted west to east by effective offset.".into()
+                    "World clock sorted west to east by effective offset (pinned first).".into()
                 } else {
-                    "World clock in curated order.".into()
+                    "World clock in curated order (pinned first).".into()
                 };
+                self.persist();
             }
             "hour12" => {
                 self.hour12 = !self.hour12;
@@ -621,6 +679,7 @@ impl App {
                 } else {
                     "24-hour clock.".into()
                 };
+                self.persist();
             }
             "sw-toggle" => {
                 if self.stopwatch.is_running() {
@@ -628,6 +687,7 @@ impl App {
                 } else {
                     self.stopwatch.start(now_ms);
                 }
+                self.persist();
             }
             "sw-lap" => {
                 if let Some(lap) = self.stopwatch.lap(now_ms) {
@@ -636,11 +696,13 @@ impl App {
                         lap.index,
                         format_duration_ms(lap.lap_ms, true)
                     );
+                    self.persist();
                 }
             }
             "sw-reset" => {
                 self.stopwatch.reset();
                 self.status = "Stopwatch reset.".into();
+                self.persist();
             }
             "alarm-snooze" => self.snooze_ringing(10),
             "alarm-dismiss" => {
@@ -734,6 +796,7 @@ impl App {
                             t.start(now_ms);
                             self.timers.push(t);
                             self.status = format!("{label} timer started.");
+                            self.persist();
                         }
                     }
                 } else if let Some(rest) = id.strip_prefix("timer-") {
@@ -757,6 +820,7 @@ impl App {
                 } else if let Some(n) = id.strip_prefix("custom-step:") {
                     if let Ok(step) = n.parse::<i64>() {
                         self.custom_minutes = (self.custom_minutes + step).clamp(1, 24 * 60);
+                        self.persist();
                     }
                 }
             }
@@ -1521,9 +1585,22 @@ fn draw_clock_tab(
             if is_dst { " DST" } else { "" },
             relative_day_label(now, app.offset_min, offset_min)
         );
+        // Long country + DST + Tomorrow subs would truncate
+        // against the time/pin column; drop the country segment
+        // (still in the accessible name) instead of ellipsising.
+        let sub = if text.width(&sub, 11.5) > cw - 196.0 {
+            format!(
+                "{}{} · {}",
+                format_offset(offset_min),
+                if is_dst { " DST" } else { "" },
+                relative_day_label(now, app.offset_min, offset_min)
+            )
+        } else {
+            sub
+        };
         text.draw(
             p,
-            &text.fit(&sub, 11.5, cw - 162.0),
+            &text.fit(&sub, 11.5, cw - 196.0),
             r.x() + 48.0,
             r.y() + if compact { chh / 2.0 + 14.0 } else { 46.0 },
             11.5,
@@ -1532,12 +1609,50 @@ fn draw_clock_tab(
         text.draw_right(
             p,
             &format_time(&civil, app.hour12, false),
-            r.x() + cw - 16.0,
+            r.x() + cw - 46.0,
             r.y() + chh / 2.0 + 8.0,
             21.0,
             pal.ink,
             true,
         );
+        // Pin toggle: star at the card's right edge; pinned
+        // cities stay at the top of the list (and in the store).
+        let pinned = app.pinned_cities.iter().any(|name| name == city.name);
+        let pin_r = Rect::new(r.x() + cw - 38.0, r.y() + chh / 2.0 - 15.0, 30.0, 30.0);
+        if pin_r.contains(app.hover) || pinned {
+            p.circle(pin_r.center(), 14.0, pal.chip);
+        }
+        pin_star(p, pin_r.center(), 9.0, pinned, pal);
+        app.hits.push_semantic(
+            pin_r,
+            format!("pin:{i}"),
+            HitMeta::button(format!(
+                "{} {} {}",
+                if pinned { "Unpin" } else { "Pin" },
+                city.name,
+                city.country
+            ))
+            .role(ui::Role::ToggleButton)
+            .checked(pinned),
+        );
+    }
+}
+
+/// Five-point star, filled when pinned, outlined otherwise.
+/// Drawn vector shape, like the day-part icons (no emoji).
+fn pin_star(p: &mut Painter, c: Point, radius: f32, filled: bool, pal: &Pal) {
+    let mut points = Vec::with_capacity(10);
+    for k in 0..10 {
+        let r = if k % 2 == 0 { radius } else { radius * 0.45 };
+        let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / 10.0;
+        points.push(Point::new(c.x + a.cos() * r, c.y + a.sin() * r));
+    }
+    if filled {
+        p.polygon(&points, CRAB);
+    } else {
+        for k in 0..10 {
+            p.line(points[k], points[(k + 1) % 10], 1.6, pal.faint);
+        }
     }
 }
 
@@ -2677,7 +2792,8 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLOCK_THEME works too)
   --demo           Frozen demo clock with seeded data (labelled)
-  --store <path>   Persist alarms, timers and focus to this file
+  --store <path>   Persist alarms (incl. snooze), timers, focus,
+                   stopwatch, pinned cities and preferences
                    (env CRABBY_CLOCK_STORE works too)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
@@ -2688,13 +2804,118 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
 
 World-clock DST uses current US/EU/AU/NZ rule families, not a
 full timezone database. Alarms ring only while Crabby Clock
-is running. Search filters cities; stopwatch laps show the
+is running. Search filters cities; the star pins a city to
+the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
-ringing|a11y-focus renders those states for screenshots.
+city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
+world-sorted|world-pinned|timer-finished|focus-finished
+renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
 ";
+
+/// Drive the frozen demo app into a named screenshot state
+/// (issue #11). Unknown names leave the demo untouched. Each
+/// state goes through the same fields/actions the window uses,
+/// so the render cannot show a state the app cannot reach.
+fn apply_render_state(app: &mut App, state: &str) {
+    match state {
+        "stopwatch" => app.tab = 1,
+        "alarms" => {
+            app.tab = 3;
+            if let Some(first) = app.alarms.first().map(|a| a.id) {
+                app.activate(&format!("alarm-edit:{first}"));
+            }
+        }
+        "city-search" => {
+            app.tab = 0;
+            app.city_query = "aus".into();
+            app.city_search_focus = true;
+            if let Some((i, _)) = app.visible_cities().first() {
+                app.selected_city = *i;
+            }
+            app.status =
+                "City search: name or country substring, Enter selects first match.".into();
+        }
+        "a11y-focus" => {
+            app.tab = 1;
+            app.status =
+                "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
+                    .into();
+        }
+        "ringing" => {
+            app.tab = 3;
+            app.ringing = app
+                .alarms
+                .iter()
+                .find(|a| a.label.contains("medication"))
+                .map(|a| a.id);
+            app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
+        }
+        "world-sorted" => {
+            app.tab = 0;
+            app.activate("sort-offset");
+        }
+        "world-pinned" => {
+            app.tab = 0;
+            // Pin through the real activation path so the
+            // order and status are the user's, not staged.
+            for name in ["Tokyo", "Mumbai"] {
+                if let Some(i) = WORLD_CITIES.iter().position(|c| c.name == name) {
+                    app.activate(&format!("pin:{i}"));
+                }
+            }
+            app.status =
+                "Tokyo and Mumbai pinned: pinned cities stay at the top and persist with --store."
+                    .into();
+        }
+        "timer-finished" => {
+            app.tab = 2;
+            // Run the demo Tea timer past its end through the
+            // real tick/poll path so the finished banner and
+            // status are the ones a user would see.
+            let now_ms = app.time.now_ms();
+            if let Some(tea) = app.timers.iter_mut().find(|t| t.label == "Tea") {
+                tea.start(now_ms - tea.duration_ms - 1_000);
+            }
+            app.tick();
+        }
+        "focus-finished" => {
+            app.tab = 4;
+            // Restart the demo focus phase already elapsed and
+            // tick, so poll advances to the break and raises
+            // the finished banner through the real path.
+            let now_ms = app.time.now_ms();
+            app.focus
+                .start(now_ms - app.focus.phase_duration_ms() - 1_000);
+            app.tick();
+        }
+        "city-no-matches" => {
+            app.tab = 0;
+            app.city_query = "atlantis".into();
+            app.city_search_focus = true;
+            app.status = "No cities match that search. Clear it to see every city.".into();
+        }
+        "alarm-snoozed" => {
+            app.tab = 3;
+            app.ringing = app
+                .alarms
+                .iter()
+                .find(|a| a.label.contains("medication"))
+                .map(|a| a.id);
+            app.activate("alarm-snooze:10");
+        }
+        "focus-break" => {
+            app.tab = 4;
+            app.activate("focus-skip");
+            let now_ms = app.time.now_ms();
+            app.focus.start(now_ms - 123_000);
+            app.status = "Short break running. It waits for you to start the next focus.".into();
+        }
+        _ => {}
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -2741,40 +2962,8 @@ fn main() {
     let text = Text::load();
 
     if render.is_some() {
-        match std::env::var("CRABBY_CLOCK_RENDER_STATE").as_deref() {
-            Ok("stopwatch") => app.tab = 1,
-            Ok("alarms") => {
-                app.tab = 3;
-                if let Some(first) = app.alarms.first().map(|a| a.id) {
-                    app.activate(&format!("alarm-edit:{first}"));
-                }
-            }
-            Ok("city-search") => {
-                app.tab = 0;
-                app.city_query = "aus".into();
-                app.city_search_focus = true;
-                if let Some((i, _)) = app.visible_cities().first() {
-                    app.selected_city = *i;
-                }
-                app.status =
-                    "City search: name or country substring, Enter selects first match.".into();
-            }
-            Ok("a11y-focus") => {
-                app.tab = 1;
-                app.status =
-                    "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
-                        .into();
-            }
-            Ok("ringing") => {
-                app.tab = 3;
-                app.ringing = app
-                    .alarms
-                    .iter()
-                    .find(|a| a.label.contains("medication"))
-                    .map(|a| a.id);
-                app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
-            }
-            _ => {}
+        if let Ok(state) = std::env::var("CRABBY_CLOCK_RENDER_STATE") {
+            apply_render_state(&mut app, &state);
         }
     }
     if let Some(path) = render {
@@ -2986,6 +3175,102 @@ mod gui_wiring_tests {
         assert_eq!(deltas.len(), 3);
         assert_eq!(*deltas.iter().min().unwrap(), 0);
         assert!(app.stopwatch.projected_total_ms(10).unwrap() > 0);
+    }
+
+    #[test]
+    fn pinning_and_preferences_survive_restart() {
+        let path =
+            std::env::temp_dir().join(format!("crabby-clock-r8-test-{}.store", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        // Pin Tokyo then Mumbai: pin order wins over catalogue.
+        app.activate("pin:18");
+        app.activate("pin:15");
+        let names: Vec<&str> = app.visible_cities().iter().map(|(_, c)| c.name).collect();
+        assert_eq!(&names[..3], &["Tokyo", "Mumbai", "Honolulu"]);
+        app.activate("hour12"); // -> 24-hour
+        app.activate("city:18"); // select Tokyo
+        app.activate("sw-toggle"); // stopwatch running
+        app.activate("custom-step:10");
+        // A fresh app over the same store restores everything.
+        let back = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        assert_eq!(back.pinned_cities, vec!["Tokyo", "Mumbai"]);
+        assert!(!back.hour12);
+        assert_eq!(WORLD_CITIES[back.selected_city].name, "Tokyo");
+        assert!(back.stopwatch.is_running());
+        assert_eq!(back.custom_minutes, 15);
+        // Unpinning persists too.
+        let mut back = back;
+        back.activate("pin:18");
+        let again = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        assert_eq!(again.pinned_cities, vec!["Mumbai"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn render_states_drive_real_demo_fields() {
+        let demo = || {
+            App::new(
+                ThemeKind::Light,
+                true,
+                -300,
+                OffsetSource::Explicit,
+                None,
+                None,
+            )
+        };
+        let mut app = demo();
+        apply_render_state(&mut app, "city-no-matches");
+        assert_eq!(app.tab, 0);
+        assert!(app.visible_cities().is_empty());
+        assert!(app.city_search_focus);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "alarm-snoozed");
+        assert_eq!(app.tab, 3);
+        assert!(app.ringing.is_none());
+        let meds = app
+            .alarms
+            .iter()
+            .find(|a| a.label.contains("medication"))
+            .unwrap();
+        assert_eq!(meds.snooze_until_unix, Some(DEMO_NOW_UNIX + 10 * 60));
+        assert!(app.status.contains("Snoozed"), "{}", app.status);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "focus-break");
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.focus.phase, FocusPhase::ShortBreak);
+        assert_eq!(app.focus.state, TimerState::Running);
+        assert_eq!(app.focus.remaining_ms(app.time.now_ms()), 177_000);
+
+        // Unknown names are inert.
+        let mut app = demo();
+        let tab = app.tab;
+        apply_render_state(&mut app, "no-such-state");
+        assert_eq!(app.tab, tab);
+        assert!(app.city_query.is_empty());
     }
 
     fn drawn_app(tab: usize) -> App {

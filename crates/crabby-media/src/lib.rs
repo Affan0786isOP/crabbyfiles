@@ -25,7 +25,9 @@
 //!   in [`mp3_synth`]) synthesize PCM. Ogg Opus is indexed
 //!   (exact duration/tags/seek map) but not exposed for
 //!   playback synthesis yet, and says so; [`opus`] is packet
-//!   framing, and [`celt`] decodes CELT range-coded
+//!   framing, [`silk`] parses the SILK/Hybrid LP layer
+//!   through the first frame's LSF stage-1 index (no PCM),
+//!   and [`celt`] decodes CELT range-coded
 //!   header/energies/allocation plus PVQ/IMDCT synthesis
 //!   producing real PCM (design: `docs/OPUS_CELT_DESIGN.md`),
 //!   but not yet bit-exact at high rates / 20 ms frames.
@@ -37,11 +39,15 @@
 //!   windows, all four window sequences, overlap-add,
 //!   perfect-reconstruction tested) is now fed by Huffman
 //!   spectral/scalefactor decoding, section/grouping data,
-//!   element parsing, pulse data and mid/side stereo
-//!   ([`aac_spectral`] + normative [`aac_tables`], ffmpeg
-//!   AAC-LC fixtures matching reference PCM), but TNS/PNS/
-//!   intensity tools are parsed-not-applied and playback is
-//!   not wired, so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
+//!   element parsing, pulse data, mid/side stereo, PNS,
+//!   intensity stereo and TNS ([`aac_spectral`] + normative
+//!   [`aac_tables`], ffmpeg AAC-LC fixtures matching
+//!   reference PCM), and AAC-LC mono/stereo ADTS streams
+//!   play; other AAC profiles/layouts and MP4/M4A AAC stay
+//!   indexed-only; HE-AAC SBR extension payloads are
+//!   stage-1 parsed ([`aac_sbr`]: header/grid/dtdf) and
+//!   flagged unapplied, envelope/QMF reconstruction and PS
+//!   not implemented. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
@@ -77,6 +83,7 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod aac;
+pub mod aac_sbr;
 pub mod aac_spectral;
 pub mod aac_synth;
 pub mod aac_tables;
@@ -90,6 +97,7 @@ pub mod celt_synth;
 pub mod decoder;
 pub mod demo;
 pub mod flac;
+pub mod h264;
 pub mod library;
 pub mod matroska;
 pub mod mp3;
@@ -103,6 +111,7 @@ pub mod persist;
 pub mod player;
 pub mod playlist;
 pub mod resample;
+pub mod silk;
 pub mod smart;
 pub mod subtitles;
 pub mod track;
@@ -110,13 +119,20 @@ pub mod video;
 pub mod vorbis;
 
 pub use aac::{
-    audio_object_type_label, channel_config_channels, channel_config_label, looks_like_adts,
-    parse_adts_header, parse_audio_specific_config, AacDecoder, AacProfile, AdtsCue,
-    AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
+    adts_crc16, adts_raw_block_offsets, audio_object_type_label, channel_config_channels,
+    channel_config_label, looks_like_adts, parse_adts_header, parse_audio_specific_config,
+    verify_adts_frame_crc, AacDecoder, AacProfile, AdtsCrcStatus, AdtsCue, AdtsFrameEntry,
+    AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
+};
+pub use aac_sbr::{
+    parse_sbr_extension_data, SbrChannelGrid, SbrExtension, SbrFrameClass, SbrHeader, EXT_SBR_DATA,
+    EXT_SBR_DATA_CRC,
 };
 pub use aac_spectral::{
-    decode_raw_data_block, decode_spectral_tuple, AacChannel, AacIcsInfo, AacRawDataBlock,
-    AacTnsFilter, AacUnappliedTools,
+    aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
+    aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
+    decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan, AacIcsInfo, AacRawDataBlock,
+    AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,
@@ -134,6 +150,12 @@ pub use celt::{
 };
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
+pub use h264::{
+    parse_annex_b_access_units, parse_avcc, parse_cavlc_i_slice, parse_nal_header, parse_pps,
+    parse_slice_header, parse_sps, split_annex_b, split_length_prefixed, AccessUnitInfo,
+    AvccConfig, CavlcBlock, CavlcISlice, IntraMbKind, MacroblockInfo, NalHeader, NalType, Pps,
+    SliceHeader, SliceType, Sps, VuiParams,
+};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{
     codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_subtitle_cues,
@@ -163,6 +185,10 @@ pub use persist::{
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
+pub use silk::{
+    parse_silk_frame, reconstruct_lsf_q15, silk_config, SilkConfig, SilkFirstFrame, SilkFrame,
+    SilkSignalType,
+};
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
     SmartPlaylist, SmartSort, StatsMap, TrackStats,

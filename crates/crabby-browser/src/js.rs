@@ -12,7 +12,15 @@
 //! `FormData` bodies, redirect modes; `Response` with
 //! status/statusText/headers/text/json/clone, non-2xx
 //! resolves) plus `Headers`/`FormData`/`URLSearchParams`,
-//! returning a minimal `Promise`, timers drained after load, and
+//! returning a `Promise` (adoption/thenable assimilation,
+//! `then`/`catch`/`finally`, `all`/`race`/`any`/`allSettled`/
+//! `withResolvers`, `queueMicrotask`), real `Map`/`Set`
+//! collections (insertion order, SameValueZero keys, live
+//! `keys`/`values`/`entries` iterators with `next()`, `forEach`,
+//! ES2025 set operations, `Map.groupBy`/`Object.groupBy`,
+//! subclassing via `class extends Map/Set`) wired through
+//! `for-of`, spread, destructuring, `Array.from` and the Promise
+//! combinators, timers drained after load, and
 //! DOM hooks (`getElementById`, `querySelector(All)`,
 //! `textContent`/`innerHTML`, attributes, `classList`, `style`,
 //! `createElement`/`appendChild`, `document.title`/`write`,
@@ -34,7 +42,10 @@
 //!
 //! Honest limits, labeled in the page banner via
 //! [`ScriptReport`]: this is not a spec-complete engine. No
-//! generators, proxies, symbols, BigInt, private
+//! generators, proxies, symbols (so no user-defined
+//! `Symbol.iterator` iterables and no `WeakMap`/`WeakSet` yet),
+//! `Iterator.prototype` helper methods,
+//! BigInt, private
 //! `#fields`, live module bindings, import maps, or JIT. `await` pumps
 //! microtasks/timers until the promise settles; a promise that
 //! never settles in that drain is a labeled error, not a
@@ -50,7 +61,7 @@
 //! by a step budget and call-depth cap so a hostile or broken
 //! page cannot hang the browser.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -95,6 +106,60 @@ pub enum Value {
     Promise(Rc<RefCell<PromiseState>>),
     RegExp(Rc<RegExpValue>),
     Class(Rc<ClassDef>),
+    Map(Rc<RefCell<MapData>>),
+    Set(Rc<RefCell<SetData>>),
+    Iterator(Rc<RefCell<IteratorData>>),
+}
+
+/// `Map` storage: insertion-ordered slots. Deleted entries
+/// become `None` tombstones (never compacted) so a live
+/// iterator/forEach index keeps spec behaviour -- entries
+/// deleted before they are visited are skipped, entries added
+/// during iteration are visited, and deleting an already
+/// visited entry does not shift (and skip) the next one.
+/// `props` holds ordinary own properties (`m.foo = 1`, class
+/// fields/marker for `class extends Map`).
+pub struct MapData {
+    pub slots: Vec<Option<(Value, Value)>>,
+    pub size: usize,
+    pub props: Vec<(String, Value)>,
+}
+
+/// `Set` storage; same tombstone discipline as [`MapData`].
+pub struct SetData {
+    pub slots: Vec<Option<Value>>,
+    pub size: usize,
+    pub props: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+pub enum IterSource {
+    Map(Rc<RefCell<MapData>>, IterKind),
+    Set(Rc<RefCell<SetData>>, IterKind),
+    Array(Rc<RefCell<Vec<Value>>>, IterKind),
+    /// Snapshot pairs for the entry lists
+    /// (Headers/FormData/URLSearchParams), whose storage is a
+    /// plain pair array replaced on mutation.
+    Pairs(Vec<(String, String)>, IterKind),
+    Text(Vec<char>),
+}
+
+pub struct IteratorData {
+    pub source: IterSource,
+    pub index: usize,
+    /// Latched once exhausted: every iterator kind here stays
+    /// done after reporting done, per spec (verified against
+    /// Node for Map/Set/Array).
+    pub done: bool,
+    /// `Object.prototype.toString` tag, e.g. "Map Iterator".
+    pub tag: &'static str,
+    pub props: Vec<(String, Value)>,
 }
 
 pub struct RegExpValue {
@@ -182,6 +247,9 @@ impl Value {
             | Value::Window
             | Value::Location
             | Value::RegExp(_)
+            | Value::Map(_)
+            | Value::Set(_)
+            | Value::Iterator(_)
             | Value::Promise(_) => "object",
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
@@ -239,6 +307,9 @@ impl Value {
                 _ => "[object Object]".into(),
             },
             Value::Promise(_) => "[object Object]".into(),
+            Value::Map(_) => "[object Map]".into(),
+            Value::Set(_) => "[object Set]".into(),
+            Value::Iterator(data) => format!("[object {}]", data.borrow().tag),
             Value::RegExp(re) => {
                 format!(
                     "/{}/{}",
@@ -257,6 +328,18 @@ impl Value {
             Value::Native(f) => format!("function {}() {{ [native code] }}", f.name),
         }
     }
+    fn is_object_like(&self) -> bool {
+        !matches!(
+            self,
+            Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_) | Value::Str(_)
+        )
+    }
+    /// SameValueZero: `===` except NaN equals NaN (and +0/-0
+    /// are already equal under `===`). Map/Set key equality.
+    fn same_value_zero(&self, other: &Value) -> bool {
+        self.strict_eq(other)
+            || matches!((self, other), (Value::Num(a), Value::Num(b)) if a.is_nan() && b.is_nan())
+    }
     fn strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
@@ -269,6 +352,10 @@ impl Value {
             (Value::RegExp(a), Value::RegExp(b)) => Rc::ptr_eq(a, b),
             (Value::Class(a), Value::Class(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
+            (Value::Promise(a), Value::Promise(b)) => Rc::ptr_eq(a, b),
+            (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b),
+            (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b),
+            (Value::Iterator(a), Value::Iterator(b)) => Rc::ptr_eq(a, b),
             (Value::Element(a), Value::Element(b)) => a == b,
             (Value::Detached(a), Value::Detached(b)) => a == b,
             (Value::Document, Value::Document) | (Value::Window, Value::Window) => true,
@@ -286,16 +373,288 @@ impl Value {
             (Value::Num(_), Value::Str(_)) | (Value::Str(_), Value::Num(_)) => {
                 self.to_number() == other.to_number()
             }
-            (Value::Array(_), Value::Str(_))
-            | (Value::Object(_), Value::Str(_))
-            | (Value::Array(_), Value::Num(_))
-            | (Value::Object(_), Value::Num(_)) => Value::Str(self.to_js_string()).loose_eq(other),
-            (Value::Str(_), Value::Array(_))
-            | (Value::Str(_), Value::Object(_))
-            | (Value::Num(_), Value::Array(_))
-            | (Value::Num(_), Value::Object(_)) => self.loose_eq(&Value::Str(other.to_js_string())),
+            _ if self.is_object_like() && matches!(other, Value::Str(_) | Value::Num(_)) => {
+                Value::Str(self.to_js_string()).loose_eq(other)
+            }
+            _ if other.is_object_like() && matches!(self, Value::Str(_) | Value::Num(_)) => {
+                self.loose_eq(&Value::Str(other.to_js_string()))
+            }
             _ => false,
         }
+    }
+}
+
+// ---------------------------------------------------------- Map/Set/iterators
+
+/// Map keys and Set values canonicalize -0 to +0 on insert.
+fn canonical_key(value: Value) -> Value {
+    match value {
+        Value::Num(n) => Value::Num(if n == 0.0 { 0.0 } else { n }),
+        other => other,
+    }
+}
+
+fn new_map() -> Value {
+    Value::Map(Rc::new(RefCell::new(MapData {
+        slots: Vec::new(),
+        size: 0,
+        props: Vec::new(),
+    })))
+}
+
+fn new_set() -> Value {
+    Value::Set(Rc::new(RefCell::new(SetData {
+        slots: Vec::new(),
+        size: 0,
+        props: Vec::new(),
+    })))
+}
+
+fn map_set(data: &Rc<RefCell<MapData>>, key: Value, value: Value) -> JsResult<()> {
+    let key = canonical_key(key);
+    let mut data = data.borrow_mut();
+    for (existing, slot_value) in data.slots.iter_mut().flatten() {
+        if existing.same_value_zero(&key) {
+            *slot_value = value;
+            return Ok(());
+        }
+    }
+    if data.slots.len() >= MAX_ARRAY {
+        return Err(throw_error(
+            "RangeError",
+            "Map exceeds the Crabby JS subset cap".into(),
+        ));
+    }
+    data.slots.push(Some((key, value)));
+    data.size += 1;
+    Ok(())
+}
+
+fn map_get(data: &Rc<RefCell<MapData>>, key: &Value) -> Option<Value> {
+    data.borrow().slots.iter().find_map(|slot| match slot {
+        Some((existing, value)) if existing.same_value_zero(key) => Some(value.clone()),
+        _ => None,
+    })
+}
+
+fn set_add(data: &Rc<RefCell<SetData>>, value: Value) -> JsResult<()> {
+    let value = canonical_key(value);
+    let mut data = data.borrow_mut();
+    if data
+        .slots
+        .iter()
+        .any(|slot| matches!(slot, Some(existing) if existing.same_value_zero(&value)))
+    {
+        return Ok(());
+    }
+    if data.slots.len() >= MAX_ARRAY {
+        return Err(throw_error(
+            "RangeError",
+            "Set exceeds the Crabby JS subset cap".into(),
+        ));
+    }
+    data.slots.push(Some(value));
+    data.size += 1;
+    Ok(())
+}
+
+fn set_has(data: &Rc<RefCell<SetData>>, value: &Value) -> bool {
+    data.borrow()
+        .slots
+        .iter()
+        .any(|slot| matches!(slot, Some(existing) if existing.same_value_zero(value)))
+}
+
+fn set_values(data: &Rc<RefCell<SetData>>) -> Vec<Value> {
+    data.borrow().slots.iter().flatten().cloned().collect()
+}
+
+fn make_iterator(source: IterSource, tag: &'static str) -> Value {
+    Value::Iterator(Rc::new(RefCell::new(IteratorData {
+        source,
+        index: 0,
+        done: false,
+        tag,
+        props: Vec::new(),
+    })))
+}
+
+fn iter_result(value: Value, done: bool) -> Value {
+    Value::obj(vec![
+        ("value".into(), value),
+        ("done".into(), Value::Bool(done)),
+    ])
+}
+
+/// One `next()` step. Map/Set sources read the live slots, so
+/// mutation during iteration follows the spec's linked-list
+/// behaviour via the tombstones.
+fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
+    let mut data = data.borrow_mut();
+    if data.done {
+        return iter_result(Value::Undefined, true);
+    }
+    loop {
+        let index = data.index;
+        enum Step {
+            Value(Value),
+            Skip,
+            Done,
+        }
+        let produced: Step = match &data.source {
+            IterSource::Map(map, kind) => {
+                let map = map.borrow();
+                if index >= map.slots.len() {
+                    Step::Done
+                } else {
+                    match &map.slots[index] {
+                        Some((key, value)) => Step::Value(match kind {
+                            IterKind::Keys => key.clone(),
+                            IterKind::Values => value.clone(),
+                            IterKind::Entries => Value::arr(vec![key.clone(), value.clone()]),
+                        }),
+                        // Tombstone: skip, keep scanning.
+                        None => Step::Skip,
+                    }
+                }
+            }
+            IterSource::Set(set, kind) => {
+                let set = set.borrow();
+                if index >= set.slots.len() {
+                    Step::Done
+                } else {
+                    match &set.slots[index] {
+                        Some(value) => Step::Value(match kind {
+                            IterKind::Entries => Value::arr(vec![value.clone(), value.clone()]),
+                            _ => value.clone(),
+                        }),
+                        None => Step::Skip,
+                    }
+                }
+            }
+            IterSource::Array(items, kind) => {
+                let items = items.borrow();
+                if index >= items.len() {
+                    Step::Done
+                } else {
+                    Step::Value(match kind {
+                        IterKind::Keys => Value::Num(index as f64),
+                        IterKind::Values => items[index].clone(),
+                        IterKind::Entries => {
+                            Value::arr(vec![Value::Num(index as f64), items[index].clone()])
+                        }
+                    })
+                }
+            }
+            IterSource::Pairs(pairs, kind) => match pairs.get(index) {
+                Some((key, value)) => Step::Value(match kind {
+                    IterKind::Keys => Value::Str(key.clone()),
+                    IterKind::Values => Value::Str(value.clone()),
+                    IterKind::Entries => {
+                        Value::arr(vec![Value::Str(key.clone()), Value::Str(value.clone())])
+                    }
+                }),
+                None => Step::Done,
+            },
+            IterSource::Text(chars) => match chars.get(index) {
+                Some(c) => Step::Value(Value::Str(c.to_string())),
+                None => Step::Done,
+            },
+        };
+        match produced {
+            Step::Value(value) => {
+                data.index += 1;
+                return iter_result(value, false);
+            }
+            Step::Skip => {
+                data.index += 1;
+                continue;
+            }
+            Step::Done => {
+                data.done = true;
+                return iter_result(Value::Undefined, true);
+            }
+        }
+    }
+}
+
+/// The default iterator for a value, if it is iterable in this
+/// subset: arrays, strings, Map/Set (entries/values), iterator
+/// objects themselves, and the entry lists
+/// (Headers/FormData/URLSearchParams, entries). User-defined
+/// iterables need Symbol.iterator, which does not exist yet.
+fn default_iterator(value: &Value) -> Option<Value> {
+    match value {
+        Value::Array(items) => Some(make_iterator(
+            IterSource::Array(items.clone(), IterKind::Values),
+            "Array Iterator",
+        )),
+        Value::Str(text) => Some(make_iterator(
+            IterSource::Text(text.chars().collect()),
+            "String Iterator",
+        )),
+        Value::Map(data) => Some(make_iterator(
+            IterSource::Map(data.clone(), IterKind::Entries),
+            "Map Iterator",
+        )),
+        Value::Set(data) => Some(make_iterator(
+            IterSource::Set(data.clone(), IterKind::Values),
+            "Set Iterator",
+        )),
+        Value::Iterator(_) => Some(value.clone()),
+        Value::Object(_) if entry_list_type(value).is_some() => Some(make_iterator(
+            IterSource::Pairs(
+                entry_list_entries(value).unwrap_or_default(),
+                IterKind::Entries,
+            ),
+            match entry_list_type(value).as_deref() {
+                Some("Headers") => "Headers Iterator",
+                Some("FormData") => "FormData Iterator",
+                _ => "URLSearchParams Iterator",
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// Drain an iterable into a Vec (spread, constructors,
+/// combinators, destructuring). Bounded by the array cap.
+fn iterable_items(value: &Value) -> JsResult<Vec<Value>> {
+    let Some(iterator) = default_iterator(value) else {
+        return Err(type_error(format!(
+            "{} is not iterable",
+            value.to_js_string()
+        )));
+    };
+    let Value::Iterator(data) = iterator else {
+        unreachable!("default_iterator returns an Iterator")
+    };
+    let mut out = Vec::new();
+    loop {
+        let step = iterator_next(&data);
+        if matches!(object_get_own(&step, "done"), Some(Value::Bool(true))) {
+            return Ok(out);
+        }
+        if out.len() >= MAX_ARRAY {
+            return Err(throw_error(
+                "RangeError",
+                "iterable exceeds the Crabby JS subset cap".into(),
+            ));
+        }
+        out.push(object_get_own(&step, "value").unwrap_or(Value::Undefined));
+    }
+}
+
+/// Own enumerable-ish properties of Map/Set/Iterator values
+/// (ordinary props assigned by script), for Object.keys,
+/// JSON.stringify, spread and friends. Entries are not own
+/// properties and never appear here, per spec.
+fn collection_props(value: &Value) -> Option<Vec<(String, Value)>> {
+    match value {
+        Value::Map(data) => Some(data.borrow().props.clone()),
+        Value::Set(data) => Some(data.borrow().props.clone()),
+        Value::Iterator(data) => Some(data.borrow().props.clone()),
+        _ => None,
     }
 }
 
@@ -2681,10 +3040,19 @@ pub fn parse_script(source: &str) -> Result<Vec<Stmt>, String> {
 
 // ------------------------------------------------------------------ interp
 
-struct Microtask {
-    callback: Option<Value>,
-    arg: Result<Value, Value>,
-    target: Rc<RefCell<PromiseState>>,
+enum Microtask {
+    /// A `then` reaction: run `callback` (or pass the settlement
+    /// through when `None`) and resolve `target` with the result,
+    /// adopting it if it is a promise/thenable.
+    Then {
+        callback: Option<Value>,
+        arg: Result<Value, Value>,
+        target: Rc<RefCell<PromiseState>>,
+    },
+    /// A bare job (`queueMicrotask`, thenable assimilation):
+    /// called with no arguments; a throw is an uncaught error,
+    /// reported by the drain, and does not stop the queue.
+    Job(Value),
 }
 
 pub struct Interp<'d> {
@@ -2787,7 +3155,9 @@ impl<'d> Interp<'d> {
             while !self.microtasks.is_empty() {
                 progressed = true;
                 let task = self.microtasks.remove(0);
-                self.run_microtask(task);
+                if let Some(error) = self.run_microtask(task) {
+                    errors.push(error);
+                }
             }
             if !self.timers.is_empty() {
                 progressed = true;
@@ -2812,7 +3182,9 @@ impl<'d> Interp<'d> {
         while !self.microtasks.is_empty() {
             progressed = true;
             let task = self.microtasks.remove(0);
-            self.run_microtask(task);
+            if let Some(error) = self.run_microtask(task) {
+                errors.push(error);
+            }
         }
         if !self.timers.is_empty() {
             progressed = true;
@@ -2835,8 +3207,10 @@ impl<'d> Interp<'d> {
     /// error -- the tree-walker has no suspended continuation to
     /// resume later.
     fn await_value(&mut self, value: Value) -> JsResult<Value> {
-        let Value::Promise(state) = value else {
-            return Ok(value);
+        // `await` assimilates thenables exactly like
+        // `Promise.resolve` does; plain values settle at once.
+        let Value::Promise(state) = promise_resolve_value(self, value) else {
+            unreachable!("promise_resolve_value always returns a promise")
         };
         for _ in 0..1000 {
             if let Some(settled) = state.borrow().settled.clone() {
@@ -2858,18 +3232,39 @@ impl<'d> Interp<'d> {
         }
     }
 
-    fn run_microtask(&mut self, task: Microtask) {
-        let result = match (&task.callback, &task.arg) {
-            (Some(cb), Ok(value)) | (Some(cb), Err(value)) => {
-                match self.call_value(cb, Value::Undefined, std::slice::from_ref(value)) {
-                    Ok(returned) => Ok(returned),
-                    Err(Flow::Throw(thrown)) => Err(thrown),
-                    Err(_) => Ok(Value::Undefined),
+    fn run_microtask(&mut self, task: Microtask) -> Option<String> {
+        match task {
+            Microtask::Job(callback) => match self.call_value(&callback, Value::Undefined, &[]) {
+                Ok(_) => None,
+                Err(Flow::Throw(thrown)) => {
+                    Some(format!("microtask: {}", describe_thrown(&thrown)))
                 }
+                Err(_) => None,
+            },
+            Microtask::Then {
+                callback,
+                arg,
+                target,
+            } => {
+                let result = match (&callback, &arg) {
+                    (Some(cb), Ok(value)) | (Some(cb), Err(value)) => {
+                        match self.call_value(cb, Value::Undefined, std::slice::from_ref(value)) {
+                            Ok(returned) => Ok(returned),
+                            Err(Flow::Throw(thrown)) => Err(thrown),
+                            Err(_) => Ok(Value::Undefined),
+                        }
+                    }
+                    (None, arg) => arg.clone(),
+                };
+                // A reaction returning a promise/thenable adopts
+                // it instead of fulfilling with the promise itself.
+                match result {
+                    Ok(value) => resolve_promise(self, &target, value),
+                    Err(reason) => settle_promise(self, &target, Err(reason)),
+                }
+                None
             }
-            (None, arg) => arg.clone(),
-        };
-        settle_promise(self, &task.target, result);
+        }
     }
 
     // ---------------------------------------------------------- exec
@@ -2980,31 +3375,62 @@ impl<'d> Interp<'d> {
                 keys,
             } => {
                 let iterable = self.eval(iter, env)?;
+                // for-in enumerates own property keys (Map/Set
+                // entries are not properties); for-of steps the
+                // live iterator, so mutation during the loop is
+                // observed per spec.
                 let items: Vec<Value> = if *keys {
                     match &iterable {
                         Value::Object(pairs) => pairs
                             .borrow()
                             .iter()
+                            .filter(|(k, _)| !k.starts_with("__crabby"))
                             .map(|(k, _)| Value::Str(k.clone()))
                             .collect(),
                         Value::Array(items) => (0..items.borrow().len())
                             .map(|i| Value::Str(i.to_string()))
                             .collect(),
-                        _ => Vec::new(),
+                        _ => collection_props(&iterable)
+                            .map(|props| {
+                                props
+                                    .into_iter()
+                                    .filter(|(k, _)| !k.starts_with("__crabby"))
+                                    .map(|(k, _)| Value::Str(k))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                     }
                 } else {
-                    match &iterable {
-                        Value::Array(items) => items.borrow().clone(),
-                        Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    Vec::new()
+                };
+                let iterator = if *keys {
+                    None
+                } else {
+                    match default_iterator(&iterable) {
+                        Some(Value::Iterator(data)) => Some(data),
                         _ => {
                             return Err(type_error(format!(
-                                "{} is not iterable in the Crabby JS subset",
+                                "{} is not iterable",
                                 iterable.to_js_string()
                             )))
                         }
                     }
                 };
-                for item in items {
+                let mut items = items.into_iter();
+                loop {
+                    let item = match &iterator {
+                        Some(data) => {
+                            let step = iterator_next(data);
+                            if matches!(object_get_own(&step, "done"), Some(Value::Bool(true))) {
+                                break;
+                            }
+                            object_get_own(&step, "value").unwrap_or(Value::Undefined)
+                        }
+                        None => match items.next() {
+                            Some(item) => item,
+                            None => break,
+                        },
+                    };
                     self.tick()?;
                     if *declare {
                         env.declare(name, item);
@@ -3107,18 +3533,13 @@ impl<'d> Interp<'d> {
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg in arg_exprs {
             if let Expr::Spread(inner) = arg {
-                match self.eval(inner, env)? {
-                    Value::Array(items) => args.extend(items.borrow().iter().cloned()),
-                    Value::Str(text) => {
-                        args.extend(text.chars().map(|c| Value::Str(c.to_string())))
-                    }
-                    other => {
-                        return Err(type_error(format!(
-                            "{} is not iterable (spread in call)",
-                            other.to_js_string()
-                        )))
-                    }
-                }
+                let spread = self.eval(inner, env)?;
+                args.extend(iterable_items(&spread).map_err(|_| {
+                    type_error(format!(
+                        "{} is not iterable (spread in call)",
+                        spread.to_js_string()
+                    ))
+                })?);
             } else {
                 args.push(self.eval(arg, env)?);
             }
@@ -3152,18 +3573,15 @@ impl<'d> Interp<'d> {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     match item {
-                        Some(Expr::Spread(inner)) => match self.eval(inner, env)? {
-                            Value::Array(spread) => out.extend(spread.borrow().iter().cloned()),
-                            Value::Str(text) => {
-                                out.extend(text.chars().map(|c| Value::Str(c.to_string())))
-                            }
-                            other => {
-                                return Err(type_error(format!(
+                        Some(Expr::Spread(inner)) => {
+                            let spread = self.eval(inner, env)?;
+                            out.extend(iterable_items(&spread).map_err(|_| {
+                                type_error(format!(
                                     "{} is not iterable (spread in array literal)",
-                                    other.to_js_string()
-                                )))
-                            }
-                        },
+                                    spread.to_js_string()
+                                ))
+                            })?);
+                        }
                         Some(expr) => out.push(self.eval(expr, env)?),
                         None => out.push(Value::Undefined),
                     }
@@ -3209,7 +3627,15 @@ impl<'d> Interp<'d> {
                                 }
                             }
                             Value::Null | Value::Undefined => {}
-                            _ => {}
+                            other => {
+                                if let Some(props) = collection_props(&other) {
+                                    for (k, v) in props {
+                                        if !k.starts_with("__crabby_") {
+                                            set_pair(&mut out, k, v);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3376,7 +3802,7 @@ impl<'d> Interp<'d> {
             Expr::New(callee, arg_exprs) => {
                 let callee_value = self.eval(callee, env)?;
                 let args = self.eval_args(arg_exprs, env)?;
-                self.construct(&callee_value, &args)
+                self.construct(&callee_value, &args, true)
             }
         }
     }
@@ -3399,10 +3825,34 @@ impl<'d> Interp<'d> {
                 Ok(Value::Undefined)
             }
             "delete" => {
-                if let Expr::Member(object, name) = inner {
-                    let object = self.eval(object, env)?;
-                    if let Value::Object(pairs) = &object {
-                        pairs.borrow_mut().retain(|(k, _)| k != name);
+                let target = match inner {
+                    Expr::Member(object, name) => Some((self.eval(object, env)?, name.clone())),
+                    Expr::Index(object, index) => {
+                        let object = self.eval(object, env)?;
+                        let index = self.eval(index, env)?;
+                        Some((object, index_key(&index)))
+                    }
+                    _ => None,
+                };
+                if let Some((object, name)) = target {
+                    // Only own properties are deleted; deleting
+                    // a prototype builtin (size, get, ...) is a
+                    // no-op returning true, and an own property
+                    // shadowing a builtin is removed normally.
+                    match &object {
+                        Value::Object(pairs) => {
+                            pairs.borrow_mut().retain(|(k, _)| k != &name);
+                        }
+                        Value::Map(data) => {
+                            data.borrow_mut().props.retain(|(k, _)| k != &name);
+                        }
+                        Value::Set(data) => {
+                            data.borrow_mut().props.retain(|(k, _)| k != &name);
+                        }
+                        Value::Iterator(data) => {
+                            data.borrow_mut().props.retain(|(k, _)| k != &name);
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Value::Bool(true))
@@ -3423,8 +3873,8 @@ impl<'d> Interp<'d> {
             "+" => {
                 if matches!(left, Value::Str(_))
                     || matches!(right, Value::Str(_))
-                    || matches!(left, Value::Array(_) | Value::Object(_))
-                    || matches!(right, Value::Array(_) | Value::Object(_))
+                    || left.is_object_like()
+                    || right.is_object_like()
                 {
                     let mut s = left.to_js_string();
                     s.push_str(&right.to_js_string());
@@ -3475,10 +3925,58 @@ impl<'d> Interp<'d> {
                 let key = left.to_js_string();
                 Value::Bool(match right {
                     Value::Object(pairs) => pairs.borrow().iter().any(|(k, _)| *k == key),
-                    Value::Array(items) => key
-                        .parse::<usize>()
-                        .map(|i| i < items.borrow().len())
-                        .unwrap_or(false),
+                    Value::Array(items) => {
+                        key == "length"
+                            || key
+                                .parse::<usize>()
+                                .map(|i| i < items.borrow().len())
+                                .unwrap_or(false)
+                    }
+                    Value::Map(data) => {
+                        matches!(
+                            key.as_str(),
+                            "size"
+                                | "get"
+                                | "set"
+                                | "has"
+                                | "delete"
+                                | "clear"
+                                | "forEach"
+                                | "keys"
+                                | "values"
+                                | "entries"
+                                | "constructor"
+                                | "toString"
+                        ) || data.borrow().props.iter().any(|(k, _)| *k == key)
+                    }
+                    Value::Set(data) => {
+                        matches!(
+                            key.as_str(),
+                            "size"
+                                | "add"
+                                | "has"
+                                | "delete"
+                                | "clear"
+                                | "forEach"
+                                | "keys"
+                                | "values"
+                                | "entries"
+                                | "union"
+                                | "intersection"
+                                | "difference"
+                                | "symmetricDifference"
+                                | "isSubsetOf"
+                                | "isSupersetOf"
+                                | "isDisjointFrom"
+                                | "constructor"
+                                | "toString"
+                        ) || data.borrow().props.iter().any(|(k, _)| *k == key)
+                    }
+                    Value::Iterator(data) => {
+                        key == "next"
+                            || key == "toString"
+                            || data.borrow().props.iter().any(|(k, _)| *k == key)
+                    }
                     _ => false,
                 })
             }
@@ -3571,7 +4069,11 @@ impl<'d> Interp<'d> {
                     // a throw becomes a rejection. The body ran
                     // synchronously (await pumps the drain).
                     Ok(match result {
-                        Ok(value) => resolved_promise(value),
+                        Ok(value) => {
+                            let state = new_promise_state();
+                            resolve_promise(self, &state, value);
+                            Value::Promise(state)
+                        }
                         Err(Flow::Throw(thrown)) => rejected_promise(thrown),
                         Err(flow) => return Err(flow),
                     })
@@ -3591,7 +4093,7 @@ impl<'d> Interp<'d> {
                 // Constructor objects (String/Array/Promise/...)
                 // are also callable as conversion functions.
                 if ctor_name(callee).is_some() {
-                    self.construct(callee, args)
+                    self.construct(callee, args, false)
                 } else {
                     Err(type_error(format!(
                         "{} is not a function",
@@ -3606,7 +4108,7 @@ impl<'d> Interp<'d> {
         }
     }
 
-    fn construct(&mut self, callee: &Value, args: &[Value]) -> JsResult<Value> {
+    fn construct(&mut self, callee: &Value, args: &[Value], is_new: bool) -> JsResult<Value> {
         if let Value::Class(class) = callee {
             return self.construct_class(&class.clone(), args);
         }
@@ -3635,33 +4137,56 @@ impl<'d> Interp<'d> {
                 Value::arr(args.to_vec())
             }
             "Object" => match arg0 {
-                Value::Object(_) | Value::Array(_) => arg0,
+                Value::Object(_)
+                | Value::Array(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iterator(_) => arg0,
                 Value::Undefined | Value::Null => Value::obj(Vec::new()),
                 other => Value::obj(vec![("value".into(), other)]),
             },
-            "Promise" => {
-                let state = Rc::new(RefCell::new(PromiseState {
-                    settled: None,
-                    waiters: Vec::new(),
-                }));
-                if matches!(arg0, Value::Func(_) | Value::Native(_)) {
-                    let resolve_state = state.clone();
-                    let resolve = Value::native("resolve", move |interp, _this, args| {
-                        let value = args.first().cloned().unwrap_or(Value::Undefined);
-                        settle_promise(interp, &resolve_state, Ok(value));
-                        Ok(Value::Undefined)
-                    });
-                    let reject_state = state.clone();
-                    let reject = Value::native("reject", move |interp, _this, args| {
-                        let value = args.first().cloned().unwrap_or(Value::Undefined);
-                        settle_promise(interp, &reject_state, Err(value));
-                        Ok(Value::Undefined)
-                    });
-                    if let Err(Flow::Throw(thrown)) =
-                        self.call_value(&arg0, Value::Undefined, &[resolve, reject])
-                    {
-                        settle_promise(self, &state, Err(thrown));
+            "Map" | "Set" => {
+                if !is_new {
+                    return Err(type_error(format!("Constructor {name} requires 'new'")));
+                }
+                let value = if name == "Map" { new_map() } else { new_set() };
+                if !matches!(arg0, Value::Undefined | Value::Null) {
+                    // The adder runs per entry, so duplicates
+                    // collapse and later entries win, per spec.
+                    for item in iterable_items(&arg0)? {
+                        if name == "Map" {
+                            if !item.is_object_like() {
+                                return Err(type_error(format!(
+                                    "Map entry {} is not an object",
+                                    item.to_js_string()
+                                )));
+                            }
+                            let key = self.get_prop(&item, "0")?;
+                            let entry_value = self.get_prop(&item, "1")?;
+                            if let Value::Map(data) = &value {
+                                map_set(data, key, entry_value)?;
+                            }
+                        } else if let Value::Set(data) = &value {
+                            set_add(data, item)?;
+                        }
                     }
+                }
+                value
+            }
+            "Promise" => {
+                if !is_callable(&arg0) {
+                    return Err(type_error(
+                        "Promise constructor: executor is not a function".into(),
+                    ));
+                }
+                let state = new_promise_state();
+                let (resolve, reject, _claimed) = promise_resolving_pair(state.clone());
+                if let Err(Flow::Throw(thrown)) =
+                    self.call_value(&arg0, Value::Undefined, &[resolve, reject])
+                {
+                    // Ignored if the executor already resolved or
+                    // rejected (settle_promise keeps the first).
+                    settle_promise(self, &state, Err(thrown));
                 }
                 Value::Promise(state)
             }
@@ -3730,6 +4255,18 @@ impl<'d> Interp<'d> {
                 };
                 make_entry_list(EntryListKind::FormData, entries)
             }
+            "AggregateError" => {
+                let errors = match &arg0 {
+                    Value::Array(items) => items.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                let message = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                Value::obj(vec![
+                    ("name".into(), Value::Str("AggregateError".into())),
+                    ("message".into(), Value::Str(message)),
+                    ("errors".into(), Value::arr(errors)),
+                ])
+            }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 Value::obj(vec![
                     ("name".into(), Value::Str(name.clone())),
@@ -3780,6 +4317,9 @@ fn instanceof(left: &Value, right: &Value) -> bool {
             left,
             Value::Object(_)
                 | Value::Array(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iterator(_)
                 | Value::Element(_)
                 | Value::Func(_)
                 | Value::Native(_)
@@ -3788,10 +4328,19 @@ fn instanceof(left: &Value, right: &Value) -> bool {
         Some("Number") => matches!(left, Value::Num(_)),
         Some("Boolean") => matches!(left, Value::Bool(_)),
         Some("Promise") => matches!(left, Value::Promise(_)),
+        Some("Map") => matches!(left, Value::Map(_)),
+        Some("Set") => matches!(left, Value::Set(_)),
         Some(name @ ("Headers" | "FormData" | "URLSearchParams")) => {
             entry_list_type(left).as_deref() == Some(name)
         }
-        Some("Error") => matches!(left, Value::Object(_)),
+        Some(
+            name @ ("Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+            | "AggregateError"),
+        ) => {
+            matches!(left, Value::Object(_))
+                && (name == "Error"
+                    || matches!(object_get_own(left, "name"), Some(Value::Str(ref n)) if n == name))
+        }
         _ => false,
     }
 }
@@ -3806,11 +4355,12 @@ fn index_key(value: &Value) -> String {
 // ---------------------------------------------------------- classes/modules/regex
 
 fn instance_class(value: &Value) -> Option<Rc<ClassDef>> {
-    if let Value::Object(pairs) = value {
-        let pairs = pairs.borrow();
-        if let Some((_, Value::Class(class))) = pairs.iter().find(|(k, _)| k == "__crabby_class") {
-            return Some(class.clone());
-        }
+    let props = match value {
+        Value::Object(pairs) => pairs.borrow().clone(),
+        _ => collection_props(value)?,
+    };
+    if let Some((_, Value::Class(class))) = props.iter().find(|(k, _)| k == "__crabby_class") {
+        return Some(class.clone());
     }
     None
 }
@@ -3823,17 +4373,26 @@ fn object_get_own(value: &Value, name: &str) -> Option<Value> {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.clone());
     }
-    None
+    collection_props(value)?
+        .into_iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v)
 }
 
 fn object_set_own(value: &Value, name: &str, new_value: Value) {
-    if let Value::Object(pairs) = value {
-        let mut pairs = pairs.borrow_mut();
-        if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == name) {
+    fn set_in(props: &mut Vec<(String, Value)>, name: &str, new_value: Value) {
+        if let Some(slot) = props.iter_mut().find(|(k, _)| k == name) {
             slot.1 = new_value;
         } else {
-            pairs.push((name.to_string(), new_value));
+            props.push((name.to_string(), new_value));
         }
+    }
+    match value {
+        Value::Object(pairs) => set_in(&mut pairs.borrow_mut(), name, new_value),
+        Value::Map(data) => set_in(&mut data.borrow_mut().props, name, new_value),
+        Value::Set(data) => set_in(&mut data.borrow_mut().props, name, new_value),
+        Value::Iterator(data) => set_in(&mut data.borrow_mut().props, name, new_value),
+        _ => {}
     }
 }
 
@@ -3966,7 +4525,27 @@ impl<'d> Interp<'d> {
     }
 
     fn construct_class(&mut self, class: &Rc<ClassDef>, args: &[Value]) -> JsResult<Value> {
-        let instance = Value::obj(vec![("__crabby_class".into(), Value::Class(class.clone()))]);
+        // `class extends Map/Set`: the instance is a real
+        // Map/Set carrying the class marker in its own props,
+        // so builtin methods and class members both resolve.
+        let mut root_builtin: Option<String> = None;
+        let mut current = class.clone();
+        loop {
+            match &current.super_class {
+                Some(Value::Class(super_def)) => current = super_def.clone(),
+                Some(other) => {
+                    root_builtin = ctor_name(other);
+                    break;
+                }
+                None => break,
+            }
+        }
+        let instance = match root_builtin.as_deref() {
+            Some("Map") => new_map(),
+            Some("Set") => new_set(),
+            _ => Value::obj(Vec::new()),
+        };
+        object_set_own(&instance, "__crabby_class", Value::Class(class.clone()));
         if let Some(returned) = self.init_instance(class, &instance, args)? {
             return Ok(returned);
         }
@@ -3996,7 +4575,11 @@ impl<'d> Interp<'d> {
                     self.init_fields(class, instance)?;
                 }
                 Ok(match returned {
-                    Value::Object(_) | Value::Array(_) => Some(returned),
+                    Value::Object(_)
+                    | Value::Array(_)
+                    | Value::Map(_)
+                    | Value::Set(_)
+                    | Value::Iterator(_) => Some(returned),
                     _ => None,
                 })
             }
@@ -4005,7 +4588,11 @@ impl<'d> Interp<'d> {
                 let returned =
                     self.call_value(&Value::Func(ctor.clone()), instance.clone(), args)?;
                 Ok(match returned {
-                    Value::Object(_) | Value::Array(_) => Some(returned),
+                    Value::Object(_)
+                    | Value::Array(_)
+                    | Value::Map(_)
+                    | Value::Set(_)
+                    | Value::Iterator(_) => Some(returned),
                     _ => None,
                 })
             }
@@ -4064,7 +4651,31 @@ impl<'d> Interp<'d> {
             Value::Object(_) if ctor_name(super_class).is_some() => {
                 // e.g. class MyError extends Error: build the
                 // builtin object and copy its properties over.
-                let built = self.construct(super_class, args)?;
+                // class extends Map/Set: merge the built
+                // collection into the instance instead.
+                let built = self.construct(super_class, args, true)?;
+                match (&built, instance) {
+                    (Value::Map(built_data), Value::Map(instance_data)) => {
+                        let entries: Vec<(Value, Value)> = built_data
+                            .borrow()
+                            .slots
+                            .iter()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        for (key, value) in entries {
+                            map_set(instance_data, key, value)?;
+                        }
+                        return Ok(());
+                    }
+                    (Value::Set(built_data), Value::Set(instance_data)) => {
+                        for value in set_values(built_data) {
+                            set_add(instance_data, value)?;
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 if let Value::Object(pairs) = &built {
                     for (name, value) in pairs.borrow().iter() {
                         if !name.starts_with("__crabby") {
@@ -4134,7 +4745,23 @@ impl<'d> Interp<'d> {
             }
             Some(other) => {
                 let other = other.clone();
-                self.get_prop(&other, name)
+                match ctor_name(&other).as_deref() {
+                    Some("Map") => Ok(match name {
+                        "size" => match &this {
+                            Value::Map(data) => Value::Num(data.borrow().size as f64),
+                            _ => Value::Undefined,
+                        },
+                        _ => map_method(name).unwrap_or(Value::Undefined),
+                    }),
+                    Some("Set") => Ok(match name {
+                        "size" => match &this {
+                            Value::Set(data) => Value::Num(data.borrow().size as f64),
+                            _ => Value::Undefined,
+                        },
+                        _ => set_method(name).unwrap_or(Value::Undefined),
+                    }),
+                    _ => self.get_prop(&other, name),
+                }
             }
             None => Err(throw_error(
                 "SyntaxError",
@@ -4588,12 +5215,311 @@ fn settle_promise(
             Ok(_) => on_ok,
             Err(_) => on_err,
         };
-        interp.microtasks.push(Microtask {
+        interp.microtasks.push(Microtask::Then {
             callback,
             arg: result.clone(),
             target,
         });
     }
+}
+
+fn new_promise_state() -> Rc<RefCell<PromiseState>> {
+    Rc::new(RefCell::new(PromiseState {
+        settled: None,
+        waiters: Vec::new(),
+    }))
+}
+
+fn is_callable(value: &Value) -> bool {
+    matches!(value, Value::Func(_) | Value::Native(_) | Value::Class(_))
+}
+
+/// Attach a reaction to `state`: queued as a microtask at once
+/// when already settled, otherwise stored as a waiter. The
+/// reaction's return value resolves `target` (with adoption).
+fn subscribe_promise(
+    interp: &mut Interp,
+    state: &Rc<RefCell<PromiseState>>,
+    on_ok: Option<Value>,
+    on_err: Option<Value>,
+    target: Rc<RefCell<PromiseState>>,
+) {
+    let settled = state.borrow().settled.clone();
+    match settled {
+        Some(result) => {
+            let callback = match &result {
+                Ok(_) => on_ok,
+                Err(_) => on_err,
+            };
+            interp.microtasks.push(Microtask::Then {
+                callback,
+                arg: result,
+                target,
+            });
+        }
+        None => state.borrow_mut().waiters.push((on_ok, on_err, target)),
+    }
+}
+
+/// The spec's resolving functions for one promise: the first
+/// call wins, later resolve/reject calls are ignored even while
+/// adoption of a pending promise/thenable is still in flight.
+fn promise_resolving_pair(state: Rc<RefCell<PromiseState>>) -> (Value, Value, Rc<Cell<bool>>) {
+    let claimed = Rc::new(Cell::new(false));
+    let resolve_claimed = claimed.clone();
+    let resolve_state = state.clone();
+    let resolve = Value::native("resolve", move |interp, _this, args| {
+        if !resolve_claimed.replace(true) {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            resolve_promise(interp, &resolve_state, value);
+        }
+        Ok(Value::Undefined)
+    });
+    let reject_claimed = claimed.clone();
+    let reject = Value::native("reject", move |interp, _this, args| {
+        if !reject_claimed.replace(true) {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            settle_promise(interp, &state, Err(value));
+        }
+        Ok(Value::Undefined)
+    });
+    (resolve, reject, claimed)
+}
+
+/// Resolve `state` with `value`, adopting promises and
+/// assimilating thenables (objects/classes with a callable
+/// `then`, called from a fresh microtask job as in the spec).
+/// Resolving a promise with itself rejects with a TypeError;
+/// a throwing `then` getter rejects with the thrown value.
+fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value: Value) {
+    if state.borrow().settled.is_some() {
+        return;
+    }
+    match value {
+        Value::Promise(other) => {
+            if Rc::ptr_eq(state, &other) {
+                settle_promise(
+                    interp,
+                    state,
+                    Err(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("Chaining cycle detected for promise".into()),
+                        ),
+                    ])),
+                );
+            } else {
+                subscribe_promise(interp, &other, None, None, state.clone());
+            }
+        }
+        Value::Object(_) | Value::Class(_) => {
+            let then = match interp.get_prop(&value, "then") {
+                Ok(then) => then,
+                Err(Flow::Throw(thrown)) => {
+                    settle_promise(interp, state, Err(thrown));
+                    return;
+                }
+                Err(_) => Value::Undefined,
+            };
+            if is_callable(&then) {
+                let target = state.clone();
+                let job = Value::native("thenable job", move |interp, _this, _args| {
+                    let (resolve, reject, claimed) = promise_resolving_pair(target.clone());
+                    if let Err(Flow::Throw(thrown)) =
+                        interp.call_value(&then, value.clone(), &[resolve, reject])
+                    {
+                        if !claimed.replace(true) {
+                            settle_promise(interp, &target, Err(thrown));
+                        }
+                    }
+                    Ok(Value::Undefined)
+                });
+                interp.microtasks.push(Microtask::Job(job));
+            } else {
+                settle_promise(interp, state, Ok(value));
+            }
+        }
+        other => settle_promise(interp, state, Ok(other)),
+    }
+}
+
+/// `Promise.resolve(value)`: identity for a real promise,
+/// otherwise a fresh promise resolved (adopting) with `value`.
+fn promise_resolve_value(interp: &mut Interp, value: Value) -> Value {
+    if matches!(value, Value::Promise(_)) {
+        return value;
+    }
+    let state = new_promise_state();
+    resolve_promise(interp, &state, value);
+    Value::Promise(state)
+}
+
+fn aggregate_error(errors: Vec<Value>) -> Value {
+    Value::obj(vec![
+        ("name".into(), Value::Str("AggregateError".into())),
+        (
+            "message".into(),
+            Value::Str("All promises were rejected".into()),
+        ),
+        ("errors".into(), Value::arr(errors)),
+    ])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    All,
+    Race,
+    Any,
+    AllSettled,
+}
+
+struct CombinatorState {
+    remaining: usize,
+    done: bool,
+    slots: Vec<Option<Value>>,
+    errors: Vec<Option<Value>>,
+}
+
+/// `Promise.all`/`race`/`any`/`allSettled` over an iterable
+/// input (array, string, Map/Set, iterator or entry list;
+/// anything else is a rejected TypeError, never a synchronous
+/// throw). Each input
+/// is wrapped with `Promise.resolve` semantics, so pending
+/// promises, plain values and thenables all participate, and
+/// results keep input order regardless of settlement order.
+fn promise_combinator(interp: &mut Interp, kind: Combinator, input: &Value) -> Value {
+    let items: Vec<Value> = match iterable_items(input) {
+        Ok(items) => items,
+        Err(_) => {
+            return rejected_promise(Value::obj(vec![
+                ("name".into(), Value::Str("TypeError".into())),
+                (
+                    "message".into(),
+                    Value::Str(format!("{} is not iterable", input.to_js_string())),
+                ),
+            ]));
+        }
+    };
+    let target = new_promise_state();
+    if items.is_empty() {
+        match kind {
+            Combinator::All | Combinator::AllSettled => {
+                settle_promise(interp, &target, Ok(Value::arr(Vec::new())));
+            }
+            Combinator::Any => {
+                settle_promise(interp, &target, Err(aggregate_error(Vec::new())));
+            }
+            Combinator::Race => {} // pending forever, per spec
+        }
+        return Value::Promise(target);
+    }
+    let count = items.len();
+    let shared = Rc::new(RefCell::new(CombinatorState {
+        remaining: count,
+        done: false,
+        slots: vec![None; count],
+        errors: vec![None; count],
+    }));
+    for (index, item) in items.into_iter().enumerate() {
+        let wrapped = promise_resolve_value(interp, item);
+        let Value::Promise(state) = wrapped else {
+            unreachable!("promise_resolve_value always returns a promise")
+        };
+        let make_handler = |fulfilled: bool| {
+            let shared = shared.clone();
+            let target = target.clone();
+            Value::native("combinator reaction", move |interp, _this, args| {
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                let outcome = {
+                    let mut shared = shared.borrow_mut();
+                    if shared.done {
+                        None
+                    } else {
+                        match (kind, fulfilled) {
+                            (Combinator::Race, true) => {
+                                shared.done = true;
+                                Some(Ok(value))
+                            }
+                            (Combinator::Race, false) => {
+                                shared.done = true;
+                                Some(Err(value))
+                            }
+                            (Combinator::All, false) => {
+                                shared.done = true;
+                                Some(Err(value))
+                            }
+                            (Combinator::Any, true) => {
+                                shared.done = true;
+                                Some(Ok(value))
+                            }
+                            (Combinator::All, true) => {
+                                shared.slots[index] = Some(value);
+                                shared.remaining -= 1;
+                                (shared.remaining == 0).then(|| {
+                                    Ok(Value::arr(
+                                        shared
+                                            .slots
+                                            .iter_mut()
+                                            .map(|slot| slot.take().unwrap_or(Value::Undefined))
+                                            .collect(),
+                                    ))
+                                })
+                            }
+                            (Combinator::Any, false) => {
+                                shared.errors[index] = Some(value);
+                                shared.remaining -= 1;
+                                (shared.remaining == 0).then(|| {
+                                    Err(aggregate_error(
+                                        shared
+                                            .errors
+                                            .iter_mut()
+                                            .map(|slot| slot.take().unwrap_or(Value::Undefined))
+                                            .collect(),
+                                    ))
+                                })
+                            }
+                            (Combinator::AllSettled, _) => {
+                                shared.slots[index] = Some(if fulfilled {
+                                    Value::obj(vec![
+                                        ("status".into(), Value::Str("fulfilled".into())),
+                                        ("value".into(), value),
+                                    ])
+                                } else {
+                                    Value::obj(vec![
+                                        ("status".into(), Value::Str("rejected".into())),
+                                        ("reason".into(), value),
+                                    ])
+                                });
+                                shared.remaining -= 1;
+                                (shared.remaining == 0).then(|| {
+                                    Ok(Value::arr(
+                                        shared
+                                            .slots
+                                            .iter_mut()
+                                            .map(|slot| slot.take().unwrap_or(Value::Undefined))
+                                            .collect(),
+                                    ))
+                                })
+                            }
+                        }
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    settle_promise(interp, &target, outcome);
+                }
+                Ok(Value::Undefined)
+            })
+        };
+        subscribe_promise(
+            interp,
+            &state,
+            Some(make_handler(true)),
+            Some(make_handler(false)),
+            new_promise_state(),
+        );
+    }
+    Value::Promise(target)
 }
 
 fn resolved_promise(value: Value) -> Value {
@@ -4993,6 +5919,64 @@ impl<'d> Interp<'d> {
             }),
             Value::Location => Ok(self.location_prop(name)),
             Value::Promise(state) => Ok(promise_prop(state.clone(), name)),
+            Value::Map(data) => {
+                if let Some(value) = object_get_own(object, name) {
+                    return Ok(value);
+                }
+                if let Some(getter) = object_get_own(object, &format!("__crabby_get_{name}")) {
+                    return self.call_value(&getter, object.clone(), &[]);
+                }
+                if let Some(class) = instance_class(object) {
+                    if name == "constructor" {
+                        return Ok(Value::Class(class));
+                    }
+                    if let Some((kind, func)) = lookup_member(&class, name, false) {
+                        return match kind {
+                            MemberKind::Get => {
+                                self.call_value(&Value::Func(func), object.clone(), &[])
+                            }
+                            _ => Ok(Value::Func(func)),
+                        };
+                    }
+                }
+                Ok(match name {
+                    "size" => Value::Num(data.borrow().size as f64),
+                    "constructor" => self.globals.lookup("Map").unwrap_or(Value::Undefined),
+                    _ => map_method(name).unwrap_or(Value::Undefined),
+                })
+            }
+            Value::Set(data) => {
+                if let Some(value) = object_get_own(object, name) {
+                    return Ok(value);
+                }
+                if let Some(getter) = object_get_own(object, &format!("__crabby_get_{name}")) {
+                    return self.call_value(&getter, object.clone(), &[]);
+                }
+                if let Some(class) = instance_class(object) {
+                    if name == "constructor" {
+                        return Ok(Value::Class(class));
+                    }
+                    if let Some((kind, func)) = lookup_member(&class, name, false) {
+                        return match kind {
+                            MemberKind::Get => {
+                                self.call_value(&Value::Func(func), object.clone(), &[])
+                            }
+                            _ => Ok(Value::Func(func)),
+                        };
+                    }
+                }
+                Ok(match name {
+                    "size" => Value::Num(data.borrow().size as f64),
+                    "constructor" => self.globals.lookup("Set").unwrap_or(Value::Undefined),
+                    _ => set_method(name).unwrap_or(Value::Undefined),
+                })
+            }
+            Value::Iterator(_) => {
+                if let Some(value) = object_get_own(object, name) {
+                    return Ok(value);
+                }
+                Ok(iterator_method(name).unwrap_or(Value::Undefined))
+            }
         }
     }
 
@@ -5019,6 +6003,21 @@ impl<'d> Interp<'d> {
                         self.call_value(&Value::Func(func), object.clone(), &[value])?;
                         return Ok(());
                     }
+                }
+            }
+        }
+        if matches!(object, Value::Map(_) | Value::Set(_) | Value::Iterator(_))
+            && object_get_own(object, name).is_none()
+        {
+            if let Some(setter) = object_get_own(object, &format!("__crabby_set_{name}")) {
+                self.call_value(&setter, object.clone(), &[value])?;
+                return Ok(());
+            }
+            if let Some(class) = instance_class(object) {
+                if let Some((MemberKind::Set, func)) = lookup_member_for(&class, name, false, true)
+                {
+                    self.call_value(&Value::Func(func), object.clone(), &[value])?;
+                    return Ok(());
                 }
             }
         }
@@ -5064,6 +6063,15 @@ impl<'d> Interp<'d> {
                         items.resize(index + 1, Value::Undefined);
                     }
                     items[index] = value;
+                }
+                Ok(())
+            }
+            Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
+                // `size` is a getter-only accessor on the
+                // prototype: sloppy assignment is ignored and
+                // creates no own property.
+                if !(name == "size" && matches!(object, Value::Map(_) | Value::Set(_))) {
+                    object_set_own(object, name, value);
                 }
                 Ok(())
             }
@@ -5584,55 +6592,574 @@ fn regexp_prop(re: Rc<RegExpValue>, name: &str) -> Value {
 
 fn promise_prop(state: Rc<RefCell<PromiseState>>, name: &str) -> Value {
     match name {
-        "then" | "catch" | "finally" => {
-            let kind = name.to_string();
+        "then" | "catch" => {
+            let is_catch = name == "catch";
             Value::native(name, move |interp, _t, args| {
-                let target = Rc::new(RefCell::new(PromiseState {
-                    settled: None,
-                    waiters: Vec::new(),
-                }));
-                let on_ok = if kind == "catch" {
-                    None
+                let target = new_promise_state();
+                let callable = |value: Option<&Value>| value.cloned().filter(is_callable);
+                let (on_ok, on_err) = if is_catch {
+                    (None, callable(args.first()))
                 } else {
-                    args.first()
-                        .cloned()
-                        .filter(|v| matches!(v, Value::Func(_) | Value::Native(_)))
+                    (callable(args.first()), callable(args.get(1)))
                 };
-                let on_err = if kind == "then" {
-                    args.get(1)
-                        .cloned()
-                        .filter(|v| matches!(v, Value::Func(_) | Value::Native(_)))
-                } else if kind == "catch" {
-                    args.first()
-                        .cloned()
-                        .filter(|v| matches!(v, Value::Func(_) | Value::Native(_)))
-                } else {
-                    None
-                };
-                let settled = state.borrow().settled.clone();
-                match settled {
-                    Some(result) => {
-                        let callback = match &result {
-                            Ok(_) => on_ok,
-                            Err(_) => on_err,
-                        };
-                        interp.microtasks.push(Microtask {
-                            callback,
-                            arg: result,
-                            target: target.clone(),
-                        });
-                    }
-                    None => {
-                        state
-                            .borrow_mut()
-                            .waiters
-                            .push((on_ok, on_err, target.clone()));
-                    }
-                }
+                subscribe_promise(interp, &state, on_ok, on_err, target.clone());
                 Ok(Value::Promise(target))
             })
         }
+        "finally" => Value::native("finally", move |interp, _t, args| {
+            let target = new_promise_state();
+            let Some(callback) = args.first().cloned().filter(is_callable) else {
+                // Non-callable: plain pass-through, per spec.
+                subscribe_promise(interp, &state, None, None, target.clone());
+                return Ok(Value::Promise(target));
+            };
+            // The callback runs with no arguments on either
+            // settlement; the original settlement then propagates
+            // unless the callback throws or returns a rejected
+            // promise/thenable (a returned pending one delays it).
+            let make_handler = |fulfilled: bool| {
+                let callback = callback.clone();
+                let target = target.clone();
+                Value::native("finally reaction", move |interp, _this, args| {
+                    let original = if fulfilled {
+                        Ok(args.first().cloned().unwrap_or(Value::Undefined))
+                    } else {
+                        Err(args.first().cloned().unwrap_or(Value::Undefined))
+                    };
+                    match interp.call_value(&callback, Value::Undefined, &[]) {
+                        Ok(returned) => {
+                            let wait = new_promise_state();
+                            resolve_promise(interp, &wait, returned);
+                            let ok_target = target.clone();
+                            let on_ok =
+                                Value::native("finally propagate", move |interp, _this, _args| {
+                                    settle_promise(interp, &ok_target, original.clone());
+                                    Ok(Value::Undefined)
+                                });
+                            let err_target = target.clone();
+                            let on_err =
+                                Value::native("finally replace", move |interp, _this, args| {
+                                    let reason = args.first().cloned().unwrap_or(Value::Undefined);
+                                    settle_promise(interp, &err_target, Err(reason));
+                                    Ok(Value::Undefined)
+                                });
+                            subscribe_promise(
+                                interp,
+                                &wait,
+                                Some(on_ok),
+                                Some(on_err),
+                                new_promise_state(),
+                            );
+                        }
+                        Err(Flow::Throw(thrown)) => {
+                            settle_promise(interp, &target, Err(thrown));
+                        }
+                        Err(_) => {
+                            settle_promise(interp, &target, original);
+                        }
+                    }
+                    Ok(Value::Undefined)
+                })
+            };
+            subscribe_promise(
+                interp,
+                &state,
+                Some(make_handler(true)),
+                Some(make_handler(false)),
+                new_promise_state(),
+            );
+            Ok(Value::Promise(target))
+        }),
         _ => Value::Undefined,
+    }
+}
+
+// ---------------------------------------------------------- Map/Set methods
+//
+// Methods validate `this` (extracted methods throw an illegal-
+// invocation TypeError, and `Map.prototype.get.call(set, k)`
+// style borrowing is rejected, per spec). There is no
+// prototype object value in the subset, so `Map.prototype`
+// itself is not exposed; that is a labeled limit.
+
+fn require_map(this: &Value, method: &str) -> JsResult<Rc<RefCell<MapData>>> {
+    match this {
+        Value::Map(data) => Ok(data.clone()),
+        _ => Err(type_error(format!(
+            "Map.prototype.{method} called on incompatible receiver"
+        ))),
+    }
+}
+
+fn require_set(this: &Value, method: &str) -> JsResult<Rc<RefCell<SetData>>> {
+    match this {
+        Value::Set(data) => Ok(data.clone()),
+        _ => Err(type_error(format!(
+            "Set.prototype.{method} called on incompatible receiver"
+        ))),
+    }
+}
+
+fn object_proto_method(value: &Value, name: &str) -> Option<Value> {
+    // Shared Object.prototype surface for Map/Set/Iterator.
+    match name {
+        "toString" => {
+            let text = value.to_js_string();
+            Some(Value::native("toString", move |_i, _t, _a| {
+                Ok(Value::Str(text.clone()))
+            }))
+        }
+        "valueOf" => {
+            let value = value.clone();
+            Some(Value::native(
+                "valueOf",
+                move |_i, _t, _a| Ok(value.clone()),
+            ))
+        }
+        "hasOwnProperty" | "propertyIsEnumerable" => {
+            let value = value.clone();
+            let method = name.to_string();
+            Some(Value::native(name, move |_i, _t, args| {
+                let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                let _ = &method;
+                Ok(Value::Bool(object_get_own(&value, &key).is_some()))
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn map_method(name: &str) -> Option<Value> {
+    let method = name.to_string();
+    match name {
+        "get" | "has" | "set" | "delete" | "clear" | "forEach" | "keys" | "values" | "entries" => {
+            Some(Value::native(name, move |interp, this, args| {
+                let data = require_map(&this, &method)?;
+                let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+                match method.as_str() {
+                    "get" => Ok(map_get(&data, &arg0).unwrap_or(Value::Undefined)),
+                    "has" => Ok(Value::Bool(map_get(&data, &arg0).is_some())),
+                    "set" => {
+                        map_set(
+                            &data,
+                            arg0,
+                            args.get(1).cloned().unwrap_or(Value::Undefined),
+                        )?;
+                        Ok(this)
+                    }
+                    "delete" => {
+                        let mut data = data.borrow_mut();
+                        for slot in data.slots.iter_mut() {
+                            if matches!(slot, Some((key, _)) if key.same_value_zero(&arg0)) {
+                                *slot = None;
+                                data.size -= 1;
+                                return Ok(Value::Bool(true));
+                            }
+                        }
+                        Ok(Value::Bool(false))
+                    }
+                    "clear" => {
+                        let mut data = data.borrow_mut();
+                        for slot in data.slots.iter_mut() {
+                            *slot = None;
+                        }
+                        data.size = 0;
+                        Ok(Value::Undefined)
+                    }
+                    "forEach" => {
+                        if !is_callable(&arg0) {
+                            return Err(type_error(
+                                "Map.prototype.forEach: callback is not a function".into(),
+                            ));
+                        }
+                        let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+                        let mut index = 0;
+                        loop {
+                            let entry = {
+                                let borrowed = data.borrow();
+                                if index >= borrowed.slots.len() {
+                                    break;
+                                }
+                                borrowed.slots[index].clone()
+                            };
+                            index += 1;
+                            if let Some((key, value)) = entry {
+                                interp.call_value(
+                                    &arg0,
+                                    this_arg.clone(),
+                                    &[value, key, this.clone()],
+                                )?;
+                            }
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    "keys" => Ok(make_iterator(
+                        IterSource::Map(data, IterKind::Keys),
+                        "Map Iterator",
+                    )),
+                    "values" => Ok(make_iterator(
+                        IterSource::Map(data, IterKind::Values),
+                        "Map Iterator",
+                    )),
+                    _ => Ok(make_iterator(
+                        IterSource::Map(data, IterKind::Entries),
+                        "Map Iterator",
+                    )),
+                }
+            }))
+        }
+        "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" => {
+            // Receiver-checked like the rest: resolve against
+            // `this` at call time via a shim native.
+            let method = name.to_string();
+            Some(Value::native(name, move |_i, this, args| {
+                require_map(&this, &method)?;
+                let f = object_proto_method(&this, &method).unwrap();
+                match f {
+                    Value::Native(native) => {
+                        let call = native.call.clone();
+                        call(_i, this, args)
+                    }
+                    _ => Ok(Value::Undefined),
+                }
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// A Set or set-like (`{size, has, keys}`) argument to the
+/// ES2025 set operations.
+enum OtherSet {
+    Real(Rc<RefCell<SetData>>),
+    Like {
+        values: Vec<Value>,
+        has_fn: Value,
+        receiver: Value,
+    },
+}
+
+fn read_set_like(interp: &mut Interp, other: &Value, method: &str) -> JsResult<OtherSet> {
+    if let Value::Set(data) = other {
+        return Ok(OtherSet::Real(data.clone()));
+    }
+    if !other.is_object_like() {
+        return Err(type_error(format!(
+            "Set.prototype.{method}: argument is not a set-like object"
+        )));
+    }
+    let size = interp.get_prop(other, "size")?.to_number();
+    if size.is_nan() {
+        return Err(type_error(format!(
+            "Set.prototype.{method}: set-like size is not a number"
+        )));
+    }
+    if size < 0.0 {
+        return Err(throw_error(
+            "RangeError",
+            format!("Set.prototype.{method}: set-like size is negative"),
+        ));
+    }
+    let has_fn = interp.get_prop(other, "has")?;
+    if !is_callable(&has_fn) {
+        return Err(type_error(format!(
+            "Set.prototype.{method}: set-like has is not callable"
+        )));
+    }
+    let keys_fn = interp.get_prop(other, "keys")?;
+    if !is_callable(&keys_fn) {
+        return Err(type_error(format!(
+            "Set.prototype.{method}: set-like keys is not callable"
+        )));
+    }
+    let keys = interp.call_value(&keys_fn, other.clone(), &[])?;
+    let values = iterable_items(&keys).map_err(|_| {
+        type_error(format!(
+            "Set.prototype.{method}: set-like keys() is not iterable"
+        ))
+    })?;
+    Ok(OtherSet::Like {
+        values,
+        has_fn,
+        receiver: other.clone(),
+    })
+}
+
+impl OtherSet {
+    fn size(&self) -> usize {
+        match self {
+            OtherSet::Real(data) => data.borrow().size,
+            OtherSet::Like { values, .. } => values.len(),
+        }
+    }
+    fn values(&self) -> Vec<Value> {
+        match self {
+            OtherSet::Real(data) => set_values(data),
+            OtherSet::Like { values, .. } => values.clone(),
+        }
+    }
+    fn has(&self, interp: &mut Interp, value: &Value) -> JsResult<bool> {
+        match self {
+            OtherSet::Real(data) => Ok(set_has(data, value)),
+            OtherSet::Like {
+                has_fn, receiver, ..
+            } => Ok(interp
+                .call_value(has_fn, receiver.clone(), &[value.clone()])?
+                .truthy()),
+        }
+    }
+}
+
+fn set_method(name: &str) -> Option<Value> {
+    let method = name.to_string();
+    match name {
+        "add"
+        | "has"
+        | "delete"
+        | "clear"
+        | "forEach"
+        | "keys"
+        | "values"
+        | "entries"
+        | "union"
+        | "intersection"
+        | "difference"
+        | "symmetricDifference"
+        | "isSubsetOf"
+        | "isSupersetOf"
+        | "isDisjointFrom" => {
+            Some(Value::native(name, move |interp, this, args| {
+                let data = require_set(&this, &method)?;
+                let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+                match method.as_str() {
+                    "add" => {
+                        set_add(&data, arg0)?;
+                        Ok(this)
+                    }
+                    "has" => Ok(Value::Bool(set_has(&data, &arg0))),
+                    "delete" => {
+                        let mut data = data.borrow_mut();
+                        for slot in data.slots.iter_mut() {
+                            if matches!(slot, Some(value) if value.same_value_zero(&arg0)) {
+                                *slot = None;
+                                data.size -= 1;
+                                return Ok(Value::Bool(true));
+                            }
+                        }
+                        Ok(Value::Bool(false))
+                    }
+                    "clear" => {
+                        let mut data = data.borrow_mut();
+                        for slot in data.slots.iter_mut() {
+                            *slot = None;
+                        }
+                        data.size = 0;
+                        Ok(Value::Undefined)
+                    }
+                    "forEach" => {
+                        if !is_callable(&arg0) {
+                            return Err(type_error(
+                                "Set.prototype.forEach: callback is not a function".into(),
+                            ));
+                        }
+                        let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+                        let mut index = 0;
+                        loop {
+                            let entry = {
+                                let borrowed = data.borrow();
+                                if index >= borrowed.slots.len() {
+                                    break;
+                                }
+                                borrowed.slots[index].clone()
+                            };
+                            index += 1;
+                            if let Some(value) = entry {
+                                interp.call_value(
+                                    &arg0,
+                                    this_arg.clone(),
+                                    &[value.clone(), value, this.clone()],
+                                )?;
+                            }
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    "keys" | "values" => Ok(make_iterator(
+                        IterSource::Set(data, IterKind::Values),
+                        "Set Iterator",
+                    )),
+                    "entries" => Ok(make_iterator(
+                        IterSource::Set(data, IterKind::Entries),
+                        "Set Iterator",
+                    )),
+                    // ES2025 set operations.
+                    "union" => {
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        let result = new_set();
+                        let Value::Set(result_data) = &result else {
+                            unreachable!()
+                        };
+                        for value in set_values(&data) {
+                            set_add(result_data, value)?;
+                        }
+                        for value in other.values() {
+                            set_add(result_data, value)?;
+                        }
+                        Ok(result)
+                    }
+                    "intersection" => {
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        let result = new_set();
+                        let Value::Set(result_data) = &result else {
+                            unreachable!()
+                        };
+                        // Spec iterates the smaller side, which
+                        // decides result order.
+                        if data.borrow().size <= other.size() {
+                            for value in set_values(&data) {
+                                if other.has(interp, &value)? {
+                                    set_add(result_data, value)?;
+                                }
+                            }
+                        } else {
+                            for value in other.values() {
+                                if set_has(&data, &value) {
+                                    set_add(result_data, value)?;
+                                }
+                            }
+                        }
+                        Ok(result)
+                    }
+                    "difference" => {
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        let result = new_set();
+                        let Value::Set(result_data) = &result else {
+                            unreachable!()
+                        };
+                        for value in set_values(&data) {
+                            if !other.has(interp, &value)? {
+                                set_add(result_data, value)?;
+                            }
+                        }
+                        Ok(result)
+                    }
+                    "symmetricDifference" => {
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        let result = new_set();
+                        let Value::Set(result_data) = &result else {
+                            unreachable!()
+                        };
+                        for value in set_values(&data) {
+                            set_add(result_data, value)?;
+                        }
+                        for value in other.values() {
+                            let canonical = canonical_key(value);
+                            let mut borrowed = result_data.borrow_mut();
+                            let mut removed = false;
+                            for slot in borrowed.slots.iter_mut() {
+                                if matches!(slot, Some(v) if v.same_value_zero(&canonical)) {
+                                    *slot = None;
+                                    borrowed.size -= 1;
+                                    removed = true;
+                                    break;
+                                }
+                            }
+                            drop(borrowed);
+                            if !removed {
+                                set_add(result_data, canonical)?;
+                            }
+                        }
+                        Ok(result)
+                    }
+                    "isSubsetOf" => {
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        if data.borrow().size > other.size() {
+                            return Ok(Value::Bool(false));
+                        }
+                        for value in set_values(&data) {
+                            if !other.has(interp, &value)? {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        Ok(Value::Bool(true))
+                    }
+                    "isSupersetOf" => {
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        if data.borrow().size < other.size() {
+                            return Ok(Value::Bool(false));
+                        }
+                        for value in other.values() {
+                            if !set_has(&data, &value) {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        Ok(Value::Bool(true))
+                    }
+                    _ => {
+                        // isDisjointFrom: iterate the smaller side.
+                        let other = read_set_like(interp, &arg0, &method)?;
+                        if data.borrow().size <= other.size() {
+                            for value in set_values(&data) {
+                                if other.has(interp, &value)? {
+                                    return Ok(Value::Bool(false));
+                                }
+                            }
+                        } else {
+                            for value in other.values() {
+                                if set_has(&data, &value) {
+                                    return Ok(Value::Bool(false));
+                                }
+                            }
+                        }
+                        Ok(Value::Bool(true))
+                    }
+                }
+            }))
+        }
+        "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" => {
+            let method = name.to_string();
+            Some(Value::native(name, move |interp, this, args| {
+                require_set(&this, &method)?;
+                let f = object_proto_method(&this, &method).unwrap();
+                match f {
+                    Value::Native(native) => {
+                        let call = native.call.clone();
+                        call(interp, this, args)
+                    }
+                    _ => Ok(Value::Undefined),
+                }
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn iterator_method(name: &str) -> Option<Value> {
+    match name {
+        "next" => Some(Value::native("next", |_i, this, _args| match &this {
+            Value::Iterator(data) => Ok(iterator_next(data)),
+            _ => Err(type_error(
+                "Iterator next called on incompatible receiver".into(),
+            )),
+        })),
+        "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" => {
+            let method = name.to_string();
+            Some(Value::native(name, move |interp, this, args| {
+                if !matches!(this, Value::Iterator(_)) {
+                    return Err(type_error(format!(
+                        "Iterator {method} called on incompatible receiver"
+                    )));
+                }
+                let f = object_proto_method(&this, &method).unwrap();
+                match f {
+                    Value::Native(native) => {
+                        let call = native.call.clone();
+                        call(interp, this, args)
+                    }
+                    _ => Ok(Value::Undefined),
+                }
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -5696,13 +7223,45 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 ))
             }
             "indexOf" | "includes" => {
-                let found = items.borrow().iter().position(|v| v.strict_eq(&arg0));
+                let borrowed = items.borrow();
+                let len = borrowed.len() as i64;
+                let from = args.get(1).map(|v| v.to_number()).unwrap_or(0.0);
+                let start = if from.is_nan() {
+                    0
+                } else if from < 0.0 {
+                    (len + from as i64).max(0) as usize
+                } else {
+                    (from as i64).min(len) as usize
+                };
+                // includes is SameValueZero (finds NaN);
+                // indexOf is strict equality (does not).
+                let found = borrowed[start..].iter().position(|v| {
+                    if method == "includes" {
+                        v.same_value_zero(&arg0)
+                    } else {
+                        v.strict_eq(&arg0)
+                    }
+                });
                 if method == "includes" {
                     Ok(Value::Bool(found.is_some()))
                 } else {
-                    Ok(Value::Num(found.map(|i| i as f64).unwrap_or(-1.0)))
+                    Ok(Value::Num(
+                        found.map(|i| (start + i) as f64).unwrap_or(-1.0),
+                    ))
                 }
             }
+            "keys" => Ok(make_iterator(
+                IterSource::Array(items.clone(), IterKind::Keys),
+                "Array Iterator",
+            )),
+            "values" => Ok(make_iterator(
+                IterSource::Array(items.clone(), IterKind::Values),
+                "Array Iterator",
+            )),
+            "entries" => Ok(make_iterator(
+                IterSource::Array(items.clone(), IterKind::Entries),
+                "Array Iterator",
+            )),
             "slice" => {
                 let items = items.borrow();
                 let len = items.len() as i64;
@@ -6248,6 +7807,20 @@ fn json_stringify(value: &Value, depth: usize) -> Option<String> {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
+        // Map/Set/Iterator stringify as their own properties
+        // (usually {}); entries are not properties.
+        Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
+            let parts: Vec<String> = collection_props(value)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .filter_map(|(k, v)| {
+                    json_stringify(v, depth + 1)
+                        .map(|encoded| format!("{}:{encoded}", json_escape(k)))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
         _ => return None,
     })
 }
@@ -6397,9 +7970,10 @@ fn ctor_object(name: &str, props: Vec<(String, Value)>) -> Value {
 // init)` with a real `Response`. Entry lists share one storage
 // shape: a hidden `__crabby_entries` array of [name, value]
 // pairs plus a `__crabby_type` marker (kept out of Object.keys
-// and spread by the existing __crabby_ filtering). Honest
-// limits: `entries()`/`keys()`/`values()` return arrays, not
-// iterator objects (for-of works; `.next()` does not); no
+// and spread by the existing __crabby_ filtering).
+// `entries()`/`keys()`/`values()` return real iterator
+// objects over a snapshot of the pair list, and the lists
+// themselves are iterable (entries). Honest limits: no
 // `Blob`/`File`/`Request`/`AbortSignal` yet -- a Blob body
 // stringifies like any other value; fetch is synchronous
 // under the hood, so the promise is already settled.
@@ -6571,25 +8145,40 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         entry_list_store(this, &entries);
         Ok(Value::Undefined)
     }));
-    pairs.push(method("entries", |_kind, _i, this, _args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
-        Ok(Value::arr(
-            entries
-                .into_iter()
-                .map(|(k, v)| Value::arr(vec![Value::Str(k), Value::Str(v)]))
-                .collect(),
+    pairs.push(method("entries", |kind, _i, this, _args| {
+        Ok(make_iterator(
+            IterSource::Pairs(
+                entry_list_entries(this).unwrap_or_default(),
+                IterKind::Entries,
+            ),
+            match kind {
+                EntryListKind::Headers => "Headers Iterator",
+                EntryListKind::FormData => "FormData Iterator",
+                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
+            },
         ))
     }));
-    pairs.push(method("keys", |_kind, _i, this, _args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
-        Ok(Value::arr(
-            entries.into_iter().map(|(k, _)| Value::Str(k)).collect(),
+    pairs.push(method("keys", |kind, _i, this, _args| {
+        Ok(make_iterator(
+            IterSource::Pairs(entry_list_entries(this).unwrap_or_default(), IterKind::Keys),
+            match kind {
+                EntryListKind::Headers => "Headers Iterator",
+                EntryListKind::FormData => "FormData Iterator",
+                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
+            },
         ))
     }));
-    pairs.push(method("values", |_kind, _i, this, _args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
-        Ok(Value::arr(
-            entries.into_iter().map(|(_, v)| Value::Str(v)).collect(),
+    pairs.push(method("values", |kind, _i, this, _args| {
+        Ok(make_iterator(
+            IterSource::Pairs(
+                entry_list_entries(this).unwrap_or_default(),
+                IterKind::Values,
+            ),
+            match kind {
+                EntryListKind::Headers => "Headers Iterator",
+                EntryListKind::FormData => "FormData Iterator",
+                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
+            },
         ))
     }));
     pairs.push(method("forEach", |_kind, interp, this, args| {
@@ -6666,10 +8255,12 @@ fn parse_urlencoded(text: &str) -> Vec<(String, String)> {
 fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
     match value {
         Value::Undefined | Value::Null => Ok(Vec::new()),
-        Value::Array(items) => {
+        // Sequences: arrays, Maps, Sets of pairs, iterators and
+        // the entry lists themselves.
+        Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
             let mut out = Vec::new();
-            for item in items.borrow().iter() {
-                match item {
+            for item in iterable_items(value).map_err(|_| "not iterable".to_string())? {
+                match &item {
                     Value::Array(pair) => {
                         let pair = pair.borrow();
                         if pair.len() < 2 {
@@ -6906,6 +8497,60 @@ fn response_object(
     ])
 }
 
+/// `Object.groupBy` / `Map.groupBy`: callback(value, index)
+/// picks the group; Object keys stringify, Map keys are kept
+/// as-is (SameValueZero). Groups are arrays in input order.
+fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value> {
+    let name = if as_map {
+        "Map.groupBy"
+    } else {
+        "Object.groupBy"
+    };
+    let source = args.first().cloned().unwrap_or(Value::Undefined);
+    if matches!(source, Value::Null | Value::Undefined) {
+        return Err(type_error(format!("{name}: items is null or undefined")));
+    }
+    let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if !is_callable(&callback) {
+        return Err(type_error(format!("{name}: callback is not a function")));
+    }
+    let items = iterable_items(&source)?;
+    if as_map {
+        let result = new_map();
+        let Value::Map(data) = &result else {
+            unreachable!()
+        };
+        for (index, item) in items.into_iter().enumerate() {
+            let key = interp.call_value(
+                &callback,
+                Value::Undefined,
+                &[item.clone(), Value::Num(index as f64)],
+            )?;
+            match map_get(data, &key) {
+                Some(Value::Array(group)) => group.borrow_mut().push(item),
+                _ => map_set(data, key, Value::arr(vec![item]))?,
+            }
+        }
+        Ok(result)
+    } else {
+        let mut pairs: Vec<(String, Value)> = Vec::new();
+        for (index, item) in items.into_iter().enumerate() {
+            let key = interp
+                .call_value(
+                    &callback,
+                    Value::Undefined,
+                    &[item.clone(), Value::Num(index as f64)],
+                )?
+                .to_js_string();
+            match pairs.iter().find(|(k, _)| *k == key) {
+                Some((_, Value::Array(group))) => group.borrow_mut().push(item),
+                _ => pairs.push((key, Value::arr(vec![item]))),
+            }
+        }
+        Ok(Value::obj(pairs))
+    }
+}
+
 impl<'d> Interp<'d> {
     fn install_globals(&mut self) {
         let g = &self.globals;
@@ -6960,9 +8605,13 @@ impl<'d> Interp<'d> {
             Value::native("__crabby_require_iterable", |interp, _t, args| {
                 match args.first() {
                     Some(Value::Array(_)) => Ok(args[0].clone()),
-                    Some(Value::Str(text)) => Ok(Value::arr(
-                        text.chars().map(|c| Value::Str(c.to_string())).collect(),
-                    )),
+                    Some(
+                        value
+                        @ (Value::Str(_) | Value::Map(_) | Value::Set(_) | Value::Iterator(_)),
+                    ) => Ok(Value::arr(iterable_items(value)?)),
+                    Some(value @ Value::Object(_)) if entry_list_type(value).is_some() => {
+                        Ok(Value::arr(iterable_items(value)?))
+                    }
                     Some(value @ Value::Object(_)) => {
                         // Array-like objects destructure by index.
                         let length = interp.get_prop(value, "length")?.to_number();
@@ -7239,15 +8888,57 @@ impl<'d> Interp<'d> {
                     ),
                     (
                         "from".into(),
-                        Value::native("from", |_i, _t, args| {
-                            Ok(match args.first() {
-                                Some(Value::Array(items)) => Value::arr(items.borrow().clone()),
-                                Some(Value::Str(s)) => Value::arr(
-                                    s.chars().map(|c| Value::Str(c.to_string())).collect(),
-                                ),
-                                _ => Value::arr(Vec::new()),
-                            })
+                        Value::native("from", |interp, _t, args| {
+                            let source = args.first().cloned().unwrap_or(Value::Undefined);
+                            let map_fn = args.get(1).cloned();
+                            if let Some(map_fn) = &map_fn {
+                                if !matches!(map_fn, Value::Undefined) && !is_callable(map_fn) {
+                                    return Err(type_error(
+                                        "Array.from: mapFn is not a function".into(),
+                                    ));
+                                }
+                            }
+                            let items = match iterable_items(&source) {
+                                Ok(items) => items,
+                                Err(_) => {
+                                    // Array-like fallback: length
+                                    // plus indexed properties.
+                                    if matches!(source, Value::Null | Value::Undefined) {
+                                        return Err(type_error(
+                                            "Array.from: argument is null or undefined".into(),
+                                        ));
+                                    }
+                                    let length = interp.get_prop(&source, "length")?.to_number();
+                                    let length = if length.is_nan() || length < 0.0 {
+                                        0
+                                    } else {
+                                        (length as usize).min(MAX_ARRAY)
+                                    };
+                                    let mut items = Vec::with_capacity(length);
+                                    for i in 0..length {
+                                        items.push(interp.get_prop(&source, &i.to_string())?);
+                                    }
+                                    items
+                                }
+                            };
+                            let this_arg = args.get(2).cloned().unwrap_or(Value::Undefined);
+                            let mut out = Vec::with_capacity(items.len());
+                            for (index, item) in items.into_iter().enumerate() {
+                                out.push(match &map_fn {
+                                    Some(map_fn) if is_callable(map_fn) => interp.call_value(
+                                        map_fn,
+                                        this_arg.clone(),
+                                        &[item, Value::Num(index as f64)],
+                                    )?,
+                                    _ => item,
+                                });
+                            }
+                            Ok(Value::arr(out))
                         }),
+                    ),
+                    (
+                        "of".into(),
+                        Value::native("of", |_i, _t, args| Ok(Value::arr(args.to_vec()))),
                     ),
                 ],
             ),
@@ -7291,28 +8982,118 @@ impl<'d> Interp<'d> {
                         "assign".into(),
                         Value::native("assign", |_i, _t, args| {
                             let target = args.first().cloned().unwrap_or(Value::Undefined);
-                            if let Value::Object(pairs) = &target {
-                                for source in &args[1.min(args.len())..] {
-                                    if let Value::Object(source_pairs) = source {
-                                        for (k, v) in source_pairs.borrow().iter() {
-                                            let mut pairs = pairs.borrow_mut();
-                                            if let Some(slot) =
-                                                pairs.iter_mut().find(|(name, _)| name == k)
-                                            {
-                                                slot.1 = v.clone();
-                                            } else {
-                                                pairs.push((k.clone(), v.clone()));
-                                            }
-                                        }
-                                    }
+                            if matches!(target, Value::Null | Value::Undefined) {
+                                return Err(type_error(
+                                    "Object.assign: target is null or undefined".into(),
+                                ));
+                            }
+                            for source in &args[1.min(args.len())..] {
+                                if matches!(source, Value::Null | Value::Undefined) {
+                                    continue;
+                                }
+                                // Own properties only: a Map/Set
+                                // source contributes its props,
+                                // not its entries.
+                                let props: Vec<(String, Value)> = match source {
+                                    Value::Object(pairs) => pairs
+                                        .borrow()
+                                        .iter()
+                                        .filter(|(k, _)| !k.starts_with("__crabby"))
+                                        .cloned()
+                                        .collect(),
+                                    Value::Array(items) => items
+                                        .borrow()
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, v)| (i.to_string(), v.clone()))
+                                        .collect(),
+                                    Value::Str(text) => text
+                                        .chars()
+                                        .enumerate()
+                                        .map(|(i, c)| (i.to_string(), Value::Str(c.to_string())))
+                                        .collect(),
+                                    other => collection_props(other)
+                                        .map(|props| {
+                                            props
+                                                .into_iter()
+                                                .filter(|(k, _)| !k.starts_with("__crabby"))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default(),
+                                };
+                                for (k, v) in props {
+                                    object_set_own(&target, &k, v);
                                 }
                             }
                             Ok(target)
                         }),
                     ),
+                    (
+                        "fromEntries".into(),
+                        Value::native("fromEntries", |interp, _t, args| {
+                            let source = args.first().cloned().unwrap_or(Value::Undefined);
+                            let mut pairs: Vec<(String, Value)> = Vec::new();
+                            for item in iterable_items(&source)? {
+                                if !item.is_object_like() {
+                                    return Err(type_error(format!(
+                                        "Object.fromEntries entry {} is not an object",
+                                        item.to_js_string()
+                                    )));
+                                }
+                                let key = interp.get_prop(&item, "0")?.to_js_string();
+                                let value = interp.get_prop(&item, "1")?;
+                                if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == key) {
+                                    slot.1 = value;
+                                } else {
+                                    pairs.push((key, value));
+                                }
+                            }
+                            Ok(Value::obj(pairs))
+                        }),
+                    ),
+                    (
+                        "hasOwn".into(),
+                        Value::native("hasOwn", |_i, _t, args| {
+                            let target = args.first().cloned().unwrap_or(Value::Undefined);
+                            if matches!(target, Value::Null | Value::Undefined) {
+                                return Err(type_error(
+                                    "Object.hasOwn: target is null or undefined".into(),
+                                ));
+                            }
+                            let key = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                            Ok(Value::Bool(match &target {
+                                Value::Array(items) => {
+                                    key == "length"
+                                        || key
+                                            .parse::<usize>()
+                                            .map(|i| i < items.borrow().len())
+                                            .unwrap_or(false)
+                                }
+                                _ => object_get_own(&target, &key).is_some(),
+                            }))
+                        }),
+                    ),
+                    (
+                        "groupBy".into(),
+                        Value::native("groupBy", |interp, _t, args| {
+                            let groups = group_by(interp, args, false)?;
+                            Ok(groups)
+                        }),
+                    ),
                 ],
             ),
         );
+        set(
+            "Map",
+            ctor_object(
+                "Map",
+                vec![(
+                    "groupBy".into(),
+                    Value::native("groupBy", |interp, _t, args| group_by(interp, args, true)),
+                )],
+            ),
+        );
+        set("Set", ctor_object("Set", Vec::new()));
         set(
             "Promise",
             ctor_object(
@@ -7320,8 +9101,9 @@ impl<'d> Interp<'d> {
                 vec![
                     (
                         "resolve".into(),
-                        Value::native("resolve", |_i, _t, args| {
-                            Ok(resolved_promise(
+                        Value::native("resolve", |interp, _t, args| {
+                            Ok(promise_resolve_value(
+                                interp,
                                 args.first().cloned().unwrap_or(Value::Undefined),
                             ))
                         }),
@@ -7336,34 +9118,54 @@ impl<'d> Interp<'d> {
                     ),
                     (
                         "all".into(),
-                        Value::native("all", |_i, _t, args| {
-                            // Subset: resolves when every input is
-                            // already settled (fetch is synchronous
-                            // here, so this covers the common case);
-                            // pending inputs leave it pending.
-                            let items = match args.first() {
-                                Some(Value::Array(items)) => items.borrow().clone(),
-                                _ => Vec::new(),
-                            };
-                            let mut values = Vec::new();
-                            for item in items {
-                                match item {
-                                    Value::Promise(state) => match &state.borrow().settled {
-                                        Some(Ok(value)) => values.push(value.clone()),
-                                        Some(Err(err)) => return Ok(rejected_promise(err.clone())),
-                                        None => {
-                                            return Ok(Value::Promise(Rc::new(RefCell::new(
-                                                PromiseState {
-                                                    settled: None,
-                                                    waiters: Vec::new(),
-                                                },
-                                            ))))
-                                        }
-                                    },
-                                    other => values.push(other),
-                                }
-                            }
-                            Ok(resolved_promise(Value::arr(values)))
+                        Value::native("all", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::All,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "race".into(),
+                        Value::native("race", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::Race,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "any".into(),
+                        Value::native("any", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::Any,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "allSettled".into(),
+                        Value::native("allSettled", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::AllSettled,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "withResolvers".into(),
+                        Value::native("withResolvers", |_i, _t, _args| {
+                            let state = new_promise_state();
+                            let (resolve, reject, _claimed) = promise_resolving_pair(state.clone());
+                            Ok(Value::obj(vec![
+                                ("promise".into(), Value::Promise(state)),
+                                ("resolve".into(), resolve),
+                                ("reject".into(), reject),
+                            ]))
                         }),
                     ),
                 ],
@@ -7375,6 +9177,7 @@ impl<'d> Interp<'d> {
             "RangeError",
             "ReferenceError",
             "SyntaxError",
+            "AggregateError",
         ] {
             set(name, ctor_object(name, Vec::new()));
         }
@@ -7444,6 +9247,18 @@ impl<'d> Interp<'d> {
                     .alerts
                     .push(args.first().map(|v| v.to_js_string()).unwrap_or_default());
                 Ok(Value::Undefined)
+            }),
+        );
+        set(
+            "queueMicrotask",
+            Value::native("queueMicrotask", |interp, _t, args| match args.first() {
+                Some(callback) if is_callable(callback) => {
+                    interp.microtasks.push(Microtask::Job(callback.clone()));
+                    Ok(Value::Undefined)
+                }
+                _ => Err(type_error(
+                    "queueMicrotask: callback is not a function".into(),
+                )),
             }),
         );
         for timer_name in ["setTimeout", "setInterval", "requestAnimationFrame"] {
@@ -7655,7 +9470,16 @@ fn object_keys(value: Option<&Value>) -> Vec<String> {
             .filter(|k| !k.starts_with("__crabby"))
             .collect(),
         Some(Value::Array(items)) => (0..items.borrow().len()).map(|i| i.to_string()).collect(),
-        _ => Vec::new(),
+        Some(other) => collection_props(other)
+            .map(|props| {
+                props
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .filter(|k| !k.starts_with("__crabby"))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
     }
 }
 
@@ -7668,7 +9492,16 @@ fn object_values(value: Option<&Value>) -> Vec<Value> {
             .map(|(_, v)| v.clone())
             .collect(),
         Some(Value::Array(items)) => items.borrow().clone(),
-        _ => Vec::new(),
+        Some(other) => collection_props(other)
+            .map(|props| {
+                props
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with("__crabby"))
+                    .map(|(_, v)| v)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
     }
 }
 
@@ -8301,6 +10134,190 @@ mod tests {
     }
 
     #[test]
+    fn promise_combinators_over_pending_inputs() {
+        let (doc, report) = run(&page(
+            r#"
+            function later(value) {
+              return new Promise(resolve => setTimeout(() => resolve(value), 1));
+            }
+            async function main() {
+              const out = [];
+              const all = await Promise.all(
+                [later("a"), Promise.resolve("b"), 3, later("d")]);
+              out.push("all=" + all.join(","));
+              out.push("race=" + await Promise.race([later("slow"), Promise.resolve("fast")]));
+              out.push("racePending=" + await Promise.race([later("first"), later("second")]));
+              out.push("any=" + await Promise.any([Promise.reject("no"), later("yes")]));
+              try {
+                await Promise.any([Promise.reject("x"), later(Promise.reject("y"))]);
+              } catch (e) {
+                out.push("anyErr=" + e.name + ":" + e.errors.join(",") + ":" +
+                  (e instanceof AggregateError));
+              }
+              const settled = await Promise.allSettled(
+                [later("ok"), Promise.reject("bad"), 7]);
+              out.push("settled=" + settled.map(
+                s => s.status + "=" + (s.value !== undefined ? s.value : s.reason)
+              ).join(","));
+              out.push("emptyAll=" + (await Promise.all([])).length);
+              out.push("emptySettled=" + (await Promise.allSettled([])).length);
+              try { await Promise.any([]); } catch (e) {
+                out.push("emptyAny=" + e.name + ":" + e.errors.length);
+              }
+              let raceEmptySettled = false;
+              Promise.race([]).then(() => { raceEmptySettled = true; });
+              out.push("stringAll=" + (await Promise.all("ab")).join(","));
+              await later(null);
+              out.push("raceEmptyPending=" + !raceEmptySettled);
+              document.getElementById("h").textContent = out.join(" ");
+            }
+            main();
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "all=a,b,3,d race=fast racePending=first any=yes \
+                 anyErr=AggregateError:x,y:true \
+                 settled=fulfilled=ok,rejected=bad,fulfilled=7 \
+                 emptyAll=0 emptySettled=0 emptyAny=AggregateError:0 \
+                 stringAll=a,b raceEmptyPending=true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn promise_finally_adoption_and_thenables() {
+        let (doc, report) = run(&page(
+            r#"
+            function later(value) {
+              return new Promise(resolve => setTimeout(() => resolve(value), 1));
+            }
+            async function main() {
+              const out = [];
+              // then returning a pending promise adopts it.
+              out.push(await Promise.resolve(1).then(() => later("adopted")));
+              // Executor resolving with a promise adopts it, and a
+              // later reject call is ignored.
+              out.push(await new Promise((resolve, reject) => {
+                resolve(later("executor"));
+                reject("ignored");
+              }));
+              // Thenable assimilation, incl. a throwing then getter.
+              out.push(await Promise.resolve({ then(resolve) { resolve("thenable"); } }));
+              out.push(await { then(resolve) { resolve("awaited thenable"); } });
+              const evil = { get then() { throw new Error("getter boom"); } };
+              try { await Promise.resolve(evil); } catch (e) {
+                out.push("getter=" + e.message);
+              }
+              // finally: no argument, original settlement kept on
+              // both paths, returned promise delays but its value
+              // is ignored; throwing/rejecting finally replaces it.
+              let finallyArgs = -1;
+              out.push(await later("kept").finally(function () {
+                finallyArgs = arguments.length;
+                return later("ignored");
+              }));
+              out.push("finallyArgs=" + finallyArgs);
+              try {
+                await Promise.reject("original").finally(() => later("ignored"));
+              } catch (e) { out.push("finallyReason=" + e); }
+              try {
+                await Promise.resolve("x").finally(() => { throw new Error("fin throw"); });
+              } catch (e) { out.push("finallyThrow=" + e.message); }
+              try {
+                await Promise.resolve("x").finally(() => Promise.reject("fin reject"));
+              } catch (e) { out.push("finallyReject=" + e); }
+              out.push(await Promise.resolve("passthrough").finally(null));
+              // Self-resolution is a TypeError rejection.
+              const { promise, resolve } = Promise.withResolvers();
+              resolve(promise);
+              try { await promise; } catch (e) { out.push("cycle=" + e.name); }
+              const second = Promise.withResolvers();
+              setTimeout(() => second.resolve("withResolvers"), 1);
+              out.push(await second.promise);
+              // Promise.resolve identity; async return is a fresh
+              // adopting promise.
+              const inner = Promise.resolve("inner");
+              out.push("identity=" + (Promise.resolve(inner) === inner));
+              async function returnsInner() { return inner; }
+              out.push("asyncFresh=" + (returnsInner() !== inner));
+              document.getElementById("h").textContent = out.join(" ");
+            }
+            main();
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "adopted executor thenable awaited thenable getter=getter boom \
+                 kept finallyArgs=0 finallyReason=original \
+                 finallyThrow=fin throw finallyReject=fin reject passthrough \
+                 cycle=TypeError withResolvers identity=true asyncFresh=true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn promise_queue_microtask_and_rejected_inputs() {
+        let (doc, report) = run(&page(
+            r#"
+            const order = [];
+            queueMicrotask(() => order.push("microtask"));
+            Promise.resolve().then(() => order.push("then"));
+            setTimeout(() => {
+              order.push("timer");
+              document.getElementById("h").textContent = order.join(",");
+            }, 1);
+            order.push("sync");
+            let queueError = "";
+            try { queueMicrotask("nope"); } catch (e) { queueError = e.name; }
+            let executorError = "";
+            try { new Promise(42); } catch (e) { executorError = e.name; }
+            // Non-iterable combinator input rejects, never throws.
+            Promise.all(42).catch(e => order.push("allNonIterable=" + e.name));
+            Promise.race(null).catch(e => order.push("raceNonIterable=" + e.name));
+            order.push(queueError + "/" + executorError);
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "sync,TypeError/TypeError,microtask,then,\
+                 allNonIterable=TypeError,raceNonIterable=TypeError,timer"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn promise_fixture_page_settles_via_script() {
+        let html = include_str!("../tests/fixtures/promise.html");
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.ran, 1);
+        let text = doc.plain_text();
+        for expected in [
+            "Promise combinators are real",
+            "Promise.all -- tide, pool, 42, thenable",
+            "Promise.race -- fast wins",
+            "Promise.any -- rescued",
+            "Promise.any all rejected -- AggregateError: a,b",
+            "Promise.allSettled -- fulfilled=ok, rejected=bad",
+            "finally -- kept, original reason, callback got 0 args",
+            "adoption -- adopted + withResolvers",
+            "queueMicrotask order -- sync, microtask, then, after timer",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+    }
+
+    #[test]
     fn modules_import_export_and_dynamic_import() {
         // data: module with named + default exports, imported by
         // an inline module; dynamic import() from a classic
@@ -8714,5 +10731,235 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(text.contains("200|7|application/json|TypeError"), "{text}");
+    }
+    #[test]
+    fn map_set_core_semantics() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const key = {id: 1};
+            const m = new Map([["a", 1], ["b", 2], ["a", 3]]);
+            out.push(m.size, m.get("a"), [...m.keys()].join(","));
+            m.set(key, "obj").set(NaN, "nan").set(-0, "zero");
+            out.push(m.get(key), m.get(NaN), m.get(0), 1 / [...m.keys()][4]);
+            out.push(m.has("b"), m.delete("b"), m.delete("b"), m.size);
+            m.set("b", 9);
+            out.push([...m.keys()].join("|"));
+            const s = new Set([1, 2, 2, NaN, NaN, -0, 0, "1"]);
+            out.push(s.size, s.has(NaN), [...s].join(","));
+            out.push(s.add(2) === s, m.set("a", 3) === m);
+            out.push(m instanceof Map, s instanceof Set, m instanceof Object,
+                     typeof m, m.constructor === Map, s.constructor === Set);
+            out.push(String(m), String(s), JSON.stringify(m), Object.keys(m).length);
+            m.note = "hi";
+            out.push(Object.keys(m).join(","), JSON.stringify(m), "note" in m,
+                     "size" in m, m.hasOwnProperty("size"), delete m.size, m.size);
+            m.size = 99;
+            out.push(m.size);
+            const seen = [];
+            m.forEach(function (v, k, self) { seen.push(k + "=" + v + ":" + (self === m) + ":" + this.tag); }, {tag: "T"});
+            out.push(seen[0]);
+            const sSeen = [];
+            new Set(["x"]).forEach((v, k, self) => sSeen.push(v + k + (self instanceof Set)));
+            out.push(sSeen[0]);
+            m.clear(); s.clear();
+            out.push(m.size, s.size, String(m.get("a")));
+            document.getElementById("h").textContent = out.join(";");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "2;3;a,b;obj;nan;zero;Infinity;true;true;false;4;\
+                 a|[object Object]|NaN|0|b;5;true;1,2,NaN,0,1;true;true;\
+                 true;true;true;object;true;true;[object Map];[object Set];{};0;\
+                 note;{\"note\":\"hi\"};true;true;false;true;5;5;a=3:true:T;\
+                 xxtrue;0;0;undefined"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn map_set_live_iteration_and_mutation() {
+        // Expectations cross-checked against Node: tombstone
+        // iteration (delete-visited does not skip, added entries
+        // are visited, deleted-unvisited are skipped, clear then
+        // add is seen by an open iterator, done latches).
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const m = new Map([["a", 1], ["b", 2], ["c", 3]]);
+            const seen = [];
+            m.forEach((v, k) => {
+              seen.push(k);
+              if (k === "a") { m.delete("b"); m.set("d", 4); m.delete("a"); }
+            });
+            out.push(seen.join(","));
+            const it = new Map([["a", 1], ["b", 2]]).entries();
+            out.push(it.next().value.join("="));
+            const m2 = new Map([["a", 1], ["b", 2]]);
+            const it2 = m2.entries();
+            it2.next(); m2.clear(); m2.set("c", 3);
+            out.push(it2.next().value.join("="), it2.next().done, it2.next().done);
+            const arr = [1];
+            const ia = arr.values();
+            ia.next();
+            out.push(ia.next().done);
+            arr.push(2);
+            out.push(ia.next().done);
+            const live = [];
+            const s = new Set([1, 2]);
+            for (const v of s) { live.push(v); if (v === 1) s.add(3); if (v === 2) s.delete(3); }
+            out.push(live.join(","));
+            const keys = [];
+            for (const [k, v] of new Map([["x", 1], ["y", 2]])) keys.push(k + v);
+            out.push(keys.join(","));
+            out.push([...new Set([1, 2]).entries()].map(e => e.join(":")).join(","));
+            out.push([...[10, 20].entries()].map(e => e.join(":")).join(","));
+            out.push([...[10, 20].keys()].join(","), String(new Map().entries()),
+                     String([].values()));
+            document.getElementById("h").textContent = out.join(";");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "a,c,d;a=1;c=3;true;true;true;true;1,2;x1,y2;1:1,2:2;\
+                 0:10,1:20;0,1;[object Map Iterator];[object Array Iterator]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn set_operations_and_group_by() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const a = new Set([1, 2, 3]);
+            const b = new Set([3, 2, 4]);
+            out.push([...a.union(b)].join(","));
+            out.push([...a.intersection(b)].join(","));
+            out.push([...new Set([1, 2, 3]).intersection(new Set([3, 2]))].join(","));
+            out.push([...a.difference(b)].join(","));
+            out.push([...a.symmetricDifference(b)].join(","));
+            out.push(a.isSubsetOf(new Set([1, 2, 3, 4])), a.isSubsetOf(b),
+                     a.isSupersetOf(new Set([2, 1])), a.isDisjointFrom(new Set([9])),
+                     a.isDisjointFrom(b));
+            // Set-like argument: size + has + keys.
+            const like = { size: 2, has: v => v === 2 || v === 7,
+                           keys: () => [2, 7].values() };
+            out.push([...a.union(like)].join(","), a.isSubsetOf(like));
+            let err = "";
+            try { a.union({}); } catch (e) { err = e.name; }
+            out.push(err);
+            const words = ["fig", "pear", "plum", "kiwi"];
+            const byLen = Object.groupBy(words, w => w.length);
+            out.push(byLen[3].join(","), byLen[4].join(","));
+            const parity = Map.groupBy([1, 2, 3, 4], (n, i) => n % 2 === 0 ? "even" : "odd");
+            out.push(parity.get("odd").join(","), parity.get("even").join(","),
+                     parity instanceof Map);
+            const objKey = {k: 1};
+            const grouped = Map.groupBy(["a", "b"], () => objKey);
+            out.push(grouped.get(objKey).join(","));
+            document.getElementById("h").textContent = out.join(";");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "1,2,3,4;2,3;3,2;1;1,4;true;false;true;true;false;\
+                 1,2,3,7;false;TypeError;fig;pear,plum,kiwi;1,3;2,4;true;a,b"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn collections_through_the_language() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const m = new Map([["a", 1], ["b", 2]]);
+            out.push(Math.max(...new Set([3, 9, 4])));
+            const [first, ...rest] = new Set(["x", "y", "z"]);
+            out.push(first, rest.join(","));
+            const [[k0, v0]] = m;
+            out.push(k0 + v0);
+            out.push(Array.from(m).map(e => e.join("=")).join(","));
+            out.push(Array.from(new Set([1, 2]), (n, i) => n + i).join(","));
+            out.push(Array.from({length: 3, 0: "a", 2: "c"}).join("|"));
+            out.push(Array.of(1, "two").join(","));
+            out.push(JSON.stringify(Object.fromEntries(m)));
+            out.push(Object.hasOwn(m, "size"), Object.hasOwn({x: 1}, "x"));
+            const headers = new Headers(m);
+            out.push(headers.get("a"), [...headers].map(e => e.join("=")).join(","));
+            const params = new URLSearchParams([["q", "crab"]]);
+            const pit = params.entries();
+            out.push(pit.next().value.join("="), String(params.entries()));
+            out.push([NaN].includes(NaN), [NaN].indexOf(NaN), [1, 2, 3].includes(2, -2));
+            class MyMap extends Map {
+              constructor() { super([["a", 1]]); this.extra = 2; }
+              doubled(k) { return this.get(k) * 2; }
+            }
+            const mm = new MyMap();
+            out.push(mm.get("a"), mm.extra, mm.doubled("a"), mm instanceof Map,
+                     mm instanceof MyMap, mm.constructor === MyMap, mm.size);
+            class MySet extends Set { addTwice(v) { super.add(v); return this.add(v); } }
+            const ms = new MySet([1]);
+            ms.addTwice(2);
+            out.push([...ms].join(","), ms instanceof Set);
+            const errs = [];
+            try { Map(); } catch (e) { errs.push(e.name); }
+            try { new Map([1]); } catch (e) { errs.push(e.name); }
+            try { new Map(5); } catch (e) { errs.push(e.name); }
+            try { const get = m.get; get("a"); } catch (e) { errs.push(e.name); }
+            try { m.get.call(new Set(), "a"); } catch (e) { errs.push(e.name); }
+            out.push(errs.join(","));
+            out.push(m.get.call(m, "b"));
+            async function main() {
+              const all = await Promise.all(new Set([Promise.resolve(1), 2]));
+              out.push(all.join(","));
+              document.getElementById("h").textContent = out.join(";");
+            }
+            main();
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "9;x;y,z;a1;a=1,b=2;1,3;a||c;1,two;{\"a\":1,\"b\":2};false;true;\
+                 1;a=1,b=2;q=crab;[object URLSearchParams Iterator];\
+                 true;-1;true;1;2;2;true;true;true;1;1,2;true;\
+                 TypeError,TypeError,TypeError,TypeError,TypeError;2;1,2"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn map_set_fixture_page_renders_via_script() {
+        let html = include_str!("../tests/fixtures/map-set.html");
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.ran, 1);
+        let text = doc.plain_text();
+        for expected in [
+            "Map and Set are real",
+            "Map order -- tide=1, pool=2, rock=3 (size 3)",
+            "SameValueZero -- object and nan keys, -0 stored as +0",
+            "Set dedupe -- 1,2,3 from 1,2,2,3,1",
+            "live iterator -- a,c,d after deleting b and adding d mid-loop",
+            "set operations -- union 1,2,3,4; intersection 2,3",
+            "groupBy -- odd 1,3; even 2,4",
+            "spread + destructuring -- max 9, first x, rest y,z",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
     }
 }

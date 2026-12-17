@@ -12,23 +12,42 @@
 //!   crabby-task-manager --render out.png   (headless screenshot)
 //!   crabby-task-manager --once             (text table, then exit)
 //! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
-//! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm renders
-//! the armed (first-click) confirmation state; it arms only and
-//! never signals or renices the selected process.
+//! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|end-confirm
+//! renders the armed (first-click) confirmation state; it arms only
+//! and never signals or renices the selected process.
+//! CRABBY_TM_RENDER_STATE=search renders the process table filtered
+//! by a query matching this app's own process row.
 //! CRABBY_TM_RENDER_STATE=io-unsupported|io-unreadable|io-sampling
 //! renders the Resource Monitor's honest no-counters (macOS),
 //! counters-unreadable-with-reason, and first-sample states
 //! instead of this machine's live counters.
+//! CRABBY_TM_RENDER_STATE=sort-memory|force-kill-confirm|no-selection
+//! renders the process table sorted by memory, the armed
+//! Force kill confirmation (arms only, never signals), and
+//! the no-selection guard prompt.
+//! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
+//! End task for screenshot QA.
+//!
+//! Keyboard / assistive tech (issue #9): Tab/Shift+Tab move
+//! through theme, tabs, search, sort headers, visible process
+//! rows and the process actions with a visible focus ring;
+//! arrows move within roving groups (selection follows focus
+//! in the process list), Enter/Space activates, and typing
+//! searches while the search field is focused. Controls
+//! register names/roles/states via `push_semantic`; the tree
+//! is published to the AT-SPI bridge on Unix. Not yet verified
+//! with a real screen reader.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 use crabby_task_manager::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -171,12 +190,18 @@ struct App {
     confirm: Option<(u32, ConfirmAction)>,
     last_refresh: Instant,
     tab: TabChoice,
+    hits: suite::Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    search_focus: bool,
     resources: ResourceTracker,
     res_snap: ResourceSnapshot,
 }
 
 impl App {
     fn new(theme: Theme, tab: TabChoice) -> Self {
+        let a11y = SuiteA11y::load();
+        let theme = a11y.theme(theme.kind);
         let mut app = Self {
             theme,
             snap: SystemSnapshot::default(),
@@ -192,6 +217,10 @@ impl App {
             confirm: None,
             last_refresh: Instant::now(),
             tab,
+            hits: suite::Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            search_focus: true,
             resources: ResourceTracker::new(),
             res_snap: ResourceSnapshot::default(),
         };
@@ -375,6 +404,248 @@ impl App {
                 self.status = e;
             }
         }
+    }
+
+    fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(kind) = suite::theme_from_str(name) {
+                self.theme = self.a11y.theme(kind);
+                self.status = format!("{} theme", suite::theme_name(kind));
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("tab:") {
+            self.tab = match n {
+                "0" => TabChoice::Processes,
+                "1" => TabChoice::Performance,
+                _ => TabChoice::Resource,
+            };
+            return;
+        }
+        if let Some(pid) = id.strip_prefix("proc:").and_then(|n| n.parse::<u32>().ok()) {
+            self.select(pid);
+            return;
+        }
+        match id {
+            "refresh" => {
+                self.refresh();
+                self.status = "Refreshed".into();
+            }
+            "search" => self.search_focus = true,
+            "sort:name" => self.set_sort(SortKey::Name),
+            "sort:pid" => self.set_sort(SortKey::Pid),
+            "sort:cpu" => self.set_sort(SortKey::Cpu),
+            "sort:memory" => self.set_sort(SortKey::Memory),
+            "sort:threads" => self.set_sort(SortKey::Threads),
+            "sort:time" => self.set_sort(SortKey::CpuTime),
+            // Process actions only exist on the Processes tab;
+            // elsewhere they register disabled and never fire.
+            "suspend" if self.tab == TabChoice::Processes => self.request_suspend_toggle(),
+            "prio-down" if self.tab == TabChoice::Processes => self.request_priority_step(false),
+            "prio-up" if self.tab == TabChoice::Processes => self.request_priority_step(true),
+            "end-task" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Term),
+            "force-kill" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Kill),
+            _ => {}
+        }
+        if id != "search" {
+            self.search_focus = self.a11y.focused_id() == Some("search");
+        }
+    }
+
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            self.search_focus = id == "search";
+            // Tab strip and process list follow focus, matching
+            // the platform tab/list patterns; other controls
+            // wait for Enter/Space.
+            if id.starts_with("tab:") || id.starts_with("proc:") {
+                self.activate(&id);
+            }
+        }
+    }
+
+    fn handle_key(&mut self, key: Key, modifiers: Modifiers, page: usize) -> bool {
+        if modifiers.alt {
+            if let Key::Char(c) = key {
+                let outcome = self.a11y.handle_key(A11yKey::AccessKey(c));
+                let moved = matches!(outcome, A11yKeyOutcome::Focused(_));
+                self.after_focus_move(outcome);
+                return moved;
+            }
+        }
+        match key {
+            Key::Tab => {
+                let outcome = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Enter | Key::Space if !self.search_focus => {
+                match self.a11y.handle_key(if key == Key::Enter {
+                    A11yKey::Enter
+                } else {
+                    A11yKey::Space
+                }) {
+                    A11yKeyOutcome::Activate(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+                if !self.search_focus && self.a11y.focused_id().is_some() =>
+            {
+                let nav = match key {
+                    Key::Left => A11yKey::Left,
+                    Key::Right => A11yKey::Right,
+                    Key::Up => A11yKey::Up,
+                    Key::Down => A11yKey::Down,
+                    Key::Home => A11yKey::Home,
+                    Key::End => A11yKey::End,
+                    Key::PageUp => A11yKey::PageUp,
+                    _ => A11yKey::PageDown,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Escape => {
+                if self.confirm.is_some() {
+                    self.confirm = None;
+                    self.status.clear();
+                } else if !self.query.is_empty() {
+                    self.query.clear();
+                    self.scroll = 0;
+                } else if !self.search_focus {
+                    self.search_focus = true;
+                    self.a11y.focus("search");
+                }
+                true
+            }
+            Key::Backspace if self.search_focus => {
+                self.query.pop();
+                self.scroll = 0;
+                true
+            }
+            Key::Down if self.search_focus => {
+                self.move_selection(1, page);
+                true
+            }
+            Key::Up if self.search_focus => {
+                self.move_selection(-1, page);
+                true
+            }
+            Key::PageDown if self.search_focus => {
+                self.move_selection(page as i32, page);
+                true
+            }
+            Key::PageUp if self.search_focus => {
+                self.move_selection(-(page as i32), page);
+                true
+            }
+            Key::Home if self.search_focus => {
+                self.scroll = 0;
+                if let Some(first) = self.visible().first() {
+                    let pid = first.proc.pid;
+                    self.select(pid);
+                }
+                true
+            }
+            Key::End if self.search_focus => {
+                let n = self.visible().len();
+                if n > 0 {
+                    self.move_selection(n as i32, page);
+                }
+                true
+            }
+            Key::Delete if self.search_focus => {
+                self.request_kill(KillSignal::Term);
+                true
+            }
+            Key::F(6) => {
+                self.tab = self.tab.next();
+                let id = match self.tab {
+                    TabChoice::Processes => "tab:0",
+                    TabChoice::Performance => "tab:1",
+                    TabChoice::Resource => "tab:2",
+                };
+                self.a11y.focus(id);
+                self.search_focus = false;
+                true
+            }
+            Key::F(5) => {
+                self.refresh();
+                true
+            }
+            Key::Char('r') if modifiers.primary() => {
+                self.refresh();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.search_focus = action_id == "search";
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) {
+                        self.search_focus = action_id == "search";
+                        if action_id.starts_with("tab:") || action_id.starts_with("proc:") {
+                            self.activate(&action_id);
+                        }
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } if action_id == "search" => {
+                    self.query = text.chars().take(128).collect();
+                    self.scroll = 0;
+                    self.search_focus = true;
+                }
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Task Manager", Rect::new(0.0, 0.0, 1180.0, 760.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.search_focus = id == "search";
+                        self.activate(&id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn set_sort(&mut self, key: SortKey) {
@@ -602,13 +873,238 @@ fn meter(p: &mut Painter, r: Rect, pct: f32, fill: Color, track: Color) {
     }
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn register_hits(
+    app: &App,
+    l: &Layout,
+    rows: &[(u32, String, f32, u64, String)],
+    hits: &mut suite::Hits,
+) {
+    hits.clear();
+    for (i, (name, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let on = app.theme.kind == *kind;
+        hits.push_semantic(
+            l.theme_btns[i],
+            format!("theme:{}", name.to_ascii_lowercase()),
+            HitMeta::button(format!("{name} theme"))
+                .role(ui::Role::RadioButton)
+                .group("Theme")
+                .selected(on)
+                .checked(on),
+        );
+    }
+    hits.push_semantic(
+        l.refresh_btn,
+        "refresh",
+        HitMeta::button("Refresh").access_key('r').shortcut("F5"),
+    );
+    for (i, tab) in [
+        TabChoice::Processes,
+        TabChoice::Performance,
+        TabChoice::Resource,
+    ]
+    .iter()
+    .enumerate()
+    {
+        hits.push_semantic(
+            l.tabs[i],
+            format!("tab:{i}"),
+            HitMeta::button(tab.label())
+                .role(ui::Role::Tab)
+                .group("Task Manager tabs")
+                .selected(app.tab == *tab)
+                .shortcut("F6"),
+        );
+    }
+    let summaries = [
+        format!(
+            "CPU {:.0} percent, {} cores, load {:.2}",
+            app.tracker.cpu_pct,
+            app.snap.cores.len(),
+            app.snap.load.0
+        ),
+        format!(
+            "Memory {:.0} percent, {} of {}",
+            app.snap.mem.used_pct(),
+            human_kb(app.snap.mem.used_kb()),
+            human_kb(app.snap.mem.total_kb)
+        ),
+        if app.snap.mem.swap_total_kb > 0 {
+            format!("Swap {:.0} percent", app.snap.mem.swap_used_pct())
+        } else {
+            "Swap none configured".into()
+        },
+        format!(
+            "System, {} processes, {} threads, up {}",
+            app.snap.procs.len(),
+            app.snap.thread_count(),
+            human_duration(app.snap.uptime_secs)
+        ),
+    ];
+    for (rect, label) in l.cards.iter().zip(summaries) {
+        hits.push_semantic(
+            *rect,
+            format!("summary:{}", label.split(',').next().unwrap_or("System")),
+            HitMeta::button(label).role(ui::Role::Group).disabled(true),
+        );
+    }
+    hits.push_semantic(
+        l.search,
+        "search",
+        HitMeta::button(if app.query.is_empty() {
+            "Search processes".to_string()
+        } else {
+            format!("Search processes, {}", app.query)
+        })
+        .role(ui::Role::TextField)
+        .access_key('s'),
+    );
+    if app.tab == TabChoice::Processes {
+        let cols = columns(l.table, l.header.y());
+        for (key, zone) in cols.zones {
+            let id = match key {
+                SortKey::Name => "sort:name",
+                SortKey::Pid => "sort:pid",
+                SortKey::Cpu => "sort:cpu",
+                SortKey::Memory => "sort:memory",
+                SortKey::Threads => "sort:threads",
+                SortKey::CpuTime => "sort:time",
+            };
+            hits.push_semantic(
+                zone,
+                id,
+                HitMeta::button(format!(
+                    "Sort by {}{}",
+                    key.label(),
+                    if app.sort == key {
+                        if app.descending {
+                            ", descending"
+                        } else {
+                            ", ascending"
+                        }
+                    } else {
+                        ""
+                    }
+                ))
+                .group("Sort columns")
+                .selected(app.sort == key),
+            );
+        }
+        for (i, (pid, name, cpu, rss, state)) in rows.iter().enumerate() {
+            let rect = Rect::new(
+                l.table.x() + 6.0,
+                l.rows_area.y() + 4.0 + i as f32 * row_h(),
+                l.table.width() - 12.0,
+                row_h() - 2.0,
+            );
+            hits.push_semantic(
+                rect,
+                format!("proc:{pid}"),
+                HitMeta::button(format!(
+                    "{name}, pid {pid}, {state}, CPU {cpu:.1} percent, memory {}",
+                    human_kb(*rss)
+                ))
+                .role(ui::Role::ListItem)
+                .group("Processes")
+                .selected(app.selected == Some(*pid)),
+            );
+        }
+    }
+    let has_sel = app.selected.is_some() && app.tab == TabChoice::Processes;
+    let stopped = app
+        .selected_row()
+        .map(|r| matches!(r.proc.state, 'T' | 't'))
+        .unwrap_or(false);
+    let priority_known = app.selected.and_then(process_priority_label).is_some();
+    let armed = |a: ConfirmAction| app.confirm.map(|(_, c)| c) == Some(a);
+    let buttons = [
+        (
+            l.suspend_btn,
+            "suspend",
+            if armed(ConfirmAction::SuspendToggle { stopped }) {
+                if stopped {
+                    "Confirm resume"
+                } else {
+                    "Confirm suspend"
+                }
+            } else if stopped {
+                "Resume"
+            } else {
+                "Suspend"
+            },
+            has_sel,
+        ),
+        (
+            l.prio_down_btn,
+            "prio-down",
+            if armed(ConfirmAction::PriorityStep { raise: false }) {
+                "Confirm priority down"
+            } else {
+                "Priority down"
+            },
+            has_sel && priority_known,
+        ),
+        (
+            l.prio_up_btn,
+            "prio-up",
+            if armed(ConfirmAction::PriorityStep { raise: true }) {
+                "Confirm priority up"
+            } else {
+                "Priority up"
+            },
+            has_sel && priority_known,
+        ),
+        (
+            l.end_btn,
+            "end-task",
+            if armed(ConfirmAction::Kill(KillSignal::Term)) {
+                "Confirm end task"
+            } else {
+                "End task"
+            },
+            has_sel,
+        ),
+        (
+            l.force_btn,
+            "force-kill",
+            if armed(ConfirmAction::Kill(KillSignal::Kill)) {
+                "Confirm force kill"
+            } else {
+                "Force kill"
+            },
+            has_sel,
+        ),
+    ];
+    for (rect, id, label, enabled) in buttons {
+        hits.push_semantic(rect, id, HitMeta::button(label).disabled(!enabled));
+    }
+    hits.push_semantic(
+        l.footer,
+        "status",
+        HitMeta::button(if app.status.is_empty() {
+            "Status".to_string()
+        } else {
+            format!("Status, {}", app.status)
+        })
+        .role(ui::Role::StatusBar)
+        .disabled(true),
+    );
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let t = &app.theme;
     let l = layout(w, h);
+    let pal = app.a11y.palette(t.kind);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
+    suite::draw_background(&mut p, w, h, t.kind, &pal);
 
     // OS header band (shared suite chrome) drawn after subtitle below.
     let sub = format!(
@@ -625,7 +1121,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         "Crabby Task Manager",
         &sub,
         t.kind,
-        &suite::palette(t.kind),
+        &pal,
         l.theme_btns,
         l.refresh_btn,
         l.refresh_btn.contains(app.hover),
@@ -638,7 +1134,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Search + result count.
     let s = l.search;
-    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
+    suite::field_surface(&mut p, s, &pal, app.search_focus);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -704,6 +1200,35 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         TabChoice::Resource => draw_resource(app, text, &mut p, &l),
     }
     draw_footer(app, text, &mut p, &l);
+    let page = visible_count(&l);
+    let row_infos: Vec<(u32, String, f32, u64, String)> = if app.tab == TabChoice::Processes {
+        vis.iter()
+            .skip(app.scroll)
+            .take(page)
+            .map(|r| {
+                (
+                    r.proc.pid,
+                    r.proc.name.clone(),
+                    r.cpu_pct,
+                    r.proc.rss_kb,
+                    r.proc.state_label().to_string(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut hits = std::mem::take(&mut app.hits);
+    register_hits(app, &l, &row_infos, &mut hits);
+    app.hits = hits;
+    app.a11y.sync_hits(&app.hits);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Task Manager", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -1714,7 +2239,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Status / hint line (left of the buttons).
     let hint = if app.status.is_empty() {
-        "F6 tabs · type to search · F5 refresh · buttons ask first".to_string()
+        "Tab controls · F6 tabs · type to search · F5 refresh · buttons ask first".to_string()
     } else {
         app.status.clone()
     };
@@ -1859,78 +2384,16 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 // ---------- input ----------
-fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
-    let pt = Point::new(x, y);
-    let l = layout(w, h);
-    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
-        .iter()
-        .enumerate()
-    {
-        if l.theme_btns[i].contains(pt) {
-            app.theme = match kind {
-                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
-                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
-                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
-            };
-            return;
-        }
-    }
-    if l.refresh_btn.contains(pt) {
-        app.refresh();
-        app.status = "Refreshed".into();
+fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32) {
+    let Some(id) = app.hits.hit(Point::new(x, y)).map(str::to_string) else {
+        return;
+    };
+    if id.starts_with("summary:") || id == "status" {
         return;
     }
-    for (i, tab) in [
-        TabChoice::Processes,
-        TabChoice::Performance,
-        TabChoice::Resource,
-    ]
-    .iter()
-    .enumerate()
-    {
-        if l.tabs[i].contains(pt) {
-            app.tab = *tab;
-            return;
-        }
-    }
-    if app.tab != TabChoice::Processes {
-        return;
-    }
-    if l.suspend_btn.contains(pt) {
-        app.request_suspend_toggle();
-        return;
-    }
-    if l.prio_down_btn.contains(pt) {
-        app.request_priority_step(false);
-        return;
-    }
-    if l.prio_up_btn.contains(pt) {
-        app.request_priority_step(true);
-        return;
-    }
-    if l.end_btn.contains(pt) {
-        app.request_kill(KillSignal::Term);
-        return;
-    }
-    if l.force_btn.contains(pt) {
-        app.request_kill(KillSignal::Kill);
-        return;
-    }
-    let cols = columns(l.table, l.header.y());
-    for (key, zone) in cols.zones {
-        if zone.contains(pt) {
-            app.set_sort(key);
-            return;
-        }
-    }
-    if l.rows_area.contains(pt) {
-        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
-        let vis = app.visible();
-        if let Some(row) = vis.get(idx) {
-            let pid = row.proc.pid;
-            app.select(pid);
-        }
-    }
+    app.a11y.pointer_focus(&id);
+    app.search_focus = id == "search";
+    app.activate(&id);
 }
 
 fn theme_from(choice: ThemeChoice) -> Theme {
@@ -2003,6 +2466,121 @@ fn print_once() {
     );
 }
 
+/// Screenshot render states (CRABBY_TM_RENDER_STATE): drive the
+/// same fields/actions as the window. Confirmation states arm
+/// only and never signal or renice the selected process.
+/// Unknown/absent names are inert.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
+        // Honest no-counters / first-sample Resource Monitor states,
+        // for screenshot QA on a machine whose counters do work.
+        Some("io-unsupported") => {
+            app.tab = TabChoice::Resource;
+            app.res_snap = ResourceSnapshot {
+                net_source: CounterSource::UnsupportedPlatform,
+                disk_source: CounterSource::UnsupportedPlatform,
+                ..Default::default()
+            };
+            app.resources = ResourceTracker::new();
+            app.resources.update(&app.res_snap, 1.0);
+        }
+        Some("io-unreadable") => {
+            app.tab = TabChoice::Resource;
+            app.res_snap = ResourceSnapshot {
+                net_source: CounterSource::Unreadable,
+                disk_source: CounterSource::Unreadable,
+                net_reason: Some("GetIfTable2 failed: Windows error 8".into()),
+                disk_reason: Some(
+                    "PhysicalDrive1: open failed: Windows error 5 \
+                 (partial disk total not shown)"
+                        .into(),
+                ),
+                ..Default::default()
+            };
+            app.resources = ResourceTracker::new();
+            app.resources.update(&app.res_snap, 1.0);
+        }
+        Some("io-sampling") => {
+            app.tab = TabChoice::Resource;
+            app.res_snap = sample_resources();
+            app.resources = ResourceTracker::new();
+            app.resources.update(&app.res_snap, 1.0);
+        }
+        Some(state @ ("suspend-confirm" | "priority-confirm" | "end-confirm")) => {
+            let eligible = app
+                .visible()
+                .iter()
+                .map(|r| (r.proc.pid, r.proc.ppid))
+                .find(|(pid, ppid)| *pid > 1 && *ppid > 0 && *pid != std::process::id())
+                .map(|(pid, _)| pid);
+            if let Some(pid) = eligible {
+                app.select(pid);
+                match state {
+                    "suspend-confirm" => app.request_suspend_toggle(),
+                    "priority-confirm" => app.request_priority_step(true),
+                    // Arms only; render never clicks again, so no
+                    // signal is sent.
+                    _ => app.request_kill(KillSignal::Term),
+                }
+            }
+        }
+        Some("a11y-focus") => {
+            app.tab = TabChoice::Processes;
+            app.status = "Keyboard focus on End task. Tab moves, Enter or Space activates.".into();
+        }
+        Some("search") => {
+            // Filter to this app's own row through the real query
+            // path (same field typing writes to).
+            if let Some(row) = app
+                .rows
+                .iter()
+                .find(|r| r.proc.pid == std::process::id())
+                .or_else(|| app.rows.first())
+            {
+                let name = row.proc.name.clone();
+                let pid = row.proc.pid;
+                app.query = name.chars().take(6).collect();
+                app.scroll = 0;
+                app.select(pid);
+            }
+        }
+        Some("sort-memory") => {
+            app.tab = TabChoice::Processes;
+            app.sort = SortKey::Memory;
+            app.descending = true;
+            sort_rows(&mut app.rows, app.sort, app.descending);
+            app.scroll = 0;
+            if let Some(top) = app.visible().first() {
+                let pid = top.proc.pid;
+                app.select(pid);
+            }
+        }
+        Some("force-kill-confirm") => {
+            // Arm only: request_kill's first call never signals.
+            let eligible = app
+                .visible()
+                .iter()
+                .map(|r| (r.proc.pid, r.proc.ppid))
+                .find(|(pid, ppid)| *pid > 1 && *ppid > 0 && *pid != std::process::id())
+                .map(|(pid, _)| pid);
+            if let Some(pid) = eligible {
+                app.tab = TabChoice::Processes;
+                app.select(pid);
+                app.request_kill(KillSignal::Kill);
+            }
+        }
+        Some("no-selection") => {
+            // Guard prompt: an action with nothing selected
+            // asks for a selection instead of acting.
+            app.tab = TabChoice::Processes;
+            app.selected = None;
+            app.confirm = None;
+            app.request_kill(KillSignal::Term);
+        }
+        _ => {}
+    }
+}
+
 fn render_png(app: &mut App, text: &Text, path: &str) {
     // Build a short real history so graphs/CPU% are honest, not flat.
     for _ in 0..14 {
@@ -2014,64 +2592,26 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.selected = Some(top.proc.pid);
         }
     }
-    // Screenshot coverage for the confirmation gate: arm (never
-    // execute) a suspend/priority action on the first eligible
-    // process so the armed button + prompt are what renders.
-    match std::env::var("CRABBY_TM_RENDER_STATE").as_deref() {
-        // Honest no-counters / first-sample Resource Monitor states,
-        // for screenshot QA on a machine whose counters do work.
-        Ok("io-unsupported") => {
-            app.tab = TabChoice::Resource;
-            app.res_snap = ResourceSnapshot {
-                net_source: CounterSource::UnsupportedPlatform,
-                disk_source: CounterSource::UnsupportedPlatform,
-                ..Default::default()
-            };
-            app.resources = ResourceTracker::new();
-            app.resources.update(&app.res_snap, 1.0);
-        }
-        Ok("io-unreadable") => {
-            app.tab = TabChoice::Resource;
-            app.res_snap = ResourceSnapshot {
-                net_source: CounterSource::Unreadable,
-                disk_source: CounterSource::Unreadable,
-                net_reason: Some("GetIfTable2 failed: Windows error 8".into()),
-                disk_reason: Some(
-                    "PhysicalDrive1: open failed: Windows error 5 \
-                     (partial disk total not shown)"
-                        .into(),
-                ),
-                ..Default::default()
-            };
-            app.resources = ResourceTracker::new();
-            app.resources.update(&app.res_snap, 1.0);
-        }
-        Ok("io-sampling") => {
-            app.tab = TabChoice::Resource;
-            app.res_snap = sample_resources();
-            app.resources = ResourceTracker::new();
-            app.resources.update(&app.res_snap, 1.0);
-        }
-        Ok(state @ ("suspend-confirm" | "priority-confirm")) => {
-            let eligible = app
-                .visible()
-                .iter()
-                .map(|r| (r.proc.pid, r.proc.ppid))
-                .find(|(pid, ppid)| *pid > 1 && *ppid > 0 && *pid != std::process::id())
-                .map(|(pid, _)| pid);
-            if let Some(pid) = eligible {
-                app.select(pid);
-                if state == "suspend-confirm" {
-                    app.request_suspend_toggle();
-                } else {
-                    app.request_priority_step(true);
-                }
-            }
-        }
-        _ => {}
-    }
+    apply_render_state(app, std::env::var("CRABBY_TM_RENDER_STATE").ok().as_deref());
     let (w, h) = (1180u32, 760u32);
     let mut fb = Framebuffer::new(w, h);
+    if std::env::var("CRABBY_TM_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+        if let Some(pid) = app.rows.first().map(|r| r.proc.pid) {
+            app.select(pid);
+        }
+        draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+        for _ in 0..64 {
+            if app.a11y.focused_id() == Some("end-task") {
+                break;
+            }
+            app.handle_key(
+                Key::Tab,
+                Modifiers::NONE,
+                visible_count(&layout(w as f32, h as f32)),
+            );
+            draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+        }
+    }
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
     std::fs::write(path, png).expect("write screenshot png");
@@ -2127,6 +2667,15 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Task Manager"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     loop {
         let mut dirty = true;
         match window.next_event(Duration::from_millis(200)) {
@@ -2150,8 +2699,10 @@ fn main() {
                 app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
             }
             Some(Event::Text(s)) => {
-                app.query.push_str(&s);
-                app.scroll = 0;
+                if app.search_focus {
+                    app.query.push_str(&s);
+                    app.scroll = 0;
+                }
             }
             Some(Event::Key {
                 key,
@@ -2159,45 +2710,14 @@ fn main() {
                 modifiers,
             }) => {
                 let page = visible_count(&layout(w as f32, h as f32));
-                match key {
-                    Key::Escape => {
-                        if app.confirm.is_some() {
-                            app.confirm = None;
-                            app.status.clear();
-                        } else {
-                            app.query.clear();
-                            app.scroll = 0;
-                        }
-                    }
-                    Key::Backspace => {
-                        app.query.pop();
-                        app.scroll = 0;
-                    }
-                    Key::Down => app.move_selection(1, page),
-                    Key::Up => app.move_selection(-1, page),
-                    Key::PageDown => app.move_selection(page as i32, page),
-                    Key::PageUp => app.move_selection(-(page as i32), page),
-                    Key::Home => {
-                        app.scroll = 0;
-                        if let Some(first) = app.visible().first() {
-                            let pid = first.proc.pid;
-                            app.select(pid);
-                        }
-                    }
-                    Key::End => {
-                        let n = app.visible().len();
-                        if n > 0 {
-                            app.move_selection(n as i32, page);
-                        }
-                    }
-                    Key::Delete => app.request_kill(KillSignal::Term),
-                    Key::F(6) => app.tab = app.tab.next(),
-                    Key::F(5) => app.refresh(),
-                    Key::Char('r') if modifiers.primary() => app.refresh(),
-                    _ => dirty = false,
+                if !app.handle_key(key, modifiers, page) {
+                    dirty = false;
                 }
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if app.last_refresh.elapsed() >= Duration::from_secs(1) {
             app.refresh();
@@ -2207,8 +2727,225 @@ fn main() {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    fn app() -> (App, Text, Framebuffer) {
+        let mut app = App::new(theme_from(ThemeChoice::Light), TabChoice::Processes);
+        // On a platform whose sampler returns no rows (unsupported
+        // platform, sampler failure), End task would stay disabled
+        // and unreachable by Tab; seed one synthetic row so
+        // traversal parity is tested the same on every platform.
+        if app.rows.is_empty() {
+            app.rows.push(ProcRow {
+                proc: ProcInfo {
+                    pid: 424_242,
+                    name: "synthetic".into(),
+                    state: 'S',
+                    ..Default::default()
+                },
+                cpu_pct: 0.0,
+            });
+        }
+        if let Some(pid) = app.rows.first().map(|r| r.proc.pid) {
+            app.select(pid);
+        }
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(&mut app, &text, &mut fb, 1180.0, 760.0, 1.0);
+        (app, text, fb)
+    }
+    fn redraw(app: &mut App, text: &Text, fb: &mut Framebuffer) {
+        draw(app, text, fb, 1180.0, 760.0, 1.0);
+    }
+
+    #[test]
+    fn tab_traversal_and_activation_parity() {
+        let (mut app, text, mut fb) = app();
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            assert!(app.handle_key(Key::Tab, Modifiers::NONE, 10));
+            redraw(&mut app, &text, &mut fb);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+            if app.a11y.focused_id() == Some("end-task") {
+                break;
+            }
+        }
+        assert!(seen.iter().any(|id| id.starts_with("theme:")), "{seen:?}");
+        assert!(seen.iter().any(|id| id == "search"), "{seen:?}");
+        assert_eq!(app.a11y.focused_id(), Some("end-task"), "{seen:?}");
+        // Enter arms (never executes) End task for the selection
+        // (pick a process the kill guard allows: not self/system).
+        if let Some(pid) = app
+            .rows
+            .iter()
+            .map(|r| r.proc.pid)
+            .find(|pid| *pid > 1 && *pid != std::process::id())
+        {
+            app.select(pid);
+            redraw(&mut app, &text, &mut fb);
+            assert_eq!(app.a11y.focused_id(), Some("end-task"));
+            assert!(app.handle_key(Key::Enter, Modifiers::NONE, 10));
+            assert!(matches!(
+                app.confirm,
+                Some((_, ConfirmAction::Kill(KillSignal::Term)))
+            ));
+            assert!(app.handle_key(Key::Escape, Modifiers::NONE, 10));
+            assert!(app.confirm.is_none());
+        }
+        // Alt+R mnemonic reaches Refresh.
+        assert!(app.handle_key(
+            Key::Char('r'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            10
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("refresh"));
+    }
+
+    #[test]
+    fn tree_roles_audit_and_at_commands() {
+        let (mut app, text, mut fb) = app();
+        let tree = app
+            .a11y
+            .semantic_tree("Crabby Task Manager", Rect::new(0.0, 0.0, 1180.0, 760.0));
+        let mut roles = Vec::new();
+        let mut ids = Vec::new();
+        let mut stack = vec![&tree];
+        while let Some(node) = stack.pop() {
+            roles.push(format!("{:?}:{}", node.role, node.name));
+            if let Some(id) = &node.action_id {
+                ids.push(id.clone());
+            }
+            stack.extend(node.children.iter());
+        }
+        assert!(
+            roles.iter().any(|r| r.starts_with("Tab:Processes")),
+            "{roles:?}"
+        );
+        assert!(
+            roles.iter().any(|r| r.starts_with("TextField:Search")),
+            "{roles:?}"
+        );
+        assert!(
+            roles.iter().any(|r| r.starts_with("StatusBar:")),
+            "{roles:?}"
+        );
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ids.len(), sorted.len(), "duplicate ids {ids:?}");
+        let (_node, issues) = app
+            .a11y
+            .publish("Crabby Task Manager", Rect::new(0.0, 0.0, 1180.0, 760.0));
+        assert!(issues.is_empty(), "{issues:?}");
+        // AT SetText drives the same search state as typing.
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "search".into(),
+            text: "crabby".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.query, "crabby");
+        app.query.clear();
+        redraw(&mut app, &text, &mut fb);
+        // AT SelectChild on the tab group switches tabs.
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Task Manager tabs".into(),
+            index: 1,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, TabChoice::Performance);
+        redraw(&mut app, &text, &mut fb);
+        // Process actions register disabled off the Processes tab.
+        let end = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "end-task")
+            .map(|(_, _, m)| m.disabled);
+        assert_eq!(end, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_app(n: u32) -> App {
+        let mut app = App::new(theme_from(ThemeChoice::Light), TabChoice::Processes);
+        // Replace live rows with deterministic synthetic ones:
+        // rss grows with pid, so memory sort must reverse them.
+        app.rows = (0..n)
+            .map(|i| ProcRow {
+                proc: ProcInfo {
+                    pid: 1000 + i,
+                    ppid: 1,
+                    name: format!("proc{i}"),
+                    rss_kb: (i as u64 + 1) * 1024,
+                    state: 'S',
+                    threads: 1,
+                    ..Default::default()
+                },
+                cpu_pct: 0.0,
+            })
+            .collect();
+        app.selected = None;
+        app.scroll = 0;
+        app.query.clear();
+        app.confirm = None;
+        app
+    }
+
+    #[test]
+    fn render_states_drive_real_fields() {
+        let mut app = synthetic_app(60);
+        apply_render_state(&mut app, Some("sort-memory"));
+        assert_eq!(app.sort, SortKey::Memory);
+        assert!(app.descending);
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected, Some(1059));
+        assert!(app
+            .rows
+            .windows(2)
+            .all(|w| w[0].proc.rss_kb >= w[1].proc.rss_kb));
+
+        apply_render_state(&mut app, Some("force-kill-confirm"));
+        // Armed only: confirmation pending, nothing signalled.
+        assert!(matches!(
+            app.confirm,
+            Some((_, ConfirmAction::Kill(KillSignal::Kill)))
+        ));
+        assert!(
+            app.status.contains("Click again to confirm"),
+            "{}",
+            app.status
+        );
+
+        let mut app = synthetic_app(60);
+        app.selected = Some(1000);
+        apply_render_state(&mut app, Some("no-selection"));
+        assert_eq!(app.selected, None);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, "Select a process first");
+
+        // Unknown/absent states are inert.
+        let mut app = synthetic_app(5);
+        apply_render_state(&mut app, Some("nope"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.sort, SortKey::Cpu);
+        assert_eq!(app.selected, None);
+        assert_eq!(app.scroll, 0);
+        assert!(app.confirm.is_none());
     }
 }

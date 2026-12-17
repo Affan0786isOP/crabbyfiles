@@ -7,11 +7,812 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 10 + worker PR #63, 2026-12-17)
+- **Chief integration**: ten round-10 depth branches plus
+  worker PR #63 Terminal find-no-matches/shell-exited/
+  truecolor screenshot states (issue #11, Light/Dark/
+  Glass, +9 PNGs, Terminal 42 to 51; head CI green).
+  Explorer archive-browsing password prompt end to end
+  (+6 archive-password[-error] shots, file-explorer/
+  archive 4 to 10; ZipCrypto/password_prompt moved to
+  core, password scrubbed after one operation); Archive
+  encrypted compressed RAR decrypt-then-unpack (RAR5
+  AES-256/RAR4 AES-128 non-solid), composed chief-side
+  so Explorer prompts for compressed encrypted RAR too;
+  Browser multi-member gzip + FHCRC; Mail IMAP
+  LITERAL+/LITERAL- APPEND; Calendar RRULE BYSETPOS;
+  Notes agent revision-history verbs, wired into the
+  crabby-agent bus; Media SILK normalized-LSF
+  reconstruction + stabilization (interpolation/LPC
+  next); PDF Form XObject text extraction; Backup
+  staged hash-verified atomic restore; Office Sheets
+  XLOOKUP/HLOOKUP with xlsx `_xlfn` round-trip.
+  Gallery 1309 to 1324 PNGs, index recounted refs ==
+  disk. No new dependencies, no telemetry, no
+  real-Windows/Mac/server claim.
+
+### Integrated (worker PRs #61/#62, 2026-12-17)
+- **Chief integration**: worker PR #61 Clock
+  city-no-matches/alarm-snoozed/focus-break and #62 Notes
+  archived/notebook/no-matches screenshot states (issue
+  #11, Light/Dark/Glass, +9 PNGs each; no CI failures at
+  merge check, a few checks still running). Render-state
+  selection in both apps is now a tested
+  `apply_render_state` union with the newer main states
+  (Clock world-sorted/world-pinned/timer-finished/
+  focus-finished; Notes rename/pinned/trash). Gallery 1291
+  to 1309 PNGs, index recounted refs == disk, no
+  missing/stale/duplicate refs. No new dependencies, no
+  telemetry, no real-Windows/Mac claim.
+
+### Added (Notes screenshot states, issue #11)
+- **Notes**: archived / Work-notebook / no-matches-search
+  screenshot states in Light/Dark/Glass
+  (`screenshots/apps/notes/notes-{archived,notebook,no-matches}-*.png`,
+  Notes 48 to 57 shots), distinct from
+  the tag/pinned/trash set. Render-state selection refactored
+  into a tested `apply_render_state` driving the same
+  view/query/selection fields as the window; unknown names
+  inert. Demo data only, labelled in-shot.
+
+### Added (Clock screenshot states, issue #11)
+- **Clock**: `CRABBY_CLOCK_RENDER_STATE` gains
+  `city-no-matches` (honest empty world-clock search),
+  `alarm-snoozed` (ringing medication alarm snoozed 10 min
+  through the real snooze action) and `focus-break` (short
+  break running at 02:57), rendered Light/Dark/Glass
+  (Clock 39 to 48 shots) and visually
+  inspected. Render-state selection is now a tested
+  `apply_render_state` helper; unknown names stay inert.
+  Demo data only; no behaviour change outside headless
+  rendering, no new dependencies.
+
+### Integrated (chief round 9 + worker PRs #59/#60, 2026-12-17)
+- **Chief integration**: worker PR #59 Text Editor
+  replace/markdown/close-confirm and #60 Task Manager
+  sort-memory/force-kill-confirm/no-selection screenshot
+  states (issue #11; head CI green), plus round-9 depth
+  branches: Terminal iTerm2 OSC 1337 inline images
+  (File + multipart, downloads never written to disk),
+  Image Viewer APNG playback (dispose/blend compositing),
+  Calculator multi-argument functions
+  (min/max/gcd/lcm/hypot/ncr/npr/atan2/logb/nthroot/pow),
+  Clipboard store v2 with per-line corruption recovery
+  and durable save, Paint selection transforms carrying
+  layer mask + enclosed text, Task Manager macOS libproc
+  process sampler (compile-checked for apple targets,
+  never run on a Mac), Text Editor LSP document/range
+  formatting (Shift+Alt+F). Agent host clipboard load now
+  mirrors the GUI on a fatal-header store: empty session
+  history, saving off, file left untouched. Gallery 1264
+  to 1291 PNGs, index verified refs == disk. No new
+  dependencies, no telemetry, no real-Windows/Mac claim.
+
+### Added (Task Manager screenshot states, issue #11, PR #60)
+- **Task Manager**: sort-memory, force-kill-confirm (armed
+  only, never signals) and no-selection guard states added
+  in Light/Dark/Glass via `CRABBY_TM_RENDER_STATE`
+  (`task-manager-{sort-memory,force-kill-confirm,no-selection}-*`);
+  render-state selection refactored into tested
+  `apply_render_state`. Live VM process data, so
+  re-renders differ.
+
+### Added (Text Editor screenshot states, issue #11, PR #59)
+- **Text Editor**: `editor-{replace,markdown,close-confirm}-
+  {light,dark,glass}.png` (case/whole-word replace ready with
+  first match selected, Markdown README tab with heading
+  outline, dirty-tab close-confirmation armed), deliberately
+  distinct from the find/snippet/open set. New tested
+  `CRABBY_EDIT_RENDER_STATE` hook drives the same fields/
+  actions as the window; unknown names inert.
+
+### Integrated (worker PRs #49-58, chief integration, 2026-12-17)
+- **Chief integration**: PR #49 Calendar a11y, #50 Archive
+  a11y, #51 Backup a11y (issue #9), #52 H.264 stage-1+2
+  structure + CAVLC I-slice parsing, #53 Backup
+  screenshot states, #54 ADTS CRC-16 + AAC hardening,
+  #55 Calendar, #56 Archive, #57 Clipboard and #58 Paint
+  screenshot states (issue #11). Gallery 1195 to 1264
+  PNGs, index recounted against disk (21 previously
+  unindexed round-8 shots added). Integration fixes:
+  AAC element-span recording ported onto the newer
+  spectral decoder, duplicate media re-exports removed,
+  Backup render-state dispatch merged with the
+  links/health render paths.
+
+### Integrated (worker PRs #41-48, round8-prep, 2026-12-17)
+- **Chief integration**: PR #41 qpdf corpus, #42 Terminal
+  a11y, #43 Paint a11y, #44 Text Editor a11y, #45 Task
+  Manager a11y (macOS CI test bug fixed chief-side:
+  synthetic row seeded where no process sampler exists),
+  #46 SILK stages 1-2 (supersedes PR #30 stage 1), #48
+  HE-AAC SBR stage-1 parsing. PR #47 RAR4 v29 compressed
+  skipped as fully duplicated by round-6 404b2cf (more
+  complete local implementation). Gallery 1183 to 1195
+  PNGs (+12 a11y-focus Light/Dark/Glass); sha256 audit
+  finds no new exact duplicates.
+
+### Added (HE-AAC SBR stage-1 parsing, 2026-12-17)
+- **Media**: SBR extension payloads in AAC fill elements
+  are now stage-1 parsed (`aac_sbr`): CRC form located
+  (not verified), header fields with extra-group spec
+  defaults, single/channel-pair coupling, the full
+  time/frequency grid for all four frame classes and
+  envelope/noise delta-coding flags, attached to the
+  decoded raw data block and flagged as unapplied.
+  Synthetic spec-syntax tests only — no HE-AAC encoder is
+  available on the VM (ffmpeg's native AAC encoder is
+  LC-only), so an encoder-produced fixture is still owed.
+  Envelope/noise Huffman decoding, master band tables,
+  QMF high-band reconstruction and Parametric Stereo are
+  not implemented; no HE-AAC PCM is claimed and AAC stays
+  indexed-only. No UI change, no new dependencies.
+
+### Added (Task Manager keyboard + AT-SPI accessibility, issue #9)
+- **Task Manager**: adopted `SuiteA11y` — theme radios,
+  Refresh, tabs, summary cards, search, sort headers, visible
+  process rows and Suspend/Priority/End/Force actions register
+  names/roles/states (armed/disabled included); Tab/Shift+Tab
+  traversal with visible ring, roving arrows with selection
+  following focus, Alt+R/Alt+S, Enter/Space activation, AT
+  Action/EditableText/Selection routing, AT-SPI publishing on
+  Unix, high-contrast/reduced-transparency palette. Typing
+  searches only while search is focused; process actions are
+  disabled off the Processes tab. New
+  `CRABBY_TM_RENDER_STATE=a11y-focus` Light/Dark/Glass shots
+  (gallery 1090 to 1093). Honest limit: no real Orca/AT-SPI
+  desktop verification; only visible rows are in the tree.
+
+### Added (Text Editor keyboard + AT-SPI accessibility, issue #9)
+- **Text Editor**: adopts `SuiteA11y` — tabs, toolbar,
+  find/replace, path/go-to fields (modal-contained), outline
+  symbols, minimap and status bar register name/role/state;
+  F6 chrome-focus mode (plain Tab still indents/expands
+  snippets), Tab/arrows traverse, Enter/Space activates,
+  AT-SPI tree published on Unix with Action/Focus/
+  EditableText/Selection routing. Light/Dark/Glass
+  a11y-focus screenshots added (gallery 1090 to 1093).
+  Honest limits: no real Orca verification; document text
+  is not yet a screen-reader text object (editor surface
+  named with file + caret only).
+
+### Accessibility (Paint keyboard + AT-SPI, issue #9)
+- **Paint**: adopted `SuiteA11y` — every control registers
+  semantically (tools/palette/brush size as radio groups,
+  layers/font families as list items, toggles with checked
+  state, path/hex/font-search as text fields, sliders named
+  with values, canvas as a named image), Tab/Shift+Tab +
+  roving arrows + Alt access keys + Enter/Space work, arrows
+  move a canvas cursor and Enter applies the current tool,
+  the font picker is modal for keyboard/AT, and the audited
+  tree is published to the Unix AT-SPI bridge with
+  Action/Focus/EditableText/Selection/Value commands routed
+  through the same activation paths. Layer eye toggles are
+  now actually hit-testable (row/eye push order fixed).
+  Light/Dark/Glass focus shots added (gallery 1093). Honest
+  limit: no real Orca/AT-SPI desktop verification; canvas
+  pixels and text-object contents are not exposed beyond the
+  named canvas.
+
+### Added / Fixed (Terminal keyboard + AT-SPI accessibility, issue #9)
+- **Terminal**: adopts `SuiteA11y` (Clock/Notes pattern).
+  Tabs/close/new-tab, split toggles, profile launchers, panes,
+  pane-close, find field + prev/next/close and the status bar
+  register names/roles/states via `push_semantic`. F6 enters
+  chrome-focus mode (Tab/arrows traverse, Enter/Space
+  activates, Esc returns) so plain Tab still reaches the
+  shell; AT-SPI tree published per redraw with Action/Focus/
+  EditableText/Selection commands routed through the same
+  activation path. Light/Dark/Glass a11y-focus screenshots
+  added (gallery 1090 to 1093). Honest limits: no real
+  Orca/AT-SPI desktop verification on this VM; grid text is
+  not yet a screen-reader text object; bridge AT-SPI-only.
+
+### Added / Fixed (PDF qpdf producer corpus, 2026-12-17)
+- **PDF**: qpdf 12.4.2 producer corpus pinned (pikepdf
+  10.18.4 rewrites of the LibreOffice fixture, fixture tool
+  only): linearized, AES-256 R6 (user/owner passwords),
+  object-stream, and linearized+R6 shapes open, decrypt,
+  extract text, and validate hint tables clean, cross-checked
+  with poppler. The corpus exposed over-strict hint
+  validation: `/Linearized 1` (integer form) is accepted,
+  and Contents-length / shared-reference-id cross-checks
+  were dropped because qpdf writes placeholder values there
+  that would flag every qpdf-linearized file. Acrobat-produced
+  and true hybrid /XRefStm producer files remain owed. No UI
+  change, no new dependencies.
+
+### Added (Text Editor LSP client, 2026-12-17)
+- **Text Editor**: opt-in Language Server Protocol client (new
+  `lsp` module, pure Rust, no new dependencies): own bounded
+  JSON + `Content-Length` JSON-RPC framing, initialize handshake
+  advertising only implemented capabilities (full sync, didSave,
+  publish-diagnostics, hover, completion without snippets,
+  definition with link support, UTF-16 positions),
+  didOpen/didChange/didClose/didSave with version tracking,
+  diagnostics squiggles + gutter dots + Problems panel,
+  Ctrl+Space completion popup, Ctrl+K Ctrl+I hover card, F12
+  go-to-definition. Server requests are answered honestly
+  (`workspace/configuration` nulls, `workspace/applyEdit`
+  refused, unknown methods MethodNotFound). Nothing spawns by
+  default: set `CRABBY_EDIT_LSP_CMD="rust-analyzer"` (whitespace
+  split, no shell quoting); no server is bundled. Verified by
+  9 new unit tests (94 in the crate) with an in-memory fake
+  server plus a real-process probe against an independent
+  Python fake server (initialize/initialized/didOpen); no real
+  language server was available on the VM, so rust-analyzer
+  interop is still owed. Limits: no incremental sync, rename,
+  references, formatting, code actions, semantic tokens or
+  workspace edits; hover/completion/definition block the UI up
+  to their 3 s timeout. Light/Dark/Glass
+  `screenshots/apps/text-editor/editor-lsp-*.png` (labelled
+  sample diagnostics, `CRABBY_EDIT_LSP=1` demo scene).
+
+### Added (Store disk-space preflight, 2026-12-17)
+- **Store**: verified installs now check disk space before
+  downloading anything. New `preflight` module models peak
+  need (staged + installed copies coexist, +1 MiB margin;
+  a delta shrinks the transfer, not the peak) and probes real
+  free space (`statvfs` f_bavail on Linux,
+  `GetDiskFreeSpaceExW` on Windows; macOS honestly
+  "unchecked", never "enough"). A known shortfall refuses
+  pre-download, at staging, and at the install copy with
+  exact needed/free/shortfall numbers
+  (`RemoteError::InsufficientSpace`); the install plan gains
+  a "Check disk space" step fed by the real stage-volume
+  probe, and `--view plan` is a labeled test-signed demo of
+  that panel (execution refused, nothing persists), with
+  Light/Dark/Glass `apps/store/store-disk-preflight-*.png`.
+  Plan panel rows compacted so a five-step update plan fits
+  at 760px instead of silently vanishing; headline arrow
+  glyph fixed. No new dependencies, no telemetry; no
+  production store server/signing key exists yet, unchanged.
+
+### Added (Paint selection transforms, 2026-12-17)
+- **Paint**: the rectangular selection's contents can now be
+  transformed on the active layer — flip horizontal/vertical,
+  rotate 90° CW/CCW, scale 50%/200% about the selection
+  centre (premultiplied-alpha bilinear resampling, so
+  transparent pixels do not bleed colour), arrow-key nudge
+  (1 px, Shift 10 px), and Ctrl+A select all. The Select
+  tool swaps the brush-size block for a Transform panel.
+  Flips/rotations/moves are pixel-exact (the transformed
+  bounding box replaces what was under it); a transform
+  whose result would leave the canvas is refused with no
+  mutation and no undo step, never silently clipped. Text
+  objects and layer masks are not transformed, and there
+  is no free-angle rotate/skew or drag-handle scaling yet.
+  Core `Canvas::transform_region` / `SelectionTransform` /
+  `Canvas::scaled` / `rotate_90_ccw`, new `--view selection`
+  QA state with Light/Dark/Glass screenshots (Paint 30 to
+  33, visually inspected). No new dependencies.
+
+### Added (Calculator keyboard/AT-SPI accessibility, 2026-12-17)
+- **Calculator**: full `SuiteA11y` wiring on the Clock/Notes
+  pattern, closing the last core-suite app with no
+  accessibility support. Every control on all six tabs now
+  registers a spoken name/role/state via `push_semantic`
+  (keypad keys announce as words, radio groups for
+  unit/base/word choices, toggle bits and graph visibility,
+  disabled memory and out-of-base hex digits, history as a
+  list); Tab/Shift+Tab traverse with a visible focus ring,
+  arrows move within roving groups and select tabs, Alt+C
+  jumps to Copy, and Enter/Space activate the
+  keyboard-focused control while typing or clicking keeps
+  Enter=evaluate. The semantics tree publishes to the
+  AT-SPI bridge on Unix (`CRABBY_A11Y_DISABLE=1` opts out),
+  with Action/Focus/Selection and EditableText for the
+  expression, graph, unit-value and dataset fields routed
+  through the same activation paths; high-contrast and
+  reduced-transparency preferences come from the shared
+  settings file. The audit caught a real bug: the hex digit
+  C key was wired as Clear (duplicate `prog-clear` id) and
+  now enters digit C. New `CRABBY_CALCULATOR_RENDER_STATE=
+  a11y-focus` QA state with Light/Dark/Glass
+  `calculator-a11y-focus-*.png` screenshots (Calculator 15
+  to 18, visually inspected; gallery index untouched for
+  the integrator). Limits: not verified with a real screen
+  reader, result is part of the expression field name
+  rather than a live region, no new dependencies.
+
+### Added (Image Viewer animated WebP playback, 2026-12-17)
+- **Image Viewer**: animated WebP files now play every
+  composited frame instead of silently showing the first
+  frame. New window-free `anim` module unifies GIF and WebP
+  playback (format-neutral frames/delays/loop count over the
+  render decoders) with a pure playback state machine:
+  authored per-frame delays (20 ms floor), loop counts
+  honoured for both formats (GIF NETSCAPE2.0 and WebP ANIM;
+  a GIF with no looping extension now plays once per spec
+  instead of looping forever), finite animations hold their
+  last frame, and `P` pauses/resumes/replays. Canvas chip
+  shows format, frame position and loop behaviour; Info
+  panel gains Animation/Frame rows; `--info` prints the
+  animation summary. Light/Dark/Glass
+  `apps/image-viewer/viewer-anim-*.png` (demo view with
+  labelled synthetic frames). Limits: frames are fully
+  composited in memory (no streaming), APNG still shows its
+  default image, no new dependencies.
+
+### Fixed (PDF third-party-reader interop, 2026-12-17)
+- **PDF**: Crabby-written incremental updates checked
+  against poppler 24.02, Ghostscript 10.02.1 and
+  LibreOffice 24.2 (bake over the sample, object-stream,
+  hybrid, linearized and LibreOffice-producer documents;
+  sign over sample and LibreOffice documents). Three real
+  defects found and fixed: the bake trailer dropped
+  `/Info`/`/ID`, so poppler showed no Title/Author for
+  baked files (now carried forward, shared with signing);
+  baked annotations had no `/AP` appearance streams, so
+  rendering depended on each reader generating its own
+  (highlight multiply-blend, underline/strikeout rules,
+  free-text box + wrapped text, note icon now written);
+  the signature `/M` date was malformed (`D:...Z00'00'`,
+  now `D:...Z`). Committed fixtures with provenance in
+  `crates/crabby-pdf/tests/fixtures/` (Crabby-baked,
+  Crabby-signed, plus a LibreOffice encrypted R3 producer
+  fixture with restricted permissions — the first
+  encrypted fixture not from Ghostscript), in-repo
+  reopen/decrypt/import/verify tests, and a repeatable
+  external check script that skips absent tools honestly.
+  Honest limit unchanged: poppler `pdfsig`/NSS and OpenSSL
+  3.0 cannot validate Ed25519 CMS (RFC 8419) signatures —
+  field, signer, ranges and coverage parse, and the CMS
+  math verifies via `openssl pkeyutl`; an ECDSA/RSA path
+  needs a new audited dependency. Acrobat/qpdf corpus
+  (AES-256 R6, linearized, hybrid) still owed: no producer
+  for those exists on the QA VM. No UI change, no
+  screenshots, no new dependencies.
+
+### Added / Fixed (core-suite round 6 + worker PRs #32-40, 2026-12-17)
+- **Archive**: RAR4 unpack-version-29 compressed entry
+  decoding (LZSS + Huffman; PPMd/VM-filter/solid and older
+  unpack versions stay honest Unsupported), complementing
+  worker PR #36 RAR4 AES-128 encrypted stored + header
+  decryption below. Together with RAR5 compressed (round
+  5) and RAR5 AES-256 (PR #25), RAR reading now covers
+  stored/compressed/encrypted-stored for both generations;
+  encrypted compressed (decrypt-then-unpack) and solid
+  archives remain Unsupported. No WinRAR-produced archive
+  was available; fixtures are spec-crafted / hashcat-
+  cross-checked as noted per entry.
+- **Backup**: file mode + mtime recorded and restored,
+  metadata-only repair.
+- **Browser**: Promise combinators (all/race/allSettled/
+  any), adoption/thenables, finally, queueMicrotask, with
+  Light/Dark/Glass screenshots (Browser 74 to 77).
+- **Calendar**: RFC 6578 CalDAV sync-collection
+  incremental sync, with screenshots (Calendar 36 to 39).
+  Real-server proof still owed.
+- **Explorer**: FTP recursive folder download and delete
+  end to end, with network screenshots (network 3 to 6).
+  Real-server proof still owed.
+- **Mail**: DSN (RFC 3461) + SMTPUTF8 (RFC 6531) at the
+  protocol layer.
+- **Media**: AAC TNS filtering (profile-aware band/order
+  limits) integrated as the TNS stage of worker PR #35
+  (PNS/intensity + AAC-LC ADTS playback, below); H.264
+  stage-1 structure parsing (PR #38, below).
+- **Office**: Writer .odt export (ODF package, importer
+  round-trip, LibreOffice-checked), with screenshots
+  (Office 45 to 48).
+- **Screenshots**: Notes 36 to 45 (PR #32), Clock 27 to 36
+  (PR #33), Terminal 27 to 36 (PR #34), Clipboard 33 to 36
+  a11y-focus (PR #40); with round-6 shots the gallery goes
+  1126 to 1168 PNGs, index recounted against disk, sha256
+  audit finds no new exact duplicates. (Per-PR gallery
+  counts below were written against the parallel 1090
+  base and reconcile here.) Duplicate PRs #31/#39 were
+  verified already-in-main and skipped.
+- No new dependencies, no telemetry, no spending.
+
+### Added (Clipboard screenshot states, 2026-12-17)
+- **Clipboard**: three new QA render states
+  (`CRABBY_CLIPBOARD_RENDER_STATE=pinned|watch|revealed`)
+  through the real filter/watch/reveal paths, with
+  Light/Dark/Glass screenshots (Clipboard 24 to 33, gallery
+  1117 to 1126, visually inspected; PNGs rendered by
+  the integrator, the branch carried the render states
+  only).
+  No behaviour change beyond render-state plumbing.
+
+### Added (SILK/Hybrid Opus stage-1 parsing, 2026-12-17)
+- **Media**: new `silk` module parses the Opus LP layer
+  (RFC 6716 §4.2) through the first frame's LSF stage-1
+  index: config derivation (bandwidth, internal rate,
+  frames/subframes, LPC order), VAD/LBRR header bits,
+  per-frame LBRR flags, stereo prediction weights (Q13)
+  and mid-only flag, frame type, subframe log/linear gains,
+  and the normalized-LSF stage-1 index, reusing the CELT
+  range decoder. Verified on new FFmpeg/libopus fixtures
+  (SILK NB, NB 60 ms, WB stereo with FEC/LBRR, Hybrid SWB)
+  plus the existing Hybrid/SILK fixture; header bits match
+  the RFC's MSB-extraction property. This is not PCM
+  synthesis: LSF stage-2/reconstruction, pitch/LTP,
+  excitation, LPC synthesis, unmixing, resampling, and the
+  Hybrid CELT band remain missing, and Opus stays
+  indexed-only (`decodable()` false). Tables transcribed
+  from RFC 6716 Tables 4, 6–14; provenance of the larger
+  remaining SILK tables is a coordinator decision. No UI
+  change, no screenshots, no new dependencies.
+
+### Added (Task Manager screenshot states, 2026-12-16)
+- **Task Manager**: new headless QA render states
+  `CRABBY_TM_RENDER_STATE=end-confirm` (armed End-task
+  confirmation, arming only — never signals) and `=search`
+  (process table filtered through the real query path), plus
+  Light/Dark/Glass screenshots for those and the existing
+  `io-unreadable` Resource Monitor state (counters unreadable
+  with reasons, no invented rates). Task Manager coverage
+  21 to 30 shots, gallery 1108 to 1117 PNGs, index recounted
+  against disk, sha256 audit finds no exact duplicates. No
+  behaviour change, no new dependencies. Headless VM renders
+  only; no real-hardware claim.
+
+### Added (Paint screenshot coverage, 2026-12-16)
+- **Paint**: screenshot QA states for the radial gradient
+  (`--view gradient`, applied through the real
+  `gradient_fill` drag-commit path), filled shapes
+  (`--view shapes`: rounded rectangle, ellipse, triangle,
+  star with Fill shapes on) and the existing selected
+  editable-text state (`--view text-selected`, previously
+  uncaptured), each in Light/Dark/Glass
+  (`paint-{gradient,shapes,text-selected}-{light,dark,glass}.png`,
+  Paint 21 to 30 shots, gallery 1099 to 1108). All nine
+  visually inspected; no clipping or overlap. Screenshot
+  states only — no Paint behaviour changed. Headless VM
+  renders at fixed 1280x820; no real-hardware/high-DPI
+  claim.
+
+### Added (Text Editor screenshot coverage, 2026-12-17)
+
+- Three new demo render states (`CRABBY_EDIT_FIND`,
+  `CRABBY_EDIT_SNIPPET`, `CRABBY_EDIT_OPEN`) and 9
+  Light/Dark/Glass screenshots: find/replace with
+  case-sensitive + whole-word toggles and match count,
+  Tab-expanded `fn` snippet with placeholder selected, and
+  the open-file path card. Text Editor gallery 19 → 28,
+  total gallery 1090 → 1099 PNGs, index updated, sha256
+  audit finds no exact duplicates. No editor behavior
+  changed; demo/QA hooks only.
+
+### Added / Fixed (Archive RAR5 AES-256 decryption, 2026-12-16)
+- **Archive**: RAR5 AES-256 decryption for stored entries and
+  encrypted headers, including split-volume stored entries:
+  PBKDF2-HMAC-SHA256 key/hash-key/password-check derivation
+  (check value verified against the hashcat example), AES-256-CBC
+  over the audited foundation cipher, tweaked-CRC verification,
+  wrong-password refusal via the check value, and Archive app
+  password prompting only for decryptable entries. Fixtures
+  generated independently with Python hashlib + openssl and
+  pinned in core; no WinRAR-produced archive was available on
+  the VM. (Compressed RAR4 and RAR4 AES-128 landed round 6;
+  encrypted compressed remains list-only Unsupported.) No UI surface changed, so no new
+  screenshots; no new dependencies.
+
+### Added (Task Manager macOS I/O counters)
+- **Task Manager**: macOS network/disk I/O counter source
+  (Remaining #5). Network via the `NET_RT_IFLIST2` sysctl
+  (64-bit `if_data64` counters; down interfaces omitted,
+  loopback flagged), disk via IOKit `IOBlockStorageDriver`
+  `Statistics` dictionaries through CoreFoundation FFI
+  (driver-level rows, whole-device BSD names, a driver with
+  missing/malformed statistics fails the source rather than
+  understating the total). Mapped in
+  `resource::macos_resource_snapshot` with per-source
+  unavailable reasons, mirroring the Windows source. No new
+  dependencies; parsers unit-tested with synthetic buffers
+  and the FFI compile-checked for apple-darwin, but never
+  run on a real Mac. No UI change, no screenshots.
+
+### Added (Media: H.264 stage-1 structure parsing)
+
+### Added (Media: H.264 stage-1+2 structure + CAVLC macroblock parsing)
+- **H.264**: new `h264` module — Annex B and AVCC
+  length-prefixed NAL splitting, `avcC` parsing, RBSP
+  unescaping, bounded Exp-Golomb reader, SPS (profile/level,
+  chroma/bit depth, POC/frame-number config, cropped display
+  size, VUI timing/SAR/signal), PPS (CAVLC/CABAC, slice
+  groups, weighted prediction, QP, transform-8x8 extension)
+  and slice headers through QP/deblocking controls
+  (reference-list modification, prediction weights, MMCO),
+  plus Annex B access-unit grouping. Verified against
+  FFmpeg/libx264 High (CABAC, B-frames) and Constrained
+  Baseline (CAVLC) fixtures cross-checked with ffprobe;
+  truncation/mutation sweeps never panic. Honest limit: no
+  macroblock decoding — H.264 remains indexed-only, frames
+  still report `Unsupported`. No UI change, no screenshots,
+  no new dependencies.
+
+### Accessibility (Clipboard keyboard + AT-SPI wiring, issue #9)
+- **Clipboard** adopts `SuiteA11y` on the Clock/Notes
+  pattern: every control registers accessible
+  name/role/selected/checked/disabled state (theme radios,
+  Capture, Watch toggle, filter/entry roving lists with
+  pin/copy buttons, search/manual text fields, detail
+  actions, transform row, insights overlay; sensitive
+  entries named by masked preview only), Tab/Shift+Tab
+  traversal with visible focus ring, roving arrows with
+  selection following focus, Alt+C/W/F/I mnemonics,
+  Enter/Space activation, AT-SPI tree publishing on Unix
+  with Action/Focus/EditableText/Selection commands routed
+  through the same activate path, high-contrast palette
+  honoured. Legacy Ctrl+F/T/U/P, Up/Down and Enter-copy
+  preserved. Tests: `cargo test -p crabby-clipboard` 19 lib
+  + 8 bin passed (5 new a11y tests). Screenshots:
+  `clipboard-a11y-focus-{light,dark,glass}.png` (gallery
+  1090 to 1093, Clipboard 24 to 27; counts reconcile if
+  parallel screenshot PRs merge first). Honest limit: no
+  real Orca/screen-reader verification; AT-SPI only.
+
+### Added (Archive RAR4 AES-128 decryption, 2026-12-17)
+- **Archive**: AES-128-encrypted RAR4 stored entries and
+  header-encrypted RAR4 archives (unpack version 29+) now
+  decrypt with a password through core's `*_with_password`
+  RAR APIs and the Archive app's existing password prompt
+  (read/preview/test/extract, incl. split-volume stored
+  entries and volume-set loading). RAR 3.x SHA-1 key
+  derivation (262144 rounds, UTF-16LE password, per-file /
+  per-header 8-byte salts, IV bytes snapshotted from
+  intermediate digests) over the audited pure-Rust
+  `sha1`/`aes` crates; no new dependencies. There is no
+  password-check value, so a wrong password reports
+  wrong-password-or-corrupt via header/data CRC and extract
+  preflight writes nothing. Fixtures are spec-crafted with
+  Python hashlib + OpenSSL (non-ASCII password) and the KDF
+  is cross-checked against the published hashcat
+  mode-12500 example; no WinRAR-produced archive was
+  available to test. Compressed/solid encrypted RAR4 and
+  pre-AES cipher generations remain honest Unsupported
+  (RAR5 AES-256 landed separately as PR #25). No UI surface changed, so no new
+  screenshots.
+
+### Added / Fixed (Media AAC tools + playback)
+- **Media**: AAC TNS/PNS/intensity-stereo tools are now
+  applied (PNS noise at coded energy with cross-frame
+  generator state, intensity reconstruction, TNS AR
+  filtering from formula-dequantized reflection
+  coefficients) and AAC-LC mono/stereo ADTS streams play:
+  `AacDecoder` streams interleaved PCM and seeks with
+  overlap priming. Against ffmpeg's decode of the pinned
+  fixtures, stereo RMS error is 3.8e-4 (58 dB SNR; 43 dB
+  before tools), mono 3.3e-4 (59 dB). Honest limits:
+  HE-AAC SBR/PS not applied (LC core plays), multichannel
+  and Main/SSR/LTP AAC and MP4/M4A AAC remain
+  indexed-only with named reasons. No UI change, no new
+  dependencies.
+
+### Added / Fixed (Calendar keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Calendar**: adopted `SuiteA11y` over a semantic hit
+  registry rebuilt each draw in Tab order (theme/view
+  radios, search, toolbar, mini-calendar days, calendar
+  visibility checkboxes, upcoming reminders, sync/week-start,
+  visible month/week/day/agenda days and events, search
+  results, reminder banner), replacing manual click
+  geometry: pointer, Tab/Shift+Tab traversal with visible
+  ring, roving-group arrows (spatial day grids; selection
+  follows focus for theme/view/days only), Alt mnemonics,
+  Enter/Space and AT Action/EditableText/Selection commands
+  all route through one `activate` path, and the audited
+  tree is published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Dialogs (event form
+  with steppers/unit cyclers, event detail, CalDAV with
+  conflict resolution) are modal in the registry with
+  focus-on-open and return-focus-on-close; the CalDAV
+  password name carries only its character count. Legacy
+  arrows/PageUp/PageDown/Home/type-to-search/Ctrl+N are
+  preserved outside roving groups. High-contrast palette
+  honoured. Light/Dark/Glass
+  `apps/calendar/calendar-a11y-focus-*.png` (gallery
+  1090 to 1093, Calendar 36 to 39). Honest limit: no real
+  Orca/AT-SPI desktop verification; issue #9 stays open.
+
+### Added (Archive keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Archive**: adopted `SuiteA11y` over a semantic hit
+  registry rebuilt each frame in Tab order — command bar,
+  create-queue remove controls, filter entry,
+  Sort/Preview/overwrite, visible entry rows as a roving
+  list with selected state, status bar, honest disabled
+  states. Tab/Shift+Tab traversal with visible focus ring,
+  arrows/Home/End/PageUp/PageDown with selection following
+  focus (paging/edge arrows scroll so every entry is
+  reachable), Alt+E/T/I/P/F mnemonics, Enter/Space and AT
+  Action/EditableText/Selection commands through the same
+  activate path as pointer clicks, semantics tree published
+  to the AT-SPI bridge on Unix, high-contrast palette
+  honoured; legacy E/T/I/P, Ctrl+F and Ctrl+click
+  multi-select preserved. Inspect/preview/password dialogs
+  are modal in the registry (focus lands inside, returns on
+  close; inspect/preview gained visible Close buttons); the
+  password field's accessible name carries only a character
+  count — the password never reaches the tree, status, or
+  logs (test-asserted), and AT SetText lands in the masked
+  prompt buffer only. Honest limits: no real Orca/AT-SPI
+  desktop verification (issue #9 stays open for that), only
+  visible rows in the tree, no caret/selection interface,
+  multi-select pointer-only. Light/Dark/Glass
+  `apps/archive/archive-a11y-focus-*.png` (gallery 1090 to
+  1093). No new dependencies.
+
+### Added (Backup keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Backup**: adopts `SuiteA11y` on the Clock/Notes pattern —
+  every control registers name/role/selected/checked/disabled
+  via `push_semantic` in Tab order (theme radios, header
+  Back up / Run demo backup, visible job rows with status,
+  schedule, last run, snapshot, files and size, Previous/Next
+  paging, selected-job detail, Back up/Verify/Restore/Health,
+  status bar). Tab/Shift+Tab traverse with a visible focus
+  ring, arrows move within theme/job/conflict-policy roving
+  groups with selection following focus (job arrows step past
+  the visible rows), Alt+B/V/R/H/P/N mnemonics, Enter/Space
+  activates, and AT-SPI Action/Focus/Selection commands route
+  through the same activation path as pointer clicks; the
+  audited tree is published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Restore-plan and Health
+  dialogs are modal in the registry with focus-on-open and
+  return-on-close; palette honours high contrast / reduced
+  transparency. Disabled Previous/Next clicks are now refused
+  instead of drifting the selection. New render state
+  `CRABBY_BACKUP_RENDER_STATE=a11y-focus`; Light/Dark/Glass
+  `screenshots/apps/backup/backup-a11y-focus-*.png`. Honest
+  limits: no real Orca/AT-SPI desktop verification, only
+  visible job rows in the tree, detail/history/health as
+  summary labels, no EditableText (Backup has no text fields).
+  plus Annex B access-unit grouping. Stage 2 adds the CAVLC
+  macroblock layer for I slices (`parse_cavlc_i_slice`):
+  mb_type (I_NxN / I_16x16 / I_PCM), resolved Intra_4x4
+  modes, intra chroma mode, coded block pattern,
+  mb_qp_delta tracking and CAVLC residual coefficient levels
+  in scan order (luma, Intra16x16 DC/AC, chroma DC/AC),
+  consuming slice data exactly to the RBSP trailing stop
+  bit. CABAC and P/B/SP/SI macroblock layers, field/MBAFF,
+  slice groups, non-4:2:0 chroma and Intra_8x8 report
+  `Unsupported` naming the feature. Verified against
+  FFmpeg/libx264 High (CABAC, B-frames) and Constrained
+  Baseline (CAVLC) fixtures cross-checked with ffprobe and
+  FFmpeg `-debug mb_type`/`-debug qp` (exact macroblock
+  type/QP sequences and coefficient counts pinned), plus an
+  all-intra two-slices-per-picture Baseline fixture;
+  truncation/mutation sweeps never panic. Honest limit: no
+  picture reconstruction (prediction, inverse
+  transform/quantisation, motion compensation, loop filter
+  all missing) — H.264 remains indexed-only, frames still
+  report `Unsupported`. No UI change, no screenshots, no
+  new dependencies.
+
+### Added / Fixed (Backup screenshot states, issue #11, 2026-12-17)
+- **Backup**: `CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+  restore-empty|verified` selects the headless-render state
+  (unset keeps the legacy health-dialog demo render), and the
+  gallery gains the three missing Backup states in
+  Light/Dark/Glass: restore-plan dialog over a real demo
+  snapshot, the honest no-snapshot restore dialog, and the
+  post-Verify status (Backup 18 to 27 shots, gallery 1090 to
+  1099). Visual inspection caught the restore-plan summary's
+  third line running under the dialog buttons; the summary
+  block moved up clear of both the policy rows and buttons.
+  Demo states write only to the temp demo folder, as before.
+
+### Added / Fixed (AAC hardening: ADTS CRC verification, 2026-12-17)
+- **Media**: ADTS CRC-16 is now verified
+  (`verify_adts_frame_crc`) over the spec's protected bits
+  (header, first 192 bits of each SCE/CPE/LFE, first 128
+  bits of a CPE's second ICS, all of any DSE; multi-block
+  frames: header CRC over the position table plus per-block
+  CRCs), with element spans recorded by the spectral parser
+  to locate those regions. `AdtsHeader::header_length` now
+  accounts for the multi-block position table instead of
+  assuming 9 bytes for every protected frame, the index
+  counts CRC-protected frames, and `cues_every` no longer
+  steps arithmetically by tiny intervals. Derived CRC
+  fixtures (mono/stereo/multi-block, CRCs from an
+  independent Python implementation; no VM encoder writes
+  ADTS CRCs) and truncation/mutation no-panic sweeps over
+  the ADTS index, CRC verifier, spectral decoder and
+  AudioSpecificConfig. Honest limits: coupling/program-
+  config blocks report Unsupported (no verdict), syntax-
+  breaking corruption reports Malformed rather than
+  Mismatch, AAC playback remains indexed-only. No UI
+  change, no new dependencies.
+
+### Added (Calendar screenshot states, issue #11, 2026-12-17)
+- **Calendar**: day-view, agenda-view and search-results
+  screenshot states in Light/Dark/Glass
+  (`apps/calendar/calendar-{day,agenda,search}-*.png`, demo
+  data via the existing `--view`/`--search` render helpers,
+  palette-quantized, visually inspected; Calendar 36 to 45
+  shots, gallery 1090 to 1099). No code or UI change.
+
+### Added (Archive screenshot states, issue #11)
+- **Archive**: `CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches`
+  drives the sample archive into the missing listing states
+  (Documents filter sorted largest-first, three selected
+  entries with Replace-existing overwrite, honest
+  no-entries-match filter) for headless screenshot QA;
+  Light/Dark/Glass shots in `screenshots/apps/archive/`
+  (Archive 28 to 37, gallery 1090 to 1099), visually
+  inspected. No new dependencies.
+
+### Added (Clipboard screenshot states, issue #11)
+- **Clipboard**: `clipboard-{no-matches,manual-entry,
+  color-detail}-{light,dark,glass}.png` (honest empty search,
+  typed manual entry ready to add, colour swatch + RGB detail),
+  deliberately distinct from the pinned/watch/revealed set.
+  Render-state selection refactored into tested
+  `apply_render_state`; the empty list now says "No entries
+  match the current search or filter" instead of the
+  empty-history copy when a search/filter is active.
+  Clipboard 24 to 33 shots, gallery 1090 to 1099.
+
+### Added (Paint screenshot states, issue #11, 2026-12-17)
+- **Paint**: layers/selection/picker headless views
+  (`--view layers|selection|picker`) with Light/Dark/Glass
+  shots (Paint 21 to 30, gallery 1090 to 1099 on this
+  branch): hidden Background + 60% Multiply Sketch layer,
+  copied 217x139 selection, picker-sampled star colour in
+  Recent. Distinct from PR #28 gradient/shapes/text-selected.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+
+### Added (SILK/Hybrid Opus stage-1+2 parsing, 2026-12-17)
+- **Media**: new `silk` module parses the Opus LP layer
+  (RFC 6716 §4.2) through the first frame's LCG seed:
+  config derivation (bandwidth, internal rate,
+  frames/subframes, LPC order), VAD/LBRR header bits,
+  per-frame LBRR flags, stereo prediction weights (Q13)
+  and mid-only flag, frame type, subframe log/linear gains,
+  normalized-LSF stage-1 index, stage-2 residuals with
+  backwards-prediction dequantization, LSF interpolation
+  factor, pitch lag/contour, LTP periodicity/filter taps/
+  scaling, and LCG seed, reusing the CELT range decoder.
+  Verified on new FFmpeg/libopus fixtures (SILK NB, NB
+  60 ms, NB/WB 10 ms, MB, WB stereo with FEC/LBRR, Hybrid
+  SWB); voiced pitch lags land in range, interpolation
+  factor and stage-2 residual distributions match their
+  PDFs, which a desynced stream would not reproduce.
+  plus the existing Hybrid/SILK fixture; header bits match
+  the RFC's MSB-extraction property. This is not PCM
+  synthesis: LSF reconstruction/stabilization, excitation,
+  LPC/LTP synthesis, unmixing, resampling, and the Hybrid
+  CELT band remain missing, and Opus stays indexed-only
+  (`decodable()` false). Tables transcribed from RFC 6716
+  Tables 4, 6–22, 26, 29–43; provenance of the remaining
+  SILK tables (stage-1 codebooks, excitation) is a
+  coordinator decision. No UI
+  change, no screenshots, no new dependencies.
+
+### Added (Notes screenshot states, 2026-12-17)
+- **Notes**: `CRABBY_NOTES_RENDER_STATE=pinned|trash` QA states
+  (Pinned view; Trash view with permanent-delete confirmation
+  armed) and Light/Dark/Glass screenshots for those plus the
+  existing tag-entry state — Notes 36 to 45 shots, gallery
+  1090 to 1099. Screenshot states only; no behaviour change.
+
+### Added (Clock screenshot states, 2026-12-17)
+- **Clock**: three new QA render states
+  (`CRABBY_CLOCK_RENDER_STATE=world-sorted|timer-finished|focus-finished`)
+  driven through the real sort activation and tick/poll paths,
+  with Light/Dark/Glass screenshots
+  `screenshots/apps/clock/clock-{world-sorted,timer-finished,focus-finished}-*.png`
+  (Clock 39 to 48 shots). Screenshot
+  states only; no behaviour change, no new dependencies.
+
+### Added (Terminal screenshot states, 2026-12-17)
+- **Terminal**: three new QA render states with Light/Dark/
+  Glass screenshots (27 to 36, gallery 1090 to 1099):
+  `CRABBY_TERMINAL_SCROLLBACK=1` (numbered output scrolled
+  24 lines back, badge + scrollbar), `CRABBY_TERMINAL_ZOOM=1`
+  (20pt font zoom through the real clamp + status notice),
+  and `CRABBY_TERMINAL_PROFILE_MISSING=1` (PowerShell tab
+  through real profile resolution; explanatory where pwsh is
+  not installed, never silently substituted). Screenshot
+  states only; no behaviour change beyond render-state
+  plumbing, no new dependencies.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
@@ -32,6 +833,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   outline/thumbnail hint tables are bounds-checked by offset
   only; encrypted hint contents are skipped. No UI change, no
   new dependencies.
+
 ### Added / Fixed (Archive 7z third-party interop, 2026-12-16)
 - **Archive**: third-party 7z interop verified in both
   directions. Pinned fixtures written by py7zr 1.1.4 — plain
@@ -50,6 +852,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   real 7-Zip-binary archive has been read yet. No UI change,
   no new product dependencies (py7zr/libarchive-c were
   fixture/verification tools only).
+
 ### Docs (Dependency & supply-chain audit, 2026-12-16)
 - **Dependency audit (issue #11)**: full verified inventory of
   the shipped workspace in `docs/DEPENDENCY_AUDIT.md` — 62
@@ -65,6 +868,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   toolchain, unpinned cargo-audit install and dev-only Pillow;
   SHA-pinning actions is recommended follow-up. No dependency
   added, removed, or upgraded; no UI change, no screenshots.
+
 ### Added / Fixed (PDF LibreOffice producer corpus, 2026-12-16)
 - **PDF**: pinned a real LibreOffice 24.2.7.2 Writer producer
   fixture (tagged PDF 1.7, subset fonts with ToUnicode,
@@ -80,6 +884,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   corpus, AES-256 R6 producer file and hint-stream decoding
   remain open. No UI change, so no screenshots; no new
   dependencies.
+
 ### Added / Fixed (parser truncation/mutation tests, 2026-12-16)
 - **Archive/Calendar**: truncation/mutation no-panic tests
   (issue #10). Every truncation prefix and systematic
@@ -93,6 +898,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   sliced past the end of input when the final entry's data
   padding was truncated away. No UI change, no screenshots,
   no new dependencies.
+
 ### Added / Fixed (Clock keyboard + AT-SPI wiring, issue #9, 2026-12-16)
 - **Clock**: first suite app to adopt the shared `SuiteA11y`
   wiring end to end. Every control on every tab now registers
@@ -119,6 +925,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   need per-app adoption. Screenshots:
   `apps/clock/clock-a11y-focus-{light,dark,glass}.png`
   (gallery 1048 to 1051). No new dependencies.
+
 ### Fixed (Keyboard shortcuts docs verified, 2026-12-16)
 - **Docs (issue #6)**: the `docs/USER_GUIDE.md` keyboard
   shortcuts table was verified line by line against the
@@ -160,6 +967,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   asserts the partial plural-category contract, and CI runs the
   parity checker. This is not a native-speaker pass; issue #5
   stays open for that. No UI layout change, no new screenshots.
+
 ### Fixed / Added (Notes display-scale QA, issue #11, 2026-12-16)
 - **Notes**: screenshot refresh at 100%/125%/150% UI scale
   x Light/Dark/Glass (`screenshots/apps/notes/notes-scale*`,

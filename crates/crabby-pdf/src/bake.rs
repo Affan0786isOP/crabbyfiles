@@ -32,6 +32,17 @@
 //! annotations made by other tools can be edited here; baking
 //! with [`BakeMode::ReplaceExisting`] then swaps the page's
 //! `/Annots` to exactly the edited set instead of duplicating.
+//!
+//! Every baked annotation carries an `/AP` normal appearance
+//! stream, and the incremental trailer carries `/Info` and
+//! `/ID` forward from the previous trailer (ISO 32000
+//! §7.5.6). Both were missing until the 2026-12-17
+//! third-party-reader check: poppler/Ghostscript/LibreOffice
+//! read the update, but poppler showed no Title/Author for a
+//! baked file (latest trailer had no `/Info`), and markup /
+//! free-text rendering depended on each reader generating
+//! its own appearance. Appearance streams are drawn in page
+//! coordinates with `/BBox` equal to the annotation `/Rect`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -95,6 +106,30 @@ pub(crate) fn parse_ref(s: &str) -> Option<u32> {
     // Shared with scan: producers may write `47 0 R/Resources`
     // with no whitespace after the `R` keyword.
     crate::scan::parse_ref(s)
+}
+
+/// Trailer entries an incremental update must carry forward
+/// so the newest trailer alone still identifies the document:
+/// `/Info` (metadata; readers such as poppler do not fall
+/// back through `/Prev` for it) and `/ID` (document identity,
+/// also the encryption key seed on encrypted files, which
+/// we refuse to update anyway). Returns a ` /Info .. /ID ..`
+/// suffix (possibly empty) for the new trailer dict. Shared
+/// by bake and sign.
+pub(crate) fn trailer_carry_forward(data: &[u8]) -> String {
+    let mut suffix = String::new();
+    if let Some(info) = trailer_value(data, "Info").and_then(|v| parse_ref(&v)) {
+        suffix.push_str(&format!(" /Info {info} 0 R"));
+    }
+    if let Some(id) = trailer_value(data, "ID") {
+        let id = id.trim_start();
+        if id.starts_with('[') {
+            if let Some(close) = id.find(']') {
+                suffix.push_str(&format!(" /ID {}", &id[..=close]));
+            }
+        }
+    }
+    suffix
 }
 
 pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
@@ -434,6 +469,134 @@ pub(crate) fn fmt_num(v: f32) -> String {
 
 /// Append annotations as an incremental update. Returns the new
 /// full PDF bytes; the input is a strict prefix of the output.
+/// Normal appearance stream body for one annotation, drawn
+/// in page coordinates (`/BBox` = annotation `/Rect`, identity
+/// matrix): `(resources_dict, content_stream)`. Readers that
+/// generate their own markup appearance (poppler) render the
+/// same shapes; readers that do not (or print pipelines)
+/// previously showed nothing for free text and notes.
+fn appearance(kind: &AnnotationKind, height: f32) -> (String, String) {
+    fn col(c: HighlightColor) -> String {
+        let (r, g, b) = c.rgb();
+        format!(
+            "{:.3} {:.3} {:.3}",
+            r as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0
+        )
+    }
+    match kind {
+        AnnotationKind::Highlight { rects, color } => {
+            let mut content = format!("q /GS0 gs {} rg\n", col(*color));
+            for rect in rects {
+                content.push_str(&format!(
+                    "{} {} {} {} re f\n",
+                    fmt_num(rect.x),
+                    fmt_num(height - (rect.y + rect.h)),
+                    fmt_num(rect.w),
+                    fmt_num(rect.h)
+                ));
+            }
+            content.push_str("Q\n");
+            (
+                "<< /ExtGState << /GS0 << /Type /ExtGState /BM /Multiply /CA 0.45 /ca 0.45 >> >> >>"
+                    .to_string(),
+                content,
+            )
+        }
+        AnnotationKind::Underline { rects, color } | AnnotationKind::Strikeout { rects, color } => {
+            let strike = matches!(kind, AnnotationKind::Strikeout { .. });
+            let mut content = format!("q {} RG 1.5 w\n", col(*color));
+            for rect in rects {
+                let y = if strike {
+                    height - (rect.y + rect.h / 2.0)
+                } else {
+                    height - (rect.y + rect.h) + 1.0
+                };
+                content.push_str(&format!(
+                    "{} {} m {} {} l S\n",
+                    fmt_num(rect.x),
+                    fmt_num(y),
+                    fmt_num(rect.x + rect.w),
+                    fmt_num(y)
+                ));
+            }
+            content.push_str("Q\n");
+            ("<< >>".to_string(), content)
+        }
+        AnnotationKind::FreeText { rect, text, color } => {
+            let bottom = height - (rect.y + rect.h);
+            let mut content = format!(
+                "q {} rg {} {} {} {} re f 0 0 0 RG 0.75 w {} {} {} {} re S\n",
+                col(*color),
+                fmt_num(rect.x),
+                fmt_num(bottom),
+                fmt_num(rect.w),
+                fmt_num(rect.h),
+                fmt_num(rect.x),
+                fmt_num(bottom),
+                fmt_num(rect.w),
+                fmt_num(rect.h)
+            );
+            // Helvetica 11pt, naive wrap at ~0.5em average glyph
+            // width; text that does not fit is clipped by the
+            // rect, matching /Contents remaining authoritative.
+            let max_chars = (((rect.w - 8.0) / 5.5) as usize).max(1);
+            let mut lines: Vec<String> = Vec::new();
+            for para in text.lines() {
+                let mut line = String::new();
+                for word in para.split_whitespace() {
+                    if !line.is_empty()
+                        && line.chars().count() + 1 + word.chars().count() > max_chars
+                    {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(word);
+                }
+                lines.push(line);
+            }
+            content.push_str(&format!(
+                "BT /F1 11 Tf 0 0 0 rg {} {} Td 13 TL\n",
+                fmt_num(rect.x + 4.0),
+                fmt_num(height - rect.y - 14.0)
+            ));
+            for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    content.push_str("T*\n");
+                }
+                content.push_str(&format!("{} Tj\n", pdf_string(line)));
+            }
+            content.push_str("ET Q\n");
+            (
+                "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>"
+                    .to_string(),
+                content,
+            )
+        }
+        AnnotationKind::Note { at, .. } => {
+            let top = height - at.1;
+            let content = format!(
+                "q 1 0.85 0.3 rg {} {} 20 20 re f 0.6 0.45 0 RG 0.75 w {} {} 20 20 re S \
+                 0.35 0.28 0 rg {} {} 12 1.5 re f {} {} 12 1.5 re f {} {} 8 1.5 re f Q\n",
+                fmt_num(at.0),
+                fmt_num(top - 20.0),
+                fmt_num(at.0),
+                fmt_num(top - 20.0),
+                fmt_num(at.0 + 4.0),
+                fmt_num(top - 7.0),
+                fmt_num(at.0 + 4.0),
+                fmt_num(top - 11.0),
+                fmt_num(at.0 + 4.0),
+                fmt_num(top - 15.0)
+            );
+            ("<< >>".to_string(), content)
+        }
+    }
+}
+
 pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) -> Result<Vec<u8>> {
     if !data.starts_with(b"%PDF-") {
         return err("not a PDF file");
@@ -509,6 +672,8 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
             for ann in anns {
                 let num = next_obj;
                 next_obj += 1;
+                let ap_num = next_obj;
+                next_obj += 1;
                 let author = ann.author.as_deref().unwrap_or("Crabby PDF");
                 let resolved = if ann.resolved {
                     " /CrabbyResolved true"
@@ -558,7 +723,7 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
                         format!(
                             "<< /Type /Annot /Subtype /{subtype} /Rect [{} {} {} {}] \
                              /QuadPoints [{}] /C [{:.3} {:.3} {:.3}] /CA 0.45 /F 4 \
-                             /Contents {} /T {}{resolved} >>",
+                             /Contents {} /T {}{resolved} /AP << /N {ap_num} 0 R >> >>",
                             fmt_num(x0),
                             fmt_num(y0),
                             fmt_num(x1),
@@ -578,7 +743,7 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
                         format!(
                             "<< /Type /Annot /Subtype /FreeText /Rect [{} {} {} {}] \
                              /Contents {} /T {}{resolved} /DA (0 0 0 rg /Helv 11 Tf) \
-                             /C [{:.3} {:.3} {:.3}] /F 4 >>",
+                             /C [{:.3} {:.3} {:.3}] /F 4 /AP << /N {ap_num} 0 R >> >>",
                             fmt_num(rect.x),
                             fmt_num(bottom),
                             fmt_num(rect.x + rect.w),
@@ -594,7 +759,7 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
                         let top = height - at.1;
                         format!(
                             "<< /Type /Annot /Subtype /Text /Rect [{} {} {} {}] \
-                             /Contents {} /T {}{resolved} /Name /Comment /F 4 >>",
+                             /Contents {} /T {}{resolved} /Name /Comment /F 4 /AP << /N {ap_num} 0 R >> >>",
                             fmt_num(at.0),
                             fmt_num(top - 20.0),
                             fmt_num(at.0 + 20.0),
@@ -605,6 +770,47 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
                     }
                 };
                 write_obj(&mut out, num, &body);
+                let (resources, content) = appearance(&ann.kind, height);
+                let bbox = match &ann.kind {
+                    AnnotationKind::Highlight { rects, .. }
+                    | AnnotationKind::Underline { rects, .. }
+                    | AnnotationKind::Strikeout { rects, .. } => {
+                        let (mut x0, mut y0, mut x1, mut y1) =
+                            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                        for rect in rects {
+                            x0 = x0.min(rect.x);
+                            x1 = x1.max(rect.x + rect.w);
+                            y0 = y0.min(height - (rect.y + rect.h));
+                            y1 = y1.max(height - rect.y);
+                        }
+                        if rects.is_empty() {
+                            (0.0, 0.0, 0.0, 0.0)
+                        } else {
+                            (x0, y0, x1, y1)
+                        }
+                    }
+                    AnnotationKind::FreeText { rect, .. } => (
+                        rect.x,
+                        height - (rect.y + rect.h),
+                        rect.x + rect.w,
+                        height - rect.y,
+                    ),
+                    AnnotationKind::Note { at, .. } => {
+                        (at.0, height - at.1 - 20.0, at.0 + 20.0, height - at.1)
+                    }
+                };
+                let ap_body = format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [{} {} {} {}] \
+                     /Resources {} /Length {} >>\nstream\n{}\nendstream",
+                    fmt_num(bbox.0),
+                    fmt_num(bbox.1),
+                    fmt_num(bbox.2),
+                    fmt_num(bbox.3),
+                    resources,
+                    content.len(),
+                    content.trim_end()
+                );
+                write_obj(&mut out, ap_num, &ap_body);
                 refs.push(num);
             }
         }
@@ -646,7 +852,8 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
     }
     let new_size = next_obj.max(size);
     xref.push_str(&format!(
-        "trailer\n<< /Size {new_size} /Root {root} 0 R /Prev {prev_xref} >>\nstartxref\n{xref_at}\n%%EOF\n"
+        "trailer\n<< /Size {new_size} /Root {root} 0 R /Prev {prev_xref}{} >>\nstartxref\n{xref_at}\n%%EOF\n",
+        trailer_carry_forward(data)
     ));
     out.extend_from_slice(xref.as_bytes());
     Ok(out)
@@ -686,6 +893,41 @@ mod tests {
             104,
         );
         store
+    }
+
+    #[test]
+    fn bake_trailer_carries_info_and_id_and_annotations_have_appearances() {
+        // Third-party-reader regression (2026-12-17): poppler
+        // reads metadata from the newest trailer only, so an
+        // incremental trailer without /Info stripped the
+        // Title/Author from baked files; annotations without
+        // /AP rendered only where the reader generated its
+        // own appearance.
+        let pdf = sample_pdf();
+        let baked = bake_annotations(&pdf, &demo_store(), BakeMode::Append).unwrap();
+        let text = String::from_utf8_lossy(&baked);
+        let trailer = &text[text.rfind("trailer").unwrap()..];
+        assert!(trailer.contains("/Info 10 0 R"), "{trailer}");
+        assert_eq!(scan(&baked).title.as_deref(), Some("Crabby PDF Sample"));
+        // demo_store: highlight, note, underline, freetext.
+        assert_eq!(text.matches("/AP << /N ").count(), 4);
+        assert!(
+            text.contains("/BM /Multiply"),
+            "highlight appearance blends"
+        );
+        assert!(
+            text.contains("/Subtype /Form"),
+            "appearance is a form XObject"
+        );
+
+        // /ID carries forward too when the source has one.
+        let with_id = String::from_utf8_lossy(&pdf)
+            .replacen("/Info 10 0 R >>", "/Info 10 0 R /ID [<abcd><ef01>] >>", 1)
+            .into_bytes();
+        let baked = bake_annotations(&with_id, &demo_store(), BakeMode::Append).unwrap();
+        let text = String::from_utf8_lossy(&baked);
+        let trailer = &text[text.rfind("trailer").unwrap()..];
+        assert!(trailer.contains("/ID [<abcd><ef01>]"), "{trailer}");
     }
 
     #[test]

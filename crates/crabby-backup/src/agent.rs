@@ -92,6 +92,7 @@ pub struct SnapshotView {
     pub created_unix: u64,
     pub files: usize,
     pub empty_dirs: usize,
+    pub symlinks: usize,
     pub bytes: u64,
 }
 
@@ -170,6 +171,7 @@ impl AgentApi {
                 created_unix: s.manifest.created_unix,
                 files: s.manifest.files.len(),
                 empty_dirs: s.manifest.empty_dirs.len(),
+                symlinks: s.manifest.symlinks.len(),
                 bytes: s.manifest.total_bytes(),
             })
             .collect())
@@ -494,7 +496,7 @@ impl AgentApi {
         }
         match execute_restore(&plan) {
             Ok(report) => {
-                self.log(now, "execute_restore", format!("{} -> {}: {} copied, {} overwritten, {} renamed, {} skipped", plan.snapshot_id, plan.target_root.display(), report.copied, report.overwritten, report.renamed, report.skipped), true, "overwritten files cannot be restored from the target; the snapshot itself is unchanged");
+                self.log(now, "execute_restore", format!("{} -> {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only", plan.snapshot_id, plan.target_root.display(), report.copied, report.overwritten, report.renamed, report.skipped, report.metadata_updated), true, "overwritten files cannot be restored from the target; the snapshot itself is unchanged");
                 Ok(report)
             }
             Err(e) => {

@@ -3,6 +3,9 @@
 //! frameworks, no webview).
 //!
 //! The library half is window-free and fully unit-tested:
+//! - [`anim`]: animated GIF/WebP/APNG playback model (composited
+//!   frames, loop counts, pause/replay) over the render decoders
+//!   plus an own APNG compositor (dispose/blend ops).
 //! - [`gallery`]: sibling-image discovery, natural sort, navigation.
 //! - [`view`]: zoom/pan/rotate transform + bilinear blitter.
 //! - [`exif`]: camera/lens/exposure/GPS from JPEG/PNG/WebP/TIFF.
@@ -23,6 +26,7 @@
 //! slideshow, drag-and-drop, paste.
 
 pub mod agent;
+pub mod anim;
 pub mod edit;
 pub mod exif;
 pub mod filters;
@@ -35,6 +39,7 @@ pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     EditOutcome, ExifReport, ImageSummary, ViewState,
 };
+pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 pub use edit::{
     auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,
     EditStack, ExportFormat, Histogram,

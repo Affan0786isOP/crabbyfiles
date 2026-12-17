@@ -19,7 +19,11 @@
 //! - [`index`]: persistent search index (own binary format,
 //!   incremental mtime-pruned updates, folder sizes)
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
-//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z
+//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR
+//!   with `*_with_password` variants for encrypted entries/headers
+//! - [`zipcrypto`]: ZipCrypto + WinZip AES ZIP entry decryption (no writer)
+//! - [`password_prompt`]: masked one-shot password prompt state machine
+//!   (scrubbed, never retained) shared by Explorer and the Archive app
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
 //! - [`lzma`]: LZMA1 decoder + encoder, LZMA2 decoder (range coder, rep matches, resets)
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
@@ -27,8 +31,10 @@
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
-//!   RAR4 stored entries readable, incl. split volume sets;
-//!   RAR4-compressed/solid/encrypted are honest `Unsupported`)
+//!   RAR4 stored + unpack-version-29 compressed entries
+//!   readable, incl. split volume sets and AES encrypted
+//!   stored/compressed entries with a password; solid/PPMd/
+//!   VM-filter are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
 //!   + Noise-style XXpsk0 encrypted TCP transfer, trusted-device
 //!   TOFU store, pause/resume/cancel transfer control)
@@ -66,6 +72,7 @@ pub mod net;
 pub mod ntfs_acl;
 pub mod opqueue;
 pub mod ops;
+pub mod password_prompt;
 pub mod permissions;
 pub mod preview;
 pub mod qr;
@@ -84,6 +91,7 @@ pub mod update;
 pub mod viewport;
 pub mod watch;
 pub mod xz;
+pub mod zipcrypto;
 pub mod zstd;
 
 pub use agent::{
@@ -147,10 +155,14 @@ pub use permissions::{
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{
-    extract_rar, extract_rar_volumes, extract_rar_volumes_with_report, extract_rar_with_report,
-    is_rar4, is_rar5, list_rar, list_rar_volumes, load_rar_volume_set,
-    load_rar_volume_set_with_limit, next_rar_volume_name, rar_first_volume_name,
-    rar_volume_name_for, read_rar_entry, read_rar_entry_volumes, RarEntry, RarVolumeSet,
+    extract_rar, extract_rar_volumes, extract_rar_volumes_with_password,
+    extract_rar_volumes_with_report, extract_rar_with_password, extract_rar_with_report, is_rar4,
+    is_rar5, list_rar, list_rar_volumes, list_rar_volumes_with_password, list_rar_with_password,
+    load_rar_volume_set, load_rar_volume_set_with_limit,
+    load_rar_volume_set_with_limit_and_password, load_rar_volume_set_with_password,
+    next_rar_volume_name, rar_first_volume_name, rar_volume_name_for, read_rar_entry,
+    read_rar_entry_index_with_password, read_rar_entry_volumes,
+    read_rar_entry_volumes_with_password, read_rar_entry_with_password, RarEntry, RarVolumeSet,
     MAX_RAR_VOLUMES, MAX_RAR_VOLUME_SET_BYTES,
 };
 pub use rename::{

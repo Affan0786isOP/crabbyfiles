@@ -75,9 +75,24 @@ DEFLATE) is in the crate — no image dependencies.
   `taskkill` (`/F` for force). Implemented and compile-checked
   for `x86_64-pc-windows-gnu` with synthetic-buffer parser tests;
   not yet verified on real Windows hardware.
-- **macOS**: compiles with the same honest empty sampler for now,
-  including the same explicit I/O-counters-unavailable state
-  (network would need `getifaddrs`, disk IOKit statistics).
+- **macOS**: process sampler via libproc (`proc_listpids` +
+  `proc_pidinfo` `PROC_PIDTASKALLINFO`, executable path from
+  `proc_pidpath`, usernames from `getpwuid_r`; CPU times are Mach
+  ticks converted with `mach_timebase_info`, so Apple Silicon is
+  not understated ~42x), per-core CPU from
+  `host_processor_info`, memory from `host_statistics64` +
+  `hw.memsize`/`vm.swapusage` (available is the free + inactive +
+  speculative approximation), load/uptime from
+  `getloadavg`/`kern.boottime`; network counters via
+  `NET_RT_IFLIST2` and disk counters via IOKit
+  `IOBlockStorageDriver` statistics. Per-process disk I/O is not
+  reported by libproc task info and shows as unavailable, and
+  the command line is the executable path (libproc does not
+  report argv). Implemented and compile-checked for
+  `aarch64-apple-darwin`/`x86_64-apple-darwin` with
+  synthetic-buffer parser tests; not yet verified on a real Mac.
+  An x86_64 build under Rosetta still understates CPU time (its
+  timebase reads 1/1 while the counters are host ticks).
 
 ## Layout
 

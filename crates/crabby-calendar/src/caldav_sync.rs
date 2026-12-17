@@ -7,9 +7,15 @@
 //! for loopback test servers, enforced by
 //! [`ServerUrl::parse`]), runs discovery
 //! (principal -> calendar-home-set -> calendar list), plans
-//! one round against the full calendar-query listing, and
-//! applies uploads (conditional PUT), downloads
-//! (calendar-multiget), and deletes (conditional DELETE).
+//! one round against an RFC 6578 sync-collection listing
+//! (initial sync with an empty token, then incremental rounds
+//! carrying the stored token; full calendar-query listing as
+//! the fallback for servers without sync-collection, expired
+//! tokens, truncated replies, or a round that must relearn an
+//! ETag), and applies uploads (conditional PUT), downloads
+//! (calendar-multiget), and deletes (conditional DELETE). The
+//! sync token advances only when the whole round applied
+//! cleanly, so a partial round replays idempotently.
 //!
 //! Safety rules:
 //! - The password is supplied per sync by the caller, sent
@@ -30,9 +36,10 @@ use std::io::{Read, Write};
 
 use crate::caldav::{
     basic_auth_header, calendar_home_request, calendar_list_request, calendar_multiget_request,
-    calendar_query_request, classify_status, delete_event_request, first_href, parse_multistatus,
-    plan_sync, principal_discovery_request, put_event_request_to, CalDavRequest, LocalState,
-    ResponseClass, ServerUrl, SyncAction,
+    calendar_query_request, calendar_sync_token_request, classify_status, delete_event_request,
+    first_href, parse_multistatus, plan_sync, principal_discovery_request, put_event_request_to,
+    sync_collection_request, CalDavRequest, LocalState, RemoteResource, ResponseClass, ServerUrl,
+    SyncAction,
 };
 use crate::datetime::DateTime;
 use crate::ics::{parse_ics, write_ics};
@@ -234,6 +241,9 @@ pub struct SyncReport {
     pub deleted_local: usize,
     pub conflicts: usize,
     pub unchanged: usize,
+    /// True when this round listed only changes since the stored
+    /// RFC 6578 sync token (false = initial/full listing).
+    pub incremental: bool,
     pub warnings: Vec<String>,
 }
 
@@ -251,11 +261,19 @@ impl SyncReport {
             self.deleted_remote,
             self.deleted_local,
             self.unchanged,
-            if self.conflicts > 0 {
-                format!(", {} conflict(s) need your choice", self.conflicts)
-            } else {
-                String::new()
-            }
+            format!(
+                "{}{}",
+                if self.incremental {
+                    " (incremental)"
+                } else {
+                    ""
+                },
+                if self.conflicts > 0 {
+                    format!(", {} conflict(s) need your choice", self.conflicts)
+                } else {
+                    String::new()
+                }
+            )
         )
     }
 }
@@ -268,9 +286,11 @@ fn scrub(text: &str, password: &str) -> String {
     }
 }
 
-/// Send one request, following same-origin redirects (DAV
-/// discovery commonly redirects), and classify the status.
-fn send_checked(
+/// Send one request following same-origin redirects (DAV
+/// discovery commonly redirects), returning the final response
+/// whatever its status. Callers that must inspect an error body
+/// (sync-collection token/report refusals) use this directly.
+fn send_following_redirects(
     transport: &dyn CalDavTransport,
     base: &ServerUrl,
     mut request: CalDavRequest,
@@ -290,26 +310,47 @@ fn send_checked(
                 continue;
             }
         }
-        return match classify_status(response.status) {
-            ResponseClass::Ok | ResponseClass::MultiStatus => Ok(response),
-            ResponseClass::AuthFailed => Err(format!(
-                "{what}: server rejected the username/password (HTTP {})",
-                response.status
-            )),
-            ResponseClass::NotFound => Err(format!(
-                "{what}: not found on the server (HTTP {})",
-                response.status
-            )),
-            class => Err(scrub(
-                &format!(
-                    "{what}: server returned HTTP {} ({class:?})",
-                    response.status
-                ),
-                password,
-            )),
-        };
+        return Ok(response);
     }
     Err(format!("{what}: too many redirects"))
+}
+
+/// Honest error text for a non-success status (never echoes the
+/// response body, which could reflect credentials back).
+fn status_error(what: &str, response: &CalDavResponse, password: &str) -> String {
+    match classify_status(response.status) {
+        ResponseClass::AuthFailed => format!(
+            "{what}: server rejected the username/password (HTTP {})",
+            response.status
+        ),
+        ResponseClass::NotFound => {
+            format!("{what}: not found on the server (HTTP {})", response.status)
+        }
+        class => scrub(
+            &format!(
+                "{what}: server returned HTTP {} ({class:?})",
+                response.status
+            ),
+            password,
+        ),
+    }
+}
+
+/// Send one request and require a success status.
+fn send_checked(
+    transport: &dyn CalDavTransport,
+    base: &ServerUrl,
+    request: CalDavRequest,
+    authorization: &str,
+    password: &str,
+    what: &str,
+) -> Result<CalDavResponse, String> {
+    let response =
+        send_following_redirects(transport, base, request, authorization, password, what)?;
+    match classify_status(response.status) {
+        ResponseClass::Ok | ResponseClass::MultiStatus => Ok(response),
+        _ => Err(status_error(what, &response, password)),
+    }
 }
 
 /// Discover the calendar collection to sync: the configured
@@ -384,6 +425,224 @@ fn discover_calendar(
     ))
 }
 
+/// One round's remote listing: the resources to plan against,
+/// the token to store if the round applies cleanly, and whether
+/// absence from `resources` means "unchanged" (incremental) or
+/// "gone" (full/initial listing).
+struct Listing {
+    resources: Vec<RemoteResource>,
+    token: Option<String>,
+    incremental: bool,
+    warnings: Vec<String>,
+}
+
+fn resolve_resources(
+    base: &ServerUrl,
+    calendar_url: &str,
+    parsed: Vec<RemoteResource>,
+) -> Vec<RemoteResource> {
+    let collection = calendar_url.trim_end_matches('/');
+    parsed
+        .into_iter()
+        .filter_map(|mut resource| {
+            resource.href = base
+                .resolve_href(&resource.href)
+                .unwrap_or_else(|_| resource.href.clone());
+            // Some servers include the collection itself in
+            // sync-collection replies; it is not an event.
+            if resource.is_calendar || resource.href.trim_end_matches('/') == collection {
+                None
+            } else {
+                Some(resource)
+            }
+        })
+        .collect()
+}
+
+/// Full calendar-query listing. When `capture_token` is set, the
+/// collection's current sync token is read first (best effort),
+/// so the next round can go incremental and anything changing
+/// between the capture and the listing replays instead of being
+/// skipped.
+fn full_listing(
+    transport: &dyn CalDavTransport,
+    base: &ServerUrl,
+    calendar_url: &str,
+    capture_token: bool,
+    authorization: &str,
+    password: &str,
+    mut warnings: Vec<String>,
+) -> Result<Listing, String> {
+    let token = if capture_token {
+        match send_checked(
+            transport,
+            base,
+            calendar_sync_token_request(calendar_url.to_string()),
+            authorization,
+            password,
+            "CalDAV sync-token read",
+        ) {
+            Ok(resp) => parse_multistatus(&resp.body).ok().and_then(|ms| {
+                ms.sync_token
+                    .or_else(|| ms.resources.into_iter().find_map(|r| r.sync_token))
+            }),
+            // Best effort only: a server without the property (or
+            // refusing the PROPFIND) still gets a correct full
+            // listing; an auth failure resurfaces on the query.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let listing = send_checked(
+        transport,
+        base,
+        calendar_query_request(calendar_url.to_string(), None),
+        authorization,
+        password,
+        "CalDAV calendar query",
+    )?;
+    let parsed = parse_multistatus(&listing.body).map_err(|e| e.to_string())?;
+    if token.is_none() && capture_token {
+        warnings
+            .push("server gave no sync token; next round will list the full calendar again".into());
+    }
+    Ok(Listing {
+        resources: resolve_resources(base, calendar_url, parsed.resources),
+        token,
+        incremental: false,
+        warnings,
+    })
+}
+
+/// True when a sync-collection refusal means the report itself is
+/// unsupported (as opposed to an expired token or a real error):
+/// RFC 3253 `supported-report` errors, 405/501 for the REPORT
+/// method, or a bare 400/403 naming the report.
+fn sync_report_unsupported(response: &CalDavResponse) -> bool {
+    matches!(response.status, 405 | 501)
+        || (matches!(response.status, 400 | 403)
+            && (response.body.contains("supported-report")
+                || response.body.contains("sync-collection")))
+}
+
+/// Fetch this round's listing, preferring RFC 6578
+/// sync-collection: incremental when a token is stored, initial
+/// (empty token, every member) otherwise. Falls back to a full
+/// calendar-query listing when the server does not support the
+/// report (remembered in the session), when a stored token has
+/// expired (one initial-sync retry first), when the reply is
+/// truncated, or when the session demands a full listing to
+/// relearn an ETag. Auth failures never fall back.
+fn fetch_listing(
+    transport: &dyn CalDavTransport,
+    base: &ServerUrl,
+    calendar_url: &str,
+    session: &mut SyncSession,
+    authorization: &str,
+    password: &str,
+) -> Result<Listing, String> {
+    let mut warnings = Vec::new();
+    if session.sync_unsupported {
+        return full_listing(
+            transport,
+            base,
+            calendar_url,
+            false,
+            authorization,
+            password,
+            warnings,
+        );
+    }
+    if session.needs_full_listing {
+        // A previous upload returned no ETag; only a full set
+        // relearns it. Still capture a fresh token first.
+        return full_listing(
+            transport,
+            base,
+            calendar_url,
+            true,
+            authorization,
+            password,
+            warnings,
+        );
+    }
+    let mut token = session.sync_token.clone().unwrap_or_default();
+    let mut incremental = session.sync_token.is_some();
+    loop {
+        let response = send_following_redirects(
+            transport,
+            base,
+            sync_collection_request(calendar_url.to_string(), &token),
+            authorization,
+            password,
+            "CalDAV sync-collection",
+        )?;
+        match classify_status(response.status) {
+            ResponseClass::Ok | ResponseClass::MultiStatus => {
+                let parsed = parse_multistatus(&response.body).map_err(|e| e.to_string())?;
+                if parsed.truncated {
+                    warnings.push(
+                        "server truncated the sync-collection reply; using a full listing".into(),
+                    );
+                    return full_listing(
+                        transport,
+                        base,
+                        calendar_url,
+                        true,
+                        authorization,
+                        password,
+                        warnings,
+                    );
+                }
+                if parsed.sync_token.is_none() {
+                    warnings.push(
+                        "server returned no new sync token; changes will replay next round".into(),
+                    );
+                }
+                return Ok(Listing {
+                    resources: resolve_resources(base, calendar_url, parsed.resources),
+                    token: parsed.sync_token,
+                    incremental,
+                    warnings,
+                });
+            }
+            // DAV error markers win over the generic status class:
+            // RFC 6578 reports an expired token as 403, which
+            // classify_status otherwise reads as an auth failure.
+            _ if incremental && response.body.contains("valid-sync-token") => {
+                // RFC 6578: the stored token is no longer valid.
+                // Drop it and retry once as an initial sync, which
+                // returns every member plus a fresh token.
+                warnings.push("stored sync token expired; doing a full resync".into());
+                session.sync_token = None;
+                token = String::new();
+                incremental = false;
+            }
+            _ if sync_report_unsupported(&response) => {
+                warnings
+                    .push("server does not support sync-collection; using full listings".into());
+                session.sync_unsupported = true;
+                session.sync_token = None;
+                return full_listing(
+                    transport,
+                    base,
+                    calendar_url,
+                    false,
+                    authorization,
+                    password,
+                    warnings,
+                );
+            }
+            _ => {
+                // Includes genuine 401/403 auth failures, which
+                // never fall back to a full listing.
+                return Err(status_error("CalDAV sync-collection", &response, password));
+            }
+        }
+    }
+}
+
 /// Run one full sync round for the configured local calendar.
 /// `meta` and `session` are updated in place (discovered URL,
 /// ETags, hashes, conflicts, last-sync/error); the caller
@@ -440,24 +699,23 @@ fn sync_round(
         meta.calendar_name = calendar_name.clone();
     }
 
-    // Full listing (href + ETag). Incremental sync-collection
-    // is a later optimization; full listing is always correct.
-    let listing = send_checked(
+    // RFC 6578 sync-collection when possible (incremental with
+    // the stored token, initial otherwise), full calendar-query
+    // listing as the fallback. See fetch_listing.
+    let listing = fetch_listing(
         transport,
         &base,
-        calendar_query_request(calendar_url.clone(), None),
+        &calendar_url,
+        session,
         &authorization,
         password,
-        "CalDAV calendar query",
     )?;
-    let remote = parse_multistatus(&listing.body).map_err(|e| e.to_string())?;
-    let mut remote_resources = Vec::new();
-    for mut resource in remote.resources {
-        resource.href = base
-            .resolve_href(&resource.href)
-            .unwrap_or_else(|_| resource.href.clone());
-        remote_resources.push(resource);
+    if !listing.incremental {
+        // A full member set was fetched, satisfying any
+        // relearn-an-ETag demand; uploads below may re-raise it.
+        session.needs_full_listing = false;
     }
+    let remote_resources = listing.resources.clone();
 
     // Reconcile local state: new events, hash-detected edits,
     // and tombstones for events deleted since the last round.
@@ -506,15 +764,57 @@ fn sync_round(
         .local
         .retain(|uid, state| local_ids.contains(uid) || state.etag.is_some());
 
-    let actions = plan_sync(&session.local_states(), &remote_resources, false);
+    if !listing.incremental {
+        // ETag relearn: an event uploaded/downloaded in an earlier
+        // round whose server ETag was never learned has state with
+        // an href but no ETag, which the planner would read as a
+        // conflict against the very resource we wrote. When the
+        // local copy is clean and its content hash still matches
+        // the hash recorded at that sync, the listed resource at
+        // our href is that same content: adopt its ETag. A dirty
+        // or hash-mismatched copy stays a genuine conflict.
+        for state in session.local.values_mut() {
+            if state.etag.is_some() || state.dirty || state.deleted {
+                continue;
+            }
+            let Some(href) = state.href.clone() else {
+                continue;
+            };
+            let hash_matches = session
+                .hashes
+                .get(&state.uid)
+                .zip(hashes.get(&state.uid))
+                .map(|(recorded, current)| recorded == current)
+                .unwrap_or(false);
+            if !hash_matches {
+                continue;
+            }
+            if let Some(remote) = remote_resources
+                .iter()
+                .find(|r| r.href == href && !r.deleted)
+            {
+                state.etag = remote.etag.clone();
+            }
+        }
+    }
+    let actions = plan_sync(
+        &session.local_states(),
+        &remote_resources,
+        listing.incremental,
+    );
     let mut report = SyncReport {
         calendar_name: calendar_name.clone(),
+        incremental: listing.incremental,
+        warnings: listing.warnings.clone(),
         ..SyncReport::default()
     };
     let stamp = DateTime::from_epoch_seconds_utc(now_unix);
 
     // Downloads first (one multiget), so a later upload
-    // conflict cannot leave the local copy stale.
+    // conflict cannot leave the local copy stale. Track
+    // completeness: if any listed change could not be applied,
+    // the sync token is held so the next round replays it
+    // instead of skipping past it forever.
     let download_hrefs: Vec<String> = actions
         .iter()
         .filter_map(|a| match a {
@@ -522,6 +822,7 @@ fn sync_round(
             _ => None,
         })
         .collect();
+    let mut downloads_complete = true;
     if !download_hrefs.is_empty() {
         let href_paths: Vec<String> = download_hrefs
             .iter()
@@ -540,13 +841,30 @@ fn sync_round(
             "CalDAV download",
         )?;
         let parsed = parse_multistatus(&fetched.body).map_err(|e| e.to_string())?;
+        let mut applied_hrefs: Vec<String> = Vec::new();
         for resource in &parsed.resources {
-            let Some(data) = &resource.calendar_data else {
-                continue;
-            };
             let href = base
                 .resolve_href(&resource.href)
                 .unwrap_or_else(|_| resource.href.clone());
+            if !download_hrefs.contains(&href) {
+                continue;
+            }
+            let Some(data) = &resource.calendar_data else {
+                downloads_complete = false;
+                report.warnings.push(format!(
+                    "server returned no calendar data for {href}; will retry next round"
+                ));
+                continue;
+            };
+            // ETag from the multiget, else the listing's: a
+            // downloaded event recorded without an ETag would
+            // look never-uploaded next round and duplicate.
+            let etag = resource.etag.clone().or_else(|| {
+                remote_resources
+                    .iter()
+                    .find(|r| r.href == href)
+                    .and_then(|r| r.etag.clone())
+            });
             match parse_ics(
                 data,
                 &local_calendar.id,
@@ -554,6 +872,10 @@ fn sync_round(
                 &local_calendar.color_hex,
             ) {
                 Ok(import) => {
+                    // Zero events with warnings is a non-VEVENT
+                    // member (VTODO/VJOURNAL, which sync-collection
+                    // cannot filter out): handled, not a failure.
+                    applied_hrefs.push(href.clone());
                     for mut event in import.events {
                         event.calendar_id = local_calendar.id.clone();
                         let uid = event.id.clone();
@@ -563,19 +885,35 @@ fn sync_round(
                             SyncOutcome::Downloaded {
                                 uid,
                                 href: href.clone(),
-                                etag: resource.etag.clone(),
+                                etag: etag.clone(),
                             },
                             0,
                             0,
                         );
+                        if etag.is_none() {
+                            session.needs_full_listing = true;
+                        }
                         report.downloaded += 1;
                     }
                     report.warnings.extend(import.warnings);
                 }
-                Err(e) => report
-                    .warnings
-                    .push(format!("skipped unreadable remote event {href}: {e}")),
+                Err(e) => {
+                    downloads_complete = false;
+                    report
+                        .warnings
+                        .push(format!("skipped unreadable remote event {href}: {e}"));
+                }
             }
+        }
+        for href in &download_hrefs {
+            if !applied_hrefs.contains(href) {
+                downloads_complete = false;
+            }
+        }
+        if !downloads_complete {
+            report
+                .warnings
+                .push("some remote changes could not be applied; sync token held for retry".into());
         }
     }
 
@@ -705,13 +1043,26 @@ fn sync_round(
                 );
                 report.conflicts += 1;
             }
+            SyncAction::Forget(uid) => {
+                // Tombstone whose server copy is already gone:
+                // drop the sync state, nothing to send or count.
+                session.local.remove(uid);
+                hashes.remove(uid);
+            }
             SyncAction::Unchanged(_) => report.unchanged += 1,
             SyncAction::Download(_) | SyncAction::DownloadUpdate(_) => {}
         }
     }
 
     session.hashes = hashes;
-    session.finish_round(report.conflicts == 0, remote.sync_token.clone());
+    // The token advances only when every listed change applied
+    // and no conflict is outstanding; otherwise it is held and
+    // the next round replays the same changes idempotently
+    // (conditional writes, ETag-matched downloads).
+    session.finish_round(
+        report.conflicts == 0 && downloads_complete,
+        listing.token.clone(),
+    );
     Ok(report)
 }
 
@@ -908,6 +1259,344 @@ mod tests {
         assert_eq!(response.header("etag"), Some("\"x\""));
         assert_eq!(response.body, "hello world");
         assert!(parse_http_response(b"garbage").is_err());
+    }
+
+    fn seeded_clean(
+        store: &mut CalendarStore,
+        session: &mut SyncSession,
+        uid: &str,
+        title: &str,
+        etag: &str,
+    ) {
+        let cal = Calendar::new("personal", "Personal", "#F06423");
+        let event = Event::new(
+            uid,
+            "personal",
+            title,
+            DateTime::at(Date::new(2026, 12, 17).unwrap(), 9, 0),
+            DateTime::at(Date::new(2026, 12, 17).unwrap(), 10, 0),
+        );
+        session
+            .hashes
+            .insert(uid.into(), event_content_hash(&cal, &event));
+        store.add_event(event);
+        session.upsert_local(LocalState {
+            uid: uid.into(),
+            href: Some(format!("https://dav.example.com/cal/personal/{uid}.ics")),
+            etag: Some(etag.into()),
+            dirty: false,
+            deleted: false,
+        });
+    }
+
+    fn ics_event(uid: &str, title: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:20261217T090000Z\r\nDTEND:20261217T100000Z\r\nSUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    #[test]
+    fn incremental_round_applies_change_and_tombstone_and_advances_token() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let mut session = SyncSession::new();
+        session.sync_token = Some("tok-1".into());
+        seeded_clean(&mut store, &mut session, "remote-1", "Old title", "\"r1\"");
+        seeded_clean(&mut store, &mut session, "gone-1", "Going away", "\"g1\"");
+        let mut meta = meta();
+        // Only the changed + deleted members come back, plus the
+        // collection itself (which must be ignored) and the new
+        // top-level token.
+        let changes = multistatus(
+            "<d:response><d:href>/cal/personal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r2\"</d:getetag><d:getcontenttype>text/calendar; charset=utf-8</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/gone-1.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>\
+             <d:sync-token>tok-2</d:sync-token>",
+        );
+        let fetched = multistatus(&format!(
+            "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r2\"</d:getetag><c:calendar-data>{}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            ics_event("remote-1", "New title")
+        ));
+        let transport = MockTransport::new(vec![changes, fetched]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert!(report.incremental);
+        assert_eq!(report.downloaded, 1, "warnings: {:?}", report.warnings);
+        assert_eq!(report.deleted_local, 1);
+        assert_eq!(store.event("remote-1").unwrap().title, "New title");
+        assert!(store.event("gone-1").is_none());
+        assert_eq!(session.sync_token.as_deref(), Some("tok-2"));
+        assert_eq!(session.local["remote-1"].etag.as_deref(), Some("\"r2\""));
+        let requests = transport.requests.borrow();
+        assert!(
+            requests[0].body.contains("sync-collection"),
+            "{}",
+            requests[0].body
+        );
+        assert!(requests[0]
+            .body
+            .contains("<d:sync-token>tok-1</d:sync-token>"));
+        assert!(report.summary().contains("(incremental)"));
+    }
+
+    #[test]
+    fn expired_token_retries_as_initial_sync() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let mut session = SyncSession::new();
+        session.sync_token = Some("tok-old".into());
+        seeded_clean(&mut store, &mut session, "remote-1", "Kept", "\"r1\"");
+        let mut meta = meta();
+        let transport = MockTransport::new(vec![
+            CalDavResponse {
+                status: 403,
+                headers: Vec::new(),
+                body: "<?xml version=\"1.0\"?><d:error xmlns:d=\"DAV:\"><d:valid-sync-token/></d:error>".into(),
+            },
+            multistatus(
+                "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag></d:prop></d:propstat></d:response><d:sync-token>tok-new</d:sync-token>",
+            ),
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert!(!report.incremental, "initial resync is a full listing");
+        assert_eq!(report.unchanged, 1);
+        assert_eq!(session.sync_token.as_deref(), Some("tok-new"));
+        assert!(report.warnings.iter().any(|w| w.contains("expired")));
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].body.contains("<d:sync-token></d:sync-token>"),
+            "{}",
+            requests[1].body
+        );
+    }
+
+    #[test]
+    fn unsupported_sync_report_falls_back_and_is_remembered() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let transport = MockTransport::new(vec![
+            CalDavResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: "<d:error xmlns:d=\"DAV:\"><d:supported-report/></d:error>".into(),
+            },
+            multistatus(""), // calendar-query listing
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert!(!report.incremental);
+        assert!(session.sync_unsupported);
+        assert!(session.sync_token.is_none());
+        {
+            let requests = transport.requests.borrow();
+            assert!(
+                requests[1].body.contains("calendar-query"),
+                "{}",
+                requests[1].body
+            );
+        }
+        // Next round goes straight to the full listing.
+        let transport = MockTransport::new(vec![multistatus(
+            "<d:response><d:href>/cal/personal/ev-1%40crabby.ics</d:href><d:propstat><d:prop><d:getetag>\"v1\"</d:getetag></d:prop></d:propstat></d:response>",
+        )]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.unchanged, 1);
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].body.contains("calendar-query"));
+    }
+
+    #[test]
+    fn truncated_sync_reply_falls_back_and_captures_token() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let transport = MockTransport::new(vec![
+            multistatus(
+                "<d:response><d:href>/cal/personal/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error><d:number-of-matches-within-limits/></d:error></d:response><d:sync-token>tok-partial</d:sync-token>",
+            ),
+            // PROPFIND sync-token capture (before the listing).
+            multistatus(
+                "<d:response><d:href>/cal/personal/</d:href><d:propstat><d:prop><d:sync-token>tok-cap</d:sync-token></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            ),
+            multistatus(""), // calendar-query listing
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert!(!report.incremental);
+        assert_eq!(session.sync_token.as_deref(), Some("tok-cap"));
+        assert!(report.warnings.iter().any(|w| w.contains("truncated")));
+        let requests = transport.requests.borrow();
+        assert_eq!(requests[1].method, "PROPFIND");
+        assert!(requests[2].body.contains("calendar-query"));
+    }
+
+    #[test]
+    fn incomplete_download_holds_token_until_replay_succeeds() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        session.sync_token = Some("tok-1".into());
+        let changes = || {
+            multistatus(
+                "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag></d:prop></d:propstat></d:response><d:sync-token>tok-2</d:sync-token>",
+            )
+        };
+        // Multiget returns the href without calendar-data.
+        let transport = MockTransport::new(vec![
+            changes(),
+            multistatus(
+                "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>",
+            ),
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.downloaded, 0);
+        assert_eq!(
+            session.sync_token.as_deref(),
+            Some("tok-1"),
+            "token must not skip past an unapplied change"
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("token held")));
+        // Replay with a good multiget applies and advances.
+        let fetched = multistatus(&format!(
+            "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag><c:calendar-data>{}</c:calendar-data></d:prop></d:propstat></d:response>",
+            ics_event("remote-1", "Arrived")
+        ));
+        let transport = MockTransport::new(vec![changes(), fetched]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(session.sync_token.as_deref(), Some("tok-2"));
+        assert_eq!(session.failure_streak, 0);
+    }
+
+    #[test]
+    fn incremental_local_tombstone_still_deletes_remote() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        session.sync_token = Some("tok-1".into());
+        // Deleted locally since the last round; absent from the
+        // incremental reply means unchanged on the server, so the
+        // delete must still propagate.
+        session.upsert_local(LocalState {
+            uid: "del-1".into(),
+            href: Some("https://dav.example.com/cal/personal/del-1.ics".into()),
+            etag: Some("\"e1\"".into()),
+            dirty: true,
+            deleted: true,
+        });
+        let transport = MockTransport::new(vec![
+            multistatus("<d:sync-token>tok-2</d:sync-token>"),
+            CalDavResponse {
+                status: 204,
+                headers: Vec::new(),
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert!(report.incremental);
+        assert_eq!(report.deleted_remote, 1);
+        assert!(!session.local.contains_key("del-1"));
+        assert_eq!(session.sync_token.as_deref(), Some("tok-2"));
+        let requests = transport.requests.borrow();
+        assert_eq!(requests[1].method, "DELETE");
+        assert!(requests[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "If-Match" && v == "\"e1\""));
+    }
+
+    #[test]
+    fn initial_sync_skips_non_calendar_members() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let listing = multistatus(
+            "<d:response><d:href>/cal/personal/photo.png</d:href><d:propstat><d:prop><d:getetag>\"p1\"</d:getetag><d:getcontenttype>image/png</d:getcontenttype></d:prop></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/task.ics</d:href><d:propstat><d:prop><d:getetag>\"t1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype></d:prop></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype></d:prop></d:propstat></d:response>\
+             <d:sync-token>tok-1</d:sync-token>",
+        );
+        let vtodo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:task-1\r\nSUMMARY:Buy milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let fetched = multistatus(&format!(
+            "<d:response><d:href>/cal/personal/task.ics</d:href><d:propstat><d:prop><d:getetag>\"t1\"</d:getetag><c:calendar-data>{vtodo}</c:calendar-data></d:prop></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag><c:calendar-data>{}</c:calendar-data></d:prop></d:propstat></d:response>",
+            ics_event("remote-1", "Real event")
+        ));
+        let transport = MockTransport::new(vec![listing, fetched]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.downloaded, 1, "warnings: {:?}", report.warnings);
+        assert!(store.event("remote-1").is_some());
+        assert_eq!(
+            session.sync_token.as_deref(),
+            Some("tok-1"),
+            "VTODO/attachment members are handled, not failures"
+        );
+        let requests = transport.requests.borrow();
+        assert!(
+            !requests[1].body.contains("photo.png"),
+            "attachment must not be downloaded: {}",
+            requests[1].body
+        );
+    }
+
+    #[test]
+    fn upload_without_etag_relearns_it_on_full_listing() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        // Initial sync: empty collection with a token; the PUT
+        // returns no ETag.
+        let transport = MockTransport::new(vec![
+            multistatus("<d:sync-token>tok-1</d:sync-token>"),
+            CalDavResponse {
+                status: 201,
+                headers: Vec::new(),
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert!(session.needs_full_listing);
+        assert_eq!(session.sync_token.as_deref(), Some("tok-1"));
+        assert!(session.local["ev-1@crabby"].etag.is_none());
+        // The flag and token survive persistence.
+        let mut session = SyncSession::deserialize(&session.serialize()).unwrap();
+        assert!(session.needs_full_listing);
+        // Next round: token capture + full listing relearns the
+        // ETag (hash-verified adoption, not a false conflict).
+        let transport = MockTransport::new(vec![
+            multistatus(
+                "<d:response><d:href>/cal/personal/</d:href><d:propstat><d:prop><d:sync-token>tok-2</d:sync-token></d:prop></d:propstat></d:response>",
+            ),
+            multistatus(
+                "<d:response><d:href>/cal/personal/ev-1%40crabby.ics</d:href><d:propstat><d:prop><d:getetag>\"v1\"</d:getetag></d:prop></d:propstat></d:response>",
+            ),
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert!(!report.incremental);
+        assert_eq!(report.conflicts, 0, "warnings: {:?}", report.warnings);
+        assert_eq!(report.unchanged, 1);
+        assert!(!session.needs_full_listing);
+        assert_eq!(session.local["ev-1@crabby"].etag.as_deref(), Some("\"v1\""));
+        assert_eq!(session.sync_token.as_deref(), Some("tok-2"));
+        let requests = transport.requests.borrow();
+        assert_eq!(requests[0].method, "PROPFIND");
+        assert!(requests[1].body.contains("calendar-query"));
     }
 
     #[test]

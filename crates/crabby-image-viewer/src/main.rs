@@ -4,7 +4,8 @@
 //!
 //! Open a photo and its whole folder becomes the gallery: filmstrip
 //! + grid, wheel zoom to cursor, drag pan, double-click fit/100%,
-//! rotate, animated GIF playback, EXIF info panel, slideshow,
+//! rotate, animated GIF/WebP/APNG playback (loop counts honoured,
+//! P pauses/replays), EXIF info panel, slideshow,
 //! drag-and-drop and clipboard paste. Albums surface searches /
 //! sorts / filters the photo library (favorites, star ratings,
 //! tags, user albums); curation persists in a `.crabby-library`
@@ -27,6 +28,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_image_viewer::anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 use crabby_image_viewer::edit::{
     auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
 };
@@ -41,7 +43,6 @@ use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
-use render::gif::{decode_gif_animation, GifAnimation};
 use render::{decode_image, Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -167,9 +168,8 @@ struct App {
     items: Vec<Item>,
     index: usize,
     image: Option<Image>,
-    anim: Option<GifAnimation>,
-    frame: usize,
-    frame_deadline: Instant,
+    anim: Option<Player>,
+    anim_last_tick: Instant,
     fields: Vec<(String, String)>,
     error: Option<String>,
     transform: ViewTransform,
@@ -235,8 +235,7 @@ impl App {
             index: 0,
             image: None,
             anim: None,
-            frame: 0,
-            frame_deadline: Instant::now(),
+            anim_last_tick: Instant::now(),
             fields: Vec::new(),
             error: None,
             transform: ViewTransform::default(),
@@ -355,7 +354,6 @@ impl App {
     fn load_current(&mut self) {
         self.image = None;
         self.anim = None;
-        self.frame = 0;
         self.fields.clear();
         self.error = None;
         self.history = EditHistory::default();
@@ -416,17 +414,16 @@ impl App {
         }
         head.extend(self.fields.drain(..));
         self.fields = head;
-        if data.starts_with(b"GIF8") {
-            match decode_gif_animation(&data) {
-                Ok(anim) if anim.frames.len() > 1 => {
-                    self.frame_deadline = Instant::now()
-                        + Duration::from_millis(anim.frames[0].delay_ms.max(20) as u64);
-                    self.image = Some(anim.frames[0].image.clone());
-                    self.anim = Some(anim);
-                    return;
-                }
-                _ => {}
-            }
+        // Animated GIF/WebP: play every composited frame with
+        // its authored delay and loop count (P pauses/replays).
+        // Still or undecodable files fall through to decode_image,
+        // which surfaces the real error.
+        if let Some(anim) = decode_animation(&data) {
+            self.status = anim.summary();
+            self.image = Some(anim.frames[0].image.clone());
+            self.anim = Some(Player::new(anim));
+            self.anim_last_tick = Instant::now();
+            return;
         }
         match decode_image(&data) {
             Ok(img) => {
@@ -582,13 +579,11 @@ impl App {
 
     fn tick(&mut self) -> bool {
         let mut dirty = false;
-        if let Some(anim) = &self.anim {
-            if Instant::now() >= self.frame_deadline && anim.frames.len() > 1 {
-                self.frame = (self.frame + 1) % anim.frames.len();
-                let frame = &anim.frames[self.frame];
-                self.image = Some(frame.image.clone());
-                self.frame_deadline =
-                    Instant::now() + Duration::from_millis(frame.delay_ms.max(20) as u64);
+        if let Some(player) = &mut self.anim {
+            let elapsed = self.anim_last_tick.elapsed().as_millis() as u64;
+            self.anim_last_tick = Instant::now();
+            if player.advance(elapsed) {
+                self.image = Some(player.current_image().clone());
                 dirty = true;
             }
         }
@@ -1369,6 +1364,30 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         let pill = Rect::new(vp.right() - hw - 14.0, vp.bottom() - 40.0, hw, 28.0);
         p.rounded_rect(pill, 14.0, Color::BLACK.with_alpha(150));
         text.centered(p, hint, pill, 12.0, Color::WHITE.with_alpha(210));
+    }
+    if let Some(player) = &app.anim {
+        // Animation chip: format, frame position, loop behaviour.
+        let label = player.chip_label();
+        let cw = text.width(&label, 12.0) + 28.0;
+        let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
+        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(165));
+        p.circle(
+            Point::new(chip.x() + 15.0, chip.center().y),
+            4.0,
+            if player.playing {
+                Color::rgb(0x7e, 0xe6, 0x8a)
+            } else {
+                Color::rgb(0xf2, 0xc6, 0x4c)
+            },
+        );
+        text.draw(
+            p,
+            &label,
+            chip.x() + 26.0,
+            chip.center().y + 4.5,
+            12.0,
+            Color::WHITE.with_alpha(225),
+        );
     }
 }
 
@@ -2567,8 +2586,25 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         let mp = img.width as f64 * img.height as f64 / 1_000_000.0;
         rows.push(("Megapixels".into(), format!("{mp:.1} MP")));
     }
-    if let Some(anim) = &app.anim {
-        rows.push(("Animation".into(), format!("{} frames", anim.frames.len())));
+    if let Some(player) = &app.anim {
+        rows.push((
+            "Animation".into(),
+            format!(
+                "{} \u{b7} {} frames \u{b7} {:.1} s",
+                player.anim.kind.label(),
+                player.anim.frames.len(),
+                player.anim.pass_duration_ms() as f64 / 1000.0
+            ),
+        ));
+        rows.push((
+            "Frame".into(),
+            format!(
+                "{} / {} \u{b7} {}",
+                player.frame + 1,
+                player.anim.frames.len(),
+                player.anim.loop_label()
+            ),
+        ));
     }
     rows.extend(app.fields.iter().cloned());
     if rows.is_empty() {
@@ -3063,6 +3099,14 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             'e' => app.do_action(Action::Edit, vp),
             'i' => app.do_action(Action::Info, vp),
             'v' => app.toggle_favorite(),
+            'p' => {
+                if let Some(player) = &mut app.anim {
+                    player.toggle_play();
+                    app.image = Some(player.current_image().clone());
+                    app.anim_last_tick = Instant::now();
+                    app.status = player.chip_label();
+                }
+            }
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
             'f' if app.edit_open => {
@@ -3137,7 +3181,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -3162,6 +3206,9 @@ fn main() {
                 );
                 if let Ok(img) = decode_image(&data) {
                     println!("Dimensions: {} x {} px", img.width, img.height);
+                }
+                if let Some(anim) = decode_animation(&data) {
+                    println!("Animation: {}", anim.summary());
                 }
                 let fields = parse_exif_fields(&data);
                 if fields.is_empty() {
@@ -3257,6 +3304,35 @@ fn main() {
             app.status =
                 "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
                     .into();
+        }
+        "anim" | "apng" => {
+            // Synthetic 3-frame animation (labelled demo frames)
+            // so screenshot QA shows the real chip + info rows;
+            // real GIF/WebP/APNG files take the decode_animation
+            // path. The "apng" view shows the APNG chip/info rows.
+            let frames: Vec<AnimFrame> = (0..3)
+                .map(|i| AnimFrame {
+                    image: synthetic_photo(i, 1600, 1067),
+                    delay_ms: 400,
+                })
+                .collect();
+            let anim = Animation {
+                kind: if args.view == "apng" {
+                    AnimKind::Apng
+                } else {
+                    AnimKind::WebP
+                },
+                width: 1600,
+                height: 1067,
+                frames,
+                loop_count: None,
+            };
+            app.image = Some(anim.frames[1].image.clone());
+            let mut player = Player::new(anim);
+            player.frame = 1;
+            app.status = "Demo animation (synthetic frames) \u{b7} P pauses".into();
+            app.anim = Some(player);
+            app.info = true;
         }
         "exif" | "info" => app.info = true,
         "zoom" => {

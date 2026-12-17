@@ -25,6 +25,30 @@
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
 //!   CRABBY_EDIT_THEME=light|dark|glass  initial theme (default dark)
 //!   CRABBY_EDIT_RECOVERED=1  demo: recovered unsaved tab (QA)
+//!   CRABBY_EDIT_A11Y=1       demo: F6 chrome-focus ring (QA)
+//!
+//! Accessibility (issue #9): every chrome control registers a
+//! name/role/state via `push_semantic`; F6 enters chrome-focus
+//! mode (plain Tab still indents / expands snippets in the
+//! editor), Tab/arrows traverse, Enter/Space activates, and
+//! the audited tree is published to the AT-SPI bridge on Unix.
+//! The document text itself is not yet a screen-reader text
+//! object — the editor surface is named with file + caret.
+//!   CRABBY_EDIT_FIND=1       demo: find/replace, case+word on (QA)
+//!   CRABBY_EDIT_SNIPPET=1    demo: expanded snippet tab-stops (QA)
+//!   CRABBY_EDIT_OPEN=1       demo: open-file path card (QA)
+//!   CRABBY_EDIT_LSP=1        demo: sample LSP diagnostics (QA)
+//!   CRABBY_EDIT_FORMAT=1     demo: sample formatted doc (QA)
+//!
+//! Language server (opt-in, nothing spawned by default):
+//!   CRABBY_EDIT_LSP_CMD="rust-analyzer"   server command + args
+//!   (split on whitespace, no shell quoting). Diagnostics show as
+//!   squiggles + a Problems panel; Ctrl+Space completion,
+//!   Ctrl+K Ctrl+I hover, F12 go to definition, Shift+Alt+F
+//!   format selection/document. See lsp.rs for the exact
+//!   protocol subset; no server is bundled.
+//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm
+//!     demo screenshot states (issue #11)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,14 +56,21 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
+use crabby_text_editor::lsp::{
+    apply_text_edits, map_offset_through_edits, offset_to_position, path_for_uri,
+    position_to_offset, uri_for_path, FormattingOptions, LspClient, LspEvent,
+    Range as LspTextRange,
+};
 use crabby_text_editor::session::{
     default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
 };
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
-    compute_folds, highlight, Document, Editor, Language, MinimapKind, TokenKind,
+    compute_folds, highlight, Document, Editor, Language, LspCompletionItem, LspDiagnostic,
+    LspPosition, LspRange, LspSeverity, MinimapKind, TokenKind,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -199,13 +230,33 @@ struct App {
     external_warned: HashMap<PathBuf, (SystemTime, u64)>,
     last_session_save: Instant,
     last_external_check: Instant,
+    /// Hit registry rebuilt every draw: single source for
+    /// pointer, keyboard focus and AT semantics (issue #9).
+    hits: Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    /// F6 chrome-focus mode: Tab/arrows traverse controls
+    /// instead of editing (plain Tab keeps indent/snippet).
+    chrome_focus: bool,
+    /// Opt-in language server (CRABBY_EDIT_LSP_CMD); None = off.
+    lsp: Option<LspClient>,
+    /// Display name of the running server (or the demo label).
+    lsp_label: Option<String>,
+    /// Diagnostics for the active document (from the server, or
+    /// the labelled sample set in the LSP demo scene).
+    lsp_diags: Vec<LspDiagnostic>,
+    /// Hover card text (Ctrl+K Ctrl+I), Esc dismisses.
+    lsp_hover: Option<String>,
+    /// Completion popup: items + selected index (Ctrl+Space).
+    lsp_completion: Option<(Vec<LspCompletionItem>, usize)>,
 }
 
 impl App {
     fn new(kind: ThemeKind) -> App {
+        let a11y = SuiteA11y::load();
         App {
             editor: Editor::new(),
-            theme: suite::theme_for(kind),
+            theme: a11y.theme(kind),
             dark: kind != ThemeKind::Light,
             focus: Focus::Editor,
             find_open: false,
@@ -236,6 +287,15 @@ impl App {
             external_warned: HashMap::new(),
             last_session_save: Instant::now(),
             last_external_check: Instant::now(),
+            hits: Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            chrome_focus: false,
+            lsp: None,
+            lsp_label: None,
+            lsp_diags: Vec::new(),
+            lsp_hover: None,
+            lsp_completion: None,
         }
     }
 
@@ -373,7 +433,7 @@ impl App {
             ThemeChoice::Dark => ThemeKind::Dark,
             ThemeChoice::Glass => ThemeKind::Glass,
         };
-        self.theme = suite::theme_for(kind);
+        self.theme = self.a11y.theme(kind);
         self.dark = kind != ThemeKind::Light;
         self.font_size = state.font_size;
         self.outline_open = state.outline_open;
@@ -598,6 +658,11 @@ impl App {
                         self.stamp_file(&path);
                         self.note_recent(path.clone());
                         self.external_warned.remove(&path);
+                        if let Some(client) = &mut self.lsp {
+                            let uri = uri_for_path(&path);
+                            let text = self.editor.doc().text.clone();
+                            let _ = client.did_save(&uri, Some(&text));
+                        }
                         self.status = if lossy > 0 {
                             format!(
                                 "Saved {} ({lossy} characters not representable in {}, written as ?)",
@@ -693,10 +758,235 @@ impl App {
         self.pending_close = None;
         if let Some(path) = self.editor.tabs[idx].path.clone() {
             let entries = self.editor.tabs[idx].folds.collapsed_entries();
-            self.remember_folds(path, entries);
+            self.remember_folds(path.clone(), entries);
+            if let Some(client) = &mut self.lsp {
+                let _ = client.did_close(&uri_for_path(&path));
+            }
         }
         self.editor.close_tab(idx);
         self.status = "Tab closed".into();
+        true
+    }
+
+    /// Activate a control by its semantic id — the one path
+    /// keyboard (F6 mode), pointer and AT commands share.
+    fn activate(&mut self, id: &str) {
+        if let Some(n) = id.strip_prefix("tab:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < self.editor.tabs.len() {
+                    self.editor.active = i;
+                    self.focus = Focus::Editor;
+                    self.pending_close = None;
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("close:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.request_close(i);
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("outline:") {
+            if let Ok(i) = n.parse::<usize>() {
+                let items = self.editor.doc().outline();
+                if let Some(item) = items.get(i) {
+                    let (line, name) = (item.line, item.name.clone());
+                    let doc = self.editor.doc_mut();
+                    let indent = doc
+                        .line_text(line)
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count();
+                    let off = doc.offset_of(line, indent);
+                    doc.move_to(off, false);
+                    self.reveal_caret();
+                    self.editor.doc_mut().scroll_line = line.saturating_sub(3);
+                    self.focus = Focus::Editor;
+                    self.status = format!("{name} — line {}", line + 1);
+                }
+            }
+            return;
+        }
+        match id {
+            "new-tab" => self.run_action(Action::New),
+            "act:new" => self.run_action(Action::New),
+            "act:open" => self.run_action(Action::Open),
+            "act:save" => self.run_action(Action::Save),
+            "act:find" => self.run_action(Action::Find),
+            "act:replace" => self.run_action(Action::Replace),
+            "act:comment" => self.run_action(Action::Comment),
+            "act:duplicate" => self.run_action(Action::Duplicate),
+            "act:goto" => self.run_action(Action::Goto),
+            "act:outline" => self.run_action(Action::Outline),
+            "act:font-down" => self.run_action(Action::FontDown),
+            "act:font-up" => self.run_action(Action::FontUp),
+            "act:theme" => self.run_action(Action::Theme),
+            "act:find-prev" => self.run_action(Action::FindPrev),
+            "act:find-next" => self.run_action(Action::FindNext),
+            "act:replace-one" => self.run_action(Action::ReplaceOne),
+            "act:replace-all" => self.run_action(Action::ReplaceAll),
+            "act:toggle-case" => self.run_action(Action::ToggleCase),
+            "act:toggle-word" => self.run_action(Action::ToggleWord),
+            "act:close-find" => self.run_action(Action::CloseFind),
+            "editor-surface" | "minimap" => {
+                self.focus = Focus::Editor;
+                self.chrome_focus = false;
+            }
+            "find-field" => self.focus = Focus::Find,
+            "replace-field" => self.focus = Focus::Replace,
+            "path-field" => self.focus = Focus::Path,
+            "goto-field" => self.focus = Focus::Goto,
+            _ => {}
+        }
+    }
+
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            // Tab strip + outline follow focus (platform pattern).
+            if id.starts_with("tab:") || id.starts_with("outline:") {
+                self.activate(&id);
+            }
+        }
+    }
+
+    /// F6 chrome-focus key routing. Returns true when consumed.
+    /// Plain Tab/arrows keep editing when chrome mode is off.
+    fn chrome_key(&mut self, key: Key, m: Modifiers) -> bool {
+        if key == Key::F(6) {
+            self.chrome_focus = !self.chrome_focus;
+            self.status = if self.chrome_focus {
+                "Chrome focus — Tab/arrows move, Enter activates, F6/Esc back to editor".into()
+            } else {
+                "Editor focus".into()
+            };
+            if self.chrome_focus && self.a11y.focused_id().is_none() {
+                let outcome = self.a11y.handle_key(A11yKey::Tab);
+                self.after_focus_move(outcome);
+            }
+            return true;
+        }
+        if !self.chrome_focus {
+            return false;
+        }
+        // Typing into a focused text field stays field editing.
+        let field_focused = matches!(
+            self.a11y.focused_id(),
+            Some("find-field" | "replace-field" | "path-field" | "goto-field")
+        );
+        if field_focused && matches!(key, Key::Backspace) {
+            return false;
+        }
+        let akey = match key {
+            Key::Tab if m.shift => Some(A11yKey::ShiftTab),
+            Key::Tab => Some(A11yKey::Tab),
+            Key::Left => Some(A11yKey::Left),
+            Key::Right => Some(A11yKey::Right),
+            Key::Up => Some(A11yKey::Up),
+            Key::Down => Some(A11yKey::Down),
+            Key::Home => Some(A11yKey::Home),
+            Key::End => Some(A11yKey::End),
+            Key::PageUp => Some(A11yKey::PageUp),
+            Key::PageDown => Some(A11yKey::PageDown),
+            Key::Enter => Some(A11yKey::Enter),
+            Key::Space => Some(A11yKey::Space),
+            Key::Char(c) if m.alt => Some(A11yKey::AccessKey(c)),
+            Key::Escape => {
+                self.chrome_focus = false;
+                self.focus = Focus::Editor;
+                self.status = "Editor focus".into();
+                return true;
+            }
+            // Suppress document editing while traversing chrome
+            // (field text arrives via Event::Text, gated there).
+            Key::Char(_) | Key::Backspace | Key::Delete => return true,
+            _ => None,
+        };
+        match akey {
+            Some(k) => {
+                let outcome = self.a11y.handle_key(k);
+                if let A11yKeyOutcome::Activate(id) = outcome {
+                    self.activate(&id);
+                } else {
+                    self.after_focus_move(outcome);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drain AT commands (AT-SPI Action/Focus/EditableText/
+    /// Selection, issue #9) through the same activation paths.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id)
+                        && (action_id.starts_with("tab:") || action_id.starts_with("outline:"))
+                    {
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "find-field" => {
+                        self.find_open = true;
+                        self.find_query = text;
+                        self.focus = Focus::Find;
+                        self.do_find(true);
+                    }
+                    "replace-field" => {
+                        self.find_open = true;
+                        self.replace_text = text;
+                        self.focus = Focus::Replace;
+                    }
+                    "path-field" => {
+                        self.path_text = text;
+                        self.focus = Focus::Path;
+                    }
+                    "goto-field" => {
+                        self.goto_open = true;
+                        self.goto_text = text;
+                        self.focus = Focus::Goto;
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Text Editor", Rect::new(0.0, 0.0, 1280.0, 800.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                // No range/caret/multi-selection AT surface yet:
+                // honestly unhandled, not faked.
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
         true
     }
 
@@ -741,7 +1031,7 @@ impl App {
                     ThemeKind::Dark => ThemeKind::Glass,
                     ThemeKind::Glass => ThemeKind::Light,
                 };
-                self.theme = suite::theme_for(next);
+                self.theme = self.a11y.theme(next);
                 self.dark = next != ThemeKind::Light;
                 self.status = match next {
                     ThemeKind::Light => "Light theme",
@@ -842,6 +1132,337 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------- LSP
+impl App {
+    fn lsp_active_uri(&self) -> Option<String> {
+        self.editor.doc().path.as_ref().map(|p| uri_for_path(p))
+    }
+
+    /// Start the opt-in server from CRABBY_EDIT_LSP_CMD. Failure is
+    /// reported in the status bar; the editor keeps working.
+    fn lsp_start(&mut self) {
+        let Ok(cmd) = std::env::var("CRABBY_EDIT_LSP_CMD") else {
+            return;
+        };
+        let mut parts = cmd.split_whitespace().map(str::to_string);
+        let Some(program) = parts.next() else {
+            return;
+        };
+        let args: Vec<String> = parts.collect();
+        match LspClient::spawn(&program, &args) {
+            Ok(mut client) => {
+                let root = std::env::current_dir().ok().map(|d| uri_for_path(&d));
+                match client.initialize(root.as_deref(), Duration::from_secs(10)) {
+                    Ok(()) => {
+                        let name = client
+                            .server_name
+                            .clone()
+                            .unwrap_or_else(|| program.clone());
+                        self.status = format!(
+                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+Alt+F format"
+                        );
+                        self.lsp_label = Some(name);
+                        self.lsp = Some(client);
+                        self.lsp_sync_active();
+                    }
+                    Err(e) => {
+                        self.status = format!("LSP: {program} failed to initialize: {e}");
+                        client.shutdown(Duration::from_millis(500));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = format!("LSP: cannot start {program}: {e}");
+            }
+        }
+    }
+
+    /// didOpen/didChange for the active document (the client
+    /// dedupes unchanged text) and refresh the diagnostics cache.
+    fn lsp_sync_active(&mut self) {
+        let Some(uri) = self.lsp_active_uri() else {
+            if self.lsp.is_some() {
+                self.lsp_diags.clear();
+            }
+            return;
+        };
+        let (language, text) = {
+            let doc = self.editor.doc();
+            (doc.language(), doc.text.clone())
+        };
+        if let Some(client) = &mut self.lsp {
+            let _ = client.did_open(&uri, language, &text);
+            self.lsp_diags = client.diagnostics_for(&uri).to_vec();
+        }
+    }
+
+    /// Drain server notifications; true when the UI should redraw.
+    fn lsp_poll(&mut self) -> bool {
+        let Some(client) = &mut self.lsp else {
+            return false;
+        };
+        let events = client.poll();
+        if events.is_empty() {
+            return false;
+        }
+        for event in events {
+            match event {
+                LspEvent::Diagnostics { .. } => {}
+                LspEvent::Message { text, .. } => {
+                    self.status = format!("LSP: {text}");
+                }
+                LspEvent::Died { reason } => {
+                    self.status = format!("LSP disconnected: {reason}");
+                    self.lsp_label = None;
+                }
+            }
+        }
+        self.lsp_sync_active();
+        true
+    }
+
+    fn lsp_position(&self) -> Option<(String, LspPosition)> {
+        let uri = self.lsp_active_uri()?;
+        let doc = self.editor.doc();
+        Some((uri, offset_to_position(&doc.text, doc.cursor)))
+    }
+
+    fn lsp_no_server(&mut self) {
+        self.status =
+            "LSP off \u{2014} set CRABBY_EDIT_LSP_CMD to a server command (e.g. rust-analyzer)"
+                .into();
+    }
+
+    fn lsp_hover_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP hover needs a file-backed tab".into();
+            return;
+        };
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        match client.hover(&uri, pos, Duration::from_secs(3)) {
+            Ok(Some(hover)) => {
+                self.lsp_hover = Some(hover.text);
+                self.status = "Hover (Esc to dismiss)".into();
+            }
+            Ok(None) => self.status = "No hover information here".into(),
+            Err(e) => self.status = format!("LSP hover failed: {e}"),
+        }
+    }
+
+    fn lsp_complete_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP completion needs a file-backed tab".into();
+            return;
+        };
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        match client.completion(&uri, pos, Duration::from_secs(3)) {
+            Ok((items, incomplete)) if !items.is_empty() => {
+                self.status = format!(
+                    "{} completions{} \u{b7} Enter inserts \u{b7} Esc cancels",
+                    items.len(),
+                    if incomplete { " (incomplete list)" } else { "" }
+                );
+                self.lsp_completion = Some((items, 0));
+            }
+            Ok(_) => self.status = "No completions here".into(),
+            Err(e) => self.status = format!("LSP completion failed: {e}"),
+        }
+    }
+
+    /// Insert the selected completion, replacing the word prefix
+    /// immediately before the caret.
+    fn lsp_accept_completion(&mut self) {
+        let Some((items, selected)) = self.lsp_completion.take() else {
+            return;
+        };
+        let Some(item) = items.get(selected) else {
+            return;
+        };
+        let insert = item.insert_text.clone();
+        let doc = self.editor.doc_mut();
+        let mut start = doc.cursor;
+        while start > 0 {
+            let prev = doc.text[..start].chars().next_back().unwrap();
+            if prev.is_alphanumeric() || prev == '_' {
+                start -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        doc.anchor = start;
+        doc.insert(&insert);
+        doc.reseed_multi();
+        self.status = format!("Inserted {}", item.label);
+    }
+
+    fn lsp_definition_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP definition needs a file-backed tab".into();
+            return;
+        };
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        let locations = match client.definition(&uri, pos, Duration::from_secs(3)) {
+            Ok(locations) => locations,
+            Err(e) => {
+                self.status = format!("LSP definition failed: {e}");
+                return;
+            }
+        };
+        let Some(first) = locations.first() else {
+            self.status = "No definition found".into();
+            return;
+        };
+        let Some(path) = path_for_uri(&first.uri) else {
+            self.status = format!("Definition is not a local file: {}", first.uri);
+            return;
+        };
+        if self.lsp_active_uri().as_deref() != Some(first.uri.as_str()) {
+            match self.editor.open_path(path.clone()) {
+                Ok(_) => {
+                    self.stamp_file(&path);
+                    self.note_recent(path);
+                    self.apply_remembered_folds();
+                }
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+        }
+        let offset = {
+            let doc = self.editor.doc();
+            position_to_offset(&doc.text, first.range.start)
+        };
+        self.editor.doc_mut().move_to(offset, false);
+        self.reveal_caret();
+        self.status = format!(
+            "Definition: {} line {}{}",
+            self.editor.doc().title(),
+            first.range.start.line + 1,
+            if locations.len() > 1 {
+                format!(" (1 of {})", locations.len())
+            } else {
+                String::new()
+            }
+        );
+        self.lsp_sync_active();
+    }
+}
+
+impl App {
+    /// Shift+Alt+F: format the selection (range formatting) or,
+    /// with no selection, the whole document via the language
+    /// server. Edits apply atomically as one undo step; a server
+    /// that never offered formatting is not asked, and a
+    /// malformed/overlapping edit set changes nothing.
+    fn lsp_format(&mut self) {
+        let Some(uri) = self.lsp_active_uri() else {
+            self.status = "LSP formatting needs a file-backed tab".into();
+            return;
+        };
+        if self.lsp.is_none() {
+            self.lsp_no_server();
+            return;
+        }
+        // The server must format the text we actually have.
+        self.lsp_sync_active();
+        let (selection, text) = {
+            let doc = self.editor.doc();
+            (doc.selection(), doc.text.clone())
+        };
+        let has_selection = selection.0 != selection.1;
+        // The editor's indent model is 4 spaces (Tab/indent()).
+        let options = FormattingOptions {
+            tab_size: 4,
+            insert_spaces: true,
+        };
+        let timeout = Duration::from_secs(10);
+        let client = self.lsp.as_mut().expect("checked above");
+        let (scope, result) = if has_selection {
+            if !client.supports_range_formatting() {
+                self.status =
+                    "Language server does not offer range formatting — clear the selection to format the document"
+                        .into();
+                return;
+            }
+            let range = LspTextRange {
+                start: offset_to_position(&text, selection.0),
+                end: offset_to_position(&text, selection.1),
+            };
+            (
+                "selection",
+                client.range_formatting(&uri, range, options, timeout),
+            )
+        } else if client.supports_formatting() {
+            ("document", client.formatting(&uri, options, timeout))
+        } else if client.supports_range_formatting() {
+            // Range-only server: the whole document is the range.
+            let range = LspTextRange {
+                start: offset_to_position(&text, 0),
+                end: offset_to_position(&text, text.len()),
+            };
+            (
+                "document",
+                client.range_formatting(&uri, range, options, timeout),
+            )
+        } else {
+            self.status = "Language server does not offer formatting".into();
+            return;
+        };
+        let edits = match result {
+            Ok(edits) => edits,
+            Err(e) => {
+                self.status = format!("LSP formatting failed: {e}");
+                return;
+            }
+        };
+        let formatted = match apply_text_edits(&text, &edits) {
+            Ok(formatted) => formatted,
+            Err(e) => {
+                self.status =
+                    format!("Refused malformed formatting edits ({e}); document unchanged");
+                return;
+            }
+        };
+        if formatted == text {
+            self.status = format!("Already formatted ({scope})");
+            return;
+        }
+        let count = edits.len();
+        // Keep caret/selection on the same text across the edits
+        // (validated already, so mapping cannot fail; fall back
+        // to the current offsets if it somehow does).
+        let (cursor, anchor) = {
+            let doc = self.editor.doc();
+            (
+                map_offset_through_edits(&text, &edits, doc.cursor).unwrap_or(doc.cursor),
+                map_offset_through_edits(&text, &edits, doc.anchor).unwrap_or(doc.anchor),
+            )
+        };
+        self.editor
+            .doc_mut()
+            .apply_formatted_text(formatted, cursor, anchor);
+        self.editor.doc_mut().reseed_multi();
+        // Tab-stop offsets no longer describe this text.
+        self.snippet = None;
+        self.reveal_caret();
+        self.status = format!(
+            "Formatted {scope} \u{b7} {count} edit{} \u{b7} Ctrl+Z to undo",
+            if count == 1 { "" } else { "s" }
+        );
+        self.lsp_sync_active();
+    }
+}
+
 fn expand_home(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
@@ -883,12 +1504,20 @@ fn minimap_w(w: f32) -> f32 {
         0.0
     }
 }
+/// Height of the LSP Problems panel (0 when no diagnostics).
+fn problems_h(app: &App) -> f32 {
+    if app.lsp_diags.is_empty() {
+        0.0
+    } else {
+        36.0 + app.lsp_diags.len().min(4) as f32 * 24.0
+    }
+}
 fn editor_rect(app: &App, w: f32, h: f32) -> Rect {
     Rect::new(
         0.0,
         tab_h() + tool_h(),
         (w - outline_w(app, w) - minimap_w(w)).max(0.0),
-        (h - tab_h() - tool_h() - status_h()).max(0.0),
+        (h - tab_h() - tool_h() - status_h() - problems_h(app)).max(0.0),
     )
 }
 fn outline_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
@@ -993,6 +1622,17 @@ fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
 
+fn severity_color(severity: LspSeverity, dark: bool) -> Color {
+    match (severity, dark) {
+        (LspSeverity::Error, true) => hex(0xf14c4c),
+        (LspSeverity::Error, false) => hex(0xd10e0e),
+        (LspSeverity::Warning, true) => hex(0xe8b93e),
+        (LspSeverity::Warning, false) => hex(0xb58900),
+        (LspSeverity::Information, _) => hex(0x3794ff),
+        (LspSeverity::Hint, _) => hex(0x8a8a8a),
+    }
+}
+
 fn token_color(kind: TokenKind, dark: bool, theme: &Theme) -> Color {
     match (kind, dark) {
         (TokenKind::Keyword, true) => hex(0xc586c0),
@@ -1047,8 +1687,87 @@ fn expand_tabs(line: &str) -> String {
 }
 
 // ---------------------------------------------------------------- draw
+
+/// Semantic id + accessible name for a toolbar/find action.
+fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
+    match action {
+        Action::New => (
+            "act:new",
+            HitMeta::button("New tab")
+                .shortcut("Ctrl+N")
+                .access_key('n'),
+        ),
+        Action::Open => (
+            "act:open",
+            HitMeta::button("Open file")
+                .shortcut("Ctrl+O")
+                .access_key('o'),
+        ),
+        Action::Save => (
+            "act:save",
+            HitMeta::button("Save").shortcut("Ctrl+S").access_key('s'),
+        ),
+        Action::Find => (
+            "act:find",
+            HitMeta::button("Find").shortcut("Ctrl+F").access_key('f'),
+        ),
+        Action::Replace => ("act:replace", HitMeta::button("Replace").shortcut("Ctrl+H")),
+        Action::Comment => (
+            "act:comment",
+            HitMeta::button("Toggle comment").shortcut("Ctrl+/"),
+        ),
+        Action::Duplicate => (
+            "act:duplicate",
+            HitMeta::button("Duplicate line").shortcut("Ctrl+D"),
+        ),
+        Action::Goto => ("act:goto", HitMeta::button("Go to line").shortcut("Ctrl+G")),
+        Action::Outline => (
+            "act:outline",
+            HitMeta::button("Outline")
+                .role(ui::Role::ToggleButton)
+                .checked(app.outline_open)
+                .shortcut("Ctrl+Shift+O"),
+        ),
+        Action::FontDown => (
+            "act:font-down",
+            HitMeta::button("Decrease font size").shortcut("Ctrl+-"),
+        ),
+        Action::FontUp => (
+            "act:font-up",
+            HitMeta::button("Increase font size").shortcut("Ctrl+="),
+        ),
+        Action::Theme => ("act:theme", HitMeta::button("Cycle theme")),
+        Action::FindPrev => (
+            "act:find-prev",
+            HitMeta::button("Previous match").shortcut("Shift+F3"),
+        ),
+        Action::FindNext => (
+            "act:find-next",
+            HitMeta::button("Next match").shortcut("F3"),
+        ),
+        Action::ReplaceOne => ("act:replace-one", HitMeta::button("Replace")),
+        Action::ReplaceAll => ("act:replace-all", HitMeta::button("Replace all")),
+        Action::ToggleCase => (
+            "act:toggle-case",
+            HitMeta::button("Match case")
+                .role(ui::Role::ToggleButton)
+                .checked(app.case_sensitive),
+        ),
+        Action::ToggleWord => (
+            "act:toggle-word",
+            HitMeta::button("Whole word")
+                .role(ui::Role::ToggleButton)
+                .checked(app.whole_word),
+        ),
+        Action::CloseFind => (
+            "act:close-find",
+            HitMeta::button("Close find").shortcut("Esc"),
+        ),
+    }
+}
+
 fn draw(
-    app: &App,
+    app: &mut App,
     ui_text: &Text,
     mono: &Text,
     fb: &mut Framebuffer,
@@ -1057,7 +1776,11 @@ fn draw(
     scale: f32,
     blink_on: bool,
 ) {
-    let t = &app.theme;
+    let t = app.theme;
+    app.hits.clear();
+    // Path/go-to cards are modal: only their field registers,
+    // so keyboard/AT cannot reach covered chrome.
+    let modal = app.path_mode.is_some() || app.goto_open;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.clear(t.background);
@@ -1066,8 +1789,8 @@ fn draw(
     suite::panel_gradient(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        app.a11y.palette(t.kind).chrome_top,
+        app.a11y.palette(t.kind).chrome_bottom,
         t.is_glass(),
     );
     let tabs = tab_rects(app, w);
@@ -1083,6 +1806,27 @@ fn draw(
             Color::WHITE.with_alpha(24)
         };
         p.rounded_rect(*rect, 8.0, fill);
+        if !modal {
+            app.hits.push_semantic(
+                *rect,
+                format!("tab:{i}"),
+                HitMeta::button(format!(
+                    "{}{}",
+                    doc.title(),
+                    if doc.dirty { ", unsaved changes" } else { "" }
+                ))
+                .role(ui::Role::Tab)
+                .selected(active)
+                .group("Editor tabs"),
+            );
+            if active {
+                app.hits.push_semantic(
+                    Rect::new(rect.right() - 30.0, rect.y(), 30.0, rect.height()),
+                    format!("close:{i}"),
+                    HitMeta::button(format!("Close tab {}", doc.title())).shortcut("Ctrl+W"),
+                );
+            }
+        }
         if active {
             p.fill_rect(
                 Rect::new(
@@ -1142,10 +1886,17 @@ fn draw(
         suite::list_row(
             &mut p,
             plus,
-            &suite::palette(t.kind),
+            &app.a11y.palette(t.kind),
             plus.contains(app.hover),
             false,
         );
+        if !modal {
+            app.hits.push_semantic(
+                plus,
+                "new-tab",
+                HitMeta::button("New tab").shortcut("Ctrl+N"),
+            );
+        }
         ui_text.draw(
             &mut p,
             "+",
@@ -1160,6 +1911,10 @@ fn draw(
     p.fill_rect(Rect::new(0.0, tab_h(), w, tool_h()), t.surface);
     p.fill_rect(Rect::new(0.0, tab_h() + tool_h() - 1.0, w, 1.0), t.border);
     for (rect, action, label) in toolbar_buttons(w) {
+        if !modal {
+            let (id, meta) = action_meta(action, app);
+            app.hits.push_semantic(rect, id, meta.group("Toolbar"));
+        }
         let hovered = rect.contains(app.hover);
         let toggled = action == Action::Outline && app.outline_open;
         suite::button_surface(
@@ -1170,7 +1925,7 @@ fn draw(
             } else {
                 suite::Btn::Normal
             },
-            &suite::palette(t.kind),
+            &app.a11y.palette(t.kind),
             suite::BtnState {
                 hover: hovered,
                 focused: toggled,
@@ -1191,6 +1946,20 @@ fn draw(
     // ---- editor area
     let area = editor_rect(app, w, h);
     p.fill_rect(area, t.content);
+    if !modal {
+        let (line, col) = app.editor.doc().line_col(app.editor.doc().cursor);
+        app.hits.push_semantic(
+            area,
+            "editor-surface",
+            HitMeta::button(format!(
+                "Editor, {}, line {}, column {}",
+                app.editor.doc().title(),
+                line + 1,
+                col + 1
+            ))
+            .role(ui::Role::TextField),
+        );
+    }
     let doc = app.editor.doc();
     let lh = app.line_height();
     let char_w = mono.width("M", app.font_size).max(1.0);
@@ -1215,6 +1984,18 @@ fn draw(
         t.border,
     );
 
+    // LSP diagnostics as byte spans for squiggles / gutter dots.
+    let diag_spans: Vec<(usize, usize, LspSeverity)> = app
+        .lsp_diags
+        .iter()
+        .map(|d| {
+            (
+                position_to_offset(&doc.text, d.range.start),
+                position_to_offset(&doc.text, d.range.end),
+                d.severity,
+            )
+        })
+        .collect();
     p.push_clip(area);
     for row in 0..visible {
         let Some(&line_idx) = vis_lines.get(first_idx + row) else {
@@ -1351,7 +2132,7 @@ fn draw(
                 let sv = vcol_of_byte(span.start);
                 let ev = vcol_of_byte(span.end);
                 draw_run(&mut p, plain_from, sv, t.text);
-                draw_run(&mut p, sv, ev, token_color(span.kind, app.dark, t));
+                draw_run(&mut p, sv, ev, token_color(span.kind, app.dark, &t));
                 plain_from = ev;
             }
         }
@@ -1374,6 +2155,40 @@ fn draw(
                     p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
                 }
             }
+        }
+        // LSP diagnostic squiggle + gutter dot (worst severity).
+        let mut worst: Option<LspSeverity> = None;
+        for &(ds, de, severity) in &diag_spans {
+            if de <= ls || ds >= le {
+                continue;
+            }
+            worst = Some(match worst {
+                None => severity,
+                Some(w) => w.min(severity),
+            });
+            let a = doc.line_col(ds.max(ls)).1;
+            let b = doc.line_col(de.min(le)).1;
+            let x = x0 + visual_col(line, a) as f32 * char_w;
+            let width = ((visual_col(line, b) - visual_col(line, a)) as f32 * char_w).max(char_w);
+            let color = severity_color(severity, app.dark);
+            let base_y = baseline + 3.5;
+            let mut sx = x;
+            let mut up = true;
+            while sx < x + width {
+                let nx = (sx + 4.0).min(x + width);
+                let y1 = if up { base_y } else { base_y - 2.5 };
+                let y2 = if up { base_y - 2.5 } else { base_y };
+                p.line(Point::new(sx, y1), Point::new(nx, y2), 1.4, color);
+                sx = nx;
+                up = !up;
+            }
+        }
+        if let Some(severity) = worst {
+            p.circle(
+                Point::new(19.0, baseline - 4.0),
+                3.2,
+                severity_color(severity, app.dark),
+            );
         }
         // Folded-block placeholder chip.
         if let Some(hidden) = doc.folds.placeholder(&folds, line_idx) {
@@ -1448,6 +2263,15 @@ fn draw(
                 app.focus == Focus::Replace,
             ),
         ] {
+            if !modal {
+                let (id, name) = if placeholder == "Find" {
+                    ("find-field", "Find")
+                } else {
+                    ("replace-field", "Replace with")
+                };
+                app.hits
+                    .push_semantic(field, id, HitMeta::button(name).role(ui::Role::TextField));
+            }
             p.rounded_rect(field, 6.0, t.content);
             p.border(
                 field,
@@ -1511,6 +2335,11 @@ fn draw(
             );
         }
         for (rect, action, label) in buttons {
+            if !modal {
+                let (id, meta) = action_meta(action, app);
+                app.hits
+                    .push_semantic(rect, id, meta.group("Find and replace"));
+            }
             let toggled = (action == Action::ToggleCase && app.case_sensitive)
                 || (action == Action::ToggleWord && app.whole_word);
             let hovered = rect.contains(app.hover);
@@ -1531,6 +2360,14 @@ fn draw(
                 rect.center().y + 4.5,
                 12.5,
                 t.text,
+            );
+        }
+        if !modal {
+            let (id, meta) = action_meta(Action::CloseFind, app);
+            app.hits.push_semantic(
+                Rect::new(card.right() - 28.0, card.y(), 24.0, 24.0),
+                id,
+                meta.group("Find and replace"),
             );
         }
         ui_text.draw(
@@ -1566,6 +2403,15 @@ fn draw(
             card.y() + 22.0,
             12.5,
             t.text_muted,
+        );
+        app.hits.push_semantic(
+            field,
+            "path-field",
+            HitMeta::button(match mode {
+                PathMode::Open => "Open file path",
+                PathMode::SaveAs => "Save as path",
+            })
+            .role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -1611,6 +2457,11 @@ fn draw(
             card.y() + 22.0,
             12.5,
             t.text_muted,
+        );
+        app.hits.push_semantic(
+            field,
+            "goto-field",
+            HitMeta::button("Go to line").role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -1723,6 +2574,21 @@ fn draw(
                 panel.width() - 16.0,
                 OUTLINE_ROW_H - 4.0,
             );
+            if !modal {
+                app.hits.push_semantic(
+                    row,
+                    format!("outline:{idx}"),
+                    HitMeta::button(format!(
+                        "{}, {}, line {}",
+                        item.name,
+                        item.kind.badge(),
+                        item.line + 1
+                    ))
+                    .role(ui::Role::ListItem)
+                    .selected(current == Some(idx))
+                    .group("Outline symbols"),
+                );
+            }
             let is_current = current == Some(idx);
             if is_current {
                 p.rounded_rect(row, 7.0, t.surface_selected);
@@ -1789,6 +2655,18 @@ fn draw(
 
     // ---- minimap strip (whole-file density, click/drag to scroll)
     if let Some(strip) = minimap_rect(app, w, h) {
+        if !modal {
+            app.hits.push_semantic(
+                strip,
+                "minimap",
+                HitMeta::button(format!(
+                    "Minimap, line {} of {}",
+                    cur_line + 1,
+                    doc.line_count()
+                ))
+                .role(ui::Role::Image),
+            );
+        }
         p.fill_rect(strip, t.surface);
         p.fill_rect(
             Rect::new(strip.x(), strip.y(), 1.0, strip.height()),
@@ -1838,16 +2716,205 @@ fn draw(
         );
     }
 
+    // ---- LSP Problems panel
+    if !app.lsp_diags.is_empty() {
+        let panel = Rect::new(0.0, h - status_h() - problems_h(app), w, problems_h(app));
+        p.fill_rect(panel, t.surface);
+        p.fill_rect(Rect::new(0.0, panel.y(), w, 1.0), t.border);
+        let errors = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Error)
+            .count();
+        let warnings = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Warning)
+            .count();
+        ui_text.draw(
+            &mut p,
+            &format!(
+                "PROBLEMS  {}  \u{b7}  {errors} errors  \u{b7}  {warnings} warnings{}",
+                app.lsp_diags.len(),
+                app.lsp_label
+                    .as_ref()
+                    .map(|label| format!("  \u{b7}  {label}"))
+                    .unwrap_or_default()
+            ),
+            14.0,
+            panel.y() + 21.0,
+            12.0,
+            t.text_muted,
+        );
+        for (i, diag) in app.lsp_diags.iter().take(4).enumerate() {
+            let y = panel.y() + 36.0 + i as f32 * 24.0;
+            let color = severity_color(diag.severity, app.dark);
+            p.circle(Point::new(20.0, y + 8.0), 4.0, color);
+            ui_text.draw(&mut p, diag.severity.label(), 32.0, y + 12.0, 12.0, color);
+            let where_label = format!(
+                "{}:{}:{}",
+                doc.title(),
+                diag.range.start.line + 1,
+                diag.range.start.character + 1
+            );
+            let ww = ui_text.width(&where_label, 11.5);
+            let source = diag
+                .source
+                .as_ref()
+                .map(|src| {
+                    format!(
+                        " [{src}{}]",
+                        diag.code
+                            .as_ref()
+                            .map(|c| format!(" {c}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
+            let message = ui_text.fit(
+                &format!("{}{source}", diag.message.replace('\n', " ")),
+                12.5,
+                (w - 130.0 - ww).max(80.0),
+            );
+            ui_text.draw(&mut p, &message, 104.0, y + 12.0, 12.5, t.text);
+            ui_text.draw(
+                &mut p,
+                &where_label,
+                w - ww - 14.0,
+                y + 12.0,
+                11.5,
+                t.text_faint,
+            );
+        }
+        if app.lsp_diags.len() > 4 {
+            let more = format!("+{} more", app.lsp_diags.len() - 4);
+            let mw = ui_text.width(&more, 11.5);
+            ui_text.draw(
+                &mut p,
+                &more,
+                w - mw - 14.0,
+                panel.y() + 21.0,
+                11.5,
+                t.text_faint,
+            );
+        }
+    }
+
+    // ---- LSP hover card
+    if let Some(hover) = &app.lsp_hover {
+        let lines: Vec<&str> = hover.lines().take(8).collect();
+        let cw = 580.0f32.min(w - 24.0);
+        let card = Rect::new(
+            (w - cw) / 2.0,
+            tab_h() + tool_h() + 14.0,
+            cw,
+            34.0 + lines.len().max(1) as f32 * 19.0,
+        );
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        ui_text.draw(
+            &mut p,
+            "HOVER  \u{b7}  Esc to dismiss",
+            card.x() + 14.0,
+            card.y() + 20.0,
+            11.0,
+            t.text_muted,
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let shown = mono.fit(line, 12.5, cw - 28.0);
+            mono.draw(
+                &mut p,
+                &shown,
+                card.x() + 14.0,
+                card.y() + 42.0 + i as f32 * 19.0,
+                12.5,
+                t.text,
+            );
+        }
+    }
+
+    // ---- LSP completion popup (anchored under the caret)
+    if let Some((items, selected)) = &app.lsp_completion {
+        let shown = items.len().min(8);
+        let start = selected
+            .saturating_sub(shown.saturating_sub(1))
+            .min(items.len() - shown);
+        let cw = 440.0f32.min(w - 24.0);
+        let caret_row = vis_lines
+            .iter()
+            .position(|&l| l == cur_line)
+            .map(|idx| idx.saturating_sub(first_idx))
+            .unwrap_or(0);
+        let line_text = doc.line_text(cur_line);
+        let caret_x = gutter_w + 14.0 + visual_col(line_text, cur_col) as f32 * char_w;
+        let popup = Rect::new(
+            caret_x.min((w - cw - 12.0).max(12.0)),
+            (area.y() + 6.0 + (caret_row + 1) as f32 * lh)
+                .min(h - status_h() - shown as f32 * 26.0 - 16.0),
+            cw,
+            shown as f32 * 26.0 + 8.0,
+        );
+        p.shadow(
+            popup,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(popup, 10.0, t.dialog_surface());
+        p.border(popup, 10.0, 1.0, t.border);
+        for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
+            let idx = start + vi;
+            let row = Rect::new(
+                popup.x() + 5.0,
+                popup.y() + 4.0 + vi as f32 * 26.0,
+                cw - 10.0,
+                24.0,
+            );
+            if idx == *selected {
+                p.rounded_rect(row, 6.0, t.surface_selected);
+            }
+            let label = ui_text.fit(&item.label, 12.5, cw * 0.55);
+            ui_text.draw(
+                &mut p,
+                &label,
+                row.x() + 9.0,
+                row.center().y + 4.5,
+                12.5,
+                t.text,
+            );
+            if let Some(detail) = &item.detail {
+                let detail = ui_text.fit(detail, 11.5, cw * 0.38);
+                let dw = ui_text.width(&detail, 11.5);
+                ui_text.draw(
+                    &mut p,
+                    &detail,
+                    row.right() - dw - 9.0,
+                    row.center().y + 4.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
+        }
+    }
+
     // ---- status bar
     let sy = h - status_h();
     suite::panel_gradient(
         &mut p,
         Rect::new(0.0, sy, w, status_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        app.a11y.palette(t.kind).chrome_top,
+        app.a11y.palette(t.kind).chrome_bottom,
         t.is_glass(),
     );
-    p.fill_rect(Rect::new(0.0, sy, w, 1.0), suite::palette(t.kind).accent);
+    p.fill_rect(Rect::new(0.0, sy, w, 1.0), app.a11y.palette(t.kind).accent);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
         "Ln {}, Col {}{}{}   ·   {}",
@@ -1873,8 +2940,23 @@ fn draw(
         12.0,
         Color::rgb(0xc9, 0xd6, 0xe6),
     );
+    let lsp_seg = if app.lsp_label.is_some() || !app.lsp_diags.is_empty() {
+        let errors = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Error)
+            .count();
+        let warnings = app
+            .lsp_diags
+            .iter()
+            .filter(|d| d.severity == LspSeverity::Warning)
+            .count();
+        format!("LSP {errors}E {warnings}W   ·   ")
+    } else {
+        String::new()
+    };
     let right = format!(
-        "{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
+        "{lsp_seg}{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
         doc.language().name(),
         doc.encoding.label(),
         doc.line_ending.label(),
@@ -1895,6 +2977,27 @@ fn draw(
             Color::rgb(0xc9, 0xd6, 0xe6)
         },
     );
+    if !modal {
+        app.hits.push_semantic(
+            Rect::new(0.0, sy, w, status_h()),
+            "status-bar",
+            HitMeta::button(format!("{} — {}", left, right))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+    // One registry for pointer, keyboard and AT (issue #9).
+    app.a11y.sync_hits(&app.hits);
+    if app.chrome_focus {
+        let pal = app.a11y.palette(t.kind);
+        app.a11y.draw_focus_ring(&mut p, &pal);
+    }
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Text Editor", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
 /// Keep the caret on screen (vertical + horizontal).
@@ -2020,6 +3123,48 @@ fn demo_app(kind: ThemeKind) -> App {
     app
 }
 
+/// Headless screenshot states (issue #11), distinct from the
+/// find/snippet/open set: each drives the same fields/actions
+/// the window controls set; unknown/absent names leave the
+/// demo state untouched.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
+        Some("replace") => {
+            // Whole-word, case-sensitive replace ready to run:
+            // first match selected, focus in the Replace field.
+            app.editor.active = 0;
+            app.editor.doc_mut().move_to(0, false);
+            app.find_query = "CrabbyEditor".into();
+            app.replace_text = "ShellEditor".into();
+            app.case_sensitive = true;
+            app.whole_word = true;
+            app.run_action(Action::Replace);
+        }
+        Some("markdown") => {
+            app.editor.tabs[1] = crabby_text_editor::Document::from_path(
+                PathBuf::from("README.md"),
+                "# Crabby Text Editor\n\nTabs, **syntax highlighting** and `find/replace`\non the Crabby UI engine \u{2014} pure Rust,\nno frameworks, no webview.\n\n## Features\n\n- Outline sidebar + minimap\n- Multi-cursor and folding\n- Snippets with tab stops\n- Session restore and recovery\n\n## Build\n\n```sh\ncargo run -p crabby-text-editor -- --demo\n```\n\nSee [crabbyfiles.com](https://crabbyfiles.com)\nfor the full suite.\n"
+                    .into(),
+            );
+            app.editor.active = 1;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            let off = app.editor.doc().offset_of(9, 2);
+            app.editor.doc_mut().move_to(off, false);
+            app.status = "Markdown \u{b7} README.md \u{b7} outline + minimap".into();
+        }
+        Some("close-confirm") => {
+            // Closing the dirty untitled tab arms the discard
+            // confirmation instead of dropping the buffer.
+            app.editor.active = 2;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            app.request_close(2);
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2037,6 +3182,10 @@ recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ct
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
+LSP (opt-in): CRABBY_EDIT_LSP_CMD=\"rust-analyzer\" enables diagnostics,
+Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition,
+Shift+Alt+F format selection/document (one undo step).
+Accessibility: F6 chrome-focus (Tab/arrows/Enter), AT-SPI on Unix.
 Outline + minimap: click to jump/scroll."
         );
         return;
@@ -2100,6 +3249,11 @@ Outline + minimap: click to jump/scroll."
         app.run_action(Action::Goto);
         app.goto_text = "12:5".into();
     }
+    if demo && std::env::var_os("CRABBY_EDIT_A11Y").is_some() {
+        app.chrome_focus = true;
+        app.status =
+            "Chrome focus — Tab/arrows move, Enter activates, F6/Esc back to editor".into();
+    }
     // Session persistence: settings + recent always restore;
     // tabs restore only when no files were named on the command
     // line. Demo mode never touches the real session file.
@@ -2133,6 +3287,120 @@ Outline + minimap: click to jump/scroll."
             "Session restored \u{b7} 3 tabs \u{b7} 1 unsaved buffer recovered (not yet saved to disk)"
                 .into();
     }
+    if demo && std::env::var_os("CRABBY_EDIT_FIND").is_some() {
+        // Screenshot QA: find/replace card with case-sensitive and
+        // whole-word toggles on, matches highlighted in the editor.
+        app.find_open = true;
+        app.find_query = "CrabbyEditor".into();
+        app.replace_text = "CrabbyText".into();
+        app.case_sensitive = true;
+        app.whole_word = true;
+        app.focus = Focus::Replace;
+        app.do_find(true);
+        app.status =
+            "Find/replace \u{b7} case-sensitive \u{b7} whole word \u{b7} Enter replaces one".into();
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_SNIPPET").is_some() {
+        // Screenshot QA: a Tab-expanded `fn` snippet with its first
+        // placeholder selected and more tab-stops queued.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+            PathBuf::from("snippet.rs"),
+            "// Crabby Text Editor \u{2014} snippets\nfn".into(),
+        );
+        app.editor.active = 0;
+        let end = app.editor.doc().text.len();
+        app.editor.doc_mut().move_to(end, false);
+        let expanded = try_expand_snippet(&mut app);
+        debug_assert!(expanded, "demo fn snippet must expand");
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_OPEN").is_some() {
+        // Screenshot QA: the open-file path card over the editor.
+        app.find_open = false;
+        app.run_action(Action::Open);
+        app.path_text = "~/notes.md".into();
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_LSP").is_some() {
+        // Screenshot QA: Problems panel + squiggles + hover card
+        // with clearly-labelled sample diagnostics (no server).
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let diag =
+            |line: u32, start: u32, end: u32, severity, code: &str, message: &str| LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line,
+                        character: start,
+                    },
+                    end: LspPosition {
+                        line,
+                        character: end,
+                    },
+                },
+                severity,
+                code: Some(code.into()),
+                source: Some("sample".into()),
+                message: message.into(),
+            };
+        app.lsp_diags = vec![
+            diag(
+                12,
+                19,
+                33,
+                LspSeverity::Error,
+                "E0308",
+                "mismatched types: expected String, found Result",
+            ),
+            diag(
+                19,
+                11,
+                15,
+                LspSeverity::Warning,
+                "dead_code",
+                "function `find` is never used",
+            ),
+            diag(
+                5,
+                11,
+                23,
+                LspSeverity::Information,
+                "hint",
+                "consider deriving Debug for CrabbyEditor",
+            ),
+        ];
+        app.lsp_label = Some("sample diagnostics (demo, no server)".into());
+        app.lsp_hover = Some(
+            "pub fn open(&mut self, path: PathBuf) -> Result<usize, String>\n\nOpen a file in a new tab and return its index.".into(),
+        );
+        app.status =
+            "LSP demo \u{b7} sample diagnostics \u{b7} Ctrl+Space completion \u{b7} F12 definition"
+                .into();
+    }
+    if demo {
+        apply_render_state(
+            &mut app,
+            std::env::var("CRABBY_EDIT_RENDER_STATE").ok().as_deref(),
+        );
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_FORMAT").is_some() {
+        // Screenshot QA: a document just formatted via LSP
+        // (sample result, no server), caret kept in place.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let sample = "// Crabby Text Editor \u{2014} LSP formatting\nuse std::path::PathBuf;\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n";
+        app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+            PathBuf::from("crabby_editor.rs"),
+            sample.into(),
+        );
+        app.editor.active = 0;
+        let off = app.editor.doc().offset_of(12, 12);
+        app.editor.doc_mut().move_to(off, false);
+        app.lsp_label = Some("sample formatting (demo, no server)".into());
+        app.status =
+            "Formatted document \u{b7} 6 edits \u{b7} Ctrl+Z to undo \u{b7} Shift+Alt+F formats selection or document"
+                .into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
             let path = PathBuf::from(arg);
@@ -2146,6 +3414,9 @@ Outline + minimap: click to jump/scroll."
             }
         }
     }
+    if !demo {
+        app.lsp_start();
+    }
     let ui_text = Text::ui();
     let mono = Text::mono();
 
@@ -2154,8 +3425,14 @@ Outline + minimap: click to jump/scroll."
         ensure_visible(&mut app, w as f32, h as f32, &mono);
         let mut fb = Framebuffer::new(w, h);
         draw(
-            &app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
+            &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
         );
+        if app.chrome_focus {
+            app.a11y.focus("act:save");
+            draw(
+                &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
+            );
+        }
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -2182,13 +3459,28 @@ Outline + minimap: click to jump/scroll."
         }
     };
     let (mut w, mut h) = window.size();
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Text Editor"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let start = Instant::now();
     let mut last_blink = true;
     let mut dirty = true;
     loop {
+        if app.poll_a11y_commands() {
+            dirty = true;
+        }
         if app.last_external_check.elapsed() > Duration::from_secs(2)
             && app.check_external_changes()
         {
+            dirty = true;
+        }
+        if app.lsp_poll() {
             dirty = true;
         }
         if app.session_path.is_some() && app.last_session_save.elapsed() > Duration::from_secs(10) {
@@ -2276,12 +3568,23 @@ Outline + minimap: click to jump/scroll."
                 dirty = true;
             }
             Some(Event::PasteText(s)) => {
-                match app.focus {
-                    Focus::Editor => app.editor.doc_mut().multi_insert(&s.replace("\r\n", "\n")),
-                    Focus::Find => app.find_query.push_str(s.trim()),
-                    Focus::Replace => app.replace_text.push_str(s.trim()),
-                    Focus::Path => app.path_text.push_str(s.trim()),
-                    Focus::Goto => app.goto_text.push_str(s.trim()),
+                if app.chrome_focus
+                    && !matches!(
+                        app.a11y.focused_id(),
+                        Some("find-field" | "replace-field" | "path-field" | "goto-field")
+                    )
+                {
+                    // Chrome traversal: paste does not edit.
+                } else {
+                    match app.focus {
+                        Focus::Editor => {
+                            app.editor.doc_mut().multi_insert(&s.replace("\r\n", "\n"))
+                        }
+                        Focus::Find => app.find_query.push_str(s.trim()),
+                        Focus::Replace => app.replace_text.push_str(s.trim()),
+                        Focus::Path => app.path_text.push_str(s.trim()),
+                        Focus::Goto => app.goto_text.push_str(s.trim()),
+                    }
                 }
                 dirty = true;
             }
@@ -2297,7 +3600,14 @@ Outline + minimap: click to jump/scroll."
             }
             Some(Event::Text(s)) => {
                 let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
-                if !clean.is_empty() {
+                if app.chrome_focus
+                    && !matches!(
+                        app.a11y.focused_id(),
+                        Some("find-field" | "replace-field" | "path-field" | "goto-field")
+                    )
+                {
+                    // Chrome traversal: typing does not edit.
+                } else if !clean.is_empty() {
                     match app.focus {
                         Focus::Editor => app.editor.doc_mut().multi_insert(&clean),
                         Focus::Find => {
@@ -2326,6 +3636,9 @@ Outline + minimap: click to jump/scroll."
             _ => {}
         }
         if dirty {
+            if app.lsp.is_some() {
+                app.lsp_sync_active();
+            }
             ensure_visible(&mut app, w as f32, h as f32, &mono);
             let doc = app.editor.doc();
             window.set_title(&format!(
@@ -2344,11 +3657,18 @@ Outline + minimap: click to jump/scroll."
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(
-                &app, &ui_text, &mono, &mut fb, w as f32, h as f32, scale, blink_on,
+                &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, scale, blink_on,
             );
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+    lsp_shutdown(&mut app);
+}
+
+fn lsp_shutdown(app: &mut App) {
+    if let Some(mut client) = app.lsp.take() {
+        client.shutdown(Duration::from_secs(2));
     }
 }
 
@@ -2363,6 +3683,12 @@ fn minimap_jump(app: &mut App, strip: Rect, y: f32) {
 }
 
 fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers: Modifiers) {
+    if let Some(id) = app.hits.hit(pt).map(str::to_string) {
+        app.a11y.pointer_focus(&id);
+        if id == "editor-surface" {
+            app.chrome_focus = false;
+        }
+    }
     // Tabs + new-tab button.
     let tabs = tab_rects(app, w);
     for (i, rect) in tabs.iter().enumerate() {
@@ -2550,10 +3876,17 @@ fn handle_key(
     window: &mut Box<dyn platform::Window>,
 ) -> bool {
     let primary = m.primary();
+    if app.chrome_key(key, m) {
+        return false;
+    }
     // Ctrl+K folding chord: the second key may carry Ctrl or not
     // (VS Code style). Anything unrecognised cancels the chord.
     if app.pending_chord {
         app.pending_chord = false;
+        if matches!(key, Key::Char('i') | Key::Char('I')) {
+            app.lsp_hover_at_caret();
+            return false;
+        }
         let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
         let folds = compute_folds(app.editor.doc());
         let doc = app.editor.doc_mut();
@@ -2596,6 +3929,39 @@ fn handle_key(
             }
             _ => app.status = "Chord cancelled".into(),
         }
+        return false;
+    }
+    // LSP completion popup captures navigation keys.
+    if app.lsp_completion.is_some() && app.focus == Focus::Editor {
+        match key {
+            Key::Down | Key::Up => {
+                if let Some((items, selected)) = &mut app.lsp_completion {
+                    let n = items.len();
+                    *selected = if key == Key::Down {
+                        (*selected + 1) % n
+                    } else {
+                        (*selected + n - 1) % n
+                    };
+                }
+                return false;
+            }
+            Key::Enter | Key::Tab => {
+                app.lsp_accept_completion();
+                return false;
+            }
+            Key::Escape => {
+                app.lsp_completion = None;
+                app.status = "Completion cancelled".into();
+                return false;
+            }
+            _ => app.lsp_completion = None,
+        }
+    }
+    // Shift+Alt+F formats via LSP (selection or document), even
+    // while a find/path field is focused, like VS Code. Char case
+    // varies by platform backend, so accept both.
+    if m.alt && m.shift && matches!(key, Key::Char('f') | Key::Char('F')) {
+        app.lsp_format();
         return false;
     }
     // Field editing for find/replace/path.
@@ -2677,6 +4043,7 @@ fn handle_key(
                     return true;
                 }
             }
+            Key::Space | Key::Char(' ') => app.lsp_complete_at_caret(),
             Key::Char('f') => app.run_action(Action::Find),
             Key::Char('g') => app.run_action(Action::Goto),
             Key::Char('h') => app.run_action(Action::Replace),
@@ -2831,7 +4198,9 @@ fn handle_key(
         Key::Tab if !m.shift && try_expand_snippet(app) => {}
         Key::Tab => app.editor.doc_mut().indent(m.shift),
         Key::Escape => {
-            if app.editor.doc().multi.is_multi() {
+            if app.lsp_hover.take().is_some() {
+                app.status = "Hover dismissed".into();
+            } else if app.editor.doc().multi.is_multi() {
                 app.editor.doc_mut().collapse_multi();
                 app.status = "Single cursor".into();
             } else if app.snippet.is_some() {
@@ -2868,6 +4237,7 @@ fn handle_key(
         Key::End => app.editor.doc_mut().move_end(m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),
         Key::PageDown => app.editor.doc_mut().move_vertical(24, m.shift),
+        Key::F(12) => app.lsp_definition_at_caret(),
         Key::F(3) => {
             if app.find_open {
                 app.do_find(!m.shift);
@@ -2876,4 +4246,170 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    fn drawn() -> App {
+        let mut app = demo_app(ThemeKind::Dark);
+        redraw(&mut app);
+        app
+    }
+    fn redraw(app: &mut App) {
+        let ui_text = Text::ui();
+        let mono = Text::mono();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(app, &ui_text, &mono, &mut fb, 1280.0, 800.0, 1.0, true);
+    }
+
+    #[test]
+    fn f6_chrome_traversal_and_activation_parity() {
+        let mut app = drawn();
+        // Plain Tab is not consumed outside chrome mode (indent).
+        assert!(!app.chrome_key(Key::Tab, Modifiers::NONE));
+        assert!(app.chrome_key(Key::F(6), Modifiers::NONE));
+        assert!(app.chrome_focus);
+        assert!(app.a11y.focused_id().is_some());
+        // Traverse with redraws between keys, like the real loop.
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            assert!(app.chrome_key(Key::Tab, Modifiers::NONE));
+            redraw(&mut app);
+            seen.push(app.a11y.focused_id().unwrap_or("").to_string());
+        }
+        assert!(seen.iter().any(|id| id.starts_with("tab:")), "{seen:?}");
+        // Toolbar is one roving Tab stop; arrows reach Save.
+        app.a11y.focus("act:new");
+        assert!(app.chrome_key(Key::Right, Modifiers::NONE));
+        assert!(app.chrome_key(Key::Right, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("act:save"));
+        assert!(seen.iter().any(|id| id == "editor-surface"), "{seen:?}");
+        // Arrow onto a tab selects it.
+        app.a11y.focus("tab:0");
+        assert!(app.chrome_key(Key::Right, Modifiers::NONE));
+        redraw(&mut app);
+        assert_eq!(app.editor.active, 1);
+        // Enter on Outline toggles it through activate().
+        let was = app.outline_open;
+        app.a11y.focus("act:outline");
+        assert!(app.chrome_key(Key::Enter, Modifiers::NONE));
+        assert_eq!(app.outline_open, !was);
+        // Alt access key reaches Save; Esc exits to the editor.
+        assert!(app.chrome_key(
+            Key::Char('s'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("act:save"));
+        assert!(app.chrome_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.chrome_focus);
+    }
+
+    #[test]
+    fn published_tree_named_roles_and_clean_audit() {
+        let app = drawn();
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Text Editor", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(issues.is_empty(), "{issues:?}");
+        let node = node.expect("published tree");
+        let mut flat = Vec::new();
+        let mut stack = vec![&node];
+        while let Some(n) = stack.pop() {
+            flat.push(n);
+            stack.extend(n.children.iter());
+        }
+        // Unique ids, every control named.
+        let mut ids: Vec<&str> = flat.iter().filter_map(|n| n.action_id.as_deref()).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate ids");
+        assert!(flat.iter().all(|n| !n.name.trim().is_empty()));
+        let role_of = |id: &str| {
+            flat.iter()
+                .find(|n| n.action_id.as_deref() == Some(id))
+                .map(|n| ui::atspi::AtspiRole::from_role(n.role).name())
+        };
+        assert_eq!(role_of("tab:0"), Some("page tab"));
+        assert_eq!(role_of("act:save"), Some("push button"));
+        assert_eq!(role_of("find-field"), Some("entry"));
+        assert_eq!(role_of("editor-surface"), Some("entry"));
+        assert_eq!(role_of("status-bar"), Some("status bar"));
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = drawn();
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "find-field".into(),
+            text: "Mode".into(),
+        });
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Editor tabs".into(),
+            index: 2,
+            mode: ui::SelectMode::Replace,
+        });
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "act:toggle-case".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.find_query, "Mode");
+        assert_eq!(app.editor.active, 2);
+        assert!(app.case_sensitive);
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn modal_path_card_registers_only_its_field() {
+        let mut app = drawn();
+        app.run_action(Action::Open);
+        redraw(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert_eq!(ids, vec!["path-field"]);
+    }
+}
+
+#[cfg(test)]
+mod render_state_tests {
+    use super::*;
+
+    #[test]
+    fn render_states_drive_real_fields() {
+        // Replace: toggles on, focus in Replace, match selected.
+        let mut app = demo_app(ThemeKind::Dark);
+        apply_render_state(&mut app, Some("replace"));
+        assert!(app.find_open && app.case_sensitive && app.whole_word);
+        assert!(app.focus == Focus::Replace);
+        assert_eq!(app.editor.doc().selected_text(), "CrabbyEditor");
+        assert!(app.status.starts_with("Match 1 of "), "{}", app.status);
+
+        // Markdown: README tab active, find bar closed.
+        let mut app = demo_app(ThemeKind::Dark);
+        apply_render_state(&mut app, Some("markdown"));
+        assert_eq!(app.editor.active, 1);
+        assert_eq!(app.editor.doc().title(), "README.md");
+        assert!(app.editor.doc().language() == Language::Markdown);
+        assert!(!app.find_open && app.focus == Focus::Editor);
+
+        // Close-confirm: dirty tab kept, discard armed.
+        let mut app = demo_app(ThemeKind::Dark);
+        let tabs = app.editor.tabs.len();
+        apply_render_state(&mut app, Some("close-confirm"));
+        assert_eq!(app.editor.tabs.len(), tabs);
+        assert_eq!(app.pending_close, Some(2));
+        assert!(app.status.contains("unsaved changes"), "{}", app.status);
+
+        // Unknown/absent names are inert.
+        let mut app = demo_app(ThemeKind::Dark);
+        let status = app.status.clone();
+        apply_render_state(&mut app, Some("atlantis"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.status, status);
+        assert_eq!(app.editor.active, 0);
+    }
 }

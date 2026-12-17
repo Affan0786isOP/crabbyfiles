@@ -4,7 +4,8 @@
 //! with UID / SUMMARY / DESCRIPTION / LOCATION / STATUS / ATTENDEE,
 //! DTSTART / DTEND / DURATION (date, floating, UTC `Z`, and
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/
-//! BYMONTHDAY/BYMONTH), EXDATE / RDATE (multi-value), and `VALARM`
+//! BYMONTHDAY/BYMONTH/BYSETPOS — positions within each
+//! period's candidate set, e.g. last weekday of the month), EXDATE / RDATE (multi-value), and `VALARM`
 //! with ACTION + relative (`TRIGGER:-PT15M`, `RELATED=END`) or
 //! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER, plus
 //! `REPEAT` + `DURATION` repeated firings after the initial
@@ -389,16 +390,39 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                     );
                 }
             }
-            // WKST/BYSETPOS/BYYEARDAY/etc: not in the supported subset.
+            "BYSETPOS" => {
+                for item in v.split(',') {
+                    let pos = item
+                        .trim()
+                        .parse::<i16>()
+                        .ok()
+                        .filter(|&p| (-366..=-1).contains(&p) || (1..=366).contains(&p))
+                        .ok_or_else(|| err(line, format!("bad BYSETPOS entry {item:?}")))?;
+                    r.by_set_pos.push(pos);
+                }
+            }
+            // WKST/BYYEARDAY/etc: not in the supported subset.
             // They are ignored rather than failing the whole import;
             // parse_ics reports them as warnings via this marker.
             other => {
                 return Err(err(
                     line,
-                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH)"),
+                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS)"),
                 ));
             }
         }
+    }
+    // RFC 5545 §3.3.10: BYSETPOS MUST NOT be specified unless
+    // another BYxxx rule part is present for it to select from.
+    if !r.by_set_pos.is_empty()
+        && r.by_weekday.is_empty()
+        && r.by_month_day.is_empty()
+        && r.by_month.is_empty()
+    {
+        return Err(err(
+            line,
+            "BYSETPOS without another BYxxx rule part (BYDAY, BYMONTHDAY, or BYMONTH)",
+        ));
     }
     Ok(r)
 }
@@ -425,6 +449,10 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     if !rule.by_month_day.is_empty() {
         let v: Vec<String> = rule.by_month_day.iter().map(|d| d.to_string()).collect();
         parts.push(format!("BYMONTHDAY={}", v.join(",")));
+    }
+    if !rule.by_set_pos.is_empty() {
+        let v: Vec<String> = rule.by_set_pos.iter().map(|p| p.to_string()).collect();
+        parts.push(format!("BYSETPOS={}", v.join(",")));
     }
     parts.join(";")
 }
@@ -1686,9 +1714,66 @@ END:VCALENDAR\r\n";
         assert_eq!(format_ics_duration(5400), "PT1H30M");
         assert!(parse_ics("not a calendar", "c", "X", "#000000").is_err());
         // Unsupported RRULE part: event still imports, with a warning.
-        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nDTSTART:20261215T090000\nSUMMARY:X\nRRULE:FREQ=DAILY;BYSETPOS=1\nEND:VEVENT\nEND:VCALENDAR\n";
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nDTSTART:20261215T090000\nSUMMARY:X\nRRULE:FREQ=DAILY;BYHOUR=9\nEND:VEVENT\nEND:VCALENDAR\n";
         let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
         assert_eq!(imp.events.len(), 1);
+        assert!(imp.events[0].recurrence.is_none());
+        assert!(imp.warnings.iter().any(|w| w.contains("BYHOUR")));
+    }
+
+    #[test]
+    fn by_set_pos_import_expand_and_round_trip() {
+        // Last weekday of the month, as Outlook/Google export it.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:payroll\n\
+                   DTSTART:20261231T090000\nDTEND:20261231T100000\nSUMMARY:Payroll\n\
+                   RRULE:FREQ=MONTHLY;COUNT=3;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let rule = imp.events[0].recurrence.as_ref().unwrap();
+        assert_eq!(rule.by_set_pos, vec![-1]);
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 6, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec!["2026-12-31 09:00", "2027-01-29 09:00", "2027-02-26 09:00"]
+        );
+        // Export writes BYSETPOS back and re-import is identical.
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("BYSETPOS=-1"), "{text}");
+        let imp2 = parse_ics(&text, "c", "X", "#000000").unwrap();
+        assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
+        // format/parse are inverses for multi-position rules too.
+        let r = parse_rrule("FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=1,-1", 1).unwrap();
+        assert_eq!(format_rrule(&r), "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=1,-1");
+        // Malformed positions are errors, never silently dropped:
+        // zero, out of the RFC range, and non-numeric.
+        for bad in [
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=367",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-367",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=last",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,,2",
+        ] {
+            assert!(parse_rrule(bad, 7).is_err(), "{bad}");
+        }
+        // BYSETPOS with nothing to select from is invalid per
+        // RFC 5545: the event imports with a warning and no
+        // recurrence, rather than a wrong expansion.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u9\nDTSTART:20261215T090000\n\
+                   SUMMARY:X\nRRULE:FREQ=DAILY;BYSETPOS=1\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
         assert!(imp.events[0].recurrence.is_none());
         assert!(imp.warnings.iter().any(|w| w.contains("BYSETPOS")));
     }

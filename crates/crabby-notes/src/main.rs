@@ -48,8 +48,9 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, related_notes, relative_date, save_store, slugify,
-    EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
+    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
+    rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
+    Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -654,6 +655,13 @@ struct App {
     title_buf: EditorBuffer,
     body_buf: EditorBuffer,
     buf_note: Option<Id>,
+    /// Title of `buf_note` when its buffers were loaded (or when
+    /// the last rename was finished). Title keystrokes commit
+    /// plainly for autosave; when title editing finishes, inbound
+    /// `[[wiki links]]` are rewritten from this baseline to the
+    /// final title in one step, so intermediate titles (including
+    /// a momentarily empty one) never touch other notes.
+    title_baseline: Option<(Id, String)>,
     /// When the last unsaved edit happened (autosave debounce).
     dirty_since: Option<Instant>,
     /// Permanent-delete confirmation armed for this note id.
@@ -707,6 +715,7 @@ impl App {
             title_buf: EditorBuffer::new(""),
             body_buf: EditorBuffer::new(""),
             buf_note: None,
+            title_baseline: None,
             dirty_since: None,
             confirm_purge: None,
             tag_input: String::new(),
@@ -733,19 +742,55 @@ impl App {
         if self.buf_note == self.selected {
             return;
         }
+        // Leaving a note finishes any title rename in progress.
+        self.finish_title_rename();
         self.buf_note = self.selected;
         self.confirm_purge = None;
         match self.selected.and_then(|id| self.store.note(id)) {
             Some(note) => {
-                let (title, body) = (note.title.clone(), note.body.clone());
+                let (id, title, body) = (note.id, note.title.clone(), note.body.clone());
+                self.title_baseline = Some((id, title.clone()));
                 self.title_buf.reset(title, true);
                 self.body_buf.reset(body, true);
             }
             None => {
+                self.title_baseline = None;
                 self.title_buf.reset("", true);
                 self.body_buf.reset("", true);
             }
         }
+    }
+
+    /// Finish a title rename: rewrite inbound `[[wiki links]]`
+    /// from the baseline title to the note's current title and
+    /// report what happened in the status line. No-op when the
+    /// title is unchanged, the note is gone, or it is in Trash
+    /// (its links do not resolve there). Called when title focus
+    /// leaves, the selection changes, or the user saves.
+    fn finish_title_rename(&mut self) {
+        let Some((id, old_title)) = self.title_baseline.clone() else {
+            return;
+        };
+        let Some(note) = self.store.note(id) else {
+            self.title_baseline = None;
+            return;
+        };
+        let new_title = note.title.clone();
+        if note.trashed || new_title == old_title {
+            self.title_baseline = Some((id, new_title));
+            return;
+        }
+        let Some(report) =
+            rewrite_inbound_links(&mut self.store, id, &old_title, &new_title, now_unix())
+        else {
+            return;
+        };
+        self.title_baseline = Some((id, new_title));
+        self.index = SearchIndex::build(&self.store);
+        if report.links_rewritten > 0 && !self.demo {
+            self.dirty_since = Some(Instant::now());
+        }
+        self.status = report.summary();
     }
 
     /// Write buffers back to the store + search index and arm the
@@ -767,12 +812,25 @@ impl App {
 
     /// Autosave when the debounce elapsed; called from the loop.
     fn autosave_tick(&mut self) {
+        // Title focus leaving finishes a rename (link rewrite).
+        if self.focus != Focus::Title {
+            self.finish_title_rename();
+        }
         if let Some(since) = self.dirty_since {
             if since.elapsed() >= Duration::from_millis(700) {
                 self.dirty_since = None;
                 if let Some(path) = &self.store_path {
                     match save_store(&self.store, path) {
-                        Ok(()) => self.status = format!("Autosaved to {}", path.display()),
+                        Ok(()) => {
+                            // Do not clobber a substantive status
+                            // (rename report, export, ...) with the
+                            // routine autosave note.
+                            if self.status.starts_with("Editing")
+                                || self.status.starts_with("Autosaved")
+                            {
+                                self.status = format!("Autosaved to {}", path.display());
+                            }
+                        }
                         Err(e) => self.status = format!("Autosave failed: {e}"),
                     }
                 }
@@ -882,6 +940,129 @@ impl App {
             self.list_scroll = next;
         } else if next >= self.list_scroll + 6 {
             self.list_scroll = next - 5;
+        }
+    }
+
+    /// Drive the app into a named headless-render state for
+    /// screenshots (`CRABBY_NOTES_RENDER_STATE`). Every state
+    /// goes through the same view/query/selection fields the
+    /// window controls set; unknown names change nothing.
+    fn apply_render_state(&mut self, state: Option<&str>) {
+        match state {
+            Some("edit") => {
+                self.focus = Focus::Body;
+                let mid = self.body_buf.text().len() / 2;
+                self.body_buf.set_cursor(mid);
+                self.status = if self.demo {
+                    "Editing demo note — changes are not saved.".into()
+                } else {
+                    "Editing — autosaves in a moment (Ctrl+S saves now).".into()
+                };
+            }
+            Some("history") => {
+                self.panel = Some(Panel::History);
+                self.status = "Revision history: restore, restore a copy, or pin a draft.".into();
+            }
+            Some("links") => {
+                self.panel = Some(Panel::Links);
+                self.status = "Outgoing, backlinks, related notes and link health.".into();
+            }
+            Some("rename") => {
+                // Real rename on the demo store: the Welcome note
+                // links to the groceries note, so the rewrite and
+                // its status report are genuine, and the Links
+                // panel shows the backlink resolving under the
+                // new title.
+                let groceries = self
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.title == "Weekend groceries (demo)")
+                    .map(|n| n.id);
+                if let Some(id) = groceries {
+                    if let Some(report) = rename_note(
+                        &mut self.store,
+                        id,
+                        "Weekend market list (demo)",
+                        now_unix(),
+                    ) {
+                        self.status = report.summary();
+                    }
+                    self.selected = Some(id);
+                    self.sync_buffers();
+                    self.panel = Some(Panel::Links);
+                }
+            }
+            Some("library") => {
+                self.panel = Some(Panel::Library);
+                self.status = "Library totals, attachment audit and markdown export.".into();
+            }
+            Some("search") => {
+                self.query = "markdown #demo".into();
+                self.focus = Focus::Search;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.sync_buffers();
+                self.status = "Ranked search: snippet and score on each card.".into();
+            }
+            Some("tag") => {
+                self.focus = Focus::Tag;
+                self.tag_input = "release".into();
+                self.status = "Type a tag, Enter adds it, Esc cancels.".into();
+            }
+            Some("a11y-focus") => {
+                self.status =
+                    "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
+            }
+            Some("pinned") => {
+                self.view = View::Pinned;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.sync_buffers();
+                self.status = "Pinned notes stay at the top of the list.".into();
+            }
+            Some("trash") => {
+                self.view = View::Trash;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.sync_buffers();
+                // Armed permanent-delete confirmation, as after the
+                // first Delete click in the Trash view.
+                self.confirm_purge = self.selected;
+                self.status =
+                    "In Trash: Restore brings it back, Delete again permanently deletes.".into();
+            }
+            Some("archived") => {
+                self.view = View::Archived;
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.status = "Archived notes stay out of All Notes until restored.".into();
+            }
+            Some("notebook") => {
+                let notebook = self
+                    .store
+                    .notebooks
+                    .iter()
+                    .find(|nb| nb.name == "Work")
+                    .or_else(|| self.store.notebooks.first())
+                    .map(|nb| (nb.id, nb.name.clone()));
+                if let Some((id, name)) = notebook {
+                    self.view = View::Notebook(id);
+                    self.query.clear();
+                    self.selected = self.visible_ids().first().copied();
+                    self.sync_buffers();
+                    self.status = format!("{name} notebook: notes filed under {name}.");
+                }
+            }
+            Some("no-matches") => {
+                self.query = "atlantis".into();
+                self.focus = Focus::Search;
+                self.selected = None;
+                self.sync_buffers();
+                self.status = "No notes match that search. Clear it to see every note.".into();
+            }
+            _ => {}
         }
     }
 
@@ -1426,7 +1607,7 @@ impl App {
             }
             Focus::Title => {
                 // Titles are single-line.
-                let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\n').collect();
+                let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
                 if !clean.is_empty() {
                     self.title_buf.insert(&clean);
                     self.commit_buffers();
@@ -1496,9 +1677,15 @@ impl App {
         }
     }
 
-    /// Enter in the tag / notebook-name fields.
+    /// Enter in the title / tag / notebook-name fields.
     fn confirm_field(&mut self) {
         match self.focus {
+            Focus::Title => {
+                // Enter finishes the rename: inbound wiki links
+                // are rewritten and reported in the status line.
+                self.focus = Focus::None;
+                self.finish_title_rename();
+            }
             Focus::Tag => {
                 if let Some(id) = self.selected {
                     let tag = self.tag_input.trim().trim_start_matches('#').to_string();
@@ -1531,6 +1718,9 @@ impl App {
     }
 
     fn save_now(&mut self) {
+        // Saving finishes a title rename first, so the saved
+        // store already carries the rewritten inbound links.
+        self.finish_title_rename();
         match &self.store_path {
             Some(path) => match save_store(&self.store, path) {
                 Ok(()) => {
@@ -3679,8 +3869,11 @@ title or body to edit with a cursor (arrows/Home/End, Ctrl+Z /
 Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
 markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
-\"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|
-library|search|a11y-focus renders those states for screenshots.
+\"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
+clicking away) rewrites inbound [[wiki links]] to the new title.
+Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|
+library|search|archived|notebook|no-matches|a11y-focus|pinned|trash
+renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
 Keyboard: Tab/Shift+Tab move focus through every control,
@@ -3748,48 +3941,7 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_NOTES_RENDER").ok())
     {
-        match std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() {
-            Ok("edit") => {
-                app.focus = Focus::Body;
-                let mid = app.body_buf.text().len() / 2;
-                app.body_buf.set_cursor(mid);
-                app.status = if app.demo {
-                    "Editing demo note — changes are not saved.".into()
-                } else {
-                    "Editing — autosaves in a moment (Ctrl+S saves now).".into()
-                };
-            }
-            Ok("history") => {
-                app.panel = Some(Panel::History);
-                app.status = "Revision history: restore, restore a copy, or pin a draft.".into();
-            }
-            Ok("links") => {
-                app.panel = Some(Panel::Links);
-                app.status = "Outgoing, backlinks, related notes and link health.".into();
-            }
-            Ok("library") => {
-                app.panel = Some(Panel::Library);
-                app.status = "Library totals, attachment audit and markdown export.".into();
-            }
-            Ok("search") => {
-                app.query = "markdown #demo".into();
-                app.focus = Focus::Search;
-                let ids = app.visible_ids();
-                app.selected = ids.first().copied();
-                app.sync_buffers();
-                app.status = "Ranked search: snippet and score on each card.".into();
-            }
-            Ok("tag") => {
-                app.focus = Focus::Tag;
-                app.tag_input = "release".into();
-                app.status = "Type a tag, Enter adds it, Esc cancels.".into();
-            }
-            Ok("a11y-focus") => {
-                app.status =
-                    "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
-            }
-            _ => {}
-        }
+        app.apply_render_state(std::env::var("CRABBY_NOTES_RENDER_STATE").ok().as_deref());
         let (w, h) = (1440u32, 900u32);
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() == Ok("a11y-focus") {
@@ -4058,6 +4210,56 @@ mod gui_wiring_tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn title_rename_rewrites_inbound_links_on_finish_not_per_keystroke() {
+        let mut app = demo_app();
+        let groceries = app
+            .store
+            .notes
+            .iter()
+            .find(|n| n.title == "Weekend groceries (demo)")
+            .map(|n| n.id)
+            .unwrap();
+        app.selected = Some(groceries);
+        app.sync_buffers();
+        // Type the new title keystroke by keystroke (through an
+        // empty intermediate): other notes stay untouched while
+        // title editing is in progress.
+        app.focus = Focus::Title;
+        app.title_buf.reset("", false);
+        app.commit_buffers();
+        app.title_buf.reset("Weekend market list (demo)", false);
+        app.commit_buffers();
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        // Enter finishes the rename: the Welcome note's link is
+        // rewritten once, from the pre-edit title, and reported.
+        app.confirm_field();
+        assert_eq!(app.focus, Focus::None);
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+        assert!(!app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        assert!(
+            app.status.contains("updated 1 link in 1 note"),
+            "status: {}",
+            app.status
+        );
+        // A second finish with no further rename is a no-op and
+        // does not clobber the report.
+        app.autosave_tick();
+        assert!(app.status.contains("updated 1 link in 1 note"));
     }
 
     #[test]
@@ -4356,5 +4558,51 @@ mod gui_wiring_tests {
         app.click(Point::new(bg.x() + 6.0, bg.y() + 6.0), 1440.0, 900.0);
         assert_eq!(app.focus, Focus::None, "no fall-through to body");
         assert_eq!(app.panel, Some(Panel::Library));
+    }
+    #[test]
+    fn render_states_drive_real_views() {
+        // Archived: the demo packing list, out of All Notes.
+        let mut app = demo_app();
+        app.apply_render_state(Some("archived"));
+        assert_eq!(app.view, View::Archived);
+        assert!(app.query.is_empty());
+        assert_eq!(app.visible_ids().len(), 1);
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert!(selected.archived);
+        assert_eq!(selected.title, "Old packing list (demo)");
+
+        // Notebook: the demo Work notebook and its one note.
+        let mut app = demo_app();
+        app.apply_render_state(Some("notebook"));
+        let work = app
+            .store
+            .notebooks
+            .iter()
+            .find(|nb| nb.name == "Work")
+            .unwrap()
+            .id;
+        assert_eq!(app.view, View::Notebook(work));
+        assert_eq!(app.visible_ids().len(), 1);
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Release checklist (demo)"
+        );
+
+        // No-matches: honest empty search, nothing selected.
+        let mut app = demo_app();
+        app.apply_render_state(Some("no-matches"));
+        assert_eq!(app.query, "atlantis");
+        assert_eq!(app.focus, Focus::Search);
+        assert!(app.visible_ids().is_empty());
+        assert_eq!(app.selected, None);
+
+        // Unknown / absent states change nothing.
+        let mut app = demo_app();
+        let before = app.selected;
+        app.apply_render_state(Some("bogus"));
+        app.apply_render_state(None);
+        assert_eq!(app.view, View::All);
+        assert!(app.query.is_empty());
+        assert_eq!(app.selected, before);
     }
 }

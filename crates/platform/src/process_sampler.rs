@@ -25,6 +25,11 @@
 //!
 //! Nothing here has run on real Windows yet: evidence is the
 //! synthetic-buffer tests plus a windows-gnu compile check.
+//!
+//! The macOS libproc sampler lives in the same module (see the
+//! macOS section below) for the same reason: one place owns
+//! "enumerate every process" per platform, with the same
+//! pure-parser / cfg-FFI split.
 
 use crate::process_control::ProcessIoCounters;
 
@@ -475,6 +480,732 @@ pub fn sample_windows_system() -> Result<WindowsSystemSample, String> {
     }
 }
 
+// ---- macOS: libproc process sampler ----
+//
+// The macOS counterpart of the Windows sampler above, closing
+// the "macOS process sampler still unsupported" gap: process
+// rows from libproc (`proc_listpids` + `proc_pidinfo`
+// `PROC_PIDTASKALLINFO`, executable path from `proc_pidpath`,
+// username from `getpwuid_r`), per-core CPU ticks from Mach
+// `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`, memory from
+// `host_statistics64(HOST_VM_INFO64)` + `hw.memsize` /
+// `vm.swapusage` sysctls, load from `getloadavg`, uptime from
+// `kern.boottime`.
+//
+// Two unit traps, both handled explicitly:
+// - `pti_total_user`/`pti_total_system` are Mach absolute-time
+//   ticks, NOT nanoseconds. On Intel the timebase is 1/1 so the
+//   distinction is invisible; on Apple Silicon it is 125/3 and
+//   reading ticks as ns understates CPU time ~42x. The parser
+//   therefore takes the `mach_timebase_info` numer/denom and
+//   converts. (An x86_64 build under Rosetta reports a 1/1
+//   timebase for itself while the counters stay host ticks;
+//   that combination still understates CPU time and is a known
+//   limit — a native arm64 build is correct.)
+// - `host_processor_info` CPU ticks are `natural_t` clock ticks
+//   (100 Hz), the same unit Task Manager's model uses, but
+//   32-bit: they wrap after ~497 days of uptime, which the
+//   caller's saturating delta reads as one idle interval.
+//
+// As with Windows, the parsers are pure, bounds-checked,
+// compiled and unit-tested on every OS with synthetic buffers;
+// only the FFI that fills them is `cfg(target_os = "macos")`,
+// and off macOS sampling refuses honestly. Nothing here has
+// run on a real Mac yet: evidence is the synthetic-buffer
+// tests plus apple-darwin compile checks. Per-process disk
+// I/O is not reported by `proc_taskallinfo` (that needs
+// `proc_pid_rusage`, a separate call with its own permission
+// rules), so it stays unknown rather than zero.
+
+/// `PROC_ALL_PIDS` (libproc.h): every pid, any user.
+pub const PROC_ALL_PIDS: u32 = 1;
+/// `PROC_PIDTASKALLINFO` (sys/proc_info.h): `proc_bsdinfo` +
+/// `proc_taskinfo` in one call.
+pub const PROC_PIDTASKALLINFO: i32 = 2;
+/// `sizeof(struct proc_taskallinfo)`: 136-byte `proc_bsdinfo`
+/// (12 u32, `pbi_comm[16]`, `pbi_name[32]`, 6 u32/i32, padding,
+/// two u64 start times) + 96-byte `proc_taskinfo` (6 u64,
+/// 12 i32).
+pub const PROC_TASKALLINFO_SIZE: usize = 232;
+/// `sizeof(struct vm_statistics64)`: 15 `natural_t`, padding,
+/// 9 `uint64_t`.
+pub const VM_STATISTICS64_SIZE: usize = 136;
+/// Hard cap on enumerated pids, so a corrupt size report
+/// cannot make us allocate unboundedly.
+pub const MAX_MACOS_PIDS: usize = 1_000_000;
+
+/// One process from a `PROC_PIDTASKALLINFO` record. CPU times
+/// are nanoseconds (converted from Mach ticks by the parser);
+/// byte counts are bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacosProcessSample {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// `pbi_name` (up to 32 bytes) falling back to `pbi_comm`
+    /// (16 bytes) — the executable name, never argv. May be
+    /// empty for a record the kernel had no name for.
+    pub name: String,
+    /// Executable path from `proc_pidpath`, when readable.
+    /// `None` is unknown, not "no path".
+    pub path: Option<String>,
+    /// Username resolved from `uid` via `getpwuid_r`, when the
+    /// uid has a passwd entry.
+    pub user: Option<String>,
+    /// `pbi_status`: SIDL=1, SRUN=2, SSLEEP=3, SSTOP=4,
+    /// SZOMB=5 (sys/proc.h).
+    pub status: u32,
+    pub nice: i32,
+    /// Process start, seconds since the epoch (`pbi_start_tvsec`).
+    pub start_tvsec: u64,
+    pub virtual_bytes: u64,
+    pub resident_bytes: u64,
+    pub user_time_ns: u64,
+    pub system_time_ns: u64,
+    pub threads: u32,
+    pub running_threads: u32,
+    /// `pti_priority` (Mach scheduling priority, not nice).
+    pub priority: i32,
+    /// `pbi_nfiles`: open file descriptors.
+    pub open_files: u32,
+}
+
+impl MacosProcessSample {
+    pub fn cpu_time_ns(&self) -> u64 {
+        self.user_time_ns.saturating_add(self.system_time_ns)
+    }
+
+    /// CPU time in 100 Hz ticks, the unit Task Manager's
+    /// cross-platform model uses, so CPU% deltas work
+    /// identically on every sampler.
+    pub fn cpu_ticks_100hz(&self) -> u64 {
+        self.cpu_time_ns() / 10_000_000
+    }
+
+    /// Single-letter state in the Linux `/proc` alphabet the
+    /// cross-platform model uses. Unknown statuses stay '?'
+    /// rather than being guessed into Sleeping.
+    pub fn state_char(&self) -> char {
+        match self.status {
+            1 => 'I', // SIDL
+            2 => 'R', // SRUN
+            3 => 'S', // SSLEEP
+            4 => 'T', // SSTOP
+            5 => 'Z', // SZOMB
+            _ => '?',
+        }
+    }
+}
+
+/// One core from `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`:
+/// cumulative 100 Hz clock ticks in `CPU_STATE_*` order
+/// (user, system, idle, nice). 32-bit counters, widened here;
+/// they wrap after ~497 days (see module note).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MacosCpuSample {
+    pub user_ticks: u64,
+    pub system_ticks: u64,
+    pub idle_ticks: u64,
+    pub nice_ticks: u64,
+}
+
+impl MacosCpuSample {
+    pub fn total_ticks(&self) -> u64 {
+        self.user_ticks
+            .saturating_add(self.system_ticks)
+            .saturating_add(self.idle_ticks)
+            .saturating_add(self.nice_ticks)
+    }
+}
+
+/// Physical memory + swap. macOS has no single "available"
+/// figure; `avail_bytes` is the conventional approximation
+/// (free + inactive + speculative pages, clamped to total),
+/// and `cached_bytes` is file-backed (`external_page_count`)
+/// pages. Both are labelled approximations by the caller, not
+/// kernel-reported availability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MacosMemoryStatus {
+    pub total_bytes: u64,
+    pub avail_bytes: u64,
+    pub free_bytes: u64,
+    pub cached_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_free_bytes: u64,
+}
+
+/// A whole macOS sample. `processes` is the point; the rest is
+/// best-effort context and stays `None`/empty when its query
+/// fails, rather than failing the process list with it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacosSystemSample {
+    pub processes: Vec<MacosProcessSample>,
+    pub cores: Vec<MacosCpuSample>,
+    pub memory: Option<MacosMemoryStatus>,
+    pub load: Option<(f32, f32, f32)>,
+    pub uptime_secs: Option<u64>,
+}
+
+/// Mach absolute-time ticks -> nanoseconds via the
+/// `mach_timebase_info` ratio. `None` for a zero ratio (a
+/// failed timebase query must not silently read ticks as ns).
+pub fn mach_ticks_to_ns(ticks: u64, numer: u32, denom: u32) -> Option<u64> {
+    if numer == 0 || denom == 0 {
+        return None;
+    }
+    let ns = (ticks as u128) * (numer as u128) / (denom as u128);
+    Some(u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+fn c_string_field(buf: &[u8]) -> String {
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Parse one `proc_taskallinfo` record (little-endian on both
+/// x86_64 and arm64 macOS). `timebase_numer`/`timebase_denom`
+/// are the `mach_timebase_info` ratio for the CPU-time fields.
+///
+/// Structural corruption (short buffer, negative thread
+/// counts, a zero timebase) is an `Err`: a half-trusted row
+/// with a wrong pid is worse than skipping the process in a
+/// tool whose next step is suspend/kill.
+pub fn parse_proc_taskallinfo(
+    buf: &[u8],
+    timebase_numer: u32,
+    timebase_denom: u32,
+) -> Result<MacosProcessSample, String> {
+    if buf.len() < PROC_TASKALLINFO_SIZE {
+        return Err(format!(
+            "proc_taskallinfo record is {} bytes, need {PROC_TASKALLINFO_SIZE}",
+            buf.len()
+        ));
+    }
+    let bad = |what: &str| format!("proc_taskallinfo: unreadable {what}");
+    let u32_at = |off: usize, what: &str| read_u32(buf, off).ok_or_else(|| bad(what));
+    let i32_at = |off: usize, what: &str| read_i32(buf, off).ok_or_else(|| bad(what));
+    let u64_at = |off: usize, what: &str| read_u64(buf, off).ok_or_else(|| bad(what));
+
+    // proc_bsdinfo offsets (see PROC_TASKALLINFO_SIZE).
+    let name32 = c_string_field(&buf[64..96]);
+    let name = if name32.is_empty() {
+        c_string_field(&buf[48..64])
+    } else {
+        name32
+    };
+    // proc_taskinfo starts at 136.
+    let threads = i32_at(136 + 84, "pti_threadnum")?;
+    let running = i32_at(136 + 88, "pti_numrunning")?;
+    if threads < 0 || running < 0 {
+        return Err(format!(
+            "proc_taskallinfo: negative thread counts ({threads}/{running})"
+        ));
+    }
+    let to_ns = |ticks: u64| {
+        mach_ticks_to_ns(ticks, timebase_numer, timebase_denom)
+            .ok_or_else(|| format!("invalid Mach timebase {timebase_numer}/{timebase_denom}"))
+    };
+    Ok(MacosProcessSample {
+        pid: u32_at(12, "pbi_pid")?,
+        ppid: u32_at(16, "pbi_ppid")?,
+        uid: u32_at(20, "pbi_uid")?,
+        gid: u32_at(24, "pbi_gid")?,
+        name,
+        path: None,
+        user: None,
+        status: u32_at(4, "pbi_status")?,
+        nice: i32_at(116, "pbi_nice")?,
+        start_tvsec: u64_at(120, "pbi_start_tvsec")?,
+        virtual_bytes: u64_at(136, "pti_virtual_size")?,
+        resident_bytes: u64_at(136 + 8, "pti_resident_size")?,
+        user_time_ns: to_ns(u64_at(136 + 16, "pti_total_user")?)?,
+        system_time_ns: to_ns(u64_at(136 + 24, "pti_total_system")?)?,
+        threads: threads as u32,
+        running_threads: running as u32,
+        priority: i32_at(136 + 92, "pti_priority")?,
+        open_files: u32_at(96, "pbi_nfiles")?,
+    })
+}
+
+/// Parse a `proc_listpids` buffer: an array of `pid_t` (i32).
+/// Negative entries are corruption and dropped; pid 0
+/// (kernel_task) is kept. Sorted and deduplicated so rows are
+/// stable between samples. A trailing partial entry is an
+/// error, not a pid.
+pub fn parse_pid_list(buf: &[u8]) -> Result<Vec<u32>, String> {
+    if !buf.len().is_multiple_of(4) {
+        return Err(format!(
+            "pid list is {} bytes, not a multiple of 4",
+            buf.len()
+        ));
+    }
+    if buf.len() / 4 > MAX_MACOS_PIDS {
+        return Err(format!(
+            "pid list claims over {MAX_MACOS_PIDS} processes; refusing"
+        ));
+    }
+    let mut pids: Vec<u32> = buf
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .filter(|pid| *pid >= 0)
+        .map(|pid| pid as u32)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
+}
+
+/// Parse a `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`
+/// buffer: per core, four `natural_t` tick counts in
+/// user/system/idle/nice order.
+pub fn parse_processor_cpu_load(buf: &[u8]) -> Result<Vec<MacosCpuSample>, String> {
+    const RECORD: usize = 16;
+    if buf.is_empty() || !buf.len().is_multiple_of(RECORD) {
+        return Err(format!(
+            "processor cpu load buffer is {} bytes, not a multiple of {RECORD}",
+            buf.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(buf.len() / RECORD);
+    for rec in buf.as_chunks::<RECORD>().0 {
+        out.push(MacosCpuSample {
+            user_ticks: read_u32(rec, 0).unwrap_or(0) as u64,
+            system_ticks: read_u32(rec, 4).unwrap_or(0) as u64,
+            idle_ticks: read_u32(rec, 8).unwrap_or(0) as u64,
+            nice_ticks: read_u32(rec, 12).unwrap_or(0) as u64,
+        });
+    }
+    Ok(out)
+}
+
+/// Decode `vm_statistics64` page counts into bytes.
+/// `total_bytes` comes from `hw.memsize` (the statistics carry
+/// no total) and `swap_*` from `vm.swapusage`; both are passed
+/// in so this stays a pure decode. Returns `None` on a short
+/// buffer or a zero page size.
+pub fn parse_vm_statistics64(
+    buf: &[u8],
+    page_size: u64,
+    total_bytes: u64,
+    swap_total_bytes: u64,
+    swap_free_bytes: u64,
+) -> Option<MacosMemoryStatus> {
+    if buf.len() < VM_STATISTICS64_SIZE || page_size == 0 {
+        return None;
+    }
+    // natural_t fields: free, active, inactive, wire, ...,
+    // purgeable (12), speculative (14).
+    let pages = |idx: usize| read_u32(buf, idx * 4).unwrap_or(0) as u64;
+    let free = pages(0);
+    let inactive = pages(2);
+    let speculative = pages(14);
+    // uint64_t fields start at 64: decompressions, compressions,
+    // swapins, swapouts, compressor_page_count, throttled_count,
+    // external_page_count (file-backed), internal_page_count, ...
+    let external = read_u64(buf, 64 + 6 * 8).unwrap_or(0);
+    let bytes = |n: u64| n.saturating_mul(page_size);
+    Some(MacosMemoryStatus {
+        total_bytes,
+        avail_bytes: bytes(free + inactive + speculative).min(total_bytes),
+        free_bytes: bytes(free),
+        cached_bytes: bytes(external),
+        swap_total_bytes,
+        swap_free_bytes: swap_free_bytes.min(swap_total_bytes),
+    })
+}
+
+/// Decode `struct xsw_usage` (`vm.swapusage` sysctl): three
+/// u64 (total, available, used) then page size / encrypted.
+/// Returns (total, free); `None` on a short buffer.
+pub fn parse_xsw_usage(buf: &[u8]) -> Option<(u64, u64)> {
+    if buf.len() < 24 {
+        return None;
+    }
+    let total = read_u64(buf, 0)?;
+    let avail = read_u64(buf, 8)?;
+    Some((total, avail.min(total)))
+}
+
+/// Sample every process. macOS only; elsewhere an honest
+/// refusal (Linux uses `/proc`, Windows the NT sampler above).
+pub fn sample_macos_processes() -> Result<Vec<MacosProcessSample>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::processes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS process sampler (libproc) is not available on this platform".into())
+    }
+}
+
+/// Sample processes plus best-effort cores/memory/load/uptime.
+/// macOS only; elsewhere an honest refusal.
+pub fn sample_macos_system() -> Result<MacosSystemSample, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::system()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS process sampler (libproc) is not available on this platform".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{
+        parse_pid_list, parse_proc_taskallinfo, parse_processor_cpu_load, parse_vm_statistics64,
+        parse_xsw_usage, MacosCpuSample, MacosMemoryStatus, MacosProcessSample, MacosSystemSample,
+        MAX_MACOS_PIDS, PROC_ALL_PIDS, PROC_PIDTASKALLINFO, PROC_TASKALLINFO_SIZE,
+        VM_STATISTICS64_SIZE,
+    };
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+    extern "C" {
+        fn proc_listpids(
+            type_: u32,
+            typeinfo: u32,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn mach_timebase_info(info: *mut u32) -> c_int;
+        fn mach_host_self() -> u32;
+        fn host_processor_info(
+            host: u32,
+            flavor: c_int,
+            processor_count: *mut u32,
+            processor_info: *mut *mut c_int,
+            processor_info_count: *mut u32,
+        ) -> c_int;
+        fn host_statistics64(
+            host: u32,
+            flavor: c_int,
+            host_info: *mut c_int,
+            host_info_count: *mut u32,
+        ) -> c_int;
+        fn host_page_size(host: u32, page_size: *mut usize) -> c_int;
+        fn vm_deallocate(task: u32, address: usize, size: usize) -> c_int;
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+        fn getloadavg(loadavg: *mut f64, nelem: c_int) -> c_int;
+        fn getpwuid_r(
+            uid: u32,
+            pwd: *mut c_void,
+            buffer: *mut c_char,
+            bufsize: usize,
+            result: *mut *mut c_void,
+        ) -> c_int;
+        fn __error() -> *mut c_int;
+    }
+    extern "C" {
+        // The current task port (mach_task_self() is a macro
+        // over this global in the headers).
+        static mach_task_self_: u32;
+    }
+
+    fn errno() -> c_int {
+        // SAFETY: __error returns this thread's errno slot.
+        unsafe { *__error() }
+    }
+
+    fn timebase() -> Result<(u32, u32), String> {
+        let mut info = [0u32; 2]; // numer, denom
+                                  // SAFETY: info is a live two-u32 out buffer, the
+                                  // documented mach_timebase_info_data_t layout.
+        let kr = unsafe { mach_timebase_info(info.as_mut_ptr()) };
+        if kr != 0 || info[0] == 0 || info[1] == 0 {
+            return Err(format!(
+                "mach_timebase_info failed (kern_return {kr}, {}/{})",
+                info[0], info[1]
+            ));
+        }
+        Ok((info[0], info[1]))
+    }
+
+    fn pid_list() -> Result<Vec<u32>, String> {
+        // Size query first, then fill, retrying if the table
+        // grew between calls (a full buffer may be truncated).
+        for _ in 0..4 {
+            // SAFETY: null buffer is the documented size query.
+            let needed = unsafe { proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+            if needed <= 0 {
+                return Err(format!(
+                    "proc_listpids size query failed: errno {}",
+                    errno()
+                ));
+            }
+            let needed = needed as usize;
+            if needed / 4 > MAX_MACOS_PIDS {
+                return Err(format!("proc_listpids reports {needed} bytes; refusing"));
+            }
+            // Slack for processes started between the two calls.
+            let capacity = needed + 64 * 4;
+            let mut buf = vec![0u8; capacity];
+            // SAFETY: buf has `capacity` writable bytes.
+            let filled = unsafe {
+                proc_listpids(
+                    PROC_ALL_PIDS,
+                    0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    capacity as c_int,
+                )
+            };
+            if filled <= 0 {
+                return Err(format!("proc_listpids failed: errno {}", errno()));
+            }
+            let filled = filled as usize;
+            if filled >= capacity {
+                continue; // possibly truncated; re-size and retry
+            }
+            buf.truncate(filled);
+            return parse_pid_list(&buf);
+        }
+        Err("proc_listpids table kept growing between size queries".into())
+    }
+
+    fn username(uid: u32, cache: &mut HashMap<u32, Option<String>>) -> Option<String> {
+        if let Some(hit) = cache.get(&uid) {
+            return hit.clone();
+        }
+        // struct passwd is 72 bytes on macOS (pw_name first);
+        // only pw_name is read, from the caller-owned buffer
+        // getpwuid_r fills, so no static-storage race.
+        let mut pwd = [0usize; 9];
+        let mut buf = vec![0 as c_char; 1024];
+        let mut result: *mut c_void = std::ptr::null_mut();
+        // SAFETY: pwd/buf/result are live out buffers of the
+        // documented shapes; result is null when no entry.
+        let rc = unsafe {
+            getpwuid_r(
+                uid,
+                pwd.as_mut_ptr() as *mut c_void,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        let name = if rc == 0 && !result.is_null() && pwd[0] != 0 {
+            // SAFETY: pw_name points into buf, NUL-terminated
+            // by getpwuid_r; copied out before buf drops.
+            let s = unsafe { CStr::from_ptr(pwd[0] as *const c_char) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+        cache.insert(uid, name.clone());
+        name
+    }
+
+    pub fn processes() -> Result<Vec<MacosProcessSample>, String> {
+        let (numer, denom) = timebase()?;
+        let pids = pid_list()?;
+        let mut users: HashMap<u32, Option<String>> = HashMap::new();
+        let mut out = Vec::with_capacity(pids.len());
+        let mut skipped = 0usize;
+        for pid in &pids {
+            let mut buf = [0u8; PROC_TASKALLINFO_SIZE];
+            // SAFETY: buf is exactly proc_taskallinfo-sized.
+            let rc = unsafe {
+                proc_pidinfo(
+                    *pid as c_int,
+                    PROC_PIDTASKALLINFO,
+                    0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as c_int,
+                )
+            };
+            if rc != PROC_TASKALLINFO_SIZE as c_int {
+                // Exited mid-scan, or a process libproc will not
+                // describe to this user. Skipping is honest;
+                // inventing a zero row is not.
+                skipped += 1;
+                continue;
+            }
+            let mut sample = match parse_proc_taskallinfo(&buf, numer, denom) {
+                Ok(s) => s,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            // The record's own pid is authoritative; if it does
+            // not match the pid we asked about, the row cannot
+            // be trusted for suspend/kill.
+            if sample.pid != *pid {
+                skipped += 1;
+                continue;
+            }
+            let mut path_buf = vec![0 as c_char; 4096];
+            // SAFETY: path_buf is writable; the return is the
+            // path length, 0/negative on failure.
+            let len = unsafe {
+                proc_pidpath(
+                    *pid as c_int,
+                    path_buf.as_mut_ptr() as *mut c_void,
+                    path_buf.len() as u32,
+                )
+            };
+            if len > 0 {
+                // SAFETY: proc_pidpath NUL-terminates within
+                // the buffer on success.
+                let path = unsafe { CStr::from_ptr(path_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_string();
+                if !path.is_empty() {
+                    sample.path = Some(path);
+                }
+            }
+            sample.user = username(sample.uid, &mut users);
+            out.push(sample);
+        }
+        if out.is_empty() && !pids.is_empty() {
+            return Err(format!(
+                "libproc described none of {} processes ({skipped} skipped)",
+                pids.len()
+            ));
+        }
+        Ok(out)
+    }
+
+    fn cores() -> Vec<MacosCpuSample> {
+        let mut count: u32 = 0;
+        let mut info: *mut c_int = std::ptr::null_mut();
+        let mut info_count: u32 = 0;
+        // SAFETY: out-pointers are live; on success `info` is a
+        // Mach-allocated array of info_count c_int, freed with
+        // vm_deallocate below.
+        let kr = unsafe {
+            host_processor_info(
+                mach_host_self(),
+                2, // PROCESSOR_CPU_LOAD_INFO
+                &mut count,
+                &mut info,
+                &mut info_count,
+            )
+        };
+        if kr != 0 || info.is_null() || count == 0 {
+            return Vec::new();
+        }
+        let bytes = (info_count as usize).saturating_mul(4);
+        // SAFETY: info holds info_count readable c_int.
+        let buf = unsafe { std::slice::from_raw_parts(info as *const u8, bytes) }.to_vec();
+        // SAFETY: releasing the Mach allocation exactly once.
+        unsafe { vm_deallocate(mach_task_self_, info as usize, bytes) };
+        // Trust the record count over the byte count: a short
+        // array is dropped whole by the parser's length check.
+        let want = count as usize * 16;
+        if buf.len() < want {
+            return Vec::new();
+        }
+        parse_processor_cpu_load(&buf[..want]).unwrap_or_default()
+    }
+
+    fn sysctl_bytes(name: &str, capacity: usize) -> Option<Vec<u8>> {
+        let cname = CString::new(name).ok()?;
+        let mut buf = vec![0u8; capacity];
+        let mut len = capacity;
+        // SAFETY: buf has `capacity` writable bytes and len is
+        // the live in/out length.
+        let rc = unsafe {
+            sysctlbyname(
+                cname.as_ptr(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(len.min(capacity));
+        Some(buf)
+    }
+
+    fn memory() -> Option<MacosMemoryStatus> {
+        let total = sysctl_bytes("hw.memsize", 8).and_then(|b| {
+            b.get(..8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+        })?;
+        let (swap_total, swap_free) = sysctl_bytes("vm.swapusage", 32)
+            .and_then(|b| parse_xsw_usage(&b))
+            .unwrap_or((0, 0));
+        let mut page_size: usize = 0;
+        // SAFETY: page_size is a live out-pointer.
+        if unsafe { host_page_size(mach_host_self(), &mut page_size) } != 0 || page_size == 0 {
+            return None;
+        }
+        let mut buf = [0u8; VM_STATISTICS64_SIZE];
+        let mut count = (VM_STATISTICS64_SIZE / 4) as u32; // HOST_VM_INFO64_COUNT
+                                                           // SAFETY: buf is vm_statistics64-sized; count is the
+                                                           // documented in/out natural_t count.
+        let kr = unsafe {
+            host_statistics64(
+                mach_host_self(),
+                4, // HOST_VM_INFO64
+                buf.as_mut_ptr() as *mut c_int,
+                &mut count,
+            )
+        };
+        if kr != 0 {
+            return None;
+        }
+        parse_vm_statistics64(&buf, page_size as u64, total, swap_total, swap_free)
+    }
+
+    fn load() -> Option<(f32, f32, f32)> {
+        let mut avg = [0f64; 3];
+        // SAFETY: avg is a live three-f64 out buffer.
+        if unsafe { getloadavg(avg.as_mut_ptr(), 3) } != 3 {
+            return None;
+        }
+        Some((avg[0] as f32, avg[1] as f32, avg[2] as f32))
+    }
+
+    fn uptime() -> Option<u64> {
+        // kern.boottime: struct timeval { i64 tv_sec; i32 tv_usec; }
+        let boot = sysctl_bytes("kern.boottime", 16)?;
+        let boot_secs = i64::from_le_bytes(boot.get(..8)?.try_into().ok()?);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        u64::try_from(now.saturating_sub(boot_secs)).ok()
+    }
+
+    pub fn system() -> Result<MacosSystemSample, String> {
+        Ok(MacosSystemSample {
+            processes: processes()?,
+            cores: cores(),
+            memory: memory(),
+            load: load(),
+            uptime_secs: uptime(),
+        })
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::{
@@ -831,6 +1562,140 @@ mod tests {
         let e = sample_windows_processes().unwrap_err();
         assert!(e.contains("not available on this platform"), "{e}");
         assert!(sample_windows_system().is_err());
+    }
+
+    fn mac_record() -> Vec<u8> {
+        let mut buf = vec![0u8; PROC_TASKALLINFO_SIZE];
+        put_u32(&mut buf, 4, 2); // pbi_status = SRUN
+        put_u32(&mut buf, 12, 4242); // pbi_pid
+        put_u32(&mut buf, 16, 1); // pbi_ppid
+        put_u32(&mut buf, 20, 501); // pbi_uid
+        put_u32(&mut buf, 24, 20); // pbi_gid
+        buf[48..48 + 6].copy_from_slice(b"crabby"); // pbi_comm
+        buf[64..64 + 16].copy_from_slice(b"crabby-task-mana"); // pbi_name (truncated at 32 in kernel)
+        put_u32(&mut buf, 96, 17); // pbi_nfiles
+        put_i32(&mut buf, 116, 5); // pbi_nice
+        put_u64(&mut buf, 120, 1_700_000_000); // pbi_start_tvsec
+        put_u64(&mut buf, 136, 2 << 30); // pti_virtual_size
+        put_u64(&mut buf, 144, 128 << 20); // pti_resident_size
+                                           // Mach ticks: at 125/3, 24_000 ticks = 1_000_000 ns.
+        put_u64(&mut buf, 152, 24_000); // pti_total_user
+        put_u64(&mut buf, 160, 12_000); // pti_total_system
+        put_i32(&mut buf, 136 + 84, 9); // pti_threadnum
+        put_i32(&mut buf, 136 + 88, 2); // pti_numrunning
+        put_i32(&mut buf, 136 + 92, 31); // pti_priority
+        buf
+    }
+
+    #[test]
+    fn parses_macos_taskallinfo_with_timebase() {
+        // Apple Silicon timebase: ticks are not nanoseconds.
+        let s = parse_proc_taskallinfo(&mac_record(), 125, 3).unwrap();
+        assert_eq!((s.pid, s.ppid, s.uid, s.gid), (4242, 1, 501, 20));
+        assert_eq!(s.name, "crabby-task-mana");
+        assert_eq!(s.state_char(), 'R');
+        assert_eq!(s.nice, 5);
+        assert_eq!(s.open_files, 17);
+        assert_eq!(s.threads, 9);
+        assert_eq!(s.running_threads, 2);
+        assert_eq!(s.priority, 31);
+        assert_eq!(s.resident_bytes, 128 << 20);
+        assert_eq!(s.virtual_bytes, 2 << 30);
+        assert_eq!(s.user_time_ns, 1_000_000);
+        assert_eq!(s.system_time_ns, 500_000);
+        assert_eq!(s.cpu_time_ns(), 1_500_000);
+        // Intel timebase is identity.
+        let s = parse_proc_taskallinfo(&mac_record(), 1, 1).unwrap();
+        assert_eq!(s.user_time_ns, 24_000);
+        // pbi_name empty falls back to pbi_comm.
+        let mut buf = mac_record();
+        buf[64..96].fill(0);
+        assert_eq!(parse_proc_taskallinfo(&buf, 1, 1).unwrap().name, "crabby");
+        // Status alphabet, unknown stays unknown.
+        for (status, ch) in [(1, 'I'), (3, 'S'), (4, 'T'), (5, 'Z'), (99, '?')] {
+            let mut buf = mac_record();
+            put_u32(&mut buf, 4, status);
+            assert_eq!(parse_proc_taskallinfo(&buf, 1, 1).unwrap().state_char(), ch);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_macos_records() {
+        assert!(parse_proc_taskallinfo(&[0u8; 100], 1, 1).is_err());
+        // Zero timebase must not read ticks as nanoseconds.
+        assert!(parse_proc_taskallinfo(&mac_record(), 0, 1).is_err());
+        assert!(parse_proc_taskallinfo(&mac_record(), 125, 0).is_err());
+        assert_eq!(mach_ticks_to_ns(100, 0, 0), None);
+        // Negative thread counts are corruption.
+        let mut buf = mac_record();
+        put_i32(&mut buf, 136 + 84, -1);
+        assert!(parse_proc_taskallinfo(&buf, 1, 1).is_err());
+        // Saturating conversion, no wrap.
+        assert_eq!(mach_ticks_to_ns(u64::MAX, 125, 3), Some(u64::MAX));
+    }
+
+    #[test]
+    fn macos_pid_list_cpu_and_memory_models() {
+        let mut buf = Vec::new();
+        for pid in [4242i32, 0, 1, 4242, -7] {
+            buf.extend_from_slice(&pid.to_le_bytes());
+        }
+        assert_eq!(parse_pid_list(&buf).unwrap(), vec![0, 1, 4242]);
+        assert!(parse_pid_list(&buf[..6]).is_err());
+        assert_eq!(parse_pid_list(&[]).unwrap(), Vec::<u32>::new());
+
+        let mut cpu = vec![0u8; 32];
+        put_u32(&mut cpu, 0, 100); // user
+        put_u32(&mut cpu, 4, 50); // system
+        put_u32(&mut cpu, 8, 800); // idle
+        put_u32(&mut cpu, 12, 10); // nice
+        let cores = parse_processor_cpu_load(&cpu).unwrap();
+        assert_eq!(cores.len(), 2);
+        assert_eq!(cores[0].total_ticks(), 960);
+        assert_eq!(cores[0].idle_ticks, 800);
+        assert!(parse_processor_cpu_load(&cpu[..20]).is_err());
+        assert!(parse_processor_cpu_load(&[]).is_err());
+
+        let mut vm = vec![0u8; VM_STATISTICS64_SIZE];
+        put_u32(&mut vm, 0, 1000); // free pages
+        put_u32(&mut vm, 8, 2000); // inactive
+        put_u32(&mut vm, 56, 500); // speculative (index 14)
+        put_u64(&mut vm, 64 + 48, 3000); // external (file-backed)
+        let page = 16384u64;
+        let m = parse_vm_statistics64(&vm, page, 16 << 30, 2 << 30, 1 << 30).unwrap();
+        assert_eq!(m.free_bytes, 1000 * page);
+        assert_eq!(m.avail_bytes, 3500 * page);
+        assert_eq!(m.cached_bytes, 3000 * page);
+        assert_eq!(m.swap_free_bytes, 1 << 30);
+        assert_eq!(parse_vm_statistics64(&vm[..64], page, 1, 0, 0), None);
+        assert_eq!(parse_vm_statistics64(&vm, 0, 1, 0, 0), None);
+
+        let mut swap = vec![0u8; 32];
+        put_u64(&mut swap, 0, 4 << 30);
+        put_u64(&mut swap, 8, 3 << 30);
+        assert_eq!(parse_xsw_usage(&swap), Some((4 << 30, 3 << 30)));
+        assert_eq!(parse_xsw_usage(&swap[..16]), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_macos_refuses_honestly() {
+        let e = sample_macos_processes().unwrap_err();
+        assert!(e.contains("not available on this platform"), "{e}");
+        assert!(sample_macos_system().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_snapshot_lists_own_process() {
+        // Read-only: enumerate and find ourselves.
+        let rows = sample_macos_processes().expect("process snapshot");
+        let me = rows
+            .iter()
+            .find(|r| r.pid == std::process::id())
+            .expect("own process in snapshot");
+        assert!(me.threads >= 1);
+        assert!(!me.name.is_empty());
     }
 
     #[cfg(windows)]

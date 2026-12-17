@@ -1113,6 +1113,54 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.handle_access_key('e', w, h);
             app.tab().status = "Keyboard focus: Search (Alt+E)".to_string();
         }
+        "archive-password" | "archive-password-error" => {
+            // Encrypted ZIP browsing: opening secret.txt raises
+            // the masked password prompt over the virtual
+            // listing; the error variant submits a wrong
+            // password first (retry state, empty field).
+            // Fixture: Info-ZIP `zip -X -P 'correct horse'`
+            // over readme.txt + secret.txt (stored, data
+            // descriptors), embedded so the scene is
+            // deterministic without a writer in the binary.
+            const DEMO_ZIP_HEX: &str = "504b03040a00090000000048905d5ff2796924000000180000000a000000726561646d652e7478747d9d2c159f49b52d01c12afdb116d283e521432386b710de83c1d088d8e56fc033a18df3504b07085ff279692400000018000000504b03040a00090000000048905dc8f7bb0120000000140000000a0000007365637265742e747874c0a4a7d2b8eee18a16221f886c0f9cbf7b04d23bbbdeff1130cd955e55ffe8f4504b0708c8f7bb012000000014000000504b01021e030a00090000000048905d5ff2796924000000180000000a0000000000000001000000b08100000000726561646d652e747874504b01021e030a00090000000048905dc8f7bb0120000000140000000a0000000000000001000000b0815c0000007365637265742e747874504b0506000000000200020070000000b40000000000";
+            let bytes: Vec<u8> = DEMO_ZIP_HEX
+                .as_bytes()
+                .chunks(2)
+                .filter_map(|c| {
+                    std::str::from_utf8(c)
+                        .ok()
+                        .and_then(|h| u8::from_str_radix(h, 16).ok())
+                })
+                .collect();
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-render-archive-pw-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let zip_path = dir.join("demo.zip");
+            let _ = std::fs::write(&zip_path, &bytes);
+            app.try_open_archive(&zip_path);
+            if let Some(idx) = app
+                .archive
+                .session
+                .as_ref()
+                .and_then(|s| s.rows.iter().position(|r| r.name == "secret.txt"))
+            {
+                if let Some(session) = &mut app.archive.session {
+                    session.selected = HashSet::from(["secret.txt".to_string()]);
+                    session.anchor = Some(idx);
+                }
+                app.archive_open_row(idx);
+            }
+            if scene == "archive-password-error" {
+                app.archive_prompt_text("wrong-password");
+                app.submit_archive_prompt();
+            }
+        }
+        "network-ftp" => {
+            // Live FTP listing over a loopback mock server: the
+            // header shows the Ctrl+D download / Del recursive
+            // delete hints with a folder selected.
+            app.seed_network_ftp_scene();
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);

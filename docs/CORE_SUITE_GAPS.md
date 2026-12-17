@@ -860,6 +860,21 @@ nothing here claims real-Windows/Mac proof.
   `AacDecoder` stays indexed-only until those tools and
   playback wiring land, so AAC audio still does not play.
   Light/Dark/Glass `apps/media/media-aac-huffman-*.png`.
+- Media: HE-AAC SBR stage-1 parsing (`aac_sbr`):
+  `sbr_extension_data` in fill elements (EXT_SBR_DATA /
+  EXT_SBR_DATA_CRC, CRC located not verified), header with
+  extra-1/extra-2 spec defaults, SCE/CPE data-extra and
+  coupling, full `sbr_grid` for FIXFIX/FIXVAR/VARFIX/VARVAR
+  (borders, transient pointer, per-envelope freq_res) and
+  `sbr_dtdf`, attached to `AacRawDataBlock` and flagged in
+  `unapplied_tools.sbr`. Synthetic spec-syntax tests only:
+  no HE-AAC encoder on the VM (ffmpeg native AAC is
+  LC-only, no libfdk/faac), so a real encoder fixture is
+  still owed. Limits: inverse filtering, envelope/noise
+  Huffman data, sinusoidals, PS extension container,
+  master band tables and QMF reconstruction not parsed or
+  applied; no HE-AAC PCM claimed, AAC stays indexed-only.
+  No UI surface changed, so no new screenshots.
 - Mail: SMTP PIPELINING (RFC 2920), CHUNKING/BDAT
   (RFC 3030), SIZE (RFC 1870) and 8BITMIME (RFC 6152) at the
   protocol layer: pipelined MAIL+RCPT envelope with reply
@@ -902,22 +917,536 @@ nothing here claims real-Windows/Mac proof.
   tree published to the AT-SPI bridge on Unix, high-contrast
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
+- Clipboard: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y, issue #9): every control
+  registers name/role/selected/checked/disabled state (theme
+  radios, capture, Watch toggle, filter list, manual-add and
+  search text fields, entry list with pin/copy buttons,
+  detail actions, transform row, insights overlay; sensitive
+  entries named by masked preview only), Tab/Shift+Tab
+  traversal with visible focus ring, roving-group arrows with
+  selection following focus, Alt+C/W/F/I mnemonics,
+  Enter/Space plus AT Action/EditableText/Selection commands
+  routed through the same activate path as pointer clicks,
+  tree published to the AT-SPI bridge on Unix, high-contrast
+  palette honoured. Legacy Ctrl+F/T/U/P, Up/Down selection
+  and Enter-copy preserved. Not verified with a real screen
+  reader. Light/Dark/Glass
+  `apps/clipboard/clipboard-a11y-focus-*.png`.
+
+- Archive: RAR5 AES-256 decryption for stored entries and
+  encrypted headers (worker branch `agent/rar-encrypted-headers`).
+  File encryption records parsed (KDF count, salt, IV, password
+  check value, tweaked-checksum flag); PBKDF2-HMAC-SHA256 chain
+  derives the AES key (2^kdf rounds, capped at 2^24), hash key
+  (+16) and check value (+32, XOR-folded), verified against the
+  hashcat mode-13000 example; AES-256-CBC over the audited
+  foundation block cipher; tweaked CRC-32 verified via
+  HMAC-SHA256; split stored ciphertext reassembles across
+  volumes before decrypting. Encrypted headers (clear IV +
+  padded CBC header per block) list/read/extract with a
+  password and refuse password-required without one; wrong
+  passwords fail on the check value, never garbage. Wired
+  through Archive app `*_with_password` open/read/preview/
+  test/extract with prompt-on-decryptable only. Fixtures
+  generated independently (Python hashlib PBKDF2/HMAC +
+  openssl AES-256-CBC, non-ASCII UTF-8 password, tweaked CRC,
+  compressed+encrypted neighbour, header-encrypted archive),
+  pinned as `rar5_fixture_{entry,header}_crypt.hex`; no
+  rar/unrar/WinRAR-produced archive was available on the VM,
+  so real-producer interop is still owed. Limits: encrypted
+  compressed RAR remains list-only Unsupported (RAR4 AES-128
+  landed round 6, below); BLAKE2sp hash records not verified;
+  Explorer
+  archive browsing has no password prompt; no UI surface
+  changed, so no new screenshots.
+
+- Media: SILK/Hybrid Opus LP-layer stage-1 parsing
+  (PR #30) — config, VAD/LBRR header, stereo weights,
+  frame type, gains, LSF stage-1 index on libopus
+  fixtures; no PCM synthesis yet (see Remaining).
+
+- Media: AAC TNS/PNS/intensity-stereo application +
+  playback wiring (`aac_spectral` tools + `AacDecoder`
+  streaming/seek): PNS noise generation at coded band
+  energy (decoder-chosen LCG carried across frames,
+  M/S-correlated where signalled), intensity-stereo
+  reconstruction (`0.5^(0.25*position)`, out-of-phase and
+  M/S sign flips), TNS reflection-coefficient dequantization
+  by formula (no copied table), Levinson step-up and AR
+  filtering per window/band range. AAC-LC mono/stereo ADTS
+  now synthesizes interleaved PCM through `open_decoder`
+  with frame-boundary seek (overlap primed from the
+  previous frame); measured against ffmpeg's own decode of
+  the pinned fixtures: stereo RMS error 3.8e-4 (58 dB SNR,
+  was 43 dB with tools unapplied), mono 3.3e-4 (59 dB).
+  Limits: HE-AAC SBR/PS not applied (implicit-SBR streams
+  play the LC core at the ADTS rate), multichannel and
+  Main/SSR/LTP profiles and MP4/M4A AAC stay indexed-only
+  with the gap named, coupling/PCE honest Unsupported,
+  PNS noise sequence is decoder-chosen (differs from other
+  decoders and after seek). No UI surface changed, so no
+  new screenshots.
+
+## Closed 2026-12-17 (core-suite round 6 + worker PRs #32-40)
+
+- Archive: RAR4 unpack-version-29 compressed entry decoding
+  (LZSS + Huffman, 404 code lengths, distance cache,
+  low-distance repeat-16; behaviour follows libarchive's
+  BSD-licensed RAR reader, UnRAR not used), incl. split
+  compressed entries once fragments merge. PPMd blocks,
+  VM filters, solid and unpack versions 15/20/26 stay
+  honest Unsupported.
+- Archive: RAR4 AES-128 encrypted stored entries and
+  encrypted headers (PR #36) — RAR 3.x SHA-1 KDF (262144
+  rounds, UTF-16LE password, per-file/per-header salts),
+  AES-128-CBC over audited pure-Rust crates, CRC-verified,
+  wrong password is wrong-password-or-corrupt (no check
+  value); split encrypted stored entries reassemble
+  ciphertext then decrypt. Fixtures spec-crafted (Python
+  hashlib + OpenSSL), KDF cross-checked against hashcat
+  mode-12500; no WinRAR-produced archive tested yet.
+- Backup: file mode + mtime recorded and restored, with
+  metadata-only repair (round 6).
+- Browser: Promise combinators (all/race/allSettled/any),
+  adoption/thenables, finally and queueMicrotask (round 6),
+  with Light/Dark/Glass Promise screenshots.
+- Calendar: RFC 6578 CalDAV sync-collection incremental
+  sync (round 6), with Light/Dark/Glass screenshots.
+  Real-server proof still owed (see Remaining #7).
+- Explorer: FTP recursive folder download and delete end
+  to end (round 6), with Light/Dark/Glass network
+  screenshots. Real-server proof still owed.
+- Mail: DSN (RFC 3461) + SMTPUTF8 (RFC 6531) at the
+  protocol layer (round 6).
+- Media: AAC TNS filtering (round 6, profile-aware
+  TNS_MAX_BANDS/ORDER, applied-vs-present census) merged
+  with worker PR #35 PNS/intensity application + AAC-LC
+  ADTS playback wiring (see round-5 Closed AAC entry,
+  which this completes). H.264 stage-1 structure parsing
+  (PR #38): Annex B/AVCC NAL splitting, avcC, SPS/PPS and
+  slice headers verified against libx264 High/Baseline
+  fixtures; no macroblock decoding yet.
+- Office: Writer .odt export (ODF package, importer
+  round-trip, LibreOffice-checked; round 6), with
+  Light/Dark/Glass screenshots.
+- Task Manager: macOS network/disk I/O counter source
+  (PR #37, NET_RT_IFLIST2 + IOKit IOBlockStorageDriver;
+  compile-checked apple-darwin, synthetic-buffer parser
+  tests, never run on a real Mac).
+- Screenshot states: Notes tag/pinned/trash 36 to 45
+  (PR #32), Clock world-sorted/timer-finished/
+  focus-finished 27 to 36 (PR #33), Terminal
+  scrollback/zoom/profile-missing 27 to 36 (PR #34),
+  Clipboard a11y-focus (PR #40, with keyboard + AT-SPI
+  wiring). Gallery 1126 to 1168 PNGs with round-6 shots;
+  index recounted against disk, all PNGs referenced,
+  sha256 audit finds no new exact duplicates (only the
+  pre-existing media-aac-huffman trio byte-identical to
+  media-aac-synth). Duplicate worker PRs #31
+  (clipboard-screenshots-r5, already in main) and #39
+  (rar5-encrypted-r5, already in main as PR #25) were
+  verified equivalent and skipped, not double-applied.
+
+## Closed 2026-12-17 (core-suite round 7)
+
+- PDF: third-party-reader checks of Crabby-written updates
+  (poppler 24.02, Ghostscript 10.02.1, LibreOffice 24.2;
+  bake over sample/object-stream/hybrid/linearized/
+  LibreOffice-producer documents, sign over sample and
+  LibreOffice documents). Three defects found and fixed:
+  bake trailer dropped `/Info`/`/ID` (now carried forward,
+  shared with signing), baked annotations had no `/AP`
+  appearance streams (highlight/underline/strikeout/
+  free-text/note now written), and the signature `/M` date
+  was malformed. Committed fixtures with provenance in
+  `crates/crabby-pdf/tests/fixtures/` (Crabby-baked,
+  Crabby-signed, LibreOffice encrypted R3 with restricted
+  permissions — first encrypted fixture not from
+  Ghostscript), in-repo reopen/decrypt/import/verify
+  tests, repeatable external check script that skips
+  absent tools honestly. Ed25519 CMS still cannot be
+  validated by poppler `pdfsig`/NSS or OpenSSL 3.0 (field,
+  signer, ranges, coverage parse; CMS math via
+  `openssl pkeyutl`); ECDSA/RSA needs a new audited
+  dependency. Acrobat corpus still owed (Remaining #3;
+  qpdf corpus landed PR #41, see round8-prep Closed). No UI change, no screenshots.
+- Image Viewer: animated WebP playback (every composited
+  frame, not just the first) via a window-free `anim`
+  module unifying GIF/WebP playback: authored per-frame
+  delays (20 ms floor), loop counts honoured for both
+  formats (GIF NETSCAPE2.0, WebP ANIM; a GIF with no
+  looping extension now plays once per spec), finite
+  animations hold the last frame, `P` pauses/resumes/
+  replays, canvas chip + Info Animation/Frame rows +
+  `--info` summary. Light/Dark/Glass
+  `viewer-anim-*.png` (Image Viewer 21 to 24). Limits:
+  frames fully composited in memory (no streaming), APNG
+  still shows its default image.
+- Calculator: full `SuiteA11y` keyboard/AT-SPI wiring,
+  closing the last core-suite app with no accessibility
+  support — every control on all six tabs registers a
+  spoken name/role/state, Tab/Shift+Tab with visible
+  focus ring, roving arrows, Alt+C Copy, Enter/Space
+  activation, AT-SPI publication on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Audit caught and
+  fixed a real bug: hex digit C was wired as Clear.
+  Light/Dark/Glass `calculator-a11y-focus-*.png`
+  (Calculator 15 to 18). Limits: not verified with a real
+  screen reader; result is part of the expression field
+  name, not a live region.
+- Paint: selection content transforms on the active layer
+  — flip horizontal/vertical, rotate 90° CW/CCW, scale
+  50%/200% about the selection centre (premultiplied-alpha
+  bilinear), arrow-key nudge (1 px, Shift 10 px), Ctrl+A
+  select all, Transform panel in the Select tool.
+  Flips/rotations/moves pixel-exact; a result leaving the
+  canvas is refused with no mutation and no undo step.
+  Light/Dark/Glass `paint-selection-*.png` (Paint 30 to
+  33). Limits: text objects and layer masks not
+  transformed; no free-angle rotate/skew or drag-handle
+  scaling.
+- Store: disk-space preflight before verified download/
+  stage/install — peak-need model (staged + installed
+  copies coexist, +1 MiB margin), real free-space probe
+  (`statvfs` Linux, `GetDiskFreeSpaceExW` Windows; macOS
+  honestly "unchecked"), known shortfall refused
+  pre-download, at staging, and at the install copy with
+  exact needed/free/shortfall numbers; install plan gains
+  a "Check disk space" step. Light/Dark/Glass
+  `store-disk-preflight-*.png` (Store 18 to 21). No
+  production store server/signing key yet, unchanged.
+- Text Editor: opt-in LSP client (pure Rust, no new
+  dependencies) — own bounded JSON + `Content-Length`
+  JSON-RPC framing, initialize advertising only
+  implemented capabilities, didOpen/didChange/didClose/
+  didSave with version tracking, diagnostics squiggles +
+  gutter dots + Problems panel, Ctrl+Space completion,
+  Ctrl+K Ctrl+I hover, F12 go-to-definition; server
+  requests answered honestly (`applyEdit` refused,
+  unknown methods MethodNotFound). Nothing spawns by
+  default (`CRABBY_EDIT_LSP_CMD`, no shell quoting, no
+  bundled server). Verified by unit tests with an
+  in-memory fake server plus a real-process probe against
+  an independent Python fake server; no real language
+  server on the VM, so rust-analyzer interop still owed.
+  Light/Dark/Glass `editor-lsp-*.png` (Text Editor 28 to
+  31). Limits: no incremental sync, rename, references,
+  formatting, code actions, semantic tokens or workspace
+  edits; hover/completion/definition block the UI up to
+  their 3 s timeout.
+- Gallery 1168 to 1183 PNGs (+15 round-7 shots; PDF
+  none); index recounted against disk, all PNGs
+  referenced, sha256 audit finds no new exact duplicates
+  (only the pre-existing media-aac-huffman trio
+  byte-identical to media-aac-synth). No new
+  dependencies, no telemetry, no spending.
+
+## Closed 2026-12-17 (worker PRs #41-48, round8-prep integration)
+
+- PDF: qpdf 12.4 producer corpus (PR #41) — linearized,
+  AES-256 R6 user/owner, object-stream and linearized+R6
+  fixtures open/decrypt/extract/validate clean; hint
+  validation relaxed where qpdf writes placeholders.
+  Acrobat-produced and true hybrid /XRefStm producer
+  files still owed (Remaining #3).
+- Terminal/Paint/Text Editor/Task Manager: keyboard +
+  AT-SPI accessibility wiring (PRs #42-45, issue #9) —
+  every control named/roled via `push_semantic`, Tab
+  traversal with visible ring, mnemonics, AT-SPI
+  publication on Unix; Light/Dark/Glass a11y-focus
+  screenshots each (gallery 1183 to 1195). Not verified
+  with a real screen reader. PR #45's macOS CI failure
+  was a real test bug (no macOS process sampler, so
+  End task stayed disabled/unreachable); fixed chief-side
+  by seeding a synthetic row in the test.
+- Media: SILK/Hybrid Opus LP-layer stages 1-2 (PR #46,
+  superseding PR #30 stage 1) — LSF stage-2 residuals,
+  interpolation, pitch/LTP, LCG seed on libopus
+  NB/MB/WB/Hybrid fixtures; LSF reconstruction,
+  excitation and LPC synthesis still missing, Opus
+  stays indexed-only.
+- Media: HE-AAC SBR stage-1 extension parsing (PR #48)
+  — header/grid/dtdf parsed from fill elements and
+  flagged unapplied; envelope/QMF reconstruction and
+  PS still missing, HE-AAC stays indexed-only.
+- Archive: PR #47 (RAR4 v29 compressed) NOT merged —
+  fully duplicated by round-6 commit 404b2cf already
+  on main, which is the more complete implementation
+  (dictionary-size handling, split compressed entries,
+  encrypted-entry wiring, three compressed-entry
+  tests vs the worker's two); worker fixtures were
+  libarchive-cross-checked but add no new coverage
+  over the local spec-crafted suite.
+
+## Closed 2026-12-17 (Calendar accessibility, issue #9)
+
+- Calendar: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y), closing the Calendar
+  a11y gap. Semantic hit registry in Tab order replacing
+  manual click geometry, name/role/selected/checked state
+  for theme/view radios, search, toolbar, mini/main day
+  grids, calendar checkboxes, visible events, search
+  results, reminder banner and all three dialogs (modal
+  in the registry, focus-on-open/return-on-close, CalDAV
+  password never in the tree), Tab/Shift+Tab traversal
+  with visible ring, roving-group arrows (spatial day
+  grids), Alt mnemonics, Enter/Space plus AT
+  Action/EditableText/Selection commands through the same
+  activate path as pointer clicks, tree published to the
+  AT-SPI bridge on Unix, high-contrast palette honoured.
+  Not verified with a real screen reader; only visible
+  days/events are in the tree. Light/Dark/Glass
+  `apps/calendar/calendar-a11y-focus-*.png`.
+
+## Closed 2026-12-17 (worker a11y round)
+
+- Archive: keyboard + AT-SPI accessibility wiring (issue
+  #9), on the Clock/Notes pattern (SuiteA11y): semantic hit
+  registry in Tab order with name/role/selected/disabled
+  state, Tab/Shift+Tab traversal with visible focus ring,
+  roving entry list with selection following focus and
+  scroll-follow paging, Alt+E/T/I/P/F mnemonics, Enter/Space
+  plus AT Action/EditableText/Selection commands routed
+  through the same activate path as pointer clicks, tree
+  published to the AT-SPI bridge on Unix, high-contrast
+  palette honoured. Inspect/preview/password dialogs are
+  modal in the registry with focus-in/return; the password
+  field's accessible name carries only a character count
+  (password never in tree/status/log, test-asserted). Not
+  verified with a real screen reader; only visible rows are
+  in the tree and multi-select stays pointer-only.
+  Light/Dark/Glass `apps/archive/archive-a11y-focus-*.png`
+  (gallery 1090 to 1093, Archive 28 to 31).
+
+## Closed 2026-12-17 (Backup a11y, issue #9)
+
+- Backup: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y): semantic hit registry in
+  Tab order (theme radios, header backup, visible job rows
+  with status/schedule/snapshot facts, paging with honest
+  disabled states, detail label, Back up/Verify/Restore/
+  Health, status bar), Tab/Shift+Tab traversal with visible
+  ring, roving-group arrows with selection following focus
+  (job arrows step past visible rows), Alt+B/V/R/H/P/N
+  mnemonics, modal Restore/Health dialogs with focus-on-open
+  and return-on-close, Enter/Space plus AT Action/Focus/
+  Selection commands through the same activate path as
+  pointer clicks, tree published to the AT-SPI bridge on
+  Unix, high-contrast palette honoured. Disabled Previous/
+  Next clicks are now honestly refused instead of drifting
+  the selection. Not verified with a real screen reader;
+  only visible job rows are in the tree and detail/history/
+  health text is summary labels. Light/Dark/Glass
+  `apps/backup/backup-a11y-focus-*.png` (Backup 18 to 21,
+  gallery 1090 to 1093 on this branch).
+
+## Closed 2026-12-17 (worker: AAC hardening)
+
+- Media: ADTS CRC-16 verification (`verify_adts_frame_crc`)
+  over the spec's protected bits — header + first 192 bits
+  of each SCE/CPE/LFE, first 128 bits of a CPE's second ICS
+  (double-protection overlap included), all of any DSE,
+  zero-padding for short elements; protected multi-block
+  frames get header-CRC-over-position-table plus per-block
+  CRCs, and `header_length` now accounts for the position
+  table (it previously assumed 9 bytes for every protected
+  frame). Element spans are recorded by `aac_spectral` to
+  locate the protected regions. Derived CRC fixtures
+  (mono/stereo single-block, mono multi-block; CRCs computed
+  by an independent Python implementation from the ffmpeg
+  fixtures — no VM encoder writes ADTS CRCs, and ffmpeg's
+  parser cannot skip the multi-block position table) plus
+  truncation/mutation no-panic sweeps over ADTS index, CRC
+  verifier, spectral decoder and AudioSpecificConfig.
+  Limits: blocks with coupling/program-config elements
+  report Unsupported (no verdict), and corruption that
+  breaks the syntax itself reports Malformed rather than
+  Mismatch, because protected regions are located by
+  parsing. Indexing counts CRC-protected frames but does
+  not verify them. No UI change, no screenshots.
+
+## Closed 2026-12-17 (chief integration, worker PRs #49-58)
+
+- Integrated locally by chief: #49 Calendar a11y, #50
+  Archive a11y, #51 Backup a11y (all issue #9, SuiteA11y
+  pattern, sections above), #52 Media H.264 stage-1+2
+  (Annex B/AVCC, SPS/PPS/slice headers, CAVLC I-slice
+  macroblock parsing; no picture reconstruction, H.264
+  stays indexed-only), #54 Media ADTS CRC-16 verification
+  + AAC truncation/mutation hardening (section above),
+  and screenshot-state rounds #53 Backup, #55 Calendar,
+  #56 Archive, #57 Clipboard, #58 Paint (issue #11).
+  Gallery 1195 to 1264 PNGs; index recounted against
+  disk. Honest limits unchanged: no real screen-reader,
+  Windows or Mac verification; CI + Linux VM only.
+
+## Closed 2026-12-17 (chief integration round 9 + worker PRs #59/#60)
+
+- Worker PRs (CI green on head, 1 skipped installer-full
+  each): #59 Text Editor replace/markdown/close-confirm
+  screenshot states and #60 Task Manager sort-memory/
+  force-kill-confirm/no-selection screenshot states
+  (issue #11, Light/Dark/Glass, +9 PNGs each).
+- Terminal: iTerm2 OSC 1337 inline images (File= and
+  multipart FilePart/FileEnd) on the shared sixel/kitty
+  placement model; downloads consumed, never written to
+  disk; raster-only decoding, PDF/SVG refused; caps on
+  OSC string/multipart size. +3 terminal-iterm2-* shots.
+- Image Viewer: APNG playback (acTL/fcTL/fdAT, dispose
+  none/background/previous, blend source/over, loop count
+  and delays honoured, CRC/sequence validation, frame/
+  pixel caps with still-image fallthrough). Closes the
+  round-7 "APNG shows default image" limit. +3
+  viewer-apng-* shots.
+- Calculator: multi-argument functions (min/max/gcd/lcm/
+  hypot/ncr/npr/atan2/logb/nthroot/pow) with comma
+  arguments coexisting with thousands grouping, typed
+  arity/domain errors, overflow instead of infinity.
+  No keypad/layout change, no screenshots.
+- Clipboard: store v2 (entry source recorded, v1 still
+  loads) with per-line corruption recovery + LoadReport,
+  sensitive entries dropped on load, durable atomic save
+  (0600, fsync, rename, dir fsync). Only a bad header or
+  oversized store is fatal; GUI and agent host both leave
+  such a file untouched with saving off for the session
+  (agent `load_or_fresh` fatal-header fallback fixed
+  chief-side in this round). No screenshots.
+- Paint: selection transforms (flip/rotate/scale/nudge)
+  now carry the layer mask and fully-enclosed text
+  objects atomically; partly-enclosed text stays put;
+  refused transforms mutate nothing. No screenshots.
+- Task Manager: macOS libproc process sampler
+  (proc_listpids/proc_pidinfo, host_processor_info,
+  vm_statistics64, xsw_usage; pure parsers unit-tested on
+  every OS, Mach timebase conversion for CPU time).
+  Compile-checked for apple targets, never run on a Mac;
+  per-process disk I/O and full cmdline stay unavailable
+  there. No screenshots.
+- Text Editor: LSP document + range formatting
+  (Shift+Alt+F), capability-gated (static + dynamic
+  registration), strict atomic TextEdit application as
+  one undo step. +3 editor-format-* shots. No real
+  language server was available; fake-server tests only.
+- Gallery 1264 to 1291 PNGs (+18 worker, +9 round 9);
+  index recounted against disk, refs == PNGs, no
+  missing/stale/duplicate refs. Honest limits unchanged:
+  no real Windows/Mac/screen-reader proof; Linux VM + CI
+  only, macOS sampler compile-checked only.
+
+## Closed 2026-12-17 (worker PRs #61/#62)
+
+- Worker PRs (no CI failures at merge check, a few checks
+  still running): #61 Clock city-no-matches/alarm-snoozed/
+  focus-break and #62 Notes archived/notebook/no-matches
+  screenshot states (issue #11, Light/Dark/Glass, +9 PNGs
+  each). Both render-state selections refactored into a
+  tested `apply_render_state`, unioned chief-side with the
+  newer main states (Clock world-sorted/world-pinned/
+  timer-finished/focus-finished; Notes rename/pinned/
+  trash); unknown names inert.
+- Gallery 1291 to 1309 PNGs; index recounted against
+  disk, refs == PNGs, no missing/stale/duplicate refs.
+  Honest limits unchanged: no real Windows/Mac/
+  screen-reader proof; Linux VM + CI only.
+
+## Closed 2026-12-17 (chief integration round 10 + worker PR #63)
+
+- Worker PR #63 (head CI green, 1 skipped installer-full):
+  Terminal find-no-matches/shell-exited/truecolor
+  screenshot states (issue #11, Light/Dark/Glass, +9
+  PNGs, Terminal 42 to 51), unioned chief-side with the
+  a11y-focus/iTerm2/scrollback/zoom/profile-missing
+  render paths; unknown render-state names inert.
+- Explorer: archive-browsing password prompt end to end
+  (masked modal, wrong-password retry, cancel; password
+  used for one operation, scrubbed, never retained/
+  logged/persisted). ZipCrypto/password_prompt moved
+  archive -> core so Explorer and Archive share them.
+  +6 file-explorer/archive archive-password[-error]
+  Light/Dark/Glass shots (folder 4 to 10).
+- Archive: encrypted compressed RAR decrypt-then-unpack
+  (RAR5 AES-256 and RAR4 AES-128, non-solid; solid/PPMd/
+  VM-filter still honest refusals). Chief-side compose:
+  core `ArchiveEntry::decryptable` and Explorer's RAR
+  volume-set listing now use `is_decryptable()` instead
+  of stored-only, so compressed encrypted RAR prompts
+  in Explorer too instead of refusing.
+- Browser: multi-member gzip decoding with FHCRC
+  verification. Mail: IMAP LITERAL+/LITERAL-
+  (RFC 7888) non-synchronizing APPEND. Calendar: RRULE
+  BYSETPOS recurrence selection. PDF: text extraction
+  inside Form XObjects (Do) recursively. Backup: staged
+  hash-verified atomic restore landing for legacy plain
+  files. Office: Sheets XLOOKUP/HLOOKUP with xlsx
+  `_xlfn` future-prefix round-trip.
+- Notes: agent revision-history verbs in the crabby-notes
+  facade (list/read/diff/snapshot/restore/
+  restore-as-new/pin, body reads sensitive-gated and
+  audited), wired chief-side into the crabby-agent bus
+  (descriptors, call arms, sensitive classification,
+  undo tokens for pin and restore-as-new).
+- Media: SILK normalized-LSF reconstruction +
+  stabilization (RFC 6716 4.2.7.5.3-4). LSF
+  interpolation and LPC synthesis/excitation remain.
+- Gallery 1309 to 1324 PNGs (+6 Explorer, +9 PR #63);
+  index recounted against disk, refs == PNGs, no
+  missing/stale/duplicate refs. Honest limits unchanged:
+  no real Windows/Mac/server/screen-reader proof; Linux
+  VM + CI only.
 
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
-   intensity-stereo application + playback wiring (ADTS
-   index, config parsing, dequantizer, IMDCT/filterbank and
-   Huffman spectral/scalefactor decoding landed rounds 4-5;
-   still indexed-only until those tools are applied),
-   video frame decoding, WASAPI/CoreAudio output backends.
-   Largest honest-stub surface in the suite. (CEA-708
-   decoding and ALAC synthesis landed; see Closed.)
-2. Archive: RAR4 compressed, solid-archive and encrypted
-   RAR extraction, including compressed/encrypted
-   split-volume entries (stored RAR4/RAR5 landed,
-   split-volume stored landed round 3, compressed RAR5
-   landed round 5).
+1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
+   stages 1-2 parsing landed PR #30/#46: header/LBRR/
+   stereo weights/frame type/gains/LSF stage-1+2
+   residuals/interpolation/pitch/LTP/LCG seed on libopus
+   NB/MB/WB/Hybrid fixtures; normalized-LSF
+   reconstruction + stabilization landed round 10;
+   LSF interpolation, excitation, LPC synthesis still
+   missing), HE-AAC SBR
+   envelope/noise Huffman decoding, master band-table
+   derivation, QMF HF reconstruction and PS (stage-1
+   header/grid/dtdf parsing landed PR #48; no HE-AAC
+   encoder fixture yet), video frame decoding (H.264
+   stage-1+2 landed PR #38 and after: Annex B/AVCC NAL
+   splitting, avcC, SPS/PPS, slice headers, and the CAVLC
+   macroblock layer for I slices — mb_type, Intra_4x4/
+   chroma modes, CBP, QP tracking, residual coefficient
+   levels in scan order, exact RBSP consumption — verified
+   against libx264 High/Baseline fixtures with FFmpeg
+   mb_type/QP cross-checks; CAVLC VLC tables are the
+   normative H.264 Tables 9-4/9-5/9-7..9-10 transcribed
+   from the specification, same provenance question as AAC
+   Huffman/SILK tables. Still missing: CABAC and
+   P/B/SP/SI macroblock layers, prediction, inverse
+   transform/quantisation, motion compensation, loop
+   filter — no picture is reconstructed, H.264 stays
+   indexed-only), WASAPI/CoreAudio output backends.
+   (AAC-LC mono/stereo ADTS playback landed round 6 —
+   TNS/PNS/intensity applied and wired, on the ADTS index,
+   config parsing, dequantizer, IMDCT/filterbank, Huffman
+   spectral/scalefactor decoding and ADTS CRC verification
+   from rounds 4-5 + hardening; HE-AAC SBR/PS,
+   multichannel/Main/SSR/LTP AAC and MP4/M4A AAC remain
+   indexed-only.) Largest honest-stub surface in the
+   suite. (CEA-708 decoding and ALAC synthesis landed;
+   see Closed.)
+2. Archive: solid-archive extraction, including
+   compressed/encrypted split-volume entries, RAR4 PPMd
+   blocks and VM filters, pre-AES RAR4 unpack versions
+   15/20/26, RAR 7.0 algorithm-version-1 entries,
+   BLAKE2sp hash-record verification, and a real
+   WinRAR-produced encrypted-archive
+   interop check (stored RAR4/RAR5 landed, split-volume
+   stored landed round 3, compressed RAR5 landed round 5,
+   RAR5 AES-256 stored/header decryption landed PR #25,
+   RAR4 unpack-version-29 compressed and RAR4 AES-128
+   stored/header decryption landed round 6 / PR #36;
+   encrypted compressed RAR decrypt-then-unpack
+   (RAR5 AES-256/RAR4 AES-128 non-solid) and the
+   Explorer archive-browsing password prompt landed
+   round 10).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
@@ -929,10 +1458,18 @@ nothing here claims real-Windows/Mac proof.
    linearized validation and hint-stream
    decoding/validation landed; Ghostscript encrypted
    fixtures and a LibreOffice 24.2 producer fixture are
-   committed — producer corpus partial — but an
-   Acrobat/qpdf producer corpus — AES-256 R6, linearized,
-   hybrid — and third-party-reader checks of Crabby-written
-   updates are still owed).
+   committed — producer corpus partial — round 7
+   checked Crabby-written bake/sign updates against
+   poppler, Ghostscript and LibreOffice, fixing the bake
+   `/Info`/`/ID` drop, missing annotation `/AP` streams
+   and the malformed signature `/M` date, with committed
+   Crabby-baked/Crabby-signed and LibreOffice encrypted-R3
+   fixtures, and PR #41 pinned a qpdf 12.4 producer corpus
+   (pikepdf rewrites of the LibreOffice fixture: linearized,
+   AES-256 R6 user/owner, object-stream, linearized+R6)
+   that opens/decrypts/validates clean — but an
+   Acrobat-produced corpus and a true hybrid /XRefStm
+   producer file are still owed).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
@@ -943,18 +1480,27 @@ nothing here claims real-Windows/Mac proof.
    sampler and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers
-   unit-tested with synthetic buffers), and a macOS I/O
-   counter source (still honestly unsupported).
-6. Screenshot coverage: Notes 36 (incl. issue #11 display-
-   scale set: 100%/125%/150% x Light/Dark/Glass via
-   tools/render-scale-screenshots.sh, visually inspected;
-   fixed Notes markdown spacing/card/button clipping at
-   scale), Clock 27, Clipboard 24, Terminal 27, Task
-   Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
-   counts verified against disk, all PNGs referenced in
-   the index; sha256 audit finds only the round-5
-   media-aac-huffman trio byte-identical to media-aac-synth.
+   unit-tested with synthetic buffers), and real-Mac proof
+   of the macOS I/O counter source (NET_RT_IFLIST2 network
+   + IOKit IOBlockStorageDriver disk statistics landed on
+   agent/macos-io-counters, compile-checked apple-darwin,
+   parsers unit-tested with synthetic buffers, never run
+   on a Mac; macOS libproc process sampler landed round 9,
+   compile-checked for apple targets and parser-unit-tested,
+   never run on a Mac, so real-Mac proof is still owed).
+6. Screenshot coverage: gallery 1324 PNGs after chief
+   integration round 10 + worker PR #63 (2026-12-17),
+   index counts recounted against disk, all 1324 PNGs
+   referenced in
+   screenshots/README.md (refs == disk, 0 missing/stale/
+   duplicate). Per-app counts: Notes 57, Clock 48,
+   Clipboard 45, Terminal 51, Task Manager 42, Paint 42,
+   Text Editor 46, Calculator 18, Image Viewer 27,
+   Store 24, Browser 80, Calendar 51, Archive 40,
+   Backup 33, Office 51, Media 40. New Light/Dark/Glass
+   trios this round: Explorer archive-password/
+   archive-password-error, Terminal find-no-matches/
+   shell-exited/truecolor.
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.

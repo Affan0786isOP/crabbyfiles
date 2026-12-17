@@ -263,6 +263,75 @@ wired into the surfaces instead of sitting beside them:
   text) but no caret/selection interface, an open inspector
   panel is not focus-trapped, and no real screen reader has
   verified any of it.
+- **Crabby Archive** (agent/archive-a11y, 2026-12-17, issue
+  #9): adopted `SuiteA11y` over a semantic hit registry
+  rebuilt each frame in Tab order — command bar (Extract
+  All/Selected, Test, Inspect, Format, Level, Create, Clear
+  Queue, Theme), create-queue remove controls, filter entry,
+  Sort/Preview/overwrite, visible entry rows as a roving
+  list (name/size/method/protection, selected state), and
+  the status bar, with honest disabled states (Create with
+  an empty queue, Extract Selected/Preview with no
+  selection). Tab/Shift+Tab traverse with a visible ring,
+  arrows/Home/End/PageUp/PageDown move within groups with
+  selection following focus in the entry list (paging and
+  edge arrows scroll so every entry is reachable),
+  Alt+E/T/I/P/F mnemonics focus, Enter/Space and AT
+  Action/EditableText/Selection commands activate through
+  the same `activate` path as pointer clicks, and the tree
+  is published to the AT-SPI bridge on Unix. Inspect,
+  preview and password dialogs are modal in the registry
+  (only their own controls reachable, focus lands inside on
+  open and returns on close; inspect/preview gained visible
+  Close buttons). The password field's accessible name
+  carries only a character count — the password never
+  reaches the tree, a status string, or a log, and AT
+  SetText lands in the masked prompt buffer only. Honest
+  limits: only visible entry/queue rows are in the tree,
+  the filter/password fields expose no caret/selection
+  interface, multi-select is pointer-only (Ctrl+click), and
+  no real screen reader has verified any of it.
+
+- **Crabby Task Manager** (agent/taskmgr-a11y, issue #9):
+  adopted `SuiteA11y` over a semantic hit registry rebuilt
+  each frame — theme radios, Refresh, tab strip, summary
+  cards, search field, sort headers, visible process rows
+  (name/pid/state/CPU/memory in the accessible name), and
+  Suspend/Priority/End/Force actions with armed and disabled
+  states. Tab/Shift+Tab traverse with a visible ring, arrows
+  move within roving groups (selection follows focus in the
+  process list), Alt+R/Alt+S mnemonics, Enter/Space and AT
+  Action/EditableText/Selection commands activate through the
+  same path as pointer clicks, typing searches only while
+  search is focused, and the tree is published to the AT-SPI
+  bridge on Unix. Honest limits: only visible rows are in
+  the tree, graphs/cards expose summary names not data
+  series, and no real screen reader has verified any of it.
+
+- **Crabby Backup** (agent/backup-a11y, following the
+  Clock/Notes pattern): adopted `SuiteA11y` over a semantic
+  hit registry rebuilt each frame in Tab order — theme radios,
+  header Back up / Run demo backup, visible job rows (name,
+  status, schedule, last run, snapshot, files, size) as a
+  roving list, Previous/Next paging with honest disabled
+  states, selected-job detail label, Back up/Verify/Restore/
+  Health, and the status bar. Tab/Shift+Tab traverse with a
+  visible ring, arrows move within theme/job/policy groups
+  (selection follows focus; job arrows step past the visible
+  rows and focus follows), Alt+B/V/R/H/P/N mnemonics,
+  Enter/Space and AT Action/Focus/Selection commands activate
+  through the same `activate` path as pointer clicks, and
+  the tree is published to the AT-SPI bridge on Unix.
+  Restore-plan and Health dialogs are modal in the registry
+  (background controls unregistered), focus lands inside on
+  open and returns on close. Palette resolves through the
+  accessibility settings (high contrast / reduced
+  transparency). Honest limits: only visible job rows are in
+  the tree, detail/history/health text is exposed as summary
+  labels (no caret/selection interface; Backup has no text
+  fields, so EditableText is unhandled), and no real screen
+  reader has verified any of it. Screenshots:
+  `screenshots/apps/backup/backup-a11y-focus-{light,dark,glass}.png`.
 
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
@@ -534,3 +603,251 @@ likewise unverified, Clock's bridge is AT-SPI-only (no UIA/
 NSAccessibility wiring in suite apps yet), and the remaining
 suite apps still need per-app `push_semantic` + key-routing
 adoption.
+
+## Update 2026-12-17 (Text Editor adoption, issue #9)
+
+- **Crabby Text Editor** adopts `SuiteA11y`: tabs (page-tab
+  role, selected, unsaved state in the name), close-tab,
+  toolbar (roving group, Outline toggle checked state),
+  find/replace fields and buttons (match-case/whole-word
+  toggles), path/go-to fields (modal: only the field
+  registers while the card is open), outline symbols
+  (list items, current selected), minimap and status bar
+  all register name/role/state via `push_semantic`.
+- **F6 chrome-focus mode**: plain Tab still indents and
+  expands snippets in the document; F6 moves keyboard
+  focus to the chrome, where Tab/Shift+Tab and arrows
+  traverse with a visible ring, arrowing onto a tab or
+  outline symbol selects/jumps, Alt+letter access keys
+  reach New/Open/Save/Find, Enter/Space activates through
+  the same path as pointer/AT, and Esc/F6 returns to the
+  editor. Typing is suppressed while traversing (except
+  into a focused text field).
+- **AT-SPI bridge**: audited tree published per redraw,
+  Unix server spawned (`CRABBY_A11Y_DISABLE=1` opts out);
+  Action, Focus, EditableText set-text (find/replace/
+  path/go-to) and Selection select-child (Editor tabs,
+  Toolbar, Find and replace, Outline symbols) route
+  through activation. Range/caret/multi-selection
+  commands are honestly unhandled.
+- **Evidence**: unit tests cover F6 traversal with redraws,
+  tab/outline focus-follow, activation parity, Alt access
+  key, published-tree AT-SPI role names with a clean audit
+  and unique ids, AT command routing, and modal
+  containment. Screenshots:
+  `screenshots/apps/text-editor/editor-a11y-focus-{light,dark,glass}.png`
+  (focus ring on Save).
+- **Honest limits**: no real Orca/AT-SPI desktop
+  verification on this VM; Narrator/VoiceOver unverified;
+  AT-SPI only. The document text/caret/selection are not
+  yet exposed as a screen-reader text object — the editor
+  surface is named with file and caret position only.
+
+## Update 2026-12-17 (Paint adoption, issue #9)
+
+- **Crabby Paint** adopted `SuiteA11y` following the
+  Clock/Notes pattern: all controls register via
+  `push_semantic` (toolbar, 15 tools as a radio group,
+  brush-size/palette radio groups, harmony/recent colours,
+  layer list items with visibility toggles, mask/adjustment
+  buttons with disabled states, text/font controls, dynamics
+  presets and sliders named with their values, zoom, and the
+  canvas as a named image with size/tool/layer). Tab/Shift+Tab
+  traverse with a visible ring, arrows rove within groups
+  (selection follows focus), Alt+letter access keys and
+  Enter/Space activate through the same path as pointer
+  clicks, arrows move a canvas cursor (Shift = 1 px) and
+  Enter applies the current tool there, and Left/Right adjust
+  a focused slider. The font picker is modal for keyboard/AT
+  (only dialog controls are registered while it is open, via
+  the new `Hits::retain_id_prefix`). The audited tree is
+  published to the Unix AT-SPI bridge (`CRABBY_A11Y_DISABLE`
+  opts out); Action/Focus/EditableText (path, hex, font
+  search)/Selection (tools, palette, layers)/Value (sliders)
+  commands route through the same activation paths.
+  Range/caret/multi-selection commands are honestly
+  unhandled. Evidence: Paint tests cover traversal with
+  redraws, roving tool selection, canvas-cursor drawing,
+  AT-SPI role names + clean audit + unique named controls,
+  AT command routing, and font-picker modal containment;
+  screenshots `screenshots/apps/paint/
+  paint-a11y-focus-{light,dark,glass}.png` show the focus ring
+  on the Brush tool.
+
+Honest limits: **no real Orca/Accerciser or AT-SPI desktop
+session has verified Paint** (nor Narrator/VoiceOver); the
+bridge is AT-SPI-only. Canvas pixels, layer contents and
+text-object contents are not exposed beyond the named canvas
+and control names — there is no rich image/text object model
+for the artwork yet. Remaining suite apps still need per-app
+adoption.
+
+## Update 2026-12-17 (Terminal adoption, issue #9)
+
+- **Crabby Terminal** adopts `SuiteA11y` following the
+  Clock/Notes pattern: tabs (Tab role, selected state, roving
+  group), tab-close, new-tab, split toggles (ToggleButton,
+  checked state), profile launchers (not-installed named),
+  panes (Group, selected/focused in the name), pane-close,
+  find field (TextField) with prev/next/close, and the status
+  bar (StatusBar) all register via `push_semantic`; a test
+  fails on any unnamed/plain-push or duplicate-id control and
+  audits the published tree. Terminal output text itself is
+  not in the tree (pane names carry profile + title only).
+- **Keyboard**: plain Tab still reaches the shell. F6 enters
+  chrome-focus mode (status bar explains it): Tab/Shift+Tab
+  and arrows/Home/End/PageUp/PageDown traverse with a visible
+  ring, arrowing onto a tab selects it, Alt+letter mnemonics
+  work in chrome mode, Enter/Space activates through the same
+  `activate` path as pointer/AT, activating a tab/pane/
+  profile returns typing focus to the terminal, and Esc/F6
+  exits. Find-field Enter still steps matches.
+- **AT-SPI bridge in Terminal**: audited tree published per
+  redraw, Unix server spawned (`CRABBY_A11Y_DISABLE=1` opts
+  out). Action, Focus, EditableText set-text (find query) and
+  Selection select-child (Terminal tabs) route through the
+  same activation paths. Range/caret/multi-selection are
+  honestly unhandled — Terminal chrome has no such controls.
+- **Evidence**: unit tests cover named/unique/audited
+  controls, F6 traversal + split activation parity, and AT
+  command routing. Screenshots:
+  `screenshots/apps/terminal/terminal-a11y-focus-{light,dark,
+  glass}.png` (ring on Split right after F6 + Tab).
+
+Honest limits unchanged: **no real Orca/AT-SPI desktop
+verification** (no Orca/Accerciser/bus proof on this VM),
+Narrator/VoiceOver unverified, bridge AT-SPI-only, and the
+terminal grid's text/cursor are not yet exposed as a text
+object for screen readers — chrome only in this slice.
+
+## Update 2026-12-17 (Clipboard adoption, issue #9)
+
+- **Crabby Clipboard** adopts `SuiteA11y` end to end on the
+  Clock/Notes pattern: every control registers a
+  name/role/state via `push_semantic` (a test fails if any
+  control is left as a plain unnamed push or reuses an id) —
+  theme radios, Capture now, the Watch toggle (checked
+  state), the filter list and entry list (list items,
+  selected state, roving groups), pin toggles and copy
+  buttons per row, the search and manual-add text fields,
+  detail Copy/Pin/Reveal/Delete (Reveal a toggle, disabled
+  for non-sensitive entries), the transform prev/next/apply
+  row (Apply disabled for sensitive entries), Clear
+  sensitive/unpinned, and the Insights overlay (toggle,
+  close, most-copied list, prune). Sensitive entries are
+  named by their masked preview only; the secret text never
+  reaches the semantics tree (asserted in tests).
+- **Keyboard**: Tab/Shift+Tab traverse with a visible ring,
+  arrows/Home/End/PageUp/PageDown move within the roving
+  groups with selection following focus, Alt+C/W/F/I
+  mnemonics jump to Capture/Watch/Search/Insights, and
+  Enter/Space activates the focused control. Legacy
+  shortcuts are preserved: Ctrl+F search, Ctrl+T/U transform
+  cycle/apply, Ctrl+P pin, Up/Down selection in search or
+  with nothing focused, Enter copies, Delete removes.
+  Disabled controls are announced but skipped by traversal
+  and ignore pointer clicks.
+- **AT-SPI bridge in Clipboard**: the audited tree is
+  published per redraw and the Unix AT-SPI server is spawned
+  (`CRABBY_A11Y_DISABLE=1` opts out). Action, Focus,
+  EditableText set-text (search, manual add) and Selection
+  select-child (Theme, Filter, Entries groups) commands
+  route through the same activation paths as keyboard
+  input. Range/caret/multi-selection commands are honestly
+  unhandled — Clipboard has no such controls; the insights
+  overlay is not focus-trapped.
+- **Evidence**: unit tests cover Tab traversal with redraws
+  between keys, activation and mnemonic parity, roving-arrow
+  selection, AT-SPI role names for the published tree, a
+  clean semantics audit with and without the insights
+  overlay, AT command routing, and the no-secret-leak name
+  check. Screenshots: `screenshots/apps/clipboard/
+  clipboard-a11y-focus-{light,dark,glass}.png` (focus ring
+  on Capture now after Tab traversal, visually inspected).
+
+Honest limits, unchanged at the top: **no real Orca or
+AT-SPI desktop session has verified any of this**, and
+Narrator/VoiceOver remain unverified (Clipboard's bridge is
+AT-SPI-only, no UIA/NSAccessibility wiring in suite apps
+yet). The remaining suite apps still need per-app
+`push_semantic` + key-routing adoption.
+
+## Update 2026-12-17 (Calendar adoption, issue #9)
+
+Calendar adopts `SuiteA11y` on the Clock/Notes pattern. It
+previously had no hit registry at all — manual click
+geometry per view/dialog — so this slice builds the
+semantic registry and routes pointer, keyboard and AT
+through one `activate(id)` path:
+
+- **Registry in Tab order**, rebuilt each draw: theme
+  radios, search entry, Today/previous/next, view radios,
+  New event, mini-calendar days, calendar visibility
+  checkboxes (checked state, event counts), upcoming
+  reminders (named, disabled), CalDAV sync card and
+  week-start toggle, recurrence/status labels, then the
+  visible view — month day cells and event chips, week/day
+  day headers, all-day/timed blocks and schedule rows,
+  agenda day headings and rows — plus search results and
+  the reminder banner when shown. Day/event names carry
+  full dates, today/selected state, event counts, times,
+  calendar, location and recurrence. Multi-day occurrences
+  get per-visible-day ids so chips never collide.
+- **Keyboard**: Tab/Shift+Tab traverse with a visible ring;
+  arrows move within roving groups (selection follows
+  focus for theme/view/day grids — day grids are spatial,
+  Left/Right a day and Up/Down a week — while calendar
+  checkboxes, event/search lists and dialog fields only
+  move focus, so arrowing never toggles or opens anything);
+  Home/End within groups; Enter/Space activates;
+  Alt+S/T/M/W/D/A/N jump to search/today/views/New event.
+  Legacy behaviour is preserved outside groups: plain
+  arrows move the selected day, PageUp/PageDown change
+  period, Home is today, type-to-search works before any
+  Tab and whenever search is focused, Down from search
+  enters its results, Ctrl+N opens New event, and dialog
+  text fields keep Enter-to-save. Typing only lands in
+  the focused text field once traversal has moved focus
+  onto a non-field.
+- **Dialogs are modal in the registry**: while the event
+  form, event detail or CalDAV dialog is open, background
+  controls are painted but not registered, so Tab/AT
+  cannot reach them. The event form exposes each row plus
+  its steppers/unit cyclers as separate named controls;
+  detail exposes a summary label and its actions; CalDAV
+  exposes server/username/password entries (the password
+  name carries only its character count — never the value),
+  local-calendar cycler, conflict-resolution buttons and
+  save/sync. Opening a dialog focuses its first field/
+  action; closing returns focus to the invoking control
+  or selected day. While a CalDAV sync runs, every control
+  except the theme switcher is disabled, matching the
+  previous click guard.
+- **AT-SPI**: audited tree published per redraw, Unix
+  server spawned (`CRABBY_A11Y_DISABLE=1` opts out);
+  Action/Focus/EditableText set-text (search, event-form
+  text rows, CalDAV fields)/Selection select-child
+  (Theme, View, day grids, Calendars, Events, Search
+  results, dialog field/action groups) route through
+  activation. Palette/theme resolve through accessibility
+  settings (high contrast, reduced transparency).
+- **Evidence**: unit tests cover Tab traversal with
+  redraws, modal containment and return focus, roving
+  arrows (views/days select, calendars do not toggle),
+  Alt mnemonics, search-results keyboard path, AT-SPI
+  role names/states, clean audit + unique named controls
+  across all four views, search/reminder overlays and all
+  three dialogs, password non-leak, and AT command
+  routing. Screenshots:
+  `screenshots/apps/calendar/calendar-a11y-focus-{light,dark,glass}.png`
+  (focus ring on New event after Tab traversal).
+
+Honest limits: **no real Orca/AT-SPI desktop verification**
+— roles/actions are unit-tested against the mapping,
+published tree, audit and command queue only, so issue #9
+stays open. Narrator/VoiceOver unverified; bridge is
+AT-SPI-only. Only visible days/events are in the tree
+(hidden calendars' events and off-screen agenda rows are
+absent, as painted); text fields expose names/values but
+no caret/selection interface; remaining suite apps still
+need per-app adoption.

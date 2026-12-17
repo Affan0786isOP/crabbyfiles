@@ -1420,6 +1420,11 @@ impl App {
     }
 
     fn paste_text(&mut self, text: &str) {
+        // A pasted password goes into the masked prompt buffer,
+        // never into a file-copy operation under the modal.
+        if self.archive_prompt_text(text) {
+            return;
+        }
         if self.network_paste(text) {
             return;
         }
@@ -3173,6 +3178,12 @@ impl App {
     ) {
         let (x, y) = (x as f32, y as f32);
         let p = Point::new(x, y);
+        // The archive password prompt is modal for every
+        // button: right/middle clicks must not open menus or
+        // paste under it (left clicks route via overlay_click).
+        if self.archive.prompt.is_some() && button != MouseButton::Left {
+            return;
+        }
         if button == MouseButton::Middle {
             // X11/Wayland convention: middle-click pastes the primary
             // selection.
@@ -4712,7 +4723,9 @@ fn main() {
                     dirty = true;
                 }
                 Some(Event::DropFiles { paths, x, y }) => {
-                    if app.shelf_open
+                    if app.archive.prompt.is_some() {
+                        // Modal password prompt: drops are ignored.
+                    } else if app.shelf_open
                         && app
                             .shelf_rect(width as f32, height as f32)
                             .contains(Point::new(x as f32, y as f32))

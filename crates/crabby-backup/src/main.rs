@@ -13,12 +13,25 @@
 //!   crabby-backup [--theme light|dark|glass]
 //!   crabby-backup --render out.png   (headless screenshot;
 //!     CRABBY_BACKUP_RENDER_JOB=<index> selects that job first,
-//!     for paging screenshot QA)
+//!     for paging screenshot QA;
+//!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+//!     restore-empty|verified picks the rendered state,
+//!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
 //! The job list shows three jobs at a time and pages/scrolls past
 //! them: Previous/Next buttons, mouse wheel over the list,
 //! Up/Down, PageUp/PageDown and Home/End.
+//!
+//! Keyboard / assistive tech (issue #9): every control registers
+//! a name/role/state via `push_semantic`, so one registry serves
+//! pointer, keyboard and AT. Tab/Shift+Tab traverse with a
+//! visible focus ring, arrows move within the theme / job-list /
+//! conflict-policy roving groups (selection follows focus),
+//! Alt+B/V/R/H/P/N are mnemonics, Enter/Space activates, and
+//! the audited tree is published to the AT-SPI bridge on Unix.
+//! Restore/Health dialogs are modal in the registry. Not yet
+//! verified with a real screen reader.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,9 +40,10 @@ use std::time::Duration;
 
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -138,9 +152,14 @@ struct Palette {
     chip: Color,
     dialog: Color,
 }
+#[cfg(test)]
 fn palette(kind: ThemeKind) -> Palette {
-    // Suite design-system tokens (harbor navy / crab / warm paper).
-    let pal = suite::palette(kind);
+    palette_from(suite::palette(kind), kind)
+}
+fn palette_from(pal: suite::Pal, kind: ThemeKind) -> Palette {
+    // Suite design-system tokens (harbor navy / crab / warm paper),
+    // resolved through SuiteA11y so high contrast / reduced
+    // transparency apply.
     Palette {
         kind,
         panel: if kind == ThemeKind::Glass {
@@ -168,6 +187,7 @@ struct JobView {
     last_run: String,
     last_snapshot: String,
     files: usize,
+    links: usize,
     size_bytes: u64,
     diff: Diff,
 }
@@ -181,6 +201,7 @@ fn demo_views() -> Vec<JobView> {
             last_run: d.last_run.to_string(),
             last_snapshot: d.last_snapshot.to_string(),
             files: d.files,
+            links: d.links,
             size_bytes: d.size_bytes,
             diff: d.diff,
         })
@@ -205,14 +226,18 @@ fn real_view(job: BackupJob) -> JobView {
         assess_job(&job, last_success, now_unix(), 3600).label()
     };
     let diff = match (snapshots.len(), last) {
-        (n, Some(snap)) if n >= 2 => diff_against_with_empty_dirs(
+        (n, Some(snap)) if n >= 2 => diff_against_full(
             Some(&snapshots[n - 2].manifest),
             &snap.manifest.files,
             &snap.manifest.empty_dirs,
+            &snap.manifest.symlinks,
         ),
-        (_, Some(snap)) => {
-            diff_against_with_empty_dirs(None, &snap.manifest.files, &snap.manifest.empty_dirs)
-        }
+        (_, Some(snap)) => diff_against_full(
+            None,
+            &snap.manifest.files,
+            &snap.manifest.empty_dirs,
+            &snap.manifest.symlinks,
+        ),
         _ => Diff::default(),
     };
     JobView {
@@ -223,6 +248,7 @@ fn real_view(job: BackupJob) -> JobView {
             .map(|snap| snap.id.clone())
             .unwrap_or_else(|| "none yet".into()),
         files: last.map(|snap| snap.manifest.files.len()).unwrap_or(0),
+        links: last.map(|snap| snap.manifest.symlinks.len()).unwrap_or(0),
         size_bytes: last.map(|snap| snap.manifest.total_bytes()).unwrap_or(0),
         job,
         status,
@@ -247,6 +273,13 @@ struct App {
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
     demo_summary: Option<String>,
+    /// Semantic hit registry rebuilt each frame (Tab order).
+    hits: suite::Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    /// Focus to apply after the next registry sync (dialog
+    /// open/close, paging past the visible job rows).
+    pending_focus: Option<String>,
 }
 
 impl App {
@@ -283,8 +316,9 @@ impl App {
                 }
             }
         }
+        let a11y = SuiteA11y::load();
         Self {
-            pal: palette(kind),
+            pal: palette_from(a11y.palette(kind), kind),
             jobs,
             real,
             jobs_path,
@@ -297,6 +331,10 @@ impl App {
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
+            hits: suite::Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            pending_focus: None,
         }
     }
 
@@ -412,6 +450,541 @@ impl App {
         }
     }
 
+    fn theme_name(kind: ThemeKind) -> &'static str {
+        match kind {
+            ThemeKind::Light => "light",
+            ThemeKind::Dark => "dark",
+            ThemeKind::Glass => "glass",
+        }
+    }
+
+    /// Register every control with name/role/state in Tab order.
+    /// Dialogs are modal: only their own controls register, over
+    /// a disabled Dialog node for the dialog surface itself.
+    fn register_hits(&mut self, w: f32, h: f32) {
+        self.hits.clear();
+        if self.health_dialog {
+            let d = health_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "health-dialog",
+                HitMeta::button("Backup health dialog")
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            let summary = self.health_lines().join("; ");
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 120.0).max(24.0),
+                ),
+                "health-summary",
+                HitMeta::button(format!("Backup health: {summary}"))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                health_close_rect(d),
+                "health-close",
+                HitMeta::button("Close health").shortcut("Esc"),
+            );
+            return;
+        }
+        if self.dialog {
+            let d = dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "restore-dialog",
+                HitMeta::button("Restore plan dialog")
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            for (i, policy) in POLICIES.iter().enumerate() {
+                self.hits.push_semantic(
+                    policy_rows(w, h)[i],
+                    format!("policy:{i}"),
+                    HitMeta::button(policy.label())
+                        .role(ui::Role::RadioButton)
+                        .group("Conflict policy")
+                        .selected(*policy == self.policy)
+                        .checked(*policy == self.policy),
+                );
+            }
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 292.0, d.width() - 48.0, 52.0),
+                "restore-summary",
+                HitMeta::button(format!("Restore plan: {}", self.restore_plan_summary()))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let (execute, close) = restore_dialog_buttons(w, h);
+            self.hits.push_semantic(
+                execute,
+                "restore-execute",
+                HitMeta::button(if self.real {
+                    "Restore to folder"
+                } else {
+                    "Restore to temp folder"
+                }),
+            );
+            self.hits.push_semantic(
+                close,
+                "restore-close",
+                HitMeta::button("Close restore plan").shortcut("Esc"),
+            );
+            return;
+        }
+        let l = layout(w, h, self.jobs.len(), self.job_scroll);
+        for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+            .iter()
+            .enumerate()
+        {
+            let label = match kind {
+                ThemeKind::Light => "Light theme",
+                ThemeKind::Dark => "Dark theme",
+                ThemeKind::Glass => "Glass theme",
+            };
+            self.hits.push_semantic(
+                l.theme_btns[i],
+                format!("theme:{}", Self::theme_name(*kind)),
+                HitMeta::button(label)
+                    .role(ui::Role::RadioButton)
+                    .group("Theme")
+                    .selected(self.pal.kind == *kind)
+                    .checked(self.pal.kind == *kind),
+            );
+        }
+        self.hits.push_semantic(
+            l.run_btn,
+            "run-backup",
+            HitMeta::button(if self.real {
+                "Back up now"
+            } else {
+                "Run demo backup"
+            })
+            .access_key('b'),
+        );
+        for (slot, row) in l.job_rows.iter().enumerate() {
+            let i = self.job_scroll + slot;
+            let view = &self.jobs[i];
+            self.hits.push_semantic(
+                *row,
+                format!("job:{i}"),
+                HitMeta::button(format!(
+                    "{} backup job, {}, {}, last run {}, snapshot {}, {} files, {}",
+                    view.job.name,
+                    view.status,
+                    view.job.schedule.label(),
+                    view.last_run,
+                    view.last_snapshot,
+                    view.files,
+                    human_bytes(view.size_bytes)
+                ))
+                .role(ui::Role::ListItem)
+                .group("Backup jobs")
+                .selected(i == self.selected),
+            );
+        }
+        self.hits.push_semantic(
+            l.prev_jobs_btn,
+            "jobs-prev",
+            HitMeta::button("Previous jobs page")
+                .access_key('p')
+                .disabled(self.job_scroll == 0),
+        );
+        self.hits.push_semantic(
+            l.next_jobs_btn,
+            "jobs-next",
+            HitMeta::button("Next jobs page")
+                .access_key('n')
+                .disabled(self.job_scroll >= self.max_job_scroll()),
+        );
+        if let Some(view) = self.jobs.get(self.selected) {
+            self.hits.push_semantic(
+                l.detail,
+                "job-detail",
+                HitMeta::button(format!(
+                    "Selected job {}: {}, sources {}, destination {}, schedule {}, retention {}, snapshot {}, {} files, {}",
+                    view.job.name,
+                    view.status,
+                    view.job
+                        .sources
+                        .iter()
+                        .map(|s| s.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    view.job.destination.display(),
+                    view.job.schedule.label(),
+                    view.job.retention.label(),
+                    view.last_snapshot,
+                    view.files,
+                    human_bytes(view.size_bytes)
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+        }
+        self.hits.push_semantic(
+            l.backup_btn,
+            "backup-now",
+            HitMeta::button(if self.real {
+                "Back up selected job now"
+            } else {
+                "Back up now (demo)"
+            }),
+        );
+        self.hits.push_semantic(
+            l.verify_btn,
+            "verify",
+            HitMeta::button("Verify snapshot").access_key('v'),
+        );
+        self.hits.push_semantic(
+            l.restore_btn,
+            "restore-open",
+            HitMeta::button("Restore plan").access_key('r'),
+        );
+        self.hits.push_semantic(
+            l.health_btn,
+            "health-open",
+            HitMeta::button("Health and compare")
+                .access_key('h')
+                .shortcut("H"),
+        );
+        self.hits.push_semantic(
+            Rect::new(24.0, h - 36.0, (w - 360.0).max(80.0), 28.0),
+            "status",
+            HitMeta::button(format!("Status: {}", self.status))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+
+    fn sync_a11y(&mut self, w: f32, h: f32) {
+        self.register_hits(w, h);
+        self.a11y.sync_hits(&self.hits);
+        if let Some(id) = self.pending_focus.take() {
+            self.a11y.focus(&id);
+        }
+    }
+
+    fn hit_disabled(&self, id: &str) -> bool {
+        self.hits
+            .entries()
+            .find(|(_, hit_id, _)| *hit_id == id)
+            .map(|(_, _, meta)| meta.disabled)
+            .unwrap_or(true)
+    }
+
+    /// Registered-and-disabled (unknown ids are not refused here:
+    /// a dialog opened since the last draw has no hits yet, and
+    /// Escape must still close it).
+    fn hit_registered_disabled(&self, id: &str) -> bool {
+        self.hits
+            .entries()
+            .any(|(_, hit_id, meta)| hit_id == id && meta.disabled)
+    }
+
+    /// Single activation path for pointer, keyboard and AT.
+    fn activate(&mut self, id: &str) {
+        if self.hit_registered_disabled(id) {
+            return;
+        }
+        match id {
+            "run-backup" | "backup-now" => self.run_backup_action(),
+            "verify" => self.verify_action(),
+            "restore-open" => {
+                self.dialog = true;
+                let i = POLICIES.iter().position(|p| *p == self.policy).unwrap_or(0);
+                self.pending_focus = Some(format!("policy:{i}"));
+            }
+            "health-open" => {
+                self.health_dialog = true;
+                self.status = "Health: chain, compare and retention plan. Esc closes.".into();
+                self.pending_focus = Some("health-close".into());
+            }
+            "jobs-prev" => self.page_selection(-1),
+            "jobs-next" => self.page_selection(1),
+            "restore-execute" => {
+                self.execute_restore_action();
+                if !self.dialog {
+                    self.pending_focus = Some("restore-open".into());
+                }
+            }
+            "restore-close" => {
+                self.dialog = false;
+                self.pending_focus = Some("restore-open".into());
+            }
+            "health-close" => {
+                self.health_dialog = false;
+                self.pending_focus = Some("health-open".into());
+            }
+            _ => {
+                if let Some(name) = id.strip_prefix("theme:") {
+                    let kind = match name {
+                        "dark" => ThemeKind::Dark,
+                        "glass" => ThemeKind::Glass,
+                        _ => ThemeKind::Light,
+                    };
+                    self.pal = palette_from(self.a11y.palette(kind), kind);
+                } else if let Some(n) = id.strip_prefix("job:") {
+                    if let Ok(i) = n.parse::<usize>() {
+                        self.select_job(i);
+                    }
+                } else if let Some(n) = id.strip_prefix("policy:") {
+                    if let Ok(i) = n.parse::<usize>() {
+                        if let Some(policy) = POLICIES.get(i) {
+                            self.policy = *policy;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Arrow/Home/End landing on a roving-group member selects it
+    /// (theme, job, conflict policy), matching platform patterns.
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            if id.starts_with("theme:") || id.starts_with("job:") || id.starts_with("policy:") {
+                self.activate(&id);
+            }
+        }
+    }
+
+    fn focused_job(&self) -> Option<usize> {
+        self.a11y
+            .focused_id()
+            .and_then(|id| id.strip_prefix("job:"))
+            .and_then(|n| n.parse().ok())
+    }
+
+    /// Keyboard routing. Returns true when consumed; Escape with
+    /// no dialog open returns false so the caller can quit.
+    fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        match key {
+            Key::Escape => {
+                if self.health_dialog {
+                    self.activate("health-close");
+                    true
+                } else if self.dialog {
+                    self.activate("restore-close");
+                    true
+                } else {
+                    false
+                }
+            }
+            Key::Tab => {
+                let _ = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                true
+            }
+            Key::Char(c) if modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                match self
+                    .a11y
+                    .handle_key(A11yKey::AccessKey(c.to_ascii_lowercase()))
+                {
+                    A11yKeyOutcome::Focused(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Key::Char(c)
+                if c.eq_ignore_ascii_case(&'h')
+                    && !modifiers.ctrl
+                    && !modifiers.meta
+                    && !self.dialog =>
+            {
+                if self.health_dialog {
+                    self.activate("health-close");
+                } else {
+                    self.activate("health-open");
+                }
+                true
+            }
+            Key::Down | Key::Up if !self.dialog && !self.health_dialog => {
+                let delta: isize = if key == Key::Down { 1 } else { -1 };
+                match self.focused_job() {
+                    Some(i) => {
+                        let target = i as isize + delta;
+                        let visible_last = (self.job_scroll + JOBS_PER_PAGE).min(self.jobs.len());
+                        let at_edge = (delta > 0 && i + 1 >= visible_last)
+                            || (delta < 0 && i <= self.job_scroll);
+                        if at_edge && target >= 0 && (target as usize) < self.jobs.len() {
+                            // Step past the visible rows: scroll the
+                            // selection along and follow with focus.
+                            self.select_job(target as usize);
+                            self.pending_focus = Some(format!("job:{}", self.selected));
+                        } else {
+                            let outcome = self.a11y.handle_key(if delta > 0 {
+                                A11yKey::Down
+                            } else {
+                                A11yKey::Up
+                            });
+                            self.after_focus_move(outcome);
+                        }
+                        true
+                    }
+                    None if self.a11y.focused_id().is_none() => {
+                        self.move_selection(delta);
+                        true
+                    }
+                    None => {
+                        let outcome = self.a11y.handle_key(if delta > 0 {
+                            A11yKey::Down
+                        } else {
+                            A11yKey::Up
+                        });
+                        self.after_focus_move(outcome);
+                        true
+                    }
+                }
+            }
+            Key::Down | Key::Up => {
+                // Modal dialogs: arrows move within policy group.
+                let outcome = self.a11y.handle_key(if key == Key::Down {
+                    A11yKey::Down
+                } else {
+                    A11yKey::Up
+                });
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Left | Key::Right => {
+                let outcome = self.a11y.handle_key(if key == Key::Left {
+                    A11yKey::Left
+                } else {
+                    A11yKey::Right
+                });
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Home | Key::End if !self.dialog && !self.health_dialog => {
+                if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
+                    self.select_job(if key == Key::Home {
+                        0
+                    } else {
+                        self.jobs.len().saturating_sub(1)
+                    });
+                    if self.focused_job().is_some() {
+                        self.pending_focus = Some(format!("job:{}", self.selected));
+                    }
+                } else {
+                    let outcome = self.a11y.handle_key(if key == Key::Home {
+                        A11yKey::Home
+                    } else {
+                        A11yKey::End
+                    });
+                    self.after_focus_move(outcome);
+                }
+                true
+            }
+            Key::PageDown | Key::PageUp if !self.dialog && !self.health_dialog => {
+                if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
+                    self.page_selection(if key == Key::PageDown { 1 } else { -1 });
+                    if self.focused_job().is_some() {
+                        self.pending_focus = Some(format!("job:{}", self.selected));
+                    }
+                } else {
+                    let outcome = self.a11y.handle_key(if key == Key::PageDown {
+                        A11yKey::PageDown
+                    } else {
+                        A11yKey::PageUp
+                    });
+                    self.after_focus_move(outcome);
+                }
+                true
+            }
+            Key::Home | Key::End | Key::PageDown | Key::PageUp => {
+                let nav = match key {
+                    Key::Home => A11yKey::Home,
+                    Key::End => A11yKey::End,
+                    Key::PageDown => A11yKey::PageDown,
+                    _ => A11yKey::PageUp,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Enter | Key::Space => match self.a11y.handle_key(if key == Key::Enter {
+                A11yKey::Enter
+            } else {
+                A11yKey::Space
+            }) {
+                A11yKeyOutcome::Activate(id) => {
+                    self.activate(&id);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Drain AT commands (AT-SPI Action/Focus/Selection) through
+    /// the same activation path as keyboard/pointer. Backup has
+    /// no text fields or range values, so EditableText/Value/
+    /// caret/multi-selection commands are honestly unhandled.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    if !self.hit_disabled(&action_id) {
+                        self.a11y.pointer_focus(&action_id);
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id)
+                        && (action_id.starts_with("theme:")
+                            || action_id.starts_with("job:")
+                            || action_id.starts_with("policy:"))
+                    {
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Backup", Rect::new(0.0, 0.0, 1180.0, 760.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        if !self.hit_disabled(&id) {
+                            self.a11y.pointer_focus(&id);
+                            self.activate(&id);
+                        }
+                    }
+                }
+                ui::A11yCommand::SetText { .. }
+                | ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
+    }
+
     fn run_backup_action(&mut self) {
         if !self.real {
             self.run_demo_backup();
@@ -421,12 +994,13 @@ impl App {
         match run_backup(&job, now_unix()) {
             Ok(report) => {
                 self.status = format!(
-                    "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs ({})",
+                    "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
                     report.snapshot_id,
                     job.name,
                     report.copied_files,
                     report.fully_deduped_files,
                     report.empty_dirs,
+                    report.symlinks,
                     report.diff.summary()
                 );
                 self.refresh_real();
@@ -454,6 +1028,18 @@ impl App {
             // A nested empty directory, so the demo backup records
             // and restores empty-dir structure for real.
             std::fs::create_dir_all(src.join("empty/nested"))?;
+            // A relative symlink, so the demo backup preserves
+            // and restores a link for real. Best-effort: Windows
+            // without symlink privilege simply demos without it
+            // and the status line reports the honest count.
+            let link = src.join("latest-notes");
+            if std::fs::symlink_metadata(&link).is_err() {
+                let _ = crabby_backup::create_symlink(
+                    "notes.txt",
+                    crabby_backup::LinkTargetKind::File,
+                    &link,
+                );
+            }
             if !src.join("notes.txt").exists() {
                 std::fs::write(src.join("notes.txt"), "Crabby Backup demo notes\n")?;
                 std::fs::write(src.join("reports/q1.txt"), "quarter one\n")?;
@@ -473,11 +1059,12 @@ impl App {
         match run_backup(&job, now) {
             Ok(report) => {
                 self.status = format!(
-                    "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs ({})",
+                    "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
                     report.snapshot_id,
                     report.copied_files,
                     report.fully_deduped_files,
                     report.empty_dirs,
+                    report.symlinks,
                     report.diff.summary()
                 );
                 self.demo_summary = Some(format!(
@@ -648,13 +1235,15 @@ impl App {
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = format!(
-                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} empty dirs created",
+                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created, {} symlinks created",
                     target.display(),
                     r.copied,
                     r.overwritten,
                     r.renamed,
                     r.skipped,
-                    r.empty_dirs_created
+                    r.metadata_updated,
+                    r.empty_dirs_created,
+                    r.links_created + r.links_replaced + r.links_renamed
                 );
                 self.dialog = false;
             }
@@ -712,6 +1301,28 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
 fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new((w - 580.0) / 2.0, (h - 400.0) / 2.0, 580.0, 400.0)
 }
+const POLICIES: [ConflictPolicy; 4] = [
+    ConflictPolicy::KeepBoth,
+    ConflictPolicy::Overwrite,
+    ConflictPolicy::SkipExisting,
+    ConflictPolicy::FailOnConflict,
+];
+fn restore_dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
+    let d = dialog_rect(w, h);
+    (
+        Rect::new(d.right() - 336.0, d.bottom() - 56.0, 190.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
+}
+fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let lines = app.health_lines();
+    let dw = (w - 160.0).min(680.0);
+    let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn health_close_rect(d: Rect) -> Rect {
+    Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
+}
 fn policy_rows(w: f32, h: f32) -> [Rect; 4] {
     let d = dialog_rect(w, h);
     [0, 1, 2, 3].map(|i| {
@@ -743,7 +1354,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect) {
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary: bool) {
     let hovered = r.contains(app.hover);
-    let pal = suite::palette(app.pal.kind);
+    let pal = app.a11y.palette(app.pal.kind);
     let style = if primary {
         suite::Btn::Accent
     } else {
@@ -803,13 +1414,13 @@ fn pill(
     w
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let pal = &app.pal;
     let l = layout(w, h, app.jobs.len(), app.job_scroll);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    suite::draw_background(&mut p, w, h, pal.kind, &suite::palette(pal.kind));
+    suite::draw_background(&mut p, w, h, pal.kind, &app.a11y.palette(pal.kind));
 
     // Navy OS header band (shared suite chrome); click rects unchanged.
     let sub = "Local snapshots - incremental, verified, restorable, encrypted exports";
@@ -819,7 +1430,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         "Crabby Backup",
         sub,
         pal.kind,
-        &suite::palette(pal.kind),
+        &app.a11y.palette(pal.kind),
         l.theme_btns,
         l.theme_btns[0].x(),
         Some((
@@ -898,6 +1509,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.health_dialog {
         draw_health_dialog(app, text, &mut p, w, h);
     }
+    // One registry for pointer/keyboard/AT: sync, ring, publish.
+    app.sync_a11y(w, h);
+    let suite_pal = app.a11y.palette(app.pal.kind);
+    app.a11y.draw_focus_ring(&mut p, &suite_pal);
+    if let (Some(node), _issues) = app.a11y.publish("Crabby Backup", Rect::new(0.0, 0.0, w, h)) {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -928,7 +1546,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         suite::list_row(
             p,
             r,
-            &suite::palette(pal.kind),
+            &app.a11y.palette(pal.kind),
             r.contains(app.hover),
             i == app.selected,
         );
@@ -1101,15 +1719,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         (
             "Integrity",
-            "SHA-256 manifest - verify re-hashes every file".to_string(),
+            format!(
+                "SHA-256 manifest - verify re-hashes files, {} symlink(s) preserved as links",
+                demo.links
+            ),
         ),
         (
             "Compare",
             format!(
-                "vs previous snapshot: +{} added, ~{} changed, -{} deleted · selective restore estimates first",
+                "vs previous snapshot: +{} added, ~{} changed, -{} deleted, links +{} ~{} -{} · selective restore estimates first",
                 demo.diff.added.len(),
                 demo.diff.changed.len(),
-                demo.diff.deleted.len()
+                demo.diff.deleted.len(),
+                demo.diff.added_links.len(),
+                demo.diff.changed_links.len(),
+                demo.diff.deleted_links.len()
             ),
         ),
         (
@@ -1284,18 +1908,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         11.5,
         pal.faint,
     );
-    let policies = [
-        ConflictPolicy::KeepBoth,
-        ConflictPolicy::Overwrite,
-        ConflictPolicy::SkipExisting,
-        ConflictPolicy::FailOnConflict,
-    ];
-    for (i, policy) in policies.iter().enumerate() {
+    for (i, policy) in POLICIES.iter().enumerate() {
         let r = policy_rows(w, h)[i];
         suite::list_row(
             p,
             r,
-            &suite::palette(pal.kind),
+            &app.a11y.palette(pal.kind),
             r.contains(app.hover),
             *policy == app.policy,
         );
@@ -1328,34 +1946,28 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     if !cur.is_empty() {
         lines.push(cur);
     }
+    // Summary sits between the last policy row (~d.y+280) and
+    // the buttons (top at d.y+344): three 19px lines from
+    // d.y+290 end clear of both. (At d.y+308 the third line
+    // ran under the buttons - caught by the restore-plan
+    // screenshot state, issue #11.)
     for (i, line) in lines.iter().take(3).enumerate() {
         text.draw(
             p,
             line,
             d.x() + 24.0,
-            d.y() + 308.0 + i as f32 * 19.0,
+            d.y() + 290.0 + i as f32 * 19.0,
             12.5,
             pal.muted,
         );
     }
+    let (execute_btn, close_btn) = restore_dialog_buttons(w, h);
+    button(app, text, p, close_btn, "Close", false);
     button(
         app,
         text,
         p,
-        Rect::new(d.right() - 24.0 - 110.0, d.bottom() - 56.0, 110.0, 36.0),
-        "Close",
-        false,
-    );
-    button(
-        app,
-        text,
-        p,
-        Rect::new(
-            d.right() - 24.0 - 110.0 - 12.0 - 190.0,
-            d.bottom() - 56.0,
-            190.0,
-            36.0,
-        ),
+        execute_btn,
         if app.real {
             "Restore to folder"
         } else {
@@ -1369,9 +1981,8 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let lines = app.health_lines();
-    let dw = (w - 160.0).min(680.0);
-    let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
-    let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    let d = health_dialog_rect(app, w, h);
+    let dw = d.width();
     p.shadow(
         d,
         16.0,
@@ -1412,97 +2023,30 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         ly += 25.0;
     }
-    button(
-        app,
-        text,
-        p,
-        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
-        "Close",
-        false,
-    );
+    button(app, text, p, health_close_rect(d), "Close", false);
 }
 
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    // Registry is rebuilt so clicks work even before first draw
+    // (tests) and always match what is painted.
+    app.sync_a11y(w, h);
     let pt = Point::new(x, y);
-    if app.health_dialog {
-        let lines = app.health_lines();
-        let dw = (w - 160.0).min(680.0);
-        let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
-        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
-        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
-            || !d.contains(pt)
-        {
-            app.health_dialog = false;
-        }
-        return;
-    }
-    if app.dialog {
-        let d = dialog_rect(w, h);
-        let policies = [
-            ConflictPolicy::KeepBoth,
-            ConflictPolicy::Overwrite,
-            ConflictPolicy::SkipExisting,
-            ConflictPolicy::FailOnConflict,
-        ];
-        for (i, policy) in policies.iter().enumerate() {
-            if policy_rows(w, h)[i].contains(pt) {
-                app.policy = *policy;
+    match app.hits.hit(pt).map(str::to_string) {
+        Some(id) => {
+            if app.hit_disabled(&id) {
                 return;
             }
+            app.a11y.pointer_focus(&id);
+            app.activate(&id);
         }
-        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt) {
-            app.dialog = false;
-            return;
-        }
-        if Rect::new(d.right() - 336.0, d.bottom() - 56.0, 190.0, 36.0).contains(pt) {
-            app.execute_restore_action();
-            return;
-        }
-        if !d.contains(pt) {
-            app.dialog = false;
-        }
-        return;
-    }
-    let l = layout(w, h, app.jobs.len(), app.job_scroll);
-    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
-        .iter()
-        .enumerate()
-    {
-        if l.theme_btns[i].contains(pt) {
-            app.pal = palette(*kind);
-            return;
-        }
-    }
-    if l.run_btn.contains(pt) || l.backup_btn.contains(pt) {
-        app.run_backup_action();
-        return;
-    }
-    if l.verify_btn.contains(pt) {
-        app.verify_action();
-        return;
-    }
-    if l.restore_btn.contains(pt) {
-        app.dialog = true;
-        return;
-    }
-    if l.health_btn.contains(pt) {
-        app.health_dialog = true;
-        app.status = "Health: chain, compare and retention plan. Esc closes.".into();
-        return;
-    }
-    if l.prev_jobs_btn.contains(pt) {
-        app.page_selection(-1);
-        return;
-    }
-    if l.next_jobs_btn.contains(pt) {
-        app.page_selection(1);
-        return;
-    }
-    for (slot, row) in l.job_rows.iter().enumerate() {
-        if row.contains(pt) {
-            app.select_job(app.job_scroll + slot);
-            return;
+        None => {
+            // Click outside a modal dialog dismisses it (legacy).
+            if app.health_dialog {
+                app.activate("health-close");
+            } else if app.dialog {
+                app.activate("restore-close");
+            }
         }
     }
 }
@@ -1530,6 +2074,72 @@ fn print_once(jobs_path: Option<PathBuf>) {
             demo.last_snapshot,
             demo.status
         );
+    }
+}
+
+/// Headless-render state for screenshot QA (issue #11):
+/// `CRABBY_BACKUP_RENDER_STATE` selects which real app state
+/// `--render` draws. Unset keeps the legacy behavior (demo
+/// snapshots + Health dialog; real jobs main view, or Health
+/// with `CRABBY_BACKUP_RENDER_HEALTH`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderState {
+    Health,
+    RestorePlan,
+    RestoreEmpty,
+    Verified,
+}
+
+fn parse_render_state(v: &str) -> Option<RenderState> {
+    match v {
+        "health" => Some(RenderState::Health),
+        "restore-plan" => Some(RenderState::RestorePlan),
+        "restore-empty" => Some(RenderState::RestoreEmpty),
+        "verified" => Some(RenderState::Verified),
+        _ => None,
+    }
+}
+
+/// Put `app` into the requested render state using the same
+/// actions the window buttons run. Demo states write only to
+/// the temp demo folder, exactly like "Run demo backup".
+fn apply_render_state(app: &mut App, state: RenderState) {
+    match state {
+        RenderState::Health => {
+            if !app.real {
+                // Two real demo snapshots (temp folder) so Health
+                // shows a real compare/chain/retention plan. An
+                // hour apart so the parent chain is sound (two
+                // runs in one second read as parent-not-older).
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::RestorePlan => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.dialog = true;
+        }
+        RenderState::RestoreEmpty => {
+            // Fresh-session state: no snapshot taken yet, so the
+            // dialog carries the honest "run a backup first"
+            // plan instead of a computed one. (Real mode shows
+            // whatever plan the selected job actually has.)
+            app.dialog = true;
+        }
+        RenderState::Verified => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.verify_action();
+        }
     }
 }
 
@@ -1836,29 +2446,52 @@ fn main() {
                 app.clamp_job_scroll();
             }
         }
-        if app.real {
-            // Real-jobs screenshot: main view over the persisted
-            // jobs/snapshots/history exactly as loaded.
-            if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
-                app.health_dialog = true;
-            }
+        let a11y_focus = std::env::var("CRABBY_BACKUP_RENDER_STATE").as_deref() == Ok("a11y-focus");
+        if a11y_focus {
+            app.status =
+                "Keyboard focus on Back up now. Tab moves, Enter or Space activates.".into();
         } else {
-            // Screenshot QA: two real demo snapshots (temp folder)
-            // so Health shows a real compare/chain/retention plan.
-            // An hour apart so the parent chain is sound (two
-            // runs in one second read as parent-not-older).
-            let last = list_snapshots(&App::demo_job())
-                .last()
-                .map(|s| s.manifest.created_unix)
-                .unwrap_or(0);
-            let base = now_unix().max(last + 3600);
-            app.run_demo_backup_at(base);
-            app.run_demo_backup_at(base + 3600);
-            app.health_dialog = true;
+            match std::env::var("CRABBY_BACKUP_RENDER_STATE")
+                .ok()
+                .and_then(|v| parse_render_state(&v))
+            {
+                Some(state) => apply_render_state(&mut app, state),
+                None if app.real => {
+                    // Real-jobs screenshot: main view over the persisted
+                    // jobs/snapshots/history exactly as loaded.
+                    if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
+                        app.health_dialog = true;
+                    }
+                }
+                None if std::env::var_os("CRABBY_BACKUP_RENDER_LINKS").is_some() => {
+                    // CRABBY_BACKUP_RENDER_LINKS shows the main view
+                    // after two demo backups (status line with the
+                    // preserved-symlink count) instead of Health.
+                    let last = list_snapshots(&App::demo_job())
+                        .last()
+                        .map(|s| s.manifest.created_unix)
+                        .unwrap_or(0);
+                    let base = now_unix().max(last + 3600);
+                    app.run_demo_backup_at(base);
+                    app.run_demo_backup_at(base + 3600);
+                }
+                None => apply_render_state(&mut app, RenderState::Health),
+            }
         }
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        if a11y_focus {
+            // Warm draw registers controls; Tab to Back up now so
+            // the focus ring is visible in the shot.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..16 {
+                if app.a11y.focused_id() == Some("backup-now") {
+                    break;
+                }
+                app.handle_key(Key::Tab, Modifiers::NONE);
+            }
+        }
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
@@ -1878,6 +2511,16 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9); CRABBY_A11Y_DISABLE=1 opts out.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Backup"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     loop {
         let mut dirty = true;
         match window.next_event(Duration::from_millis(200)) {
@@ -1905,37 +2548,27 @@ fn main() {
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
-            }) => match key {
-                Key::Escape => {
-                    if app.health_dialog {
-                        app.health_dialog = false;
-                    } else if app.dialog {
-                        app.dialog = false;
-                    } else {
-                        break;
-                    }
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                if key == Key::Escape && !app.dialog && !app.health_dialog {
+                    break;
                 }
-                Key::Char(c) if c.eq_ignore_ascii_case(&'h') => {
-                    app.health_dialog = !app.health_dialog;
+                if !app.handle_key(key, modifiers) {
+                    dirty = false;
                 }
-                Key::Down if !app.dialog && !app.health_dialog => app.move_selection(1),
-                Key::Up if !app.dialog && !app.health_dialog => app.move_selection(-1),
-                Key::PageDown if !app.dialog && !app.health_dialog => app.page_selection(1),
-                Key::PageUp if !app.dialog && !app.health_dialog => app.page_selection(-1),
-                Key::Home if !app.dialog && !app.health_dialog => app.select_job(0),
-                Key::End if !app.dialog && !app.health_dialog => {
-                    app.select_job(app.jobs.len().saturating_sub(1))
-                }
-                _ => dirty = false,
-            },
+            }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
     }
@@ -1958,6 +2591,36 @@ mod gui_wiring_tests {
             "{lines:?}"
         );
     }
+    #[test]
+    fn render_state_names_parse_and_unknown_is_none() {
+        assert_eq!(parse_render_state("health"), Some(RenderState::Health));
+        assert_eq!(
+            parse_render_state("restore-plan"),
+            Some(RenderState::RestorePlan)
+        );
+        assert_eq!(
+            parse_render_state("restore-empty"),
+            Some(RenderState::RestoreEmpty)
+        );
+        assert_eq!(parse_render_state("verified"), Some(RenderState::Verified));
+        assert_eq!(parse_render_state("bogus"), None);
+        assert_eq!(parse_render_state(""), None);
+    }
+
+    #[test]
+    fn restore_empty_render_state_is_the_honest_no_snapshot_dialog() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        apply_render_state(&mut app, RenderState::RestoreEmpty);
+        assert!(app.dialog);
+        assert!(!app.health_dialog);
+        assert!(app.demo_snapshot.is_none());
+        assert!(
+            app.restore_plan_summary().contains("No demo snapshot yet"),
+            "{}",
+            app.restore_plan_summary()
+        );
+    }
+
     #[test]
     fn real_jobs_file_drives_gui_state_and_actions() {
         let dir =
@@ -2000,6 +2663,7 @@ mod gui_wiring_tests {
                 last_run: "Never".into(),
                 last_snapshot: "none yet".into(),
                 files: 0,
+                links: 0,
                 size_bytes: 0,
                 diff: Diff::default(),
             });
@@ -2043,7 +2707,8 @@ mod gui_wiring_tests {
             760.0,
         );
         assert_eq!(app.selected, 4);
-        // Previous pages back; at the top it is a no-op.
+        // Previous pages back; at the top it is disabled and a
+        // click is honestly refused (no selection drift).
         click(
             &mut app,
             l.prev_jobs_btn.center().x,
@@ -2059,7 +2724,7 @@ mod gui_wiring_tests {
             1180.0,
             760.0,
         );
-        assert_eq!((app.selected, app.job_scroll), (0, 0));
+        assert_eq!((app.selected, app.job_scroll), (1, 0));
     }
 
     #[test]
@@ -2109,11 +2774,178 @@ mod gui_wiring_tests {
             app.job_scroll = 3;
             let text = Text::load();
             let mut fb = Framebuffer::new(1180, 760);
-            draw(&app, &text, &mut fb, 1180.0, 760.0, 1.0);
+            draw(&mut app, &text, &mut fb, 1180.0, 760.0, 1.0);
             let mut distinct: Vec<u32> = fb.pixels().to_vec();
             distinct.sort_unstable();
             distinct.dedup();
             assert!(distinct.len() > 20, "{kind:?} frame looks blank");
         }
+    }
+    fn drawn(app: &mut App) {
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(app, &text, &mut fb, 1180.0, 760.0, 1.0);
+    }
+
+    #[test]
+    fn keyboard_traversal_activation_mnemonic_and_legacy() {
+        let mut app = app_with_jobs(7);
+        drawn(&mut app);
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            if app.a11y.focused_id() == Some("backup-now") {
+                break;
+            }
+            assert!(app.handle_key(Key::Tab, Modifiers::NONE));
+            drawn(&mut app);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+        }
+        assert_eq!(app.a11y.focused_id(), Some("backup-now"), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("theme:")), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("job:")), "{seen:?}");
+        // Disabled Previous (scroll 0) is never a Tab stop.
+        assert!(!seen.iter().any(|id| id == "jobs-prev"), "{seen:?}");
+        // Shift+Tab moves backwards.
+        assert!(app.handle_key(
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_ne!(app.a11y.focused_id(), Some("backup-now"));
+        // Alt+R mnemonic opens the restore dialog, modal focus
+        // lands on the selected policy; arrows change policy.
+        assert!(app.handle_key(
+            Key::Char('r'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert!(app.dialog);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("policy:0"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        drawn(&mut app);
+        assert_eq!(app.policy, ConflictPolicy::Overwrite);
+        // Escape closes and returns focus to Restore plan.
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.dialog);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("restore-open"));
+        // Legacy: plain Down with nothing focused moves selection;
+        // H toggles health.
+        let mut fresh = app_with_jobs(7);
+        drawn(&mut fresh);
+        assert!(fresh.handle_key(Key::Down, Modifiers::NONE));
+        assert_eq!(fresh.selected, 1);
+        assert!(fresh.handle_key(Key::Char('h'), Modifiers::NONE));
+        assert!(fresh.health_dialog);
+        assert!(fresh.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!fresh.health_dialog);
+        // Job-group arrows step past visible rows, focus follows.
+        let mut app = app_with_jobs(7);
+        drawn(&mut app);
+        app.a11y.focus("job:2");
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        assert_eq!(app.selected, 3);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("job:3"));
+        assert!(app.handle_key(Key::End, Modifiers::NONE));
+        assert_eq!(app.selected, 6);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("job:6"));
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_audit_and_modal_containment() {
+        for state in ["main", "restore", "health"] {
+            let mut app = app_with_jobs(7);
+            match state {
+                "restore" => app.dialog = true,
+                "health" => app.health_dialog = true,
+                _ => {}
+            }
+            drawn(&mut app);
+            // Every control named, ids unique.
+            let mut ids = Vec::new();
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "{state}: unnamed {id}");
+                assert!(!meta.label.trim().is_empty(), "{state}: {id}");
+                assert!(!ids.contains(&id), "{state}: duplicate {id}");
+                ids.push(id);
+            }
+            let (node, issues) = app
+                .a11y
+                .publish("Crabby Backup", Rect::new(0.0, 0.0, 1180.0, 760.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "{state}: {issues:?}"
+            );
+            let node = node.expect("published tree");
+            let role = |id: &str| {
+                node.find_by_action_id(id)
+                    .map(|n| ui::atspi::AtspiRole::from_role(n.role).name())
+            };
+            match state {
+                "main" => {
+                    assert_eq!(role("theme:light"), Some("radio button"));
+                    assert_eq!(role("job:0"), Some("list item"));
+                    assert_eq!(role("backup-now"), Some("push button"));
+                    assert_eq!(role("status"), Some("status bar"));
+                    let job = node.find_by_action_id("job:0").unwrap();
+                    assert!(job.state.selected);
+                    assert!(job.name.contains("Documents"), "{}", job.name);
+                    assert!(node.find_by_action_id("jobs-prev").unwrap().state.disabled);
+                }
+                "restore" => {
+                    assert_eq!(role("restore-dialog"), Some("dialog"));
+                    assert_eq!(role("policy:0"), Some("radio button"));
+                    // Modal: background controls are not registered.
+                    assert!(node.find_by_action_id("backup-now").is_none());
+                    assert!(node.find_by_action_id("job:0").is_none());
+                }
+                _ => {
+                    assert_eq!(role("health-dialog"), Some("dialog"));
+                    assert_eq!(role("health-close"), Some("push button"));
+                    assert!(node.find_by_action_id("backup-now").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = app_with_jobs(7);
+        drawn(&mut app);
+        // Selection on Backup jobs selects that job.
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Backup jobs".into(),
+            index: 1,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.selected, 1);
+        // Focus on a theme radio selects it.
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "theme:dark".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.pal.kind, ThemeKind::Dark);
+        // Activate opens health; disabled Activate is refused.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "jobs-prev".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!((app.selected, app.job_scroll), (1, 0));
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "health-open".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.health_dialog);
+        assert!(!app.poll_a11y_commands(), "queue drained");
     }
 }

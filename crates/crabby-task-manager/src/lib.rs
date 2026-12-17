@@ -9,8 +9,12 @@
 //! (`platform::process_sampler`) and reads network/disk I/O
 //! counters via IP Helper `GetIfTable2` +
 //! `IOCTL_DISK_PERFORMANCE` (`platform::system_io`, mapped in
-//! `resource::windows_resource_snapshot`); other platforms get
-//! an empty, labelled-unsupported snapshot (see
+//! `resource::windows_resource_snapshot`); macOS reads the
+//! same counters via `NET_RT_IFLIST2` + IOKit
+//! `IOBlockStorageDriver` statistics (mapped in
+//! `resource::macos_resource_snapshot`) and enumerates
+//! processes via libproc (`platform::process_sampler`); other
+//! platforms get an empty, labelled-unsupported snapshot (see
 //! `sample_system`/`SamplerKind`).
 //! Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
@@ -27,6 +31,7 @@ pub use resource::{
     group_by_name,
     human_rate,
     is_whole_disk_name,
+    macos_resource_snapshot,
     parse_diskstats,
     parse_net_dev,
     parse_pressure,
@@ -381,7 +386,10 @@ pub enum SamplerKind {
     /// Windows `NtQuerySystemInformation(SystemProcessInformation)`
     /// via `platform::process_sampler`.
     WindowsNtQuery,
-    /// No sampler for this platform yet (macOS and others).
+    /// macOS libproc (`proc_listpids` + `proc_pidinfo`
+    /// `PROC_PIDTASKALLINFO`) via `platform::process_sampler`.
+    MacosLibproc,
+    /// No sampler for this platform yet.
     #[default]
     Unsupported,
 }
@@ -397,7 +405,11 @@ impl SamplerKind {
         {
             Self::WindowsNtQuery
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacosLibproc
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             Self::Unsupported
         }
@@ -407,6 +419,7 @@ impl SamplerKind {
         match self {
             Self::LinuxProc => "Linux /proc sampler",
             Self::WindowsNtQuery => "Windows NtQuerySystemInformation sampler",
+            Self::MacosLibproc => "macOS libproc sampler",
             Self::Unsupported => "no process sampler on this platform",
         }
     }
@@ -422,7 +435,7 @@ impl SamplerKind {
         match (self, error) {
             (_, Some(e)) => format!("Process sampler failed ({e})."),
             (Self::Unsupported, None) => {
-                "No process sampler on this platform yet (Linux /proc and                  Windows NtQuerySystemInformation are supported)."
+                "No process sampler on this platform yet (Linux /proc, Windows NtQuerySystemInformation and macOS libproc are supported)."
                     .into()
             }
             (supported, None) => format!("No processes reported by the {}.", supported.label()),
@@ -476,7 +489,18 @@ pub fn sample_system() -> SystemSnapshot {
             },
         }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        match platform::process_sampler::sample_macos_system() {
+            Ok(sample) => macos_snapshot(sample),
+            Err(e) => SystemSnapshot {
+                sampler: SamplerKind::MacosLibproc,
+                sampler_error: Some(e),
+                ..Default::default()
+            },
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         SystemSnapshot {
             sampler: SamplerKind::Unsupported,
@@ -574,6 +598,83 @@ pub fn windows_snapshot(sample: platform::process_sampler::WindowsSystemSample) 
         uptime_secs: sample.uptime_secs.unwrap_or(0),
         procs,
         sampler: SamplerKind::WindowsNtQuery,
+        sampler_error: None,
+    }
+}
+
+/// Convert a macOS libproc snapshot into the cross-platform
+/// model. Pure and compiled everywhere, so the mapping is
+/// unit-tested on Linux with synthetic samples; only filling
+/// the sample needs a Mac. Honest gaps: libproc reports the
+/// executable name/path, not argv, so `cmdline` is the path
+/// when readable and the name otherwise (never invented
+/// arguments); per-process disk I/O is not in
+/// `proc_taskallinfo`, so it stays `None`; there is no PSI on
+/// macOS; available memory is the platform layer's documented
+/// free+inactive+speculative approximation.
+pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> SystemSnapshot {
+    let cores: Vec<CpuTimes> = sample
+        .cores
+        .iter()
+        .map(|c| CpuTimes {
+            // host_processor_info ticks are already 100 Hz.
+            total: c.total_ticks(),
+            idle: c.idle_ticks,
+        })
+        .collect();
+    let cpu = cores.iter().fold(CpuTimes::default(), |acc, c| CpuTimes {
+        total: acc.total + c.total,
+        idle: acc.idle + c.idle,
+    });
+    let mem = sample.memory.map_or_else(MemInfo::default, |m| MemInfo {
+        total_kb: m.total_bytes / 1024,
+        avail_kb: m.avail_bytes / 1024,
+        free_kb: m.free_bytes / 1024,
+        cached_kb: m.cached_bytes / 1024,
+        swap_total_kb: m.swap_total_bytes / 1024,
+        swap_free_kb: m.swap_free_bytes / 1024,
+    });
+    let procs = sample
+        .processes
+        .into_iter()
+        .map(|p| {
+            let name = if p.name.is_empty() && p.pid == 0 {
+                "kernel_task".to_string()
+            } else if p.name.is_empty() {
+                format!("[pid {}]", p.pid)
+            } else {
+                p.name.clone()
+            };
+            ProcInfo {
+                pid: p.pid,
+                ppid: p.ppid,
+                cmdline: p.path.clone().unwrap_or_else(|| name.clone()),
+                name,
+                user: p.user.clone().unwrap_or_else(|| p.uid.to_string()),
+                uid: p.uid,
+                state: p.state_char(),
+                ticks: p.cpu_ticks_100hz(),
+                rss_kb: p.resident_bytes / 1024,
+                vsize_kb: p.virtual_bytes / 1024,
+                // macOS swap is system-wide, not per-process.
+                swap_kb: 0,
+                threads: p.threads,
+                io_read_bytes: None,
+                io_write_bytes: None,
+                fd_count: Some(p.open_files),
+                handle_count: None,
+            }
+        })
+        .collect();
+    SystemSnapshot {
+        cpu,
+        cores,
+        mem,
+        load: sample.load.unwrap_or((0.0, 0.0, 0.0)),
+        pressure: Pressure::default(),
+        uptime_secs: sample.uptime_secs.unwrap_or(0),
+        procs,
+        sampler: SamplerKind::MacosLibproc,
         sampler_error: None,
     }
 }
@@ -1332,13 +1433,21 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    env CRABBY_TM_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too;
-                   CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm
-                   renders the armed confirmation state, arming only)
+                   CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|
+                   end-confirm|force-kill-confirm renders the armed
+                   confirmation state, arming only; =search renders the
+                   filtered process table; =sort-memory|no-selection
+                   render those process-table states;
+                   =io-unsupported|io-unreadable|io-sampling renders
+                   the Resource Monitor counter states;
+                   a11y-focus renders keyboard focus on End task)
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
   --help           This text
 
-In the window: type to search, click a column to sort, Up/Down to
-select, Delete ends the selected task, F5 refreshes. Suspend/Resume,
+In the window: Tab/Shift+Tab move through controls, arrows move
+within tab/sort/process groups, Enter/Space activates; type to
+search while search is focused, click a column to sort, Up/Down
+selects from search, Delete ends the selected task, F5 refreshes. Suspend/Resume,
 Priority +/- and End/Force kill all ask first: click once to arm,
 again on the same button to confirm (Escape disarms).
 CPU % is per-core: 100% is one fully busy core.
@@ -1961,6 +2070,109 @@ mod tests {
             .find(|p| p.pid == std::process::id())
             .unwrap();
         assert!(me.rss_kb > 0 && me.threads >= 1 && !me.cmdline.is_empty());
+    }
+
+    #[test]
+    fn macos_snapshot_conversion() {
+        use platform::process_sampler::{
+            MacosCpuSample, MacosMemoryStatus, MacosProcessSample, MacosSystemSample,
+        };
+        let proc =
+            |pid, name: &str, status, path: Option<&str>, user: Option<&str>| MacosProcessSample {
+                pid,
+                ppid: 1,
+                uid: 501,
+                gid: 20,
+                name: name.into(),
+                path: path.map(str::to_string),
+                user: user.map(str::to_string),
+                status,
+                nice: 0,
+                start_tvsec: 1_700_000_000,
+                virtual_bytes: 2 << 30,
+                resident_bytes: 128 << 20,
+                user_time_ns: 300_000_000,
+                system_time_ns: 200_000_000,
+                threads: 9,
+                running_threads: 2,
+                priority: 31,
+                open_files: 17,
+            };
+        let snap = macos_snapshot(MacosSystemSample {
+            processes: vec![
+                proc(0, "", 3, None, Some("root")),
+                proc(
+                    4242,
+                    "crabby-task-manager",
+                    2,
+                    Some("/Applications/Crabby.app/Contents/MacOS/crabby-task-manager"),
+                    Some("roshan"),
+                ),
+                proc(777, "frozen", 4, None, None),
+                proc(888, "gone", 5, None, None),
+            ],
+            cores: vec![
+                MacosCpuSample {
+                    user_ticks: 100,
+                    system_ticks: 50,
+                    idle_ticks: 800,
+                    nice_ticks: 10,
+                },
+                MacosCpuSample {
+                    user_ticks: 90,
+                    system_ticks: 10,
+                    idle_ticks: 900,
+                    nice_ticks: 0,
+                },
+            ],
+            memory: Some(MacosMemoryStatus {
+                total_bytes: 16 << 30,
+                avail_bytes: 8 << 30,
+                free_bytes: 1 << 30,
+                cached_bytes: 3 << 30,
+                swap_total_bytes: 2 << 30,
+                swap_free_bytes: 1 << 30,
+            }),
+            load: Some((1.5, 1.0, 0.5)),
+            uptime_secs: Some(3600),
+        });
+        assert_eq!(snap.sampler, SamplerKind::MacosLibproc);
+        assert_eq!(snap.sampler_error, None);
+        assert_eq!(snap.cores.len(), 2);
+        assert_eq!(snap.cpu.total, 960 + 1000);
+        assert_eq!(snap.cpu.idle, 1700);
+        assert_eq!(snap.mem.total_kb, (16 << 30) / 1024);
+        assert_eq!(snap.mem.swap_total_kb, (2 << 30) / 1024);
+        assert_eq!(snap.load, (1.5, 1.0, 0.5));
+        assert_eq!(snap.uptime_secs, 3600);
+
+        assert_eq!(snap.procs[0].name, "kernel_task");
+        let app = &snap.procs[1];
+        assert_eq!(app.state, 'R');
+        // 0.5 s of CPU time at 100 Hz.
+        assert_eq!(app.ticks, 50);
+        assert_eq!(app.rss_kb, 128 * 1024);
+        assert_eq!(app.threads, 9);
+        assert_eq!(app.fd_count, Some(17));
+        assert_eq!(app.handle_count, None);
+        // Per-process disk I/O is unknown on macOS, not zero.
+        assert_eq!(app.io_read_bytes, None);
+        assert_eq!(app.io_write_bytes, None);
+        assert_eq!(app.user, "roshan");
+        assert!(app.cmdline.starts_with("/Applications/"));
+        // SSTOP maps to 'T' so the toggle offers Resume; an
+        // unresolved uid stays numeric; no path means cmdline
+        // is the name, never invented argv.
+        assert_eq!(snap.procs[2].state, 'T');
+        assert_eq!(snap.procs[2].user, "501");
+        assert_eq!(snap.procs[2].cmdline, "frozen");
+        assert_eq!(snap.procs[3].state, 'Z');
+        assert_eq!(snap.procs[3].state_label(), "Zombie");
+
+        assert_eq!(SamplerKind::MacosLibproc.label(), "macOS libproc sampler");
+        assert!(SamplerKind::MacosLibproc.is_supported());
+        #[cfg(target_os = "macos")]
+        assert_eq!(SamplerKind::current(), SamplerKind::MacosLibproc);
     }
 
     #[test]

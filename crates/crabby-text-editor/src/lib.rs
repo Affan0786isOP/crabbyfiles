@@ -22,6 +22,7 @@
 pub mod agent;
 pub mod encoding;
 pub mod folding;
+pub mod lsp;
 pub mod multicursor;
 pub mod outline;
 pub mod session;
@@ -34,6 +35,12 @@ pub use agent::{
 };
 pub use encoding::{Decoded, Encoding, LineEnding};
 pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
+pub use lsp::{
+    CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
+    FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,
+    LspClient, LspEvent, Position as LspPosition, Range as LspRange, Severity as LspSeverity,
+    TextEdit as LspTextEdit,
+};
 pub use multicursor::{MultiCursor, Selection};
 pub use outline::{MinimapKind, MinimapRow, OutlineItem, SymbolKind};
 pub use snippets::{Snippet, TabStop, TabStopSession};
@@ -1367,6 +1374,36 @@ impl Document {
         matches.len()
     }
 
+    /// Replace the whole text with an externally computed version
+    /// (LSP formatting) as ONE undo step, landing the caret and
+    /// anchor at the caller-mapped offsets in the new text (see
+    /// `lsp::map_offset_through_edits`). Returns false and
+    /// changes nothing when the text is already identical (no
+    /// undo step, no dirty flag).
+    pub fn apply_formatted_text(&mut self, new_text: String, cursor: usize, anchor: usize) -> bool {
+        if new_text == self.text {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.text, new_text);
+        // Snapshot the pre-format state manually: snapshot()
+        // records self.text, which is already the new text here.
+        self.undo.push(Snapshot {
+            text: old,
+            cursor: self.cursor,
+            anchor: self.anchor,
+        });
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.break_coalesce();
+        self.cursor = clamp_boundary(&self.text, cursor);
+        self.anchor = clamp_boundary(&self.text, anchor);
+        self.dirty = true;
+        self.goal_col = None;
+        true
+    }
+
     pub fn mark_saved(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.dirty = false;
@@ -1870,6 +1907,56 @@ mod tests {
         let js = highlight("{\"name\": \"crabby\", \"n\": 42}", Language::Json);
         assert!(js[0].iter().any(|s| s.kind == TokenKind::Property));
         assert!(js[0].iter().any(|s| s.kind == TokenKind::Number));
+    }
+
+    #[test]
+    fn apply_formatted_text_one_undo_step_and_caret_mapping() {
+        use crate::lsp::{apply_text_edits, map_offset_through_edits, Position, Range, TextEdit};
+        let edit = |sc: u32, ec: u32, new_text: &str| TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: sc,
+                },
+                end: Position {
+                    line: 0,
+                    character: ec,
+                },
+            },
+            new_text: new_text.to_string(),
+        };
+        // Unchanged text: no undo step, no dirty flag.
+        let mut d = doc("fn main() {}\n");
+        assert!(!d.apply_formatted_text("fn main() {}\n".into(), 0, 0));
+        assert!(!d.dirty);
+        assert!(!d.undo());
+
+        // Formatter edits: collapse the double space, break the
+        // body onto its own indented line. The caret sits on
+        // `println` and must stay on it; the anchor at 0 stays.
+        let mut d = doc("fn  main( ) { println!(\"x\"); }\n");
+        let caret = d.text.find("println").unwrap();
+        d.anchor = 0;
+        d.cursor = caret;
+        let edits = vec![
+            edit(2, 4, " "),
+            edit(8, 14, "() {\n    "),
+            edit(28, 30, "\n}"),
+        ];
+        let formatted = apply_text_edits(&d.text, &edits).unwrap();
+        assert_eq!(formatted, "fn main() {\n    println!(\"x\");\n}\n");
+        let mapped_cursor = map_offset_through_edits(&d.text, &edits, d.cursor).unwrap();
+        let mapped_anchor = map_offset_through_edits(&d.text, &edits, d.anchor).unwrap();
+        assert!(d.apply_formatted_text(formatted, mapped_cursor, mapped_anchor));
+        assert!(d.dirty);
+        assert_eq!(d.anchor, 0);
+        assert_eq!(&d.text[d.cursor..d.cursor + 7], "println");
+        // One undo restores text AND caret/anchor; redo reapplies.
+        assert!(d.undo());
+        assert_eq!(d.text, "fn  main( ) { println!(\"x\"); }\n");
+        assert_eq!(d.cursor, caret);
+        assert!(d.redo());
+        assert_eq!(&d.text[d.cursor..d.cursor + 7], "println");
     }
 
     #[test]

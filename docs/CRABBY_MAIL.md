@@ -90,8 +90,10 @@ tokens live in the OS keychain; access tokens stay in memory.
   it expires mid-watch, reconnects fail with backoff until the
   next sync cycle refreshes and respawns the watcher.
 - One configured account is shown; account switching is future
-  work. No LITERAL+ (APPEND always synchronizes), no IMAP
-  MOVE/COPY, no Sieve (rules run locally), no PGP/S/MIME.
+  work. APPEND uses RFC 7888 LITERAL+ / LITERAL- (4096-octet
+  cap) non-synchronizing literals when advertised and
+  synchronizes otherwise. No Sieve (rules run locally), no
+  PGP/S/MIME.
   QRESYNC seq-match-data is never sent (known-UIDs form only).
   Conditional STORE is implemented at the protocol layer but
   local flag edits are not yet pushed to the server (no

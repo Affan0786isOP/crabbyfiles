@@ -18,14 +18,13 @@
 //! this filterbank) across long/short transitions with shape
 //! changes.
 //!
-//! What is not: playback wiring and three tools. Huffman
-//! spectral/scalefactor decoding, section/grouping data,
-//! element parsing, pulse data and mid/side stereo now feed
-//! this filterbank from [`crate::aac_spectral`], but TNS
-//! filtering, PNS noise generation and intensity-stereo
-//! reconstruction are parsed-not-applied there, so
-//! [`crate::aac::AacDecoder`] remains indexed-only
-//! (`decodable()` false) and no AAC stream plays yet. The 960/120-sample AAC-LD frame length is also not
+//! Playback wiring: Huffman spectral/scalefactor decoding,
+//! section/grouping data, element parsing, pulse data,
+//! mid/side stereo, PNS, intensity stereo and TNS feed this
+//! filterbank from [`crate::aac_spectral`], and
+//! [`crate::aac::AacDecoder`] streams AAC-LC mono/stereo
+//! ADTS to PCM (other profiles/layouts stay indexed-only).
+//! The 960/120-sample AAC-LD frame length is not
 //! supported here (1024/128 only). The IMDCT is a direct
 //! O(n^2) kernel over a cached cosine table (like the Vorbis
 //! IMDCT in [`crate::vorbis`]): correct, not fast; an

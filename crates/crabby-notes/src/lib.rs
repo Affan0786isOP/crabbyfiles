@@ -5,9 +5,11 @@
 //! (auto-snapshot per edit session, labelled/pinned revisions,
 //! restore, restore-as-new-note, line diff), full-text search,
 //! local persistence,
-//! markdown import/export, cursor editing with undo/redo
+//! markdown import/export, rename-rewrite of inbound wiki links
+//! (`links::rename_note`), cursor editing with undo/redo
 //! (`editing`), and a semantic agent facade (`agent`:
-//! permissions, confirmation, audit; bodies behind their own grant).
+//! permissions, confirmation, audit; bodies behind their own grant,
+//! including revision history list/read/diff/snapshot/restore).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is a
 //! three-pane notes window on the shared Crabby UI engine
@@ -26,7 +28,7 @@ pub mod sync;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    NoteSummary, SearchHit as AgentSearchHit,
+    NoteSummary, RevisionSummary, SearchHit as AgentSearchHit,
 };
 pub use attachments::{
     audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
@@ -35,8 +37,9 @@ pub use attachments::{
 pub use editing::EditorBuffer;
 pub use links::{
     backlinks, broken_links, cooccurring_tags, link_summary, orphan_notes, outgoing_links,
-    parse_wiki_links, related_notes, resolve_title, Backlink, RelatedNote, Resolution,
-    ResolvedLink, WikiLink,
+    parse_wiki_links, related_notes, rename_note, resolve_title, rewrite_inbound_links,
+    rewrite_link_target, Backlink, RelatedNote, RenameReport, RenameSkip, Resolution, ResolvedLink,
+    WikiLink,
 };
 pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
 pub use model::{

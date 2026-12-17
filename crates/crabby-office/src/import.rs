@@ -2033,7 +2033,6 @@ fn xlsx_sheet(
     total_cells: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
-        ("mergedCells", "merged cells imported unmerged"),
         (
             "conditionalFormatting",
             "conditional formatting not imported",
@@ -2064,9 +2063,19 @@ fn xlsx_sheet(
             }
         }
     }
-    let Some(data) = root.child("sheetData") else {
-        sheet.dirty = false;
-        return Ok(sheet);
+    let empty_data;
+    let data = match root.child("sheetData") {
+        Some(data) => data,
+        None => {
+            // A sheet can still carry merges (and column widths)
+            // with no cell data.
+            empty_data = Xml {
+                name: "sheetData".into(),
+                attrs: Vec::new(),
+                children: Vec::new(),
+            };
+            &empty_data
+        }
     };
     // Shared-formula masters: si -> (formula, master address).
     let mut shared_formulas: HashMap<String, (String, CellAddr)> = HashMap::new();
@@ -2135,7 +2144,8 @@ fn xlsx_sheet(
                 match formula {
                     Some(formula) => {
                         let formula = formula.trim().trim_start_matches('=').to_string();
-                        if formula.contains("_xlfn.") || formula.contains('[') {
+                        let normalized = normalize_xlsx_formula(&formula);
+                        if normalized.is_none() {
                             // Future/external functions the Crabby
                             // evaluator cannot run: keep the cached
                             // result, and say so.
@@ -2147,7 +2157,7 @@ fn xlsx_sheet(
                                 xlsx_cached_input(v, cell_type, shared, is_date, date1904, w)
                             });
                         } else {
-                            input = Some(format!("={formula}"));
+                            input = Some(format!("={}", normalized.unwrap()));
                         }
                     }
                     None => {
@@ -2210,12 +2220,117 @@ fn xlsx_sheet(
             }
         }
     }
+    // Merged ranges: <mergeCells><mergeCell ref="A1:C2"/></...>.
+    // Only the top-left anchor holds a value in Excel, so any
+    // value a covered cell carries is dropped (formatting is
+    // kept) and reported; invalid, single-cell, out-of-grid or
+    // overlapping ranges are skipped and reported, never faked.
+    if let Some(merged) = root.child("mergeCells") {
+        let mut skipped = false;
+        let mut dropped_values = false;
+        for mc in merged.children_named("mergeCell") {
+            let range = mc.attr("ref").and_then(|r| {
+                let (a, b) = r.split_once(':')?;
+                Some((CellAddr::parse(a.trim())?, CellAddr::parse(b.trim())?))
+            });
+            let Some((a, b)) = range else {
+                skipped = true;
+                continue;
+            };
+            let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+            let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+            if hi.col > 16_383 || hi.row > 1_048_575 || !sheet.add_merge(lo, hi) {
+                skipped = true;
+                continue;
+            }
+            for (addr, cell) in sheet.cells.iter_mut() {
+                if *addr != lo
+                    && addr.col >= lo.col
+                    && addr.col <= hi.col
+                    && addr.row >= lo.row
+                    && addr.row <= hi.row
+                    && !cell.input.is_empty()
+                {
+                    cell.input.clear();
+                    dropped_values = true;
+                }
+            }
+        }
+        if skipped {
+            w.push("some merged ranges were invalid or overlapping and were skipped");
+        }
+        if dropped_values {
+            w.push("values in cells covered by a merge were dropped (anchor kept)");
+        }
+    }
     sheet.recalc();
     sheet.dirty = false;
     Ok(sheet)
 }
 
 /// Cached `<v>` of a formula cell, as a literal input.
+/// Normalise an XLSX formula for the Crabby evaluator, or
+/// `None` when it uses a function/reference the evaluator
+/// cannot run (the caller then keeps the cached value and
+/// warns). Excel stores newer functions with the `_xlfn.`
+/// future-function prefix; XLOOKUP is implemented, so its
+/// prefix is stripped (also the `_xlfn._xlws.` dynamic-array
+/// spelling). Any other `_xlfn.` function, or an external
+/// `[Book]` reference outside a string literal, refuses.
+/// Prefix-looking text inside a string literal is data.
+fn normalize_xlsx_formula(formula: &str) -> Option<String> {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let starts_ci = |i: usize, pat: &str| -> bool {
+        let pat: Vec<char> = pat.chars().collect();
+        i + pat.len() <= chars.len()
+            && chars[i..i + pat.len()]
+                .iter()
+                .zip(&pat)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        i += 1;
+                        if chars.get(i) == Some(&'"') {
+                            out.push('"');
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '[' => return None,
+            '_' if starts_ci(i, "_xlfn.") => {
+                let mut j = i + "_xlfn.".len();
+                if starts_ci(j, "_xlws.") {
+                    j += "_xlws.".len();
+                }
+                if starts_ci(j, "XLOOKUP") && chars.get(j + 7) == Some(&'(') {
+                    out.push_str("XLOOKUP");
+                    i = j + 7;
+                } else {
+                    return None;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
 fn xlsx_cached_input(
     v: &str,
     cell_type: &str,
@@ -3063,10 +3178,39 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
     if rows.is_empty() {
         rows.push(vec![String::new(); cols]);
     }
+    // Column weights from `table:table-column` widths (inches,
+    // as the DOCX importer stores grid widths); columns with
+    // no declared width keep the default weight.
+    let mut col_weights = vec![1.0f32; cols];
+    let mut col = 0usize;
+    for child in tbl.elements() {
+        if child.local() != "table-column" {
+            continue;
+        }
+        let repeated = attr_i64(child, "number-columns-repeated")
+            .unwrap_or(1)
+            .clamp(1, 256) as usize;
+        if let Some(pt) = styles
+            .prop(child.attr("style-name"), "column-width")
+            .and_then(length_pt)
+        {
+            if pt > 0.0 {
+                for k in 0..repeated {
+                    if col + k < cols {
+                        col_weights[col + k] = (pt / 72.0) as f32;
+                    }
+                }
+            }
+        }
+        col = col.saturating_add(repeated);
+        if col >= cols {
+            break;
+        }
+    }
     Ok(Table {
         cells: rows,
         header_row,
-        col_weights: vec![1.0; cols],
+        col_weights,
     })
 }
 
@@ -4038,6 +4182,36 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_xlookup_future_prefix_normalised_others_refused() {
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)").as_deref(),
+            Some("XLOOKUP(A1,B1:B3,C1:C3)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn._xlws.XLOOKUP(A1,B1:B3,C1:C3)").as_deref(),
+            Some("XLOOKUP(A1,B1:B3,C1:C3)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("SUM(A1:A3)").as_deref(),
+            Some("SUM(A1:A3)")
+        );
+        // Prefix / bracket text inside a string literal is data.
+        assert_eq!(
+            normalize_xlsx_formula("CONCAT(\"_xlfn.XLOOKUP(\",\"[x]\")").as_deref(),
+            Some("CONCAT(\"_xlfn.XLOOKUP(\",\"[x]\")")
+        );
+        // Other future functions and external references refuse
+        // (caller keeps the cached value and warns).
+        assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
+        assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
+        assert_eq!(normalize_xlsx_formula("[Book1]Sheet1!A1"), None);
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn.SORT(A1:A3)"),
+            None
+        );
+    }
+
+    #[test]
     fn xlsx_shared_strings_formulas_shared_formula_and_dates() {
         let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
 <bookViews><workbookView activeTab="1"/></bookViews>
@@ -4137,6 +4311,76 @@ mod tests {
         );
         assert!(
             report.warnings.iter().any(|w| w.contains("date/time")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn xlsx_merged_cells_import_with_honest_warnings() {
+        let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        // A1:C1 valid (B1 carries a covered value), B1:D2
+        // overlaps it, E1:E1 single-cell, F1 bogus ref,
+        // G2:H3 valid. Second sheet shape: merges, no sheetData.
+        let sheet1 = r#"<worksheet xmlns="urn:x"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Title</t></is></c>
+<c r="B1"><v>99</v></c></row>
+<row r="2"><c r="G2"><v>1</v></c></row>
+</sheetData>
+<mergeCells count="5">
+<mergeCell ref="A1:C1"/><mergeCell ref="B1:D2"/>
+<mergeCell ref="E1:E1"/><mergeCell ref="bogus"/>
+<mergeCell ref="H3:G2"/>
+</mergeCells></worksheet>"#;
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            ),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+        let (sheets, report) = import_xlsx_bytes(&bytes).unwrap();
+        assert_eq!(
+            sheets[0].merges,
+            vec![
+                (CellAddr::new(0, 0), CellAddr::new(2, 0)),
+                (CellAddr::new(6, 1), CellAddr::new(7, 2)),
+            ],
+            "valid merges kept, reversed ref normalized"
+        );
+        assert_eq!(
+            sheets[0].value(CellAddr::new(0, 0)),
+            CellValue::Text("Title".into())
+        );
+        assert_eq!(
+            sheets[0].value(CellAddr::new(1, 0)),
+            CellValue::Empty,
+            "covered value dropped"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid or overlapping")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("covered by a merge")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("unmerged")),
             "{:?}",
             report.warnings
         );

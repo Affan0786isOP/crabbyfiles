@@ -1123,6 +1123,37 @@ impl Sheet {
         }
     }
 
+    /// Values of a one-dimensional lookup/return array: a single
+    /// row or column range, or a scalar expression as a
+    /// one-element array. A two-dimensional range is `#VALUE!`
+    /// (there is no spill model to return it into).
+    fn lookup_array(
+        &self,
+        e: &Expr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Vec<CellValue>, String> {
+        match e {
+            Expr::Range(a, b) => {
+                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
+                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+                if c0 != c1 && r0 != r1 {
+                    return Err("#VALUE!".into());
+                }
+                if (c1 - c0).max(r1 - r0) >= 100_000 {
+                    return Err("#VALUE!".into());
+                }
+                let mut out = Vec::new();
+                for row in r0..=r1 {
+                    for col in c0..=c1 {
+                        out.push(self.eval_cell(CellAddr::new(col, row), visiting));
+                    }
+                }
+                Ok(out)
+            }
+            _ => Ok(vec![self.eval(e, visiting)?]),
+        }
+    }
+
     fn eval_call(
         &self,
         name: &str,
@@ -1227,7 +1258,7 @@ impl Sheet {
                 for row in r0..=r1 {
                     let key = self.eval_cell(CellAddr::new(c0, row), visiting);
                     if exact {
-                        if criteria_matches(&key, &lookup) {
+                        if lookup_eq(&key, &lookup) {
                             best = Some(row);
                             break;
                         }
@@ -1242,6 +1273,157 @@ impl Sheet {
                     return Err("#N/A".into());
                 };
                 return Ok(self.eval_cell(CellAddr::new(c0 + col_idx as u32 - 1, row), visiting));
+            }
+            "HLOOKUP" => {
+                // HLOOKUP(lookup, range, row_index[, exact]): the
+                // transpose of VLOOKUP — exact=FALSE/0 matches the
+                // first row exactly, otherwise the largest
+                // first-row value <= lookup (row assumed sorted).
+                if args.len() < 3 || args.len() > 4 {
+                    return Err("#VALUE!".into());
+                }
+                let lookup = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &lookup {
+                    return Err(e.clone());
+                }
+                let Expr::Range(a, b) = &args[1] else {
+                    return Err("#VALUE!".into());
+                };
+                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
+                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+                let row_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
+                if row_idx < 1 || r0 + (row_idx as u32) - 1 > r1 {
+                    return Err("#REF!".into());
+                }
+                let exact = match args.get(3) {
+                    Some(e) => !self.eval(e, visiting)?.truthy()?,
+                    None => false,
+                };
+                let mut best: Option<u32> = None;
+                for col in c0..=c1 {
+                    let key = self.eval_cell(CellAddr::new(col, r0), visiting);
+                    if exact {
+                        if lookup_eq(&key, &lookup) {
+                            best = Some(col);
+                            break;
+                        }
+                    } else if compare(&key, &lookup)
+                        .map(|o| o != std::cmp::Ordering::Greater)
+                        .unwrap_or(false)
+                    {
+                        best = Some(col);
+                    }
+                }
+                let Some(col) = best else {
+                    return Err("#N/A".into());
+                };
+                return Ok(self.eval_cell(CellAddr::new(col, r0 + row_idx as u32 - 1), visiting));
+            }
+            "XLOOKUP" => {
+                // XLOOKUP(lookup, lookup_array, return_array
+                //   [, if_not_found [, match_mode [, search_mode]]])
+                // match_mode: 0 exact (default), -1 exact or next
+                // smaller, 1 exact or next larger, 2 wildcard
+                // (* ? and ~ escapes, text only). search_mode:
+                // 1 first-to-last (default), -1 last-to-first,
+                // 2 / -2 binary ascending/descending — evaluated
+                // with the same result on sorted data, since the
+                // scan below is linear. if_not_found is lazy.
+                // Arrays must be one-dimensional and the same
+                // length; a multi-column/row return (Excel spill)
+                // is an honest #VALUE!, as there is no spill model.
+                if args.len() < 3 || args.len() > 6 {
+                    return Err("#VALUE!".into());
+                }
+                let lookup = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &lookup {
+                    return Err(e.clone());
+                }
+                let keys = self.lookup_array(&args[1], visiting)?;
+                let returns = self.lookup_array(&args[2], visiting)?;
+                if keys.len() != returns.len() {
+                    return Err("#VALUE!".into());
+                }
+                let mut mode = |idx: usize, default: i64| -> Result<i64, String> {
+                    match args.get(idx) {
+                        Some(e) => Ok(self.eval(e, visiting)?.as_number()? as i64),
+                        None => Ok(default),
+                    }
+                };
+                let match_mode = mode(4, 0)?;
+                let search_mode = mode(5, 1)?;
+                if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2..=-1 | 1..=2) {
+                    return Err("#VALUE!".into());
+                }
+                let order: Vec<usize> = if search_mode < 0 {
+                    (0..keys.len()).rev().collect()
+                } else {
+                    (0..keys.len()).collect()
+                };
+                let mut found: Option<usize> = None;
+                match match_mode {
+                    0 | 2 => {
+                        for i in order {
+                            let hit = if match_mode == 2 {
+                                match (&lookup, &keys[i]) {
+                                    (CellValue::Text(pat), CellValue::Text(text)) => {
+                                        wildcard_match(pat, text)
+                                    }
+                                    _ => lookup_eq(&keys[i], &lookup),
+                                }
+                            } else {
+                                lookup_eq(&keys[i], &lookup)
+                            };
+                            if hit {
+                                found = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Next smaller (-1) / next larger (1): keep
+                        // the closest key on the requested side.
+                        // Only same-category keys compare (numbers
+                        // with numbers, text with text, booleans
+                        // with booleans); ties keep the first key
+                        // met in search order.
+                        for i in order {
+                            let Some(ord) = lookup_cmp(&keys[i], &lookup) else {
+                                continue;
+                            };
+                            let eligible = if match_mode < 0 {
+                                ord != std::cmp::Ordering::Greater
+                            } else {
+                                ord != std::cmp::Ordering::Less
+                            };
+                            if !eligible {
+                                continue;
+                            }
+                            let better = match found {
+                                None => true,
+                                Some(prev) => {
+                                    let ord_prev = lookup_cmp(&keys[i], &keys[prev])
+                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                    if match_mode < 0 {
+                                        ord_prev == std::cmp::Ordering::Greater
+                                    } else {
+                                        ord_prev == std::cmp::Ordering::Less
+                                    }
+                                }
+                            };
+                            if better {
+                                found = Some(i);
+                            }
+                        }
+                    }
+                }
+                return match found {
+                    Some(i) => Ok(returns[i].clone()),
+                    None => match args.get(3) {
+                        Some(e) => self.eval(e, visiting),
+                        None => Err("#N/A".into()),
+                    },
+                };
             }
             _ => {}
         }
@@ -1793,6 +1975,95 @@ fn literal_value(input: &str) -> CellValue {
     CellValue::Text(input.to_string())
 }
 
+/// Exact lookup equality (VLOOKUP/HLOOKUP exact, XLOOKUP):
+/// same category only — the number 5 does not match the text
+/// "5", TRUE does not match 1, and an empty cell matches only
+/// an empty lookup. Text compares case-insensitively. Unlike
+/// COUNTIF criteria, a lookup string such as ">5" is literal.
+fn lookup_eq(key: &CellValue, lookup: &CellValue) -> bool {
+    match (key, lookup) {
+        (CellValue::Number(a), CellValue::Number(b)) => a == b,
+        (CellValue::Text(a), CellValue::Text(b)) => a.to_lowercase() == b.to_lowercase(),
+        (CellValue::Bool(a), CellValue::Bool(b)) => a == b,
+        (CellValue::Empty, CellValue::Empty) => true,
+        _ => false,
+    }
+}
+
+/// Ordering for XLOOKUP next-smaller/next-larger: only
+/// same-category values order against each other; anything
+/// else (including empty and error keys) is not a candidate.
+fn lookup_cmp(key: &CellValue, lookup: &CellValue) -> Option<std::cmp::Ordering> {
+    match (key, lookup) {
+        (CellValue::Number(a), CellValue::Number(b)) => a.partial_cmp(b),
+        (CellValue::Text(a), CellValue::Text(b)) => Some(a.to_lowercase().cmp(&b.to_lowercase())),
+        (CellValue::Bool(a), CellValue::Bool(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+/// Excel wildcard match for XLOOKUP match_mode 2: `*` any run,
+/// `?` any single character, `~` escapes `*`, `?` and `~`.
+/// Case-insensitive. Greedy scan with star backtracking, so
+/// hostile patterns cannot force exponential work.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        AnyOne,
+        AnySeq,
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => toks.push(Tok::AnySeq),
+            '?' => toks.push(Tok::AnyOne),
+            '~' if matches!(chars.peek(), Some('*' | '?' | '~')) => {
+                toks.push(Tok::Lit(chars.next().unwrap()));
+            }
+            c => toks.push(Tok::Lit(c)),
+        }
+    }
+    let pat: Vec<Tok> = toks
+        .into_iter()
+        .flat_map(|t| match t {
+            Tok::Lit(c) => c.to_lowercase().map(Tok::Lit).collect::<Vec<_>>(),
+            other => vec![other],
+        })
+        .collect();
+    let text: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut star_text) = (usize::MAX, 0usize);
+    while t < text.len() {
+        match pat.get(p) {
+            Some(Tok::AnySeq) => {
+                star = p;
+                star_text = t;
+                p += 1;
+            }
+            Some(Tok::AnyOne) => {
+                p += 1;
+                t += 1;
+            }
+            Some(Tok::Lit(c)) if *c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ if star != usize::MAX => {
+                p = star + 1;
+                star_text += 1;
+                t = star_text;
+            }
+            _ => return false,
+        }
+    }
+    while matches!(pat.get(p), Some(Tok::AnySeq)) {
+        p += 1;
+    }
+    p == pat.len()
+}
+
 /// COUNTIF-family criteria test: a comparison string (">5",
 /// ">=abc", "<>done", "=x") compares against the parsed operand;
 /// any other criteria value is an equality test (numbers compare
@@ -2205,6 +2476,118 @@ mod tests {
         assert_eq!(num(&s, "E9"), 4.0);
         set(&mut s, "E10", "=STDEVP(B2:B4)");
         assert!((num(&s, "E10") - 2.4944).abs() < 0.001);
+    }
+
+    #[test]
+    fn xlookup_and_hlookup() {
+        let mut s = Sheet::from_csv(
+            "t",
+            "item,qty,price\napple,10,2\npear,4,3\napple,6,2\n>5,99,1\n",
+        );
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        // Exact (default), case-insensitive, first duplicate wins;
+        // the return array may sit left of the lookup array.
+        set(&mut s, "E1", "=XLOOKUP(\"PEAR\",A2:A5,C2:C5)");
+        set(&mut s, "E2", "=XLOOKUP(\"apple\",A2:A5,B2:B5)");
+        set(
+            &mut s,
+            "E3",
+            "=XLOOKUP(\"apple\",A2:A5,B2:B5,\"none\",0,-1)",
+        );
+        set(&mut s, "E4", "=XLOOKUP(\"fig\",A2:A5,B2:B5,\"none\")");
+        set(&mut s, "E5", "=XLOOKUP(\"fig\",A2:A5,B2:B5)");
+        // if_not_found is lazy: the error branch is not evaluated
+        // when the lookup succeeds, and is when it fails.
+        set(&mut s, "E6", "=XLOOKUP(\"pear\",A2:A5,B2:B5,1/0)");
+        set(&mut s, "E7", "=XLOOKUP(\"fig\",A2:A5,B2:B5,1/0)");
+        // A lookup string is literal, not COUNTIF criteria.
+        set(&mut s, "E8", "=XLOOKUP(\">5\",A2:A5,B2:B5)");
+        set(&mut s, "E9", "=VLOOKUP(\">5\",A2:C5,2,FALSE)");
+        assert_eq!(num(&s, "E1"), 3.0);
+        assert_eq!(num(&s, "E2"), 10.0);
+        assert_eq!(num(&s, "E3"), 6.0);
+        assert_eq!(val(&s, "E4"), CellValue::Text("none".into()));
+        assert_eq!(val(&s, "E5"), CellValue::Error("#N/A".into()));
+        assert_eq!(num(&s, "E6"), 4.0);
+        assert_eq!(val(&s, "E7"), CellValue::Error("#DIV/0!".into()));
+        assert_eq!(num(&s, "E8"), 99.0);
+        assert_eq!(num(&s, "E9"), 99.0);
+
+        // Next smaller / next larger over numeric thresholds,
+        // binary search modes, and strict type equality (the
+        // number 5 does not match the text "5").
+        let mut t = Sheet::from_csv("t", "0,0\n10,5\n20,10\n'5,77\n");
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        set(&mut t, "D1", "=XLOOKUP(15,A1:A3,B1:B3,\"none\",-1)");
+        set(&mut t, "D2", "=XLOOKUP(15,A1:A3,B1:B3,\"none\",1)");
+        set(&mut t, "D3", "=XLOOKUP(10,A1:A3,B1:B3,\"none\",-1,2)");
+        set(&mut t, "D4", "=XLOOKUP(-1,A1:A3,B1:B3,\"none\",-1)");
+        set(&mut t, "D5", "=XLOOKUP(99,A1:A3,B1:B3,\"none\",1)");
+        set(&mut t, "D6", "=XLOOKUP(5,A4:A4,B4:B4,\"none\")");
+        assert_eq!(num(&t, "D1"), 5.0);
+        assert_eq!(num(&t, "D2"), 10.0);
+        assert_eq!(num(&t, "D3"), 5.0);
+        assert_eq!(val(&t, "D4"), CellValue::Text("none".into()));
+        assert_eq!(val(&t, "D5"), CellValue::Text("none".into()));
+        assert_eq!(val(&t, "D6"), CellValue::Text("none".into()));
+
+        // Wildcards: * and ? match, ~ escapes them literally.
+        let mut w = Sheet::from_csv("t", "pear,1\na*b,2\nplum,3\n");
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        set(&mut w, "D1", "=XLOOKUP(\"p*r\",A1:A3,B1:B3,\"none\",2)");
+        set(&mut w, "D2", "=XLOOKUP(\"p?um\",A1:A3,B1:B3,\"none\",2)");
+        set(&mut w, "D3", "=XLOOKUP(\"a~*b\",A1:A3,B1:B3,\"none\",2)");
+        set(&mut w, "D4", "=XLOOKUP(\"a*b\",A1:A3,B1:B3,\"none\",0)");
+        assert_eq!(num(&w, "D1"), 1.0);
+        assert_eq!(num(&w, "D2"), 3.0);
+        assert_eq!(num(&w, "D3"), 2.0);
+        assert_eq!(num(&w, "D4"), 2.0);
+
+        // Horizontal arrays work the same way.
+        set(&mut w, "D5", "=XLOOKUP(\"plum\",A1:A3,B1:B3)");
+        assert_eq!(num(&w, "D5"), 3.0);
+
+        // Malformed / invalid calls are honest errors, no panic:
+        // wrong arity, mismatched lengths, 2-D arrays (no spill
+        // model), invalid modes, and unparseable formulas.
+        for (addr, formula, err) in [
+            ("F1", "=XLOOKUP(\"pear\",A1:A3)", "#VALUE!"),
+            ("F2", "=XLOOKUP(\"pear\",A1:A3,B1:B2)", "#VALUE!"),
+            ("F3", "=XLOOKUP(\"pear\",A1:B3,B1:B3)", "#VALUE!"),
+            ("F4", "=XLOOKUP(\"pear\",A1:A3,B1:B3,\"x\",3)", "#VALUE!"),
+            ("F5", "=XLOOKUP(\"pear\",A1:A3,B1:B3,\"x\",0,0)", "#VALUE!"),
+            ("F6", "=XLOOKUP(", "#VALUE!"),
+            ("F7", "=XLOOKUP(\"pear\",A1:A3,B1:B3,)", "#VALUE!"),
+        ] {
+            set(&mut w, addr, formula);
+            assert_eq!(val(&w, addr), CellValue::Error(err.into()), "{formula}");
+        }
+
+        // HLOOKUP: exact and approximate over the first row.
+        let mut h = Sheet::from_csv("t", "0,10,20\n0,5,10\nitem,pear,fig\n");
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        set(&mut h, "E1", "=HLOOKUP(10,A1:C3,2,FALSE)");
+        set(&mut h, "E2", "=HLOOKUP(15,A1:C3,2)");
+        set(&mut h, "E3", "=HLOOKUP(20,A1:C3,3,TRUE)");
+        set(&mut h, "E4", "=HLOOKUP(99,A1:C3,2,FALSE)");
+        set(&mut h, "E5", "=HLOOKUP(10,A1:C3,4,FALSE)");
+        set(&mut h, "E6", "=HLOOKUP(10,A1:C3,0,FALSE)");
+        set(&mut h, "E7", "=HLOOKUP(\"pear\")");
+        assert_eq!(num(&h, "E1"), 5.0);
+        assert_eq!(num(&h, "E2"), 5.0);
+        assert_eq!(val(&h, "E3"), CellValue::Text("fig".into()));
+        assert_eq!(val(&h, "E4"), CellValue::Error("#N/A".into()));
+        assert_eq!(val(&h, "E5"), CellValue::Error("#REF!".into()));
+        assert_eq!(val(&h, "E6"), CellValue::Error("#REF!".into()));
+        assert_eq!(val(&h, "E7"), CellValue::Error("#VALUE!".into()));
     }
 
     #[test]

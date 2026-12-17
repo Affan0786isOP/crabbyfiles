@@ -4,10 +4,10 @@
 //! alarms) so behaviour is deterministic under test; the GUI
 //! supplies wall/monotonic time.
 //!
-//! Honest limits, labelled in the UI: world-clock offsets are
-//! DST uses current rule families, not a full tz database (see `dst`), and alarms
-//! only ring while Crabby Clock is running (there is no system
-//! alarm service wired up yet).
+//! Honest limits, labelled in the UI: world-clock DST uses
+//! current rule families, not a full tz database (see `dst`),
+//! and alarms only ring while Crabby Clock is running (there
+//! is no system alarm service wired up yet).
 
 use crate::time::{civil_from_unix, days_from_civil, weekday_from_days};
 
@@ -20,7 +20,7 @@ pub struct Lap {
     pub total_ms: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stopwatch {
     accumulated_ms: i64,
     started_at_ms: Option<i64>,
@@ -74,6 +74,27 @@ impl Stopwatch {
     }
     pub fn slowest_lap(&self) -> Option<Lap> {
         self.laps.iter().max_by_key(|l| l.lap_ms).copied()
+    }
+    /// Accumulated time before the current run segment, ms
+    /// (for persistence).
+    pub fn accumulated_ms(&self) -> i64 {
+        self.accumulated_ms
+    }
+    /// Wall-clock start of the current run segment, if running
+    /// (for persistence; a running stopwatch keeps counting
+    /// across a restart, like a running timer).
+    pub fn started_at_ms(&self) -> Option<i64> {
+        self.started_at_ms
+    }
+    /// Rebuild from persisted state. Negative values clamp to
+    /// zero; laps are taken as stored (the store parser
+    /// validates their consistency).
+    pub fn restore(accumulated_ms: i64, started_at_ms: Option<i64>, laps: Vec<Lap>) -> Self {
+        Self {
+            accumulated_ms: accumulated_ms.max(0),
+            started_at_ms: started_at_ms.filter(|t| *t >= 0),
+            laps,
+        }
     }
     pub fn average_lap_ms(&self) -> Option<i64> {
         if self.laps.is_empty() {
@@ -368,7 +389,7 @@ pub fn missed_alarms<'a>(
 
 // ---------- world clock ----------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldCity {
     pub name: &'static str,
     pub country: &'static str,
@@ -716,6 +737,28 @@ pub fn search_cities(query: &str) -> Vec<&'static WorldCity> {
                 || c.country.to_ascii_lowercase().contains(&q)
         })
         .collect()
+}
+
+/// Pinned-first ordering: pinned cities (by name) move ahead
+/// of the rest in pin order; the rest keep their incoming
+/// order (curated or west-to-east). Unknown pinned names are
+/// ignored here but kept in the store, so a catalogue change
+/// does not silently drop a user's pins.
+pub fn pinned_first<'a>(cities: Vec<&'a WorldCity>, pinned: &[String]) -> Vec<&'a WorldCity> {
+    if pinned.is_empty() {
+        return cities;
+    }
+    let mut front: Vec<&WorldCity> = pinned
+        .iter()
+        .filter_map(|name| cities.iter().find(|c| c.name == name).copied())
+        .collect();
+    front.dedup_by(|a, b| a.name == b.name);
+    let mut back: Vec<&WorldCity> = cities
+        .into_iter()
+        .filter(|c| !pinned.iter().any(|name| name == c.name))
+        .collect();
+    front.append(&mut back);
+    front
 }
 
 // ---------- focus sessions (pomodoro cycles) ----------
@@ -1163,6 +1206,31 @@ mod tests {
         t.pause(10_000);
         assert_eq!(t.extend(99_000, 30_000), 140_000);
         assert!((t.remaining_fraction(99_000) - 140.0 / 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn pinned_first_is_stable_and_stopwatch_restores() {
+        let all: Vec<&WorldCity> = WORLD_CITIES.iter().collect();
+        let pinned = vec!["Tokyo".to_string(), "London".to_string(), "Atlantis".into()];
+        let ordered = pinned_first(all.clone(), &pinned);
+        // Pinned group keeps pin order (Tokyo pinned first),
+        // then the rest in catalogue order.
+        assert_eq!(ordered[0].name, "Tokyo");
+        assert_eq!(ordered[1].name, "London");
+        assert_eq!(ordered[2].name, "Honolulu");
+        assert_eq!(ordered.len(), all.len());
+        assert_eq!(pinned_first(all.clone(), &[]), all);
+        // Running stopwatch restores and keeps counting.
+        let mut sw = Stopwatch::new();
+        sw.start(1_000);
+        sw.lap(11_000);
+        let back = Stopwatch::restore(sw.accumulated_ms(), sw.started_at_ms(), sw.laps.clone());
+        assert!(back.is_running());
+        assert_eq!(back.elapsed_ms(21_000), 20_000);
+        assert_eq!(back.laps.len(), 1);
+        // Paused restore freezes at the accumulated time.
+        let paused = Stopwatch::restore(5_000, None, Vec::new());
+        assert_eq!(paused.elapsed_ms(999_000), 5_000);
     }
 
     #[test]

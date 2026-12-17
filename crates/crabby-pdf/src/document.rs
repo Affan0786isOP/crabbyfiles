@@ -470,6 +470,75 @@ mod tests {
     }
 
     #[test]
+    fn opens_qpdf_producer_corpus_end_to_end() {
+        // qpdf producer corpus (Remaining #3): the LibreOffice
+        // producer fixture rewritten by pikepdf 10.18.4 /
+        // libqpdf 12.4.2 (fixture tool only, venv outside repo):
+        //   qpdf-linearized.pdf        save(linearize=True,
+        //                              deterministic_id=True)
+        //   qpdf-aes256-r6.pdf         Encryption(owner=
+        //     "crabby-owner", user="crabby-user", R=6, aes=True)
+        //   qpdf-objstm.pdf            ObjectStreamMode.generate
+        //   qpdf-linearized-aes256.pdf linearize + R6 as above
+        // Cross-checked with poppler: pdfinfo reports 2 pages,
+        // Optimized: yes for linearized, Encrypted AES-256 for
+        // R6 with the user password; pdftotext extracts the
+        // producer text from every shape. Acrobat itself is
+        // still untested (no Acrobat on the VM).
+        let lin = include_bytes!("../tests/fixtures/qpdf-linearized.pdf");
+        let doc = Document::open_bytes(lin).unwrap();
+        assert_eq!(doc.title, "CrabbyFiles Producer Corpus");
+        assert_eq!(doc.page_count(), 2);
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        let lin_info = doc.linearization().expect("qpdf linearization reported");
+        assert!(
+            lin_info.warnings.is_empty(),
+            "qpdf hint tables validate clean: {:?}",
+            lin_info.warnings
+        );
+        assert!(doc.page_text(0).contains("Archive Results"));
+        assert!(doc.page_text(1).contains("Second Page Notes"));
+
+        let enc = include_bytes!("../tests/fixtures/qpdf-aes256-r6.pdf");
+        assert!(matches!(
+            Document::open_bytes(enc),
+            Err(OpenError::PasswordRequired)
+        ));
+        assert!(matches!(
+            Document::open_bytes_with_password(enc, b"nope"),
+            Err(OpenError::WrongPassword)
+        ));
+        for (password, who) in [
+            (b"crabby-user".as_slice(), "user password"),
+            (b"crabby-owner".as_slice(), "owner password"),
+        ] {
+            let doc = Document::open_bytes_with_password(enc, password).unwrap();
+            let info = doc.encryption.as_ref().expect("encryption reported");
+            assert_eq!(info.revision, 6);
+            assert_eq!(info.label(), "AES-256, R6");
+            assert_eq!(info.authenticated_as, who);
+            assert_eq!(doc.title, "CrabbyFiles Producer Corpus");
+            assert_eq!(doc.page_count(), 2);
+            assert!(doc.page_text(0).contains("café"), "{:?}", doc.page_text(0));
+            assert!(doc.page_text(1).contains("Sphinx of black quartz"));
+        }
+
+        let objstm = include_bytes!("../tests/fixtures/qpdf-objstm.pdf");
+        let doc = Document::open_bytes(objstm).unwrap();
+        assert_eq!(doc.page_count(), 2);
+        assert!(doc.compressed_objects() > 0, "qpdf object streams seen");
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        assert!(doc.page_text(0).contains("Archive Results"));
+
+        let both = include_bytes!("../tests/fixtures/qpdf-linearized-aes256.pdf");
+        let doc = Document::open_bytes_with_password(both, b"crabby-user").unwrap();
+        assert_eq!(doc.encryption.as_ref().unwrap().revision, 6);
+        assert!(doc.linearization().is_some(), "linearized R6 reported");
+        assert_eq!(doc.page_count(), 2);
+        assert!(doc.page_text(1).contains("Second Page Notes"));
+    }
+
+    #[test]
     fn opens_object_stream_document_end_to_end() {
         // Catalog/pages/outline/form/Info inside an ObjStm
         // behind an xref stream: render, outline, search text

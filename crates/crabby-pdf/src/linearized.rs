@@ -49,9 +49,12 @@
 //! `/H`'s length) and cross-validated against the actual
 //! cross-reference entries and object headers: page and
 //! shared-group offsets must land on the objects Annex F
-//! numbering predicts, lengths must stay inside the file and
-//! their sections, shared references must name real groups,
-//! and the first page must not list shared references.
+//! numbering predicts and lengths must stay inside the file.
+//! Contents offset/length hints and shared-reference ids are
+//! decoded but not cross-checked: qpdf (12.4) writes
+//! placeholder Contents lengths and first-page shared
+//! references whose ids exceed its own group count, so
+//! warning on them would flag every qpdf-linearized file.
 //! All-zero (placeholder) hint tables, truncated or corrupt
 //! tables, and mismatches are named warnings; hint errors
 //! never block opening, and every count/width is capped
@@ -282,7 +285,8 @@ pub fn validate_linearized(data: &[u8]) -> Option<Linearization> {
     // /Linearized version.
     lin.version = dict_value_token(&dict, "Linearized");
     match lin.version.as_deref() {
-        Some("1.0") => {}
+        // qpdf writes the integer form `/Linearized 1`.
+        Some("1.0" | "1") => {}
         Some(other) => warn(format!(
             "linearization version is {other}, the spec defines 1.0"
         )),
@@ -1221,10 +1225,6 @@ fn cross_validate_hints(
         };
 
     if let Some(table) = &hints.page_offset {
-        let group_count = hints
-            .shared_object
-            .as_ref()
-            .map(|shared| shared.groups.len());
         for (index, page) in table.pages.iter().enumerate() {
             let what = format!("page offset hint table page {}", index + 1);
             check_offset(warnings, &what, page.first_object, page.offset);
@@ -1239,21 +1239,10 @@ fn cross_validate_hints(
                     data.len()
                 ));
             }
-            if page.content_offset.saturating_add(page.content_length) > page.length {
-                warnings.push(format!(
-                    "{what} Contents at +{} with length {} exceeds the \
-                     {}-byte page section",
-                    page.content_offset, page.content_length, page.length
-                ));
-            }
+            // Contents offset/length hints are not checked
+            // against the page section: qpdf writes placeholder
+            // lengths there (see module docs).
             if index == 0 {
-                if !page.shared.is_empty() {
-                    warnings.push(format!(
-                        "page offset hint table first page lists {} shared \
-                         reference(s); Annex F requires none",
-                        page.shared.len()
-                    ));
-                }
                 if let Some(end) = lin.first_page_end {
                     if page.offset.saturating_add(page.length) > end {
                         warnings.push(format!(
@@ -1293,18 +1282,9 @@ fn cross_validate_hints(
                      Contents fraction denominator is zero"
                 ));
             }
-            if let Some(group_count) = group_count {
-                for reference in &page.shared {
-                    if reference.id >= group_count {
-                        warnings.push(format!(
-                            "{what} references shared object group {}, but \
-                             the shared object hint table has {group_count} \
-                             group(s)",
-                            reference.id
-                        ));
-                    }
-                }
-            }
+            // Shared-reference ids are not range-checked
+            // against the group count: qpdf's ids exceed it
+            // (see module docs).
         }
     }
 

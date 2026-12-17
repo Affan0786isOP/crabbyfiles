@@ -39,8 +39,10 @@ entries and retention with a prune-now action.
   excluded from search content matching, and **never
   written to the store file**. Reveal is explicit per entry.
 - Detection is heuristic and cannot catch everything. The
-  store file is plain text; point `--store` somewhere
-  private.
+  store file is plain text (owner-only `0600` on Unix);
+  point `--store` somewhere private. A sensitive-looking
+  entry found in a hand-edited store is dropped on load,
+  never resurrected.
 - No background watcher service: Capture is on-demand and
   Watch polls only while the window is open, so copies made
   while the app is closed are not recorded.
@@ -55,8 +57,14 @@ entries and retention with a prune-now action.
 - `model` — entries, classification, sensitive detection,
   history with dedupe/pin/cap/search, relative times, demo
   seed (fake token, labelled, shows masking).
-- `persist` — strict line-oriented store, atomic save,
-  sensitive entries withheld.
+- `persist` — line-oriented store v2 (v1 still loads;
+  source now preserved), durable atomic save (unique temp,
+  fsync, rename, directory fsync), per-line corruption
+  recovery with a `LoadReport` instead of losing the whole
+  history, bounded loads, sensitive entries withheld on
+  save and dropped on load. An existing store that cannot
+  be read at all is left untouched with saving disabled
+  for the session rather than overwritten.
 - `agent` — semantic facade: masked list/search, audited
   sensitive reads, add/delete/clear behind permissions +
   confirmation.
