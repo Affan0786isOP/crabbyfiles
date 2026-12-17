@@ -2,7 +2,7 @@
 
 Status: core logic implemented in `src/sync.rs` (manifest, hashing,
 vector clocks, three-way merge planner, blob dedupe) and unit-tested.
-No transport is wired yet; this document is the contract a transport
+The folder transport is wired (`src/transport.rs`, GUI Library panel + `--sync-folder`); this document is the contract any further transport
 must implement. Nothing here claims a live sync service exists.
 
 ## Goals

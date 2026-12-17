@@ -1,0 +1,69 @@
+{
+  "generated_from": "apps/viewer/app.toml",
+  "name": "Crabby Viewer",
+  "package_id": "crabby-viewer",
+  "crate_name": "crabby-image-viewer",
+  "version": "0.2.0",
+  "tag_prefix": "viewer-v",
+  "update_channel": "viewer-stable",
+  "short_description": "A fast photo viewer with zoom, gallery and EXIF \u2014 pure Rust, no frameworks.",
+  "long_description_status": "hand-written",
+  "keywords": [
+    "image viewer",
+    "photo viewer",
+    "exif"
+  ],
+  "category": "image-viewer",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/viewer",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "png",
+      "jpg",
+      "jpeg",
+      "gif",
+      "bmp",
+      "webp",
+      "tif",
+      "tiff",
+      "svg",
+      "qoi",
+      "tga",
+      "ppm",
+      "pgm",
+      "pbm"
+    ],
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+      "image/bmp",
+      "image/tiff",
+      "image/svg+xml",
+      "image/x-qoi",
+      "image/x-tga"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-image-viewer.svg",
+  "honest_limits": [
+    "Crate/package id is crabby-image-viewer today; crabby-viewer is the target id.",
+    "Not yet released as a standalone download.",
+    "AVIF/HEIC are not decoded (no AV1/HEVC decoder); opening one is a named refusal, and the gallery never lists them.",
+    "ICC mAB/mBA and non-RGB profiles are reported by name and left unconverted.",
+    "Chrome i18n covers toolbar/empty-state labels (en/fr/de/es); status and panel prose is English."
+  ],
+  "owner_todo": [
+    "Confirm package-id rename crabby-image-viewer -> crabby-viewer, or keep crate id as package id (chief/brand decision)."
+  ],
+  "long_description": "Crabby Viewer opens photos fast and keeps them honest: gallery and albums over your folders, zoom/pan/rotate, EXIF and ICC colour management (matrix/TRC and A2B0 LUT profiles converted to sRGB), animated GIF/WebP/APNG, multi-page TIFF, QOI/TGA/SVG, non-destructive edits with sidecar undo, slideshow, recents, and Light/Dark/Glass themes. Pure Rust on the Crabby engine, no frameworks, no webview, no telemetry."
+}

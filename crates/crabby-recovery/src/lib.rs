@@ -1673,7 +1673,17 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+    // Spreadsheet formula-injection guard: provider/point labels
+    // are scan data, so a leading = + - @ (or tab/CR) is quoted
+    // with a leading apostrophe before any CSV quoting.
+    let guarded;
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        guarded = format!("'{s}");
+        &guarded
+    } else {
+        s
+    };
+    if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -2249,8 +2259,12 @@ Usage: crabby-recovery [--theme light|dark|glass] [--section points|backup|start
   --render <path>   Render one frame headlessly to a PNG and exit
                     (env CRABBY_RECOVERY_RENDER works too)
   --dialog <name>   Open a dialog at start (create|drive|reset; for QA)
+  --locale <name>   UI language en|fr|de|es (default: persisted pref,
+                    else env CRABBY_RECOVERY_LOCALE/LC_ALL/LANG, else en)
   --once            Print a one-shot recovery report to stdout and exit
   --json            Print the agent-API summary as JSON and exit
+  --export-csv      Print the inventory CSV (providers/points/backups)
+                    to stdout and exit
   --demo            Use clearly-labelled sample data (layout QA only)
   --help            This text
 
@@ -2829,6 +2843,11 @@ mod tests {
         let csv = export_inventory_csv(&state);
         assert!(csv.starts_with("kind,id,provider"));
         assert!(csv.contains("sample_data"));
+        // Formula-injection guard + CR quoting on scan-derived text.
+        assert_eq!(csv_field("=2+5"), "'=2+5");
+        assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("plain"), "plain");
         let mut req = AgentRequest::new("recovery.plan_retention");
         req.label = "2".into();
         let plan = agent_dispatch(&state, Actor::Agent, &perms, &req, &mut audit);

@@ -1,0 +1,29 @@
+{
+  "generated_from": "apps/pdf/app.toml",
+  "name": "Crabby PDF",
+  "slug": "pdf",
+  "tier": 1,
+  "pitch": "A lightweight PDF reader with editor-lite tools, rendered by Crabby's own engine \u2014 no C, no frameworks.",
+  "category": "document-viewer",
+  "accent": "#D64545",
+  "icon_master": "assets/icons/suite/crabby-pdf.svg",
+  "path": "/apps/pdf",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/pdf",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-pdf",
+  "honest_limits": [
+    "Editor-lite only; not a full PDF editor.",
+    "Not yet released as a standalone download.",
+    "Acrobat-produced corpus and real screen-reader proof still owed.",
+    "Search rectangles are glyph-weighted estimates, not exact glyph boxes."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby PDF opens, searches, annotates, fills forms in, signs and prints PDFs with Crabby's own pure-Rust engine. It handles encrypted and linearized files, optional-content layers, embedded attachments (including inline filespecs) and AcroForms, with keyboard/screen-reader semantics and en/fr/de/es chrome. Editor-lite by design."
+}
