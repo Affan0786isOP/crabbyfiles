@@ -363,7 +363,9 @@ impl SemanticApp for TerminalApp {
                     ("tabs", Json::Num(h.tabs as f64)),
                     (
                         "active_tab",
-                        h.active_tab.map(|i| Json::Num(i as f64)).unwrap_or(Json::Null),
+                        h.active_tab
+                            .map(|i| Json::Num(i as f64))
+                            .unwrap_or(Json::Null),
                     ),
                     ("exited_tabs", Json::Num(h.exited_tabs as f64)),
                     ("scrollback_lines", Json::Num(h.scrollback_lines as f64)),

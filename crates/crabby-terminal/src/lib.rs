@@ -26,7 +26,6 @@ pub use agent::{
     HealthInfo, ProfileInfo, TabSummary,
 };
 
-
 #[allow(dead_code)] // embedded-pane surface we do not all use
 #[path = "../../app/src/terminal.rs"]
 pub mod core;

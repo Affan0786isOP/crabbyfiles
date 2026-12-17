@@ -1390,7 +1390,10 @@ mod tests {
         assert_eq!(h.active_tab, None);
         assert_eq!(h.tab_cap, MAX_TABS);
         assert!(!h.can_read_output && !h.can_control && !h.can_execute);
-        assert!(api.actions().iter().any(|a| a.name == "health" && a.allowed));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "health" && a.allowed));
         let denied = AgentApi::empty(AgentPermissions {
             can_read: false,
             ..Default::default()

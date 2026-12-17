@@ -276,11 +276,14 @@ usage), never silently ignored. `--help` prints usage;
   state on this Linux VM (no `pwsh` here).
 - Not yet: packaging/installer entry; settings beyond font
   size and theme (the panel deliberately has no inert
-  controls). UI strings are English-only in the standalone
-  crate: the suite i18n catalog lives in the app crate, so
-  localizing this binary needs that catalog extracted to a
-  shared crate (cross-lane, chief) — the `i18n` shim in
-  `lib.rs` is the seam. Block selection
+  controls). Chrome is localized en/fr/de/es in
+  `src/i18n.rs` (Leap-1): `--locale en|fr|de|es` (unsupported
+  exits 2), else `CRABBY_TERMINAL_LOCALE`, `CRABBY_LOCALE`,
+  `LC_ALL`, `LANG`. Shell output, profile names and engine
+  diagnostics stay as written; native-speaker review owed.
+  Standalone identity/manifest: `apps/terminal/app.toml`
+  (hand-written long description, no file associations
+  claimed, not yet standalone-released). Block selection
   is standalone-terminal only; the embedded CrabbyFiles pane
   still selects linearly. Selection uses absolute line
   coordinates and re-anchors when scrollback trims at its
@@ -295,10 +298,12 @@ usage), never silently ignored. `--help` prints usage;
 `src/agent.rs` is a semantic agent facade (suite pattern:
 explicit permissions, confirmation, audit; library only, no
 MCP/network transport). Default grant is read-only tab
-metadata. Screen text/titles/cwd need the separate
+metadata, plus `health` (counts/posture only — no titles,
+paths or output). Screen text/titles/cwd need the separate
 `can_read_output` grant on top of `can_read` (audited, counts
-only in the audit; control characters are stripped from
-returned titles/cwd/screen text). Opening a shell tab or
+only in the audit; control and bidi/zero-width format
+characters are stripped from returned titles/cwd/screen
+text so hostile output cannot spoof the host). Opening a shell tab or
 running a program needs the separate `can_execute` grant
 plus explicit confirmation on every call, and spawning
 refuses past 64 tabs; `run_argv` spawns one program directly

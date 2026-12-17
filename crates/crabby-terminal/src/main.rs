@@ -360,11 +360,13 @@ impl App {
         }
         let tab = TabSession::spawn(kind, resolve_current(kind), &self.cwd, cols, rows);
         self.tabs.push(tab);
-        if self
-            .notice
-            .as_deref()
-            .is_some_and(|n| *n == trf(self.locale, "tab_limit_notice", &[("max", &MAX_TABS.to_string())]))
-        {
+        if self.notice.as_deref().is_some_and(|n| {
+            *n == trf(
+                self.locale,
+                "tab_limit_notice",
+                &[("max", &MAX_TABS.to_string())],
+            )
+        }) {
             self.notice = None;
         }
         true
@@ -1527,7 +1529,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             nr,
             "new-tab",
             HitMeta::button(if at_cap {
-                trf(app.locale, "new_tab_limit", &[("max", &MAX_TABS.to_string())])
+                trf(
+                    app.locale,
+                    "new_tab_limit",
+                    &[("max", &MAX_TABS.to_string())],
+                )
             } else {
                 tr(app.locale, "new_tab").to_string()
             })
@@ -1588,17 +1594,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 SplitOrientation::SideBySide => "split-right",
                 SplitOrientation::Stacked => "split-down",
             },
-            HitMeta::button(tr(app.locale, match orientation { SplitOrientation::SideBySide => "split_right", SplitOrientation::Stacked => "split_down" }))
-                .role(Role::ToggleButton)
-                .checked(active_split)
-                .access_key(match orientation {
-                    SplitOrientation::SideBySide => 'r',
-                    SplitOrientation::Stacked => 'd',
-                })
-                .shortcut(match orientation {
-                    SplitOrientation::SideBySide => "Alt+Shift+=",
-                    SplitOrientation::Stacked => "Alt+Shift+-",
-                }),
+            HitMeta::button(tr(
+                app.locale,
+                match orientation {
+                    SplitOrientation::SideBySide => "split_right",
+                    SplitOrientation::Stacked => "split_down",
+                },
+            ))
+            .role(Role::ToggleButton)
+            .checked(active_split)
+            .access_key(match orientation {
+                SplitOrientation::SideBySide => 'r',
+                SplitOrientation::Stacked => 'd',
+            })
+            .shortcut(match orientation {
+                SplitOrientation::SideBySide => "Alt+Shift+=",
+                SplitOrientation::Stacked => "Alt+Shift+-",
+            }),
         );
         let label = tr(
             app.locale,
@@ -1880,7 +1892,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     app.locale,
                     "match_of",
                     &[
-                        ("current", &app.find_current.map(|i| i + 1).unwrap_or(0).to_string()),
+                        (
+                            "current",
+                            &app.find_current.map(|i| i + 1).unwrap_or(0).to_string(),
+                        ),
                         ("total", &app.find_matches.len().to_string()),
                     ],
                 )
@@ -1900,7 +1915,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 HitMeta::button(if app.find_query.is_empty() {
                     tr(app.locale, "find_placeholder").to_string()
                 } else {
-                    trf(app.locale, "find_query_label", &[("query", &app.find_query)])
+                    trf(
+                        app.locale,
+                        "find_query_label",
+                        &[("query", &app.find_query)],
+                    )
                 })
                 .role(Role::TextField)
                 .access_key('f')
@@ -1911,7 +1930,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 (next, "find-next", "next_match"),
                 (close, "find-close", "close_find"),
             ] {
-                app.hits.push_semantic(r, id, HitMeta::button(tr(app.locale, name_key)));
+                app.hits
+                    .push_semantic(r, id, HitMeta::button(tr(app.locale, name_key)));
             }
             app.hits.push_semantic(
                 case_btn,
@@ -2085,7 +2105,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 app.hits.push_semantic(
                     r,
                     id,
-                    HitMeta::button(tr(app.locale, name)).shortcut(shortcut).disabled(at_limit),
+                    HitMeta::button(tr(app.locale, name))
+                        .shortcut(shortcut)
+                        .disabled(at_limit),
                 );
                 let label = text.fit(label, 14.0, r.width() - 8.0);
                 text.draw(
@@ -2173,7 +2195,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             })
             .sum();
         let link_note = if link_count > 0 {
-            trf(app.locale, "links_count", &[("count", &link_count.to_string())])
+            trf(
+                app.locale,
+                "links_count",
+                &[("count", &link_count.to_string())],
+            )
         } else {
             String::new()
         };

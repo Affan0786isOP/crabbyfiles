@@ -96,7 +96,13 @@ pub fn current() -> Locale {
 }
 
 /// One catalog row: (key, en, fr, de, es).
-type Row = (&'static str, &'static str, &'static str, &'static str, &'static str);
+type Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
 
 const CATALOG: &[Row] = &[
     ("settings", "Settings", "Paramètres", "Einstellungen", "Ajustes"),
@@ -219,7 +225,23 @@ mod tests {
                 assert!(!text.trim().is_empty(), "{} missing {:?}", row.0, locale);
                 assert_eq!(tr(locale, row.0), text);
                 // Placeholders must survive translation.
-                for ph in ["{max}", "{title}", "{profile}", "{hidden}", "{query}", "{current}", "{total}", "{mode}", "{size}", "{theme}", "{min}", "{default}", "{code}", "{count}", "{error}"] {
+                for ph in [
+                    "{max}",
+                    "{title}",
+                    "{profile}",
+                    "{hidden}",
+                    "{query}",
+                    "{current}",
+                    "{total}",
+                    "{mode}",
+                    "{size}",
+                    "{theme}",
+                    "{min}",
+                    "{default}",
+                    "{code}",
+                    "{count}",
+                    "{error}",
+                ] {
                     assert_eq!(
                         row.1.contains(ph),
                         text.contains(ph),
