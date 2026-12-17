@@ -20,7 +20,12 @@ cargo run --manifest-path crates/crabby-notifications/Cargo.toml
 cargo run --manifest-path crates/crabby-notifications/Cargo.toml -- --demo
 cargo run --manifest-path crates/crabby-notifications/Cargo.toml -- --store ~/notifications.crabby
 cargo run --manifest-path crates/crabby-notifications/Cargo.toml -- --theme glass --dialog details --render out.png
+CRABBY_NOTIFICATIONS_RENDER_STATE=history cargo run --manifest-path crates/crabby-notifications/Cargo.toml -- --theme dark --render out.png
 ```
+
+Render states (`history`, `apps`, `dnd`) drive the frozen
+demo through the real tab/toggle/focus paths for the
+screenshot gallery; unknown names leave the demo untouched.
 
 Inbox, history, permissions and focus settings persist only
 with `--store PATH` (atomic write-temp-then-rename). `--demo`

@@ -14,10 +14,9 @@
 //!   `didSave`,
 //!   publish-diagnostics, hover (plaintext/markdown), completion
 //!   (no snippet support claimed), definition with link support,
-//!   find-all-references, document + range formatting,
-//!   `workspace/configuration`
-//!   (answered with nulls: we have no settings to give), UTF-16
-//!   positions.
+//!   find-all-references, rename (with prepareRename), document
+//!   + range formatting, `workspace/configuration` (answered
+//!   with nulls: we have no settings to give), UTF-16 positions.
 //! - `textDocument/didOpen|didChange|didClose|didSave` with
 //!   per-document version tracking; unchanged text is not resent.
 //!   Sync follows the server's declared `textDocumentSync`
@@ -58,6 +57,27 @@
 //!   dynamic `client/registerCapability` registration (tracked,
 //!   and dropped on unregister) — the request is not sent to a
 //!   server that never offered it.
+//! - `textDocument/prepareRename` + `textDocument/rename`
+//!   (F2 in the binary): gated on the server offering rename
+//!   (static `renameProvider` or dynamic registration);
+//!   prepareRename is only asked when the server says it
+//!   supports it (`prepareProvider`), and its range/placeholder
+//!   seed the prompt. A null prepare result means "not
+//!   renameable here" and no prompt opens. The returned
+//!   `WorkspaceEdit` is parsed strictly by
+//!   [`parse_workspace_edit`]: both `changes` and
+//!   `documentChanges` text edits (annotated edits included;
+//!   annotations themselves are not honoured — the rename is
+//!   user-initiated and every edit is shown as a dirty tab),
+//!   merged per URI and capped. Resource operations
+//!   (create/rename/delete file) are refused by name, never
+//!   half-applied: no `resourceOperations` are advertised, so
+//!   a server sending them is out of contract. The binary
+//!   validates the whole edit against every affected file
+//!   before mutating any tab (all-or-nothing), opens closed
+//!   files as tabs instead of writing them silently, and
+//!   leaves every touched tab dirty for the user to save —
+//!   rename never writes to disk by itself.
 //! - Server-to-client requests: `workspace/configuration`,
 //!   `window/workDoneProgress/create` and capability
 //!   register/unregister are acknowledged; `workspace/applyEdit`
@@ -66,11 +86,12 @@
 //! - UTF-16 code-unit position <-> byte offset conversion and
 //!   `file://` URI percent-encoding/decoding.
 //!
-//! Not implemented (not advertised): rename,
-//! code actions, semantic tokens, workspace edits
-//! (`workspace/applyEdit` is still refused; formatting edits are
-//! applied only for the document the user asked to format),
-//! watched-files, snippet completion items, on-type formatting.
+//! Not implemented (not advertised): code actions, semantic
+//! tokens, server-initiated workspace edits
+//! (`workspace/applyEdit` is still refused; only edits the user
+//! asked for — formatting, rename — are applied, in memory),
+//! resource operations in rename edits, watched-files, snippet
+//! completion items, on-type formatting.
 //! Requests are synchronous-with-timeout from the caller's point
 //! of view; diagnostics/notifications are drained non-blockingly
 //! via [`LspClient::poll`].
@@ -742,6 +763,11 @@ pub fn parse_text_edits(result: &Json) -> Result<Vec<TextEdit>, String> {
             items.len()
         ));
     }
+    parse_text_edit_items(items)
+}
+
+/// Strict `TextEdit[]` items (shared by formatting and rename).
+fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
     items
         .iter()
         .enumerate()
@@ -763,6 +789,143 @@ pub fn parse_text_edits(result: &Json) -> Result<Vec<TextEdit>, String> {
             })
         })
         .collect()
+}
+
+/// A parsed rename `WorkspaceEdit`: text edits grouped by
+/// document URI, sorted by URI, duplicates merged. Resource
+/// operations never appear here — they are refused at parse.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceEdit {
+    pub changes: Vec<(String, Vec<TextEdit>)>,
+}
+
+impl WorkspaceEdit {
+    pub fn edit_count(&self) -> usize {
+        self.changes.iter().map(|(_, edits)| edits.len()).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.edit_count() == 0
+    }
+}
+
+/// Most files one rename may touch; more is treated as a broken
+/// server, not obeyed (the binary would open that many tabs).
+pub const MAX_RENAME_FILES: usize = 512;
+
+/// Parse a rename result: `null` (server declined — an error the
+/// caller reports, not a silent no-op) or a `WorkspaceEdit` with
+/// `changes` and/or `documentChanges`. Strict like formatting:
+/// one malformed entry fails the whole edit, because applying a
+/// subset of a rename leaves the code broken. `documentChanges`
+/// resource operations (`kind: create|rename|delete`) are
+/// refused by name; annotated text edits are accepted with the
+/// annotation ignored (not advertised as honoured).
+pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
+    if result.is_null() {
+        return Err("server returned no rename edit".into());
+    }
+    let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
+    let mut total = 0usize;
+    let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
+                   uri: &str,
+                   edits: Vec<TextEdit>|
+     -> Result<(), String> {
+        total += edits.len();
+        if total > MAX_TEXT_EDITS {
+            return Err(format!(
+                "rename returned over the {MAX_TEXT_EDITS} edit cap"
+            ));
+        }
+        match by_uri.iter_mut().find(|(u, _)| u == uri) {
+            Some((_, existing)) => existing.extend(edits),
+            None => {
+                if by_uri.len() >= MAX_RENAME_FILES {
+                    return Err(format!(
+                        "rename touches over {MAX_RENAME_FILES} files; refused"
+                    ));
+                }
+                by_uri.push((uri.to_string(), edits));
+            }
+        }
+        Ok(())
+    };
+    if let Some(changes) = result.get("changes") {
+        let Json::Object(entries) = changes else {
+            return Err("rename changes is not an object".into());
+        };
+        for (uri, edits) in entries {
+            let items = edits
+                .as_array()
+                .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
+            add(&mut by_uri, uri, parse_text_edit_items(items)?)?;
+        }
+    }
+    if let Some(document_changes) = result.get("documentChanges") {
+        let items = document_changes
+            .as_array()
+            .ok_or("rename documentChanges is not an array")?;
+        for item in items {
+            if let Some(kind) = item.get("kind").and_then(Json::as_str) {
+                return Err(format!(
+                    "rename wants a file {kind} operation, which is not supported; nothing applied"
+                ));
+            }
+            let uri = item
+                .get("textDocument")
+                .and_then(|doc| doc.get("uri"))
+                .and_then(Json::as_str)
+                .ok_or("rename document change has no textDocument uri")?;
+            let edits = item
+                .get("edits")
+                .and_then(Json::as_array)
+                .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
+            add(&mut by_uri, uri, parse_text_edit_items(edits)?)?;
+        }
+    }
+    by_uri.retain(|(_, edits)| !edits.is_empty());
+    by_uri.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(WorkspaceEdit { changes: by_uri })
+}
+
+/// `textDocument/prepareRename` result: the range that would be
+/// renamed and the placeholder name to seed the prompt with.
+/// `range: None` is the `{defaultBehavior: true}` form (server
+/// accepts the client's word-at-caret behaviour).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrepareRename {
+    pub range: Option<Range>,
+    pub placeholder: Option<String>,
+}
+
+/// Parse a prepareRename result: `null` = not renameable here
+/// (Ok(None)); a bare `Range`; `{range, placeholder}`; or
+/// `{defaultBehavior: true}`. Anything else is an error.
+pub fn parse_prepare_rename(result: &Json) -> Result<Option<PrepareRename>, String> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    if let Some(range) = Range::from_json(result) {
+        return Ok(Some(PrepareRename {
+            range: Some(range),
+            placeholder: None,
+        }));
+    }
+    if matches!(result.get("defaultBehavior"), Some(Json::Bool(true))) {
+        return Ok(Some(PrepareRename {
+            range: None,
+            placeholder: None,
+        }));
+    }
+    if let Some(range) = result.get("range").and_then(Range::from_json) {
+        return Ok(Some(PrepareRename {
+            range: Some(range),
+            placeholder: result
+                .get("placeholder")
+                .and_then(Json::as_str)
+                .map(str::to_string),
+        }));
+    }
+    Err("prepareRename result is not a range or placeholder object".into())
 }
 
 /// Strict LSP position -> byte offset for edit application.
@@ -1671,6 +1834,17 @@ impl LspClient {
                 "rangeFormatting",
                 Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
             ),
+            (
+                "rename",
+                Json::obj(vec![
+                    ("dynamicRegistration", Json::Bool(true)),
+                    ("prepareSupport", Json::Bool(true)),
+                    // 1 = Identifier: on a prepareRename error we
+                    // still let the user type a name.
+                    ("prepareSupportDefaultBehavior", Json::Num(1.0)),
+                    ("honorsChangeAnnotations", Json::Bool(false)),
+                ]),
+            ),
         ]);
         let params = Json::obj(vec![
             ("processId", Json::Num(std::process::id() as f64)),
@@ -1684,7 +1858,20 @@ impl LspClient {
                     ("textDocument", text_document),
                     (
                         "workspace",
-                        Json::obj(vec![("configuration", Json::Bool(true))]),
+                        Json::obj(vec![
+                            ("configuration", Json::Bool(true)),
+                            (
+                                "workspaceEdit",
+                                Json::obj(vec![
+                                    ("documentChanges", Json::Bool(true)),
+                                    // No resourceOperations: file
+                                    // create/rename/delete in an
+                                    // edit is refused, not done.
+                                    ("failureHandling", Json::Str("abort".into())),
+                                    ("normalizesLineEndings", Json::Bool(true)),
+                                ]),
+                            ),
+                        ]),
                     ),
                     (
                         "general",
@@ -1951,6 +2138,61 @@ impl LspClient {
         let truncated = locations.len() > MAX_REFERENCE_LOCATIONS;
         locations.truncate(MAX_REFERENCE_LOCATIONS);
         Ok((locations, truncated))
+    }
+
+    pub fn supports_rename(&self) -> bool {
+        self.server_offers("renameProvider", "textDocument/rename")
+    }
+
+    /// Does the server support `textDocument/prepareRename`?
+    /// Only when its rename options say `prepareProvider: true`
+    /// (or it dynamically registered prepareRename) — servers
+    /// without it must not be asked.
+    pub fn supports_prepare_rename(&self) -> bool {
+        if self.registered.contains("textDocument/prepareRename") {
+            return true;
+        }
+        matches!(
+            self.capabilities
+                .get("renameProvider")
+                .and_then(|provider| provider.get("prepareProvider")),
+            Some(Json::Bool(true))
+        )
+    }
+
+    /// `textDocument/prepareRename`: Ok(None) = the server says
+    /// this position cannot be renamed.
+    pub fn prepare_rename(
+        &mut self,
+        uri: &str,
+        position: Position,
+        timeout: Duration,
+    ) -> Result<Option<PrepareRename>, String> {
+        let result = self.call(
+            "textDocument/prepareRename",
+            Self::position_params(uri, position),
+            timeout,
+        )?;
+        parse_prepare_rename(&result)
+    }
+
+    /// `textDocument/rename`: the workspace edit for renaming
+    /// the symbol at `position` to `new_name`, strictly parsed
+    /// (resource operations refused). Applying it is the
+    /// caller's job; nothing is written to disk here.
+    pub fn rename(
+        &mut self,
+        uri: &str,
+        position: Position,
+        new_name: &str,
+        timeout: Duration,
+    ) -> Result<WorkspaceEdit, String> {
+        let mut params = Self::position_params(uri, position);
+        if let Json::Object(fields) = &mut params {
+            fields.push(("newName".into(), Json::Str(new_name.into())));
+        }
+        let result = self.call("textDocument/rename", params, timeout)?;
+        parse_workspace_edit(&result)
     }
 
     pub fn supports_formatting(&self) -> bool {
@@ -3075,6 +3317,180 @@ mod tests {
             .unwrap();
         dyn_client.poll();
         assert!(!dyn_client.supports_references());
+    }
+
+    #[test]
+    fn workspace_edit_parsing_strict_and_merged() {
+        // changes + documentChanges (incl. annotated edit) merge
+        // per URI, sorted; empty file entries drop out.
+        let result = Json::parse(
+            r#"{"changes":{
+                 "file:///b.rs":[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"newText":"close"}],
+                 "file:///empty.rs":[]},
+               "documentChanges":[
+                 {"textDocument":{"uri":"file:///a.rs","version":2},
+                  "edits":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":4}},"newText":"close","annotationId":"x"}]},
+                 {"textDocument":{"uri":"file:///b.rs"},
+                  "edits":[{"range":{"start":{"line":5,"character":0},"end":{"line":5,"character":4}},"newText":"close"}]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&result).unwrap();
+        assert_eq!(edit.edit_count(), 3);
+        assert_eq!(edit.changes.len(), 2);
+        assert_eq!(edit.changes[0].0, "file:///a.rs");
+        assert_eq!(edit.changes[1].1.len(), 2, "b.rs merged from both forms");
+        assert!(!edit.is_empty());
+        // Applied through the same atomic path as formatting.
+        assert_eq!(
+            apply_text_edits("fn open() {}\nopen();", &edit.changes[1].1[..1]).unwrap(),
+            "fn close() {}\nopen();"
+        );
+        // Null / malformed / resource ops refuse whole.
+        assert!(parse_workspace_edit(&Json::Null).is_err());
+        for bad in [
+            r#"{"changes":{"file:///a.rs":[{"newText":"x"}]}}"#,
+            r#"{"changes":[]}"#,
+            r#"{"documentChanges":[{"kind":"rename","oldUri":"file:///a.rs","newUri":"file:///b.rs"}]}"#,
+            r#"{"documentChanges":[{"kind":"create","uri":"file:///b.rs"}]}"#,
+            r#"{"documentChanges":[{"edits":[]}]}"#,
+        ] {
+            let parsed = parse_workspace_edit(&Json::parse(bad).unwrap());
+            assert!(parsed.is_err(), "should refuse {bad}");
+        }
+        let err = parse_workspace_edit(
+            &Json::parse(r#"{"documentChanges":[{"kind":"delete","uri":"file:///a.rs"}]}"#)
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("delete"), "{err}");
+        // Empty edit object parses empty (caller reports no-op).
+        assert!(parse_workspace_edit(&Json::parse("{}").unwrap())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn prepare_rename_result_forms() {
+        assert_eq!(parse_prepare_rename(&Json::Null).unwrap(), None);
+        let bare = parse_prepare_rename(
+            &Json::parse(r#"{"start":{"line":1,"character":3},"end":{"line":1,"character":7}}"#)
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bare.range.unwrap().start.character, 3);
+        assert_eq!(bare.placeholder, None);
+        let named = parse_prepare_rename(
+            &Json::parse(
+                r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"placeholder":"open"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(named.placeholder.as_deref(), Some("open"));
+        let default = parse_prepare_rename(&Json::parse(r#"{"defaultBehavior":true}"#).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.range, None);
+        assert!(parse_prepare_rename(&Json::parse(r#"{"nope":1}"#).unwrap()).is_err());
+    }
+
+    #[test]
+    fn rename_prepare_flow_and_gating() {
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| {
+            match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"renameProvider":{"prepareProvider":true}},"serverInfo":{"name":"fake-rename"}}"#,
+            )
+            .unwrap(),
+            "textDocument/prepareRename" => Json::parse(
+                r#"{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"placeholder":"open"}"#,
+            )
+            .unwrap(),
+            "textDocument/rename" => Json::parse(
+                r#"{"changes":{"file:///a.rs":[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"newText":"close"}]}}"#,
+            )
+            .unwrap(),
+            _ => Json::Null,
+        }
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert!(client.supports_rename());
+        assert!(client.supports_prepare_rename());
+        // Client advertises rename + prepare, no resource ops.
+        let init = seen.lock().unwrap()[0].clone();
+        let caps = init
+            .get("params")
+            .unwrap()
+            .get("capabilities")
+            .unwrap()
+            .clone();
+        let td = caps.get("textDocument").unwrap();
+        assert_eq!(
+            td.get("rename").unwrap().get("prepareSupport"),
+            Some(&Json::Bool(true))
+        );
+        let we = caps.get("workspace").unwrap().get("workspaceEdit").unwrap();
+        assert_eq!(we.get("documentChanges"), Some(&Json::Bool(true)));
+        assert!(we.get("resourceOperations").is_none());
+
+        let pos = Position {
+            line: 0,
+            character: 4,
+        };
+        let prepared = client
+            .prepare_rename("file:///a.rs", pos, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.placeholder.as_deref(), Some("open"));
+        let edit = client
+            .rename("file:///a.rs", pos, "close", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(edit.edit_count(), 1);
+        std::thread::sleep(Duration::from_millis(30));
+        let sent = seen.lock().unwrap().clone();
+        let req = sent
+            .iter()
+            .find(|m| m.get("method").and_then(Json::as_str) == Some("textDocument/rename"))
+            .unwrap();
+        assert_eq!(
+            req.get("params").unwrap().get("newName"),
+            Some(&Json::Str("close".into()))
+        );
+
+        // Bool provider: rename offered, prepare not.
+        let (mut bool_client, bool_written, bool_tx) = test_client();
+        let _seen = fake_server(bool_written, bool_tx, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"renameProvider":true}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        bool_client
+            .initialize(None, Duration::from_secs(5))
+            .unwrap();
+        assert!(bool_client.supports_rename());
+        assert!(!bool_client.supports_prepare_rename());
+
+        // Dynamic registration offers rename, unregister withdraws.
+        let (mut dyn_client, _w, dyn_tx) = test_client();
+        assert!(!dyn_client.supports_rename());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":7,"method":"client/registerCapability","params":{"registrations":[{"id":"rn","method":"textDocument/rename"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(dyn_client.supports_rename());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":8,"method":"client/unregisterCapability","params":{"unregistrations":[{"id":"rn","method":"textDocument/rename"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(!dyn_client.supports_rename());
     }
 
     #[test]

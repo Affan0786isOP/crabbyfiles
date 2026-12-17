@@ -1823,8 +1823,9 @@ bar). A green dot marks running apps: probed from live
 processes at startup on Linux, plus apps launched from this
 session (on Windows/macOS the dot is session-launched only).
 
-Honest limits: binary .lnk shortcut targets are listed but not
-launchable yet, and URL shortcuts open through the OS handler.
+Honest limits: binary .lnk shortcuts are parsed for their
+target, but only plain local programs launch from here (other
+targets show why not); URL shortcuts open through the OS handler.
 ";
 
 fn main() {

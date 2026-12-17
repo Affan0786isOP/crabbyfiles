@@ -3,17 +3,20 @@
 //! Layers I/II/III (MP3) decode to
 //! interleaved f32 PCM; Ogg Opus is parsed/indexed (duration +
 //! tags + seek map) but not synthesized yet — that limit is
-//! reported, never faked. MP4/M4A audio (AAC/ALAC) is
-//! likewise probed via [`crate::mp4`] and reported
-//! indexed-only with its real codec/rate/channels, and raw
-//! ADTS AAC opens via [`crate::aac`]: AAC-LC mono/stereo
-//! synthesizes PCM, other profiles/layouts stay indexed
-//! with the gap named.
+//! reported, never faked. Raw ADTS AAC opens via
+//! [`crate::aac`]: AAC-LC mono/stereo synthesizes PCM,
+//! other profiles/layouts stay indexed with the gap named.
 //! Audio-only ALAC (M4A) opens as
 //! [`crate::alac::AlacDecoder`] over the sample-table
 //! frame index and synthesizes PCM (Rice/Golomb, LPC,
 //! stereo matrixing), verified lossless against
-//! ffmpeg-generated fixtures.
+//! ffmpeg-generated fixtures, and audio-only MP4/M4A AAC
+//! opens as [`crate::mp4::Mp4AacDecoder`]: AAC-LC
+//! mono/stereo synthesizes PCM through the same
+//! raw-data-block path as ADTS, HE-AAC/multichannel/other
+//! profiles stay indexed-only with the gap named. Other
+//! MP4/M4A audio is probed via [`crate::mp4`] and reported
+//! indexed-only with its real codec/rate/channels.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -172,11 +175,13 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(OggDecoder::new(bytes)?));
     }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        // MP4/MOV: an MP3 audio track decodes; AAC/ALAC and
-        // friends are named, not faked. A file with no video
-        // track (M4A) fails the video open; the container
-        // probe then names the real audio codec/rate/channels
-        // in the honest unsupported message.
+        // MP4/MOV: an MP3 audio track decodes; a video
+        // file's AAC track is named, not faked. A file with
+        // no video track (M4A) fails the video open and
+        // falls through to the audio-only ALAC/AAC decoders
+        // below; anything else gets the container probe's
+        // honest unsupported message naming the real audio
+        // codec/rate/channels.
         if let Ok(video) = crate::video::open_video(path) {
             if let Some(dec) = video.audio_decoder() {
                 return Ok(dec);
@@ -190,21 +195,33 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
                 None => format!("MP4/MOV {} video has no audio track", video.info().codec),
             }));
         }
-        // Audio-only ALAC opens as a real decoder (exact
-        // frame index/seek plus PCM synthesis). A corrupt
-        // ALAC table keeps the probe error below rather
-        // than failing the open with table detail.
+        // Audio-only ALAC and AAC open as real decoders
+        // (exact frame index/seek plus PCM synthesis for
+        // ALAC and AAC-LC mono/stereo; HE-AAC/multichannel/
+        // other AAC profiles open indexed-only with the gap
+        // named, like ADTS). A corrupt sample table keeps
+        // the probe error below rather than failing the
+        // open with table detail.
         if let Ok(info) = crate::mp4::probe_mp4_path(path) {
-            if info.is_audio_only()
-                && info
-                    .first_audio_track()
-                    .is_some_and(|t| t.sample_entry == "alac")
-            {
-                let mut bytes = Vec::new();
-                file.seek(SeekFrom::Start(0))?;
-                file.read_to_end(&mut bytes)?;
-                if let Ok(dec) = crate::alac::AlacDecoder::new(bytes) {
-                    return Ok(Box::new(dec));
+            if info.is_audio_only() {
+                match info.first_audio_track().map(|t| t.sample_entry.as_str()) {
+                    Some("alac") => {
+                        let mut bytes = Vec::new();
+                        file.seek(SeekFrom::Start(0))?;
+                        file.read_to_end(&mut bytes)?;
+                        if let Ok(dec) = crate::alac::AlacDecoder::new(bytes) {
+                            return Ok(Box::new(dec));
+                        }
+                    }
+                    Some("mp4a") => {
+                        let mut bytes = Vec::new();
+                        file.seek(SeekFrom::Start(0))?;
+                        file.read_to_end(&mut bytes)?;
+                        if let Ok(dec) = crate::mp4::Mp4AacDecoder::new(bytes) {
+                            return Ok(Box::new(dec));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -217,7 +234,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III and AAC-LC ADTS decode; Ogg Opus, other AAC profiles/layouts and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS and MP4/M4A AAC-LC decode; Ogg Opus, HE-AAC and other AAC profiles/layouts and inter-frame video are indexed only)",
         path.display()
     )))
 }
@@ -291,7 +308,7 @@ fn mp4_audio_unsupported(path: &Path) -> String {
         }
         return format!("{} file has no audio track", info.container_label());
     }
-    "MP4/M4A audio (AAC/ALAC) decoding is not implemented yet".to_string()
+    "MP4/M4A audio decoding is not implemented for this track yet".to_string()
 }
 
 pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
@@ -1383,9 +1400,13 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn m4a_probe_is_indexed_only_with_real_codec_facts() {
+    fn m4a_aac_opens_decodable_with_exact_frames() {
         let dir = std::env::temp_dir().join(format!("crabby-decoder-mp4-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Spec-built fixture: 8065 access units of filler
+        // payload, so the index is exact and decodable is
+        // claimed from the config, but no PCM is asserted
+        // from filler bytes.
         let path = dir.join("song.m4a");
         std::fs::write(&path, crate::mp4::test_fixtures::sample_m4a()).unwrap();
 
@@ -1393,20 +1414,49 @@ mod tests {
         assert_eq!(info.codec, "AAC LC");
         assert_eq!(info.format.sample_rate, 44_100);
         assert_eq!(info.format.channels, 2);
-        assert_eq!(info.duration_secs, Some(187.0));
-        assert_eq!(info.total_frames, None);
-        assert!(!info.decodable);
-        let reason = info.unsupported_reason.as_deref().unwrap();
-        assert!(reason.contains("AAC LC"), "{reason}");
-        assert!(reason.contains("not implemented yet"), "{reason}");
+        assert_eq!(info.total_frames, Some(8065 * 1024));
+        assert!((info.duration_secs.unwrap() - 8065.0 * 1024.0 / 44_100.0).abs() < 1e-9);
+        assert!(info.decodable);
+        assert_eq!(info.unsupported_reason, None);
 
-        match open_decoder(&path) {
-            Err(DecodeError::Unsupported(m)) => {
-                assert!(m.contains("M4A AAC LC"), "{m}");
-                assert!(m.contains("44100 Hz"), "{m}");
+        let mut dec = open_decoder(&path).unwrap();
+        assert_eq!(dec.codec_name(), "AAC LC");
+        assert!(dec.decodable());
+        assert_eq!(dec.total_frames(), Some(8065 * 1024));
+        // Seek within the first frame (seeking later would
+        // prime the filterbank by decoding a filler frame).
+        dec.seek_frame(17).unwrap();
+        assert_eq!(dec.position_frames(), 0);
+
+        // The ffmpeg-generated fixture decodes for real
+        // through the same open/probe path (reference PCM
+        // stats are asserted in crate::mp4 tests). Coded
+        // count includes the priming frame: 23 x 1024.
+        let fixture = dir.join("fixture.m4a");
+        std::fs::write(
+            &fixture,
+            include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.m4a"),
+        )
+        .unwrap();
+        let info = probe_audio(&fixture).unwrap();
+        assert_eq!(info.codec, "AAC LC");
+        assert!(info.decodable);
+        assert_eq!(info.total_frames, Some(23 * 1024));
+        let mut dec = open_decoder(&fixture).unwrap();
+        let mut out = Vec::new();
+        let mut frames = 0usize;
+        let mut peak = 0f32;
+        loop {
+            out.clear();
+            let got = dec.read_frames(&mut out, 4096).unwrap();
+            if got == 0 {
+                break;
             }
-            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+            peak = out.iter().fold(peak, |m, x| m.max(x.abs()));
+            frames += got;
         }
+        assert_eq!(frames, 23 * 1024);
+        assert!(peak > 0.5, "decoded tone is not silence: peak {peak}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

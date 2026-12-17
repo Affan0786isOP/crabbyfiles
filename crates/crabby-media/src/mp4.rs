@@ -32,14 +32,21 @@
 //! [`index_alac_frames`] additionally expands an ALAC
 //! track's sample tables into a per-frame index (file
 //! offset/size/chunk, `stts` durations, exact coded-sample
-//! count, seek cues) without touching frame payloads.
+//! count, seek cues) without touching frame payloads, and
+//! [`index_aac_frames`] does the same for an `mp4a` AAC
+//! track (resolving the `esds` AudioSpecificConfig).
+//! [`Mp4AacDecoder`] synthesizes PCM for AAC-LC mono/stereo
+//! MP4/M4A through the same raw-data-block path as ADTS
+//! playback ([`crate::aac_spectral`] + [`crate::aac_synth`]);
+//! HE-AAC (SBR/PS), multichannel and Main/SSR/LTP tracks
+//! stay indexed-only with the gap named.
 //!
-//! What is not: no enclosed audio/video codec is decoded
-//! here. AAC/ALAC (and H.264/HEVC video) stay honest stubs
-//! named by the probe; [`crate::video`] indexes MP4
-//! samples and decodes only Motion JPEG / raw video and
-//! MP3-in-MP4 audio, and [`crate::decoder`] reports MP4/M4A
-//! audio as indexed-only with the probed codec/rate/channels.
+//! What is not: no enclosed video codec is decoded here
+//! (H.264/HEVC stay honest stubs named by the probe);
+//! [`crate::video`] indexes MP4 samples and decodes only
+//! Motion JPEG / raw video and MP3-in-MP4 audio, so an
+//! MP4 *video* file's AAC track is not played through
+//! [`crate::decoder`] yet — audio-only M4A/MP4 is.
 //! QuickTime chapter *tracks* are reported (via `tref/chap`)
 //! but their title samples are not extracted; `chpl` titles
 //! are.
@@ -89,6 +96,15 @@ const MAX_EXTRACTION_WARNINGS: usize = 32;
 /// is roughly 52 hours of audio.
 const MAX_ALAC_SAMPLES: u64 = 2_000_000;
 const MAX_ALAC_CHUNKS: u64 = 2_000_000;
+/// Caps for the AAC frame index ([`index_aac_frames`]):
+/// at 1024 samples/frame and 44.1 kHz, two million frames
+/// is roughly 13 hours of audio. The `esds`
+/// DecoderSpecificInfo copy is capped too; a real
+/// AudioSpecificConfig (even with a program config
+/// element) is far below this.
+const MAX_AAC_SAMPLES: u64 = 2_000_000;
+const MAX_AAC_CHUNKS: u64 = 2_000_000;
+const MAX_DSI_BYTES: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mp4Error {
@@ -196,6 +212,13 @@ pub struct EsdsInfo {
     /// 7 resolves to 8); `None` when configuration 0 leaves
     /// it to a program config element we do not parse.
     pub channels: Option<u16>,
+    /// Raw DecoderSpecificInfo bytes (the
+    /// AudioSpecificConfig for MPEG-4 Audio), retained so
+    /// [`index_aac_frames`] can resolve the full config
+    /// (GA frame-length flag, core-coder dependence) via
+    /// [`crate::aac::parse_audio_specific_config`]. `None`
+    /// when absent or larger than the retained-size cap.
+    pub decoder_specific_info: Option<Vec<u8>>,
 }
 
 impl EsdsInfo {
@@ -2023,6 +2046,7 @@ fn parse_esds(body: &[u8]) -> Result<EsdsInfo> {
         core_audio_object_type: None,
         sampling_frequency: None,
         channels: None,
+        decoder_specific_info: None,
     };
     let mut pos = 4usize;
     while let Some((tag, start, end, next)) = read_descriptor(body, pos, body.len(), "esds")? {
@@ -2080,6 +2104,9 @@ fn parse_decoder_config(data: &[u8], start: usize, end: usize, info: &mut EsdsIn
     let mut pos = start + 13;
     while let Some((tag, dstart, dend, next)) = read_descriptor(data, pos, end, "esds")? {
         if tag == 0x05 {
+            if dend - dstart <= MAX_DSI_BYTES {
+                info.decoder_specific_info = Some(data[dstart..dend].to_vec());
+            }
             parse_audio_specific_config(&data[dstart..dend], info);
         }
         pos = next;
@@ -2885,6 +2912,666 @@ pub fn index_alac_frames(data: &[u8]) -> Result<AlacFrameIndex> {
         warnings,
         frames,
     })
+}
+
+// ------------------------------------------------------------------
+// AAC frame index + decoder (sample-table walk, raw access units)
+// ------------------------------------------------------------------
+
+/// One indexed AAC frame (one MP4 sample = one raw data
+/// block / access unit) from the sample tables.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AacFrameEntry {
+    /// Frame number in decode order, from 0.
+    pub index: usize,
+    /// Absolute file offset of the access unit's first byte
+    /// (`stco`/`co64` chunk offset plus preceding samples in
+    /// the chunk).
+    pub offset: u64,
+    /// Coded size in bytes (`stsz`/`stz2`).
+    pub size: u32,
+    /// 1-based chunk the sample sits in.
+    pub chunk: u32,
+    /// Decode time in media timescale units (`stts` sum).
+    pub decode_ticks: u64,
+    /// Frame duration in media timescale units (`stts`
+    /// delta; 1024 at timescale == sample rate for AAC-LC).
+    pub duration_ticks: u32,
+    /// First coded sample of this frame, per channel
+    /// (frame index × samples per frame; the edit list and
+    /// encoder priming are not subtracted).
+    pub start_sample: u64,
+    /// Coded samples in this frame, per channel (1024, or
+    /// 960 when the GA frame-length flag is set).
+    pub duration_samples: u64,
+    /// Presentation time of the frame start in seconds, in
+    /// media time (the edit list is not applied; see
+    /// [`index_aac_frames`]).
+    pub start_secs: f64,
+}
+
+impl AacFrameEntry {
+    pub fn end_sample(&self) -> u64 {
+        self.start_sample + self.duration_samples
+    }
+    /// Byte range of the coded access unit in the file.
+    pub fn byte_range(&self) -> std::ops::Range<u64> {
+        self.offset..self.offset + self.size as u64
+    }
+}
+
+/// A seek landing point: decoding would start at this
+/// frame to reach `sample`/`secs`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AacCue {
+    pub frame_index: usize,
+    pub byte_offset: u64,
+    pub sample: u64,
+    pub secs: f64,
+}
+
+/// Whole-track AAC frame index: the resolved
+/// AudioSpecificConfig plus exact coded-sample accounting
+/// and a frame-accurate seek map. Built by
+/// [`index_aac_frames`]; [`Mp4AacDecoder`] synthesizes PCM
+/// from it for the AAC-LC mono/stereo subset.
+#[derive(Clone, Debug)]
+pub struct AacFrameIndex {
+    config: crate::aac::AudioSpecificConfig,
+    track_id: u32,
+    timescale: u32,
+    frames: Vec<AacFrameEntry>,
+    total_samples: u64,
+    total_bytes: u64,
+    duration_secs: f64,
+    /// Some frame bytes lie past the end of the buffer
+    /// (truncated file or head window). The index still
+    /// lists every frame the tables declare.
+    pub truncated: bool,
+    /// Frames whose bytes lie past the buffer.
+    pub frames_past_buffer: usize,
+    /// Non-fatal table/config inconsistencies (an `stts`
+    /// delta that is not one frame of samples, a zero-size
+    /// frame, fragment samples not indexed), capped.
+    pub warnings: Vec<String>,
+}
+
+impl AacFrameIndex {
+    pub fn config(&self) -> &crate::aac::AudioSpecificConfig {
+        &self.config
+    }
+    /// MP4 track id (`tkhd`) of the indexed AAC track.
+    pub fn track_id(&self) -> u32 {
+        self.track_id
+    }
+    /// Media timescale the `stts` deltas are stated in.
+    pub fn timescale(&self) -> u32 {
+        self.timescale
+    }
+    pub fn frames(&self) -> &[AacFrameEntry] {
+        &self.frames
+    }
+    /// Exact coded samples per channel (frames × samples
+    /// per frame). Encoder priming/padding and edit-list
+    /// trimming are not subtracted, so this is the coded
+    /// count, not a gapless-trimmed count.
+    pub fn total_samples(&self) -> u64 {
+        self.total_samples
+    }
+    /// Sum of coded access-unit sizes in bytes.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_secs
+    }
+    /// Average coded bitrate implied by the tables.
+    pub fn average_bitrate_bps(&self) -> u32 {
+        if self.duration_secs <= 0.0 {
+            return 0;
+        }
+        (self.total_bytes as f64 * 8.0 / self.duration_secs) as u32
+    }
+    /// Output format: the SBR/PS extension rate when the
+    /// config declares one, else the core rate; channels
+    /// are 0 when the layout is program-config-defined.
+    pub fn format(&self) -> crate::decoder::AudioFormat {
+        crate::decoder::AudioFormat {
+            sample_rate: self.config.output_sampling_frequency(),
+            channels: self.config.channels.unwrap_or(0),
+        }
+    }
+
+    /// Cue for the frame containing `sample` (clamped to
+    /// the last frame past the end).
+    pub fn cue_for_sample(&self, sample: u64) -> AacCue {
+        if self.frames.is_empty() {
+            return AacCue {
+                frame_index: 0,
+                byte_offset: 0,
+                sample: 0,
+                secs: 0.0,
+            };
+        }
+        let idx = match self
+            .frames
+            .binary_search_by(|f| f.start_sample.cmp(&sample))
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let frame = self.frames[idx];
+        AacCue {
+            frame_index: idx,
+            byte_offset: frame.offset,
+            sample: frame.start_sample,
+            secs: frame.start_secs,
+        }
+    }
+
+    /// Cue for the frame containing time `secs` (clamped).
+    pub fn cue_for_secs(&self, secs: f64) -> AacCue {
+        if !secs.is_finite() || secs <= 0.0 {
+            return self.cue_for_sample(0);
+        }
+        let idx = match self.frames.binary_search_by(|f| {
+            f.start_secs
+                .partial_cmp(&secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let frame = self.frames[idx];
+        AacCue {
+            frame_index: idx,
+            byte_offset: frame.offset,
+            sample: frame.start_sample,
+            secs: frame.start_secs,
+        }
+    }
+
+    /// Seek cues at roughly `every_secs` intervals, starting
+    /// with the first frame. Empty when `every_secs` is not
+    /// positive and finite, or the index is empty.
+    pub fn cues_every(&self, every_secs: f64) -> Vec<AacCue> {
+        if !every_secs.is_finite() || every_secs <= 0.0 || self.frames.is_empty() {
+            return Vec::new();
+        }
+        let mut cues = vec![self.cue_for_sample(0)];
+        let mut next = every_secs;
+        for (i, frame) in self.frames.iter().enumerate().skip(1) {
+            if frame.start_secs >= next {
+                cues.push(AacCue {
+                    frame_index: i,
+                    byte_offset: frame.offset,
+                    sample: frame.start_sample,
+                    secs: frame.start_secs,
+                });
+                // Jump arithmetically: stepping by a tiny
+                // interval would loop ~start_secs/every times.
+                next = every_secs * (frame.start_secs / every_secs).floor() + every_secs;
+                if next <= frame.start_secs {
+                    next = frame.start_secs + every_secs;
+                }
+            }
+        }
+        cues
+    }
+}
+
+/// Index the first `mp4a` AAC track's access units from
+/// its sample tables (`stts` durations, `stsz`/`stz2`
+/// sizes, `stsc` chunk mapping, `stco`/`co64` chunk
+/// offsets) in an MP4/M4A/MOV buffer, resolving the
+/// AudioSpecificConfig from the `esds`
+/// DecoderSpecificInfo. Payload bytes are located, never
+/// interpreted here; [`Mp4AacDecoder`] decodes them.
+///
+/// Track metadata comes from [`parse_mp4`], so the same
+/// defensive box validation applies. An `mp4a` track
+/// carrying MP3 (object type 0x69/0x6B) or no usable
+/// `esds` AudioSpecificConfig is `Unsupported` with the
+/// reason named, never guessed at. Structurally corrupt
+/// tables are refused with an error naming the box, as in
+/// [`index_alac_frames`]. Frames whose bytes lie past the
+/// buffer are still indexed and flagged `truncated`.
+///
+/// Limits: times are media time — the edit list and
+/// gapless priming/padding (`iTunSMPB`, `sgpd` roll
+/// groups) are not applied, so `total_samples` is the
+/// coded count (an ffmpeg M4A's coded count is its
+/// presentation count plus the priming frame). LATM/LOAS
+/// framing inside samples is not unwrapped: each sample
+/// must be one raw AAC access unit, as ISO-BMFF AAC
+/// samples are. Fragmented-MP4 (`moof`) AAC samples are
+/// not indexed: a fragmented file with an empty sample
+/// table is `Unsupported`, and a hybrid file indexes its
+/// table frames with a warning that fragment frames are
+/// missing.
+pub fn index_aac_frames(data: &[u8]) -> Result<AacFrameIndex> {
+    let info = parse_mp4(data)?;
+    let (track_index, track) = info
+        .tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.sample_entry == "mp4a")
+        .ok_or_else(|| {
+            Mp4Error::Unsupported(format!(
+                "no AAC (mp4a) track in this {} file",
+                info.container_label()
+            ))
+        })?;
+    let esds = track.esds.as_ref().ok_or_else(|| {
+        Mp4Error::Unsupported(format!(
+            "mp4a track {} has no esds descriptor; its AAC \
+             configuration (object type/rate/channels) is unknown",
+            track.id
+        ))
+    })?;
+    if matches!(esds.object_type, Some(0x69 | 0x6B))
+        || matches!(esds.audio_object_type, Some(32..=34))
+    {
+        return Err(Mp4Error::Unsupported(format!(
+            "mp4a track {} carries MP3 audio, not AAC",
+            track.id
+        )));
+    }
+    let dsi = esds.decoder_specific_info.as_deref().ok_or_else(|| {
+        Mp4Error::Unsupported(format!(
+            "mp4a track {} esds carries no usable \
+             DecoderSpecificInfo (AudioSpecificConfig)",
+            track.id
+        ))
+    })?;
+    let config = crate::aac::parse_audio_specific_config(dsi).ok_or_else(|| {
+        Mp4Error::Invalid(format!(
+            "esds: mp4a track {} AudioSpecificConfig does not parse",
+            track.id
+        ))
+    })?;
+    let samples_per_frame = config.samples_per_frame().ok_or_else(|| {
+        Mp4Error::Unsupported(format!(
+            "{} (audio object type {}) frame length is not \
+             determined by its AudioSpecificConfig",
+            config.codec_label(),
+            config.audio_object_type
+        ))
+    })? as u64;
+    if track.timescale == 0 {
+        return invalid(format!(
+            "mdhd: AAC track {} timescale is zero; frame times cannot be computed",
+            track.id
+        ));
+    }
+    let trak_bodies = locate_trak_bodies(data)?;
+    if trak_bodies.len() != info.tracks.len() {
+        return invalid(format!(
+            "moov: {} trak boxes but probe reported {} tracks",
+            trak_bodies.len(),
+            info.tracks.len()
+        ));
+    }
+    let tables = parse_sample_tables(trak_bodies[track_index], "AAC", MAX_AAC_SAMPLES)?;
+    if tables.entries.is_empty() {
+        return invalid(format!(
+            "stsd: AAC track {} declares no sample entries",
+            track.id
+        ));
+    }
+    let (layout, _decode_end) = layout_table_samples(track, &tables, "AAC", MAX_AAC_CHUNKS)?;
+    if layout.is_empty() && info.fragmented {
+        return Err(Mp4Error::Unsupported(
+            "fragmented MP4 AAC samples (moof) are not indexed or decoded yet".to_string(),
+        ));
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if info.fragmented {
+        push_warning(
+            &mut warnings,
+            "fragmented file: moof AAC frames are not indexed; \
+             only sample-table frames are listed"
+                .to_string(),
+        );
+    }
+    let mut frames: Vec<AacFrameEntry> = Vec::with_capacity(layout.len());
+    let mut total_bytes: u64 = 0;
+    let mut frames_past_buffer = 0usize;
+    for (index, placed) in layout.iter().enumerate() {
+        let entry = &tables.entries[(placed.description - 1) as usize];
+        if entry != "mp4a" {
+            return invalid(format!(
+                "stsc: AAC track {} frame {index} references '{entry}' sample \
+                 description, not 'mp4a'",
+                track.id
+            ));
+        }
+        // The stts delta should state one frame of samples
+        // at the media timescale; a mismatch is a warning,
+        // not a refusal — the coded count comes from the
+        // config's samples-per-frame either way. A shorter
+        // final delta is legitimate (ffmpeg trims encoder
+        // padding there), so it does not warn.
+        let delta_samples = (placed.delta_ticks as u128 * config.sampling_frequency as u128
+            / track.timescale as u128) as u64;
+        let trimmed_final = index + 1 == layout.len() && delta_samples < samples_per_frame;
+        if delta_samples != samples_per_frame && !trimmed_final {
+            push_warning(
+                &mut warnings,
+                format!(
+                    "aac: frame {index} stts delta {} ticks is {delta_samples} \
+                     samples at {} Hz, not one {samples_per_frame}-sample frame",
+                    placed.delta_ticks, config.sampling_frequency
+                ),
+            );
+        }
+        if placed.size == 0 {
+            push_warning(
+                &mut warnings,
+                format!("aac: frame {index} has zero coded size"),
+            );
+        }
+        if placed
+            .offset
+            .checked_add(placed.size as u64)
+            .is_none_or(|end| end > data.len() as u64)
+        {
+            frames_past_buffer += 1;
+        }
+        total_bytes += placed.size as u64;
+        let decode_ticks = placed.decode_ticks.max(0) as u64;
+        frames.push(AacFrameEntry {
+            index,
+            offset: placed.offset,
+            size: placed.size,
+            chunk: placed.chunk,
+            decode_ticks,
+            duration_ticks: placed.delta_ticks,
+            start_sample: index as u64 * samples_per_frame,
+            duration_samples: samples_per_frame,
+            start_secs: decode_ticks as f64 / track.timescale as f64,
+        });
+    }
+    let total_samples = frames.len() as u64 * samples_per_frame;
+    Ok(AacFrameIndex {
+        config,
+        track_id: track.id,
+        timescale: track.timescale,
+        total_samples,
+        total_bytes,
+        // Coded duration, consistent with total_samples:
+        // stts ticks may state a trimmed final delta and
+        // the edit list may shift presentation, neither of
+        // which changes the coded count reported here.
+        duration_secs: if config.sampling_frequency > 0 {
+            total_samples as f64 / config.sampling_frequency as f64
+        } else {
+            0.0
+        },
+        truncated: frames_past_buffer > 0,
+        frames_past_buffer,
+        warnings,
+        frames,
+    })
+}
+
+/// MP4/M4A AAC as a [`crate::decoder::Decoder`], over
+/// [`index_aac_frames`]. AAC-LC mono/stereo tracks
+/// synthesize interleaved f32 PCM access unit by access
+/// unit through the same raw-data-block path as ADTS
+/// playback (Huffman spectral decoding, M/S + PNS +
+/// intensity + TNS tools, IMDCT filterbank with overlap
+/// state carried across frames). HE-AAC (SBR/PS),
+/// multichannel, program-config-defined and
+/// Main/SSR/LTP/ER tracks stay indexed-only: duration and
+/// seek are real and `read_frames` names the missing
+/// stage instead of emitting silence. Coded samples are
+/// reported as-is; edit-list/gapless priming trimming is
+/// not applied (see [`index_aac_frames`]).
+pub struct Mp4AacDecoder {
+    data: Vec<u8>,
+    index: AacFrameIndex,
+    /// Next access unit to decode.
+    next_frame: usize,
+    /// Decoded interleaved PCM not yet handed out.
+    pending: Vec<f32>,
+    pending_pos: usize,
+    /// Sample position of the next frame `read_frames`
+    /// will return (per channel).
+    position_sample: u64,
+    filterbanks: Vec<crate::aac_synth::AacFilterbank>,
+    tools_state: crate::aac_spectral::AacToolsState,
+}
+
+impl Mp4AacDecoder {
+    pub fn new(data: Vec<u8>) -> crate::decoder::DecodeResult<Self> {
+        let index = index_aac_frames(&data).map_err(|e| match e {
+            Mp4Error::Invalid(m) => crate::decoder::DecodeError::Invalid(m),
+            Mp4Error::Unsupported(m) => crate::decoder::DecodeError::Unsupported(m),
+            Mp4Error::Io(m) => crate::decoder::DecodeError::Invalid(m),
+        })?;
+        let channels = index.format().channels as usize;
+        Ok(Self {
+            data,
+            index,
+            next_frame: 0,
+            pending: Vec::new(),
+            pending_pos: 0,
+            position_sample: 0,
+            filterbanks: (0..channels)
+                .map(|_| crate::aac_synth::AacFilterbank::new())
+                .collect(),
+            tools_state: crate::aac_spectral::AacToolsState::new(),
+        })
+    }
+    pub fn index(&self) -> &AacFrameIndex {
+        &self.index
+    }
+    pub fn config(&self) -> &crate::aac::AudioSpecificConfig {
+        self.index.config()
+    }
+    /// Sampling-frequency index for the spectral decoder,
+    /// when the config rate is a table rate.
+    fn sampling_frequency_index(&self) -> Option<u8> {
+        crate::aac::AAC_SAMPLE_RATES
+            .iter()
+            .position(|&r| r == self.index.config().sampling_frequency)
+            .map(|i| i as u8)
+    }
+    /// Why this track does not synthesize, when it doesn't.
+    fn synthesis_gap(&self) -> Option<String> {
+        let config = self.index.config();
+        if config.audio_object_type != 2 {
+            return Some(format!(
+                "MP4/M4A {} playback is not implemented yet (access units are \
+                 indexed for duration/seek; only AAC-LC synthesis is wired, \
+                 so HE-AAC SBR/PS and Main/SSR/LTP stay indexed-only)",
+                config.codec_label()
+            ));
+        }
+        match config.channels {
+            Some(1) | Some(2) => {}
+            Some(ch) => {
+                return Some(format!(
+                    "MP4/M4A AAC-LC {ch}-channel playback is not implemented \
+                     yet (access units are indexed for duration/seek; \
+                     mono/stereo synthesis is wired, multichannel is not)"
+                ));
+            }
+            None => {
+                return Some(
+                    "MP4/M4A AAC-LC with program-config-defined layout is not \
+                     implemented yet (access units are indexed for \
+                     duration/seek)"
+                        .into(),
+                );
+            }
+        }
+        if let Some(ga) = config.ga_specific {
+            if ga.frame_length_flag {
+                return Some(
+                    "MP4/M4A AAC-LC with 960-sample frames is not implemented \
+                     yet (access units are indexed for duration/seek; \
+                     1024-sample synthesis is wired)"
+                        .into(),
+                );
+            }
+            if ga.depends_on_core_coder {
+                return Some(
+                    "MP4/M4A AAC-LC depending on a core coder is not \
+                     implemented yet (access units are indexed for \
+                     duration/seek)"
+                        .into(),
+                );
+            }
+        }
+        if self.sampling_frequency_index().is_none() {
+            return Some(format!(
+                "MP4/M4A AAC-LC at explicit sampling frequency {} Hz is not \
+                 implemented yet (access units are indexed for \
+                 duration/seek; table rates synthesize)",
+                config.sampling_frequency
+            ));
+        }
+        None
+    }
+
+    /// Decode the next access unit into `pending`. Returns
+    /// false at end of stream.
+    fn decode_next_frame(&mut self) -> crate::decoder::DecodeResult<bool> {
+        use crate::decoder::DecodeError;
+        let Some(entry) = self.index.frames().get(self.next_frame).copied() else {
+            return Ok(false);
+        };
+        let range = entry.byte_range();
+        let payload = self
+            .data
+            .get(range.start as usize..range.end as usize)
+            .ok_or_else(|| {
+                DecodeError::Invalid(format!(
+                    "aac: frame {} bytes {}..{} lie past the {}-byte file \
+                     (truncated)",
+                    entry.index,
+                    range.start,
+                    range.end,
+                    self.data.len()
+                ))
+            })?;
+        let channels = self.index.format().channels as usize;
+        let sf_index = self.sampling_frequency_index().ok_or_else(|| {
+            DecodeError::Unsupported("AAC sampling frequency has no table index".into())
+        })?;
+        let block = crate::aac_spectral::decode_raw_data_block_with_state(
+            payload,
+            crate::aac::AacProfile::Lc,
+            sf_index,
+            &mut self.tools_state,
+        )?;
+        if block.channels.len() != channels {
+            return Err(DecodeError::Invalid(format!(
+                "AAC frame {} has {} channels, config says {channels}",
+                entry.index,
+                block.channels.len()
+            )));
+        }
+        let mut frame_pcm: Vec<[f32; 1024]> = Vec::with_capacity(channels);
+        for (c, ch) in block.channels.iter().enumerate() {
+            let pcm = self.filterbanks[c]
+                .process(ch.ics.window_sequence, ch.ics.window_shape, &ch.spectrum)
+                .ok_or_else(|| DecodeError::Invalid("AAC filterbank rejected spectrum".into()))?;
+            frame_pcm.push(pcm);
+        }
+        let mut interleaved: Vec<f32> = Vec::with_capacity(1024 * channels);
+        for i in 0..1024 {
+            for c in 0..channels {
+                interleaved.push(frame_pcm[c][i]);
+            }
+        }
+        self.pending = interleaved;
+        self.pending_pos = 0;
+        self.next_frame += 1;
+        Ok(true)
+    }
+}
+
+impl crate::decoder::Decoder for Mp4AacDecoder {
+    fn codec_name(&self) -> &'static str {
+        self.index.config().codec_label()
+    }
+    fn format(&self) -> crate::decoder::AudioFormat {
+        self.index.format()
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.index.total_samples())
+    }
+    fn position_frames(&self) -> u64 {
+        self.position_sample
+    }
+    fn seek_frame(&mut self, frame: u64) -> crate::decoder::DecodeResult<()> {
+        if frame >= self.index.total_samples() {
+            self.next_frame = self.index.frames().len();
+            self.pending.clear();
+            self.pending_pos = 0;
+            self.position_sample = self.index.total_samples();
+            return Ok(());
+        }
+        let cue = self.index.cue_for_sample(frame);
+        for fb in &mut self.filterbanks {
+            fb.reset();
+        }
+        self.tools_state.reset();
+        self.pending.clear();
+        self.pending_pos = 0;
+        // Prime the overlap state with the previous frame so
+        // the landing frame is not missing its overlap tail.
+        // Its PCM is discarded; PNS noise after a seek still
+        // differs from continuous playback (decoder-chosen
+        // generator, reset here).
+        self.next_frame = cue.frame_index.saturating_sub(1);
+        if cue.frame_index > 0 && self.synthesis_gap().is_none() {
+            self.decode_next_frame()?;
+            self.pending.clear();
+            self.pending_pos = 0;
+        } else {
+            self.next_frame = cue.frame_index;
+        }
+        self.position_sample = cue.sample;
+        Ok(())
+    }
+    fn read_frames(
+        &mut self,
+        out: &mut Vec<f32>,
+        max_frames: usize,
+    ) -> crate::decoder::DecodeResult<usize> {
+        if let Some(gap) = self.synthesis_gap() {
+            return Err(crate::decoder::DecodeError::Unsupported(gap));
+        }
+        let channels = self.format().channels as usize;
+        let mut written = 0usize;
+        while written < max_frames {
+            if self.pending_pos >= self.pending.len() {
+                if !self.decode_next_frame()? {
+                    break;
+                }
+            }
+            let available = (self.pending.len() - self.pending_pos) / channels;
+            let take = available.min(max_frames - written);
+            let start = self.pending_pos;
+            out.extend_from_slice(&self.pending[start..start + take * channels]);
+            self.pending_pos += take * channels;
+            written += take;
+        }
+        self.position_sample += written as u64;
+        Ok(written)
+    }
+    fn decodable(&self) -> bool {
+        self.synthesis_gap().is_none()
+    }
+    fn unsupported_reason(&self) -> Option<String> {
+        self.synthesis_gap()
+    }
 }
 
 // ------------------------------------------------------------------
@@ -6502,6 +7189,311 @@ mod tests {
         match index_alac_frames(&sample_m4a()) {
             Err(Mp4Error::Unsupported(m)) => assert!(m.contains("no ALAC track"), "{m}"),
             other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    /// Spec-built M4A with one mp4a track: three access
+    /// units (sizes 40/50/60) in two chunks, `stts` delta
+    /// 1024 at 44.1 kHz, payloads opaque filler. The ASC
+    /// and esds object type are parameters so profile /
+    /// layout gaps can be exercised without real payloads.
+    fn m4a_aac_file(object_type: u8, asc: &[u8]) -> Vec<u8> {
+        let payload = vec![0x5Au8; 150];
+        let build = |offset: u32| {
+            let dsi = descriptor(0x05, asc);
+            let mut decoder_config = vec![object_type, 0x15];
+            decoder_config.extend_from_slice(&[0, 0x10, 0]);
+            decoder_config.extend_from_slice(&128_000u32.to_be_bytes());
+            decoder_config.extend_from_slice(&64_000u32.to_be_bytes());
+            decoder_config.extend_from_slice(&dsi);
+            let mut es = vec![0, 1, 0];
+            es.extend_from_slice(&descriptor(0x04, &decoder_config));
+            let esds = full_bx(b"esds", 0, 0, &descriptor(0x03, &es));
+            let mut entry_body = vec![0u8; 28];
+            entry_body[16..18].copy_from_slice(&2u16.to_be_bytes());
+            entry_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+            entry_body[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
+            entry_body.extend_from_slice(&esds);
+            let mut ftyp_body = b"M4A ".to_vec();
+            ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"M4A mp42isom");
+            let audio_trak = trak(
+                tkhd(1, 70, 0, 0),
+                mdhd(44_100, 3072, "eng"),
+                hdlr(b"soun", "SoundHandler"),
+                vec![
+                    stsd(bx(b"mp4a", &entry_body)),
+                    stts(&[(3, 1024)]),
+                    stsc_runs(&[(1, 2, 1), (2, 1, 1)]),
+                    stsz_list(&[40, 50, 60]),
+                    stco_list(&[offset, offset + 90]),
+                ],
+            );
+            let moov = bx(b"moov", &[mvhd(1000, 70), audio_trak].concat());
+            [bx(b"ftyp", &ftyp_body), moov, bx(b"mdat", &payload)].concat()
+        };
+        let first = build(0);
+        let offset = (first.len() - payload.len()) as u32;
+        build(offset)
+    }
+
+    #[test]
+    fn aac_frame_index_sizes_durations_and_seek_cues() {
+        // AAC LC, 44.1 kHz, stereo: ASC 0x12 0x10.
+        let data = m4a_aac_file(0x40, &[0x12, 0x10]);
+        let info = parse_mp4(&data).unwrap();
+        let esds = info.first_audio_track().unwrap().esds.as_ref().unwrap();
+        assert_eq!(
+            esds.decoder_specific_info.as_deref(),
+            Some(&[0x12, 0x10][..])
+        );
+
+        let index = index_aac_frames(&data).unwrap();
+        assert_eq!(index.track_id(), 1);
+        assert_eq!(index.timescale(), 44_100);
+        assert_eq!(index.config().audio_object_type, 2);
+        assert_eq!(index.config().sampling_frequency, 44_100);
+        assert_eq!(index.config().channels, Some(2));
+        assert_eq!(index.total_samples(), 3072);
+        assert_eq!(index.total_bytes(), 150);
+        assert!((index.duration_secs() - 3072.0 / 44_100.0).abs() < 1e-12);
+        assert!(!index.truncated);
+        assert!(index.warnings.is_empty(), "{:?}", index.warnings);
+        let frames = index.frames();
+        assert_eq!(frames.len(), 3);
+        let mdat_payload = data.len() - 150;
+        assert_eq!(frames[0].offset as usize, mdat_payload);
+        assert_eq!(frames[1].offset as usize, mdat_payload + 40);
+        assert_eq!(frames[2].offset as usize, mdat_payload + 90);
+        assert_eq!(
+            frames.iter().map(|f| f.chunk).collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(
+            frames.iter().map(|f| f.start_sample).collect::<Vec<_>>(),
+            vec![0, 1024, 2048]
+        );
+        assert_eq!(frames[2].end_sample(), 3072);
+        let cue = index.cue_for_sample(1024 + 17);
+        assert_eq!(cue.frame_index, 1);
+        assert_eq!(cue.sample, 1024);
+        assert_eq!(index.cue_for_sample(u64::MAX).frame_index, 2);
+        assert_eq!(index.cue_for_secs(0.05).frame_index, 2);
+        assert_eq!(
+            index
+                .cues_every(0.02)
+                .iter()
+                .map(|c| c.frame_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(index.cues_every(0.0).is_empty());
+
+        // Cut the payload: tables still index every frame,
+        // flagged truncated instead of silently dropped.
+        let cut = &data[..data.len() - 100];
+        let index = index_aac_frames(cut).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        assert!(index.truncated);
+        assert_eq!(index.frames_past_buffer, 2);
+
+        // No AAC track / MP3-in-mp4a: honest Unsupported.
+        match index_aac_frames(&sample_alac_m4a()) {
+            Err(Mp4Error::Unsupported(m)) => assert!(m.contains("no AAC"), "{m}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        match index_aac_frames(&m4a_aac_file(0x69, &[0x12, 0x10])) {
+            Err(Mp4Error::Unsupported(m)) => assert!(m.contains("MP3"), "{m}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mp4_aac_non_lc_and_multichannel_stay_indexed_only() {
+        use crate::decoder::Decoder as _;
+        // (ASC, codec label, reason fragment): HE-AAC SBR
+        // (AOT 5, core 22050 -> output 44100, stereo, core
+        // LC), AAC Main (AOT 1), AAC-LC 5.1 (config 6).
+        for (asc, label, fragment) in [
+            (&[0x2B, 0x92, 0x08][..], "HE-AAC", "HE-AAC"),
+            (&[0x0A, 0x10][..], "AAC Main", "AAC Main"),
+            (&[0x12, 0x30][..], "AAC LC", "6-channel"),
+        ] {
+            let mut dec = Mp4AacDecoder::new(m4a_aac_file(0x40, asc)).unwrap();
+            assert_eq!(dec.codec_name(), label);
+            assert_eq!(dec.total_frames(), Some(3072), "{label} index is real");
+            assert!(!dec.decodable(), "{label}");
+            let reason = dec.unsupported_reason().unwrap();
+            assert!(reason.contains(fragment), "{label}: {reason}");
+            assert!(reason.contains("indexed"), "{label}: {reason}");
+            let mut out = Vec::new();
+            match dec.read_frames(&mut out, 16) {
+                Err(crate::decoder::DecodeError::Unsupported(m)) => {
+                    assert!(m.contains(fragment), "{label}: {m}")
+                }
+                other => panic!("{label}: expected Unsupported, got {other:?}"),
+            }
+            assert!(out.is_empty(), "{label}: no fake PCM");
+            // Seek still lands on frame boundaries.
+            dec.seek_frame(1024 + 17).unwrap();
+            assert_eq!(dec.position_frames(), 1024);
+        }
+    }
+
+    #[test]
+    fn mp4_aac_fragmented_is_unsupported_not_faked() {
+        // Init segment only: mp4a track with an empty sample
+        // table plus mvex/trex, samples would arrive via
+        // moof — named unsupported, not an empty decode.
+        let audio_trak = trak(
+            tkhd(1, 0, 0, 0),
+            mdhd(44_100, 0, "eng"),
+            hdlr(b"soun", "SoundHandler"),
+            vec![stsd(mp4a_entry()), stts(&[]), stsz_list(&[])],
+        );
+        let data = fragmented_file(vec![audio_trak, mvex(vec![trex(1, 1, 1024, 0)])], vec![]);
+        match index_aac_frames(&data) {
+            Err(Mp4Error::Unsupported(m)) => {
+                assert!(m.contains("fragmented"), "{m}");
+                assert!(m.contains("moof"), "{m}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ffmpeg_m4a_fixtures_decode_to_reference_pcm() {
+        use crate::decoder::Decoder as _;
+        // Fixtures (ffmpeg 8.1.2, native AAC-LC encoder,
+        // fixture-only tool; no product dependency):
+        //   stereo: ffmpeg -f lavfi -i
+        //     "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*880*t)
+        //      :s=44100:d=0.5:c=stereo"
+        //     -c:a aac -profile:a aac_low -b:a 64k
+        //     -movflags +faststart aac-lc-stereo-ffmpeg.m4a
+        //   mono:   ffmpeg -f lavfi -i
+        //     "aevalsrc=0.5*sin(2*PI*660*t):s=32000:d=0.5:c=mono"
+        //     -c:a aac -profile:a aac_low -b:a 48k
+        //     -movflags +faststart aac-lc-mono-ffmpeg.m4a
+        // Reference RMS/peak are ffmpeg's own decode of the
+        // same files to f32le with `-ignore_editlist 1`, so
+        // they cover the full coded stream (priming frame
+        // included: 23/17 access units x 1024 samples) that
+        // this decoder reports; ffprobe confirms aac LC,
+        // 44100/32000 Hz, 2/1 ch, 23/17 frames, 0.5 s
+        // presentation duration. Tolerances match the ADTS
+        // fixture test (IMDCT rounding + decoder-chosen PNS
+        // noise, not syntax errors).
+        for (name, data, channels, rate, frames, rms, peak) in [
+            (
+                "stereo",
+                &include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.m4a")[..],
+                2usize,
+                44_100u32,
+                23usize,
+                [0.364797f64, 0.373030],
+                [0.788821f64, 0.972486],
+            ),
+            (
+                "mono",
+                &include_bytes!("../tests/fixtures/aac-lc-mono-ffmpeg.m4a")[..],
+                1,
+                32_000,
+                17,
+                [0.334990, 0.0],
+                [0.857146, 0.0],
+            ),
+        ] {
+            let index = index_aac_frames(data).unwrap();
+            assert_eq!(index.config().audio_object_type, 2, "{name}");
+            assert_eq!(index.frames().len(), frames, "{name}");
+            assert_eq!(index.total_samples(), frames as u64 * 1024, "{name}");
+            assert!(!index.truncated, "{name}");
+            assert!(index.warnings.is_empty(), "{name}: {:?}", index.warnings);
+
+            let mut dec = Mp4AacDecoder::new(data.to_vec()).unwrap();
+            assert_eq!(dec.codec_name(), "AAC LC", "{name}");
+            assert!(dec.decodable(), "{name}");
+            assert_eq!(dec.format().sample_rate, rate, "{name}");
+            assert_eq!(dec.format().channels as usize, channels, "{name}");
+            assert_eq!(dec.total_frames(), Some(frames as u64 * 1024), "{name}");
+            let mut pcm: Vec<f32> = Vec::new();
+            loop {
+                let mut buf = Vec::new();
+                let got = dec.read_frames(&mut buf, 4096).unwrap();
+                if got == 0 {
+                    break;
+                }
+                pcm.extend_from_slice(&buf);
+            }
+            assert_eq!(pcm.len(), frames * 1024 * channels, "{name}");
+            assert_eq!(dec.position_frames(), frames as u64 * 1024, "{name}");
+            for c in 0..channels {
+                let samples: Vec<f32> = pcm.iter().skip(c).step_by(channels).copied().collect();
+                let got_rms = (samples.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+                    / samples.len() as f64)
+                    .sqrt();
+                let got_peak = samples.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
+                assert!(
+                    (got_rms - rms[c]).abs() < 0.0005,
+                    "{name} ch{c} rms {got_rms} vs {}",
+                    rms[c]
+                );
+                assert!(
+                    (got_peak - peak[c]).abs() < 0.001,
+                    "{name} ch{c} peak {got_peak} vs {}",
+                    peak[c]
+                );
+                assert!(got_rms > 0.1, "{name} ch{c} is not silence");
+            }
+            // Tone check: zero crossings of channel 0 over
+            // the steady middle approximate the source sine
+            // (440 Hz stereo left / 660 Hz mono).
+            let ch0: Vec<f32> = pcm.iter().skip(0).step_by(channels).copied().collect();
+            let (lo, hi) = (4096, ch0.len() - 4096);
+            let crossings = ch0[lo..hi]
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count();
+            let freq = crossings as f64 / 2.0 / ((hi - lo) as f64 / rate as f64);
+            let expect = if name == "stereo" { 440.0 } else { 660.0 };
+            assert!(
+                (freq - expect).abs() < expect * 0.05,
+                "{name} tone {freq} Hz vs {expect}"
+            );
+            // Seek lands on the containing frame and the
+            // landing frame decodes non-silently.
+            dec.seek_frame(5 * 1024 + 17).unwrap();
+            assert_eq!(dec.position_frames(), 5 * 1024, "{name}");
+            let mut buf = Vec::new();
+            assert_eq!(dec.read_frames(&mut buf, 1024).unwrap(), 1024, "{name}");
+            assert!(buf.iter().any(|x| x.abs() > 0.05), "{name} seek PCM");
+            dec.seek_frame(u64::MAX).unwrap();
+            assert_eq!(dec.position_frames(), frames as u64 * 1024, "{name}");
+            let mut buf = Vec::new();
+            assert_eq!(dec.read_frames(&mut buf, 16).unwrap(), 0, "{name} EOF");
+        }
+    }
+
+    #[test]
+    fn mp4_aac_truncated_payload_errors_not_panics() {
+        use crate::decoder::Decoder as _;
+        let data = include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.m4a");
+        let cut = data[..data.len() - 200].to_vec();
+        let index = index_aac_frames(&cut).unwrap();
+        assert!(index.truncated);
+        let mut dec = Mp4AacDecoder::new(cut).unwrap();
+        let mut out = Vec::new();
+        let mut result = Ok(1usize);
+        while matches!(result, Ok(n) if n > 0) {
+            out.clear();
+            result = dec.read_frames(&mut out, 4096);
+        }
+        match result {
+            Err(crate::decoder::DecodeError::Invalid(m)) => {
+                assert!(m.contains("truncated"), "{m}")
+            }
+            other => panic!("expected Invalid truncated, got {other:?}"),
         }
     }
 
