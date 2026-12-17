@@ -108,24 +108,46 @@ app, the testing still owed before the app can be called done.
 
 ### Calendar (chief)
 
-- [ ] Standard end gate for the completed app
+- [ ] Standard end gate for the completed app (whole-app run
+      2026-12-17: gate evidence in its PR; this box checks
+      only when CI + cross-review land)
 - [ ] Real CalDAV server interop (sync-collection incremental
-      sync, reminders VALARM REPEAT/DURATION/RELATED)
+      sync, reminders VALARM REPEAT/DURATION/RELATED,
+      series+override single-resource upload/download)
 - [ ] ICS import/export round-trip against Google/Apple/Outlook
-      produced files; RRULE edge cases (BYWEEKNO, BYYEARDAY,
-      WKST) cross-checked
+      produced files incl. RECURRENCE-ID overrides; RRULE edge
+      cases (BYWEEKNO, BYYEARDAY, WKST) cross-checked
 - [ ] Timezone/DST transitions on real system tz data
+- [ ] Real Windows/Mac run: editor pages, year view, calendar
+      dialog, high-DPI, IME text entry, screen reader
+      (AT-SPI tree is VM-verified only)
+- [ ] Locale rendering with real es/fr/de system locale and
+      font coverage for accented month/weekday names
 
 ### Backup (chief)
 
 - [ ] Standard end gate for the completed app
+- [x] Whole-app run (release/backup-wholeapp) end gate
+      2026-12-17: `cargo test -p crabby-backup` 107 lib + 14
+      bin passed (editor CRUD/delete token, i18n catalog,
+      progress/cancel, agent can_manage_jobs, GUI editor +
+      async), `cargo check -p crabby-agent` passed, CLI
+      smoke in temp dir (add/list/run/verify/disable/
+      delete-plan). Destructive paths confirmation-gated,
+      temp dirs only.
+- [x] Editor/progress screenshots Light/Dark/Glass
+      (editor-new/editor-edit/editor-error/progress + main
+      trio recaptured), visually inspected (fixed history
+      overflow, footer overlap, EN retention label), gallery
+      1675 to 1687, Backup 42 to 54, refs == disk
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff
 - [ ] Signed manifests / daemon / cloud destination if
       implemented; interrupted-backup resume
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
-      points, extended attributes)
+      points, extended attributes); real screen reader pass
+      for editor text fields; RTL layout mirroring
 
 ### Office (chief)
 
@@ -146,13 +168,39 @@ app, the testing still owed before the app can be called done.
 
 ### Store (chief)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (2026-12-17
+      whole-app run: fmt clean for touched crates, one
+      pre-existing crabby-paint fmt diff on main left
+      untouched; `cargo test -p crabby-store` 86 lib + 21 bin
+      passed; `cargo test -p crabby-agent` 89 passed across
+      suites; CLI smoke --once / --write-test-manifest /
+      --check-manifest / --audit-library plus
+      --manifest-url/--manifest-file mutual-exclusion refusal;
+      39 Light/Dark/Glass screenshots under
+      screenshots/apps/store/ visually inspected, gallery
+      refs == disk at 1705 after merging current main; CI result recorded on the PR)
 - [ ] Production signing key + remote catalog server (hard wall:
       no production key/server yet — staged rollout, signed
       security floor, version revocation/yank are model-tested)
 - [ ] Install/update/rollback on real Windows (MSIX/Inno),
       macOS, Linux packages; SmartScreen/Gatekeeper behavior
 - [ ] Disk-space preflight and interrupted-install recovery
+      (crash between stage/install/state-save on real hardware;
+      atomic-write + directory-sync is VM-tested only)
+- [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
+      scrolling catalog, category filter, channel dialog and
+      rollback consent; AT-SPI tree is model-tested only
+- [ ] Suite-app i18n: Store strings are English-only like the
+      other suite apps (no suite i18n framework exists yet;
+      Explorer catalogs do not cover suite apps). Needs the
+      framework plus a native-speaker pass per language
+- [ ] Large-artifact behavior: 512 MiB download/stage/install,
+      delta creation index memory on real-size binaries, and
+      library audit over many large artifacts (UI-thread audit
+      may need a worker thread)
+- [ ] Concurrent-operation UX on a real network: cancel during
+      a buffered HTTPS download only takes effect at the next
+      progress callback (no streaming transport yet)
 
 ## Tejaswi lane
 
@@ -169,6 +217,9 @@ app, the testing still owed before the app can be called done.
       prediction, inverse transform, motion compensation, loop
       filter) against FFmpeg-decoded frames — currently
       indexed-only, no picture reconstructed
+- [ ] H.264 playback + interop (#213): reconstructed frames
+      through the player pipeline (seek/pause/A-V sync) and
+      interop against FFmpeg/real-camera H.264 streams
 - [ ] AAC multichannel/Main/SSR/LTP and MP4/M4A AAC playback
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
@@ -191,6 +242,10 @@ app, the testing still owed before the app can be called done.
       third-party readers (poppler, Ghostscript, LibreOffice,
       Acrobat when available)
 - [ ] Signature verification against externally signed PDFs
+- [ ] Workspace + fmt gate (#222): full workspace
+      check/test and `cargo fmt --check` once at integration
+      (PDF whole-app landed without the workspace gate; the
+      bus registry test caught the missing adapter verbs)
 
 ### Archive (Tejaswi)
 
@@ -233,6 +288,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
+- [ ] Sync transport + i18n (#214): real sync transport
+      round-trip/conflict handling between two stores, and
+      localized Notes chrome verified in each shipped locale
 - [ ] Search (phrase/exclusion) correctness on a large corpus
 - [ ] Accessibility pass with a real screen reader (Orca/UIA/
       VoiceOver as available)
@@ -269,9 +327,23 @@ app, the testing still owed before the app can be called done.
       version opens, edits, re-saves without data loss
 - [ ] Large-canvas performance; selection transforms (drag-handle
       scaling, free-angle rotation, skew) visual QA
+- [x] Whole-app run (remy/paint-whole): skew H/V pixel+mask+text,
+      canvas resize anchors, layer rename, settings v2 round-trip
+      + v1 upgrade, recent files, unsaved-changes guard, bounded
+      open read, atomic no-clobber export, layer-op undo history,
+      agent verbs, i18n labels — unit tests + Light/Dark/Glass
+      screenshot trios at end gate (paint-skew/image/i18n-es)
 
 ### Text Editor (Remy)
 
+- [x] Whole-app run (remy/editor-whole): atomic GUI save/save-as
+      + overwrite confirmation, session 0600 wiring, regex
+      find/replace, word wrap, editing commands (sort/join/move
+      lines, case, trim, bracket match), grapheme movement,
+      snippet re-indent, indent detection, agent verbs,
+      highlight/match caching — 185 lib + 11 bin tests,
+      Light/Dark/Glass wrap/palette/regex trios visually
+      verified, gallery 1684 exact
 - [ ] Standard end gate for the completed app
 - [ ] LSP against real language servers (rust-analyzer et al.):
       incremental sync, rename F2, find references, diagnostics
@@ -282,6 +354,17 @@ app, the testing still owed before the app can be called done.
 ### Terminal (Remy)
 
 - [ ] Standard end gate for the completed app
+- [x] Whole-app run (remy/terminal-whole) owed tests:
+      theme persistence round-trip + settings-panel theme
+      control, atomic owner-only save/load wiring, execve
+      child-env isolation (real bash PTY), aligned 16 KiB
+      OSC payload cap, profile-import caps, settings +
+      split-down Light/Dark/Glass screenshots with exact
+      gallery recount — evidenced in the PR end gate
+- [ ] Whole-app run leftovers needing real hardware/other
+      lanes: chdir-failure/NUL-arg/Drop-wedged-reader fault
+      injection, Windows ConPTY write path, standalone
+      i18n (suite catalog extraction is chief lane)
 - [ ] Real Windows ConPTY + PowerShell (pwsh → powershell → cmd
       preference) on Roshan's machine
 - [ ] XTWINOPS/selection/scrollback behavior against reference
@@ -290,19 +373,44 @@ app, the testing still owed before the app can be called done.
 
 ### Calculator (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run
+      2026-12-17: fmt check clean, 120 lib + 22 bin tests,
+      Light/Dark/Glass trios visually verified, gallery
+      recounted exact)
 - [ ] Numeric correctness corpus (tangential intersections,
       statistics, unit conversion incl. Frequency) against a
       reference calculator
 - [ ] Accessibility live region with a real screen reader
+- [x] Whole-app run owed tests (all landed with the run): i18n catalog completeness +
+      GUI wiring, ui-* persistence roundtrip/default store,
+      live-region announcement politeness, new unit
+      categories + temperature difference, programmer
+      rotate/arithmetic-shift/shift-count, analysis
+      overflow/caps/outliers/regression-r, date/finance/
+      distribution depth, graph tangential roots/endpoint
+      intersections/improper integrals, agent extended
+      actions, engine erf/sinc/lgamma/mod/rem
 
 ### Clock (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run
+      remy/clock-whole: 74 lib + 17 bin tests, fmt clean,
+      Light/Dark/Glass trios visually verified, gallery
+      recount exact at 1687)
 - [ ] DST rules (incl. Egypt/Cairo) against system tzdata across
       transition boundaries; focus/timer survival across restart
       and system sleep
 - [ ] Notification delivery on real Windows/Mac/Linux
+- [x] Whole-app run (remy/clock-whole) owed at end gate: expanded
+      world catalogue + Israel DST + solar sunrise/sunset vs
+      known almanac values; accent/alias city search; i18n
+      strings (en/es/de/fr/pt) + locale date/hour defaults;
+      agent stopwatch/focus-skip/configure/timer-extend/world
+      search actions (gate-before-lookup, audit); repeating
+      timers + focus daily totals + locale/seconds prefs through
+      store v5 (v2-v4 load, future-version refusal); custom timer
+      label/duration text input; Light/Dark/Glass trios for new
+      states, visually verified; gallery recount exact
 
 ### Clipboard (Remy)
 

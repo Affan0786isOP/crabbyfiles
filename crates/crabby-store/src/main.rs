@@ -166,6 +166,11 @@ struct App {
     view: View,
     selected: String,
     query: String,
+    /// Home category filter (left nav); None = all categories.
+    category: Option<Category>,
+    /// First visible card row (Home grid / Updates / Library
+    /// lists scroll; the catalog no longer fits one screen).
+    scroll_rows: usize,
     hover: Point,
     status: String,
     /// Seconds spent in Verifying/Installing per app (simulated).
@@ -326,15 +331,15 @@ impl App {
                 let _ = store.apply(
                     "com.crabbyfiles.task-manager",
                     StoreEvent::UpdateFound {
-                        available: v("0.1.3"),
+                        available: v("0.2.0"),
                     },
                 );
-                store.set_installed("com.crabbyfiles.shell", v("0.1.3"));
-                store.set_installed("com.crabbyfiles.store", v("0.1.0"));
+                store.set_installed("com.crabbyfiles.shell", v("0.2.0"));
+                store.set_installed("com.crabbyfiles.store", v("0.2.0"));
                 let _ = store.apply(
                     "com.crabbyfiles.terminal",
                     StoreEvent::RequestInstall {
-                        target: v("0.1.3"),
+                        target: v("0.2.0"),
                         total_bytes: DEMO_TOTAL,
                     },
                 );
@@ -379,6 +384,8 @@ impl App {
             store,
             view: View::Home,
             query: String::new(),
+            category: None,
+            scroll_rows: 0,
             hover: Point::new(-1.0, -1.0),
             status,
             stage_secs: HashMap::new(),
@@ -609,7 +616,7 @@ impl App {
 
     fn visible(&self) -> Vec<&AppEntry> {
         match self.view {
-            View::Home | View::Detail => self.catalog.search(&self.query, None),
+            View::Home | View::Detail => self.catalog.search(&self.query, self.category),
             View::Updates => self
                 .catalog
                 .apps
@@ -628,6 +635,29 @@ impl App {
                 .filter(|a| self.store.state(&a.id).installed_version().is_some())
                 .collect(),
         }
+    }
+
+    fn scroll_by(&mut self, rows: i32) {
+        if self.channel_dialog || self.view == View::Detail {
+            return;
+        }
+        self.scroll_rows = if rows >= 0 {
+            self.scroll_rows.saturating_add(rows as usize)
+        } else {
+            self.scroll_rows
+                .saturating_sub(rows.unsigned_abs() as usize)
+        };
+    }
+
+    /// Set the search query, bounded and control-free, and reset
+    /// scrolling so matches are never hidden below the fold.
+    fn set_query(&mut self, query: String) {
+        self.query = query
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        self.scroll_rows = 0;
     }
 
     fn view_id(view: View) -> &'static str {
@@ -811,6 +841,48 @@ impl App {
                     .selected(active),
             );
         }
+        for (category, rect) in &lay.category_items {
+            let (id, label) = match category {
+                None => ("category:all", "All apps".to_string()),
+                Some(Category::Files) => ("category:files", "Files".to_string()),
+                Some(Category::System) => ("category:system", "System".to_string()),
+                Some(Category::Developer) => ("category:developer", "Developer tools".to_string()),
+                Some(Category::Productivity) => {
+                    ("category:productivity", "Productivity".to_string())
+                }
+                Some(Category::Suite) => ("category:suite", "Crabby suite".to_string()),
+            };
+            self.hits.push_semantic(
+                *rect,
+                id,
+                HitMeta::button(format!("Category: {label}"))
+                    .role(ui::Role::ListItem)
+                    .group("Categories")
+                    .selected(self.category == *category),
+            );
+        }
+        if let Some(rect) = lay.scroll_up {
+            self.hits.push_semantic(
+                rect,
+                "scroll-up",
+                HitMeta::button(format!(
+                    "Scroll up (showing {} to {} of {})",
+                    lay.scroll_range.0, lay.scroll_range.1, lay.scroll_range.2
+                ))
+                .disabled(self.scroll_rows == 0),
+            );
+        }
+        if let Some(rect) = lay.scroll_down {
+            self.hits.push_semantic(
+                rect,
+                "scroll-down",
+                HitMeta::button(format!(
+                    "Scroll down (showing {} to {} of {})",
+                    lay.scroll_range.0, lay.scroll_range.1, lay.scroll_range.2
+                ))
+                .disabled(lay.scroll_range.1 >= lay.scroll_range.2),
+            );
+        }
         let cx = NAV_W + 20.0;
         let cw = w - cx - 20.0;
         match self.view {
@@ -948,7 +1020,13 @@ impl App {
                 }
                 if lay.cards.is_empty() {
                     let empty = match self.view {
-                        View::Home => "No suite apps match your search.".to_string(),
+                        View::Home => match self.category {
+                            Some(c) => format!(
+                                "No {} apps match your search. Clear the search or pick All apps.",
+                                c.label()
+                            ),
+                            None => "No suite apps match your search.".to_string(),
+                        },
                         View::Updates => {
                             if self.remote_config.is_some() {
                                 "Everything is up to date. Use Check for updates to fetch the signed remote manifest.".into()
@@ -1047,9 +1125,20 @@ impl App {
                 // so the field the user focused is the live one.
                 self.view = View::Home;
             }
-            "nav:home" => self.view = View::Home,
-            "nav:updates" => self.view = View::Updates,
-            "nav:library" => self.view = View::Library,
+            "nav:home" => {
+                self.view = View::Home;
+                self.scroll_rows = 0;
+            }
+            "nav:updates" => {
+                self.view = View::Updates;
+                self.scroll_rows = 0;
+            }
+            "nav:library" => {
+                self.view = View::Library;
+                self.scroll_rows = 0;
+            }
+            "scroll-up" => self.scroll_by(-1),
+            "scroll-down" => self.scroll_by(1),
             "detail-back" => {
                 self.view = View::Home;
                 self.pending_focus = Some(format!("app:{}", self.selected));
@@ -1103,6 +1192,17 @@ impl App {
                     self.selected = app_id.to_string();
                     self.view = View::Detail;
                     self.pending_focus = Some("detail-back".into());
+                } else if let Some(name) = id.strip_prefix("category:") {
+                    self.category = match name {
+                        "files" => Some(Category::Files),
+                        "system" => Some(Category::System),
+                        "developer" => Some(Category::Developer),
+                        "productivity" => Some(Category::Productivity),
+                        "suite" => Some(Category::Suite),
+                        _ => None,
+                    };
+                    self.view = View::Home;
+                    self.scroll_rows = 0;
                 } else if let Some(name) = id.strip_prefix("channel:") {
                     let channel = match name {
                         "stable" => Some(Channel::Stable),
@@ -1123,7 +1223,7 @@ impl App {
     /// becomes the selection (Enter opens its detail).
     fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
         if let A11yKeyOutcome::Focused(id) = outcome {
-            if id.starts_with("nav:") || id.starts_with("channel:") {
+            if id.starts_with("nav:") || id.starts_with("channel:") || id.starts_with("category:") {
                 self.activate(&id);
             } else if let Some(app_id) = id.strip_prefix("app:") {
                 self.selected = app_id.to_string();
@@ -1144,12 +1244,14 @@ impl App {
                 } else if self.view == View::Detail {
                     self.activate("detail-back");
                 } else {
-                    self.query.clear();
+                    self.set_query(String::new());
                 }
                 true
             }
             Key::Backspace => {
-                self.query.pop();
+                let mut query = self.query.clone();
+                query.pop();
+                self.set_query(query);
                 true
             }
             Key::Tab => {
@@ -1188,6 +1290,10 @@ impl App {
             // model: typing appends, Backspace pops); Up/Down
             // still leave it for the lists.
             Key::Left | Key::Right | Key::Home | Key::End if search_focused => false,
+            Key::PageUp | Key::PageDown if !self.channel_dialog && self.view != View::Detail => {
+                self.scroll_by(if key == Key::PageDown { 3 } else { -3 });
+                true
+            }
             Key::Left
             | Key::Right
             | Key::Up
@@ -1261,7 +1367,7 @@ impl App {
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
                     if action_id == "search" && !self.channel_dialog {
-                        self.query = text.chars().filter(|c| !c.is_control()).collect();
+                        self.set_query(text);
                         self.view = View::Home;
                         self.a11y.focus("search");
                     }
@@ -1319,6 +1425,86 @@ impl App {
                     InstallState::UpdateAvailable { available, .. } => available.clone(),
                     _ => entry.version.clone().unwrap(),
                 };
+                if let Some(installed) = state.installed_version() {
+                    if target <= *installed {
+                        self.status = format!(
+                            "{} v{installed} is already installed; v{target} is not an update. Dismiss the failure or check for updates.",
+                            entry.name
+                        );
+                        return;
+                    }
+                }
+                // A configured/verified remote manifest means the
+                // real path or an honest refusal, never a silent
+                // simulated download dressed as an install.
+                if self.remote_config.is_some() && self.remote_manifest.is_none() {
+                    self.status =
+                        "Check for updates first: a remote manifest is configured but none has been verified yet; nothing was downloaded."
+                            .into();
+                    return;
+                }
+                if let Some(manifest) = &self.remote_manifest {
+                    match manifest.entry(app_id) {
+                        None => {
+                            self.status = format!(
+                                "The verified manifest does not list {}; nothing was downloaded.",
+                                entry.name
+                            );
+                            return;
+                        }
+                        Some(e) if e.version != target => {
+                            self.status = format!(
+                                "The verified manifest lists {} v{}, not v{target}; check for updates again. Nothing was downloaded.",
+                                entry.name, e.version
+                            );
+                            return;
+                        }
+                        Some(e) if e.offered_revoked() => {
+                            self.status = format!(
+                                "{} v{} was revoked by the publisher; refusing to install it.",
+                                entry.name, e.version
+                            );
+                            return;
+                        }
+                        Some(e) => {
+                            // Pin/skip/hold/rollout gate updates
+                            // here too, not only in offer display:
+                            // a retry must not bypass policy.
+                            if let Some(installed) =
+                                self.store.state(app_id).installed_version().cloned()
+                            {
+                                if e.version > installed {
+                                    let offer = UpdateOffer {
+                                        app_id: app_id.to_string(),
+                                        installed: installed.clone(),
+                                        available: e.version.clone(),
+                                        size_bytes: e.size_bytes,
+                                        release_notes: e.release_notes.clone(),
+                                        delta_size_bytes: None,
+                                        security_floor: e.security_floor.clone(),
+                                        installed_revocation: e
+                                            .revocation(&installed)
+                                            .map(|r| r.reason.clone()),
+                                    };
+                                    let mut policy =
+                                        self.state.update_policy_for_manifest(manifest);
+                                    policy.channel = self.channel.clone();
+                                    let decision = evaluate_offer(
+                                        &offer,
+                                        &Channel::parse(&manifest.channel),
+                                        &policy,
+                                        now_unix(),
+                                    );
+                                    if !decision.is_offer() {
+                                        self.status =
+                                            format!("Update held by policy: {}", decision.label());
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Real path: a signature-verified remote manifest
                 // has this app. Download + SHA-256 verify + stage +
                 // install on a worker thread; progress and result
@@ -1354,9 +1540,12 @@ impl App {
             }
             InstallState::Downloading { .. } | InstallState::Queued { .. } => {
                 self.cancel_download.store(true, Ordering::SeqCst);
-                self.real_downloading.remove(app_id);
+                // Keep the app in real_downloading until the
+                // worker reports: if the install already landed,
+                // poll_remote records it truthfully instead of
+                // pretending the cancel undid it.
                 let _ = self.store.apply(app_id, StoreEvent::Cancelled);
-                self.status = format!("Cancelled {}", entry.name);
+                self.status = format!("Cancelling {}...", entry.name);
             }
             InstallState::Failed { .. } => {
                 let _ = self.store.apply(app_id, StoreEvent::DismissFailure);
@@ -1380,6 +1569,11 @@ impl App {
         manifest_entry: ManifestEntry,
         kind: DownloadKind,
     ) -> bool {
+        if self.checking || !self.real_downloading.is_empty() {
+            self.status =
+                "Another store operation is already in progress; wait for it to finish.".into();
+            return false;
+        }
         let app_id = manifest_entry.app_id.clone();
         let target = manifest_entry.version.clone();
         let installed_version = self.store.state(&app_id).installed_version().cloned();
@@ -2177,6 +2371,8 @@ impl App {
     }
 
     fn uninstall(&mut self, app_id: &str) {
+        self.library_audit = None;
+        self.reclaim_armed = false;
         let version = self.store.state(app_id).installed_version().cloned();
         if self
             .store
@@ -2212,6 +2408,12 @@ impl App {
                     }
                 }
                 Some(Err(e)) => {
+                    // The artifact/record are still there; restore
+                    // the installed state instead of claiming the
+                    // app is gone.
+                    if let Some(v) = &version {
+                        self.store.set_installed(app_id, v.clone());
+                    }
                     self.status = format!("Uninstall of {name} refused: {e}");
                 }
             }
@@ -2381,6 +2583,11 @@ impl App {
         if self.checking {
             return;
         }
+        if !self.real_downloading.is_empty() {
+            self.status =
+                "A download is in progress; wait for it to finish before checking.".into();
+            return;
+        }
         self.checking = true;
         self.status = format!("Checking {} ...", config.manifest_url);
         let installed: Vec<(String, Version)> = self
@@ -2465,18 +2672,43 @@ impl App {
                         )
                     };
                     self.remote_manifest = Some(manifest);
+                    self.library_audit = None;
+                    self.reclaim_armed = false;
                 }
                 RemoteMsg::Checked(Err(e)) => {
                     self.checking = false;
                     self.status = format!("Update check failed: {e}");
                 }
-                RemoteMsg::Progress(id, downloaded, _total) => {
+                RemoteMsg::Progress(id, downloaded, total) => {
+                    // Delta progress counts delta bytes against a
+                    // full-size state total; scale by fraction so
+                    // the percent is honest either way.
+                    let downloaded = match self.store.state(&id) {
+                        InstallState::Downloading { progress, .. }
+                            if total > 0 && total != progress.total =>
+                        {
+                            (downloaded as f64 / total as f64 * progress.total as f64) as u64
+                        }
+                        _ => downloaded,
+                    };
                     let _ = self
                         .store
                         .apply(&id, StoreEvent::DownloadProgressed { downloaded });
                 }
                 RemoteMsg::Downloaded(id, kind, result) => {
                     self.real_downloading.remove(&id);
+                    self.library_audit = None;
+                    self.reclaim_armed = false;
+                    // The user cancelled while the worker ran: an
+                    // Ok means the verified install already landed
+                    // (record it, say so); a Cancelled error means
+                    // nothing landed and the resting state stands.
+                    let was_cancelled = !matches!(
+                        self.store.state(&id),
+                        InstallState::Downloading { .. }
+                            | InstallState::Verifying { .. }
+                            | InstallState::Installing { .. }
+                    );
                     match result {
                         Ok(path) => {
                             // Bytes were SHA-256 verified before
@@ -2516,8 +2748,11 @@ impl App {
                                 (_, Some(version)) => {
                                     self.state.record_install(&id, version, now);
                                     if self.persist() {
-                                        self.status =
-                                            format!("Installed verified artifact at {path}");
+                                        self.status = if was_cancelled {
+                                            format!("Cancel arrived after install; verified artifact installed at {path}")
+                                        } else {
+                                            format!("Installed verified artifact at {path}")
+                                        };
                                     } else {
                                         self.status = format!(
                                             "Installed verified artifact at {path}, but saving store state failed; it may not survive restart"
@@ -2528,6 +2763,9 @@ impl App {
                                     self.status = format!("Installed verified artifact at {path}");
                                 }
                             }
+                        }
+                        Err(e) if was_cancelled && e.contains("cancelled") => {
+                            self.status = format!("Cancelled {id}; nothing was installed.");
                         }
                         Err(e) => {
                             let stage = if e.contains("hash mismatch") || e.contains("signature") {
@@ -2561,6 +2799,11 @@ impl App {
     /// Advance simulated downloads / verify / install stages.
     /// Real downloads are driven by `poll_remote`, never simulated.
     fn tick(&mut self, dt: f64) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
         self.poll_remote();
         let ids: Vec<String> = self.catalog.apps.iter().map(|a| a.id.clone()).collect();
         for id in ids {
@@ -2569,7 +2812,7 @@ impl App {
                     if !self.real_downloading.contains(&id) =>
                 {
                     *self.download_secs.entry(id.clone()).or_insert(0.0) += dt;
-                    let next = progress.downloaded + (DEMO_RATE * dt) as u64;
+                    let next = progress.downloaded.saturating_add((DEMO_RATE * dt) as u64);
                     let _ = self
                         .store
                         .apply(&id, StoreEvent::DownloadProgressed { downloaded: next });
@@ -2678,6 +2921,12 @@ fn status_h() -> f32 {
 
 struct Layout {
     nav_items: Vec<(View, Rect)>,
+    category_items: Vec<(Option<Category>, Rect)>,
+    scroll_up: Option<Rect>,
+    scroll_down: Option<Rect>,
+    /// (first shown index, last shown index, total) for the
+    /// scroll position label; total 0 when nothing to show.
+    scroll_range: (usize, usize, usize),
     search: Rect,
     cards: Vec<(String, Rect, Rect)>, // app id, card, action button
     back: Option<Rect>,
@@ -2710,6 +2959,17 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
             Rect::new(10.0, top_h() + 14.0 + i as f32 * 42.0, NAV_W - 20.0, 36.0),
         ));
     }
+    let mut category_items = Vec::new();
+    let cat_top = top_h() + 14.0 + 3.0 * 42.0 + 30.0;
+    for (i, category) in std::iter::once(None)
+        .chain(Category::ALL.into_iter().map(Some))
+        .enumerate()
+    {
+        category_items.push((
+            category,
+            Rect::new(10.0, cat_top + i as f32 * 32.0, NAV_W - 20.0, 28.0),
+        ));
+    }
     let search = Rect::new(w - 316.0, 11.0, 300.0, 32.0);
     let mut cards = Vec::new();
     let mut back = None;
@@ -2719,6 +2979,9 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut channel_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
+    let mut scroll_up = None;
+    let mut scroll_down = None;
+    let mut scroll_range = (0usize, 0usize, 0usize);
     let cx = NAV_W + 20.0;
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
@@ -2728,18 +2991,29 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
-        let card_w = (cw - gap * (cols as f32 - 1.0)) / cols as f32;
         let card_h = 154.0;
         let top = top_h() + 14.0 + 108.0 + 16.0;
-        for (i, entry) in app.visible().iter().enumerate() {
+        let visible = app.visible();
+        let total = visible.len();
+        let rows_fit = (((h - status_h() - top + gap) / (card_h + gap)).floor() as usize).max(1);
+        let total_rows = total.div_ceil(cols);
+        let max_scroll = total_rows.saturating_sub(rows_fit);
+        let scroll = app.scroll_rows.min(max_scroll);
+        let overflow = max_scroll > 0;
+        let card_area_w = if overflow { cw - 44.0 } else { cw };
+        let card_w = (card_area_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let start = scroll * cols;
+        for (i, entry) in visible.iter().skip(start).take(rows_fit * cols).enumerate() {
             let x = cx + (i % cols) as f32 * (card_w + gap);
             let y = top + (i / cols) as f32 * (card_h + gap);
-            if y + card_h > h - status_h() {
-                break;
-            }
             let card = Rect::new(x, y, card_w, card_h);
             let btn = Rect::new(x + card_w - 108.0, y + card_h - 42.0, 92.0, 30.0);
             cards.push((entry.id.clone(), card, btn));
+        }
+        if overflow {
+            scroll_up = Some(Rect::new(w - 52.0, top, 32.0, 36.0));
+            scroll_down = Some(Rect::new(w - 52.0, h - status_h() - 44.0, 32.0, 36.0));
+            scroll_range = (start + 1, start + cards.len(), total);
         }
     } else {
         // Updates / Library: full-width rows.
@@ -2752,18 +3026,31 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
         }
         let top = top_h() + 14.0 + 44.0 + audit_panel_h(app);
-        for (i, entry) in app.visible().iter().enumerate() {
+        let visible = app.visible();
+        let total = visible.len();
+        let rows_fit = (((h - status_h() - top + 12.0) / 78.0).floor() as usize).max(1);
+        let max_scroll = total.saturating_sub(rows_fit);
+        let scroll = app.scroll_rows.min(max_scroll);
+        let overflow = max_scroll > 0;
+        let row_w = if overflow { cw - 44.0 } else { cw };
+        for (i, entry) in visible.iter().skip(scroll).take(rows_fit).enumerate() {
             let y = top + i as f32 * 78.0;
-            if y + 66.0 > h - status_h() {
-                break;
-            }
-            let card = Rect::new(cx, y, cw, 66.0);
-            let btn = Rect::new(cx + cw - 124.0, y + 18.0, 108.0, 32.0);
+            let card = Rect::new(cx, y, row_w, 66.0);
+            let btn = Rect::new(cx + row_w - 124.0, y + 18.0, 108.0, 32.0);
             cards.push((entry.id.clone(), card, btn));
+        }
+        if overflow {
+            scroll_up = Some(Rect::new(w - 52.0, top, 32.0, 36.0));
+            scroll_down = Some(Rect::new(w - 52.0, h - status_h() - 44.0, 32.0, 36.0));
+            scroll_range = (scroll + 1, scroll + cards.len(), total);
         }
     }
     Layout {
         nav_items,
+        category_items,
+        scroll_up,
+        scroll_down,
+        scroll_range,
         search,
         cards,
         back,
@@ -2946,6 +3233,37 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             text.draw_center(&mut p, &n, bx, rect.origin.y + 22.5, 11.5, Color::WHITE);
         }
     }
+    // category filter
+    text.draw(
+        &mut p,
+        "Categories",
+        16.0,
+        top_h() + 14.0 + 3.0 * 42.0 + 20.0,
+        12.0,
+        theme.text_faint,
+    );
+    for (category, rect) in &lay.category_items {
+        let label = match category {
+            None => "All apps",
+            Some(c) => c.label(),
+        };
+        let active = app.category == *category;
+        suite::list_row(
+            &mut p,
+            *rect,
+            &app.a11y.palette(theme.kind),
+            rect.contains(app.hover),
+            active,
+        );
+        text.draw(
+            &mut p,
+            label,
+            rect.origin.x + 16.0,
+            rect.origin.y + 19.0,
+            13.0,
+            theme.text,
+        );
+    }
     // nav footer: honest source label
     let foot_y = h - status_h() - 74.0;
     for (i, line) in text
@@ -2972,6 +3290,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         View::Detail => draw_detail(app, text, &mut p, &lay, cx, cw, h),
     }
 
+    if let (Some(up), Some(down)) = (lay.scroll_up, lay.scroll_down) {
+        draw_button(&mut p, text, app, up, "^", false);
+        draw_button(&mut p, text, app, down, "v", false);
+        let (first, last, total) = lay.scroll_range;
+        text.draw_center(
+            &mut p,
+            &format!("{first}-{last} of {total}"),
+            w - 36.0,
+            (up.bottom() + down.origin.y) / 2.0,
+            11.0,
+            theme.text_muted,
+        );
+    }
     // --- status bar
     p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), theme.surface);
     p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), theme.border);
@@ -3357,7 +3688,10 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     if lay.cards.is_empty() {
         text.draw(
             p,
-            "No suite apps match your search.",
+            match app.category {
+                Some(_) => "No apps in this category match your search.",
+                None => "No suite apps match your search.",
+            },
             cx + 4.0,
             top_h() + 170.0,
             14.0,
@@ -3836,6 +4170,9 @@ details or clears search. Controls publish names/roles to the
 AT-SPI bridge on Unix (CRABBY_A11Y_DISABLE=1 opts out); not yet
 verified with a real screen reader.
 
+--download/--install-staged/--check-remote accept --channel
+<name> to gate the manifest channel, and refuse manifests past
+their publisher expiry.
 Remote manifest/artifact URLs must be https (plain http is
 loopback-only for local fixtures). Manifests are Ed25519-verified
 against the given/pinned key; artifacts are SHA-256-verified
@@ -3943,6 +4280,61 @@ fn cli_pubkey(args: &[String]) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+/// Refuse a manifest past its publisher expiry (or future-dated)
+/// for CLI download/install/check paths, matching the GUI/agent
+/// gates. Stale-but-unexpired is labeled by the caller, not refused:
+/// explicit local distribution may legitimately be old.
+fn cli_manifest_freshness(manifest: &Manifest) -> Result<ManifestFreshness, String> {
+    let freshness = assess_manifest_freshness(manifest, now_unix(), None, i64::MAX / 2);
+    match freshness {
+        ManifestFreshness::Expired { .. } | ManifestFreshness::FromFuture { .. } => {
+            Err(format!("manifest refused: {}", freshness.label()))
+        }
+        _ => Ok(freshness),
+    }
+}
+
+/// Optional `--channel <name>`: when given, the manifest channel
+/// must be accepted on that device channel (GUI rules).
+fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> {
+    if let Some(name) = arg_value(args, "--channel") {
+        let device = Channel::parse(name);
+        if device.name() != name.to_ascii_lowercase() || name.is_empty() {
+            return Err(format!("bad --channel {name:?}"));
+        }
+        if !device.accepts(&Channel::parse(&manifest.channel)) {
+            return Err(format!(
+                "manifest is for the {} channel; --channel {name} does not accept it",
+                manifest.channel
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{what} {path} exceeds {max} byte cap"));
+    }
+    Ok(buf)
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn print_offers(offers: &[UpdateOffer]) {
     if offers.is_empty() {
         println!("no updates for installed apps");
@@ -4003,8 +4395,9 @@ fn print_revoked_warnings(installed: &[(String, Version)], manifest: &Manifest) 
 }
 
 fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read seed file {path}: {e}"))?;
+    let bytes = read_bounded(path, 4096, "seed file")?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())?;
     parse_pubkey_hex(text.trim())
         .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
 }
@@ -4014,6 +4407,31 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
 fn run_cli(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let result: Result<(), String> = (|| {
+        // Single-value flags given twice are ambiguous; refuse
+        // instead of silently taking the first (--installed is
+        // the documented repeatable exception).
+        for flag in [
+            "--pubkey",
+            "--stage-dir",
+            "--install-dir",
+            "--manifest-url",
+            "--manifest-file",
+            "--base-dir",
+            "--base-file",
+            "--from-version",
+            "--seed-file",
+            "--out",
+            "--home",
+            "--cache-dir",
+            "--channel",
+            "--version",
+            "--delta-url",
+            "--app-id",
+        ] {
+            if args.iter().filter(|a| *a == flag).count() > 1 {
+                return Err(format!("{flag} given more than once"));
+            }
+        }
         if has("--audit-library") {
             let home = arg_value(args, "--home")
                 .map(std::path::PathBuf::from)
@@ -4130,6 +4548,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let signed =
                 fetch_remote_signed_manifest(&client, url, &key).map_err(|e| e.to_string())?;
             let manifest = &signed.manifest;
+            cli_manifest_freshness(manifest)?;
+            cli_channel_gate(args, manifest)?;
             println!(
                 "manifest OK: channel={} generated-at={} entries={} rollout={}% (Ed25519 verified; device bucket not evaluated by --check-remote)",
                 manifest.channel,
@@ -4143,10 +4563,25 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let cached =
-                    load_cached_manifest(cache_dir, &key, now, None).map_err(|e| e.to_string())?;
+                // Expired/tampered cache does not brick the
+                // check (see check_remote_updates_gated); a
+                // signature-verified cache epoch still gates
+                // rollback replays.
+                let cached = load_cached_manifest(cache_dir, &key, now, None)
+                    .ok()
+                    .flatten();
                 accept_fetched_manifest(manifest, cached.as_ref().map(|c| &c.manifest), now)
                     .map_err(|e| e.to_string())?;
+                if let Some(epoch) = cached_manifest_epoch(cache_dir, &key) {
+                    if generated_at_epoch(&manifest.generated_at)
+                        .is_some_and(|generated| generated < epoch)
+                    {
+                        return Err(
+                            "remote manifest is older than the cached manifest (rollback refused)"
+                                .into(),
+                        );
+                    }
+                }
                 save_cached_manifest(cache_dir, &signed).map_err(|e| e.to_string())?;
                 println!("cached verified manifest in {}", cache_dir.display());
             }
@@ -4171,6 +4606,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let app_id = arg_value(args, "--download").ok_or("--download needs an app id")?;
             let key = cli_pubkey(args)?;
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
+            if arg_value(args, "--manifest-url").is_some()
+                && arg_value(args, "--manifest-file").is_some()
+            {
+                return Err("--manifest-url and --manifest-file are mutually exclusive".into());
+            }
             let manifest = if let Some(url) = arg_value(args, "--manifest-url") {
                 let client = crabby_core::net::HttpClient::default();
                 fetch_remote_manifest(&client, url, &key).map_err(|e| e.to_string())?
@@ -4180,6 +4620,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
             } else {
                 return Err("--manifest-url or --manifest-file is required".into());
             };
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
             let entry = manifest
                 .entry(app_id)
                 .ok_or_else(|| format!("manifest has no entry for {app_id}"))?
@@ -4194,17 +4636,27 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let client = crabby_core::net::HttpClient::default();
             let base_dir = arg_value(args, "--base-dir").map(std::path::Path::new);
             let mut last_percent = u32::MAX;
+            if arg_value(args, "--base-file").is_some()
+                != arg_value(args, "--from-version").is_some()
+            {
+                return Err(
+                    "--base-file and --from-version must be given together (delta planning needs both)"
+                        .into(),
+                );
+            }
             let base_bytes = match arg_value(args, "--base-file") {
-                Some(path) => Some(
-                    std::fs::read(path)
-                        .map_err(|e| format!("cannot read --base-file {path}: {e}"))?,
-                ),
+                Some(path) => Some(read_bounded(path, MAX_ARTIFACT_BYTES, "--base-file")?),
                 None => None,
             };
             let base_sha = base_bytes
                 .as_ref()
                 .map(|b| hex_encode(&foundation::crypto::sha256(b)));
-            let installed_version = arg_value(args, "--from-version").and_then(Version::parse);
+            let installed_version = match arg_value(args, "--from-version") {
+                Some(raw) => {
+                    Some(Version::parse(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?)
+                }
+                None => None,
+            };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
             if let (DownloadPlan::Delta(d), Some(base)) = (&plan, &base_bytes) {
                 println!(
@@ -4297,10 +4749,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let manifest_path = arg_value(args, "--manifest-file").ok_or(
                 "--manifest-file <signed manifest> is required (staged marker alone is not trusted)",
             )?;
-            let pubkey_hex = arg_value(args, "--pubkey").ok_or("--pubkey <64 hex> is required")?;
-            let pubkey = parse_pubkey_hex(pubkey_hex).map_err(|e| e.to_string())?;
+            let pubkey = cli_pubkey(args)?;
             let manifest = load_signed_manifest_file(std::path::Path::new(manifest_path), &pubkey)
                 .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
             let entry = manifest
                 .entry(app_id)
                 .filter(|e| e.version == version)
@@ -4368,15 +4821,25 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let input = arg_value(args, "--sign-manifest").ok_or("--sign-manifest needs a path")?;
             let seed_path = arg_value(args, "--seed-file").ok_or("--seed-file is required")?;
             let out = arg_value(args, "--out").ok_or("--out is required")?;
-            if input == out {
+            if same_path(input, out) {
                 return Err("--out must differ from the unsigned input".into());
             }
             let seed = read_seed_file(seed_path)?;
-            let text =
-                std::fs::read_to_string(input).map_err(|e| format!("cannot read {input}: {e}"))?;
+            let bytes = read_bounded(input, MAX_MANIFEST_BYTES as u64, "unsigned manifest")?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("unsigned manifest {input} is not UTF-8"))?;
             let manifest = SignedManifest::parse_unsigned(&text).map_err(|e| e.to_string())?;
             let signed = SignedManifest::sign(manifest, &seed).map_err(|e| e.to_string())?;
-            std::fs::write(out, signed.to_text())
+            // Never overwrite an existing signed manifest.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = options
+                .open(out)
+                .map_err(|e| format!("cannot create {out} (refusing to overwrite?): {e}"))?;
+            use std::io::Write as _;
+            file.write_all(signed.to_text().as_bytes())
+                .map_err(|e| format!("cannot write {out}: {e}"))?;
+            file.sync_all()
                 .map_err(|e| format!("cannot write {out}: {e}"))?;
             println!("signed manifest written to {out}");
             println!(
@@ -4399,10 +4862,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .get(idx + 2)
                 .ok_or("--make-delta needs <base-file> <target-file>")?;
             let out = arg_value(args, "--out").ok_or("--out is required")?;
-            let base =
-                std::fs::read(base_path).map_err(|e| format!("cannot read {base_path}: {e}"))?;
-            let target = std::fs::read(target_path)
-                .map_err(|e| format!("cannot read {target_path}: {e}"))?;
+            if same_path(out, base_path) || same_path(out, target_path) {
+                return Err("--out must differ from the base and target files".into());
+            }
+            let base = read_bounded(base_path, MAX_ARTIFACT_BYTES, "base file")?;
+            let target = read_bounded(target_path, MAX_ARTIFACT_BYTES, "target file")?;
             let delta_bytes = create_delta(&base, &target);
             // Prove it reconstructs before writing anything.
             let rebuilt = apply_delta(&base, &delta_bytes).map_err(|e| e.to_string())?;
@@ -4444,10 +4908,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .get(idx + 2)
                 .ok_or("--apply-delta needs <base-file> <delta-file>")?;
             let out = arg_value(args, "--out").ok_or("--out is required")?;
-            let base =
-                std::fs::read(base_path).map_err(|e| format!("cannot read {base_path}: {e}"))?;
-            let delta_bytes =
-                std::fs::read(delta_path).map_err(|e| format!("cannot read {delta_path}: {e}"))?;
+            if same_path(out, base_path) || same_path(out, delta_path) {
+                return Err("--out must differ from the base and delta files".into());
+            }
+            let base = read_bounded(base_path, MAX_ARTIFACT_BYTES, "base file")?;
+            let delta_bytes = read_bounded(delta_path, MAX_ARTIFACT_BYTES, "delta file")?;
             let target = apply_delta(&base, &delta_bytes).map_err(|e| e.to_string())?;
             std::fs::write(out, &target).map_err(|e| format!("cannot write {out}: {e}"))?;
             println!(
@@ -4651,17 +5116,24 @@ fn main() {
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
-            app.status =
-                "Keyboard focus on Update Crabby Task Manager. Tab moves, Enter activates.".into();
-            // Warm draw registers controls; Tab to the Task
-            // Manager update button so the ring is visible.
+            app.status = "Keyboard focus on Get Crabby Notes. Tab moves, Enter activates.".into();
+            // Warm draw registers controls; Tab to the Notes
+            // action button so the ring is visible.
             draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
-            for _ in 0..24 {
-                if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+            for _ in 0..64 {
+                if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.notes") {
                     break;
                 }
                 app.handle_key(Key::Tab, Modifiers::NONE);
             }
+        }
+        if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("catalog-scroll") {
+            // Whole-app fixture: category filter plus a scrolled
+            // catalog window with its position label.
+            app.category = Some(Category::Productivity);
+            app.scroll_rows = 1;
+            app.status =
+                "Productivity category, scrolled. Scroll controls show the visible range.".into();
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -4709,6 +5181,16 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::Wheel { delta_y, .. }) => {
+                let rows = if delta_y > 0.0 {
+                    (delta_y.ceil() as i32).max(1)
+                } else if delta_y < 0.0 {
+                    (delta_y.floor() as i32).min(-1)
+                } else {
+                    0
+                };
+                app.scroll_by(rows);
+            }
             Some(Event::Text(s)) => {
                 // Legacy: typing filters from Home. Typing with
                 // the search field focused brings Home forward;
@@ -4717,7 +5199,8 @@ fn main() {
                     && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
                 {
                     app.view = View::Home;
-                    app.query.push_str(&s);
+                    let query = format!("{}{s}", app.query);
+                    app.set_query(query);
                 }
             }
             Some(Event::Key {
@@ -5495,7 +5978,7 @@ mod gui_wiring_tests {
         // and non-selected group members are not Tab stops.
         let mut seen = Vec::new();
         for _ in 0..24 {
-            if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+            if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.notes") {
                 break;
             }
             assert!(app.handle_key(Key::Tab, Modifiers::NONE));
@@ -5506,7 +5989,7 @@ mod gui_wiring_tests {
         }
         assert_eq!(
             app.a11y.focused_id(),
-            Some("app-action:com.crabbyfiles.task-manager"),
+            Some("app-action:com.crabbyfiles.notes"),
             "{seen:?}"
         );
         assert!(seen.iter().any(|id| id == "search"), "{seen:?}");
@@ -5527,8 +6010,23 @@ mod gui_wiring_tests {
         ));
         assert_ne!(
             app.a11y.focused_id(),
-            Some("app-action:com.crabbyfiles.task-manager")
+            Some("app-action:com.crabbyfiles.notes")
         );
+        // The catalog overflows: the scroll control is a Tab
+        // stop and Enter on it reveals later apps.
+        assert!(app.a11y.focus("scroll-down"));
+        for _ in 0..3 {
+            assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+            drawn(&mut app);
+            assert!(app.a11y.focus("scroll-down"));
+        }
+        assert!(app.scroll_rows > 0);
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, _)| id == "app-action:com.crabbyfiles.task-manager"));
+        app.scroll_rows = 0;
+        drawn(&mut app);
         // Ctrl+F focuses search; Enter there lands on the first
         // app card; arrows select without opening; Enter opens.
         assert!(app.handle_key(
@@ -5543,7 +6041,7 @@ mod gui_wiring_tests {
         assert_eq!(app.a11y.focused_id(), Some("app:com.crabbyfiles.files"));
         assert!(app.handle_key(Key::Down, Modifiers::NONE));
         drawn(&mut app);
-        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert_eq!(app.selected, "com.crabbyfiles.browser");
         assert!(app.view == View::Home, "arrow selects, does not open");
         assert!(app.handle_key(Key::Enter, Modifiers::NONE));
         assert!(app.view == View::Detail);
@@ -5553,10 +6051,7 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(app.view == View::Home);
         drawn(&mut app);
-        assert_eq!(
-            app.a11y.focused_id(),
-            Some("app:com.crabbyfiles.task-manager")
-        );
+        assert_eq!(app.a11y.focused_id(), Some("app:com.crabbyfiles.browser"));
         // Nav arrows switch views (selection follows focus);
         // Alt+U opens the channel dialog modally on the current
         // channel radio, arrows switch channel, Escape returns
@@ -5650,7 +6145,7 @@ mod gui_wiring_tests {
                     assert_eq!(role("nav:home"), Some("list item"));
                     assert_eq!(role("app:com.crabbyfiles.files"), Some("list item"));
                     assert_eq!(
-                        role("app-action:com.crabbyfiles.task-manager"),
+                        role("app-action:com.crabbyfiles.browser"),
                         Some("push button")
                     );
                     assert_eq!(role("status"), Some("status bar"));
@@ -5658,9 +6153,9 @@ mod gui_wiring_tests {
                     assert!(card.state.selected);
                     assert!(card.name.contains("CrabbyFiles"), "{}", card.name);
                     let action = node
-                        .find_by_action_id("app-action:com.crabbyfiles.task-manager")
+                        .find_by_action_id("app-action:com.crabbyfiles.browser")
                         .unwrap();
-                    assert_eq!(action.name, "Update Crabby Task Manager");
+                    assert_eq!(action.name, "Get Crabby Browser");
                 }
                 "detail" => {
                     assert_eq!(role("detail-back"), Some("push button"));
@@ -5739,7 +6234,7 @@ mod gui_wiring_tests {
             mode: ui::SelectMode::Replace,
         });
         assert!(app.poll_a11y_commands());
-        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert_eq!(app.selected, "com.crabbyfiles.browser");
         assert!(app.view == View::Home);
         // Focus on a nav item switches to that view.
         app.a11y_shared.push_command(ui::A11yCommand::Focus {
@@ -5796,5 +6291,25 @@ mod gui_wiring_tests {
         app.activate("reclaim-library");
         assert!(!app.reclaim_armed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_scrolls_and_category_filters() {
+        let (mut app, _home) = a11y_app("scroll");
+        // Whole catalog does not fit one screen; layout windows it
+        // and scroll controls appear.
+        let lay = layout(&app, 1180.0, 760.0);
+        assert!(lay.cards.len() < app.catalog.apps.len());
+        assert!(lay.scroll_down.is_some());
+        assert_eq!(lay.scroll_range.2, app.catalog.apps.len());
+        app.scroll_by(10);
+        let lay = layout(&app, 1180.0, 760.0);
+        assert_eq!(lay.scroll_range.1, lay.scroll_range.2);
+        app.activate("category:system");
+        assert_eq!(app.category, Some(Category::System));
+        assert!(app.visible().iter().all(|a| a.category == Category::System));
+        assert_eq!(app.scroll_rows, 0);
+        app.set_query("x".repeat(500));
+        assert_eq!(app.query.chars().count(), 128);
     }
 }

@@ -1,0 +1,517 @@
+//! Clock UI strings for five locales (English, Spanish,
+//! German, French, Portuguese). Self-contained in this
+//! crate: the suite has no shared strings module yet, so
+//! Clock carries its own table rather than editing another
+//! lane's crate. If a shared i18n module lands, this table
+//! is the shape to fold into it.
+//!
+//! Coverage is the app chrome: title subtitle, tabs,
+//! headings, primary buttons, empty states, search
+//! placeholder, toggles and accessible names, plus weekday
+//! and month names for the long date. Status-line sentences
+//! with embedded labels remain English for now and are
+//! listed as an honest limit; city/country names stay in
+//! their catalogue spelling.
+//!
+//! Locale choice: `--lang` flag, then `CRABBY_CLOCK_LANG`,
+//! then the persisted preference, then `LC_ALL`/`LANG`,
+//! then English. Unknown values fall back to English
+//! instead of failing startup.
+
+use crate::time::Civil;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Locale {
+    #[default]
+    En,
+    Es,
+    De,
+    Fr,
+    Pt,
+}
+
+impl Locale {
+    pub fn code(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::Es => "es",
+            Locale::De => "de",
+            Locale::Fr => "fr",
+            Locale::Pt => "pt",
+        }
+    }
+
+    /// Parse a locale tag like `es`, `es_ES.UTF-8`,
+    /// `pt-BR` or `de_DE@euro`. Returns None for languages
+    /// Clock does not carry (caller falls back).
+    pub fn parse(tag: &str) -> Option<Locale> {
+        let lang: String = tag
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match lang.as_str() {
+            "en" => Some(Locale::En),
+            "es" => Some(Locale::Es),
+            "de" => Some(Locale::De),
+            "fr" => Some(Locale::Fr),
+            "pt" => Some(Locale::Pt),
+            _ => None,
+        }
+    }
+
+    /// Detect from environment values in priority order
+    /// (`CRABBY_CLOCK_LANG`, `LC_ALL`, `LANG`); `C`/`POSIX`
+    /// mean English.
+    pub fn from_env_values(values: &[Option<String>]) -> Locale {
+        for value in values.iter().flatten() {
+            let v = value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if v.eq_ignore_ascii_case("c") || v.eq_ignore_ascii_case("posix") {
+                return Locale::En;
+            }
+            if let Some(locale) = Locale::parse(v) {
+                return locale;
+            }
+        }
+        Locale::En
+    }
+
+    pub fn detect() -> Locale {
+        Locale::from_env_values(&[
+            std::env::var("CRABBY_CLOCK_LANG").ok(),
+            std::env::var("LC_ALL").ok(),
+            std::env::var("LANG").ok(),
+        ])
+    }
+
+    /// Default 12/24-hour choice for a fresh profile: only
+    /// English defaults to 12-hour among the carried locales.
+    pub fn default_hour12(self) -> bool {
+        matches!(self, Locale::En)
+    }
+
+    pub fn strings(self) -> &'static Strings {
+        match self {
+            Locale::En => &EN,
+            Locale::Es => &ES,
+            Locale::De => &DE,
+            Locale::Fr => &FR,
+            Locale::Pt => &PT,
+        }
+    }
+
+    pub fn weekday_name(self, weekday: u32) -> &'static str {
+        self.strings().weekdays[(weekday % 7) as usize]
+    }
+
+    pub fn month_name(self, month: u32) -> &'static str {
+        self.strings().months[((month.max(1).min(12)) - 1) as usize]
+    }
+
+    /// Long date in locale order, e.g. EN "Tuesday,
+    /// December 15, 2026", ES "martes, 15 de diciembre de
+    /// 2026", DE "Dienstag, 15. Dezember 2026".
+    pub fn format_date_long(self, civil: &Civil) -> String {
+        let weekday = self.weekday_name(civil.weekday);
+        let month = self.month_name(civil.month);
+        match self {
+            Locale::En => format!("{weekday}, {month} {}, {}", civil.day, civil.year),
+            Locale::Es | Locale::Pt => {
+                format!("{weekday}, {} de {month} de {}", civil.day, civil.year)
+            }
+            Locale::De => format!("{weekday}, {}. {month} {}", civil.day, civil.year),
+            Locale::Fr => format!("{weekday} {} {month} {}", civil.day, civil.year),
+        }
+    }
+}
+
+/// One locale's chrome strings. Field order is fixed so a
+/// missing translation is a compile error, not a blank UI.
+pub struct Strings {
+    pub subtitle: &'static str,
+    pub tabs: [&'static str; 5],
+    pub world_clock: &'static str,
+    pub dst_note: &'static str,
+    pub search_placeholder: &'static str,
+    pub clear: &'static str,
+    pub prev: &'static str,
+    pub next: &'static str,
+    pub sort_w_e: &'static str,
+    pub curated: &'static str,
+    pub hour12: &'static str,
+    pub hour24: &'static str,
+    pub laps: &'static str,
+    pub quick_timers: &'static str,
+    pub alarms: &'static str,
+    pub focus_cycle: &'static str,
+    pub totals: &'static str,
+    pub next_up: &'static str,
+    pub start: &'static str,
+    pub pause: &'static str,
+    pub resume: &'static str,
+    pub reset: &'static str,
+    pub lap: &'static str,
+    pub dismiss: &'static str,
+    pub snooze: &'static str,
+    pub no_laps: &'static str,
+    pub no_timers: &'static str,
+    pub no_alarms: &'static str,
+    pub no_enabled_alarms: &'static str,
+    pub demo_data: &'static str,
+    pub weekdays: [&'static str; 7],
+    pub months: [&'static str; 12],
+}
+
+static EN: Strings = Strings {
+    subtitle: "World clock, stopwatch, timers, alarms and focus",
+    tabs: ["Clock", "Stopwatch", "Timer", "Alarms", "Focus"],
+    world_clock: "World clock",
+    dst_note: "DST rules applied; not a full tz database",
+    search_placeholder: "Search cities or countries…",
+    clear: "Clear",
+    prev: "Prev",
+    next: "Next",
+    sort_w_e: "Sort W-E",
+    curated: "Curated",
+    hour12: "12-hour",
+    hour24: "24-hour",
+    laps: "Laps",
+    quick_timers: "Quick timers",
+    alarms: "Alarms",
+    focus_cycle: "Focus cycle",
+    totals: "Totals",
+    next_up: "Next up",
+    start: "Start",
+    pause: "Pause",
+    resume: "Resume",
+    reset: "Reset",
+    lap: "Lap",
+    dismiss: "Dismiss",
+    snooze: "Snooze",
+    no_laps: "No laps yet. Start the stopwatch and press Lap.",
+    no_timers: "No timers yet. Add a quick timer or a custom one.",
+    no_alarms: "No alarms yet. Set a time and press Add alarm.",
+    no_enabled_alarms: "No enabled alarms.",
+    demo_data: "DEMO DATA",
+    weekdays: [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ],
+    months: [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ],
+};
+
+static ES: Strings = Strings {
+    subtitle: "Reloj mundial, cronómetro, temporizadores, alarmas y concentración",
+    tabs: [
+        "Reloj",
+        "Cronómetro",
+        "Temporizador",
+        "Alarmas",
+        "Concentración",
+    ],
+    world_clock: "Reloj mundial",
+    dst_note: "Horario de verano aplicado; no es una base tz completa",
+    search_placeholder: "Buscar ciudades o países…",
+    clear: "Borrar",
+    prev: "Anterior",
+    next: "Siguiente",
+    sort_w_e: "Ordenar O-E",
+    curated: "Seleccionado",
+    hour12: "12 horas",
+    hour24: "24 horas",
+    laps: "Vueltas",
+    quick_timers: "Temporizadores rápidos",
+    alarms: "Alarmas",
+    focus_cycle: "Ciclo de concentración",
+    totals: "Totales",
+    next_up: "Siguientes",
+    start: "Iniciar",
+    pause: "Pausar",
+    resume: "Continuar",
+    reset: "Reiniciar",
+    lap: "Vuelta",
+    dismiss: "Descartar",
+    snooze: "Posponer",
+    no_laps: "Sin vueltas todavía. Inicia el cronómetro y pulsa Vuelta.",
+    no_timers: "Sin temporizadores. Añade uno rápido o personalizado.",
+    no_alarms: "Sin alarmas todavía. Ajusta la hora y pulsa Añadir alarma.",
+    no_enabled_alarms: "Sin alarmas activadas.",
+    demo_data: "DATOS DEMO",
+    weekdays: [
+        "domingo",
+        "lunes",
+        "martes",
+        "miércoles",
+        "jueves",
+        "viernes",
+        "sábado",
+    ],
+    months: [
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ],
+};
+
+static DE: Strings = Strings {
+    subtitle: "Weltuhr, Stoppuhr, Timer, Wecker und Fokus",
+    tabs: ["Uhr", "Stoppuhr", "Timer", "Wecker", "Fokus"],
+    world_clock: "Weltuhr",
+    dst_note: "Sommerzeitregeln angewendet; keine vollständige tz-Datenbank",
+    search_placeholder: "Städte oder Länder suchen…",
+    clear: "Leeren",
+    prev: "Zurück",
+    next: "Weiter",
+    sort_w_e: "W-O sortieren",
+    curated: "Auswahl",
+    hour12: "12 Stunden",
+    hour24: "24 Stunden",
+    laps: "Runden",
+    quick_timers: "Schnell-Timer",
+    alarms: "Wecker",
+    focus_cycle: "Fokuszyklus",
+    totals: "Summen",
+    next_up: "Als Nächstes",
+    start: "Start",
+    pause: "Pause",
+    resume: "Weiter",
+    reset: "Zurücksetzen",
+    lap: "Runde",
+    dismiss: "Schließen",
+    snooze: "Schlummern",
+    no_laps: "Noch keine Runden. Stoppuhr starten und Runde drücken.",
+    no_timers: "Noch keine Timer. Schnell- oder eigenen Timer hinzufügen.",
+    no_alarms: "Noch keine Wecker. Zeit einstellen und Wecker hinzufügen.",
+    no_enabled_alarms: "Keine aktiven Wecker.",
+    demo_data: "DEMODATEN",
+    weekdays: [
+        "Sonntag",
+        "Montag",
+        "Dienstag",
+        "Mittwoch",
+        "Donnerstag",
+        "Freitag",
+        "Samstag",
+    ],
+    months: [
+        "Januar",
+        "Februar",
+        "März",
+        "April",
+        "Mai",
+        "Juni",
+        "Juli",
+        "August",
+        "September",
+        "Oktober",
+        "November",
+        "Dezember",
+    ],
+};
+
+static FR: Strings = Strings {
+    subtitle: "Horloge mondiale, chronomètre, minuteurs, alarmes et concentration",
+    tabs: [
+        "Horloge",
+        "Chronomètre",
+        "Minuteur",
+        "Alarmes",
+        "Concentration",
+    ],
+    world_clock: "Horloge mondiale",
+    dst_note: "Heure d'été appliquée ; pas une base tz complète",
+    search_placeholder: "Rechercher villes ou pays…",
+    clear: "Effacer",
+    prev: "Précédent",
+    next: "Suivant",
+    sort_w_e: "Trier O-E",
+    curated: "Sélection",
+    hour12: "12 heures",
+    hour24: "24 heures",
+    laps: "Tours",
+    quick_timers: "Minuteurs rapides",
+    alarms: "Alarmes",
+    focus_cycle: "Cycle de concentration",
+    totals: "Totaux",
+    next_up: "À venir",
+    start: "Démarrer",
+    pause: "Pause",
+    resume: "Reprendre",
+    reset: "Réinitialiser",
+    lap: "Tour",
+    dismiss: "Ignorer",
+    snooze: "Répéter",
+    no_laps: "Aucun tour. Démarrez le chronomètre et appuyez sur Tour.",
+    no_timers: "Aucun minuteur. Ajoutez un minuteur rapide ou personnalisé.",
+    no_alarms: "Aucune alarme. Réglez l'heure et ajoutez une alarme.",
+    no_enabled_alarms: "Aucune alarme activée.",
+    demo_data: "DONNÉES DÉMO",
+    weekdays: [
+        "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+    ],
+    months: [
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ],
+};
+
+static PT: Strings = Strings {
+    subtitle: "Relógio mundial, cronómetro, temporizadores, alarmes e foco",
+    tabs: ["Relógio", "Cronómetro", "Temporizador", "Alarmes", "Foco"],
+    world_clock: "Relógio mundial",
+    dst_note: "Horário de verão aplicado; não é uma base tz completa",
+    search_placeholder: "Pesquisar cidades ou países…",
+    clear: "Limpar",
+    prev: "Anterior",
+    next: "Seguinte",
+    sort_w_e: "Ordenar O-E",
+    curated: "Seleção",
+    hour12: "12 horas",
+    hour24: "24 horas",
+    laps: "Voltas",
+    quick_timers: "Temporizadores rápidos",
+    alarms: "Alarmes",
+    focus_cycle: "Ciclo de foco",
+    totals: "Totais",
+    next_up: "Seguintes",
+    start: "Iniciar",
+    pause: "Pausar",
+    resume: "Continuar",
+    reset: "Repor",
+    lap: "Volta",
+    dismiss: "Dispensar",
+    snooze: "Adiar",
+    no_laps: "Sem voltas ainda. Inicie o cronómetro e prima Volta.",
+    no_timers: "Sem temporizadores. Adicione um rápido ou personalizado.",
+    no_alarms: "Sem alarmes ainda. Defina a hora e adicione um alarme.",
+    no_enabled_alarms: "Sem alarmes ativados.",
+    demo_data: "DADOS DEMO",
+    weekdays: [
+        "domingo",
+        "segunda-feira",
+        "terça-feira",
+        "quarta-feira",
+        "quinta-feira",
+        "sexta-feira",
+        "sábado",
+    ],
+    months: [
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ],
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_detect() {
+        assert_eq!(Locale::parse("es"), Some(Locale::Es));
+        assert_eq!(Locale::parse("es_ES.UTF-8"), Some(Locale::Es));
+        assert_eq!(Locale::parse("pt-BR"), Some(Locale::Pt));
+        assert_eq!(Locale::parse("de_DE@euro"), Some(Locale::De));
+        assert_eq!(Locale::parse("ja_JP"), None);
+        assert_eq!(Locale::parse(""), None);
+        assert_eq!(
+            Locale::from_env_values(&[None, Some("fr_FR.UTF-8".into()), Some("es".into())]),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::from_env_values(&[Some("C".into()), Some("es".into())]),
+            Locale::En
+        );
+        assert_eq!(Locale::from_env_values(&[]), Locale::En);
+        assert!(Locale::En.default_hour12());
+        assert!(!Locale::De.default_hour12());
+    }
+
+    #[test]
+    fn tables_complete_and_dates_localised() {
+        for locale in [Locale::En, Locale::Es, Locale::De, Locale::Fr, Locale::Pt] {
+            let s = locale.strings();
+            assert!(!s.subtitle.is_empty());
+            assert!(s.tabs.iter().all(|t| !t.is_empty()));
+            assert!(s.weekdays.iter().all(|d| !d.is_empty()));
+            assert!(s.months.iter().all(|m| !m.is_empty()));
+            assert_eq!(Locale::parse(locale.code()), Some(locale));
+        }
+        // Tuesday 15 December 2026 (weekday 2).
+        let civil = Civil {
+            year: 2026,
+            month: 12,
+            day: 15,
+            hour: 17,
+            minute: 5,
+            second: 30,
+            weekday: 2,
+        };
+        assert_eq!(
+            Locale::En.format_date_long(&civil),
+            "Tuesday, December 15, 2026"
+        );
+        assert_eq!(
+            Locale::Es.format_date_long(&civil),
+            "martes, 15 de diciembre de 2026"
+        );
+        assert_eq!(
+            Locale::De.format_date_long(&civil),
+            "Dienstag, 15. Dezember 2026"
+        );
+        assert_eq!(
+            Locale::Fr.format_date_long(&civil),
+            "mardi 15 décembre 2026"
+        );
+    }
+}

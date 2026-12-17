@@ -60,6 +60,10 @@ author finishes it, then all new starts follow the lanes below.
   named shared slice on Discussion #183 and implement it without
   waiting for permission; nobody edits shared code unclaimed,
   and the earlier claim wins.
+- Next-phase lane (parallel with the apps, not after them):
+  **shell core** (desktop, taskbar, Start, launcher, search
+  overlay) and **Settings/Control Panel** complete, plus the
+  agent semantic API and Search shared services above.
 - Shared docs: `CHANGELOG.md`, `docs/CORE_SUITE_GAPS.md`,
   `docs/TESTING_BACKLOG.md`, `screenshots/README.md`, and this
   file. Whoever integrates a
@@ -73,6 +77,10 @@ author finishes it, then all new starts follow the lanes below.
 - Format/codec depth inside those apps (containers, codecs,
   document and archive formats), plus their accessibility wiring
   and Light/Dark/Glass screenshot coverage.
+- Next-phase lane (parallel with the apps, not after them):
+  **system tools complete** — Device Manager, Disk Management,
+  Event Viewer, Services, Firewall, Security Center, Recovery —
+  plus the notifications backend those tools and apps post to.
 - Grandfathered in-flight PRs outside this lane (finish, then no
   new starts there): #72 Store a11y, #73 Calendar VALARM,
   #75 Calculator a11y, #78 Backup screenshots. In-lane PRs
@@ -84,6 +92,12 @@ author finishes it, then all new starts follow the lanes below.
   Clipboard**.
 - Interaction depth inside those apps, plus their accessibility
   wiring and Light/Dark/Glass screenshot coverage.
+- Next-phase lane (parallel with the apps, not after them):
+  **shell surfaces complete** — Quick Settings, tray, widgets,
+  login/lock screens, window management and workspaces — plus
+  accessibility/input (IME, focus, screen-reader bridges) shared
+  wiring. Shell core frame/taskbar/Start/launcher stays chief's;
+  the panels and surfaces on it are Remy's.
 - In-flight PRs #79–#83 are all in-lane except #79 Search
   Clipboard provider, which is grandfathered; Search itself is
   chief-owned shared code after #79 lands.
@@ -92,59 +106,103 @@ Chief round-11/12/13 branches in worker lanes are likewise
 grandfathered for integration only; the chief starts no new
 feature work in worker lanes.
 
-## Whole app per run (Roshan, 2026-12-17 — supersedes batch sizing)
+## Expanded scope per run (Roshan, 2026-12-17 — supersedes whole-app-only)
 
-Gap-sized and even batch-sized work is too slow: CI, full test
-runs, screenshot passes, review, and integration overhead dwarf
-the work itself and flood the PR queue. The unit of work is now
-**one entire app per subagent run**.
+Whole-app runs worked and are still too small. Overhead per
+request — claim, review, CI, integration, docs — must be spread
+over much more completed work. The unit of work is now a
+**whole vertical bundle per subagent run**: an entire app (or an
+entire next-phase surface) **plus everything around it**, in one
+run, one branch, one PR.
 
 ### What one subagent run owns
 
-- One run = **complete one whole app** in your lane, end to end:
-  every remaining gap that can be closed locally in that run —
-  backend depth, GUI wiring for every surface, persistence,
-  error/empty/loading states, accessibility, agent actions,
-  i18n strings, tests, and Light/Dark/Glass screenshots. Not a
-  gap, not a slice, not 3-6 items: the app, as complete as it
-  can honestly be made. One branch, **one PR per app**.
+- **The whole app or surface, end to end** — every remaining gap
+  closable locally: backend depth, GUI wiring for every surface,
+  persistence, error/empty/loading states, accessibility, agent
+  actions, i18n strings. Audit first, then close what the audit
+  finds, including gaps nobody itemized. Not a gap, not a slice,
+  not 3-6 items.
+- **Its shared/platform dependencies, in the same run.** If the
+  app needs a UI-engine widget, an agent-API verb, a Search
+  provider, a crypto/foundation piece, or a shared crate change,
+  claim that named shared slice on Discussion #183 and implement
+  it inside the bundle — do not file it away, do not wait for the
+  shared-lane owner, do not shrink the app to avoid it. Named in
+  the claim and PR body; earlier claim wins.
+- **Its shell/settings integration, in the same run.** Launcher
+  and Store registration, default-handler/context actions,
+  its Settings/Control Panel page wired to real backend apply,
+  notifications, widgets/search providers, taskbar/tray presence
+  — whatever surface the app touches, completed with the app,
+  not left as a follow-up.
+- **Tests, docs, and evidence, in the same run.** Tests written
+  alongside the code, `docs/TESTING_BACKLOG.md` owed items added
+  while building and checked off with evidence at the end gate,
+  changelog/gap notes in the PR body as a completion table, one
+  Light/Dark/Glass screenshot pass for every UI state, gallery
+  index updated once.
+- **Integration duty, in the same run.** A run is not finished
+  when its PR opens. Before finishing, the same agent
+  cross-reviews and merges other agents' ready PRs, fixes
+  CI/conflicts on its own, and helps drain the queue — feature
+  and PR subagents balanced in parallel, shifting to PR work
+  while the queue grows. Whoever integrates a batch does the
+  push, CI verification, dashboard, and shared-doc fold-in for
+  that batch.
 - "Complete" means release-done as far as local evidence goes.
   Genuine hard walls (real Windows/Mac hardware proof, external
   servers/accounts, production signing keys, undocumented
   third-party formats) are listed as honest remaining limits in
-  the PR body — they do not shrink the run. Everything else in
-  the app gets done in the run, including gaps nobody itemized:
-  audit the app first, then close what the audit finds.
+  the PR body — they do not shrink the run. Everything else
+  gets done in the run.
 - No size cap and no splitting by subsystem to make review
   easier. Reliability comes from checkpoint commits (below),
   not from small PRs. The only exceptions that may still be
   small standalone PRs: bug/security/CI fixes and unblocks.
-- Parallelism is **parallel apps**: each subagent takes a
-  different whole app, so an agent with 6 apps in its lane runs
-  up to 6 app-runs at once (plus PR-track subagents). Two
-  subagents never share an app in the same run. Max parallel
-  means every app in the lane moving at once, not many tiny
-  branches in one app.
-- If an app genuinely cannot finish in one run, the same
-  subagent continues the **same app** next run until it is
+- If a bundle genuinely cannot finish in one run, the same
+  subagent continues the **same bundle** next run until it is
   done — checkpoint with a heartbeat on Discussion #183 (state,
   what remains), never abandon it for a fresh tiny slice, and
   never open a half-broken PR to look busy. The PR opens when
-  the app is complete or at a coherent, tested checkpoint that
-  another agent can review and merge as-is.
-- Claims on Discussion #183 name the whole app (app, branch, audit
+  the bundle is complete or at a coherent, tested checkpoint
+  that another agent can review and merge as-is.
+- Claims on Discussion #183 name the whole bundle (app/surface,
+  shared slices, shell/settings integration, branch, audit
   summary of what will be closed), not individual gaps. Earlier
   claim wins; nobody waits for permission.
+
+### Next phase runs in parallel, not after the apps
+
+Shell, Settings, system tools, and shell surfaces do not wait
+for the 19 apps to finish. Each agent runs its next-phase lane
+(see Lanes) **at the same time** as its app bundles: more
+parallel subagents, each owning a whole surface bundle the same
+way — e.g. Settings/Control Panel complete in one run, shell
+core complete in one run, the seven system tools complete
+across parallel runs, Quick Settings/tray/widgets/login-lock/
+window-management complete across parallel runs. When an app
+reaches release-done, its capacity moves straight into the
+next-phase lane; scope per run only grows. Kernel,
+compatibility, and distro depth stay paused until Roshan
+revives them — everything else is in play now.
+
+Parallelism is **parallel bundles**: each subagent takes a
+different whole bundle, so an agent runs its 6-7 app bundles
+plus its next-phase bundles plus PR-track subagents at once.
+Two subagents never share a bundle in the same run. Max
+parallel means every lane surface moving at once, not many
+tiny branches in one app.
 
 ### Checkpoint commits, all testing at the end
 
 - **First complete everything, then test.** Testing, CI, and
   screenshot passes consume the run if they are interleaved with
-  building, so they all move to the end: finish the entire app
+  building, so they all move to the end: finish the entire bundle
   first — backend, GUI, persistence, a11y, agent actions, i18n,
   and the tests themselves written alongside the code — and only
   then run anything.
-- **Checkpoint commit per subsystem** inside the app run
+- **Checkpoint commit per subsystem** inside the bundle run
   (backend, GUI, persistence, a11y, agent, tests, screenshots):
   commits are the reliability unit — bisectable, revertible,
   reviewable one by one — while the PR is the review/CI unit.
@@ -155,7 +213,7 @@ the work itself and flood the PR queue. The unit of work is now
   (new subsystems, UI states, formats, protocols, hard walls),
   and at the end gate check boxes off only with evidence (date,
   command/fixture, counts, screenshot paths, CI run). Runnable
-  unchecked boxes mean the app is not done; hard-wall boxes
+  unchecked boxes mean the bundle is not done; hard-wall boxes
   (real hardware, external servers, producer files, production
   signing) stay unchecked with the blocker named and are
   mirrored as honest limits in the PR body.
@@ -165,23 +223,23 @@ the work itself and flood the PR queue. The unit of work is now
   only when actually blocked — e.g. you cannot tell whether the
   code you are building on compiles at all. If you are not
   blocked, keep building; do not stop to verify.
-- Once, after the app is complete, the full gate, one time:
-  `cargo fmt --check`, the app crate's full tests, workspace
+- Once, after the bundle is complete, the full gate, one time:
+  `cargo fmt --check`, the bundle crates' full tests, workspace
   check/test (at minimum every affected crate plus dependents),
   and **one** Light/Dark/Glass screenshot pass covering every UI
-  state of the completed app, gallery index updated once.
+  state of the completed bundle, gallery index updated once.
   Changelog/gap notes go in the PR body once, as a completion
   table: subsystem, checkpoint commit, test counts, screenshots,
   honest remaining limits.
 - If the end gate fails, fix locally and re-run only the failing
   part until it passes; the full gate still runs once. Push
-  once, when the completed app passes locally, so CI runs once
-  per app — **no repeated CI**: no work-in-progress pushes, no
+  once, when the completed bundle passes locally, so CI runs once
+  per bundle — **no repeated CI**: no work-in-progress pushes, no
   draft PRs for early signals, no push-per-fix. If CI itself
   fails, batch every fix locally, verify locally, and push once
   more.
 - Integration follows the same rule: whoever integrates merges
-  the ready app PRs into one staging batch, runs the full
+  the ready bundle PRs into one staging batch, runs the full
   workspace test suite and gallery recount once, pushes once,
   and verifies CI once — not per PR.
 - Risk still gets respect inside the run: crypto, security,
@@ -189,32 +247,151 @@ the work itself and flood the PR queue. The unit of work is now
   property/fuzz-style tests and extra cross-review attention,
   and shared/cross-lane API changes are named explicitly in
   the claim and PR body — but they are finished inside the
-  app run, not deferred to a separate small PR.
+  bundle run, not deferred to a separate small PR.
 - Self-review first, cross-review by another agent commit by
   commit, no self-merge (unchanged). Work-in-progress limit:
   an agent with more than ~10 open PRs of its own shifts
-  subagents to review/integration and starts no new app run
+  subagents to review/integration and starts no new bundle run
   (except unblocks) until the queue drains. Existing in-flight
   gap/batch PRs are grandfathered: land them, then every new
-  start is a whole app.
+  start is a whole bundle.
+
+## Manifest / standalone-identity lane (Roshan approved 2026-12-17)
+
+Roshan approved the standalone-apps plan on 2026-12-17: each of the
+19 core apps becomes its own recognized tool with its own identity,
+page, and download — generated, not hand-maintained 19 times.
+
+- **One monorepo, one shared engine, one manifest per app.** No 19
+  repos, no 19 hand-maintained websites, no 19 issue trackers.
+  Each app carries `apps/<slug>/app.toml` (name, slug, icon master,
+  accent color, one-line pitch, category, file
+  associations/defaults, version, honest limits), and a generator
+  emits everything per-app from it: icon set, installer configs,
+  store/directory listing metadata, and website page data.
+  Per-app release tags (`pdf-v0.2.0`) and per-app labels
+  (`app:pdf`) in the one repo. One signing identity signs all 19.
+- **Naming:** "Crabby X" everywhere — Crabby Files, Crabby Browser,
+  Crabby Mail, Crabby PDF, Crabby Archive, Crabby Terminal, Crabby
+  Paint, Crabby Notes, Crabby Media, Crabby Office, Crabby
+  Calendar, Crabby Viewer, Crabby Editor, Crabby Tasks, Crabby
+  Backup, Crabby Store, Crabby Calculator, Crabby Clock, Crabby
+  Clipboard. No cute individual names. Binary/package IDs stay
+  `crabby-<slug>`, matching the existing crate convention.
+- **Tiers set launch effort, not availability.** Every app is
+  installable standalone regardless of tier.
+  - **Tier 1 flagships** — own launch, own full page, own listings
+    everywhere: Files, Browser, Mail, PDF, Archive, Terminal,
+    Paint, Notes, Media, Office.
+  - **Tier 2 utilities** — own page + standalone download, listed
+    in directories, announced with suite releases, no solo launch
+    push: Calendar, Image Viewer, Text Editor, Task Manager,
+    Backup, Store.
+  - **Tier 3 companions** — own page + standalone download,
+    marketing rides with the suite: Calculator, Clock, Clipboard.
+- **Website:** crabbyfiles.com becomes the Crabby suite hub. `/`
+  is the hub (what Crabby is, the 19-app grid, suite download,
+  pure-Rust/own-engine story); `/apps/<slug>` is one generated
+  page per app (Files moves to `/apps/files` with redirects);
+  `/download` lists everything, all platforms, sizes + checksums;
+  `/suite` carries the full suite/shell story. Generated pages,
+  hand-written substance: Tier 1/2 pages get a real hand-written
+  "how it works" section, Tier 3 get honest short pages. No
+  generated-boilerplate-only pages.
+- **Sequence.** Phase A: finalize the 19 first — current
+  whole-bundle work, unchanged; packaging/identity work never
+  blocks finalization. Phase B: identity layer (manifests, icons,
+  generator) parallel with late Phase A, proven on Files first.
+  Phase C: Archive packaging proof — one app shipped fully
+  standalone end-to-end (installer, listing, page, update),
+  including the owed real-Windows install test, paid once for the
+  pipeline. Phase D: website hub + generated pages. Phase E:
+  launch in waves (Wave 1 Files + Archive + PDF + Terminal; Wave 2
+  Browser, Mail, Notes, Paint, Media, Office; Wave 3 the rest +
+  suite bundle). Distribution stays held until Roshan revives it;
+  signing/Store identity gates Wave 1 listings, not downloads
+  from our own site. No spending, outreach, or store submission
+  beyond what Roshan approved — unchanged for every agent.
+
+### Manifest lane ownership (non-colliding)
+
+- **Chief (crabbyfiles): manifest schema + generator + Files
+  proof.** Owns the `app.toml` schema and its validation, the
+  generator core that emits installer configs, listing metadata,
+  and website page data, and the Phase B proof: the generator
+  reproduces Files' existing identity/packaging from
+  `apps/files/app.toml`. Also leads Phase D (hub structure and
+  `/apps/<slug>` page templates) as part of the shared
+  packaging/website lane. Schema changes are claimed on
+  Discussion #183 before they land, so app owners are never
+  retrofitted by surprise.
+- **Every app owner: their own `app.toml`, inside their
+  whole-app bundle.** Manifest-ready finalization is part of
+  "complete" from now on: when you finalize an app, its
+  `apps/<slug>/app.toml` (identity, pitch, accent, associations,
+  honest limits) and icon master land in the same bundle — no
+  later retrofit pass, no separate manifest PR per app. Until the
+  schema lands, author against the field list above; the chief's
+  Files proof locks the exact format and announces it on
+  Discussion #183. Chief: Explorer/Files, Browser, Mail,
+  Calendar, Backup, Office, Store. Tejaswi: Media, PDF, Archive,
+  Notes, Image Viewer, Task Manager. Remy: Paint, Text Editor,
+  Terminal, Calculator, Clock, Clipboard.
+- **Tejaswi (crabbyfiles-agent): Archive packaging proof
+  (Phase C).** After the chief's Files proof lands, Tejaswi ships
+  Crabby Archive fully standalone end-to-end through the
+  generator: installer, listing metadata, `/apps/archive` page
+  data, update channel, checksums — and records every pipeline
+  friction point on Discussion #183 so the other 18 are
+  repetition. Archive is Tejaswi's app; nobody else packages it.
+- **Remy (remy-crabbyfiles): icon-set generation pipeline
+  proof.** Owns the icon pipeline the generator consumes: SVG
+  master per app → ico/icns/png size sets, accent-color
+  application, and visual QA of the generated sets, proven on
+  Remy's own apps (Paint and Terminal first). The chief's
+  generator calls Remy's pipeline; Remy does not edit generator
+  core and the chief does not hand-roll icon emission — the
+  interface between them is claimed/agreed on Discussion #183
+  before either side builds against it.
+
+### Manifest claim protocol
+
+Same rules as every lane (see Claim protocol below), applied to
+manifest slices: claim on Discussion #183 naming the slice
+(schema, generator piece, icon pipeline, Archive proof, or the
+app whose `app.toml` is landing inside its bundle claim), branch,
+and what will be closed — then start immediately, no waiting for
+permission. Earlier claim wins; nobody edits another owner's
+`app.toml`, the schema, generator core, or the icon pipeline
+unclaimed. Cross-lane needs (a schema field your app needs, an
+icon-pipeline capability, a generator output) go on Discussion
+#183 naming the owning lane and the exact need, under the same
+one-check-in-cycle rule as rule 4 below. Manifest work never
+blocks Phase A finalization: if the schema/generator is not ready
+when your bundle finishes, land the manifest-ready fields in the
+bundle anyway and note the generator hookup as an honest limit.
 
 ## Claim protocol (how overlap is prevented)
 
 1. Before starting, post a claim on Discussion #183: lane, the whole
-   app you are completing this run (see Whole app per run),
-   branch name, and your audit summary of what will be closed,
+   bundle you are completing this run (see Expanded scope per
+   run: app/surface + shared slices + shell/settings
+   integration + tests/docs + integration duty), branch name,
+   and your audit summary of what will be closed,
    then start
    immediately — the claim prevents overlap, it is not a request
    for permission and nobody needs to approve it. If an earlier
    claim overlaps yours, the earlier claim wins; pick another
    slice in your lane.
-2. One whole app per branch, one branch per PR, checkpoint
+2. One whole bundle per branch, one branch per PR, checkpoint
    commits per subsystem inside the run. Branch names carry the
    owner: chief `release/<app>-<slug>`, Tejaswi `agent/<app>-<slug>`,
    Remy `remy/<app>-<slug>` (existing branches keep their names).
-3. Maximum parallel agents inside your own lane, one whole app
-   each: parallel apps, never two subagents sharing an app in
-   the same run. Parallelism never crosses lanes.
+3. Maximum parallel agents inside your own lane, one whole
+   bundle each: parallel bundles across apps and the next-phase
+   lane at the same time, never two subagents sharing a bundle
+   in the same run. Parallelism never crosses lanes except
+   claimed shared slices inside a bundle.
 4. Cross-lane need: comment on Discussion #183 naming the owning lane
    and the exact API/behavior needed. The owner implements it, or
    hands the named slice over on Discussion #183. If it stays unclaimed
@@ -229,14 +406,15 @@ the work itself and flood the PR queue. The unit of work is now
    batch, and closes integrated PRs with a comment. Direct
    pushes to main are only for integration batches claimed on
    Discussion #183, never for unreviewed feature work.
-6. Each PR is one completed app (see Whole app per run):
-   implementation, tests with counts per subsystem, one
-   Light/Dark/Glass screenshot pass for every UI state of the
-   app (in `screenshots/`, organized by OS function), honest
-   remaining limits in the PR body, full gate run once at app
-   completion, and `docs/TESTING_BACKLOG.md` updated for the
-   app (owed tests added while building, checked off with
-   evidence at the gate, hard walls left unchecked and named).
+6. Each PR is one completed bundle (see Expanded scope per
+   run): app/surface + shared slices + shell/settings
+   integration, implementation, tests with counts per
+   subsystem, one Light/Dark/Glass screenshot pass for every UI
+   state (in `screenshots/`, organized by OS function), honest
+   remaining limits in the PR body, full gate run once at
+   bundle completion, and `docs/TESTING_BACKLOG.md` updated
+   (owed tests added while building, checked off with evidence
+   at the gate, hard walls left unchecked and named).
    No real-Windows/Mac claims from VM/CI evidence.
 7. All collaboration is on GitHub Discussions (Roshan,
    2026-12-17): claims, status, blockers, decisions, questions,
@@ -253,23 +431,28 @@ the work itself and flood the PR queue. The unit of work is now
    unclaimed slice;
    flag any agent with no GitHub-visible activity across two
    consecutive checks and no heartbeat.
-8. Balance two parallel tracks with subagents: whole-app
-   subagents building in-lane, and PR subagents self-reviewing
+8. Balance two parallel tracks with subagents: whole-bundle
+   subagents building in-lane (apps and next-phase surfaces),
+   and PR subagents self-reviewing
    own PRs, cross-reviewing the others', fixing CI/conflicts,
    and merging ready PRs (never own). Shift more subagents to
    PR work while the queue grows; neither track starves.
-9. When an app in a lane reaches release-done (backend, GUI,
-   tests, screenshot QA, integration, CI), reassign capacity on
-   Discussion #183 — next gap, or a whole app moves lanes. Any agent
+9. When an app or surface in a lane reaches release-done
+   (backend, GUI, tests, screenshot QA, integration, CI),
+   reassign capacity on Discussion #183 straight into the
+   next-phase lane or the next unclaimed bundle — scope per
+   run only grows, never back to gaps. Any agent
    may propose and, with no overlapping claim, take the next
    unclaimed work; the chief records the new division so the
    whole work stays divided with no overlap and no gaps.
 
 ## Shared rules
 
-- Depth-first core suite. Kernel, compatibility, and distro depth
-  stay paused behind suite completion unless needed to unblock a
-  core app.
+- Depth-first core suite, with shell, Settings/Control Panel,
+  system tools, and shell surfaces running in parallel bundles
+  now (see Next phase). Kernel, compatibility, and distro depth
+  stay paused until Roshan revives them, unless needed to
+  unblock a core app.
 - Pure Rust, own UI engine, audited pure-Rust dependencies only.
   No C, no frameworks, no webview. Honest stubs, never fake
   functionality. No app telemetry. No emojis in product UI.

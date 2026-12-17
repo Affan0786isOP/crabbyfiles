@@ -100,18 +100,19 @@ pub use library::{
     LibraryFinding, ReclaimReport,
 };
 pub use state::{
-    generate_device_id, load_state, save_state, state_path, valid_device_id, StoreState, STATE_FILE,
+    generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id,
+    StoreState, STATE_FILE,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
-    accept_fetched_manifest, check_remote_updates, check_remote_updates_gated, discard_staged,
-    download_and_stage, download_delta_and_stage, fetch_bytes, fetch_remote_manifest,
-    fetch_remote_signed_manifest, gate_fetched_manifest, install_staged, load_cached_manifest,
-    parse_pubkey_hex, pending_staged, plan_download, remote_config_from_env, require_secure_url,
-    resolve_remote_config, save_cached_manifest, stage_artifact_bytes, uninstall_artifact,
-    CachedManifest, DownloadPlan, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
-    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    accept_fetched_manifest, cached_manifest_epoch, check_remote_updates,
+    check_remote_updates_gated, discard_staged, download_and_stage, download_delta_and_stage,
+    fetch_bytes, fetch_remote_manifest, fetch_remote_signed_manifest, gate_fetched_manifest,
+    install_staged, load_cached_manifest, parse_pubkey_hex, pending_staged, plan_download,
+    remote_config_from_env, require_secure_url, resolve_remote_config, save_cached_manifest,
+    stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, InstalledArtifact,
+    RemoteConfig, RemoteError, StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version
@@ -128,7 +129,7 @@ pub struct Version {
 impl Version {
     pub fn parse(raw: &str) -> Option<Version> {
         let raw = raw.trim().trim_start_matches('v');
-        if raw.is_empty() {
+        if raw.is_empty() || raw.len() > 64 {
             return None;
         }
         let (core, pre) = match raw.split_once('-') {
@@ -138,7 +139,14 @@ impl Version {
         let mut parts = [0u64; 3];
         let mut seen = 0;
         for (i, piece) in core.split('.').enumerate() {
-            if i >= 3 || piece.is_empty() || !piece.bytes().all(|b| b.is_ascii_digit()) {
+            // Semver-canonical: no leading zeros ("01" is not a
+            // version, and accepting it would let two spellings of
+            // one version occupy two install directories).
+            if i >= 3
+                || piece.is_empty()
+                || !piece.bytes().all(|b| b.is_ascii_digit())
+                || (piece.len() > 1 && piece.starts_with('0'))
+            {
                 return None;
             }
             parts[i] = piece.parse().ok()?;
@@ -150,7 +158,19 @@ impl Version {
         let prerelease = match pre {
             None => Vec::new(),
             Some(p) => {
-                if p.is_empty() || p.split('.').any(|s| s.is_empty()) {
+                // Prerelease identifiers are [0-9A-Za-z-] only
+                // (the raw string becomes a directory name, so a
+                // slash or ".." must never parse), numeric ones
+                // carry no leading zeros.
+                if p.is_empty()
+                    || p.split('.').any(|s| {
+                        s.is_empty()
+                            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || (s.len() > 1
+                                && s.starts_with('0')
+                                && s.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                {
                     return None;
                 }
                 p.split('.').map(|s| s.to_string()).collect()
@@ -319,18 +339,34 @@ impl Catalog {
     pub fn get(&self, id: &str) -> Option<&AppEntry> {
         self.apps.iter().find(|a| a.id == id)
     }
-    /// Case-insensitive substring search over name/tagline/category,
-    /// optionally restricted to one category. Empty query = all.
+    /// Case-insensitive search: every whitespace-separated token
+    /// must appear in the name, tagline, description, category,
+    /// publisher, or app id, optionally restricted to one
+    /// category. Empty query = all (in category).
     pub fn search<'a>(&'a self, query: &str, category: Option<Category>) -> Vec<&'a AppEntry> {
-        let q = query.trim().to_lowercase();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .take(16)
+            .map(|t| t.to_lowercase())
+            .collect();
         self.apps
             .iter()
             .filter(|a| category.is_none_or(|c| a.category == c))
             .filter(|a| {
-                q.is_empty()
-                    || a.name.to_lowercase().contains(&q)
-                    || a.tagline.to_lowercase().contains(&q)
-                    || a.category.label().to_lowercase().contains(&q)
+                if tokens.is_empty() {
+                    return true;
+                }
+                let haystack = format!(
+                    "{} {} {} {} {} {}",
+                    a.name,
+                    a.tagline,
+                    a.description,
+                    a.category.label(),
+                    a.publisher,
+                    a.id
+                )
+                .to_lowercase();
+                tokens.iter().all(|t| haystack.contains(t))
             })
             .collect()
     }
@@ -364,9 +400,12 @@ fn entry(
     }
 }
 
-/// The shipped preview catalog: real Crabby suite apps at their real
-/// workspace versions, plus roadmap apps labeled `Planned`. Sizes are
-/// deliberately not invented (see [`AppEntry::size_bytes`]).
+/// The shipped preview catalog: every core suite app (the 19 of
+/// `docs/CORE_SUITE_GAPS.md`) plus Shell and Widgets, at their
+/// workspace version (0.2.0 preview; CrabbyFiles itself is the
+/// released 0.1.3). Sizes are deliberately not invented (see
+/// [`AppEntry::size_bytes`]); a signed manifest carries exact
+/// per-artifact sizes and supersedes these versions when fetched.
 pub fn builtin_catalog() -> Catalog {
     let apps = vec![
         entry(
@@ -387,32 +426,92 @@ pub fn builtin_catalog() -> Catalog {
             }],
         ),
         entry(
-            "com.crabbyfiles.task-manager",
-            "Crabby Task Manager",
-            "CPU, memory, and process manager",
-            "Live CPU (total, per-core, history graph), memory and swap, and a sortable, searchable process table with guarded End task. Same engine and themes as CrabbyFiles.",
-            Category::System,
-            Some("0.1.3"),
+            "com.crabbyfiles.browser",
+            "Crabby Browser",
+            "Tabbed browser on the Crabby engine, no webview",
+            "A tabbed browser with the Crabby pure-Rust HTML/CSS engine slice: file, data, HTTP and HTTPS fetch, DOM, basic CSS layout, links, reader fallback, and a JavaScript subset interpreter.",
+            Category::Productivity,
+            Some("0.2.0"),
             Availability::Preview,
             vec![],
         ),
         entry(
-            "com.crabbyfiles.terminal",
-            "Crabby Terminal",
-            "Tabbed terminal on the Crabby engine",
-            "A native tabbed terminal with profiles and sessions, rendered by the Crabby engine instead of a webview.",
-            Category::Developer,
-            Some("0.1.3"),
+            "com.crabbyfiles.mail",
+            "Crabby Mail",
+            "Local-first mail with IMAP/SMTP over TLS",
+            "A three-pane mail client on the Crabby UI engine: IMAP and SMTP over TLS, offline outbox queue, folders, search, and local-first storage. No telemetry.",
+            Category::Productivity,
+            Some("0.2.0"),
             Availability::Preview,
             vec![],
         ),
         entry(
-            "com.crabbyfiles.shell",
-            "Crabby Shell",
-            "Taskbar, launcher, and control center layer",
-            "A shell layer (taskbar, Start/launcher, control center) over your existing window manager — not a shell replacement. Boot-proven in the Crabby distro image.",
+            "com.crabbyfiles.calendar",
+            "Crabby Calendar",
+            "Month, week, day and agenda with reminders",
+            "A calendar with recurrence, reminders, and ICS import/export on the Crabby UI engine, plus CalDAV sync support in the core.",
+            Category::Productivity,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.notes",
+            "Crabby Notes",
+            "Notebooks, tags and markdown notes",
+            "Notebooks, tags, wiki links, search, and markdown notes on the Crabby UI engine, stored locally.",
+            Category::Productivity,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.media",
+            "Crabby Media",
+            "Music and video player and library",
+            "A music and video player and library for the Crabby suite on the Crabby UI engine, with pure-Rust demuxers and decoders; formats that are indexed only are labeled as such.",
+            Category::Productivity,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.pdf",
+            "Crabby PDF",
+            "PDF reader with forms and annotations",
+            "A standalone PDF reader and editor-lite on the Crabby UI engine: outline, search, AcroForm fields, annotations, and layers, rendered by the own engine.",
+            Category::Productivity,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.archive",
+            "Crabby Archive",
+            "ZIP, TAR, 7z and RAR archive manager",
+            "A standalone archive manager on the Crabby engine: list, preview, test, and extract ZIP, TAR and compressed TAR, 7z, and RAR, including encrypted archives with a password prompt.",
+            Category::Files,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.backup",
+            "Crabby Backup",
+            "Local snapshot backup, verify and restore",
+            "Local snapshot backup with incremental diff, integrity verify, and restore on the Crabby UI engine. Backups stay on your disks; no cloud account, no telemetry.",
             Category::System,
-            Some("0.1.3"),
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.office",
+            "Crabby Office",
+            "Writer, Sheets and Slides",
+            "Documents, spreadsheets, and presentations with real document, spreadsheet, and presentation models on the Crabby UI engine. Imports and exports common Office and OpenDocument formats; macros never run.",
+            Category::Productivity,
+            Some("0.2.0"),
             Availability::Preview,
             vec![],
         ),
@@ -422,53 +521,107 @@ pub fn builtin_catalog() -> Catalog {
             "Suite catalog and signed updater (this app)",
             "Browse the Crabby suite, see what is installed, and check for updates against an Ed25519-signed manifest (local file or HTTPS). Free apps only; no purchases and no telemetry.",
             Category::Suite,
-            Some("0.1.0"),
+            Some("0.2.0"),
             Availability::Preview,
-            vec![ReleaseNote {
-                version: "0.1.0".into(),
-                date: String::new(),
-                highlights: vec![
-                    "Catalog, install/update state machine, signed-manifest verification".into(),
-                ],
-            }],
+            vec![],
         ),
         entry(
-            "com.crabbyfiles.widgets",
-            "Crabby Widgets",
-            "Widget board: clock, calendar, system and notes",
-            "A reorderable widget dashboard on the Crabby UI engine: live clock, mini calendar, system/battery/network readouts, notes and to-dos. Weather and media show an honest not-connected state until a provider/session backend is wired.",
-            Category::Productivity,
-            Some("0.1.3"),
+            "com.crabbyfiles.terminal",
+            "Crabby Terminal",
+            "Tabbed terminal on the Crabby engine",
+            "A native tabbed terminal with profiles and sessions, rendered by the Crabby engine instead of a webview. PowerShell-first on Windows.",
+            Category::Developer,
+            Some("0.2.0"),
             Availability::Preview,
             vec![],
         ),
         entry(
             "com.crabbyfiles.text-editor",
             "Crabby Text Editor",
-            "Planned: lightweight editor on the Crabby engine",
-            "Roadmap app (suite Phase 3). Not built yet; listed so the suite direction is visible, not installable.",
-            Category::Productivity,
-            None,
-            Availability::Planned,
+            "Tabbed editor with syntax highlighting",
+            "A standalone tabbed editor with syntax highlighting, find and replace, folding, and session restore on the Crabby UI engine.",
+            Category::Developer,
+            Some("0.2.0"),
+            Availability::Preview,
             vec![],
         ),
         entry(
             "com.crabbyfiles.image-viewer",
             "Crabby Image Viewer",
-            "Planned: fast image viewing and light edits",
-            "Roadmap app (suite Phase 3). Not built yet; listed so the suite direction is visible, not installable.",
+            "Fast image viewing and light edits",
+            "A standalone photo viewer with zoom, gallery, EXIF, and light edits on the Crabby UI engine.",
             Category::Productivity,
-            None,
-            Availability::Planned,
+            Some("0.2.0"),
+            Availability::Preview,
             vec![],
         ),
         entry(
-            "com.crabbyfiles.office",
-            "Crabby Office",
-            "Writer, Sheets and Slides with read-only Office import",
-            "Documents, spreadsheets and presentations on the Crabby UI engine. Imports .docx/.xlsx/.pptx and .odt/.ods/.odp read-only (unsupported features are reported, macros never run); saving writes the Crabby own formats, Export writes .docx/.xlsx/.ods.",
+            "com.crabbyfiles.task-manager",
+            "Crabby Task Manager",
+            "CPU, memory, and process manager",
+            "Live CPU (total, per-core, history graph), memory and swap, and a sortable, searchable process table with guarded End task. Same engine and themes as CrabbyFiles.",
+            Category::System,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.paint",
+            "Crabby Paint",
+            "Raster drawing with layers and text",
+            "Lightweight raster drawing on the Crabby UI engine: brush, shapes, fill, selections, layers, and editable text objects.",
             Category::Productivity,
-            Some("0.1.3"),
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.calculator",
+            "Crabby Calculator",
+            "Standard, scientific, units and programmer",
+            "Standard and scientific calculator, unit converter, and programmer mode on the Crabby UI engine.",
+            Category::Productivity,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.clock",
+            "Crabby Clock",
+            "World clock, stopwatch, timers and alarms",
+            "World clock, stopwatch, countdown timers, and alarms on the Crabby UI engine.",
+            Category::Productivity,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.clipboard",
+            "Crabby Clipboard",
+            "Clipboard history with pins and search",
+            "Clipboard history with search, pins, kind detection, and sensitive-entry masking on the Crabby UI engine. History stays local.",
+            Category::System,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.shell",
+            "Crabby Shell",
+            "Taskbar, launcher, and control center layer",
+            "A shell layer (taskbar, Start/launcher, control center) over your existing window manager, not a shell replacement. Boot-proven in the Crabby distro image.",
+            Category::System,
+            Some("0.2.0"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
+            "com.crabbyfiles.widgets",
+            "Crabby Widgets",
+            "Widget board: clock, calendar, system and notes",
+            "A reorderable widget dashboard on the Crabby UI engine: live clock, mini calendar, system, battery, and network readouts, notes, and to-dos. Weather and media show an honest not-connected state until a provider or session backend is wired.",
+            Category::Productivity,
+            Some("0.2.0"),
             Availability::Preview,
             vec![],
         ),
@@ -803,12 +956,17 @@ pub fn transition(
         (S::NotInstalled, E::RequestInstall { target, .. }) => Ok(S::Queued {
             target: target.clone(),
         }),
+        // Retry may only move forward from whatever is still
+        // installed: a downgrade must ride RequestRollback with
+        // its planner/consent gates, never a failure retry.
         (
             S::Failed {
-                retryable: true, ..
+                retryable: true,
+                installed,
+                ..
             },
             E::RequestInstall { target, .. },
-        ) => Ok(S::Queued {
+        ) if installed.as_ref().is_none_or(|v| target > v) => Ok(S::Queued {
             target: target.clone(),
         }),
         (S::UpdateAvailable { available, .. }, E::RequestInstall { target, .. })
@@ -1044,13 +1202,29 @@ impl Store {
                 *updating_from = self.updating_from.get(app_id).cloned();
             }
         }
-        // A cancelled rollback returns to the version still on
-        // disk; the generic cancel transition would otherwise
-        // report the older target as an available "update".
+        // Cancelling returns to the version still on disk. The
+        // pure transition cannot know it from `Queued` (it would
+        // say NotInstalled and lose a real install), and for a
+        // rollback it would report the older target as an
+        // available "update"; the registry remembers both.
         if matches!(event, StoreEvent::Cancelled) {
             if let Some(from) = self.rolling_back.get(app_id) {
                 next = InstallState::Installed {
                     version: from.clone(),
+                };
+            } else if let Some(from) = self.updating_from.get(app_id).cloned() {
+                let target = match &current {
+                    InstallState::Queued { target } | InstallState::Downloading { target, .. } => {
+                        Some(target.clone())
+                    }
+                    _ => None,
+                };
+                next = match target {
+                    Some(target) if target > from => InstallState::UpdateAvailable {
+                        installed: from,
+                        available: target,
+                    },
+                    _ => InstallState::Installed { version: from },
                 };
             }
         }
@@ -1255,18 +1429,66 @@ fn field_ok(s: &str) -> bool {
 /// even inside a signed manifest. Relative paths must stay
 /// relative on every OS: no `..`, backslashes, or drive colon.
 fn artifact_url_ok(url: &str) -> bool {
-    field_ok(url)
-        && (url.starts_with("https://")
-            || url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost")
-            || url.starts_with("http://[::1]")
-            || (!url.contains("://")
-                && !url.starts_with('/')
-                && !url.contains('\\')
-                && !url.contains(':')
-                && url
-                    .split('/')
-                    .all(|c| !c.is_empty() && c != "." && c != "..")))
+    if !field_ok(url) || url.len() > 2048 || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        // Authority must be a bare host[:port]: no userinfo (it
+        // would leak into markers/logs), no empty host.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return !authority.is_empty()
+            && !authority.contains('@')
+            && authority.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+            });
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        // Loopback only, exact host: a prefix check would accept
+        // http://127.0.0.1.evil.example and
+        // http://localhost.evil.example as "loopback".
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = if let Some(v6) = authority.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((host, "")) => host,
+                Some((host, port)) if port.starts_with(':') => host,
+                _ => return false,
+            }
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let port_ok = authority.rsplit(':').next().is_none_or(|port| {
+            authority == host || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let loopback = host == "localhost"
+            || host == "::1"
+            || host
+                .split('.')
+                .collect::<Vec<_>>()
+                .as_slice()
+                .first()
+                .is_some_and(|first| {
+                    *first == "127"
+                        && host.split('.').count() == 4
+                        && host.split('.').all(|o| {
+                            // Canonical octets only (see remote.rs):
+                            // 127.999.1.1 is a DNS name to some
+                            // resolvers, not a loopback literal.
+                            !o.is_empty()
+                                && o.bytes().all(|b| b.is_ascii_digit())
+                                && (o.len() == 1 || !o.starts_with('0'))
+                                && o.parse::<u16>().is_ok_and(|n| n <= 255)
+                        })
+                });
+        return port_ok && loopback && !authority.contains('@');
+    }
+    !url.contains("://")
+        && !url.starts_with('/')
+        && !url.contains('\\')
+        && !url.contains(':')
+        && !url.contains(['?', '#'])
+        && url
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 impl Manifest {
@@ -1321,12 +1543,24 @@ impl Manifest {
         if self.rollout_percent.is_some_and(|p| p > 100) {
             return invalid("rollout-percent must be 0..=100");
         }
+        if self.channel.len() > 64 {
+            return invalid("channel name too long");
+        }
+        if self.entries.is_empty() {
+            // An empty signed manifest would silently clear every
+            // offer; that is a publisher error, not a release.
+            return invalid("manifest lists no apps");
+        }
+        if self.entries.len() > 1024 {
+            return invalid("manifest lists too many apps");
+        }
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.entries {
             // App ids become directory names at install time, so
             // they are a strict reverse-DNS-ish charset: no path
             // separators, no "..", no leading/trailing dot.
             if !field_ok(&e.app_id)
+                || e.app_id.len() > 128
                 || e.app_id.starts_with('.')
                 || e.app_id.ends_with('.')
                 || e.app_id.contains("..")
@@ -1360,7 +1594,10 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut delta_from = std::collections::BTreeSet::new();
+            if e.deltas.len() > 64 {
+                return invalid(format!("too many deltas for {}", e.app_id));
+            }
+            let mut delta_from: Vec<Version> = Vec::new();
             for d in &e.deltas {
                 if d.from_version >= e.version {
                     return invalid(format!(
@@ -1368,9 +1605,11 @@ impl Manifest {
                         e.app_id
                     ));
                 }
-                if !delta_from.insert(d.from_version.raw.clone()) {
+                // Semantic duplicate: 1.2 and 1.2.0 are one version.
+                if delta_from.contains(&d.from_version) {
                     return invalid(format!("duplicate delta source version for {}", e.app_id));
                 }
+                delta_from.push(d.from_version.clone());
                 if d.size_bytes == 0 || d.size_bytes >= e.size_bytes {
                     return invalid(format!(
                         "delta for {} is not smaller than the full artifact",
@@ -1412,14 +1651,15 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut revoked_seen = std::collections::BTreeSet::new();
+            let mut revoked_seen: Vec<Version> = Vec::new();
             for r in &e.revoked {
-                if !revoked_seen.insert(r.version.raw.clone()) {
+                if revoked_seen.contains(&r.version) {
                     return invalid(format!(
                         "duplicate revoked version {} for {}",
                         r.version, e.app_id
                     ));
                 }
+                revoked_seen.push(r.version.clone());
                 // Revoking a version newer than the offer is a
                 // publisher error (nothing to yank yet); revoking
                 // the offered version itself is the emergency
@@ -1437,9 +1677,10 @@ impl Manifest {
                     ));
                 }
             }
-            if e.release_notes.contains(['|', '\n', '\r']) {
+            if e.release_notes.contains(['|', '\n', '\r']) || e.release_notes.chars().count() > 500
+            {
                 return invalid(format!(
-                    "release notes for {} must be single-line",
+                    "release notes for {} must be single-line, at most 500 chars",
                     e.app_id
                 ));
             }
@@ -1602,9 +1843,21 @@ impl SignedManifest {
             if line.is_empty() {
                 continue;
             }
+            if signature.is_some() {
+                // The signature line ends the envelope; anything
+                // after it is not covered by it and must not be
+                // silently ignored (or override a signed field).
+                return invalid("content after signature line");
+            }
             if let Some(v) = line.strip_prefix("channel: ") {
+                if channel.is_some() {
+                    return invalid("duplicate channel");
+                }
                 channel = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("generated-at: ") {
+                if generated_at.is_some() {
+                    return invalid("duplicate generated-at");
+                }
                 generated_at = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("expires-at: ") {
                 if expires_at.is_some() {
@@ -1635,6 +1888,14 @@ impl SignedManifest {
                 let size_bytes: u64 = f[2]
                     .parse()
                     .map_err(|_| ManifestError::Invalid(format!("bad size {:?}", f[2])))?;
+                // Canonical spellings only, so the bytes a human
+                // audits are the bytes the signature covers.
+                if version.raw != f[1]
+                    || size_bytes.to_string() != f[2]
+                    || f[3] != f[3].to_lowercase()
+                {
+                    return invalid(format!("app line is not canonical: {line:?}"));
+                }
                 entries.push(ManifestEntry {
                     app_id: f[0].to_string(),
                     version,
@@ -1691,6 +1952,13 @@ impl SignedManifest {
                 let size_bytes: u64 = f[3]
                     .parse()
                     .map_err(|_| ManifestError::Invalid(format!("bad delta size {:?}", f[3])))?;
+                if from_version.raw != f[1]
+                    || size_bytes.to_string() != f[3]
+                    || f[2] != f[2].to_lowercase()
+                    || f[4] != f[4].to_lowercase()
+                {
+                    return invalid(format!("delta line is not canonical: {line:?}"));
+                }
                 pending_deltas.push((
                     f[0].to_string(),
                     DeltaEntry {
@@ -1702,7 +1970,10 @@ impl SignedManifest {
                     },
                 ));
             } else if let Some(v) = line.strip_prefix("signature: ") {
-                let bytes = hex_decode(v.trim())
+                if v != v.trim() || v != v.to_lowercase() {
+                    return invalid("signature is not canonical hex");
+                }
+                let bytes = hex_decode(v)
                     .ok_or_else(|| ManifestError::Invalid("signature is not hex".into()))?;
                 signature =
                     Some(<[u8; 64]>::try_from(bytes.as_slice()).map_err(|_| {
@@ -1959,9 +2230,9 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
             if newer {
                 app.version = Some(entry.version.clone());
                 app.size_bytes = Some(entry.size_bytes);
-                if app.availability == Availability::Planned {
-                    app.availability = Availability::Available;
-                }
+                // A signed artifact at this version is a real
+                // release, whatever the local preview label said.
+                app.availability = Availability::Available;
                 if let Some(note) = note {
                     if !app.release_notes.iter().any(|n| n.version == note.version) {
                         app.release_notes.insert(0, note);
@@ -2014,10 +2285,37 @@ pub fn generated_at_epoch(generated_at: &str) -> Option<i64> {
     if b.len() != 20 || b[19] != b'Z' {
         return None;
     }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit())
+    {
+        return None;
+    }
     let num = |from: usize, to: usize| generated_at.get(from..to)?.parse::<i64>().ok();
     let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+    // Real calendar dates only: 2026-02-31 must not roll into
+    // March and shift the anti-rollback clock.
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&y)
+        || !(1..=days_in_month).contains(&d)
+        || hh > 23
+        || mm > 59
+        || ss > 59
+    {
         return None;
     }
     let y_adj = if m <= 2 { y - 1 } else { y };
@@ -2283,6 +2581,105 @@ mod tests {
     }
 
     #[test]
+    fn version_parse_is_semver_canonical() {
+        assert!(Version::parse("01.2.3").is_none());
+        assert!(Version::parse("1.0.0-rc.01").is_none());
+        assert!(Version::parse("1.0.0-a/b").is_none());
+        assert!(Version::parse("1.0.0-..").is_none());
+        assert!(Version::parse("1.0.0-rc-1").is_some());
+        assert!(Version::parse("0.0.0").is_some());
+    }
+
+    #[test]
+    fn generated_at_epoch_rejects_impossible_dates() {
+        assert!(generated_at_epoch("2026-02-31T00:00:00Z").is_none());
+        assert!(generated_at_epoch("2025-02-29T00:00:00Z").is_none());
+        assert!(generated_at_epoch("2024-02-29T00:00:00Z").is_some());
+        assert!(generated_at_epoch("2026/12/15T00:00:00Z").is_none());
+        assert!(generated_at_epoch("2026-12-15T00:00:60Z").is_none());
+        assert!(generated_at_epoch("1969-12-31T23:59:59Z").is_none());
+    }
+
+    #[test]
+    fn artifact_url_loopback_is_exact_host() {
+        assert!(artifact_url_ok("http://127.0.0.1:8080/a.zip"));
+        assert!(artifact_url_ok("http://127.0.0.2/a.zip"));
+        assert!(artifact_url_ok("http://localhost/a.zip"));
+        assert!(artifact_url_ok("http://[::1]:9000/a.zip"));
+        assert!(!artifact_url_ok("http://127.0.0.1.evil.example/a.zip"));
+        assert!(!artifact_url_ok("http://localhost.evil.example/a.zip"));
+        assert!(!artifact_url_ok("http://127.999.1.1/a.zip"));
+        assert!(!artifact_url_ok("http://127.000.0.1/a.zip"));
+        assert!(!artifact_url_ok("http://example.com/a.zip"));
+        assert!(artifact_url_ok("https://example.com/a.zip"));
+        assert!(!artifact_url_ok("https://user@example.com/a.zip"));
+        assert!(!artifact_url_ok("https:///a.zip"));
+        assert!(artifact_url_ok("artifacts/a.zip"));
+        assert!(!artifact_url_ok("../a.zip"));
+    }
+
+    #[test]
+    fn cancel_queued_update_restores_installed_offer() {
+        let mut store = Store::new();
+        let id = "com.crabbyfiles.files";
+        store.set_installed(id, v("1.0.0"));
+        store
+            .apply(
+                id,
+                StoreEvent::UpdateFound {
+                    available: v("1.1.0"),
+                },
+            )
+            .unwrap();
+        store
+            .apply(
+                id,
+                StoreEvent::RequestInstall {
+                    target: v("1.1.0"),
+                    total_bytes: 10,
+                },
+            )
+            .unwrap();
+        // Cancelling while still Queued must not lose the install.
+        let state = store.apply(id, StoreEvent::Cancelled).unwrap();
+        assert_eq!(
+            state,
+            InstallState::UpdateAvailable {
+                installed: v("1.0.0"),
+                available: v("1.1.0")
+            }
+        );
+    }
+
+    #[test]
+    fn failed_retry_cannot_downgrade() {
+        let failed = InstallState::Failed {
+            stage: FailStage::Download,
+            reason: "boom".into(),
+            installed: Some(v("2.0.0")),
+            retryable: true,
+        };
+        assert!(transition(
+            &failed,
+            &StoreEvent::RequestInstall {
+                target: v("1.0.0"),
+                total_bytes: 1
+            },
+            1
+        )
+        .is_err());
+        assert!(transition(
+            &failed,
+            &StoreEvent::RequestInstall {
+                target: v("2.1.0"),
+                total_bytes: 1
+            },
+            1
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn builtin_catalog_is_honest_and_searchable() {
         let cat = builtin_catalog();
         assert!(cat.source_label.contains("Local catalog"));
@@ -2290,17 +2687,48 @@ mod tests {
         assert_eq!(files.version.as_ref().unwrap().raw, "0.1.3");
         assert!(files.installable());
         assert_eq!(files.size_label(), "Varies by platform");
-        let planned = cat.get("com.crabbyfiles.text-editor").unwrap();
-        assert_eq!(planned.availability, Availability::Planned);
-        assert!(!planned.installable());
-        assert!(planned.version.is_none());
+        // The whole core suite is listed and built: no stale
+        // "Planned" labels for apps that exist.
+        assert_eq!(cat.apps.len(), 21);
+        assert!(cat
+            .apps
+            .iter()
+            .all(|a| a.availability != Availability::Planned && a.installable()));
+        for id in [
+            "browser",
+            "mail",
+            "calendar",
+            "notes",
+            "media",
+            "pdf",
+            "archive",
+            "backup",
+            "office",
+            "store",
+            "terminal",
+            "text-editor",
+            "image-viewer",
+            "task-manager",
+            "paint",
+            "calculator",
+            "clock",
+            "clipboard",
+        ] {
+            assert!(
+                cat.get(&format!("com.crabbyfiles.{id}")).is_some(),
+                "missing {id}"
+            );
+        }
+        // Multi-token search reaches description/id, not just name.
+        assert_eq!(cat.search("pdf forms", None).len(), 1);
+        assert_eq!(cat.search("com.crabbyfiles.mail", None).len(), 1);
         // No invented prices/sizes anywhere; everything MIT/free.
         assert!(cat.apps.iter().all(|a| a.license.contains("MIT")));
         assert_eq!(cat.search("terminal", None).len(), 1);
         let office = cat.get("com.crabbyfiles.office").unwrap();
         assert_eq!(office.availability, Availability::Preview);
-        assert!(office.description.contains("read-only"));
-        assert_eq!(cat.search("", Some(Category::System)).len(), 2);
+        assert!(office.tagline.contains("Writer"));
+        assert_eq!(cat.search("", Some(Category::System)).len(), 4);
         assert!(cat.search("nonexistent-xyz", None).is_empty());
     }
 

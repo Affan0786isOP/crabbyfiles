@@ -48,6 +48,7 @@ pub mod document;
 pub mod font_picker;
 pub mod paint_ops;
 pub mod project;
+pub mod strings;
 pub mod text_tool;
 pub use crabby_suite_ui::png;
 

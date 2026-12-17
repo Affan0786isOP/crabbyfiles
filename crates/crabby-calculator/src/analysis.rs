@@ -241,9 +241,10 @@ pub fn summarize(values: &[f64]) -> Option<Summary> {
 pub struct Regression {
     pub slope: f64,
     pub intercept: f64,
-    /// Pearson correlation, -1..=1.
-    pub r: f64,
-    pub r_squared: f64,
+    /// Pearson correlation, -1..=1. `None` when y is constant:
+    /// correlation is undefined there, not zero.
+    pub r: Option<f64>,
+    pub r_squared: Option<f64>,
 }
 
 /// Ordinary least-squares line y = slope*x + intercept.
@@ -278,15 +279,15 @@ pub fn linear_regression(xs: &[f64], ys: &[f64]) -> Option<Regression> {
         return None;
     }
     let r = if syy == 0.0 {
-        0.0
+        None
     } else {
-        (sxy / (sxx.sqrt() * syy.sqrt())).clamp(-1.0, 1.0)
+        Some((sxy / (sxx.sqrt() * syy.sqrt())).clamp(-1.0, 1.0))
     };
     Some(Regression {
         slope,
         intercept,
         r,
-        r_squared: r * r,
+        r_squared: r.map(|r| r * r),
     })
 }
 
@@ -398,6 +399,54 @@ impl Date {
 
     pub fn add_days(self, days: i64) -> Date {
         Date::from_days(self.to_days().saturating_add(days))
+    }
+
+    /// Add calendar months, clamping the day to the target
+    /// month's length (31 Jan + 1 month = 28/29 Feb, the usual
+    /// calendar convention). Saturates at the supported year
+    /// range instead of overflowing.
+    pub fn add_months(self, months: i64) -> Date {
+        let total = (self.year as i128) * 12 + (self.month as i128 - 1) + months as i128;
+        let year = total
+            .div_euclid(12)
+            .clamp(-(MAX_DATE_YEAR as i128), MAX_DATE_YEAR as i128) as i64;
+        let month = total.rem_euclid(12) as u32 + 1;
+        let day = self.day.min(days_in_month(year, month)).max(1);
+        Date { year, month, day }
+    }
+
+    pub fn add_years(self, years: i64) -> Date {
+        self.add_months(years.saturating_mul(12))
+    }
+
+    /// Day of year, 1-based (1 Jan = 1).
+    pub fn day_of_year(self) -> u32 {
+        let jan1 = Date {
+            year: self.year,
+            month: 1,
+            day: 1,
+        };
+        (self.to_days() - jan1.to_days() + 1).clamp(1, 366) as u32
+    }
+
+    /// ISO-8601 week date: (ISO year, week 1..=53, weekday
+    /// 1=Mon..7=Sun). Weeks start Monday; week 1 contains the
+    /// year's first Thursday.
+    pub fn iso_week(self) -> (i64, u32, u32) {
+        let weekday = (self.weekday() + 6) % 7 + 1; // Mon=1..Sun=7
+                                                    // Thursday of this week determines the ISO year.
+        let thursday = self.add_days(4 - weekday as i64);
+        let iso_year = thursday.year;
+        let jan1 = Date {
+            year: iso_year,
+            month: 1,
+            day: 1,
+        };
+        // Thursday of week 1: first Thursday on/after Jan 1.
+        let jan1_wd = (jan1.weekday() + 6) % 7 + 1;
+        let first_thursday = jan1.add_days((4 - jan1_wd as i64).rem_euclid(7));
+        let week = ((thursday.to_days() - first_thursday.to_days()) / 7 + 1) as u32;
+        (iso_year, week, weekday)
     }
 
     /// Signed days from `self` to `other`.
@@ -594,7 +643,8 @@ pub fn shape(values: &[f64]) -> Option<Shape> {
 
 /// Tukey outliers: values outside [q1 - 1.5*IQR, q3 + 1.5*IQR],
 /// in input order. Empty for fewer than 4 values (quartiles
-/// are not meaningful) or zero IQR.
+/// are not meaningful). Zero IQR still flags values outside
+/// [q1, q3]: [1,1,1,1,100] has 100 outside the fence [1,1].
 pub fn outliers(values: &[f64]) -> Vec<f64> {
     if values.len() < 4 {
         return Vec::new();
@@ -602,9 +652,6 @@ pub fn outliers(values: &[f64]) -> Vec<f64> {
     let Some(s) = summarize(values) else {
         return Vec::new();
     };
-    if s.iqr == 0.0 {
-        return Vec::new();
-    }
     // An infinite IQR (opposite-signed extremes) makes the
     // fences infinite, i.e. no outliers; NaN fences (only
     // from a NaN quartile, impossible for finite input) also
@@ -864,7 +911,10 @@ pub fn binomial_cdf(n: u32, k: u32, p: f64) -> Option<f64> {
 }
 
 fn sorted_finite(values: &[f64]) -> Option<Vec<f64>> {
-    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+    if values.is_empty()
+        || values.len() > MAX_ANALYSIS_VALUES
+        || values.iter().any(|v| !v.is_finite())
+    {
         return None;
     }
     let mut sorted = values.to_vec();
@@ -897,7 +947,7 @@ pub fn trimmed_mean(values: &[f64], proportion: f64) -> Option<f64> {
     if kept.is_empty() {
         return None;
     }
-    Some(kept.iter().sum::<f64>() / kept.len() as f64)
+    Some(stable_mean(kept))
 }
 
 /// Median absolute deviation (raw MAD, not scaled by 1.4826):
@@ -905,9 +955,16 @@ pub fn trimmed_mean(values: &[f64], proportion: f64) -> Option<f64> {
 pub fn median_absolute_deviation(values: &[f64]) -> Option<f64> {
     let sorted = sorted_finite(values)?;
     let median = quantile_sorted(&sorted, 0.5);
-    let deviations: Vec<f64> = values.iter().map(|v| (v - median).abs()).collect();
+    // Halved deviations cannot overflow (v - median can, for
+    // opposite-signed extremes, even when the median deviation
+    // itself is small); MAD is twice their median.
+    let deviations: Vec<f64> = values
+        .iter()
+        .map(|v| (v / 2.0 - median / 2.0).abs())
+        .collect();
     let deviations = sorted_finite(&deviations)?;
-    Some(quantile_sorted(&deviations, 0.5))
+    let mad = quantile_sorted(&deviations, 0.5) * 2.0;
+    mad.is_finite().then_some(mad)
 }
 
 /// Standard error of the mean: sample stdev / sqrt(count).
@@ -922,23 +979,33 @@ pub fn standard_error_mean(values: &[f64]) -> Option<f64> {
 pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
     if values.is_empty()
         || values.len() != weights.len()
+        || values.len() > MAX_ANALYSIS_VALUES
         || values.iter().any(|v| !v.is_finite())
         || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
     {
         return None;
     }
-    let total: f64 = weights.iter().sum();
-    if total <= 0.0 {
+    // Scale weights by their max and values by their max
+    // magnitude before multiplying: the weighted mean lies
+    // within [min, max] of the values, so neither huge weights
+    // nor huge values may overflow it into inf/NaN.
+    let w_max = weights.iter().fold(0.0f64, |m, w| m.max(*w));
+    if w_max <= 0.0 {
         return None;
     }
-    Some(
-        values
-            .iter()
-            .zip(weights.iter())
-            .map(|(v, w)| v * w)
-            .sum::<f64>()
-            / total,
-    )
+    let v_max = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if v_max == 0.0 {
+        return Some(0.0);
+    }
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for (v, w) in values.iter().zip(weights.iter()) {
+        let w = w / w_max;
+        num += (v / v_max) * w;
+        den += w;
+    }
+    let result = v_max * (num / den);
+    result.is_finite().then_some(result)
 }
 
 fn average_ranks(values: &[f64]) -> Vec<f64> {
@@ -973,13 +1040,12 @@ pub fn spearman_correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
         return None;
     }
     let (rx, ry) = (average_ranks(xs), average_ranks(ys));
-    let reg = linear_regression(&rx, &ry)?;
-    // linear_regression reports r = 0 for constant y; Spearman
-    // is undefined there, so refuse instead.
-    if ry.iter().all(|v| *v == ry[0]) {
+    if xs.len() > MAX_ANALYSIS_VALUES {
         return None;
     }
-    Some(reg.r)
+    let reg = linear_regression(&rx, &ry)?;
+    // Constant ranks on either side: correlation undefined.
+    reg.r
 }
 
 /// Geometric mean; `None` unless every value is positive.
@@ -1010,6 +1076,254 @@ pub fn harmonic_mean(values: &[f64]) -> Option<f64> {
     let min = values.iter().fold(f64::INFINITY, |m, v| m.min(*v));
     let scaled: f64 = values.iter().map(|v| min / v).sum();
     Some(min * (values.len() as f64 / scaled))
+}
+
+/// Business days (Mon-Fri) in `[from, to)`; negative when
+/// `to < from` (counted symmetrically). No holiday calendar:
+/// holidays are locale data this app does not invent.
+pub fn business_days_between(from: Date, to: Date) -> i64 {
+    if to < from {
+        return -business_days_between(to, from);
+    }
+    let days = from.days_until(to);
+    let weeks = days / 7;
+    let mut count = weeks * 5;
+    let start = from.add_days(weeks * 7);
+    for i in 0..(days % 7) {
+        let wd = start.add_days(i).weekday();
+        if (1..=5).contains(&wd) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// One month of an amortisation schedule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmortRow {
+    pub month: u32,
+    pub payment: f64,
+    pub interest: f64,
+    pub principal: f64,
+    pub balance: f64,
+}
+
+/// Full amortisation schedule for [`loan`]: equal payments,
+/// last payment adjusted so the balance ends at exactly 0.
+/// `None` on the same terms as `loan`.
+pub fn amortization_schedule(
+    principal: f64,
+    annual_rate_percent: f64,
+    months: u32,
+) -> Option<Vec<AmortRow>> {
+    let loan = loan(principal, annual_rate_percent, months)?;
+    let r = annual_rate_percent / 100.0 / 12.0;
+    let mut balance = principal;
+    let mut rows = Vec::with_capacity(months as usize);
+    for month in 1..=months {
+        let interest = balance * r;
+        let (payment, principal_paid) = if month == months {
+            (balance + interest, balance)
+        } else {
+            (loan.monthly_payment, loan.monthly_payment - interest)
+        };
+        balance = (balance - principal_paid).max(0.0);
+        rows.push(AmortRow {
+            month,
+            payment,
+            interest,
+            principal: principal_paid,
+            balance,
+        });
+    }
+    Some(rows)
+}
+
+/// Net present value of periodic cash flows at a per-period
+/// rate (decimal, e.g. 0.05): sum of cf_t / (1+r)^t, t from 0.
+/// `None` for empty/over-cap/non-finite input or r <= -1.
+pub fn npv(rate: f64, cash_flows: &[f64]) -> Option<f64> {
+    if cash_flows.is_empty()
+        || cash_flows.len() > MAX_ANALYSIS_VALUES
+        || !rate.is_finite()
+        || rate <= -1.0
+        || cash_flows.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    // Horner from the last flow: stable and O(n).
+    let mut acc = 0.0;
+    for cf in cash_flows.iter().rev() {
+        acc = acc / (1.0 + rate) + cf;
+    }
+    acc.is_finite().then_some(acc)
+}
+
+/// Internal rate of return: the per-period rate where NPV is
+/// zero, by bisection on (-0.9999, 10]. `None` when the flows
+/// never change sign or no root is bracketed (honest refusal
+/// instead of a guessed rate).
+pub fn irr(cash_flows: &[f64]) -> Option<f64> {
+    if cash_flows.len() < 2
+        || cash_flows.len() > MAX_ANALYSIS_VALUES
+        || cash_flows.iter().any(|v| !v.is_finite())
+        || !cash_flows.iter().any(|v| *v > 0.0)
+        || !cash_flows.iter().any(|v| *v < 0.0)
+    {
+        return None;
+    }
+    let (mut lo, mut hi) = (-0.9999f64, 10.0f64);
+    let (flo, fhi) = (npv(lo, cash_flows)?, npv(hi, cash_flows)?);
+    if flo == 0.0 {
+        return Some(lo);
+    }
+    if fhi == 0.0 {
+        return Some(hi);
+    }
+    if (flo > 0.0) == (fhi > 0.0) {
+        return None;
+    }
+    for _ in 0..200 {
+        let mid = (lo + hi) / 2.0;
+        let fmid = npv(mid, cash_flows)?;
+        if fmid == 0.0 || (hi - lo) < 1e-12 {
+            return Some(mid);
+        }
+        if (fmid > 0.0) == (flo > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some((lo + hi) / 2.0)
+}
+
+/// Effective annual rate (percent) from a nominal annual rate
+/// (percent) compounded `per_year` times.
+pub fn effective_annual_rate(nominal_percent: f64, per_year: u32) -> Option<f64> {
+    if !nominal_percent.is_finite() || per_year == 0 || per_year > 365 {
+        return None;
+    }
+    let r = nominal_percent / 100.0 / per_year as f64;
+    if r <= -1.0 {
+        return None;
+    }
+    let ear = ((per_year as f64) * r.ln_1p()).exp_m1() * 100.0;
+    ear.is_finite().then_some(ear)
+}
+
+/// Standard normal PDF.
+pub fn normal_pdf(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.0;
+    }
+    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// Inverse standard normal CDF (Acklam's rational
+/// approximation, |error| < 1.15e-9 in z). `None` outside
+/// the open interval (0, 1).
+pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
+    if !(p > 0.0 && p < 1.0) {
+        return None;
+    }
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_690e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+    let p_low = 0.02425;
+    let z = if p < p_low {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= 1.0 - p_low {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    };
+    z.is_finite().then_some(z)
+}
+
+/// Poisson PMF/CDF for mean `lambda`. Log-space PMF; CDF by
+/// recurrence from k downward/upward like the binomial.
+/// `None` for invalid inputs or lambda over the cap.
+pub const MAX_POISSON_LAMBDA: f64 = 100_000.0;
+
+pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
+    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA {
+        return None;
+    }
+    if lambda == 0.0 {
+        return Some(if k == 0 { 1.0 } else { 0.0 });
+    }
+    let ln_fact: f64 = (2..=k).map(|i| (i as f64).ln()).sum();
+    if k > MAX_BINOMIAL_N {
+        return None;
+    }
+    Some(
+        (-lambda + k as f64 * lambda.ln() - ln_fact)
+            .exp()
+            .clamp(0.0, 1.0),
+    )
+}
+
+pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
+    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
+        return None;
+    }
+    if lambda == 0.0 {
+        return Some(1.0);
+    }
+    if (k as f64) < lambda {
+        let mut term = poisson_pmf(lambda, k)?;
+        let mut total = term;
+        for i in (1..=k).rev() {
+            term *= i as f64 / lambda;
+            total += term;
+        }
+        Some(total.clamp(0.0, 1.0))
+    } else {
+        let mut term = poisson_pmf(lambda, k + 1)?;
+        let mut tail = term;
+        let mut i = k + 1;
+        // Tail terms shrink once i > lambda; bound the walk.
+        while term > 1e-18 && i < MAX_BINOMIAL_N {
+            i += 1;
+            term *= lambda / i as f64;
+            tail += term;
+        }
+        Some((1.0 - tail).clamp(0.0, 1.0))
+    }
 }
 
 #[cfg(test)]
@@ -1061,7 +1375,7 @@ mod tests {
         let r = linear_regression(&[1.0, 2.0, 3.0, 4.0], &[3.0, 5.0, 7.0, 9.0]).unwrap();
         close(r.slope, 2.0);
         close(r.intercept, 1.0);
-        close(r.r, 1.0);
+        close(r.r.unwrap(), 1.0);
         assert!(linear_regression(&[1.0, 1.0], &[2.0, 3.0]).is_none());
         assert!(linear_regression(&[1.0], &[2.0]).is_none());
     }
@@ -1234,6 +1548,10 @@ mod tests {
 mod hardening_tests {
     use super::*;
 
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
     #[test]
     fn dataset_caps_and_non_finite_tokens() {
         assert!(parse_dataset("1, inf, 3").is_err());
@@ -1285,7 +1603,7 @@ mod hardening_tests {
         // Huge coordinates: raw squared deviations overflow.
         let r = linear_regression(&[0.0, 1e200, 2e200], &[0.0, 2e200, 4e200]).unwrap();
         assert!((r.slope - 2.0).abs() < 1e-12);
-        assert!((r.r - 1.0).abs() < 1e-12);
+        assert!((r.r.unwrap() - 1.0).abs() < 1e-12);
         let (pop, _) = covariance(&[0.0, 1e150], &[0.0, 1e150]).unwrap();
         assert!((pop - 2.5e299).abs() / 2.5e299 < 1e-12);
         // Covariance beyond f64 range is None, not infinity.
@@ -1406,5 +1724,92 @@ mod hardening_tests {
         assert!((gm - 1e308).abs() / 1e308 < 1e-12);
         let gm = geometric_mean(&[5e-324, 5e-324]).unwrap();
         assert!(gm > 0.0 && gm < 1e-320);
+    }
+    #[test]
+    fn overflow_regressions_trimmed_weighted_mad() {
+        close(trimmed_mean(&[1e308, 1e308], 0.0).unwrap(), 1e308);
+        close(weighted_mean(&[1e308, 1e308], &[1.0, 1.0]).unwrap(), 1e308);
+        close(weighted_mean(&[1.0, 3.0], &[1e308, 1e308]).unwrap(), 2.0);
+        close(
+            median_absolute_deviation(&[-1e308, 1e308, 1e308]).unwrap(),
+            0.0,
+        );
+        // Caps apply to the sorted helpers too.
+        let big = vec![1.0; MAX_ANALYSIS_VALUES + 1];
+        assert!(percentile(&big, 50.0).is_none());
+        assert!(trimmed_mean(&big, 0.1).is_none());
+        assert!(weighted_mean(&big, &big).is_none());
+        assert!(spearman_correlation(&big, &big).is_none());
+    }
+
+    #[test]
+    fn outliers_zero_iqr_and_regression_constant_y() {
+        assert_eq!(outliers(&[1.0, 1.0, 1.0, 1.0, 100.0]), vec![100.0]);
+        let r = linear_regression(&[1.0, 2.0, 3.0], &[5.0, 5.0, 5.0]).unwrap();
+        close(r.slope, 0.0);
+        assert_eq!(r.r, None);
+        assert_eq!(r.r_squared, None);
+    }
+
+    #[test]
+    fn date_months_business_iso() {
+        assert_eq!(
+            Date::new(2026, 1, 31).unwrap().add_months(1),
+            Date::new(2026, 2, 28).unwrap()
+        );
+        assert_eq!(
+            Date::new(2024, 1, 31).unwrap().add_months(1),
+            Date::new(2024, 2, 29).unwrap()
+        );
+        assert_eq!(
+            Date::new(2026, 12, 15).unwrap().add_years(1),
+            Date::new(2027, 12, 15).unwrap()
+        );
+        // 15 Dec 2026 is a Tuesday; to 22 Dec is 5 business days.
+        assert_eq!(
+            business_days_between(
+                Date::new(2026, 12, 15).unwrap(),
+                Date::new(2026, 12, 22).unwrap()
+            ),
+            5
+        );
+        assert_eq!(
+            business_days_between(
+                Date::new(2026, 12, 22).unwrap(),
+                Date::new(2026, 12, 15).unwrap()
+            ),
+            -5
+        );
+        assert_eq!(Date::new(2026, 12, 31).unwrap().day_of_year(), 365);
+        assert_eq!(Date::new(2024, 12, 31).unwrap().day_of_year(), 366);
+        // 1 Jan 2027 is a Friday: ISO 2026-W53-5.
+        assert_eq!(Date::new(2027, 1, 1).unwrap().iso_week(), (2026, 53, 5));
+        assert_eq!(Date::new(2026, 12, 15).unwrap().iso_week(), (2026, 51, 2));
+    }
+
+    #[test]
+    fn finance_and_distributions_depth() {
+        let rows = amortization_schedule(200_000.0, 6.0, 360).unwrap();
+        assert_eq!(rows.len(), 360);
+        close(rows[359].balance, 0.0);
+        assert!(rows[0].interest > 999.0 && rows[0].interest < 1001.0);
+        close(
+            npv(0.1, &[-1000.0, 500.0, 600.0]).unwrap(),
+            -49.5867768595042,
+        );
+        let r = irr(&[-1000.0, 500.0, 600.0]).unwrap();
+        assert!(
+            (npv(r, &[-1000.0, 500.0, 600.0]).unwrap()).abs() < 1e-6,
+            "{r}"
+        );
+        assert!(irr(&[100.0, 200.0]).is_none());
+        close(effective_annual_rate(12.0, 12).unwrap(), 12.682503013196978);
+        close(normal_pdf(0.0), 0.3989422804014327);
+        assert!((normal_inverse_cdf(0.975).unwrap() - 1.959963984540054).abs() < 1e-8);
+        close(normal_inverse_cdf(0.5).unwrap(), 0.0);
+        assert!(normal_inverse_cdf(1.0).is_none());
+        close(poisson_pmf(3.0, 2).unwrap(), 0.22404180765538775);
+        close(poisson_cdf(3.0, 2).unwrap(), 0.4231900811268435);
+        assert!(poisson_pmf(-1.0, 0).is_none());
     }
 }

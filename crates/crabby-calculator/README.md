@@ -95,10 +95,15 @@ right; click an entry to reuse its result.
   M+/M- reports out-of-range and keeps the old register.
   Paste translates calculator glyphs (`× ÷ − π √`, fullwidth
   digits/operators) instead of dropping them.
-- Units: Length, Mass, Temperature (affine, incl. Rankine),
-  Area, Volume, Speed, Data, Time, Energy, Pressure, Power,
-  Force, Angle, Frequency (Hz, kHz, MHz, GHz, THz, rpm),
-  Fuel economy (reciprocal). The library
+- Units: Length (incl. parsec/nanometre), Mass (incl. long
+  ton/grain), Temperature (affine, incl. Rankine; the library
+  also converts temperature *differences* scale-only), Area,
+  Volume (incl. US quart, imperial pint/fl oz), Speed (incl.
+  Mach at sea level), Data (incl. kbit/Tbit/EB/PiB), Time,
+  Energy, Pressure (incl. hPa/mbar), Power, Force, Angle,
+  Frequency (Hz, kHz, MHz, GHz, THz, rpm), Fuel economy
+  (reciprocal), Torque, Acceleration, Density, Data rate,
+  Voltage, Current, Resistance, Capacitance. The library
   converter also parses typed quantities (`1.5 km`, `72°F`,
   `.5 km`, `1,500 m`, `5 feet`, `5'10"`) with US spellings,
   plurals and aliases (`kph`, `lbs`, `sq ft`, `cc`); case
@@ -109,8 +114,11 @@ right; click an entry to reuse its result.
   finite range are refused rather than shown as negative
   Kelvin or infinity.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
-  two's-complement DEC display, AND/OR/XOR/NOT/shifts, and a
-  64-bit grid you can click to toggle bits in the word.
+  two's-complement DEC display, AND/OR/XOR/NOT, logical and
+  arithmetic shifts (shift counts never wrap: shifting by at
+  least the word width shifts everything out / sign-fills),
+  ROL/ROR, NAND/NOR/XNOR, byte swap, and a 64-bit grid you
+  can click to toggle bits in the word.
 - Graphing: up to 4 functions `y1`..`y4` in x (radians,
   implicit multiplication, presets, zoom), each in its own
   theme-aware colour. Click a legend chip to select/edit that
@@ -128,14 +136,20 @@ right; click an entry to reuse its result.
   jumps instead of inventing a slope, and integrals use a
   magnitude-scaled tolerance with an evaluation budget. Graph functions, visibility, selection and range
   persist in the store file alongside history/memory.
-- Date & Stats: Gregorian date difference/breakdown, add-days,
-  fixed-rate loan payment, and dataset statistics (mean,
-  median, mode, quartiles, population/sample stdev,
-  P10/P90/P99 percentiles, 10% trimmed mean, median absolute
-  deviation, standard error of the mean, Spearman rank
-  correlation vs index; the analysis library also has
-  weighted mean, skewness/kurtosis, covariance, histogram,
-  outliers, normal/binomial helpers).
+- Date & Stats: Gregorian date difference/breakdown,
+  business days (Mon-Fri, no holiday calendar), ISO week and
+  day-of-year, add-days (library: add-months/years with
+  month-end clamping), fixed-rate loan payment (library:
+  amortisation schedule, NPV, IRR, effective annual rate),
+  and dataset statistics (mean, median, mode, quartiles,
+  population/sample stdev, P10/P90/P99 percentiles, 10%
+  trimmed mean, median absolute deviation, standard error of
+  the mean, Spearman rank correlation vs index; the analysis
+  library also has weighted mean, skewness/kurtosis,
+  covariance, histogram, Tukey outliers incl. zero-IQR,
+  normal PDF/CDF/inverse and binomial/Poisson helpers).
+  Regression correlation is `n/a (constant)` for constant
+  data, never a fake 0.
 - Input honesty: paste and assistive-tech text setting are
   bounded (500-char expression, 120-char graph, 400-char
   dataset, 18-char unit value) and refused whole when over
@@ -173,9 +187,11 @@ right; click an entry to reuse its result.
   a suite agent bus with caller authentication exists.
 - Accessibility is wired and audit-tested (every tab
   publishes named controls with no semantics errors) but has
-  not been verified with a real screen reader; the display
-  result is announced as part of the expression field's
-  name, not as a live region.
+  not been verified with a real screen reader. Every status
+  change is announced once as a live region (assertive for
+  errors/refusals, polite otherwise) through the shared
+  suite surface; draining those announcements to AT-SPI is
+  shared-platform work (see PR cross-lane note).
 
 ## Core (`src/lib.rs`)
 
@@ -194,11 +210,28 @@ right; click an entry to reuse its result.
   selection, and programmer integer math.
 - `analysis` — dataset statistics, linear regression, date
   arithmetic, loan/compound-growth maths.
-- `graph` — discontinuity-aware sampling, roots/extrema,
-  derivative/integral, and multi-function state
+- `strings` — UI message catalog (en/es/fr/de complete for
+  tabs, headings, status and spoken key names; `--lang`,
+  `CRABBY_CALCULATOR_LANG`/`CRABBY_LANG`/`LC_ALL`/`LANG`
+  selection, other languages fall back to English whole).
+  Expressions, unit symbols and numbers stay canonical ASCII
+  in every language so copied results parse identically.
+- `graph` — discontinuity-aware sampling, roots (sign-change
+  and tangential)/extrema,
+  derivative (kink refusal is relative, scaled kinks too),
+  integral (adaptive Simpson plus tanh-sinh for convergent
+  endpoint singularities like `1/sqrt(x)`; divergent refused),
+  and multi-function state
   (`GraphState`, max 4) with pairwise intersection solving.
-- `persist` — strict line store: history, memory, angle and
-  graph functions (additive v1 records, atomic save, private
+- `persist` — strict line store: history, memory, angle,
+  graph functions and GUI session state (tab, theme,
+  language, unit/programmer/stats/date/loan inputs; additive
+  v1 `ui-*` records — an older build refuses such a store
+  wholesale with saving off rather than clobbering it).
+  Persistence is on by default in the per-OS config dir
+  (`~/.config/crabby-calculator/store.txt` and equivalents);
+  `--store` relocates, `CRABBY_CALCULATOR_STORE=off`
+  disables, demo/render never write. Atomic save, private
   0600 temp file on Unix). Loads are size-capped (256 KiB,
   enforced while reading), duplicate or trailing-junk
   singleton records fail the whole load with state untouched,
@@ -211,6 +244,8 @@ right; click an entry to reuse its result.
   lines, any record order and pre-graph stores still load; a
   future store version is refused by name.
 - `agent` — semantic facade: `evaluate` / `convert` /
+  `convert_typed` / `stats` / `graph_roots` /
+  `graph_integrate` / `date_diff` / `programmer` /
   `history` / `memory` reads, `clear_history` / `set_memory`
   control behind permissions + confirmation, bounded audit
   trail (1024 entries, dropped count, caller text sanitised

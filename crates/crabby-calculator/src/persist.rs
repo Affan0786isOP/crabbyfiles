@@ -12,7 +12,20 @@
 //! graph <visible 0|1> <expression...>   (up to 4, optional)
 //! graph-selected <index>                (optional)
 //! graph-range <f64>                     (optional)
+//! ui-tab <0-5>                          (optional, additive)
+//! ui-theme light|dark|glass             (optional, additive)
+//! ui-lang en|es|fr|de                   (optional, additive)
+//! ui-unit <cat> <from> <to> <value>     (optional, additive)
+//! ui-prog <hex|dec|oct|bin> <8|16|32|64> <u64>  (optional)
+//! ui-stats <percent-encoded dataset>    (optional, additive)
+//! ui-date <y-m-d> <y-m-d> <add-days>    (optional, additive)
+//! ui-loan <principal> <rate%> <years>   (optional, additive)
 //! ```
+//! The `ui-*` records are additive within v1 like the graph
+//! lines: stores without them load with GUI defaults. An
+//! older build refuses a store carrying records it does not
+//! know (wholesale, saving off) rather than clobbering them,
+//! which is the safe direction and stated in the README.
 //! Graph lines are additive within v1: older stores without
 //! them load with the default single function, and the plain
 //! history-only entry points accept and ignore them.
@@ -47,7 +60,7 @@
 //!   error instead of a generic bad-header one.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::calc::{Calculator, HistoryEntry, HISTORY_CAP};
 use crate::engine::AngleMode;
@@ -85,11 +98,122 @@ fn angle_key(mode: AngleMode) -> &'static str {
     }
 }
 
+/// GUI session state persisted alongside history/memory/graph:
+/// active tab, theme, language, and each tab's inputs, so a
+/// restart returns to the surface the user left. All fields
+/// optional on load (absent = GUI default).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiState {
+    pub tab: Option<usize>,
+    pub theme: Option<String>,
+    pub lang: Option<String>,
+    pub unit: Option<(usize, usize, usize, String)>,
+    pub prog: Option<(String, u32, u64)>,
+    pub stats: Option<String>,
+    pub date: Option<((i32, u32, u32), (i32, u32, u32), i64)>,
+    pub loan: Option<(f64, f64, u32)>,
+}
+
+/// Percent-encode free text for a single-token record: bytes
+/// outside `[A-Za-z0-9._+-]` become `%XX`. Decoding is strict:
+/// a bare or malformed `%` is corruption.
+fn encode_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Per-OS default store location, suite pattern: absolute
+/// `XDG_CONFIG_HOME`, else Windows `APPDATA`, else macOS
+/// `~/Library/Application Support`, else `~/.config`.
+/// Relative or empty roots are refused (never write relative
+/// to an unknown cwd). Pure over the lookup for tests.
+pub fn default_store_path(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let absolute = |v: Option<String>| {
+        v.filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(xdg) = absolute(get("XDG_CONFIG_HOME")) {
+        return Some(xdg.join("crabby-calculator").join("store.txt"));
+    }
+    if cfg!(windows) {
+        if let Some(appdata) = absolute(get("APPDATA")) {
+            return Some(appdata.join("CrabbyCalculator").join("store.txt"));
+        }
+    }
+    let home = absolute(get("HOME"))?;
+    if cfg!(target_os = "macos") {
+        Some(
+            home.join("Library")
+                .join("Application Support")
+                .join("CrabbyCalculator")
+                .join("store.txt"),
+        )
+    } else {
+        Some(
+            home.join(".config")
+                .join("crabby-calculator")
+                .join("store.txt"),
+        )
+    }
+}
+
+/// Store selection: explicit flag wins, then
+/// `CRABBY_CALCULATOR_STORE` (`off` disables), then the
+/// per-OS default. Demo/render never reach here (caller
+/// passes no store), so QA never touches the real file.
+pub fn resolve_store(
+    flag: Option<PathBuf>,
+    env_value: Option<String>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(path) = flag {
+        return Some(path);
+    }
+    match env_value {
+        Some(v) if v.trim().eq_ignore_ascii_case("off") => None,
+        Some(v) if !v.trim().is_empty() => Some(PathBuf::from(v)),
+        _ => default_store_path(get),
+    }
+}
+
 pub fn serialize(calc: &Calculator) -> String {
     serialize_with_graph(calc, None)
 }
 
 pub fn serialize_with_graph(calc: &Calculator, graph: Option<&GraphState>) -> String {
+    serialize_full(calc, graph, None)
+}
+
+pub fn serialize_full(
+    calc: &Calculator,
+    graph: Option<&GraphState>,
+    ui: Option<&UiState>,
+) -> String {
     let mut out = String::from(HEADER);
     out.push('\n');
     out.push_str(&format!("angle {}\n", angle_key(calc.angle)));
@@ -141,6 +265,55 @@ pub fn serialize_with_graph(calc: &Calculator, graph: Option<&GraphState>) -> St
             }
         }
     }
+    if let Some(ui) = ui {
+        if let Some(tab) = ui.tab.filter(|t| *t < 6) {
+            out.push_str(&format!("ui-tab {tab}\n"));
+        }
+        if let Some(theme) = ui
+            .theme
+            .as_deref()
+            .filter(|t| matches!(*t, "light" | "dark" | "glass"))
+        {
+            out.push_str(&format!("ui-theme {theme}\n"));
+        }
+        if let Some(lang) = ui
+            .lang
+            .as_deref()
+            .filter(|l| matches!(*l, "en" | "es" | "fr" | "de"))
+        {
+            out.push_str(&format!("ui-lang {lang}\n"));
+        }
+        if let Some((cat, from, to, value)) = &ui.unit {
+            if value.len() <= 32 && !value.is_empty() {
+                out.push_str(&format!(
+                    "ui-unit {cat} {from} {to} {}\n",
+                    encode_text(value)
+                ));
+            }
+        }
+        if let Some((base, bits, value)) = &ui.prog {
+            if matches!(base.as_str(), "hex" | "dec" | "oct" | "bin")
+                && matches!(bits, 8 | 16 | 32 | 64)
+            {
+                out.push_str(&format!("ui-prog {base} {bits} {value}\n"));
+            }
+        }
+        if let Some(stats) = &ui.stats {
+            if stats.len() <= 400 {
+                out.push_str(&format!("ui-stats {}\n", encode_text(stats)));
+            }
+        }
+        if let Some(((ay, am, ad), (by, bm, bd), add)) = &ui.date {
+            out.push_str(&format!(
+                "ui-date {ay}-{am:02}-{ad:02} {by}-{bm:02}-{bd:02} {add}\n"
+            ));
+        }
+        if let Some((principal, rate, years)) = &ui.loan {
+            if principal.is_finite() && rate.is_finite() {
+                out.push_str(&format!("ui-loan {principal:?} {rate:?} {years}\n"));
+            }
+        }
+    }
     out
 }
 
@@ -163,6 +336,19 @@ pub fn deserialize_into(calc: &mut Calculator, text: &str) -> Result<(), String>
 pub fn deserialize_with_graph_into(
     calc: &mut Calculator,
     graph: &mut GraphState,
+    text: &str,
+) -> Result<(), String> {
+    let mut ui = UiState::default();
+    deserialize_full_into(calc, graph, &mut ui, text)
+}
+
+/// Like [`deserialize_with_graph_into`], also restoring GUI
+/// session state into `ui` (reset to defaults first, so absent
+/// records mean GUI defaults). On error nothing is mutated.
+pub fn deserialize_full_into(
+    calc: &mut Calculator,
+    graph: &mut GraphState,
+    ui: &mut UiState,
     text: &str,
 ) -> Result<(), String> {
     if text.len() > MAX_STORE_BYTES {
@@ -190,6 +376,7 @@ pub fn deserialize_with_graph_into(
     let mut functions: Vec<GraphFunction> = Vec::new();
     let mut graph_selected: Option<usize> = None;
     let mut graph_range: Option<f64> = None;
+    let mut parsed_ui = UiState::default();
     for (n, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -295,6 +482,160 @@ pub fn deserialize_with_graph_into(
                     return Err(bad("graph-range record (trailing data)"));
                 }
             }
+            Some("ui-tab") => {
+                if parsed_ui.tab.is_some() {
+                    return Err(bad("duplicate ui-tab record"));
+                }
+                let tab: usize = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|t| *t < 6)
+                    .ok_or_else(|| bad("ui-tab"))?;
+                if parts.next().is_some() {
+                    return Err(bad("ui-tab record (trailing data)"));
+                }
+                parsed_ui.tab = Some(tab);
+            }
+            Some("ui-theme") => {
+                if parsed_ui.theme.is_some() {
+                    return Err(bad("duplicate ui-theme record"));
+                }
+                let theme = parts.next().ok_or_else(|| bad("ui-theme"))?;
+                if !matches!(theme, "light" | "dark" | "glass") || parts.next().is_some() {
+                    return Err(bad("ui-theme"));
+                }
+                parsed_ui.theme = Some(theme.to_string());
+            }
+            Some("ui-lang") => {
+                if parsed_ui.lang.is_some() {
+                    return Err(bad("duplicate ui-lang record"));
+                }
+                let lang = parts.next().ok_or_else(|| bad("ui-lang"))?;
+                if !matches!(lang, "en" | "es" | "fr" | "de") || parts.next().is_some() {
+                    return Err(bad("ui-lang"));
+                }
+                parsed_ui.lang = Some(lang.to_string());
+            }
+            Some("ui-unit") => {
+                if parsed_ui.unit.is_some() {
+                    return Err(bad("duplicate ui-unit record"));
+                }
+                let rest = parts.next().ok_or_else(|| bad("ui-unit"))?;
+                let tail = parts.next().ok_or_else(|| bad("ui-unit"))?;
+                let fields: Vec<&str> = std::iter::once(rest).chain(tail.split(' ')).collect();
+                if fields.len() != 4 {
+                    return Err(bad("ui-unit"));
+                }
+                let num = |i: usize| fields[i].parse::<usize>().ok();
+                let (cat, from, to) = match (num(0), num(1), num(2)) {
+                    (Some(a), Some(b), Some(c)) if a < 64 && b < 64 && c < 64 => (a, b, c),
+                    _ => return Err(bad("ui-unit")),
+                };
+                let value = decode_text(fields[3])
+                    .filter(|v| !v.is_empty() && v.len() <= 32)
+                    .ok_or_else(|| bad("ui-unit value"))?;
+                parsed_ui.unit = Some((cat, from, to, value));
+            }
+            Some("ui-prog") => {
+                if parsed_ui.prog.is_some() {
+                    return Err(bad("duplicate ui-prog record"));
+                }
+                let base = parts.next().ok_or_else(|| bad("ui-prog"))?;
+                let tail = parts.next().ok_or_else(|| bad("ui-prog"))?;
+                let mut it = tail.split(' ');
+                let bits: u32 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|b| matches!(b, 8 | 16 | 32 | 64))
+                    .ok_or_else(|| bad("ui-prog word size"))?;
+                let value: u64 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("ui-prog value"))?;
+                if !matches!(base, "hex" | "dec" | "oct" | "bin") || it.next().is_some() {
+                    return Err(bad("ui-prog"));
+                }
+                parsed_ui.prog = Some((base.to_string(), bits, value));
+            }
+            Some("ui-stats") => {
+                if parsed_ui.stats.is_some() {
+                    return Err(bad("duplicate ui-stats record"));
+                }
+                let encoded = parts.next().ok_or_else(|| bad("ui-stats"))?;
+                if parts.next().is_some() {
+                    return Err(bad("ui-stats record (trailing data)"));
+                }
+                parsed_ui.stats = Some(
+                    decode_text(encoded)
+                        .filter(|v| v.len() <= 400)
+                        .ok_or_else(|| bad("ui-stats value"))?,
+                );
+            }
+            Some("ui-date") => {
+                if parsed_ui.date.is_some() {
+                    return Err(bad("duplicate ui-date record"));
+                }
+                let a = parts.next().ok_or_else(|| bad("ui-date"))?;
+                let tail = parts.next().ok_or_else(|| bad("ui-date"))?;
+                let mut it = tail.split(' ');
+                let b = it.next().ok_or_else(|| bad("ui-date"))?;
+                let add: i64 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|d: &i64| d.abs() <= 3_650_000)
+                    .ok_or_else(|| bad("ui-date add-days"))?;
+                if it.next().is_some() {
+                    return Err(bad("ui-date record (trailing data)"));
+                }
+                let parse_date = |t: &str| -> Option<(i32, u32, u32)> {
+                    let mut p = t.split('-');
+                    // Negative years would split into an empty
+                    // first field and fail here, as intended:
+                    // the GUI only holds Gregorian CE dates.
+                    let y: i32 = p.next()?.parse().ok()?;
+                    let m: u32 = p.next()?.parse().ok()?;
+                    let d: u32 = p.next()?.parse().ok()?;
+                    if p.next().is_some()
+                        || !(1..=9999).contains(&y)
+                        || !(1..=12).contains(&m)
+                        || !(1..=31).contains(&d)
+                    {
+                        return None;
+                    }
+                    Some((y, m, d))
+                };
+                parsed_ui.date = Some((
+                    parse_date(a).ok_or_else(|| bad("ui-date"))?,
+                    parse_date(b).ok_or_else(|| bad("ui-date"))?,
+                    add,
+                ));
+            }
+            Some("ui-loan") => {
+                if parsed_ui.loan.is_some() {
+                    return Err(bad("duplicate ui-loan record"));
+                }
+                let principal: f64 = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| bad("ui-loan principal"))?;
+                let tail = parts.next().ok_or_else(|| bad("ui-loan"))?;
+                let mut it = tail.split(' ');
+                let rate: f64 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v: &f64| v.is_finite() && (0.0..=1000.0).contains(v))
+                    .ok_or_else(|| bad("ui-loan rate"))?;
+                let years: u32 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|y| *y <= 200)
+                    .ok_or_else(|| bad("ui-loan years"))?;
+                if it.next().is_some() {
+                    return Err(bad("ui-loan record (trailing data)"));
+                }
+                parsed_ui.loan = Some((principal, rate, years));
+            }
             _ => return Err(bad("record")),
         }
     }
@@ -314,6 +655,7 @@ pub fn deserialize_with_graph_into(
     } else if graph_selected.is_some() || graph_range.is_some() {
         return Err("graph selection/range without graph functions".into());
     }
+    *ui = parsed_ui;
     calc.history = history;
     calc.set_memory(memory);
     if let Some(angle) = angle {
@@ -329,6 +671,15 @@ pub fn save(calc: &Calculator, path: &Path) -> Result<(), String> {
 pub fn save_with_graph(
     calc: &Calculator,
     graph: Option<&GraphState>,
+    path: &Path,
+) -> Result<(), String> {
+    save_full(calc, graph, None, path)
+}
+
+pub fn save_full(
+    calc: &Calculator,
+    graph: Option<&GraphState>,
+    ui: Option<&UiState>,
     path: &Path,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -352,7 +703,7 @@ pub fn save_with_graph(
             .open(tmp)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         use std::io::Write;
-        file.write_all(serialize_with_graph(calc, graph).as_bytes())
+        file.write_all(serialize_full(calc, graph, ui).as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         #[cfg(unix)]
@@ -384,6 +735,16 @@ pub fn load_with_graph_into(
     graph: &mut GraphState,
     path: &Path,
 ) -> Result<(), String> {
+    let mut ui = UiState::default();
+    load_full_into(calc, graph, &mut ui, path)
+}
+
+pub fn load_full_into(
+    calc: &mut Calculator,
+    graph: &mut GraphState,
+    ui: &mut UiState,
+    path: &Path,
+) -> Result<(), String> {
     let file =
         std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // Read at most one byte past the cap: an oversized (or
@@ -405,7 +766,7 @@ pub fn load_with_graph_into(
             path.display()
         )
     })?;
-    deserialize_with_graph_into(calc, graph, &text)
+    deserialize_full_into(calc, graph, ui, &text)
 }
 
 #[cfg(test)]
@@ -618,7 +979,7 @@ mod tests {
             "crabby-calculator 1\nhistory 1e999 1+1\n",
             "crabby-calculator 1\nhistory NaN 1+1\n",
             // Expression with nothing the engine understands.
-            "crabby-calculator 1\nhistory 1 \u{3c0}\u{3c0}\n",
+            "crabby-calculator 1\nhistory 1 \u{2603}\u{2603}\n",
             "crabby-calculator 1\ngraph 1 x\ngraph-range 0\n",
             "crabby-calculator 1\ngraph 1 x\ngraph-range 0.5\n",
             "crabby-calculator 1\ngraph 1 x\ngraph-range 1000.1\n",
@@ -716,5 +1077,87 @@ mod tests {
         assert_eq!(back_calc.angle, AngleMode::Rad);
         assert_eq!(back, graph);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn ui_state_roundtrip_and_strictness() {
+        let calc = Calculator::new();
+        let ui = UiState {
+            tab: Some(2),
+            theme: Some("dark".into()),
+            lang: Some("es".into()),
+            unit: Some((0, 7, 3, "26.2".into())),
+            prog: Some(("hex".into(), 32, 0xC0FF_EE42)),
+            stats: Some("1, 2, 100%".into()),
+            date: Some(((2026, 12, 15), (2027, 12, 25), -30)),
+            loan: Some((200_000.0, 6.0, 30)),
+        };
+        let text = serialize_full(&calc, None, Some(&ui));
+        let mut back_calc = Calculator::new();
+        let mut graph = GraphState::new();
+        let mut back = UiState::default();
+        deserialize_full_into(&mut back_calc, &mut graph, &mut back, &text).unwrap();
+        assert_eq!(back, ui);
+        // Old store: UI defaults, untouched semantics.
+        let mut back2 = UiState {
+            tab: Some(3),
+            ..Default::default()
+        };
+        deserialize_full_into(&mut back_calc, &mut graph, &mut back2, &serialize(&calc)).unwrap();
+        assert_eq!(back2, UiState::default());
+        for bad in [
+            "crabby-calculator 1\nui-tab 6\n",
+            "crabby-calculator 1\nui-tab 1\nui-tab 2\n",
+            "crabby-calculator 1\nui-theme neon\n",
+            "crabby-calculator 1\nui-lang ja\n",
+            "crabby-calculator 1\nui-prog hex 24 1\n",
+            "crabby-calculator 1\nui-stats 1%2\n",
+            "crabby-calculator 1\nui-date 2026-13-01 2027-01-01 5\n",
+            "crabby-calculator 1\nui-loan -5 6 30\n",
+            "crabby-calculator 1\nui-unit 0 1 2\n",
+        ] {
+            let mut ui2 = UiState::default();
+            assert!(
+                deserialize_full_into(&mut back_calc, &mut graph, &mut ui2, bad).is_err(),
+                "{bad}"
+            );
+        }
+        // Serializer skips values the loader would refuse.
+        let bad_ui = UiState {
+            tab: Some(9),
+            theme: Some("neon".into()),
+            loan: Some((f64::NAN, 6.0, 30)),
+            ..Default::default()
+        };
+        let text = serialize_full(&calc, None, Some(&bad_ui));
+        assert!(!text.contains("ui-"), "{text}");
+    }
+
+    #[test]
+    fn store_selection_default_off_and_flag() {
+        let env = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("/home/u/.config".to_string()),
+            "HOME" => Some("/home/u".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_store(None, None, env),
+            Some(PathBuf::from("/home/u/.config/crabby-calculator/store.txt"))
+        );
+        assert_eq!(resolve_store(None, Some("off".into()), env), None);
+        assert_eq!(
+            resolve_store(None, Some("/tmp/x.store".into()), env),
+            Some(PathBuf::from("/tmp/x.store"))
+        );
+        assert_eq!(
+            resolve_store(
+                Some(PathBuf::from("/tmp/flag.store")),
+                Some("off".into()),
+                env
+            ),
+            Some(PathBuf::from("/tmp/flag.store"))
+        );
+        // Relative roots are refused, never cwd-relative.
+        let rel = |name: &str| (name == "HOME").then(|| "relative".to_string());
+        assert_eq!(default_store_path(rel), None);
     }
 }

@@ -14,8 +14,12 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::dst::effective_offset;
-use crate::model::{Alarm, CountdownTimer, FocusSession, TimerState, WORLD_CITIES};
+use crate::dst::{effective_offset, next_transition};
+use crate::model::{
+    search_cities, Alarm, CountdownTimer, FocusSession, Stopwatch, TimerState, WORLD_CITIES,
+};
+use crate::solar::sun_times;
+use crate::time::civil_from_unix;
 
 pub const MAX_ALARMS: usize = 200;
 pub const MAX_TIMERS: usize = 200;
@@ -63,10 +67,32 @@ pub struct ActionInfo {
     pub reason: String,
 }
 
+/// One world city's detail at an instant (see
+/// [`AgentApi::city_detail`]). Sunrise/sunset are NOAA
+/// estimates in minutes after local midnight, `None` on a
+/// polar day/night.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CityDetail {
+    pub name: &'static str,
+    pub country: &'static str,
+    pub offset_min: i32,
+    pub is_dst: bool,
+    pub local_hour: u32,
+    pub local_minute: u32,
+    pub next_transition: Option<(i64, bool)>,
+    pub sunrise_min: Option<f64>,
+    pub sunset_min: Option<f64>,
+}
+
 pub struct AgentApi {
     pub alarms: Vec<Alarm>,
     pub timers: Vec<CountdownTimer>,
     pub focus: FocusSession,
+    /// Stopwatch state. Additive field: hosts that construct
+    /// via `AgentApi::new` get a fresh stopwatch; a host that
+    /// owns a persisted stopwatch assigns it here (chief-lane
+    /// crabby-agent wiring note in the PR body).
+    pub stopwatch: Stopwatch,
     pub offset_min: i32,
     pub permissions: AgentPermissions,
     next_id: u64,
@@ -129,6 +155,7 @@ impl AgentApi {
             alarms,
             timers,
             focus: FocusSession::default(),
+            stopwatch: Stopwatch::new(),
             offset_min: offset_min.clamp(-MAX_OFFSET_MIN, MAX_OFFSET_MIN),
             permissions,
             next_id,
@@ -227,6 +254,73 @@ impl AgentApi {
         Ok(&self.focus)
     }
 
+    pub fn stopwatch_state(&self) -> Result<&Stopwatch, String> {
+        self.read_gate()?;
+        Ok(&self.stopwatch)
+    }
+
+    /// Soonest finishing running timer: (id, ends_at_unix).
+    /// Paused/idle/finished timers have no finish instant.
+    pub fn next_timer(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
+        self.read_gate()?;
+        let _ = now_unix;
+        Ok(self
+            .timers
+            .iter()
+            .filter(|t| t.state == TimerState::Running)
+            .filter_map(|t| t.ends_at_ms().map(|end| (t.id, end.div_euclid(1000))))
+            .min_by_key(|(_, end)| *end))
+    }
+
+    /// Search world cities (accent/alias aware) with the
+    /// offset/DST in force at `now_unix`.
+    pub fn search_world_cities(
+        &self,
+        query: &str,
+        now_unix: i64,
+    ) -> Result<Vec<(&'static str, &'static str, i32, bool)>, String> {
+        self.read_gate()?;
+        Ok(search_cities(query)
+            .into_iter()
+            .map(|city| {
+                let (offset, dst) = effective_offset(city, now_unix);
+                (city.name, city.country, offset, dst)
+            })
+            .collect())
+    }
+
+    /// Detail for one city by exact catalogue name: local
+    /// civil time fields, effective offset, DST flag, next
+    /// DST transition (unix, to_dst) and approximate
+    /// sunrise/sunset minutes after local midnight.
+    pub fn city_detail(&self, name: &str, now_unix: i64) -> Result<Option<CityDetail>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == name) else {
+            return Ok(None);
+        };
+        let (offset_min, is_dst) = effective_offset(city, now_unix);
+        let local = civil_from_unix(now_unix, offset_min);
+        let sun = sun_times(city, local.year, local.month, local.day, offset_min);
+        let (sunrise_min, sunset_min) = match sun {
+            crate::solar::SunTimes::RiseSet {
+                sunrise_min,
+                sunset_min,
+            } => (Some(sunrise_min), Some(sunset_min)),
+            _ => (None, None),
+        };
+        Ok(Some(CityDetail {
+            name: city.name,
+            country: city.country,
+            offset_min,
+            is_dst,
+            local_hour: local.hour,
+            local_minute: local.minute,
+            next_transition: next_transition(city, now_unix),
+            sunrise_min,
+            sunset_min,
+        }))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -265,6 +359,16 @@ impl AgentApi {
                 "World-clock cities with effective offset and DST flag",
             ),
             read("focus_state", "Focus session phase and state"),
+            read("stopwatch_state", "Stopwatch elapsed state and laps"),
+            read("next_timer", "Soonest finishing running timer"),
+            read(
+                "search_world_cities",
+                "Search world cities by name, country or alias",
+            ),
+            read(
+                "city_detail",
+                "One city's local time, DST transition and sunrise/sunset",
+            ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
                 "update_alarm",
@@ -281,9 +385,23 @@ impl AgentApi {
             control("pause_timer", "Pause a running countdown timer by id"),
             control("reset_timer", "Reset a countdown timer to idle by id"),
             control("delete_timer", "Delete a countdown timer by id"),
+            control(
+                "extend_timer",
+                "Extend a timer by milliseconds (7-day duration cap)",
+            ),
+            control("set_timer_cycles", "Set a timer's repeat cycles (1..=999)"),
             control("start_focus", "Start or resume the focus phase"),
             control("pause_focus", "Pause the running focus phase"),
             control("reset_focus", "Reset the focus set (lifetime totals kept)"),
+            control("skip_focus", "Skip the current focus phase"),
+            control(
+                "configure_focus",
+                "Configure focus/break minutes and sessions per set",
+            ),
+            control("start_stopwatch", "Start or resume the stopwatch"),
+            control("pause_stopwatch", "Pause the running stopwatch"),
+            control("lap_stopwatch", "Record a stopwatch lap"),
+            control("reset_stopwatch", "Reset the stopwatch and clear laps"),
         ]
     }
 
@@ -716,6 +834,230 @@ impl AgentApi {
         Ok(())
     }
 
+    pub fn extend_timer(
+        &mut self,
+        id: u64,
+        extra_ms: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<i64, String> {
+        self.gate("extend_timer", confirmed, now)?;
+        if !(1..=MAX_TIMER_MS).contains(&extra_ms) {
+            return self.refuse(now, "extend_timer", "extension must be 1ms..=7d".into());
+        }
+        match self.timers.iter().find(|t| t.id == id) {
+            None => return self.refuse(now, "extend_timer", format!("no timer with id {id}")),
+            Some(t) if t.state == TimerState::Finished => {
+                return self.refuse(
+                    now,
+                    "extend_timer",
+                    format!("timer {id} already finished; restart it instead"),
+                );
+            }
+            Some(t) if t.duration_ms.saturating_add(extra_ms) > MAX_TIMER_MS => {
+                return self.refuse(
+                    now,
+                    "extend_timer",
+                    format!("timer {id} would exceed the 7-day duration cap"),
+                );
+            }
+            Some(_) => {}
+        }
+        let now_ms = now.saturating_mul(1000);
+        let timer = self.timer_mut("extend_timer", id, now)?;
+        let remaining = timer.extend(now_ms, extra_ms);
+        self.log(
+            now,
+            "extend_timer",
+            format!("timer {id} extended by {extra_ms} ms, {remaining} ms remaining"),
+            true,
+            "extension is not directly undoable; reset the timer to restart it",
+        );
+        Ok(remaining)
+    }
+
+    pub fn set_timer_cycles(
+        &mut self,
+        id: u64,
+        cycles: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_timer_cycles", confirmed, now)?;
+        if !(1..=999).contains(&cycles) {
+            return self.refuse(now, "set_timer_cycles", "cycles must be 1..=999".into());
+        }
+        match self.timers.iter().find(|t| t.id == id) {
+            None => return self.refuse(now, "set_timer_cycles", format!("no timer with id {id}")),
+            Some(t) if t.state != TimerState::Finished && cycles <= t.cycles_done => {
+                return self.refuse(
+                    now,
+                    "set_timer_cycles",
+                    format!("timer {id} has already done {} cycles", t.cycles_done),
+                );
+            }
+            Some(_) => {}
+        }
+        let timer = self.timer_mut("set_timer_cycles", id, now)?;
+        let before = timer.cycles_total;
+        timer.set_cycles_total(cycles);
+        self.log(
+            now,
+            "set_timer_cycles",
+            format!("timer {id} cycles {before} -> {cycles}"),
+            true,
+            &format!("set timer {id} cycles back to {before} to undo"),
+        );
+        Ok(())
+    }
+
+    pub fn skip_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("skip_focus", confirmed, now)?;
+        let before = self.focus.phase;
+        let local_day = (now + self.offset_min as i64 * 60).div_euclid(86_400);
+        self.focus.skip_on_day(local_day);
+        self.log(
+            now,
+            "skip_focus",
+            format!("focus {before:?} skipped -> {:?}", self.focus.phase),
+            true,
+            "skip is not undoable",
+        );
+        Ok(())
+    }
+
+    pub fn configure_focus(
+        &mut self,
+        focus_minutes: i64,
+        short_break_minutes: i64,
+        long_break_minutes: i64,
+        cycles: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("configure_focus", confirmed, now)?;
+        if !(1..=240).contains(&focus_minutes)
+            || !(1..=120).contains(&short_break_minutes)
+            || !(1..=180).contains(&long_break_minutes)
+            || !(1..=12).contains(&cycles)
+        {
+            return self.refuse(
+                now,
+                "configure_focus",
+                "focus 1..=240, short break 1..=120, long break 1..=180 minutes, cycles 1..=12"
+                    .into(),
+            );
+        }
+        if self.focus.state == TimerState::Running {
+            return self.refuse(
+                now,
+                "configure_focus",
+                "focus phase is running; pause or skip it before reconfiguring".into(),
+            );
+        }
+        let before = (
+            self.focus.focus_minutes,
+            self.focus.short_break_minutes,
+            self.focus.long_break_minutes,
+            self.focus.cycles_before_long,
+        );
+        self.focus.configure(
+            focus_minutes,
+            short_break_minutes,
+            long_break_minutes,
+            cycles,
+        );
+        self.log(
+            now,
+            "configure_focus",
+            format!(
+                "focus config {before:?} -> ({focus_minutes}, {short_break_minutes}, {long_break_minutes}, {cycles})"
+            ),
+            true,
+            &format!("configure focus back to {before:?} to undo"),
+        );
+        Ok(())
+    }
+
+    pub fn start_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("start_stopwatch", confirmed, now)?;
+        if self.stopwatch.is_running() {
+            return self.refuse(
+                now,
+                "start_stopwatch",
+                "stopwatch is already running".into(),
+            );
+        }
+        self.stopwatch.start(now.saturating_mul(1000));
+        self.log(
+            now,
+            "start_stopwatch",
+            "stopwatch started".into(),
+            true,
+            "pause_stopwatch to undo",
+        );
+        Ok(())
+    }
+
+    pub fn pause_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("pause_stopwatch", confirmed, now)?;
+        if !self.stopwatch.is_running() {
+            return self.refuse(now, "pause_stopwatch", "stopwatch is not running".into());
+        }
+        let now_ms = now.saturating_mul(1000);
+        self.stopwatch.pause(now_ms);
+        let elapsed = self.stopwatch.elapsed_ms(now_ms);
+        self.log(
+            now,
+            "pause_stopwatch",
+            format!("stopwatch paused at {elapsed} ms"),
+            true,
+            "start_stopwatch to resume",
+        );
+        Ok(())
+    }
+
+    pub fn lap_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate("lap_stopwatch", confirmed, now)?;
+        if !self.stopwatch.is_running() {
+            return self.refuse(now, "lap_stopwatch", "stopwatch is not running".into());
+        }
+        if self.stopwatch.laps.len() >= 10_000 {
+            return self.refuse(now, "lap_stopwatch", "lap limit reached (10000)".into());
+        }
+        match self.stopwatch.lap(now.saturating_mul(1000)) {
+            Some(lap) => {
+                self.log(
+                    now,
+                    "lap_stopwatch",
+                    format!("lap {} recorded: {} ms", lap.index, lap.lap_ms),
+                    true,
+                    "laps are cleared by reset_stopwatch",
+                );
+                Ok(lap.index)
+            }
+            None => self.refuse(
+                now,
+                "lap_stopwatch",
+                "lap at the same instant as the previous lap".into(),
+            ),
+        }
+    }
+
+    pub fn reset_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("reset_stopwatch", confirmed, now)?;
+        let laps = self.stopwatch.laps.len();
+        self.stopwatch.reset();
+        self.log(
+            now,
+            "reset_stopwatch",
+            format!("stopwatch reset ({laps} laps cleared)"),
+            true,
+            "reset is not undoable",
+        );
+        Ok(())
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -801,12 +1143,33 @@ mod tests {
             "start_focus",
             "pause_focus",
             "reset_focus",
+            "stopwatch_state",
+            "next_timer",
+            "search_world_cities",
+            "city_detail",
+            "extend_timer",
+            "set_timer_cycles",
+            "skip_focus",
+            "configure_focus",
+            "start_stopwatch",
+            "pause_stopwatch",
+            "lap_stopwatch",
+            "reset_stopwatch",
         ] {
             assert!(names.contains(&expected), "missing action {expected}");
         }
         for a in &actions {
             if a.name.starts_with("list_")
-                || ["next_alarm", "world_clock", "focus_state"].contains(&a.name)
+                || [
+                    "next_alarm",
+                    "world_clock",
+                    "focus_state",
+                    "stopwatch_state",
+                    "next_timer",
+                    "search_world_cities",
+                    "city_detail",
+                ]
+                .contains(&a.name)
             {
                 assert!(a.allowed && !a.requires_confirmation, "{a:?}");
             } else {
@@ -994,5 +1357,71 @@ mod tests {
         assert!(detail.contains("days 0111110"), "{detail}");
         assert!(detail.contains("enabled true"), "{detail}");
         assert!(detail.contains("07:30"), "{detail}");
+    }
+    #[test]
+    fn stopwatch_focus_and_timer_depth() {
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        // Stopwatch lifecycle + gate-before-lookup audit.
+        assert!(api.lap_stopwatch(true, now).is_err());
+        api.start_stopwatch(true, now).unwrap();
+        assert!(api.start_stopwatch(true, now).is_err());
+        assert_eq!(api.lap_stopwatch(true, now + 30).unwrap(), 1);
+        api.pause_stopwatch(true, now + 45).unwrap();
+        assert_eq!(
+            api.stopwatch_state()
+                .unwrap()
+                .elapsed_ms((now + 999) * 1000),
+            45_000
+        );
+        api.reset_stopwatch(true, now).unwrap();
+        assert!(api.stopwatch_state().unwrap().laps.is_empty());
+        // Focus skip/configure.
+        api.configure_focus(50, 10, 30, 2, true, now).unwrap();
+        assert_eq!(api.focus.focus_minutes, 50);
+        assert!(api.configure_focus(0, 10, 30, 2, true, now).is_err());
+        api.start_focus(true, now).unwrap();
+        assert!(api.configure_focus(25, 5, 15, 4, true, now).is_err());
+        api.skip_focus(true, now).unwrap();
+        assert_eq!(api.focus.phase, crate::model::FocusPhase::ShortBreak);
+        // Timer extend/cycles/next.
+        let id = api.add_timer("Intervals", 60_000, true, now).unwrap();
+        api.set_timer_cycles(id, 4, true, now).unwrap();
+        assert!(api.set_timer_cycles(id, 0, true, now).is_err());
+        api.start_timer(id, true, now).unwrap();
+        assert_eq!(api.next_timer(now).unwrap(), Some((id, now + 60)));
+        let remaining = api.extend_timer(id, 30_000, true, now).unwrap();
+        assert_eq!(remaining, 90_000);
+        assert!(api.extend_timer(999, 30_000, true, now).is_err());
+        let mut ro = demo_api(AgentPermissions::default());
+        assert!(ro
+            .extend_timer(999, 30_000, true, now)
+            .unwrap_err()
+            .contains("read-only"));
+        assert!(ro.start_stopwatch(true, now).is_err());
+    }
+
+    #[test]
+    fn world_search_and_city_detail() {
+        let api = demo_api(control());
+        let now = 1_797_372_330; // 2026-12-15 17:05:30 at UTC-5
+        let hits = api.search_world_cities("sao paulo", now).unwrap();
+        assert!(hits.iter().any(|(name, _, _, _)| *name == "Sao Paulo"));
+        let hits = api.search_world_cities("nyc", now).unwrap();
+        assert_eq!(hits[0].0, "New York");
+        let detail = api.city_detail("London", now).unwrap().unwrap();
+        assert_eq!(detail.offset_min, 0); // GMT in December
+        assert!(!detail.is_dst);
+        assert_eq!(detail.local_hour, 22);
+        assert!(detail.next_transition.is_some());
+        assert!(detail.sunrise_min.unwrap() > 7.0 * 60.0);
+        assert!(api.city_detail("Atlantis", now).unwrap().is_none());
+        let ro = demo_api(AgentPermissions {
+            can_read: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        assert!(ro.city_detail("London", now).is_err());
+        assert!(ro.search_world_cities("london", now).is_err());
     }
 }

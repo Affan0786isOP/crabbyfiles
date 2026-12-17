@@ -1079,9 +1079,6 @@ impl SemanticApp for MailApp {
                     ],
                 ),
                 destructive("queue_draft", &[("draft_id", "string", true)]),
-                destructive("send_message", &[("draft_id", "string", true)]),
-                destructive("delete_permanently", &[("id", "string", true)]),
-                destructive("sync_account", &[("account_id", "string", false)]),
                 verb("list_accounts", false, &[]),
                 verb(
                     "set_active_account",
@@ -1110,6 +1107,9 @@ impl SemanticApp for MailApp {
                     true,
                     &[("id", "string", true), ("rsvp", "string", true)],
                 ),
+                destructive("send_message", &[("draft_id", "string", true)]),
+                destructive("delete_permanently", &[("id", "string", true)]),
+                destructive("sync_account", &[("account_id", "string", false)]),
             ],
             vec![],
         )
@@ -1356,19 +1356,6 @@ impl SemanticApp for MailApp {
                     }
                 }
             }
-            // Always refuses in the facade (no SMTP transport);
-            // dispatch anyway so the refusal is facade-audited.
-            "send_message" => {
-                self.api
-                    .send_message(arg_str(args, "draft_id")?, confirmed, now)
-                    .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "unreachable: facade refuses sends")
-            }
-            "delete_permanently" => Err(unavailable(
-                "mail",
-                action,
-                "trash only; permanent deletion is user-only",
-            )),
             "list_accounts" => {
                 let items: Vec<Json> = self
                     .api
@@ -1389,14 +1376,23 @@ impl SemanticApp for MailApp {
             }
             "set_active_account" => {
                 let account_id = arg_str(args, "account_id")?.to_string();
+                let previous = self
+                    .api
+                    .store
+                    .active_account()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default();
                 self.api
                     .set_active_account(&account_id, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("account_id", Json::s(account_id))]),
-                    None,
-                    None,
-                ))
+                ok_undoable(
+                    Json::obj(vec![("account_id", Json::s(&account_id))]),
+                    format!("Switch the active account back to {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_active_account")),
+                        ("id", Json::s(previous)),
+                    ]),
+                )
             }
             "export_message_eml" => {
                 let text = self
@@ -1423,7 +1419,7 @@ impl SemanticApp for MailApp {
                         now,
                     )
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                ok_mutated(
                     Json::obj(vec![
                         ("imported", Json::Num(report.imported as f64)),
                         (
@@ -1435,9 +1431,8 @@ impl SemanticApp for MailApp {
                             Json::Num(report.skipped_unparseable as f64),
                         ),
                     ]),
-                    None,
-                    None,
-                ))
+                    "trash the imported messages to undo",
+                )
             }
             "unsubscribe_actions" => {
                 let items: Vec<Json> = self
@@ -1469,24 +1464,21 @@ impl SemanticApp for MailApp {
                     .api
                     .calendar_invite(arg_str(args, "id")?, now)
                     .map_err(classify)?;
-                ok_read(Json::obj(vec![(
-                    "invite",
-                    match invite {
-                        Some(i) => Json::obj(vec![
-                            ("method", Json::s(&i.method)),
-                            ("uid", Json::s(&i.uid)),
-                            ("summary", Json::s(&i.summary)),
-                            ("organizer", Json::s(&i.organizer)),
-                            ("location", Json::s(&i.location)),
-                            ("dtstart", Json::s(&i.dtstart)),
-                            ("dtend", Json::s(&i.dtend)),
-                            ("start_label", Json::s(i.start_label())),
-                            ("sequence", Json::Num(i.sequence as f64)),
-                            ("description", Json::s(&i.description)),
-                        ]),
-                        None => Json::Null,
-                    },
-                )]))
+                let value = match invite {
+                    Some(inv) => Json::obj(vec![
+                        ("method", Json::s(&inv.method)),
+                        ("uid", Json::s(&inv.uid)),
+                        ("summary", Json::s(&inv.summary)),
+                        ("organizer", Json::s(&inv.organizer)),
+                        ("location", Json::s(&inv.location)),
+                        ("dtstart", Json::s(&inv.dtstart)),
+                        ("dtend", Json::s(&inv.dtend)),
+                        ("sequence", Json::Num(inv.sequence as f64)),
+                        ("description", Json::s(&inv.description)),
+                    ]),
+                    None => Json::Null,
+                };
+                ok_read(Json::obj(vec![("invite", value)]))
             }
             "create_rsvp_draft" => {
                 let rsvp = match arg_str(args, "rsvp")? {
@@ -1495,20 +1487,35 @@ impl SemanticApp for MailApp {
                     "decline" => crabby_mail::Rsvp::Decline,
                     other => {
                         return Err(BusError::InvalidInput {
-                            reason: format!("rsvp must be accept|tentative|decline, got {other:?}"),
+                            reason: format!(
+                                "rsvp must be accept|tentative|decline (got {other:?})"
+                            ),
                         })
                     }
                 };
-                let draft_id = self
+                let id = self
                     .api
                     .create_rsvp_draft(arg_str(args, "id")?, rsvp, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("draft_id", Json::s(draft_id))]),
-                    None,
-                    None,
-                ))
+                ok_undoable(
+                    Json::obj(vec![("draft_id", Json::s(&id))]),
+                    format!("Discard RSVP draft {id} (nothing was sent)"),
+                    Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
+                )
             }
+            // Always refuses in the facade (no SMTP transport);
+            // dispatch anyway so the refusal is facade-audited.
+            "send_message" => {
+                self.api
+                    .send_message(arg_str(args, "draft_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(Json::obj(vec![]), "unreachable: facade refuses sends")
+            }
+            "delete_permanently" => Err(unavailable(
+                "mail",
+                action,
+                "trash only; permanent deletion is user-only",
+            )),
             "sync_account" => Err(unavailable(
                 "mail",
                 action,
@@ -1581,6 +1588,12 @@ impl SemanticApp for MailApp {
                     ("id", Json::s(id)),
                     ("folder_id", Json::s(folder_id)),
                 ]))
+            }
+            Some("set_active_account") => {
+                self.api
+                    .set_active_account(&id, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("account_id", Json::s(id))]))
             }
             Some("discard_draft") => {
                 let before = self.api.store.drafts.len();
@@ -1728,6 +1741,14 @@ impl SemanticApp for CalendarApp {
                     ],
                 ),
                 verb(
+                    "free_busy",
+                    false,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
+                verb(
                     "search_events",
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
@@ -1830,6 +1851,18 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("occurrences", Json::Arr(items))]))
+            }
+            "free_busy" => {
+                let items: Vec<Json> = self
+                    .api
+                    .free_busy(dt_arg(args, "start_unix")?, dt_arg(args, "end_unix")?)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|(start, end)| {
+                        Json::obj(vec![("start", dt_json(*start)), ("end", dt_json(*end))])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("busy", Json::Arr(items))]))
             }
             "search_events" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -2963,9 +2996,9 @@ impl SemanticApp for MediaApp {
                 verb("player_info", false, &[]),
                 verb("queue", false, &[("limit", "integer", false)]),
                 verb("play", true, &[("id", "integer", true)]),
+                verb("pause", true, &[]),
                 verb("next", true, &[]),
                 verb("previous", true, &[]),
-                verb("pause", true, &[]),
                 verb(
                     "enqueue",
                     true,
@@ -3051,11 +3084,11 @@ impl SemanticApp for MediaApp {
             }
             "next" => {
                 self.api.next(now).map_err(classify)?;
-                Ok(CallOutcome::mutated(Json::obj(vec![]), None, None))
+                ok_mutated(Json::obj(vec![]), "playback moved to the next queued track")
             }
             "previous" => {
                 self.api.previous(now).map_err(classify)?;
-                Ok(CallOutcome::mutated(Json::obj(vec![]), None, None))
+                ok_mutated(Json::obj(vec![]), "playback moved to the previous track")
             }
             "play" => {
                 let previous_queue = self.api.player.queue.clone();
@@ -3567,39 +3600,39 @@ impl SemanticApp for PdfApp {
                 )
             }
             "list_attachments" => {
-                let items = self.api.list_attachments().map_err(classify)?;
-                ok_read(Json::obj(vec![(
-                    "attachments",
-                    Json::Arr(
-                        items
-                            .iter()
-                            .map(|a| {
-                                Json::obj(vec![
-                                    ("name", Json::s(&a.name)),
-                                    (
-                                        "description",
-                                        a.description.as_deref().map(Json::s).unwrap_or(Json::Null),
-                                    ),
-                                    ("mime", a.mime.as_deref().map(Json::s).unwrap_or(Json::Null)),
-                                    ("size", Json::Num(a.size as f64)),
-                                    (
-                                        "error",
-                                        a.error.as_deref().map(Json::s).unwrap_or(Json::Null),
-                                    ),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                )]))
+                let items: Vec<Json> = self
+                    .api
+                    .list_attachments()
+                    .map_err(classify)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, a)| {
+                        Json::obj(vec![
+                            ("index", Json::Num(index as f64)),
+                            ("name", Json::s(&a.name)),
+                            (
+                                "description",
+                                a.description.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                            ("mime", a.mime.as_ref().map(Json::s).unwrap_or(Json::Null)),
+                            ("size", Json::Num(a.size as f64)),
+                            ("error", a.error.as_ref().map(Json::s).unwrap_or(Json::Null)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("attachments", Json::Arr(items))]))
             }
             "extract_attachment" => {
-                let index = arg_u64(args, "index")? as usize;
-                let data = self.api.extract_attachment(index, now).map_err(classify)?;
-                ok_read(Json::obj(vec![
-                    ("index", Json::Num(index as f64)),
-                    ("size", Json::Num(data.len() as f64)),
-                    ("data_base64", Json::s(crabby_core::base64_encode(&data))),
-                ]))
+                let bytes = self
+                    .api
+                    .extract_attachment(arg_u64(args, "index")? as usize, now)
+                    .map_err(classify)?;
+                let mut pairs = vec![("bytes", Json::Num(bytes.len() as f64))];
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => pairs.push(("text", Json::s(text))),
+                    Err(_) => pairs.push(("hex", Json::s(hex_encode(&bytes)))),
+                }
+                ok_read(Json::obj(pairs))
             }
             "save_annotations" => {
                 let path = self
@@ -3794,43 +3827,34 @@ impl SemanticApp for ArchiveApp {
                 ]))
             }
             "health" => {
-                let h = self.api.health().map_err(classify)?;
-                let strs = |v: &[String]| Json::Arr(v.iter().map(Json::s).collect());
+                let health = self.api.health().map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(h.summary())),
-                    ("clean", Json::Bool(h.is_clean())),
-                    ("files", Json::Num(h.files as f64)),
-                    ("directories", Json::Num(h.directories as f64)),
-                    ("total_unpacked", Json::Num(h.total_unpacked as f64)),
-                    ("total_packed_known", Json::Num(h.total_packed_known as f64)),
-                    ("packed_unknown", Json::Num(h.packed_unknown as f64)),
+                    ("summary", Json::s(health.summary())),
+                    ("clean", Json::Bool(health.is_clean())),
+                    ("files", Json::Num(health.files as f64)),
+                    ("directories", Json::Num(health.directories as f64)),
+                    ("total_unpacked", Json::Num(health.total_unpacked as f64)),
+                    ("empty_files", Json::Num(health.empty_files as f64)),
+                    ("encrypted", Json::Num(health.encrypted as f64)),
+                    ("links", Json::Num(health.links as f64)),
+                    ("split", Json::Num(health.split as f64)),
                     (
-                        "savings_ratio",
-                        h.savings_ratio.map(Json::Num).unwrap_or(Json::Null),
+                        "duplicate_names",
+                        Json::Arr(health.duplicate_names.iter().map(Json::s).collect()),
                     ),
-                    ("empty_files", Json::Num(h.empty_files as f64)),
-                    ("encrypted", Json::Num(h.encrypted as f64)),
-                    ("links", Json::Num(h.links as f64)),
-                    ("split", Json::Num(h.split as f64)),
-                    ("duplicate_names", strs(&h.duplicate_names)),
                     (
                         "case_collisions",
-                        Json::Arr(h.case_collisions.iter().map(|g| strs(g)).collect()),
-                    ),
-                    ("unsafe_names", strs(&h.unsafe_names)),
-                    (
-                        "largest",
                         Json::Arr(
-                            h.largest
+                            health
+                                .case_collisions
                                 .iter()
-                                .map(|(name, size)| {
-                                    Json::obj(vec![
-                                        ("name", Json::s(name)),
-                                        ("size", Json::Num(*size as f64)),
-                                    ])
-                                })
+                                .map(|group| Json::Arr(group.iter().map(Json::s).collect()))
                                 .collect(),
                         ),
+                    ),
+                    (
+                        "unsafe_names",
+                        Json::Arr(health.unsafe_names.iter().map(Json::s).collect()),
                     ),
                 ]))
             }
@@ -4077,6 +4101,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
+                    // Job management is not wired on the bus yet:
+                    // deny by default until a verb maps onto it.
+                    can_manage_jobs: false,
                     require_confirmation: true,
                 },
             ),
@@ -4477,6 +4504,7 @@ impl SemanticApp for StoreApp {
                 verb("search", false, &[("query", "string", false)]),
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
+                verb("revoked_installed", false, &[]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -4593,6 +4621,29 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("offers", Json::Arr(items))]))
+            }
+            "revoked_installed" => {
+                let items: Vec<Json> = self
+                    .api
+                    .revoked_installed()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("app_id", Json::s(&r.app_id)),
+                            ("installed", Json::s(r.installed.to_string())),
+                            ("reason", Json::s(&r.reason)),
+                            (
+                                "replacement",
+                                r.replacement
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("revoked", Json::Arr(items))]))
             }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);
