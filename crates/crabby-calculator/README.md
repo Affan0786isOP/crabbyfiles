@@ -92,6 +92,17 @@ right; click an entry to reuse its result.
 - Date & Stats: Gregorian date difference/breakdown, add-days,
   fixed-rate loan payment, and dataset statistics (mean,
   median, mode, quartiles, population/sample stdev).
+- Input honesty: paste and assistive-tech text setting are
+  bounded (500-char expression, 120-char graph, 400-char
+  dataset, 18-char unit value) and refused whole when over
+  the cap or invalid — never silently truncated or
+  character-stripped into a different number (exponent
+  notation such as `1e3` is parsed as written). Dropped
+  unsupported expression characters are announced in the
+  status line, as are evaluate/copy/memory outcomes and
+  save failures. A store file that exists but cannot be
+  loaded disables saving for the run instead of being
+  overwritten.
 
 ## Honest limits
 
