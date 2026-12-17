@@ -14,7 +14,10 @@
 //! floating, fixed-offset, UTC and named-unresolved zones all
 //! round-trip exactly; nothing is converted). Recurrence uses the
 //! same RRULE text as ICS export ([`crate::ics::format_rrule`]), so
-//! the two formats cannot drift apart.
+//! the two formats cannot drift apart. A `VTIMEZONE`-defined zone
+//! stores its definition once per TZID as the exact ICS component
+//! text ([`crate::ics::write_vtimezone`]) in a `vtimezone` record
+//! before the events, for the same reason.
 //!
 //! Saves are atomic: write `<path>.tmp`, fsync, rename over
 //! `<path>`. A crash mid-save leaves either the old or the new
@@ -26,11 +29,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::datetime::{DateTime, TimeZone, TzKind, Weekday};
-use crate::ics::{format_rrule, parse_rrule};
+use crate::ics::{format_rrule, parse_rrule, parse_vtimezone, write_vtimezone};
 use crate::model::{
     Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction, ReminderRepeat,
     ReminderTrigger,
 };
+use crate::vtimezone::VTimeZone;
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -174,6 +179,7 @@ fn tz_kind_name(kind: TzKind) -> &'static str {
         TzKind::FixedOffset => "fixed",
         TzKind::Floating => "floating",
         TzKind::NamedResolved => "named-resolved",
+        TzKind::VTimeZoneDefined => "vtimezone",
         TzKind::NamedUnresolved => "named",
     }
 }
@@ -215,6 +221,31 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 escape(&c.sync_session)
             ));
         }
+    }
+    // VTIMEZONE definitions once per TZID (events and absolute
+    // reminders reference them by zone id + kind "vtimezone").
+    let mut definitions: Vec<&VTimeZone> = Vec::new();
+    for event in &store.events {
+        let mut zones = vec![&event.timezone];
+        for reminder in &event.reminders {
+            if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
+                zones.push(timezone);
+            }
+        }
+        for zone in zones {
+            if let Some(definition) = &zone.vtimezone {
+                if !definitions.iter().any(|d| d.tzid == definition.tzid) {
+                    definitions.push(definition);
+                }
+            }
+        }
+    }
+    for definition in definitions {
+        out.push_str(&format!(
+            "vtimezone\t{}\t{}\n",
+            escape(&definition.tzid),
+            escape(&write_vtimezone(definition)),
+        ));
     }
     for cal in &store.calendars {
         out.push_str(&format!(
@@ -345,6 +376,33 @@ fn parse_repeat(fields: &[&str], at: usize) -> Result<Option<ReminderRepeat>> {
     }))
 }
 
+/// Rebuild a stored zone, re-attaching its `VTIMEZONE` definition.
+/// A `vtimezone` kind without a preceding definition record is a
+/// corrupt store, not a zone to silently downgrade to unresolved.
+fn stored_timezone(
+    id: String,
+    offset_minutes: i32,
+    kind: TzKind,
+    definitions: &HashMap<String, VTimeZone>,
+) -> Result<TimeZone> {
+    if kind == TzKind::VTimeZoneDefined {
+        let definition = definitions.get(&id).ok_or_else(|| {
+            fmt_err(format!(
+                "timezone {id:?} is vtimezone-defined but no vtimezone record precedes it"
+            ))
+        })?;
+        let mut zone = TimeZone::vtimezone_defined(definition.clone());
+        zone.offset_minutes = offset_minutes;
+        return Ok(zone);
+    }
+    Ok(TimeZone {
+        id,
+        offset_minutes,
+        kind,
+        vtimezone: None,
+    })
+}
+
 pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
     Ok(deserialize_store_with_meta(text)?.0)
 }
@@ -363,6 +421,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
     let mut meta = StoreMeta::default();
     let mut calendar_ids: HashSet<String> = HashSet::new();
     let mut event_ids: HashSet<String> = HashSet::new();
+    let mut definitions: HashMap<String, VTimeZone> = HashMap::new();
 
     for (index, line) in lines.enumerate() {
         let lineno = index + 2;
@@ -411,6 +470,23 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     None => return Err(at(fmt_err("caldav session record without caldav config"))),
                 }
             }
+            "vtimezone" if fields.len() == 3 => {
+                let tzid = unescape(fields[1]).map_err(&at)?;
+                let text = unescape(fields[2]).map_err(&at)?;
+                let definition = parse_vtimezone(&text)
+                    .map_err(|e| at(fmt_err(format!("bad vtimezone record: {e}"))))?;
+                if definition.tzid != tzid {
+                    return Err(at(fmt_err(format!(
+                        "vtimezone record id {tzid:?} does not match definition {:?}",
+                        definition.tzid
+                    ))));
+                }
+                if definitions.insert(tzid.clone(), definition).is_some() {
+                    return Err(at(fmt_err(format!(
+                        "duplicate vtimezone record for {tzid:?}"
+                    ))));
+                }
+            }
             "calendar" if fields.len() == 6 => {
                 let id = unescape(fields[1]).map_err(&at)?;
                 if id.is_empty() || !calendar_ids.insert(id.clone()) {
@@ -449,6 +525,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     "fixed" => TzKind::FixedOffset,
                     "floating" => TzKind::Floating,
                     "named-resolved" => TzKind::NamedResolved,
+                    "vtimezone" => TzKind::VTimeZoneDefined,
                     "named" => TimeZone::named(unescape(fields[9]).map_err(&at)?).kind,
                     other => return Err(at(fmt_err(format!("bad timezone kind {other:?}")))),
                 };
@@ -465,11 +542,13 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     status,
                     start: parse_wall(fields[5], "event start").map_err(&at)?,
                     end: parse_wall(fields[6], "event end").map_err(&at)?,
-                    timezone: TimeZone {
-                        id: unescape(fields[9]).map_err(&at)?,
-                        offset_minutes: offset_minutes as i32,
+                    timezone: stored_timezone(
+                        unescape(fields[9]).map_err(&at)?,
+                        offset_minutes as i32,
                         kind,
-                    },
+                        &definitions,
+                    )
+                    .map_err(&at)?,
                     title: unescape(fields[10]).map_err(&at)?,
                     location: unescape(fields[11]).map_err(&at)?,
                     description: unescape(fields[12]).map_err(&at)?,
@@ -529,6 +608,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     "fixed" => TzKind::FixedOffset,
                     "floating" => TzKind::Floating,
                     "named-resolved" => TzKind::NamedResolved,
+                    "vtimezone" => TzKind::VTimeZoneDefined,
                     "named" => TimeZone::named(unescape(fields[5]).map_err(&at)?).kind,
                     other => {
                         return Err(at(fmt_err(format!(
@@ -557,11 +637,13 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .push(Reminder {
                         trigger: ReminderTrigger::Absolute {
                             at: when,
-                            timezone: TimeZone {
-                                id: unescape(fields[5]).map_err(&at)?,
-                                offset_minutes: offset_minutes as i32,
+                            timezone: stored_timezone(
+                                unescape(fields[5]).map_err(&at)?,
+                                offset_minutes as i32,
                                 kind,
-                            },
+                                &definitions,
+                            )
+                            .map_err(&at)?,
                         },
                         action,
                         repeat,
@@ -921,5 +1003,64 @@ mod tests {
             ),
             PathBuf::from("C:\\Users\\a\\AppData\\Roaming").join("CrabbyCalendar")
         );
+    }
+    #[test]
+    fn vtimezone_definition_survives_store_roundtrip() {
+        use crate::vtimezone::{Observance, ObservanceKind, VTimeZone};
+        let mut daylight = Observance::new(
+            ObservanceKind::Daylight,
+            dt(1601, 3, 11, 2, 0),
+            -5 * 3600,
+            -4 * 3600,
+        );
+        daylight.names = vec!["EDT".into()];
+        let mut rule = RecurrenceRule::new(Frequency::Yearly);
+        rule.by_month = vec![3];
+        rule.by_weekday = vec![WeekdayRule::nth(2, Weekday::Sun)];
+        daylight.rrule = Some(rule);
+        let mut standard = Observance::new(
+            ObservanceKind::Standard,
+            dt(1601, 11, 4, 2, 0),
+            -4 * 3600,
+            -5 * 3600,
+        );
+        standard.names = vec!["EST".into()];
+        let definition = VTimeZone::new("Customized Time Zone", vec![standard, daylight]);
+
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#2563EB"));
+        let mut event = crate::model::Event::new(
+            "ev-1",
+            "c",
+            "Weekly",
+            dt(2026, 3, 2, 9, 0),
+            dt(2026, 3, 2, 10, 0),
+        );
+        event.timezone = TimeZone::vtimezone_defined(definition);
+        store.add_event(event);
+
+        let text = serialize_store(&store);
+        assert!(text.contains("vtimezone\tCustomized Time Zone\t"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, store);
+        assert_eq!(back.events[0].timezone.kind, TzKind::VTimeZoneDefined);
+        assert_eq!(
+            back.events[0]
+                .timezone
+                .wall_to_utc(dt(2026, 7, 15, 9, 0))
+                .unwrap()
+                .iso(),
+            "2026-07-15 13:00"
+        );
+
+        // A vtimezone-kind zone without its definition record is a
+        // corrupt store, not a silent downgrade to unresolved.
+        let orphaned: String = text
+            .lines()
+            .filter(|line| !line.starts_with("vtimezone\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err = deserialize_store(&orphaned).unwrap_err();
+        assert!(err.to_string().contains("no vtimezone record"), "{err}");
     }
 }

@@ -11,8 +11,10 @@
 //!
 //! Timezone model is deliberately honest: UTC, fixed offsets, and
 //! floating wall time are exact; common named IANA zones convert
-//! with embedded DST rules ([`tz`]), and named zones outside that
-//! table are preserved but labelled offset-unresolved (see
+//! with embedded DST rules ([`tz`]); a `VTIMEZONE` definition in
+//! an imported document resolves its `TZID` from its own
+//! observance rules ([`vtimezone`]); and named zones with neither
+//! are preserved but labelled offset-unresolved (see
 //! [`datetime::TimeZone`]). Reminder delivery state lives in
 //! [`reminders`]; CalDAV sync-session bookkeeping in
 //! [`sync_session`].
@@ -29,6 +31,7 @@ pub mod persist;
 pub mod reminders;
 pub mod sync_session;
 pub mod tz;
+pub mod vtimezone;
 pub use crabby_suite_ui::png;
 pub mod views;
 
@@ -45,13 +48,16 @@ pub use caldav_sync::{
     event_content_hash, parse_http_response, sync_once as caldav_sync_once, CalDavResponse,
     CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
 };
-pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
+pub use datetime::{
+    Date, DateTime, GapPolicy, OverlapPolicy, TimeOfDay, TimeZone, TzKind, Weekday,
+};
 pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
 pub use ics::{
-    merge_import, parse_ics, write_ics, write_invitation_ics, IcsError, IcsImport, MergeReport,
+    merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
+    IcsError, IcsImport, MergeReport,
 };
 pub use model::{
     format_interval_seconds, Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence,
@@ -68,3 +74,7 @@ pub use reminders::{ReminderEngine, ReminderKey, ReminderState, SnoozePreset};
 pub use sync_session::{ConflictChoice, SyncOutcome, SyncSession};
 pub use tz::{known_zone_ids, WallResolution, ZoneOffset};
 pub use views::{agenda_view, day_view, month_view, week_view, ViewKind};
+pub use vtimezone::{
+    format_utc_offset, parse_utc_offset, Observance, ObservanceKind, VTimeZone, VtzOffset,
+    VtzTransition, VtzWallResolution,
+};

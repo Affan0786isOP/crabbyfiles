@@ -24,12 +24,22 @@
 //! follow the RFC. Unknown properties/components are skipped, not
 //! fatal; malformed known values produce an error naming the line.
 //!
-//! Timezones: a `TZID` naming a fixed offset (`UTC+05:30`) resolves
-//! to a fixed-offset zone; a name in the embedded rule table
-//! ([`crate::tz`]) resolves with real DST rules; any other name is
-//! preserved as [`TzKind::NamedUnresolved`] — we do not invent DST
-//! conversions for zones we have no rules for. Export writes the
-//! TZID back, so named zones round-trip either way.
+//! Timezones: a `VTIMEZONE` component defines its `TZID` from its
+//! own `STANDARD`/`DAYLIGHT` observances (RFC 5545 §3.6.5, see
+//! [`crate::vtimezone`]) and that definition is authoritative for
+//! the document — it resolves custom names (Outlook's
+//! `Customized Time Zone`) and historical/redefined rules alike,
+//! and travels with each event's zone so recurrence, export, and
+//! persistence keep using it. Without a definition, a `TZID`
+//! naming a fixed offset (`UTC+05:30`) resolves to a fixed-offset
+//! zone and a name in the embedded rule table ([`crate::tz`])
+//! resolves with real DST rules; any other name is preserved as
+//! [`TzKind::NamedUnresolved`] — we do not invent DST conversions
+//! for zones we have no rules for. Export writes the TZID back and
+//! re-emits the `VTIMEZONE` for definition-carrying zones, so
+//! named zones round-trip either way. (Embedded-rule IANA zones
+//! export as bare `TZID=` without a synthesized `VTIMEZONE`:
+//! IANA names are widely understood as-is.)
 //!
 //! [`TzKind::NamedUnresolved`]: crate::datetime::TzKind::NamedUnresolved
 
@@ -39,6 +49,10 @@ use crate::model::{
     Reminder, ReminderAction, ReminderRepeat, ReminderTrigger, WeekdayRule, MAX_REMINDER_REPEATS,
     MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
 };
+use crate::vtimezone::{
+    format_utc_offset, parse_utc_offset, Observance, ObservanceKind, VTimeZone,
+};
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +86,11 @@ fn err(line: usize, message: impl Into<String>) -> IcsError {
 pub struct IcsImport {
     pub calendar: Calendar,
     pub events: Vec<Event>,
+    /// Valid `VTIMEZONE` definitions from the document, in
+    /// document order (a repeated `TZID` keeps the last
+    /// definition, with a warning). Each event using one also
+    /// carries its definition on its zone.
+    pub timezones: Vec<VTimeZone>,
     /// Non-fatal notes (skipped components, unresolved zones, ...).
     pub warnings: Vec<String>,
 }
@@ -432,7 +451,43 @@ struct DecodedTime {
     date_only: bool,
 }
 
-fn decode_time_prop(prop: &Prop, warnings: &mut Vec<String>) -> Result<DecodedTime, IcsError> {
+/// `VTIMEZONE` definitions by TZID, from the document pre-scan.
+type TzDefinitions = HashMap<String, VTimeZone>;
+
+fn lookup_definition<'a>(definitions: &'a TzDefinitions, tzid: &str) -> Option<&'a VTimeZone> {
+    // A leading '/' marks a globally-defined TZID (RFC 5545
+    // §3.2.19); the definition itself usually omits it.
+    definitions
+        .get(tzid)
+        .or_else(|| definitions.get(tzid.strip_prefix('/')?))
+}
+
+/// Zone for a `TZID=` parameter: the document's `VTIMEZONE`
+/// definition when it has one (authoritative for this document),
+/// else the embedded table / fixed-offset / unresolved path.
+fn zone_for_tzid(
+    tzid: &str,
+    line: usize,
+    definitions: &TzDefinitions,
+    warnings: &mut Vec<String>,
+) -> TimeZone {
+    if let Some(definition) = lookup_definition(definitions, tzid) {
+        return TimeZone::vtimezone_defined(definition.clone());
+    }
+    let zone = TimeZone::named(tzid);
+    if zone.kind == TzKind::NamedUnresolved {
+        warnings.push(format!(
+            "line {line}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table and no VTIMEZONE definition); times shown as wall time"
+        ));
+    }
+    zone
+}
+
+fn decode_time_prop(
+    prop: &Prop,
+    definitions: &TzDefinitions,
+    warnings: &mut Vec<String>,
+) -> Result<DecodedTime, IcsError> {
     let (wall, date_only, is_utc) = parse_ics_datetime(&prop.value).ok_or_else(|| {
         err(
             prop.line,
@@ -446,14 +501,7 @@ fn decode_time_prop(prop: &Prop, warnings: &mut Vec<String>) -> Result<DecodedTi
     let zone = if is_utc {
         TimeZone::utc()
     } else if let Some(tzid) = prop.param("TZID") {
-        let zone = TimeZone::named_unresolved(tzid);
-        if zone.kind == TzKind::NamedUnresolved {
-            warnings.push(format!(
-                "line {}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table); times shown as wall time",
-                prop.line
-            ));
-        }
-        zone
+        zone_for_tzid(tzid, prop.line, definitions, warnings)
     } else {
         TimeZone::floating()
     };
@@ -462,6 +510,226 @@ fn decode_time_prop(prop: &Prop, warnings: &mut Vec<String>) -> Result<DecodedTi
         zone,
         date_only: date_only || value_is_date,
     })
+}
+
+/// Parse one `STANDARD`/`DAYLIGHT` observance. Required properties
+/// are `DTSTART` (local wall time, no `Z`/`TZID` — RFC 5545
+/// §3.6.5), `TZOFFSETFROM`, and `TZOFFSETTO`; an observance missing
+/// or garbling any of them warns and is skipped, never guessed.
+/// `RRULE` outside the supported subset likewise warns and the
+/// observance keeps its `DTSTART`/`RDATE` onsets only.
+fn build_observance(
+    kind: ObservanceKind,
+    props: &[Prop],
+    warnings: &mut Vec<String>,
+) -> Option<Observance> {
+    let get = |name: &str| props.iter().find(|p| p.name == name);
+    let label = kind.ics_name();
+    let dtstart_prop = get("DTSTART")?;
+    let (dtstart, date_only, is_utc) = match parse_ics_datetime(&dtstart_prop.value) {
+        Some(parsed) => parsed,
+        None => {
+            warnings.push(format!(
+                "line {}: {label} observance with bad DTSTART {:?}; observance skipped",
+                dtstart_prop.line, dtstart_prop.value
+            ));
+            return None;
+        }
+    };
+    if is_utc || date_only || dtstart_prop.param("TZID").is_some() {
+        warnings.push(format!(
+            "line {}: {label} DTSTART {:?} must be local date-time (no Z, no TZID, no date-only); observance skipped",
+            dtstart_prop.line, dtstart_prop.value
+        ));
+        return None;
+    }
+    let mut offsets = [0i32; 2];
+    for (slot, name) in offsets.iter_mut().zip(["TZOFFSETFROM", "TZOFFSETTO"]) {
+        match get(name).and_then(|p| parse_utc_offset(&p.value).map(|v| (p, v))) {
+            Some((_, value)) => *slot = value,
+            None => {
+                warnings.push(format!(
+                    "line {}: {label} observance without a valid {name}; observance skipped",
+                    dtstart_prop.line
+                ));
+                return None;
+            }
+        }
+    }
+    let mut observance = Observance::new(kind, dtstart, offsets[0], offsets[1]);
+    for p in props.iter().filter(|p| p.name == "TZNAME") {
+        let name = unescape_text(p.value.trim());
+        if !name.is_empty() && !observance.names.contains(&name) {
+            observance.names.push(name);
+        }
+    }
+    let rrules: Vec<&Prop> = props.iter().filter(|p| p.name == "RRULE").collect();
+    if rrules.len() > 1 {
+        warnings.push(format!(
+            "line {}: {label} observance with {} RRULEs; keeping the first",
+            rrules[1].line,
+            rrules.len()
+        ));
+    }
+    if let Some(rrule) = rrules.first() {
+        match parse_rrule(&rrule.value, rrule.line) {
+            Ok(rule) => {
+                if rrule.value.to_ascii_uppercase().contains("UNTIL=")
+                    && rrule
+                        .value
+                        .split(';')
+                        .any(|part| part.trim().to_ascii_uppercase().ends_with('Z'))
+                {
+                    warnings.push(format!(
+                        "line {}: {label} RRULE UNTIL with Z read as local onset wall time",
+                        rrule.line
+                    ));
+                }
+                observance.rrule = Some(rule);
+            }
+            Err(e) => warnings.push(format!(
+                "{e}; {label} observance keeps DTSTART/RDATE onsets only"
+            )),
+        }
+    }
+    for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
+        for p in props.iter().filter(|p| p.name == name) {
+            for item in p.value.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                match parse_ics_datetime(item) {
+                    Some((wall, false, false)) => {
+                        if target == 0 {
+                            observance.rdates.push(wall);
+                        } else {
+                            observance.exdates.push(wall);
+                        }
+                    }
+                    _ => warnings.push(format!(
+                        "line {}: {label} {name} value {item:?} is not a local date-time; skipped",
+                        p.line
+                    )),
+                }
+            }
+        }
+    }
+    Some(observance)
+}
+
+/// Build a [`VTimeZone`] from its component properties and
+/// observances. `None` (with warnings) when `TZID` is missing or
+/// no observance is valid — the `TZID` then falls back to the
+/// embedded table / unresolved path, never a guessed definition.
+fn build_vtimezone(
+    props: &[Prop],
+    observances: Vec<Observance>,
+    warnings: &mut Vec<String>,
+) -> Option<VTimeZone> {
+    let tzid = props
+        .iter()
+        .find(|p| p.name == "TZID")
+        .map(|p| unescape_text(p.value.trim()))
+        .filter(|id| !id.is_empty());
+    let Some(tzid) = tzid else {
+        warnings.push("VTIMEZONE without TZID skipped".into());
+        return None;
+    };
+    if observances.is_empty() {
+        warnings.push(format!(
+            "VTIMEZONE {tzid:?} has no valid STANDARD/DAYLIGHT observances; definition ignored"
+        ));
+        return None;
+    }
+    let mut definition = VTimeZone::new(tzid, observances);
+    if let Some(p) = props.iter().find(|p| p.name == "LAST-MODIFIED") {
+        definition.last_modified = parse_ics_datetime(&p.value).map(|(dt, _, _)| dt);
+    }
+    for problem in definition.validate() {
+        warnings.push(problem);
+    }
+    Some(definition)
+}
+
+/// Pre-scan the document for `VTIMEZONE` components so events
+/// resolve their `TZID`s from the definitions regardless of
+/// component order (producers are supposed to emit definitions
+/// first; not all do). Returns definitions in document order.
+fn scan_vtimezones(
+    lines: &[(usize, String)],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<VTimeZone>, IcsError> {
+    let mut definitions: Vec<VTimeZone> = Vec::new();
+    // Stack of component names; props collected for the innermost
+    // VTIMEZONE / observance only.
+    let mut stack: Vec<String> = Vec::new();
+    let mut tz_props: Vec<Prop> = Vec::new();
+    let mut observances: Vec<Observance> = Vec::new();
+    let mut current: Option<(ObservanceKind, Vec<Prop>)> = None;
+    for (line_no, text) in lines {
+        let prop = parse_prop(*line_no, text)?;
+        let value = prop.value.trim().to_ascii_uppercase();
+        match (prop.name.as_str(), value.as_str()) {
+            ("BEGIN", "VTIMEZONE") => {
+                stack.push("VTIMEZONE".into());
+                tz_props = Vec::new();
+                observances = Vec::new();
+            }
+            ("BEGIN", "STANDARD") | ("BEGIN", "DAYLIGHT")
+                if stack.last().map(|s| s.as_str()) == Some("VTIMEZONE") =>
+            {
+                let kind = if value == "STANDARD" {
+                    ObservanceKind::Standard
+                } else {
+                    ObservanceKind::Daylight
+                };
+                stack.push(value.clone());
+                current = Some((kind, Vec::new()));
+            }
+            ("BEGIN", other) => stack.push(other.to_string()),
+            ("END", "STANDARD") | ("END", "DAYLIGHT") => {
+                stack.pop();
+                if let Some((kind, props)) = current.take() {
+                    if let Some(observance) = build_observance(kind, &props, warnings) {
+                        observances.push(observance);
+                    }
+                }
+            }
+            ("END", "VTIMEZONE") => {
+                stack.pop();
+                if let Some(definition) =
+                    build_vtimezone(&tz_props, std::mem::take(&mut observances), warnings)
+                {
+                    if let Some(existing) =
+                        definitions.iter_mut().find(|d| d.tzid == definition.tzid)
+                    {
+                        warnings.push(format!(
+                            "duplicate VTIMEZONE for {:?}; keeping the last definition",
+                            definition.tzid
+                        ));
+                        *existing = definition;
+                    } else {
+                        definitions.push(definition);
+                    }
+                }
+                tz_props = Vec::new();
+            }
+            ("END", _) => {
+                stack.pop();
+            }
+            _ => match stack.last().map(|s| s.as_str()) {
+                Some("STANDARD") | Some("DAYLIGHT") => {
+                    if let Some((_, props)) = current.as_mut() {
+                        props.push(prop);
+                    }
+                }
+                Some("VTIMEZONE") => tz_props.push(prop),
+                _ => {}
+            },
+        }
+    }
+    Ok(definitions)
 }
 
 /// Parse an `.ics` document. `calendar_id`/`color_hex` identify the
@@ -477,6 +745,11 @@ pub fn parse_ics(
     let mut calendar = Calendar::new(calendar_id, fallback_name, color_hex);
     let mut events = Vec::new();
     let mut warnings = Vec::new();
+    let timezones = scan_vtimezones(&lines, &mut warnings)?;
+    let definitions: TzDefinitions = timezones
+        .iter()
+        .map(|def| (def.tzid.clone(), def.clone()))
+        .collect();
 
     // Component stack; we collect VEVENT and nested VALARM props.
     let mut stack: Vec<String> = Vec::new();
@@ -505,6 +778,12 @@ pub fn parse_ics(
                 stack.push("VALARM".into());
                 current_alarm = Some(Vec::new());
             }
+            // Already collected by the pre-scan; nested STANDARD /
+            // DAYLIGHT components land in the generic arm below and
+            // their props are ignored here.
+            ("BEGIN", "VTIMEZONE") => {
+                stack.push("VTIMEZONE".into());
+            }
             ("BEGIN", other) => {
                 warnings.push(format!(
                     "line {line_no}: skipped unsupported component {other}"
@@ -525,6 +804,7 @@ pub fn parse_ics(
                     &current_alarms,
                     calendar_id,
                     uid_counter,
+                    &definitions,
                     &mut warnings,
                 )?;
                 events.push(event);
@@ -556,6 +836,7 @@ pub fn parse_ics(
     Ok(IcsImport {
         calendar,
         events,
+        timezones,
         warnings,
     })
 }
@@ -565,14 +846,15 @@ fn build_event(
     alarms: &[Vec<Prop>],
     calendar_id: &str,
     fallback_uid: u32,
+    definitions: &TzDefinitions,
     warnings: &mut Vec<String>,
 ) -> Result<Event, IcsError> {
     let get = |name: &str| props.iter().find(|p| p.name == name);
     let start_prop = get("DTSTART").ok_or_else(|| err(0, "VEVENT without DTSTART"))?;
-    let start = decode_time_prop(start_prop, warnings)?;
+    let start = decode_time_prop(start_prop, definitions, warnings)?;
 
     let end = if let Some(end_prop) = get("DTEND") {
-        decode_time_prop(end_prop, warnings)?.wall
+        decode_time_prop(end_prop, definitions, warnings)?.wall
     } else if let Some(dur_prop) = get("DURATION") {
         let secs = parse_ics_duration(&dur_prop.value)
             .ok_or_else(|| err(dur_prop.line, format!("bad DURATION {:?}", dur_prop.value)))?;
@@ -643,7 +925,7 @@ fn build_event(
                     params: p.params.clone(),
                     value: item.to_string(),
                 };
-                let decoded = decode_time_prop(&single, warnings)?;
+                let decoded = decode_time_prop(&single, definitions, warnings)?;
                 if target == 0 {
                     event.exdates.push(decoded.wall);
                 } else {
@@ -659,7 +941,7 @@ fn build_event(
             .map(|p| ReminderAction::from_ics_name(&p.value))
             .unwrap_or(ReminderAction::Display);
         if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
-            if let Some(trigger) = parse_trigger(trigger, &event, warnings) {
+            if let Some(trigger) = parse_trigger(trigger, &event, definitions, warnings) {
                 // REPEAT/DURATION only mean anything on an alarm
                 // that actually fires; parse them after the
                 // trigger so a skipped trigger does not also
@@ -786,6 +1068,7 @@ fn parse_alarm_repeat(alarm: &[Prop], warnings: &mut Vec<String>) -> Option<Remi
 fn parse_trigger(
     trigger: &Prop,
     event: &Event,
+    definitions: &TzDefinitions,
     warnings: &mut Vec<String>,
 ) -> Option<ReminderTrigger> {
     let value_kind = trigger.param("VALUE").map(|v| v.to_ascii_uppercase());
@@ -851,7 +1134,12 @@ fn parse_trigger(
     let timezone = if is_utc {
         TimeZone::utc()
     } else if let Some(tzid) = trigger.param("TZID") {
-        TimeZone::named(tzid)
+        // No unresolved warning here: parse_trigger reports its
+        // own, more specific skip reason below.
+        match lookup_definition(definitions, tzid) {
+            Some(definition) => TimeZone::vtimezone_defined(definition.clone()),
+            None => TimeZone::named(tzid),
+        }
     } else {
         TimeZone::floating()
     };
@@ -922,7 +1210,10 @@ fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
         match event.timezone.kind {
             TzKind::Utc => format!("{name}:{}", format_ics_datetime(wall, true)),
             TzKind::Floating => format!("{name}:{}", format_ics_datetime(wall, false)),
-            TzKind::FixedOffset | TzKind::NamedResolved | TzKind::NamedUnresolved => {
+            TzKind::FixedOffset
+            | TzKind::NamedResolved
+            | TzKind::VTimeZoneDefined
+            | TzKind::NamedUnresolved => {
                 format!(
                     "{name};TZID={}:{}",
                     quoted_tzid(&event.timezone.id),
@@ -958,7 +1249,10 @@ fn trigger_prop(reminder: &Reminder) -> String {
                 "TRIGGER;VALUE=DATE-TIME:{}",
                 format_ics_datetime(*at, false)
             ),
-            TzKind::FixedOffset | TzKind::NamedResolved | TzKind::NamedUnresolved => {
+            TzKind::FixedOffset
+            | TzKind::NamedResolved
+            | TzKind::VTimeZoneDefined
+            | TzKind::NamedUnresolved => {
                 format!(
                     "TRIGGER;VALUE=DATE-TIME;TZID={}:{}",
                     quoted_tzid(&timezone.id),
@@ -967,6 +1261,89 @@ fn trigger_prop(reminder: &Reminder) -> String {
             }
         },
     }
+}
+
+/// Serialise one `VTIMEZONE` component (CRLF lines, folded).
+/// Observances keep their `DTSTART` / `RRULE` / `RDATE` / `EXDATE`
+/// onset rules and second-precision offsets, so a definition
+/// round-trips through [`parse_ics`] unchanged.
+pub fn write_vtimezone(definition: &VTimeZone) -> String {
+    let mut out = String::new();
+    push_prop(&mut out, "BEGIN:VTIMEZONE".into());
+    push_prop(&mut out, format!("TZID:{}", escape_text(&definition.tzid)));
+    if let Some(modified) = definition.last_modified {
+        push_prop(
+            &mut out,
+            format!("LAST-MODIFIED:{}", format_ics_datetime(modified, true)),
+        );
+    }
+    for observance in &definition.observances {
+        push_prop(&mut out, format!("BEGIN:{}", observance.kind.ics_name()));
+        push_prop(
+            &mut out,
+            format!("DTSTART:{}", format_ics_datetime(observance.dtstart, false)),
+        );
+        if let Some(rule) = &observance.rrule {
+            push_prop(&mut out, format!("RRULE:{}", format_rrule(rule)));
+        }
+        for rdate in &observance.rdates {
+            push_prop(
+                &mut out,
+                format!("RDATE:{}", format_ics_datetime(*rdate, false)),
+            );
+        }
+        for exdate in &observance.exdates {
+            push_prop(
+                &mut out,
+                format!("EXDATE:{}", format_ics_datetime(*exdate, false)),
+            );
+        }
+        push_prop(
+            &mut out,
+            format!(
+                "TZOFFSETFROM:{}",
+                format_utc_offset(observance.offset_from_seconds)
+            ),
+        );
+        push_prop(
+            &mut out,
+            format!(
+                "TZOFFSETTO:{}",
+                format_utc_offset(observance.offset_to_seconds)
+            ),
+        );
+        for name in &observance.names {
+            push_prop(&mut out, format!("TZNAME:{}", escape_text(name)));
+        }
+        push_prop(&mut out, format!("END:{}", observance.kind.ics_name()));
+    }
+    push_prop(&mut out, "END:VTIMEZONE".into());
+    out
+}
+
+/// Parse a standalone `VTIMEZONE` component (as written by
+/// [`write_vtimezone`]); used by the local store, which persists
+/// definitions in this exact text form so the two formats cannot
+/// drift. Warnings from a malformed definition become the error.
+pub fn parse_vtimezone(text: &str) -> Result<VTimeZone, IcsError> {
+    let lines = unfold(text);
+    let mut warnings = Vec::new();
+    let mut definitions = scan_vtimezones(&lines, &mut warnings)?;
+    if definitions.len() != 1 {
+        return Err(err(
+            0,
+            format!(
+                "expected exactly one VTIMEZONE, found {}{}",
+                definitions.len(),
+                if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", warnings.join("; "))
+                }
+            ),
+        ));
+    }
+    Ok(definitions.remove(0))
 }
 
 /// Outcome of merging an ICS import into an existing store.
@@ -1065,6 +1442,26 @@ fn write_ics_method(
         &mut out,
         format!("X-WR-CALNAME:{}", escape_text(&calendar.name)),
     );
+    // VTIMEZONE for every definition-carrying zone the exported
+    // events (or their absolute reminders) reference, once per
+    // TZID, before the events that use them.
+    let mut emitted: Vec<&str> = Vec::new();
+    for event in events.iter().filter(|e| e.calendar_id == calendar.id) {
+        let mut zones = vec![&event.timezone];
+        for reminder in &event.reminders {
+            if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
+                zones.push(timezone);
+            }
+        }
+        for zone in zones {
+            if let Some(definition) = &zone.vtimezone {
+                if !emitted.contains(&definition.tzid.as_str()) {
+                    emitted.push(definition.tzid.as_str());
+                    out.push_str(&write_vtimezone(definition));
+                }
+            }
+        }
+    }
     for event in events.iter().filter(|e| e.calendar_id == calendar.id) {
         push_prop(&mut out, "BEGIN:VEVENT".into());
         push_prop(&mut out, format!("UID:{}", escape_text(&event.id)));
@@ -1850,5 +2247,221 @@ END:VCALENDAR\r\n";
             .warnings
             .iter()
             .any(|w| w.contains("another calendar")));
+    }
+    /// Outlook-shaped document: a `Customized Time Zone` defined by
+    /// VTIMEZONE (DTSTART in 1601), a weekly series crossing the
+    /// 2026 spring-forward, and a gap-time event.
+    const CUSTOM_TZ_DOC: &str = "BEGIN:VCALENDAR\n\
+VERSION:2.0\n\
+BEGIN:VTIMEZONE\n\
+TZID:Customized Time Zone\n\
+BEGIN:DAYLIGHT\n\
+DTSTART:16010311T020000\n\
+RRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\n\
+TZOFFSETFROM:-0500\n\
+TZOFFSETTO:-0400\n\
+TZNAME:EDT\n\
+END:DAYLIGHT\n\
+BEGIN:STANDARD\n\
+DTSTART:16011104T020000\n\
+RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11\n\
+TZOFFSETFROM:-0400\n\
+TZOFFSETTO:-0500\n\
+TZNAME:EST\n\
+END:STANDARD\n\
+END:VTIMEZONE\n\
+BEGIN:VEVENT\n\
+UID:weekly-1\n\
+DTSTART;TZID=Customized Time Zone:20260302T090000\n\
+DTEND;TZID=Customized Time Zone:20260302T100000\n\
+RRULE:FREQ=WEEKLY;COUNT=3\n\
+SUMMARY:Weekly\n\
+END:VEVENT\n\
+BEGIN:VEVENT\n\
+UID:gap-1\n\
+DTSTART;TZID=Customized Time Zone:20260308T023000\n\
+DTEND;TZID=Customized Time Zone:20260308T033000\n\
+SUMMARY:Gap\n\
+END:VEVENT\n\
+END:VCALENDAR\n";
+
+    #[test]
+    fn vtimezone_definition_resolves_custom_tzid_and_recurrence() {
+        let imp = parse_ics(CUSTOM_TZ_DOC, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp.timezones.len(), 1);
+        assert_eq!(imp.timezones[0].tzid, "Customized Time Zone");
+        assert!(
+            !imp.warnings.iter().any(|w| w.contains("unresolved")),
+            "{:?}",
+            imp.warnings
+        );
+        let weekly = &imp.events[0];
+        assert_eq!(weekly.timezone.kind, TzKind::VTimeZoneDefined);
+        assert!(weekly.timezone.offset_is_known());
+        assert!(weekly.timezone.label().contains("EDT/EST"));
+        assert!(weekly.timezone.label().contains("VTIMEZONE-defined"));
+        // Occurrences Mar 2 (EST), Mar 9 + Mar 16 (EDT): the UTC
+        // start shifts an hour after the Mar 8 spring-forward even
+        // though the wall time is always 09:00.
+        let occs = weekly.occurrences_between(
+            DateTime::at(d(2026, 3, 1), 0, 0),
+            DateTime::at(d(2026, 4, 1), 0, 0),
+        );
+        assert_eq!(occs.len(), 3);
+        let utc_starts: Vec<String> = occs
+            .iter()
+            .map(|o| weekly.occurrence_start_utc(o).unwrap().iso())
+            .collect();
+        assert_eq!(
+            utc_starts,
+            vec!["2026-03-02 14:00", "2026-03-09 13:00", "2026-03-16 13:00"]
+        );
+        // Gap event: 02:30 does not exist on Mar 8; RFC default
+        // reads it under EST, landing 03:30 EDT (07:30Z).
+        let gap = &imp.events[1];
+        assert_eq!(
+            gap.timezone.wall_to_utc(gap.start).unwrap().iso(),
+            "2026-03-08 07:30"
+        );
+        assert_eq!(
+            gap.timezone.wall_to_utc_with_policies(
+                gap.start,
+                crate::datetime::GapPolicy::Reject,
+                crate::datetime::OverlapPolicy::Earlier
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn vtimezone_export_round_trips_definition() {
+        let imp = parse_ics(CUSTOM_TZ_DOC, "c", "Cal", "#2563EB").unwrap();
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("BEGIN:VTIMEZONE"), "{text}");
+        assert!(text.contains("TZID:Customized Time Zone"), "{text}");
+        assert!(text.contains("TZOFFSETFROM:-0500"), "{text}");
+        // Definition precedes the events using it, emitted once.
+        assert_eq!(text.matches("BEGIN:VTIMEZONE").count(), 1);
+        assert!(text.find("BEGIN:VTIMEZONE") < text.find("BEGIN:VEVENT"));
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.timezones, imp.timezones);
+        assert_eq!(imp2.events[0].timezone, imp.events[0].timezone);
+        assert_eq!(
+            imp2.events[0]
+                .timezone
+                .wall_to_utc(DateTime::at(d(2026, 7, 15), 9, 0))
+                .unwrap()
+                .iso(),
+            "2026-07-15 13:00"
+        );
+    }
+
+    #[test]
+    fn vtimezone_after_event_and_southern_hemisphere() {
+        // Definition after the VEVENT (non-conformant order) still
+        // resolves, and a southern-hemisphere zone is on daylight
+        // time in January.
+        let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\n\
+UID:south-1\n\
+DTSTART;TZID=Custom/Sydney:20260115T090000\n\
+DTEND;TZID=Custom/Sydney:20260115T100000\n\
+SUMMARY:Summer\n\
+END:VEVENT\n\
+BEGIN:VTIMEZONE\n\
+TZID:Custom/Sydney\n\
+BEGIN:STANDARD\n\
+DTSTART:19700405T030000\n\
+RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=4\n\
+TZOFFSETFROM:+1100\n\
+TZOFFSETTO:+1000\n\
+TZNAME:AEST\n\
+END:STANDARD\n\
+BEGIN:DAYLIGHT\n\
+DTSTART:19701004T020000\n\
+RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=10\n\
+TZOFFSETFROM:+1000\n\
+TZOFFSETTO:+1100\n\
+TZNAME:AEDT\n\
+END:DAYLIGHT\n\
+END:VTIMEZONE\n\
+END:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#2563EB").unwrap();
+        let event = &imp.events[0];
+        assert_eq!(event.timezone.kind, TzKind::VTimeZoneDefined);
+        // 09:00 AEDT (+11) = 22:00Z the previous day.
+        assert_eq!(
+            event.timezone.wall_to_utc(event.start).unwrap().iso(),
+            "2026-01-14 22:00"
+        );
+    }
+
+    #[test]
+    fn vtimezone_invalid_observance_falls_back_with_warning() {
+        // Missing TZOFFSETTO: observance skipped, definition
+        // ignored, TZID unresolved (not guessed) with warnings.
+        let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VTIMEZONE\n\
+TZID:Custom/Broken\n\
+BEGIN:STANDARD\n\
+DTSTART:19701101T020000\n\
+TZOFFSETFROM:-0400\n\
+END:STANDARD\n\
+END:VTIMEZONE\n\
+BEGIN:VEVENT\n\
+UID:broken-1\n\
+DTSTART;TZID=Custom/Broken:20261216T090000\n\
+SUMMARY:Broken\n\
+END:VEVENT\n\
+END:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#2563EB").unwrap();
+        assert!(imp.timezones.is_empty());
+        assert_eq!(imp.events[0].timezone.kind, TzKind::NamedUnresolved);
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("TZOFFSETTO")),
+            "{:?}",
+            imp.warnings
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("unresolved")),
+            "{:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn vtimezone_definition_wins_over_embedded_table() {
+        // A document redefining America/New_York as fixed -03:00:
+        // the definition is authoritative for this document.
+        let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VTIMEZONE\n\
+TZID:America/New_York\n\
+BEGIN:STANDARD\n\
+DTSTART:19700101T000000\n\
+TZOFFSETFROM:-0300\n\
+TZOFFSETTO:-0300\n\
+TZNAME:XYZ\n\
+END:STANDARD\n\
+END:VTIMEZONE\n\
+BEGIN:VEVENT\n\
+UID:redefined-1\n\
+DTSTART;TZID=America/New_York:20260715T090000\n\
+SUMMARY:Redefined\n\
+END:VEVENT\n\
+END:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp.events[0].timezone.kind, TzKind::VTimeZoneDefined);
+        assert_eq!(
+            imp.events[0]
+                .timezone
+                .wall_to_utc(imp.events[0].start)
+                .unwrap()
+                .iso(),
+            "2026-07-15 12:00"
+        );
     }
 }

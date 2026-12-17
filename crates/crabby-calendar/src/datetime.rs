@@ -3,13 +3,16 @@
 //!
 //! Timezone honesty: [`crate::tz`] embeds current DST rules for the
 //! common IANA zones, so those convert exactly (including gap and
-//! fall-back-overlap wall times). A [`TimeZone`] is one of UTC, a
-//! fixed UTC offset, floating (wall-clock) time, a named zone with
-//! embedded rules, or a named zone outside the embedded table whose
-//! `TZID` is preserved verbatim but whose offset is *unresolved*
-//! (labelled as such everywhere it is shown, and treated as wall
-//! time for display). Nothing here silently pretends an unknown
-//! named zone was converted correctly.
+//! fall-back-overlap wall times), and a `VTIMEZONE` definition
+//! carried by an imported document ([`crate::vtimezone`]) resolves
+//! its `TZID` from its own observance rules. A [`TimeZone`] is one
+//! of UTC, a fixed UTC offset, floating (wall-clock) time, a named
+//! zone with embedded rules, a zone defined by a `VTIMEZONE`
+//! component, or a named zone outside the embedded table with no
+//! definition, whose `TZID` is preserved verbatim but whose offset
+//! is *unresolved* (labelled as such everywhere it is shown, and
+//! treated as wall time for display). Nothing here silently
+//! pretends an unknown named zone was converted correctly.
 
 use std::fmt;
 
@@ -368,6 +371,29 @@ impl fmt::Display for DateTime {
     }
 }
 
+/// What to do with a wall time that never happens (spring-forward
+/// gap). Default per RFC 5545 §3.3.5 is `ShiftForward`: read it
+/// under the pre-transition offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GapPolicy {
+    #[default]
+    ShiftForward,
+    /// Read it under the post-transition offset (lands before the gap).
+    ShiftBackward,
+    Reject,
+}
+
+/// What to do with a wall time that happens twice (fall-back
+/// overlap). Default per RFC 5545 §3.3.5 is `Earlier`: read it
+/// under the pre-transition offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverlapPolicy {
+    #[default]
+    Earlier,
+    Later,
+    Reject,
+}
+
 /// How a [`TimeZone`]'s offset was obtained. `NamedUnresolved` is the
 /// honest state for an imported IANA name: preserved, not converted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -377,23 +403,31 @@ pub enum TzKind {
     Floating,
     /// Named zone with embedded DST rules (see [`crate::tz`]).
     NamedResolved,
+    /// Zone defined by a `VTIMEZONE` component carried with the
+    /// zone (see [`crate::vtimezone`]); the definition in the
+    /// document is authoritative for that `TZID`, even when the
+    /// name also exists in the embedded table.
+    VTimeZoneDefined,
     NamedUnresolved,
 }
 
 /// A timezone as Crabby Calendar can currently represent it: UTC, a
 /// fixed offset, floating wall time, a named zone with embedded
-/// DST rules, or a preserved-but-unresolved named zone outside the
-/// embedded table.
+/// DST rules, a `VTIMEZONE`-defined zone, or a
+/// preserved-but-unresolved named zone outside the embedded table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TimeZone {
     /// `UTC`, `UTC+05:30`, `Floating`, or an IANA-style name.
     pub id: String,
-    /// Minutes east of UTC. For NamedResolved this is the standard
-    /// offset only — the offset in force depends on the instant,
-    /// see [`TimeZone::offset_at_utc`]. Meaningless (0) for Floating
-    /// and NamedUnresolved.
+    /// Minutes east of UTC. For NamedResolved/VTimeZoneDefined this
+    /// is the standard offset only — the offset in force depends on
+    /// the instant, see [`TimeZone::offset_at_utc`]. Meaningless
+    /// (0) for Floating and NamedUnresolved.
     pub offset_minutes: i32,
     pub kind: TzKind,
+    /// The `VTIMEZONE` definition, present exactly when
+    /// `kind == TzKind::VTimeZoneDefined`.
+    pub vtimezone: Option<Box<crate::vtimezone::VTimeZone>>,
 }
 
 impl TimeZone {
@@ -402,6 +436,7 @@ impl TimeZone {
             id: "UTC".into(),
             offset_minutes: 0,
             kind: TzKind::Utc,
+            vtimezone: None,
         }
     }
 
@@ -410,6 +445,7 @@ impl TimeZone {
             id: "Floating".into(),
             offset_minutes: 0,
             kind: TzKind::Floating,
+            vtimezone: None,
         }
     }
 
@@ -418,6 +454,7 @@ impl TimeZone {
             id: format_offset_id(offset_minutes),
             offset_minutes,
             kind: TzKind::FixedOffset,
+            vtimezone: None,
         }
     }
 
@@ -441,12 +478,30 @@ impl TimeZone {
                 id: rule.id.to_string(),
                 offset_minutes: rule.std_offset_minutes,
                 kind: TzKind::NamedResolved,
+                vtimezone: None,
             };
         }
         TimeZone {
             id,
             offset_minutes: 0,
             kind: TzKind::NamedUnresolved,
+            vtimezone: None,
+        }
+    }
+
+    /// A zone defined by a `VTIMEZONE` component (imported ICS /
+    /// CalDAV). The definition travels with the zone so recurrence
+    /// expansion, export, and persistence keep resolving it.
+    pub fn vtimezone_defined(definition: crate::vtimezone::VTimeZone) -> TimeZone {
+        let offset_minutes = definition
+            .standard_offset_seconds()
+            .map(|secs| secs.div_euclid(60))
+            .unwrap_or(0);
+        TimeZone {
+            id: definition.tzid.clone(),
+            offset_minutes,
+            kind: TzKind::VTimeZoneDefined,
+            vtimezone: Some(Box::new(definition)),
         }
     }
 
@@ -462,12 +517,39 @@ impl TimeZone {
     pub fn offset_is_known(&self) -> bool {
         matches!(
             self.kind,
-            TzKind::Utc | TzKind::FixedOffset | TzKind::NamedResolved
-        )
+            TzKind::Utc | TzKind::FixedOffset | TzKind::NamedResolved | TzKind::VTimeZoneDefined
+        ) && (self.kind != TzKind::VTimeZoneDefined
+            || self
+                .vtimezone
+                .as_ref()
+                .is_some_and(|def| !def.observances.is_empty()))
+    }
+
+    /// Offset in force at a UTC instant, seconds east of UTC —
+    /// the exact form, including historical seconds offsets from a
+    /// `VTIMEZONE` definition. `None` for floating / unresolved.
+    pub fn offset_seconds_at_utc(&self, utc: DateTime) -> Option<i32> {
+        match self.kind {
+            TzKind::Utc => Some(0),
+            TzKind::FixedOffset => Some(self.offset_minutes * 60),
+            TzKind::NamedResolved => {
+                crate::tz::offset_at_utc(&self.id, utc).map(|o| o.minutes * 60)
+            }
+            TzKind::VTimeZoneDefined => self
+                .vtimezone
+                .as_ref()
+                .and_then(|def| def.offset_at_utc(utc))
+                .map(|o| o.offset_seconds),
+            TzKind::Floating | TzKind::NamedUnresolved => None,
+        }
     }
 
     /// Offset in force at a UTC instant (abbreviation + DST flag
-    /// for named zones). `None` for floating / unresolved.
+    /// for named zones). `None` for floating / unresolved, and for
+    /// a `VTIMEZONE` offset that is not minute-aligned (use
+    /// [`TimeZone::offset_seconds_at_utc`] there; the abbreviation
+    /// for a defined zone is its `TZNAME`, see
+    /// [`TimeZone::label_at_utc`]).
     pub fn offset_at_utc(&self, utc: DateTime) -> Option<crate::tz::ZoneOffset> {
         match self.kind {
             TzKind::Utc => Some(crate::tz::ZoneOffset {
@@ -481,6 +563,14 @@ impl TimeZone {
                 is_dst: false,
             }),
             TzKind::NamedResolved => crate::tz::offset_at_utc(&self.id, utc),
+            TzKind::VTimeZoneDefined => {
+                let offset = self.vtimezone.as_ref()?.offset_at_utc(utc)?;
+                Some(crate::tz::ZoneOffset {
+                    minutes: offset.offset_minutes()?,
+                    abbr: "",
+                    is_dst: offset.is_daylight,
+                })
+            }
             TzKind::Floating | TzKind::NamedUnresolved => None,
         }
     }
@@ -488,16 +578,87 @@ impl TimeZone {
     /// Full wall-time resolution for named zones: distinguishes
     /// unique, fall-back-ambiguous and spring-forward-gap times.
     pub fn resolve_wall(&self, wall: DateTime) -> Option<crate::tz::WallResolution> {
+        use crate::tz::WallResolution;
+        use crate::vtimezone::VtzWallResolution;
         match self.kind {
             TzKind::NamedResolved => crate::tz::resolve_wall(&self.id, wall),
+            TzKind::VTimeZoneDefined => match self.vtimezone.as_ref()?.resolve_wall(wall)? {
+                VtzWallResolution::Unique { utc, offset } => Some(WallResolution::Unique {
+                    utc,
+                    offset: crate::tz::ZoneOffset {
+                        // Exact for minute-aligned offsets; for a
+                        // seconds offset this legacy minute view is
+                        // truncated toward zero — the UTC instant
+                        // itself stays exact, and
+                        // offset_seconds_at_utc has the full value.
+                        minutes: offset.offset_seconds / 60,
+                        abbr: "",
+                        is_dst: offset.is_daylight,
+                    },
+                }),
+                VtzWallResolution::Ambiguous {
+                    earlier_utc,
+                    later_utc,
+                    ..
+                } => Some(WallResolution::Ambiguous {
+                    earlier_utc,
+                    later_utc,
+                }),
+                VtzWallResolution::Gap { forward_utc, .. } => Some(WallResolution::Gap {
+                    shifted_utc: forward_utc,
+                }),
+            },
             TzKind::Utc | TzKind::FixedOffset => {
                 let off = self.offset_at_utc(wall)?;
-                Some(crate::tz::WallResolution::Unique {
+                Some(WallResolution::Unique {
                     utc: wall.add_minutes(-(off.minutes as i64)),
                     offset: off,
                 })
             }
             TzKind::Floating | TzKind::NamedUnresolved => None,
+        }
+    }
+
+    /// Wall time -> UTC under explicit gap/overlap policies
+    /// (defaults are the RFC 5545 readings; see [`GapPolicy`] /
+    /// [`OverlapPolicy`]). `None` when not convertible or the
+    /// matching policy rejects.
+    pub fn wall_to_utc_with_policies(
+        &self,
+        wall: DateTime,
+        gap: GapPolicy,
+        overlap: OverlapPolicy,
+    ) -> Option<DateTime> {
+        use crate::tz::WallResolution;
+        if self.kind == TzKind::VTimeZoneDefined {
+            return self
+                .vtimezone
+                .as_ref()?
+                .wall_to_utc_with_policies(wall, gap, overlap);
+        }
+        match self.resolve_wall(wall)? {
+            WallResolution::Unique { utc, .. } => Some(utc),
+            WallResolution::Ambiguous {
+                earlier_utc,
+                later_utc,
+            } => match overlap {
+                OverlapPolicy::Earlier => Some(earlier_utc),
+                OverlapPolicy::Later => Some(later_utc),
+                OverlapPolicy::Reject => None,
+            },
+            WallResolution::Gap { shifted_utc } => match gap {
+                GapPolicy::ShiftForward => Some(shifted_utc),
+                GapPolicy::Reject => None,
+                GapPolicy::ShiftBackward => {
+                    // Embedded-rule gap: shifted_utc read the wall
+                    // time under the standard (pre-transition)
+                    // offset; reading it under the daylight
+                    // (post-transition) offset lands before the gap.
+                    let rule = crate::tz::zone_rule(&self.id)?;
+                    let dst = rule.dst.as_ref()?;
+                    Some(wall.add_minutes(-(dst.dst_offset_minutes as i64)))
+                }
+            },
         }
     }
 
@@ -517,29 +678,54 @@ impl TimeZone {
                 },
                 None => self.id.clone(),
             },
+            TzKind::VTimeZoneDefined => match &self.vtimezone {
+                Some(def) if !def.names().is_empty() => {
+                    format!("{} ({}, VTIMEZONE-defined)", self.id, def.names().join("/"))
+                }
+                _ => format!("{} (VTIMEZONE-defined)", self.id),
+            },
             TzKind::NamedUnresolved => {
-                format!("{} (offset unresolved, not in embedded tz table)", self.id)
+                format!(
+                    "{} (offset unresolved, not in embedded tz table, no VTIMEZONE definition)",
+                    self.id
+                )
             }
         }
     }
 
     /// Wall time in this zone -> UTC instant, when convertible.
-    /// Ambiguous fall-back times resolve to the earlier (daylight)
-    /// occurrence and gap times shift forward past the gap; use
-    /// [`TimeZone::resolve_wall`] to see which case applied.
+    /// Ambiguous fall-back times resolve to the earlier occurrence
+    /// and gap times shift forward past the gap (RFC 5545
+    /// defaults); use [`TimeZone::resolve_wall`] to see which case
+    /// applied, or [`TimeZone::wall_to_utc_with_policies`] to pick
+    /// the other side / reject.
     pub fn wall_to_utc(&self, wall: DateTime) -> Option<DateTime> {
         self.resolve_wall(wall).map(|r| r.utc())
     }
 
     /// UTC instant -> wall time in this zone, when known.
+    /// Seconds-exact for `VTIMEZONE` offsets.
     pub fn utc_to_wall(&self, utc: DateTime) -> Option<DateTime> {
-        let off = self.offset_at_utc(utc)?;
-        Some(utc.add_minutes(off.minutes as i64))
+        let secs = self.offset_seconds_at_utc(utc)?;
+        Some(utc.add_seconds(secs as i64))
     }
 
     /// `America/New_York (EDT, UTC-04:00)` at a UTC instant;
     /// falls back to [`TimeZone::label`] when not convertible.
     pub fn label_at_utc(&self, utc: DateTime) -> String {
+        if self.kind == TzKind::VTimeZoneDefined {
+            if let Some(offset) = self
+                .vtimezone
+                .as_ref()
+                .and_then(|def| def.offset_at_utc(utc))
+            {
+                let off = crate::vtimezone::format_utc_offset(offset.offset_seconds);
+                return match &offset.name {
+                    Some(name) => format!("{} ({}, UTC{})", self.id, name, off),
+                    None => format!("{} (UTC{})", self.id, off),
+                };
+            }
+        }
         match self.offset_at_utc(utc) {
             Some(off) if !off.abbr.is_empty() => format!(
                 "{} ({}, {})",
