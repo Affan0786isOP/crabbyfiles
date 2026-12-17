@@ -35,7 +35,9 @@ pub const MAX_PASTE_BYTES: usize = 1024 * 1024;
 /// Largest OSC payload scanned for shell integration. OSC 7
 /// percent-encoding can triple a 4 KiB cwd, so this is well
 /// past the old 4 KiB scan cap that silently dropped long
-/// directory reports.
+/// directory reports. Must equal shell_integration's
+/// `MAX_PAYLOAD_BYTES` dispatch cap — a payload scanned here
+/// but refused there is a silent drop (asserted in tests).
 const MAX_OSC_PAYLOAD: usize = 16 * 1024;
 
 fn clamp_geometry(cols: usize, rows: usize) -> (usize, usize) {
@@ -889,7 +891,8 @@ mod pty {
     extern "C" {
         fn forkpty(amaster: *mut i32, name: *mut u8, termp: *const u8, winp: *const Winsize)
             -> i32;
-        fn execvp(file: *const u8, argv: *const *const u8) -> i32;
+        fn execve(file: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
+        fn access(path: *const u8, mode: i32) -> i32;
         fn chdir(path: *const u8) -> i32;
         fn _exit(code: i32) -> !;
         fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
@@ -922,6 +925,63 @@ mod pty {
     const SIGKILL: i32 = 9;
     const WNOHANG: i32 = 1;
 
+    /// Resolve a profile program for `execve`: a path with a
+    /// slash is used as-is; a bare name is searched in the
+    /// absolute entries of PATH (first executable wins).
+    /// `None` only for a NUL-bearing name; an unresolved bare
+    /// name is returned as-is so execve fails in the child
+    /// exactly as execvp would have.
+    fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
+        if program.contains('\0') {
+            return None;
+        }
+        if program.contains('/') {
+            return Some(std::path::PathBuf::from(program));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                if !dir.is_absolute() {
+                    continue;
+                }
+                let candidate = dir.join(program);
+                if let Ok(c) = CString::new(candidate.as_os_str().as_bytes()) {
+                    // SAFETY: access(X_OK=1) on a live CString.
+                    if unsafe { access(c.as_ptr() as *const u8, 1) } == 0 {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        Some(std::path::PathBuf::from(program))
+    }
+
+    /// The child's environment: inherited, with TERM and
+    /// COLORTERM forced. Entries with a NUL (impossible from
+    /// the OS, possible from a hostile parent env block) are
+    /// dropped rather than truncating the block.
+    fn child_env() -> Vec<CString> {
+        let mut out: Vec<CString> = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            let key_bytes = key.as_os_str().as_bytes();
+            if key_bytes.is_empty()
+                || key_bytes.contains(&b'=')
+                || key_bytes.eq_ignore_ascii_case(b"TERM")
+                || key_bytes.eq_ignore_ascii_case(b"COLORTERM")
+            {
+                continue;
+            }
+            let mut entry = key_bytes.to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_os_str().as_bytes());
+            if let Ok(c) = CString::new(entry) {
+                out.push(c);
+            }
+        }
+        out.push(CString::new("TERM=xterm-256color").unwrap());
+        out.push(CString::new("COLORTERM=truecolor").unwrap());
+        out
+    }
+
     pub struct PtySession {
         master: i32,
         child: i32,
@@ -938,30 +998,51 @@ mod pty {
             cols: usize,
             rows: usize,
         ) -> std::io::Result<Self> {
-            // Prebuild CStrings before fork: the child may only call
-            // async-signal-safe chdir/execvp/_exit.
-            let program = CString::new(profile.program.as_str())
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "program"))?;
-            let arg_strings: Vec<CString> = std::iter::once(profile.program.as_str())
+            // Prebuild CStrings before fork: the child may only
+            // call async-signal-safe chdir/execve/_exit. Any
+            // NUL in program/args/cwd is refused here — the
+            // old code silently substituted "" / "/" and
+            // spawned something other than what was asked.
+            let invalid = |what: &str| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{what} contains a NUL byte"),
+                )
+            };
+            // execve does no PATH search, so resolve a bare
+            // program name ourselves, before the fork. Only
+            // absolute PATH entries are searched: an empty or
+            // relative entry would let the tab's cwd pick the
+            // shell binary (execvp semantics we do not want).
+            let program_path = resolve_program_path(&profile.program)
+                .ok_or_else(|| invalid("program"))?;
+            let program = CString::new(program_path.as_os_str().as_bytes())
+                .map_err(|_| invalid("program"))?;
+            let mut arg_strings: Vec<CString> = Vec::new();
+            for a in std::iter::once(profile.program.as_str())
                 .chain(profile.args.iter().map(|a| a.as_str()))
-                .map(|a| CString::new(a).unwrap_or_else(|_| CString::new("").unwrap()))
-                .collect();
+            {
+                arg_strings.push(CString::new(a).map_err(|_| invalid("argument"))?);
+            }
             let mut argv: Vec<*const u8> = arg_strings
                 .iter()
                 .map(|a| a.as_ptr() as *const u8)
                 .collect();
             argv.push(std::ptr::null());
-            let cwd_c = CString::new(cwd.as_os_str().as_bytes())
-                .unwrap_or_else(|_| CString::new("/").unwrap());
-            // TERM/COLORTERM for the child only: set before the
-            // fork, restore in the parent right after, so the
-            // app's own environment is not permanently rewritten
-            // (other subprocesses would inherit a terminal type
-            // that is not theirs).
-            let saved_term = std::env::var_os("TERM");
-            let saved_colorterm = std::env::var_os("COLORTERM");
-            std::env::set_var("TERM", "xterm-256color");
-            std::env::set_var("COLORTERM", "truecolor");
+            let cwd_c =
+                CString::new(cwd.as_os_str().as_bytes()).map_err(|_| invalid("cwd"))?;
+            // Child environment built explicitly and handed to
+            // execve: TERM/COLORTERM are forced for the child
+            // only, and the app's own environment is never
+            // mutated. (The old set_var-around-fork was a data
+            // race with every other thread spawning a tab or
+            // reading the environment.)
+            let env_strings = child_env();
+            let mut envp: Vec<*const u8> = env_strings
+                .iter()
+                .map(|e| e.as_ptr() as *const u8)
+                .collect();
+            envp.push(std::ptr::null());
             let winsize = Winsize {
                 ws_row: rows.clamp(1, u16::MAX as usize) as u16,
                 ws_col: cols.clamp(1, u16::MAX as usize) as u16,
@@ -980,26 +1061,20 @@ mod pty {
                     &winsize,
                 )
             };
-            // Parent (and fork failure): restore our environment.
-            // The child branch below never returns here.
-            if pid != 0 {
-                match &saved_term {
-                    Some(v) => std::env::set_var("TERM", v),
-                    None => std::env::remove_var("TERM"),
-                }
-                match &saved_colorterm {
-                    Some(v) => std::env::set_var("COLORTERM", v),
-                    None => std::env::remove_var("COLORTERM"),
-                }
-            }
             if pid < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if pid == 0 {
-                // SAFETY: prebuilt CStrings; async-signal-safe calls only.
+                // SAFETY: prebuilt CStrings; async-signal-safe
+                // calls only. A failed chdir (directory deleted
+                // after the ancestor check) exits 126 instead
+                // of exec'ing the shell in the wrong directory
+                // while the status bar claims the saved one.
                 unsafe {
-                    chdir(cwd_c.as_ptr() as *const u8);
-                    execvp(program.as_ptr() as *const u8, argv.as_ptr());
+                    if chdir(cwd_c.as_ptr() as *const u8) != 0 {
+                        _exit(126);
+                    }
+                    execve(program.as_ptr() as *const u8, argv.as_ptr(), envp.as_ptr());
                     _exit(127);
                 }
             }
@@ -1137,6 +1212,7 @@ mod pty {
             // sending to a full bounded channel needs the room
             // to notice shutdown. Bounded wait — a wedged
             // reader must not hang tab close forever.
+            let mut reader_joined = true;
             if let Some(reader) = self.reader.take() {
                 for _ in 0..2000 {
                     if reader.is_finished() {
@@ -1147,14 +1223,25 @@ mod pty {
                 }
                 if reader.is_finished() {
                     let _ = reader.join();
+                } else {
+                    reader_joined = false;
                 }
             }
             // SAFETY: close master, reap our child. A shell
             // that traps/ignores SIGHUP must not hang tab close:
             // grace period, then SIGKILL, then blocking reap
-            // (SIGKILL cannot be ignored).
+            // (SIGKILL cannot be ignored). If the reader is
+            // still wedged after the bounded wait, the master
+            // fd is deliberately leaked instead of closed: the
+            // reader may still poll/read that fd number, and
+            // closing it would let the OS recycle the number
+            // for an unrelated file the reader would then
+            // consume. One leaked fd per wedged tab is the
+            // honest price; the child is still killed/reaped.
             unsafe {
-                close(self.master);
+                if reader_joined {
+                    close(self.master);
+                }
                 let mut status = 0;
                 let mut reaped = false;
                 for _ in 0..50 {
@@ -1868,13 +1955,24 @@ mod tests {
         assert!(tab.scroll_offset > 0);
     }
 
+    #[test]
+    fn osc_scanner_and_dispatch_caps_agree() {
+        assert_eq!(
+            MAX_OSC_PAYLOAD,
+            crate::shell_integration::MAX_PAYLOAD_BYTES
+        );
+    }
+
     /// Real PTY round-trip on Unix CI: bash echoes a marker.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn bash_pty_round_trip() {
         let profile = resolve_current(ProfileKind::Bash).expect("bash on unix CI");
         let mut tab = TabSession::spawn(ProfileKind::Bash, Some(profile), Path::new("/"), 80, 24);
-        tab.send_text("echo CRABBY_TERM_OK_$((40+2))\r");
+        // Child env is forced via execve; the parent's TERM
+        // must be untouched by the spawn.
+        let parent_term = std::env::var_os("TERM");
+        tab.send_text("echo CRABBY_TERM_OK_$((40+2))-$TERM-$COLORTERM\r");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             tab.poll(80, 24);
@@ -1882,12 +1980,13 @@ mod tests {
                 .grid
                 .screen_text()
                 .join("\n")
-                .contains("CRABBY_TERM_OK_42")
+                .contains("CRABBY_TERM_OK_42-xterm-256color-truecolor")
             {
                 break;
             }
             assert!(Instant::now() < deadline, "bash PTY marker never appeared");
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(std::env::var_os("TERM"), parent_term);
     }
 }
