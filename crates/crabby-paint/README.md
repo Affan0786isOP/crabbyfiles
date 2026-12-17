@@ -128,9 +128,17 @@ tool shortcuts.
   demo artwork drawn with the same primitives.
 - `document` — layered document: named layers with
   visibility, opacity, 12 blend modes, paintable masks and
-  retained editable text objects, merge-down (bakes text),
-  flatten, selection geometry, and bounded whole-document
-  undo history (byte-capped).
+  retained editable text objects (capped at 512 per layer,
+  matching the project format; ids are never reissued),
+  merge-down (bakes text), flatten, selection geometry, and
+  bounded whole-document undo history (byte cap across
+  undo+redo combined, plus a 256-entry cap per stack; one
+  snapshot is always kept). Hostile model values are
+  contained rather than trusted: non-finite opacity reads
+  as invisible, non-finite mask stamps and invalid text
+  objects are refused, extreme selection geometry cannot
+  overflow, and mismatched layer sizes refuse merge-down
+  instead of truncating.
 - `text_tool` / `font_picker` — text entry + object
   rendering from the model, and the system family catalog.
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
