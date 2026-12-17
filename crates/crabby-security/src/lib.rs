@@ -2017,13 +2017,17 @@ impl QuarantineStore {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sha_prefix = e.sha256.get(..12.min(e.sha256.len())).unwrap_or("");
-        let stem_ok = !sha_prefix.is_empty()
-            && name.strip_suffix(".quarantined").is_some_and(|stem| {
-                stem == e.sha256
-                    || stem.starts_with(&format!("{}-", e.sha256))
-                    || stem.starts_with(sha_prefix)
-            });
+        // Older names were the short hash with the ellipsis
+        // replaced: first 12 + '-' + last 8. Require that exact
+        // shape — a bare 12-char prefix would let a tampered
+        // registry name almost any file.
+        let short_name = (e.sha256.len() >= 20)
+            .then(|| format!("{}-{}", &e.sha256[..12], &e.sha256[e.sha256.len() - 8..]));
+        let stem_ok = name.strip_suffix(".quarantined").is_some_and(|stem| {
+            stem == e.sha256
+                || stem.starts_with(&format!("{}-", e.sha256))
+                || short_name.as_deref() == Some(stem)
+        });
         if !stored.is_absolute() || !stem_ok {
             return Err(format!(
                 "quarantine entry {} has an untrusted stored path ({}); refusing to touch it",
@@ -2083,7 +2087,22 @@ impl QuarantineStore {
         }
         // Hash through an open handle so the bytes hashed are
         // the bytes later copied on the cross-device path.
-        let mut source = std::fs::File::open(path)
+        // O_NOFOLLOW closes the swap-to-symlink race between the
+        // stat above and this open.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o400_000); // O_NOFOLLOW
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        let mut source = opts
+            .open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         if !source.metadata().map(|m| m.is_file()).unwrap_or(false) {
             return Err(format!(
@@ -2456,6 +2475,9 @@ impl QuarantineStore {
         const MAX_ENTRIES: usize = 100_000;
         const MAX_FIELD_LEN: usize = 16 * 1024;
         let mut store = Self::new();
+        // HashSet, not a linear scan: at the 100k-entry cap a
+        // hostile registry would otherwise force ~5e9 compares.
+        let mut seen_ids = std::collections::HashSet::new();
         for (i, line) in text.lines().enumerate() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2485,7 +2507,7 @@ impl QuarantineStore {
                 "Deleted" => QuarantineState::Deleted,
                 other => return Err(format!("line {}: bad state {other}", i + 1)),
             };
-            if store.entries.iter().any(|e| e.id == id) {
+            if !seen_ids.insert(id) {
                 return Err(format!("line {}: duplicate quarantine id {id}", i + 1));
             }
             if f[4].len() != 64 || !f[4].bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -3742,11 +3764,21 @@ mod tests {
         let outside = dir.join(format!("{}-1.quarantined", hash.sha256));
         std::fs::write(&outside, b"important").unwrap();
         let mut store2 = QuarantineStore::new();
-        store2.quarantine_dir = Some(qdir);
+        store2.quarantine_dir = Some(qdir.clone());
         let id2 = store2.record(&hash, Some(outside.clone()), "tampered");
         assert!(store2.delete(id2).is_err());
         assert!(store2.restore(id2).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"important");
+
+        // A bare 12-char hash prefix is not a quarantine name
+        // this store ever created, even inside the directory.
+        let prefix_only = qdir.join(format!("{}-anything.quarantined", &hash.sha256[..12]));
+        std::fs::write(&prefix_only, b"important").unwrap();
+        let mut store3 = QuarantineStore::new();
+        store3.quarantine_dir = Some(qdir);
+        let id3 = store3.record(&hash, Some(prefix_only.clone()), "tampered");
+        assert!(store3.delete(id3).is_err());
+        assert_eq!(std::fs::read(&prefix_only).unwrap(), b"important");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
