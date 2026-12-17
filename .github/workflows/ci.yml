@@ -50,6 +50,8 @@ jobs:
           components: rustfmt
       - name: Format check
         run: cargo fmt --check
+      - name: i18n catalog parity
+        run: python3 tools/check-i18n-parity.py
       - name: Test workspace
         run: cargo test --workspace --no-fail-fast
       - name: Dependency allowlist (ADR 0002)
