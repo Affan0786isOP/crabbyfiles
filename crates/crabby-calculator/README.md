@@ -56,6 +56,19 @@ right; click an entry to reuse its result.
   High-contrast / reduced-transparency preferences come from
   the shared Crabby settings file. Not yet verified with a
   real screen reader.
+- Multi-argument functions by typing/paste (also in graphing
+  expressions and the agent API): variadic `min`/`max`/`gcd`/
+  `lcm`/`hypot`, and two-argument `ncr`/`npr`/`atan2` (angle
+  mode honoured)/`logb(x, base)`/`nthroot(x, n)` (negative x
+  needs an odd integer index)/`pow`. Inside these calls a comma
+  separates arguments, so thousands grouping is not recognised
+  there (`min(1,234)` is 1; write `min(1234, 5)`); everywhere
+  else commas still group thousands (`1,234+1`, `sqrt(1,234)`).
+  Wrong argument counts are a typed error, `gcd`/`lcm`/`ncr`/
+  `npr` need integer arguments, and results past the finite or
+  exact-integer range report overflow instead of a rounded or
+  infinite value. No keypad buttons for these yet: the
+  scientific grid is full, so they are keyboard/paste only.
 - Function keys wrap the current expression after an operand
   (`2+3` then `sqrt` gives `sqrt(2+3)`), or insert an open
   call at an operand start. Equals auto-closes parentheses.
@@ -106,7 +119,9 @@ right; click an entry to reuse its result.
 - `engine` — tokenizer + recursive-descent evaluator:
   precedence, right-associative power, implicit
   multiplication, percent-vs-modulo disambiguation, trig in
-  DEG/RAD, typed domain errors (never NaN leaks), display
+  DEG/RAD, single- and multi-argument functions (comma
+  separator vs thousands grouping resolved by call context),
+  typed domain/arity errors (never NaN leaks), display
   formatting with ~12 significant digits.
 - `calc` — keypad state machine: token-wise editing, live
   preview, history tape (capped), memory register.

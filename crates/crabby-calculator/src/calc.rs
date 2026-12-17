@@ -431,7 +431,8 @@ impl Calculator {
         // Whole-token removal for function names and ` mod `.
         for name in [
             "asin(", "acos(", "atan(", "sinh(", "cosh(", "tanh(", "sqrt(", "cbrt(", "log2(",
-            "sin(", "cos(", "tan(", "log(", "abs(", "exp(", "ln(", "pi", "tau",
+            "sin(", "cos(", "tan(", "log(", "abs(", "exp(", "ln(", "nthroot(", "atan2(", "logb(",
+            "hypot(", "min(", "max(", "gcd(", "lcm(", "ncr(", "npr(", "pow(", "pi", "tau",
         ] {
             if self.expr.ends_with(name) {
                 self.expr.truncate(self.expr.len() - name.len());
@@ -459,6 +460,16 @@ impl Calculator {
             '(' => self.press(Key::LParen),
             ')' => self.press(Key::RParen),
             '%' => self.press(Key::Percent),
+            ',' => {
+                // Argument separator for multi-argument
+                // functions (min(2,3)); the engine decides
+                // whether a comma separates or groups thousands.
+                self.error = None;
+                self.just_evaluated = false;
+                if self.ends_with_operand() {
+                    self.expr.push(',');
+                }
+            }
             '!' => self.press(Key::Factorial),
             '=' | '\n' => self.press(Key::Equals),
             'a'..='z' | 'A'..='Z' => {
@@ -508,6 +519,7 @@ pub fn error_label(e: &CalcError) -> String {
         CalcError::Domain(what) => format!("Domain error: {what}"),
         CalcError::UnbalancedParen => "Unbalanced parenthesis".into(),
         CalcError::UnknownName(n) => format!("Unknown name: {n}"),
+        CalcError::WrongArity(what) => format!("Wrong arguments: {what}"),
         CalcError::Empty => "Nothing to calculate".into(),
         CalcError::UnexpectedEnd => "Incomplete expression".into(),
         CalcError::UnexpectedChar(c, _) => format!("Unexpected character: {c}"),
@@ -522,7 +534,7 @@ pub fn sanitize(input: &str) -> String {
             c.is_ascii_alphanumeric()
                 || matches!(
                     c,
-                    '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ' '
+                    '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ' ' | ','
                 )
         })
         .collect::<String>()
@@ -648,6 +660,23 @@ mod tests {
         // Typing a digit clears the error and starts over.
         type_str(&mut c, "9");
         assert_eq!(c.error(), None);
+    }
+
+    #[test]
+    fn multi_arg_typing_paste_and_backspace() {
+        let mut c = Calculator::new();
+        type_str(&mut c, "min(9,4)+max(1,2)=");
+        assert_eq!(c.display(), "6");
+        assert_eq!(c.history.last().unwrap().expression, "min(9,4)+max(1,2)");
+        // Paste path keeps the separator comma.
+        c.set_expression("gcd(48, 36)");
+        assert_eq!(c.display(), "12");
+        // Backspace removes a multi-arg function name whole.
+        c.clear_history();
+        c.press(Key::Clear);
+        type_str(&mut c, "nthroot(");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "");
     }
 
     #[test]
