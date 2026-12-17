@@ -11,7 +11,7 @@ use ui::ThemeKind;
 
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
-use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
+use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
 
@@ -93,6 +93,9 @@ pub struct OfficeApp {
     /// extends from here to `sheet.selected`); `None` is a
     /// single-cell selection.
     pub sheet_anchor: Option<CellAddr>,
+    /// Internal Sheets clipboard (Ctrl+C / Ctrl+V). Not the
+    /// system clipboard: nothing leaves the app yet.
+    pub sheet_clipboard: Option<SheetClipboard>,
 }
 
 impl OfficeApp {
@@ -136,6 +139,7 @@ impl OfficeApp {
             notes_focus: false,
             sort_ascending: false,
             sheet_anchor: None,
+            sheet_clipboard: None,
         }
     }
 
@@ -598,12 +602,12 @@ impl OfficeApp {
                 let (sum, count, avg) = self.sheet.range_stats(lo, hi);
                 match avg {
                     Some(avg) => format!(
-                        "{}:{} selected — sum {sum}, count {count}, average {avg:.2}. Merge joins them.",
+                        "{}:{} selected — sum {sum}, count {count}, average {avg:.2}. Ctrl+C copies, Ctrl+D fills down, Merge joins them.",
                         lo.name(),
                         hi.name()
                     ),
                     None => format!(
-                        "{}:{} selected. Merge joins them into one cell.",
+                        "{}:{} selected. Ctrl+C copies, Ctrl+D fills down, Merge joins them.",
                         lo.name(),
                         hi.name()
                     ),
@@ -639,6 +643,103 @@ impl OfficeApp {
             (sel.col as i32 + dx).clamp(0, 51) as u32,
             (sel.row as i32 + dy).clamp(0, 999) as u32,
         ));
+    }
+
+    /// The Sheets selection as a rectangle (single cell when
+    /// no range is extended).
+    fn selection_rect(&self) -> (CellAddr, CellAddr) {
+        self.sheet_range()
+            .unwrap_or((self.sheet.selected, self.sheet.selected))
+    }
+
+    /// Ctrl+C / Copy: copy the selected rectangle to the
+    /// internal clipboard. Returns whether it copied.
+    pub fn copy_selection(&mut self) -> bool {
+        if self.mode != AppMode::Sheets {
+            self.status = "Copy works in Sheets; switch apps with the top-left tabs.".into();
+            return false;
+        }
+        let (lo, hi) = self.selection_rect();
+        match self.sheet.copy_range(lo, hi) {
+            Some(clip) => {
+                self.status = format!(
+                    "Copied {}:{} ({}x{}). Ctrl+V pastes; relative refs shift, $ refs stay.",
+                    lo.name(),
+                    hi.name(),
+                    clip.width,
+                    clip.height
+                );
+                self.sheet_clipboard = Some(clip);
+                true
+            }
+            None => {
+                self.status = "Copy: that range is too large to copy.".into();
+                false
+            }
+        }
+    }
+
+    /// Ctrl+V / Paste: paste the internal clipboard at the
+    /// selection's top-left, then select the pasted rectangle.
+    pub fn paste_selection(&mut self) -> bool {
+        if self.mode != AppMode::Sheets {
+            self.status = "Paste works in Sheets; switch apps with the top-left tabs.".into();
+            return false;
+        }
+        let Some(clip) = self.sheet_clipboard.clone() else {
+            self.status = "Paste: nothing copied yet (Ctrl+C copies the selection).".into();
+            return false;
+        };
+        let (dest, _) = self.selection_rect();
+        if !self.sheet.paste(&clip, dest) {
+            self.status = "Paste refused: the destination partly overlaps a merged cell.".into();
+            return false;
+        }
+        let end = CellAddr::new(dest.col + clip.width - 1, dest.row + clip.height - 1);
+        self.sheet_anchor = (dest != end).then_some(dest);
+        self.sheet.selected = end;
+        self.sheet_edit = None;
+        self.status = format!(
+            "Pasted {}x{} at {}:{}. Undo reverts.",
+            clip.width,
+            clip.height,
+            dest.name(),
+            end.name()
+        );
+        true
+    }
+
+    /// Ctrl+D / Ctrl+R: fill the selected range down from its
+    /// top row, or right from its left column.
+    pub fn fill_selection(&mut self, down: bool) -> bool {
+        if self.mode != AppMode::Sheets {
+            self.status = "Fill works in Sheets; switch apps with the top-left tabs.".into();
+            return false;
+        }
+        let (lo, hi) = self.selection_rect();
+        let done = if down {
+            self.sheet.fill_down(lo, hi)
+        } else {
+            self.sheet.fill_right(lo, hi)
+        };
+        if done {
+            self.sheet_edit = None;
+            self.status = format!(
+                "Filled {} {}:{} from its {} {}. Undo reverts.",
+                if down { "down" } else { "right" },
+                lo.name(),
+                hi.name(),
+                if down { "top row" } else { "left column" },
+                if down { "(Ctrl+D)" } else { "(Ctrl+R)" }
+            );
+        } else {
+            self.status = format!(
+                "Fill {}: select a range at least two {} (Shift+click or Shift+arrows), clear of merged cells.",
+                if down { "down" } else { "right" },
+                if down { "rows tall" } else { "columns wide" }
+            );
+        }
+        done
     }
 
     pub fn activate(&mut self, id: &str) {
@@ -790,6 +891,7 @@ impl OfficeApp {
                 | "confirm-save"
                 | "confirm-discard"
                 | "new"
+                | "copy-cells"
         ) {
             self.dirty = true;
         }
@@ -1018,6 +1120,24 @@ impl OfficeApp {
                         self.dirty = was_dirty;
                         self.status = format!("{} is not part of a merged cell.", sel.name());
                     }
+                }
+            }
+            (_, "copy-cells") => {
+                self.copy_selection();
+            }
+            (_, "paste-cells") => {
+                if !self.paste_selection() {
+                    self.dirty = was_dirty;
+                }
+            }
+            (_, "fill-down") => {
+                if !self.fill_selection(true) {
+                    self.dirty = was_dirty;
+                }
+            }
+            (_, "fill-right") => {
+                if !self.fill_selection(false) {
+                    self.dirty = was_dirty;
                 }
             }
             (AppMode::Sheets, "currency")
@@ -1575,7 +1695,14 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
         (AppMode::Sheets, 1) => vec![
             RibbonGroup {
                 label: "Clipboard",
-                buttons: vec![b("act:undo", "Undo", "undo"), b("act:redo", "Redo", "redo")],
+                buttons: vec![
+                    b("act:copy-cells", "Copy", "copy"),
+                    b("act:paste-cells", "Paste", "paste"),
+                    b("act:fill-down", "Fill down", "down"),
+                    b("act:fill-right", "Fill right", "right"),
+                    b("act:undo", "Undo", "undo"),
+                    b("act:redo", "Redo", "redo"),
+                ],
             },
             RibbonGroup {
                 label: "Font",
@@ -1964,6 +2091,20 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                 ink.with_alpha(150),
             );
             p.border(Rect::new(cx - 5.0, cy - 10.0, 15.0, 15.0), 2.0, 1.8, ink);
+        }
+        "paste" => {
+            // Clipboard: board, clip and pasted lines.
+            p.border(Rect::new(cx - 9.0, cy - 11.0, 18.0, 22.0), 2.0, 1.6, ink);
+            p.fill_rect(Rect::new(cx - 4.0, cy - 13.0, 8.0, 5.0), CRAB);
+            for i in 0..3 {
+                let y = cy - 3.0 + i as f32 * 5.0;
+                p.line(
+                    Point::new(cx - 5.0, y),
+                    Point::new(cx + 5.0, y),
+                    1.8,
+                    ink.with_alpha(170),
+                );
+            }
         }
         "trash" => {
             p.line(
@@ -4704,6 +4845,48 @@ mod gui_wiring_tests {
         app.extend_selection_to(CellAddr::new(2, 2));
         assert!(app.status.contains("A2:C3 selected"), "{}", app.status);
         assert!(app.status.contains("sum 21"), "{}", app.status);
+    }
+
+    #[test]
+    fn copy_paste_fill_actions_end_to_end() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        app.sheet = Sheet::from_csv("t", "2\n3\n4\n");
+        let at = |a: &str| CellAddr::parse(a).unwrap();
+        app.sheet.set(at("B1"), "=A1*10");
+        // Paste with an empty clipboard is a hint, not an edit.
+        app.activate("act:paste-cells");
+        assert!(app.status.contains("nothing copied"), "{}", app.status);
+        assert!(!app.dirty);
+        // Fill B1 down over B1:B3 via the ribbon action.
+        app.activate("cell:B1");
+        app.extend_selection_to(at("B3"));
+        app.activate("act:fill-down");
+        assert_eq!(app.sheet.display(at("B3")), "40");
+        assert!(app.status.contains("Filled down B1:B3"), "{}", app.status);
+        assert!(app.dirty);
+        // Fill with no range is refused with a hint.
+        app.activate("cell:A1");
+        app.activate("act:fill-right");
+        assert!(
+            app.status.contains("at least two columns"),
+            "{}",
+            app.status
+        );
+        // Copy A1:B3 and paste at D1: refs shift with the block,
+        // the pasted rectangle becomes the selection.
+        app.activate("cell:A1");
+        app.extend_selection_to(at("B3"));
+        app.activate("act:copy-cells");
+        assert!(app.status.contains("Copied A1:B3"), "{}", app.status);
+        app.activate("cell:D1");
+        app.activate("act:paste-cells");
+        assert_eq!(app.sheet.input(at("E1")), "=D1*10");
+        assert_eq!(app.sheet.display(at("E3")), "40");
+        assert_eq!(app.sheet_range(), Some((at("D1"), at("E3"))));
+        assert!(app.status.contains("Pasted 2x3 at D1:E3"), "{}", app.status);
+        // Undo removes the paste in one step.
+        app.activate("act:undo");
+        assert_eq!(app.sheet.input(at("E1")), "");
     }
 
     #[test]

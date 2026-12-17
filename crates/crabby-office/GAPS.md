@@ -26,7 +26,16 @@ external dependencies, no telemetry):
   merged cells (model + own format + .xlsx `<mergeCells>` and
   .ods span/covered-cell round-trip, Shift+click/Shift+arrow
   range selection with Merge/Unmerge ribbon actions and
-  merged-span grid rendering), insert/delete row and column with
+  merged-span grid rendering), copy/paste of a selected
+  rectangle (internal clipboard, Ctrl+C/Ctrl+V and ribbon
+  Copy/Paste; input + format travel, empty source cells clear
+  the destination, fully-inside merges travel, a destination
+  partly overlapped by a merge refuses; formula refs
+  translate on relative axes, `$`-anchored axes stay, refs
+  pushed off-grid become `#REF!`) and fill down/right
+  (Ctrl+D/Ctrl+R and ribbon buttons, top row / left column
+  copied with per-target ref translation; one undo step
+  each), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
   own format `CRABSHEET 1` (`.crabsheet`).
@@ -258,9 +267,13 @@ What does **not** exist — no compatibility is claimed:
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists
   (Shift+click / Shift+arrows, with sum/count/average in the
-  status line) but only drives Merge/Unmerge so far: no
-  copy/paste, fill handle, drag selection, or column resize in
-  the window; Delete clears the selected cell.
+  status line) drives Merge/Unmerge, copy/paste and fill
+  down/right. Copy/paste uses an internal clipboard only (no
+  system clipboard, so nothing pastes into other apps yet),
+  fill is the Ctrl+D/Ctrl+R copy form (no drag fill-handle,
+  no series extrapolation), and there is no drag selection or
+  column resize in the window; Delete clears the selected
+  cell.
 - Slides has no transitions/animations, no presenter view,
   no image shapes, no rotation (shapes are axis-aligned), no
   freeform paths, no drag move/resize, and text editing appends
