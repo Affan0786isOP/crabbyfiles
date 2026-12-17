@@ -71,6 +71,13 @@ fn card_h() -> f32 {
         * (crabby_suite_ui::density_metrics().row_h / 40.0).sqrt()
 }
 
+/// Effective text multiplier (UI scale x text slider). Layout
+/// offsets that were tuned in base px must multiply by this,
+/// exactly like glyph sizes do in `Text::draw_styled`.
+fn text_scale() -> f32 {
+    crabby_suite_ui::current_density().text()
+}
+
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
     font: Option<Font>,
@@ -97,7 +104,6 @@ impl Text {
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
         self.draw_styled(p, s, x, baseline, size, color, false);
     }
     fn draw_styled(
@@ -110,6 +116,11 @@ impl Text {
         color: Color,
         bold: bool,
     ) {
+        // Scale here, once: width() already measures at the
+        // scaled size, so drawing unscaled glyphs while
+        // advancing the pen by scaled widths stretched word
+        // spacing at 125%/150% (issue #11 scale QA).
+        let size = size * text_scale();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -571,10 +582,12 @@ fn theme_seg_rect(i: usize, w: f32) -> Rect {
     Rect::new(w - 248.0 + i as f32 * 78.0, 11.0, 72.0, 30.0)
 }
 fn new_note_rect(list: Rect) -> Rect {
+    // Width scales with the label or "New Note" clips at 150%.
+    let w = 104.0 * text_scale();
     Rect::new(
-        list.right() - 118.0,
+        list.right() - 14.0 - w,
         list.y() + 14.0,
-        104.0,
+        w,
         control_h() * 0.94,
     )
 }
@@ -589,7 +602,13 @@ fn search_rect(list: Rect) -> Rect {
 /// "+ Notebook" chip at the right of the NOTEBOOKS section label.
 /// `section_y` is the label baseline row top used by draw_sidebar.
 fn new_notebook_rect(sidebar: Rect, section_y: f32) -> Rect {
-    Rect::new(sidebar.right() - 104.0, section_y - 4.0, 92.0, 24.0)
+    let w = 92.0 * text_scale();
+    Rect::new(
+        sidebar.right() - 12.0 - w,
+        section_y - 4.0,
+        w,
+        24.0 * text_scale(),
+    )
 }
 fn editor_action_rect(i: usize, editor: Rect) -> Rect {
     // Right-aligned Pin / Archive / Trash / Export buttons.
@@ -1627,7 +1646,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         p,
         &heading,
         l.list.x() + 16.0,
-        l.list.y() + 36.0,
+        l.list.y() + 14.0 + control_h() * 0.55,
         19.0,
         pal.ink,
         true,
@@ -1641,7 +1660,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         p,
         &count_label,
         l.list.x() + 16.0,
-        l.list.y() + 54.0,
+        l.list.y() + 18.0 + control_h(),
         12.0,
         pal.muted,
     );
@@ -1768,7 +1787,15 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             14.5,
             r.width() - (if note.pinned { 52.0 } else { 28.0 }),
         );
-        text.draw_styled(p, &title, r.x() + 14.0, r.y() + 24.0, 14.5, pal.ink, true);
+        text.draw_styled(
+            p,
+            &title,
+            r.x() + 14.0,
+            r.y() + 24.0 * text_scale(),
+            14.5,
+            pal.ink,
+            true,
+        );
         // Searching shows the ranked hit snippet (centred on the
         // match) instead of the generic excerpt, plus its score
         // in the meta row below.
@@ -1793,7 +1820,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
                 p,
                 line,
                 r.x() + 14.0,
-                r.y() + 44.0 + i as f32 * 17.0,
+                r.y() + (44.0 + i as f32 * 17.0) * text_scale(),
                 12.5,
                 pal.muted,
             );
@@ -1818,9 +1845,17 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
                 meta.push_str("  ·  Archived");
             }
         }
-        let meta = text.fit(&meta, 11.5, r.width() - 110.0);
-        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
         let (done, total) = note.checklist_progress();
+        // Reserve exactly what the progress bar + label need at
+        // the current scale; a fixed reserve overlapped the bar
+        // at 150%.
+        let reserve = if total > 0 {
+            14.0 + 58.0 + text.width(&format!("{done}/{total}"), 11.5) + 18.0
+        } else {
+            28.0
+        };
+        let meta = text.fit(&meta, 11.5, (r.width() - reserve).max(0.0));
+        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
         if total > 0 {
             let label = format!("{done}/{total}");
             let lw = text.width(&label, 11.5);
@@ -2698,6 +2733,7 @@ fn draw_span_lines(
     strike_all: bool,
 ) -> f32 {
     let space_w = text.width(" ", size);
+    let eff = size * text_scale();
     for line in wrap_spans(text, spans, size, max_w) {
         let mut pen = x;
         for (word, span) in &line {
@@ -2712,9 +2748,9 @@ fn draw_span_lines(
                 p.rounded_rect(
                     Rect::new(
                         pen - 3.0,
-                        y - size + 2.0,
+                        y - eff + 2.0,
                         text.width(word, size) + 6.0,
-                        size + 6.0,
+                        eff + 6.0,
                     ),
                     4.0,
                     pal.code_bg,
@@ -2726,7 +2762,7 @@ fn draw_span_lines(
                 p.fill_rect(Rect::new(pen, y + 3.0, ww, 1.2), hex(0x2f6fed));
             }
             if span.strike || strike_all {
-                p.fill_rect(Rect::new(pen, y - size * 0.32, ww, 1.4), pal.muted);
+                p.fill_rect(Rect::new(pen, y - eff * 0.32, ww, 1.4), pal.muted);
             }
             pen += ww + space_w;
         }
@@ -2746,6 +2782,9 @@ fn draw_block(
     pal: &Pal,
     clip: Rect,
 ) -> f32 {
+    // All block geometry below was tuned in base px; scale it
+    // with the glyphs or lines overlap at 125%/150% (#11).
+    let ts = text_scale();
     match block {
         Block::Heading { level, spans } => {
             let (size, before, after) = match level {
@@ -2762,15 +2801,15 @@ fn draw_block(
                 p,
                 &spans,
                 x,
-                y + before + size * 0.8,
+                y + (before + size * 0.8) * ts,
                 w,
                 size,
-                size * 1.3,
+                size * 1.3 * ts,
                 pal,
                 pal.ink,
                 false,
             );
-            end + after - size * 0.3
+            end + (after - size * 0.3) * ts
         }
         Block::Paragraph { spans } => {
             draw_span_lines(
@@ -2778,31 +2817,31 @@ fn draw_block(
                 p,
                 spans,
                 x,
-                y + 15.0,
+                y + 15.0 * ts,
                 w,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.ink,
                 false,
-            ) + 8.0
+            ) + 8.0 * ts
         }
         Block::Bullet { depth, spans } => {
             let indent = *depth as f32 * 22.0;
-            p.circle(Point::new(x + indent + 5.0, y + 10.0), 3.2, CRAB);
+            p.circle(Point::new(x + indent + 5.0, y + 10.0 * ts), 3.2, CRAB);
             draw_span_lines(
                 text,
                 p,
                 spans,
-                x + indent + 20.0,
-                y + 15.0,
-                w - indent - 20.0,
+                x + indent + 20.0 * ts,
+                y + 15.0 * ts,
+                w - indent - 20.0 * ts,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.ink,
                 false,
-            ) + 3.0
+            ) + 3.0 * ts
         }
         Block::Ordered {
             depth,
@@ -2811,20 +2850,20 @@ fn draw_block(
         } => {
             let indent = *depth as f32 * 22.0;
             let label = format!("{number}.");
-            text.draw_styled(p, &label, x + indent, y + 15.0, 14.5, CRAB, true);
+            text.draw_styled(p, &label, x + indent, y + 15.0 * ts, 14.5, CRAB, true);
             draw_span_lines(
                 text,
                 p,
                 spans,
-                x + indent + 26.0,
-                y + 15.0,
-                w - indent - 26.0,
+                x + indent + 26.0 * ts,
+                y + 15.0 * ts,
+                w - indent - 26.0 * ts,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.ink,
                 false,
-            ) + 3.0
+            ) + 3.0 * ts
         }
         Block::Checkbox {
             depth,
@@ -2833,7 +2872,7 @@ fn draw_block(
             spans,
         } => {
             let indent = *depth as f32 * 22.0;
-            let box_rect = Rect::new(x + indent, y + 2.0, 19.0, 19.0);
+            let box_rect = Rect::new(x + indent, y + 2.0 * ts, 19.0 * ts, 19.0 * ts);
             if *checked {
                 p.rounded_rect(box_rect, 5.0, Color::rgb(0x1f, 0x9d, 0x6b));
                 icon(p, Icon::Check, box_rect.center(), 5.5, Color::WHITE);
@@ -2853,22 +2892,22 @@ fn draw_block(
                 text,
                 p,
                 spans,
-                x + indent + 30.0,
-                y + 16.0,
-                w - indent - 30.0,
+                x + indent + 30.0 * ts,
+                y + 16.0 * ts,
+                w - indent - 30.0 * ts,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 base,
                 *checked,
-            ) + 4.0
+            ) + 4.0 * ts
         }
         Block::Code {
             language,
             text: code,
         } => {
             let lines: Vec<&str> = code.lines().collect();
-            let box_h = 30.0 + lines.len().max(1) as f32 * 19.0 + 10.0;
+            let box_h = (30.0 + lines.len().max(1) as f32 * 19.0 + 10.0) * ts;
             let r = Rect::new(x, y + 4.0, w, box_h);
             p.rounded_rect(r, 10.0, pal.code_bg);
             p.border(r, 10.0, 1.0, pal.border);
@@ -2877,19 +2916,19 @@ fn draw_block(
             } else {
                 language.as_str()
             };
-            text.draw_styled(p, label, x + 14.0, y + 24.0, 11.0, pal.faint, true);
+            text.draw_styled(p, label, x + 14.0, y + 24.0 * ts, 11.0, pal.faint, true);
             for (i, line) in lines.iter().enumerate() {
                 let line = text.fit(line, 13.0, w - 28.0);
                 text.draw(
                     p,
                     &line,
                     x + 14.0,
-                    y + 46.0 + i as f32 * 19.0,
+                    y + (46.0 + i as f32 * 19.0) * ts,
                     13.0,
                     pal.ink,
                 );
             }
-            y + box_h + 14.0
+            y + box_h + 14.0 * ts
         }
         Block::Quote { spans } => {
             let end = draw_span_lines(
@@ -2897,20 +2936,20 @@ fn draw_block(
                 p,
                 spans,
                 x + 18.0,
-                y + 15.0,
+                y + 15.0 * ts,
                 w - 18.0,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.muted,
                 false,
             );
             p.rounded_rect(
-                Rect::new(x, y + 2.0, 4.0, (end - y - 6.0).max(18.0)),
+                Rect::new(x, y + 2.0 * ts, 4.0, (end - y - 6.0 * ts).max(18.0 * ts)),
                 2.0,
                 CRAB,
             );
-            end + 8.0
+            end + 8.0 * ts
         }
         Block::Table {
             header,
@@ -2919,7 +2958,7 @@ fn draw_block(
         } => {
             let cols = header.len().max(1);
             let col_w = w / cols as f32;
-            let row_h = 30.0;
+            let row_h = 30.0 * ts;
             let cell_text =
                 |spans: &[Span]| -> String { spans.iter().map(|s| s.text.as_str()).collect() };
             // Header band + bold header cells.
@@ -2932,7 +2971,7 @@ fn draw_block(
                     Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
                     _ => x + i as f32 * col_w + 10.0,
                 };
-                text.draw_styled(p, &label, cx, y + 24.0, 13.5, pal.ink, true);
+                text.draw_styled(p, &label, cx, y + 24.0 * ts, 13.5, pal.ink, true);
             }
             let mut cy = y + 4.0 + row_h;
             for row in rows {
@@ -2946,18 +2985,18 @@ fn draw_block(
                         Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
                         _ => x + i as f32 * col_w + 10.0,
                     };
-                    text.draw(p, &label, cx, cy + 20.0, 13.5, pal.ink);
+                    text.draw(p, &label, cx, cy + 20.0 * ts, 13.5, pal.ink);
                 }
                 cy += row_h;
                 p.fill_rect(Rect::new(x, cy - 4.0, w, 1.0), pal.border);
             }
-            cy + 8.0
+            cy + 8.0 * ts
         }
         Block::Image { alt, src, title } => {
             // Attachment card: image bytes resolve through the
             // note's attachments; the preview card names the file
             // honestly instead of faking a render.
-            let card_h = 64.0;
+            let card_h = 64.0 * ts;
             let r = Rect::new(x, y + 4.0, w, card_h);
             p.rounded_rect(r, 10.0, pal.card);
             p.border(r, 10.0, 1.0, pal.border);
@@ -2967,18 +3006,18 @@ fn draw_block(
                 alt.clone()
             };
             let label = text.fit(&label, 14.5, w - 32.0);
-            text.draw_styled(p, &label, x + 16.0, y + 30.0, 14.5, pal.ink, true);
+            text.draw_styled(p, &label, x + 16.0, y + 30.0 * ts, 14.5, pal.ink, true);
             let sub = match title {
                 Some(t) => format!("{src} - {t}"),
                 None => src.clone(),
             };
             let sub = text.fit(&sub, 12.0, w - 32.0);
-            text.draw(p, &sub, x + 16.0, y + 52.0, 12.0, pal.muted);
-            y + card_h + 14.0
+            text.draw(p, &sub, x + 16.0, y + 52.0 * ts, 12.0, pal.muted);
+            y + card_h + 14.0 * ts
         }
         Block::Rule => {
-            p.fill_rect(Rect::new(x, y + 10.0, w, 1.0), pal.border);
-            y + 22.0
+            p.fill_rect(Rect::new(x, y + 10.0 * ts, w, 1.0), pal.border);
+            y + 22.0 * ts
         }
     }
 }
