@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Widgets screenshot states, 2026-12-17)
+- **Widgets**: tested `apply_render_state` screenshot dispatch
+  (`CRABBY_WIDGETS_RENDER_STATE=empty|calendar-next-month|configure-notes`,
+  render mode only, unknown names leave the demo untouched),
+  driving the frozen demo board through the same
+  model/activation/dialog paths the window uses. Added
+  Light/Dark/Glass trios for the previously uncovered
+  empty-board, calendar-navigated-to-next-month and
+  Configure Notes (typed to-do) states under
+  `screenshots/apps/widgets/` (Widgets 3 to 12 shots, gallery
+  1369 to 1378; index recounted against disk, refs == disk).
+  Board/edit/add/weather-configure/remove-confirm already had
+  gallery shots under `shell/widgets` and were not duplicated.
+  No new dependencies; weather/media not-connected and live
+  Linux system readouts are unchanged and labelled as before.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
