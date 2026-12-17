@@ -51,9 +51,9 @@
 //! font with a status notice (screenshot QA);
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
-//! CRABBY_TERMINAL_RENDER_STATE=a11y-focus seeds chrome focus
-//! (screenshot QA); CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
-//! (chunked RGBA + a=p re-placement) through the APC path.
+//! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|
+//! shell-exited|truecolor seeds chrome focus / those
+//! screenshot-QA states (issue #11);
 
 //! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
 //! (chunked RGBA + a=p re-placement) through the APC path;
@@ -321,6 +321,72 @@ impl App {
             if let Some(tab) = self.tabs.active_mut() {
                 tab.reveal_line(m.line);
             }
+        }
+    }
+    /// Screenshot-QA render states (issue #11): seed the same
+    /// fields the window drives — find bar, exited tab, SGR
+    /// colours fed through the real grid path — so headless
+    /// renders show real states, not mock chrome. Unknown
+    /// names change nothing. Returns true when a state applied.
+    fn apply_render_state(&mut self, name: &str) -> bool {
+        match name {
+            "find-no-matches" => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ cargo test -p crabby-terminal\r\ntest result: ok. 76 passed; 0 failed\r\n$ ls screenshots/apps/terminal\r\nterminal-find-light.png  terminal-selection-light.png\r\n$ ",
+                    );
+                }
+                self.find_open = true;
+                self.find_query = "atlantis".into();
+                self.refresh_find(true);
+                self.blink_on = true;
+                true
+            }
+            "shell-exited" => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ echo wrapping up\r\nwrapping up\r\n$ exit\r\nlogout\r\n",
+                    );
+                    // Same state the EOF path in session::poll sets.
+                    tab.exited = true;
+                    tab.status = format!("{} exited", tab.kind.label());
+                }
+                self.notice = Some(
+                    "Shell exited \u{b7} Ctrl+Shift+T opens a new tab \u{b7} Ctrl+Shift+W closes this one"
+                        .into(),
+                );
+                self.blink_on = true;
+                true
+            }
+            "truecolor" => {
+                let mut feed =
+                    String::from("\x1b[2J\x1b[H$ crabby-terminal --colours\r\nANSI 16:   ");
+                for i in 0..16 {
+                    feed += &format!("\x1b[48;5;{i}m  \x1b[0m");
+                }
+                feed += "\r\n256-colour:";
+                for i in 0..36 {
+                    feed += &format!("\x1b[48;5;{}m \x1b[0m", 16 + i * 6);
+                }
+                feed += "\r\nTruecolor: ";
+                for i in 0..36 {
+                    let (r, g, b) = (240 - i * 5, 80 + i * 4, 40 + i * 5);
+                    feed += &format!("\x1b[48;2;{r};{g};{b}m \x1b[0m");
+                }
+                feed += "\r\n\x1b[1mbold\x1b[0m  \x1b[2mdim\x1b[0m  \x1b[7mreverse\x1b[0m  \x1b[38;2;240;107;36mcrab orange\x1b[0m  \x1b[38;5;81msky\x1b[0m\r\n";
+                feed += "\u{250c}\u{2500}\u{2500}\u{2500}\u{252c}\u{2500}\u{2500}\u{2500}\u{2510}  box-drawing + block \u{2588}\u{2593}\u{2592}\u{2591} + arrows \u{2190}\u{2191}\u{2192}\u{2193}\r\n";
+                feed += "\u{2514}\u{2500}\u{2500}\u{2500}\u{2534}\u{2500}\u{2500}\u{2500}\u{2518}  TERM=xterm-256color COLORTERM=truecolor\r\n$ ";
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(feed.as_bytes());
+                }
+                self.notice = Some(
+                    "24-bit truecolor \u{b7} 256-colour palette \u{b7} bold/dim/reverse via SGR"
+                        .into(),
+                );
+                self.blink_on = true;
+                true
+            }
+            _ => false,
         }
     }
     fn cycle_theme(&mut self) {
@@ -2536,6 +2602,9 @@ fn main() {
         app.tabs.activate(last);
         app.blink_on = true;
     }
+    if let Ok(state) = std::env::var("CRABBY_TERMINAL_RENDER_STATE") {
+        app.apply_render_state(&state);
+    }
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
@@ -2996,5 +3065,79 @@ mod a11y_wiring_tests {
         assert!(app.poll_a11y_commands(100, 30));
         assert_eq!(app.tabs.active_index(), 0);
         assert!(!app.poll_a11y_commands(100, 30), "queue drained");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// App over a shell-less tab (missing profile), so tests
+    /// never spawn a real shell.
+    fn test_app() -> App {
+        let mut tabs = TabSet::new();
+        tabs.push(TabSession::spawn(
+            ProfileKind::Bash,
+            None,
+            &PathBuf::from("/"),
+            100,
+            30,
+        ));
+        App {
+            theme: Theme::dark(),
+            tabs,
+            split: None,
+            dragging_divider: false,
+            cwd: PathBuf::from("/"),
+            hover: Point::new(-100.0, -100.0),
+            blink_on: true,
+            last_blink: Instant::now(),
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_current: None,
+            find_tab: 0,
+            selection: None,
+            font_size: FONT_SIZE,
+            notice: None,
+            pending_copy: None,
+            last_click: None,
+            hits: Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
+            chrome_focus: false,
+            quit: false,
+        }
+    }
+
+    #[test]
+    fn render_states_drive_real_fields() {
+        let mut app = test_app();
+        assert!(app.apply_render_state("find-no-matches"));
+        assert!(app.find_open);
+        assert_eq!(app.find_query, "atlantis");
+        assert!(app.find_matches.is_empty());
+        assert_eq!(app.find_current, None);
+
+        let mut app = test_app();
+        assert!(app.apply_render_state("shell-exited"));
+        let tab = app.tabs.active().unwrap();
+        assert!(tab.exited);
+        assert_eq!(tab.status, "bash exited");
+        assert!(app.notice.as_deref().unwrap().contains("Shell exited"));
+
+        let mut app = test_app();
+        assert!(app.apply_render_state("truecolor"));
+        let lines = app.tabs.active().unwrap().search_lines().join("\n");
+        assert!(lines.contains("Truecolor:"), "{lines}");
+        assert!(lines.contains("box-drawing"), "{lines}");
+    }
+
+    #[test]
+    fn unknown_render_state_is_inert() {
+        let mut app = test_app();
+        assert!(!app.apply_render_state("scrollback"));
+        assert!(!app.find_open);
+        assert!(app.notice.is_none());
     }
 }
