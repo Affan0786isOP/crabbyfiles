@@ -7,9 +7,11 @@
 //! RGB input, r/g/bXYZ primaries (D50 PCS) and r/g/bTRC tone
 //! curves (curveType or parametricType). Conversion is
 //! device -> TRC linear -> XYZ (D50) -> Bradford-adapted XYZ
-//! (D65) -> linear sRGB -> sRGB gamma. LUT-based profiles
-//! (A2B0), non-RGB profiles and malformed profiles are reported
-//! by name and left unconverted — never silently misrendered as
+//! (D65) -> linear sRGB -> sRGB gamma. LUT-based A2B0 profiles
+//! (lut8/lut16 `mft1`/`mft2`, RGB in, XYZ or Lab PCS) convert via
+//! matrix -> input tables -> trilinear CLUT -> output tables.
+//! mAB/mBA, non-RGB and malformed profiles are reported by name
+//! and left unconverted — never silently misrendered as
 //! if they had been converted. sRGB profiles are recognised and
 //! passed through untouched.
 
@@ -40,7 +42,7 @@ impl ColorInfo {
         let what = match self.conversion {
             Conversion::SrgbPassthrough => "sRGB, shown as-is",
             Conversion::ConvertedToSrgb => "converted to sRGB for display",
-            Conversion::NotConverted => "not converted (LUT/non-RGB profile)",
+            Conversion::NotConverted => "not converted (unsupported ICC profile)",
         };
         format!("{} ({}) · {}", self.name, self.source, what)
     }
@@ -192,6 +194,177 @@ struct Profile {
     space: [u8; 4],
     primaries: Option<[[f64; 3]; 3]>, // rXYZ, gXYZ, bXYZ columns
     trc: Option<[Trc; 3]>,
+    lut: Option<Lut>,
+}
+
+/// Parsed A2B0 lut8/lut16. Table/CLUT values normalized 0..1;
+/// PCS decoding (XYZ scale / Lab) happens at evaluation.
+struct Lut {
+    matrix: [[f64; 3]; 3],
+    input: [Vec<f64>; 3],
+    grid: usize,
+    clut: Vec<[f64; 3]>,
+    output: [Vec<f64>; 3],
+    pcs_lab: bool,
+    sixteen: bool,
+}
+
+impl Lut {
+    fn eval(&self, rgb: [f64; 3]) -> [f64; 3] {
+        let m = [
+            self.matrix[0][0] * rgb[0] + self.matrix[0][1] * rgb[1] + self.matrix[0][2] * rgb[2],
+            self.matrix[1][0] * rgb[0] + self.matrix[1][1] * rgb[1] + self.matrix[1][2] * rgb[2],
+            self.matrix[2][0] * rgb[0] + self.matrix[2][1] * rgb[1] + self.matrix[2][2] * rgb[2],
+        ];
+        let interp = |t: &[f64], v: f64| -> f64 {
+            if t.len() < 2 {
+                return t.first().copied().unwrap_or(v);
+            }
+            let x = v.clamp(0.0, 1.0) * (t.len() - 1) as f64;
+            let i = (x.floor() as usize).min(t.len() - 2);
+            t[i] + (t[i + 1] - t[i]) * (x - i as f64)
+        };
+        let c = [
+            interp(&self.input[0], m[0]),
+            interp(&self.input[1], m[1]),
+            interp(&self.input[2], m[2]),
+        ];
+        // Trilinear CLUT interpolation; first channel slowest.
+        let g = self.grid;
+        let pos = c.map(|v| v.clamp(0.0, 1.0) * (g - 1) as f64);
+        let lo = pos.map(|v| (v.floor() as usize).min(g - 2));
+        let fr = [
+            pos[0] - lo[0] as f64,
+            pos[1] - lo[1] as f64,
+            pos[2] - lo[2] as f64,
+        ];
+        let mut pcs = [0.0; 3];
+        for dx in 0..2 {
+            for dy in 0..2 {
+                for dz in 0..2 {
+                    let w = [dx, dy, dz]
+                        .iter()
+                        .zip(fr.iter())
+                        .map(|(d, f)| if *d == 1 { *f } else { 1.0 - f })
+                        .product::<f64>();
+                    let idx = ((lo[0] + dx) * g + (lo[1] + dy)) * g + (lo[2] + dz);
+                    for ch in 0..3 {
+                        pcs[ch] += w * self.clut[idx][ch];
+                    }
+                }
+            }
+        }
+        [
+            interp(&self.output[0], pcs[0]),
+            interp(&self.output[1], pcs[1]),
+            interp(&self.output[2], pcs[2]),
+        ]
+    }
+
+    /// PCS-encoded triple -> XYZ (D50).
+    fn to_xyz50(&self, v: [f64; 3]) -> [f64; 3] {
+        if self.pcs_lab {
+            let (l, a, b) = if self.sixteen {
+                (
+                    v[0] * 65535.0 / 65280.0 * 100.0,
+                    v[1] * 65535.0 / 256.0 - 128.0,
+                    v[2] * 65535.0 / 256.0 - 128.0,
+                )
+            } else {
+                (v[0] * 100.0, v[1] * 255.0 - 128.0, v[2] * 255.0 - 128.0)
+            };
+            let fy = (l + 16.0) / 116.0;
+            let f = [fy + a / 500.0, fy, fy - b / 200.0];
+            let inv = |t: f64| {
+                if t > 6.0 / 29.0 {
+                    t * t * t
+                } else {
+                    3.0 * (6.0 / 29.0) * (6.0 / 29.0) * (t - 16.0 / 116.0)
+                }
+            };
+            // D50 white point.
+            [0.9642 * inv(f[0]), inv(f[1]), 0.8249 * inv(f[2])]
+        } else {
+            // PCSXYZ: 0x8000 (u16) / 128 (u8) encodes 1.0.
+            let scale = if self.sixteen {
+                65535.0 / 32768.0
+            } else {
+                255.0 / 128.0
+            };
+            [v[0] * scale, v[1] * scale, v[2] * scale]
+        }
+    }
+}
+
+fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
+    let sixteen = match t.get(..4)? {
+        b"mft1" => false,
+        b"mft2" => true,
+        _ => return None,
+    };
+    // lut8/lut16 header: sig, reserved, in, out, grid, pad, matrix.
+    if t.len() < 48 || t[8] != 3 || t[9] != 3 {
+        return None;
+    }
+    let grid = t[10] as usize;
+    if !(2..=64).contains(&grid) {
+        return None;
+    }
+    let mut matrix = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            matrix[r][c] = s15(t.get(12 + (r * 3 + c) * 4..)?)?;
+        }
+    }
+    let (in_entries, out_entries, mut pos) = if sixteen {
+        (
+            u16::from_be_bytes(t.get(48..50)?.try_into().ok()?) as usize,
+            u16::from_be_bytes(t.get(50..52)?.try_into().ok()?) as usize,
+            52usize,
+        )
+    } else {
+        (256usize, 256usize, 48usize)
+    };
+    if in_entries < 2 || in_entries > 4096 || out_entries < 2 || out_entries > 4096 {
+        return None;
+    }
+    let read = |t: &[u8], pos: &mut usize, n: usize| -> Option<Vec<f64>> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if sixteen {
+                out.push(
+                    u16::from_be_bytes(t.get(*pos..*pos + 2)?.try_into().ok()?) as f64 / 65535.0,
+                );
+                *pos += 2;
+            } else {
+                out.push(*t.get(*pos)? as f64 / 255.0);
+                *pos += 1;
+            }
+        }
+        Some(out)
+    };
+    let input = [
+        read(t, &mut pos, in_entries)?,
+        read(t, &mut pos, in_entries)?,
+        read(t, &mut pos, in_entries)?,
+    ];
+    let nodes = grid.checked_pow(3)?;
+    let flat = read(t, &mut pos, nodes.checked_mul(3)?)?;
+    let clut: Vec<[f64; 3]> = flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let output = [
+        read(t, &mut pos, out_entries)?,
+        read(t, &mut pos, out_entries)?,
+        read(t, &mut pos, out_entries)?,
+    ];
+    Some(Lut {
+        matrix,
+        input,
+        grid,
+        clut,
+        output,
+        pcs_lab,
+        sixteen,
+    })
 }
 
 #[derive(Clone)]
@@ -308,11 +481,14 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         },
         _ => None,
     };
+    let pcs_lab = &p[20..24] == b"Lab ";
+    let lut = tag(b"A2B0").and_then(|t| parse_lut(t, pcs_lab));
     Some(Profile {
         name,
         space,
         primaries,
         trc,
+        lut,
     })
 }
 
@@ -423,7 +599,9 @@ pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
     let profile = parse_profile(&bytes)?;
     let conversion = if is_srgb(&profile) {
         Conversion::SrgbPassthrough
-    } else if profile.space == *b"RGB " && profile.primaries.is_some() && profile.trc.is_some() {
+    } else if profile.space == *b"RGB "
+        && ((profile.primaries.is_some() && profile.trc.is_some()) || profile.lut.is_some())
+    {
         Conversion::ConvertedToSrgb
     } else {
         Conversion::NotConverted
@@ -463,7 +641,9 @@ pub fn apply_color_profile(data: &[u8], mut img: Image) -> (Image, Option<ColorI
         Conversion::ConvertedToSrgb => {
             if let Some((bytes, _)) = extract_icc(data) {
                 if let Some(profile) = parse_profile(&bytes) {
-                    if let (Some(prim), Some(trc)) = (profile.primaries, profile.trc) {
+                    if let Some(lut) = &profile.lut {
+                        convert_lut(&mut img, lut);
+                    } else if let (Some(prim), Some(trc)) = (profile.primaries, profile.trc) {
                         convert_matrix(&mut img, &prim, &trc);
                     }
                 }
@@ -472,6 +652,55 @@ pub fn apply_color_profile(data: &[u8], mut img: Image) -> (Image, Option<ColorI
         _ => {}
     }
     (img, Some(info))
+}
+
+fn xyz50_to_pixel(xyz50: [f64; 3]) -> u32 {
+    const ADAPT: [[f64; 3]; 3] = [
+        [0.9555766, -0.0230393, 0.0631636],
+        [-0.0282895, 1.0099416, 0.0210077],
+        [0.0122982, -0.0204830, 1.3299098],
+    ];
+    const XYZ_TO_SRGB: [[f64; 3]; 3] = [
+        [3.2404542, -1.5371385, -0.4985314],
+        [-0.9692660, 1.8760108, 0.0415560],
+        [0.0556434, -0.2040259, 1.0572252],
+    ];
+    let mul = |m: &[[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        ]
+    };
+    let lin = mul(&XYZ_TO_SRGB, mul(&ADAPT, xyz50));
+    let enc = |l: f64| -> u32 {
+        let l = l.clamp(0.0, 1.0);
+        let s = if l <= 0.0031308 {
+            12.92 * l
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u32
+    };
+    (enc(lin[0]) << 16) | (enc(lin[1]) << 8) | enc(lin[2])
+}
+
+fn convert_lut(img: &mut Image, lut: &Lut) {
+    // Cache per distinct colour: photos repeat colours, CLUT
+    // trilinear per pixel is the expensive path.
+    let mut cache = std::collections::HashMap::new();
+    for p in &mut img.pixels {
+        let rgb = *p & 0x00FF_FFFF;
+        let out = *cache.entry(rgb).or_insert_with(|| {
+            let v = lut.eval([
+                ((rgb >> 16) & 0xFF) as f64 / 255.0,
+                ((rgb >> 8) & 0xFF) as f64 / 255.0,
+                (rgb & 0xFF) as f64 / 255.0,
+            ]);
+            xyz50_to_pixel(lut.to_xyz50(v))
+        });
+        *p = (*p & 0xFF00_0000) | out;
+    }
 }
 
 fn convert_matrix(img: &mut Image, prim: &[[f64; 3]; 3], trc: &[Trc; 3]) {
@@ -621,6 +850,100 @@ mod tests {
         assert!((ch(out.pixels[1], 16) - ch(out.pixels[1], 8)).abs() <= 2);
         assert!((ch(out.pixels[1], 8) - ch(out.pixels[1], 0)).abs() <= 2);
         assert!(ch(out.pixels[2], 16) > 240 && ch(out.pixels[2], 8) < 80);
+    }
+
+    #[test]
+    fn a2b0_lut16_xyz_converts_and_hostile_refused() {
+        // Grid-2 CLUT whose corners are the sRGB primaries' XYZ
+        // (D50); identity input/output tables, identity matrix.
+        let enc = |xyz: [f64; 3]| -> [u16; 3] {
+            xyz.map(|v| (v * 32768.0).round().clamp(0.0, 65535.0) as u16)
+        };
+        let (r, g, b) = (SRGB_PRIMARIES[0], SRGB_PRIMARIES[1], SRGB_PRIMARIES[2]);
+        let add = |a: [f64; 3], c: [f64; 3]| [a[0] + c[0], a[1] + c[1], a[2] + c[2]];
+        let corners = [
+            [0.0, 0.0, 0.0],
+            b,
+            g,
+            add(g, b),
+            r,
+            add(r, b),
+            add(r, g),
+            add(add(r, g), b),
+        ];
+        let mut lut = b"mft2".to_vec();
+        lut.extend([0; 4]);
+        lut.extend([3, 3, 2, 0]);
+        for i in 0..9 {
+            let v = if i % 4 == 0 { 65536i32 } else { 0 };
+            lut.extend(v.to_be_bytes());
+        }
+        lut.extend(2u16.to_be_bytes());
+        lut.extend(2u16.to_be_bytes());
+        for _ in 0..3 {
+            lut.extend(0u16.to_be_bytes());
+            lut.extend(65535u16.to_be_bytes());
+        }
+        for c in corners {
+            for v in enc(c) {
+                lut.extend(v.to_be_bytes());
+            }
+        }
+        for _ in 0..3 {
+            lut.extend(0u16.to_be_bytes());
+            lut.extend(65535u16.to_be_bytes());
+        }
+        // Profile: desc + A2B0 only (no primaries/TRC).
+        let mut desc = b"desc".to_vec();
+        desc.extend([0; 4]);
+        desc.extend(10u32.to_be_bytes());
+        desc.extend(b"LUT Test\0");
+        let tags: [(&[u8; 4], Vec<u8>); 2] = [(b"desc", desc), (b"A2B0", lut)];
+        let mut prof = vec![0u8; 128 + 4 + tags.len() * 12];
+        prof[12..16].copy_from_slice(b"mntr");
+        prof[16..20].copy_from_slice(b"RGB ");
+        prof[20..24].copy_from_slice(b"XYZ ");
+        prof[36..40].copy_from_slice(b"acsp");
+        prof[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+        let mut off = prof.len();
+        for (i, (sig, body)) in tags.iter().enumerate() {
+            let e = 132 + i * 12;
+            prof[e..e + 4].copy_from_slice(*sig);
+            prof[e + 4..e + 8].copy_from_slice(&(off as u32).to_be_bytes());
+            prof[e + 8..e + 12].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            prof.extend_from_slice(body);
+            off += body.len();
+            while prof.len() % 4 != 0 {
+                prof.push(0);
+                off += 1;
+            }
+        }
+        let size = prof.len() as u32;
+        prof[0..4].copy_from_slice(&size.to_be_bytes());
+        let data = jpeg_with_icc(&prof);
+        let info = color_info(&data).unwrap();
+        assert_eq!(info.conversion, Conversion::ConvertedToSrgb);
+        let img = Image::new(2, 1, vec![0xFFFF_FFFF, 0xFF00_0000]);
+        let (out, _) = apply_color_profile(&data, img);
+        let ch = |p: u32, sh: u32| ((p >> sh) & 0xFF) as i32;
+        assert!(
+            (ch(out.pixels[0], 16) - 255).abs() <= 3,
+            "{:08x}",
+            out.pixels[0]
+        );
+        assert!(ch(out.pixels[1], 16) <= 3 && ch(out.pixels[1], 8) <= 3);
+        // Truncated CLUT: named not-converted, never panic.
+        let mut bad = prof.clone();
+        bad.truncate(bad.len() - 40);
+        let size = bad.len() as u32;
+        bad[0..4].copy_from_slice(&size.to_be_bytes());
+        // Tag table still points past EOF for A2B0 body tail; the
+        // parser must refuse rather than slice.
+        if let Some(info) = color_info(&jpeg_with_icc(&bad)) {
+            assert_eq!(info.conversion, Conversion::NotConverted);
+        }
+        assert!(parse_lut(b"mft2", false).is_none());
+        assert!(parse_lut(b"mAB ", false).is_none());
     }
 
     #[test]
