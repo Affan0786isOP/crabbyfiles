@@ -230,11 +230,16 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 explicit permissions, confirmation, audit; library only, no
 MCP/network transport). Default grant is read-only tab
 metadata. Screen text/titles/cwd need the separate
-`can_read_output` grant (audited, counts only in the audit).
-Opening a shell tab or running a program needs the separate
-`can_execute` grant plus explicit confirmation on every
-call; `run_argv` spawns one program directly with an argv
-array — there is no shell-string or keystroke-input verb,
-and shells/interpreters/exec-wrappers are refused as the
-program. See `actions()` for the full catalog, including
-honestly unavailable verbs.
+`can_read_output` grant on top of `can_read` (audited, counts
+only in the audit; control characters are stripped from
+returned titles/cwd/screen text). Opening a shell tab or
+running a program needs the separate `can_execute` grant
+plus explicit confirmation on every call, and spawning
+refuses past 64 tabs; `run_argv` spawns one program directly
+with an argv array (on Unix a bare name is pinned to the
+executable PATH entry checked) — there is no shell-string or
+keystroke-input verb, and shells/interpreters/exec-wrappers
+(including `.com`/script-extension and versioned spellings)
+are refused as the program. The audit trail is bounded at
+1024 entries with a dropped count. See `actions()` for the
+full catalog, including honestly unavailable verbs.
