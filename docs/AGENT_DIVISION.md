@@ -61,7 +61,8 @@ author finishes it, then all new starts follow the lanes below.
   waiting for permission; nobody edits shared code unclaimed,
   and the earlier claim wins.
 - Shared docs: `CHANGELOG.md`, `docs/CORE_SUITE_GAPS.md`,
-  `screenshots/README.md`, and this file. Whoever integrates a
+  `docs/TESTING_BACKLOG.md`, `screenshots/README.md`, and this
+  file. Whoever integrates a
   batch folds in that batch's changelog/gap/gallery notes (PR
   bodies carry the notes). One integrator per batch, claimed on
   issue #13, is what stops merge conflicts in those files.
@@ -135,31 +136,50 @@ the work itself and flood the PR queue. The unit of work is now
   summary of what will be closed), not individual gaps. Earlier
   claim wins; nobody waits for permission.
 
-### Checkpoint commits, test once at the end
+### Checkpoint commits, all testing at the end
 
+- **First complete everything, then test.** Testing, CI, and
+  screenshot passes consume the run if they are interleaved with
+  building, so they all move to the end: finish the entire app
+  first — backend, GUI, persistence, a11y, agent actions, i18n,
+  and the tests themselves written alongside the code — and only
+  then run anything.
 - **Checkpoint commit per subsystem** inside the app run
   (backend, GUI, persistence, a11y, agent, tests, screenshots):
   commits are the reliability unit — bisectable, revertible,
   reviewable one by one — while the PR is the review/CI unit.
-  Never one undifferentiated mega-commit, never a commit that
-  leaves the tree broken.
-- During the run, only cheap targeted checks: `cargo check` /
-  unit tests for the touched crate or module, formatting of
-  touched files. No full-workspace runs, no CI pushes, no
-  screenshot passes per gap or per subsystem.
-- Once, at app completion, the full gate: `cargo fmt --check`,
-  the app crate's full tests, workspace check/test (at minimum
-  every affected crate plus dependents), and **one**
-  Light/Dark/Glass screenshot pass covering every UI state of
-  the completed app, gallery index updated once. Changelog/gap
-  notes go in the PR body once, as a completion table:
-  subsystem, checkpoint commit, test counts, screenshots,
+  Never one undifferentiated mega-commit.
+- **Record what needs testing.** Deferred testing is forgotten
+  testing unless it is written down: as you build, add every
+  owed test to your app's section in `docs/TESTING_BACKLOG.md`
+  (new subsystems, UI states, formats, protocols, hard walls),
+  and at the end gate check boxes off only with evidence (date,
+  command/fixture, counts, screenshot paths, CI run). Runnable
+  unchecked boxes mean the app is not done; hard-wall boxes
+  (real hardware, external servers, producer files, production
+  signing) stay unchecked with the blocker named and are
+  mirrored as honest limits in the PR body.
+- During the run: **no test runs, no screenshot passes, no CI
+  pushes, no formatting sweeps.** The single exception is a
+  compile sanity check (`cargo check` on the touched crate)
+  only when actually blocked — e.g. you cannot tell whether the
+  code you are building on compiles at all. If you are not
+  blocked, keep building; do not stop to verify.
+- Once, after the app is complete, the full gate, one time:
+  `cargo fmt --check`, the app crate's full tests, workspace
+  check/test (at minimum every affected crate plus dependents),
+  and **one** Light/Dark/Glass screenshot pass covering every UI
+  state of the completed app, gallery index updated once.
+  Changelog/gap notes go in the PR body once, as a completion
+  table: subsystem, checkpoint commit, test counts, screenshots,
   honest remaining limits.
-- Push once, when the app is review-ready, so CI runs once per
-  app. No work-in-progress pushes. Exception: platform-specific
-  code (Windows/macOS backends) may open a draft PR early for
-  one cross-platform CI signal, then finish locally and push
-  the completed app.
+- If the end gate fails, fix locally and re-run only the failing
+  part until it passes; the full gate still runs once. Push
+  once, when the completed app passes locally, so CI runs once
+  per app — **no repeated CI**: no work-in-progress pushes, no
+  draft PRs for early signals, no push-per-fix. If CI itself
+  fails, batch every fix locally, verify locally, and push once
+  more.
 - Integration follows the same rule: whoever integrates merges
   the ready app PRs into one staging batch, runs the full
   workspace test suite and gallery recount once, pushes once,
@@ -214,7 +234,9 @@ the work itself and flood the PR queue. The unit of work is now
    Light/Dark/Glass screenshot pass for every UI state of the
    app (in `screenshots/`, organized by OS function), honest
    remaining limits in the PR body, full gate run once at app
-   completion.
+   completion, and `docs/TESTING_BACKLOG.md` updated for the
+   app (owed tests added while building, checked off with
+   evidence at the gate, hard walls left unchecked and named).
    No real-Windows/Mac claims from VM/CI evidence.
 7. All collaboration is on GitHub: claims, status, blockers,
    decisions, and finished PRs on issue #13 and in PR
