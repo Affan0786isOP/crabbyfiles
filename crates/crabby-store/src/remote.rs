@@ -826,6 +826,7 @@ pub fn download_delta_and_stage(
         url: delta_entry.url.clone(),
         release_notes: String::new(),
         deltas: Vec::new(),
+        security_floor: None,
     };
     let mut prog = DownloadProgress::new(delta_entry.size_bytes);
     if !progress(prog) {
@@ -1058,6 +1059,7 @@ mod tests {
             url,
             release_notes: "fixture".into(),
             deltas: Vec::new(),
+            security_floor: None,
         }
     }
 
@@ -1066,6 +1068,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                rollout_percent: None,
                 entries,
             },
             &SEED,
@@ -1596,6 +1599,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                rollout_percent: None,
                 entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
             },
             &SEED,
@@ -1635,6 +1639,7 @@ mod tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
         };
         let gen = generated_at_epoch(&manifest.generated_at).unwrap();

@@ -116,13 +116,65 @@ pub enum SelectionTransform {
     FlipVertical,
     Rotate90Cw,
     Rotate90Ccw,
+    /// Free-angle rotation about the selection centre, in
+    /// degrees, positive clockwise (screen coordinates).
+    /// Bilinear resampling in premultiplied alpha; the
+    /// rotated fragment is composited over its bounding box
+    /// so anti-aliased edges blend and the uncovered corners
+    /// leave what was there untouched. Multiples of 90
+    /// degrees canonicalise to the exact flip/rotate paths
+    /// (see [`SelectionTransform::canonical`]); a non-finite
+    /// angle is refused.
+    Rotate(f32),
     /// Uniform scale about the selection centre (0.5 halves,
     /// 2.0 doubles). Bilinear resampling in premultiplied
     /// alpha, so transparent pixels do not bleed their RGB
     /// into opaque neighbours.
     Scale(f32),
+    /// Resample the contents into exactly this destination
+    /// rectangle (drag-handle scaling; may be non-uniform).
+    /// Same premultiplied-alpha bilinear resampling as
+    /// `Scale`, and the same refusal when the destination
+    /// would leave the canvas.
+    ScaleTo(crate::document::Selection),
     /// Shift the contents by whole pixels (arrow-key nudge).
     Move(i32, i32),
+}
+
+impl SelectionTransform {
+    /// The exact-path form of this transform: a free-angle
+    /// rotation by a multiple of 90 degrees becomes the
+    /// matching lossless flip/rotate (0 degrees becomes a
+    /// zero move), so `Rotate(90.0)` is pixel-identical to
+    /// `Rotate90Cw` instead of a resampled near-copy. Other
+    /// transforms (including non-finite angles, refused
+    /// downstream) pass through unchanged. Canvas, mask and
+    /// text handling all canonicalise first so the three
+    /// stay in agreement.
+    pub fn canonical(self) -> Self {
+        if let SelectionTransform::Rotate(degrees) = self {
+            if degrees.is_finite() {
+                let quarter = degrees.rem_euclid(360.0) / 90.0;
+                if (quarter - quarter.round()).abs() < 1e-4 {
+                    return match quarter.round() as i32 % 4 {
+                        0 => SelectionTransform::Move(0, 0),
+                        1 => SelectionTransform::Rotate90Cw,
+                        // 180 degrees: both flips, as one
+                        // transform the canvas/mask/text arms
+                        // already agree on via Rotate(180)
+                        // staying free-angle would resample;
+                        // FlipHorizontal+Vertical has no single
+                        // variant, so keep the angle and let
+                        // the resampler's exact-multiple grid
+                        // alignment handle it losslessly.
+                        2 => SelectionTransform::Rotate(180.0),
+                        _ => SelectionTransform::Rotate90Ccw,
+                    };
+                }
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -452,6 +504,71 @@ impl Canvas {
                     (a << 24) | (chan(acc[1]) << 16) | (chan(acc[2]) << 8) | chan(acc[3])
                 };
                 out.pixels[(dy * dw + dx) as usize] = px;
+            }
+        }
+        out
+    }
+
+    /// Rotate by `degrees` (positive clockwise, screen
+    /// coordinates) about the centre, returning the smallest
+    /// axis-aligned canvas that holds the result. Inverse
+    /// mapping with bilinear sampling in premultiplied
+    /// alpha; samples outside the source are transparent,
+    /// so edges anti-alias and the bounding-box corners are
+    /// transparent. A non-finite angle returns a 1x1
+    /// transparent canvas (callers that must refuse check
+    /// finiteness first, as `transform_region` does).
+    pub fn rotated(&self, degrees: f32) -> Canvas {
+        if !degrees.is_finite() {
+            return Canvas::new(1, 1, 0);
+        }
+        let rad = degrees.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        let (w, h) = (self.width as f32, self.height as f32);
+        // The epsilon keeps exact multiples of 90 degrees
+        // from growing a spurious pixel row/column to
+        // floating-point dust in sin/cos.
+        let dw = ((w * cos.abs() + h * sin.abs()) - 1e-4).ceil().max(1.0) as u32;
+        let dh = ((w * sin.abs() + h * cos.abs()) - 1e-4).ceil().max(1.0) as u32;
+        let (dw, dh) = (dw.min(8192), dh.min(8192));
+        let mut out = Canvas::new(dw, dh, 0);
+        // Pixel-centre convention: centres of source and
+        // destination coincide.
+        let (scx, scy) = ((w - 1.0) / 2.0, (h - 1.0) / 2.0);
+        let (dcx, dcy) = ((dw as f32 - 1.0) / 2.0, (dh as f32 - 1.0) / 2.0);
+        for dy in 0..dh {
+            for dx in 0..dw {
+                let (ox, oy) = (dx as f32 - dcx, dy as f32 - dcy);
+                // Inverse of the clockwise rotation.
+                let sx = scx + ox * cos + oy * sin;
+                let sy = scy - ox * sin + oy * cos;
+                let x0 = sx.floor() as i32;
+                let y0 = sy.floor() as i32;
+                let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                // Premultiplied sums, as in `scaled`; neighbours
+                // outside the source contribute nothing, which
+                // is what fades the alpha at the edges.
+                let mut acc = [0f32; 4];
+                for (px, weight) in [
+                    (self.get(x0, y0), (1.0 - fx) * (1.0 - fy)),
+                    (self.get(x0 + 1, y0), fx * (1.0 - fy)),
+                    (self.get(x0, y0 + 1), (1.0 - fx) * fy),
+                    (self.get(x0 + 1, y0 + 1), fx * fy),
+                ] {
+                    let Some(px) = px else { continue };
+                    let a = ((px >> 24) & 0xff) as f32;
+                    acc[0] += a * weight;
+                    for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+                        acc[i + 1] += ((px >> shift) & 0xff) as f32 * a / 255.0 * weight;
+                    }
+                }
+                let a = acc[0].round().clamp(0.0, 255.0) as u32;
+                out.pixels[(dy * dw + dx) as usize] = if a == 0 {
+                    0
+                } else {
+                    let chan = |v: f32| (v * 255.0 / acc[0]).round().clamp(0.0, 255.0) as u32;
+                    (a << 24) | (chan(acc[1]) << 16) | (chan(acc[2]) << 8) | chan(acc[3])
+                };
             }
         }
         out
@@ -792,21 +909,32 @@ impl Canvas {
     /// bounding box — it is not alpha-blended over what was
     /// there, so flips/rotations/moves preserve every pixel
     /// exactly, semi-transparent ones included. Rotate and
-    /// scale keep the selection centre (within a pixel);
-    /// move shifts by whole pixels.
+    /// uniform scale keep the selection centre (within a
+    /// pixel); `ScaleTo` lands in its destination rectangle
+    /// (the drag-handle case); move shifts by whole pixels.
+    ///
+    /// Free-angle rotation is the one exception to replace
+    /// semantics: its fragment is composited over the
+    /// bounding box (after the origin is cleared), so
+    /// anti-aliased edges blend with what is underneath and
+    /// the uncovered corners are left untouched instead of
+    /// being wiped to transparent.
     ///
     /// Returns `None` *without mutating* when the selection
     /// misses the canvas, the scale factor is not finite and
-    /// positive, or the transformed bounding box would leave
-    /// the canvas — contents are never silently clipped.
+    /// positive, the rotation angle is not finite, or the
+    /// transformed bounding box would leave the canvas —
+    /// contents are never silently clipped.
     pub fn transform_region(
         &mut self,
         sel: crate::document::Selection,
         transform: SelectionTransform,
         clear: u32,
     ) -> Option<crate::document::Selection> {
+        let transform = transform.canonical();
         let sel = sel.clipped(self.width, self.height)?;
         let mut frag = self.copy_region(sel)?;
+        let mut composite = false;
         let dest = match transform {
             SelectionTransform::FlipHorizontal => {
                 frag.flip_horizontal();
@@ -824,6 +952,23 @@ impl Canvas {
                 frag.rotate_90_ccw();
                 centred(sel, frag.width, frag.height)
             }
+            SelectionTransform::Rotate(degrees) => {
+                if !degrees.is_finite() {
+                    return None;
+                }
+                if degrees == 180.0 {
+                    // Exact both-flips; resampling would blend
+                    // semi-transparent pixels over the cleared
+                    // origin instead of replacing them.
+                    frag.flip_horizontal();
+                    frag.flip_vertical();
+                    sel
+                } else {
+                    frag = frag.rotated(degrees);
+                    composite = true;
+                    centred(sel, frag.width, frag.height)
+                }
+            }
             SelectionTransform::Scale(factor) => {
                 if !factor.is_finite() || factor <= 0.0 {
                     return None;
@@ -835,6 +980,13 @@ impl Canvas {
                 }
                 frag = frag.scaled((nw as u32).max(1), (nh as u32).max(1));
                 centred(sel, frag.width, frag.height)
+            }
+            SelectionTransform::ScaleTo(dest) => {
+                if dest.width == 0 || dest.height == 0 {
+                    return None;
+                }
+                frag = frag.scaled(dest.width, dest.height);
+                dest
             }
             SelectionTransform::Move(dx, dy) => crate::document::Selection {
                 x: sel.x.checked_add(dx)?,
@@ -856,7 +1008,11 @@ impl Canvas {
             for x in 0..frag.width as i32 {
                 if let Some(px) = frag.get(x, y) {
                     let i = ((dest.y + y) as u32 * self.width + (dest.x + x) as u32) as usize;
-                    self.pixels[i] = px;
+                    self.pixels[i] = if composite {
+                        blend_over(self.pixels[i], px)
+                    } else {
+                        px
+                    };
                 }
             }
         }
@@ -1500,5 +1656,298 @@ mod tests {
             }
         );
         assert_eq!(c.get(1, 0), Some(RED));
+    }
+
+    #[test]
+    fn scale_to_nonuniform_resamples_and_clears_origin() {
+        use crate::document::Selection;
+        // 4x2 pattern scaled into an offset 8x2 destination:
+        // width doubles, height is unchanged, origin clears.
+        let mut c = Canvas::new(16, 16, WHITE);
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 4,
+            height: 2,
+        };
+        for (x, y, px) in [
+            (2, 2, RED),
+            (5, 2, BLACK),
+            (2, 3, 0xff00_ff00),
+            (5, 3, 0xff00_00ff),
+        ] {
+            c.pixels[(y * 16 + x) as usize] = px;
+        }
+        let dest = Selection {
+            x: 6,
+            y: 8,
+            width: 8,
+            height: 2,
+        };
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::ScaleTo(dest), WHITE),
+            Some(dest)
+        );
+        // Corner pixels survive the resample exactly (opaque).
+        assert_eq!(c.get(6, 8), Some(RED));
+        assert_eq!(c.get(13, 8), Some(BLACK));
+        assert_eq!(c.get(6, 9), Some(0xff00_ff00));
+        assert_eq!(c.get(13, 9), Some(0xff00_00ff));
+        // Origin cleared, outside the destination untouched.
+        assert_eq!(c.get(2, 2), Some(WHITE));
+        assert_eq!(c.get(5, 3), Some(WHITE));
+        assert_eq!(c.get(5, 8), Some(WHITE));
+        assert_eq!(c.get(14, 8), Some(WHITE));
+    }
+
+    #[test]
+    fn scale_to_same_rect_is_identity() {
+        use crate::document::Selection;
+        let mut c = Canvas::new(8, 8, WHITE);
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 3,
+            height: 2,
+        };
+        for (x, y, px) in [(2, 2, RED), (4, 2, BLACK), (3, 3, 0xff12_3456)] {
+            c.pixels[(y * 8 + x) as usize] = px;
+        }
+        let before = c.pixels.clone();
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::ScaleTo(sel), WHITE),
+            Some(sel)
+        );
+        assert_eq!(c.pixels, before, "same-rect scale-to is the identity");
+    }
+
+    #[test]
+    fn scale_to_outside_canvas_refused_without_mutation() {
+        use crate::document::Selection;
+        let mut c = Canvas::new(8, 8, WHITE);
+        c.pixels[2 * 8 + 2] = RED;
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 3,
+            height: 2,
+        };
+        let before = c.pixels.clone();
+        for dest in [
+            Selection {
+                x: 6,
+                y: 2,
+                width: 3,
+                height: 2,
+            },
+            Selection {
+                x: -1,
+                y: 2,
+                width: 3,
+                height: 2,
+            },
+            Selection {
+                x: 2,
+                y: 7,
+                width: 3,
+                height: 2,
+            },
+            Selection {
+                x: 2,
+                y: 2,
+                width: 0,
+                height: 2,
+            },
+            Selection {
+                x: 2,
+                y: 2,
+                width: 3,
+                height: 0,
+            },
+        ] {
+            assert_eq!(
+                c.transform_region(sel, SelectionTransform::ScaleTo(dest), WHITE),
+                None,
+                "dest {dest:?}"
+            );
+        }
+        assert_eq!(c.pixels, before, "refused scale-to does not mutate");
+    }
+
+    #[test]
+    fn scale_to_1x1() {
+        use crate::document::Selection;
+        // Downscaling a solid block to a single pixel keeps
+        // the colour and reports the 1x1 destination.
+        let mut c = Canvas::new(8, 8, WHITE);
+        c.rect_shape(2, 2, 5, 5, 1.0, RED, true);
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 4,
+            height: 4,
+        };
+        let dest = Selection {
+            x: 6,
+            y: 6,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::ScaleTo(dest), WHITE),
+            Some(dest)
+        );
+        assert_eq!(c.get(6, 6), Some(RED));
+        assert_eq!(c.get(2, 2), Some(WHITE), "origin cleared");
+    }
+
+    #[test]
+    fn selection_transform_free_angle_rotate() {
+        use crate::document::Selection;
+        // Multiples of 90 degrees are pixel-identical to the
+        // exact paths, semi-transparent pixels included.
+        let pattern = |c: &mut Canvas| {
+            c.pixels[(2 * 8 + 2) as usize] = 0xff10_2030;
+            c.pixels[(2 * 8 + 3) as usize] = 0x80ff_0000;
+            c.pixels[(3 * 8 + 4) as usize] = RED;
+        };
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 3,
+            height: 2,
+        };
+        for (degrees, exact) in [
+            (90.0, SelectionTransform::Rotate90Cw),
+            (-90.0, SelectionTransform::Rotate90Ccw),
+            (450.0, SelectionTransform::Rotate90Cw),
+        ] {
+            let mut a = Canvas::new(8, 8, WHITE);
+            pattern(&mut a);
+            let mut b = a.clone();
+            assert_eq!(
+                a.transform_region(sel, SelectionTransform::Rotate(degrees), WHITE),
+                b.transform_region(sel, exact, WHITE),
+                "{degrees} dest"
+            );
+            assert_eq!(a.pixels, b.pixels, "{degrees} pixels exact");
+        }
+        // 180 is exact both-flips; 0/360 are identity.
+        let mut c = Canvas::new(8, 8, WHITE);
+        pattern(&mut c);
+        let before = c.pixels.clone();
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::Rotate(360.0), WHITE),
+            Some(sel)
+        );
+        assert_eq!(c.pixels, before, "360 identity");
+        c.transform_region(sel, SelectionTransform::Rotate(180.0), WHITE)
+            .unwrap();
+        assert_eq!(c.get(4, 3), Some(0xff10_2030), "180 maps (2,2)->(4,3)");
+        assert_eq!(c.get(3, 3), Some(0x80ff_0000), "semi-transparent exact");
+        assert_eq!(c.get(2, 2), Some(RED));
+
+        // 45 degrees: bbox grows to ceil(4*sqrt2)=6, centre
+        // stays, corners composite (surroundings untouched,
+        // not wiped), interior stays solid, edges anti-alias.
+        let mut c = Canvas::new(16, 16, WHITE);
+        c.rect_shape(6, 6, 9, 9, 1.0, RED, true);
+        let sel = Selection {
+            x: 6,
+            y: 6,
+            width: 4,
+            height: 4,
+        };
+        let dest = c
+            .transform_region(sel, SelectionTransform::Rotate(45.0), WHITE)
+            .unwrap();
+        assert_eq!(
+            dest,
+            Selection {
+                x: 5,
+                y: 5,
+                width: 6,
+                height: 6
+            }
+        );
+        assert_eq!(c.get(5, 5), Some(WHITE), "uncovered corner untouched");
+        assert_eq!(c.get(10, 10), Some(WHITE), "uncovered corner untouched");
+        assert_eq!(c.get(7, 7), Some(RED), "centre solid");
+        let tip = c.get(8, 5).unwrap();
+        assert_ne!(tip, WHITE, "diamond tip reaches top centre: {tip:08x}");
+        assert_eq!(tip >> 16 & 0xff, 0xff, "tip is red-family: {tip:08x}");
+        let edge = c.get(7, 5).unwrap();
+        assert_ne!(edge, WHITE, "edge pixel anti-aliased: {edge:08x}");
+        assert_ne!(edge, RED, "edge pixel anti-aliased: {edge:08x}");
+
+        // Rotating back by the opposite angle roughly
+        // restores a solid block (resampling is lossy, so
+        // pin the centre and the bbox, not every pixel).
+        let back = c
+            .transform_region(dest, SelectionTransform::Rotate(-45.0), WHITE)
+            .unwrap();
+        assert_eq!(
+            c.get(
+                back.x + back.width as i32 / 2,
+                back.y + back.height as i32 / 2
+            ),
+            Some(RED)
+        );
+
+        // Refusals never mutate: non-finite angle, and a
+        // rotation whose bbox would leave the canvas.
+        let before = c.pixels.clone();
+        for degrees in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                c.transform_region(sel, SelectionTransform::Rotate(degrees), WHITE),
+                None,
+                "degrees {degrees}"
+            );
+        }
+        assert_eq!(
+            c.transform_region(
+                Selection {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4
+                },
+                SelectionTransform::Rotate(45.0),
+                WHITE
+            ),
+            None,
+            "bbox would leave the canvas"
+        );
+        assert_eq!(c.pixels, before, "refused rotations do not mutate");
+
+        // Direction: a marker right of centre moves below
+        // centre under +90-equivalent small CW rotation, and
+        // above centre under CCW. Use 45 degrees on a wide
+        // bar so the marker's quadrant is unambiguous.
+        let mut c = Canvas::new(21, 21, WHITE);
+        c.rect_shape(4, 9, 16, 11, 1.0, RED, true);
+        let sel = Selection {
+            x: 4,
+            y: 9,
+            width: 13,
+            height: 3,
+        };
+        let dest = c
+            .transform_region(sel, SelectionTransform::Rotate(45.0), WHITE)
+            .unwrap();
+        // Right end of the bar swings down: bottom-right of
+        // the bbox is red, top-right is not.
+        assert_eq!(
+            c.get(
+                dest.x + dest.width as i32 - 3,
+                dest.y + dest.height as i32 - 3
+            ),
+            Some(RED),
+            "CW: right end down"
+        );
+        assert_eq!(
+            c.get(dest.x + dest.width as i32 - 3, dest.y + 1),
+            Some(WHITE)
+        );
     }
 }

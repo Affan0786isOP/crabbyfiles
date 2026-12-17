@@ -44,7 +44,7 @@
 //!
 //! [`TzKind::NamedUnresolved`]: crate::datetime::TzKind::NamedUnresolved
 
-use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind};
+use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 use crate::model::{
     absolute_trigger_wall, Calendar, CalendarStore, Event, EventStatus, Frequency, RecurrenceRule,
     Reminder, ReminderAction, ReminderRepeat, ReminderTrigger, WeekdayRule, MAX_REMINDER_REPEATS,
@@ -412,13 +412,19 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                     r.by_set_pos.push(pos);
                 }
             }
-            // WKST/BYWEEKNO/BYHOUR/etc: not in the supported subset.
+            "WKST" => {
+                r.week_start = Some(
+                    Weekday::from_ics_code(&v.trim().to_ascii_uppercase())
+                        .ok_or_else(|| err(line, format!("bad WKST entry {v:?}")))?,
+                );
+            }
+            // BYWEEKNO/BYHOUR/etc: not in the supported subset.
             // They are ignored rather than failing the whole import;
             // parse_ics reports them as warnings via this marker.
             other => {
                 return Err(err(
                     line,
-                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYSETPOS)"),
+                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, WKST, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYSETPOS)"),
                 ));
             }
         }
@@ -455,6 +461,9 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     }
     if let Some(until) = rule.until {
         parts.push(format!("UNTIL={}", format_ics_datetime(until, false)));
+    }
+    if let Some(wkst) = rule.week_start {
+        parts.push(format!("WKST={}", wkst.ics_code()));
     }
     if !rule.by_month.is_empty() {
         let v: Vec<String> = rule.by_month.iter().map(|m| m.to_string()).collect();
@@ -1567,11 +1576,12 @@ fn write_ics_method(
             // REPEAT + DURATION always together (RFC 5545), and
             // only for a schedule that actually re-fires as
             // modelled: the count is capped to what expansion
-            // will do, and an invalid interval (fires once,
-            // validate() reports it) exports as a plain alarm
-            // rather than invalid ICS.
+            // will do, and an invalid interval — non-positive or
+            // past the cap (fires once, validate() reports it) —
+            // exports as a plain alarm rather than ICS that
+            // re-import would warn about and drop.
             if let Some(repeat) = reminder.repeat {
-                if repeat.interval_seconds > 0 {
+                if ReminderRepeat::interval_in_range(repeat.interval_seconds) {
                     push_prop(
                         &mut out,
                         format!("REPEAT:{}", repeat.count.min(MAX_REMINDER_REPEATS)),
@@ -1866,6 +1876,71 @@ END:VCALENDAR\r\n";
             "{:?}",
             imp.warnings
         );
+    }
+
+    #[test]
+    fn wkst_import_expand_and_round_trip() {
+        // Google/Outlook-style weekly rule: WKST=SU used to make
+        // the whole recurrence unsupported and drop it on import.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:wkst\n\
+                   DTSTART:20261216T090000\nDTEND:20261216T100000\nSUMMARY:Gym\n\
+                   RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=WE,FR;COUNT=4\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let rule = imp.events[0].recurrence.as_ref().unwrap();
+        assert_eq!(rule.week_start, Some(Weekday::Sun));
+        assert!(
+            rule.describe().contains("week starts Sunday"),
+            "{}",
+            rule.describe()
+        );
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 2, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec![
+                "2026-12-16 09:00",
+                "2026-12-18 09:00",
+                "2026-12-23 09:00",
+                "2026-12-25 09:00"
+            ]
+        );
+        // Export writes WKST back and re-import is identical,
+        // including an explicit WKST=MO (the RFC default, kept
+        // rather than silently normalized away).
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("WKST=SU"), "{text}");
+        let imp2 = parse_ics(&text, "c", "X", "#000000").unwrap();
+        assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
+        let r = parse_rrule("FREQ=WEEKLY;INTERVAL=2;WKST=MO;BYDAY=TU,SU", 1).unwrap();
+        assert_eq!(
+            format_rrule(&r),
+            "FREQ=WEEKLY;INTERVAL=2;WKST=MO;BYDAY=TU,SU"
+        );
+        // A rule without WKST exports without one (default Monday).
+        let r = parse_rrule("FREQ=WEEKLY;BYDAY=MO", 1).unwrap();
+        assert_eq!(r.week_start, None);
+        assert_eq!(format_rrule(&r), "FREQ=WEEKLY;BYDAY=MO");
+        // Malformed WKST values are errors, never silently dropped.
+        for bad in [
+            "FREQ=WEEKLY;WKST=XX",
+            "FREQ=WEEKLY;WKST=",
+            "FREQ=WEEKLY;WKST=SU,MO",
+            "FREQ=WEEKLY;WKST=1SU",
+        ] {
+            assert!(parse_rrule(bad, 7).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2392,6 +2467,79 @@ END:VCALENDAR\r\n";
                 imp.warnings
             );
         }
+    }
+
+    #[test]
+    fn valarm_repeat_related_end_and_duration_forms() {
+        // RELATED=END composes with REPEAT: the initial firing is
+        // end-relative (15 min before the 16:00 end), repeats
+        // follow at DURATION intervals from there.
+        let imp = import_alarm("TRIGGER;RELATED=END:-PT15M\nREPEAT:2\nDURATION:PT5M");
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let due = store_of(&imp).reminders_between(
+            DateTime::at(d(2026, 12, 16), 0, 0),
+            DateTime::at(d(2026, 12, 17), 0, 0),
+        );
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec!["2026-12-16 15:45", "2026-12-16 15:50", "2026-12-16 15:55"]
+        );
+        // Week and combined date+time DURATION forms import as
+        // exact second intervals and round-trip.
+        for (duration, seconds) in [("P1W", 7 * 86_400), ("P1DT2H30M", 95_400)] {
+            let imp = import_alarm(&format!("TRIGGER:-PT15M\nREPEAT:1\nDURATION:{duration}"));
+            assert!(imp.warnings.is_empty(), "{duration}: {:?}", imp.warnings);
+            assert_eq!(
+                imp.events[0].reminders[0].repeat,
+                Some(ReminderRepeat {
+                    count: 1,
+                    interval_seconds: seconds
+                }),
+                "{duration}"
+            );
+            let text = write_ics(
+                &imp.calendar,
+                &imp.events,
+                DateTime::at(d(2026, 12, 15), 12, 0),
+            );
+            let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+            assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+            assert!(imp2.warnings.is_empty(), "{:?}", imp2.warnings);
+        }
+    }
+
+    #[test]
+    fn valarm_repeat_over_cap_interval_warns_and_exports_plain() {
+        // Import: an interval past the cap warns and fires once,
+        // like the other invalid combos.
+        let imp = import_alarm("TRIGGER:-PT15M\nREPEAT:2\nDURATION:P9999D");
+        assert_eq!(imp.events[0].reminders[0].repeat, None);
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("maximum repeat interval")),
+            "{:?}",
+            imp.warnings
+        );
+        // Export: a programmatically-built over-cap interval
+        // (validate() reports it, expansion fires once) must not
+        // write a REPEAT/DURATION pair that re-import would warn
+        // about and drop; it exports as a plain alarm.
+        let mut imp = import_alarm("TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT5M");
+        imp.events[0].reminders[0].repeat = Some(ReminderRepeat {
+            count: 2,
+            interval_seconds: MAX_REMINDER_REPEAT_INTERVAL_SECONDS + 1,
+        });
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(!text.contains("REPEAT:"), "{text}");
+        assert!(!text.contains("DURATION:"), "{text}");
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders[0].repeat, None);
+        assert!(imp2.warnings.is_empty(), "{:?}", imp2.warnings);
     }
 
     #[test]

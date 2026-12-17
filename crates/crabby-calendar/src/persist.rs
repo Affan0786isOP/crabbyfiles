@@ -889,6 +889,34 @@ mod tests {
     }
 
     #[test]
+    fn wkst_rule_survives_store_round_trip() {
+        // The store shares the ICS RRULE text, so an explicit
+        // WKST persists losslessly.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut event = Event::new(
+            "wk",
+            "work",
+            "Biweekly",
+            dt(2026, 12, 15, 9, 0),
+            dt(2026, 12, 15, 10, 0),
+        );
+        let mut rule = RecurrenceRule::every(Frequency::Weekly, 2);
+        rule.count = Some(4);
+        rule.by_weekday = vec![
+            WeekdayRule::every(Weekday::Tue),
+            WeekdayRule::every(Weekday::Sun),
+        ];
+        rule.week_start = Some(Weekday::Sun);
+        event.recurrence = Some(rule);
+        store.add_event(event);
+        let text = serialize_store(&store);
+        assert!(text.contains("WKST=SU"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, store);
+    }
+
+    #[test]
     fn reminder_repeat_suffix_and_old_shape() {
         // Plain alarms keep the original v1 record shape; a
         // repeating alarm appends count + interval seconds.

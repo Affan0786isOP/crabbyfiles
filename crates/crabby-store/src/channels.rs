@@ -178,6 +178,12 @@ pub fn rollout_bucket(app_id: &str, device_id: &str) -> u8 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OfferDecision {
     Offer,
+    /// Installed build is below the signed security floor.
+    /// Offered despite pin/skip/hold/rollout deferral; the
+    /// user still chooses to install (no silent updates).
+    SecurityUpdate {
+        floor: Version,
+    },
     ChannelMismatch {
         manifest_channel: String,
     },
@@ -197,11 +203,17 @@ pub enum OfferDecision {
 
 impl OfferDecision {
     pub fn is_offer(&self) -> bool {
-        matches!(self, OfferDecision::Offer)
+        matches!(
+            self,
+            OfferDecision::Offer | OfferDecision::SecurityUpdate { .. }
+        )
     }
     pub fn label(&self) -> String {
         match self {
             OfferDecision::Offer => "Update available".into(),
+            OfferDecision::SecurityUpdate { floor } => {
+                format!("Security update required (installed build is below the v{floor} floor)")
+            }
             OfferDecision::ChannelMismatch { manifest_channel } => {
                 format!("Manifest is for the {manifest_channel} channel")
             }
@@ -217,6 +229,8 @@ impl OfferDecision {
 
 /// Decide one offer under policy. Check order is deliberate:
 /// channel first (a wrong-channel manifest is not ours to act on),
+/// then the signed security floor (a below-floor build is not a
+/// deferral preference; it overrides pin/skip/hold/rollout),
 /// then explicit user choices (pin/skip/hold), then rollout.
 pub fn evaluate_offer(
     offer: &UpdateOffer,
@@ -227,6 +241,14 @@ pub fn evaluate_offer(
     if !policy.channel.accepts(manifest_channel) {
         return OfferDecision::ChannelMismatch {
             manifest_channel: manifest_channel.name().to_string(),
+        };
+    }
+    if offer.below_security_floor() {
+        return OfferDecision::SecurityUpdate {
+            floor: offer
+                .security_floor
+                .clone()
+                .expect("below floor implies a floor"),
         };
     }
     if let Some(pin) = policy.pinned.get(&offer.app_id) {
@@ -508,6 +530,7 @@ mod tests {
             size_bytes: 1000,
             release_notes: String::new(),
             delta_size_bytes: None,
+            security_floor: None,
         }
     }
 
@@ -603,6 +626,41 @@ mod tests {
     }
 
     #[test]
+    fn security_floor_overrides_deferral_not_channel() {
+        // Installed 1.0.0, floor 1.1.0, available 1.2.0, with
+        // every deferral active at once: pin, skip, hold, wave.
+        let mut o = offer("crabby-notes", "1.0.0", "1.2.0");
+        o.security_floor = Some(v("1.1.0"));
+        let mut policy = UpdatePolicy {
+            device_id: "device-42".into(),
+            rollout_percent: 0,
+            hold_until_unix: Some(200),
+            ..Default::default()
+        };
+        policy.pinned.insert("crabby-notes".into(), v("1.0.0"));
+        policy.skipped.insert("crabby-notes".into(), v("1.2.0"));
+        let decision = evaluate_offer(&o, &Channel::Stable, &policy, 100);
+        assert_eq!(
+            decision,
+            OfferDecision::SecurityUpdate { floor: v("1.1.0") }
+        );
+        assert!(decision.is_offer());
+        assert!(decision.label().contains("below the v1.1.0 floor"));
+        // Wrong channel still wins: not our manifest to act on.
+        assert!(matches!(
+            evaluate_offer(&o, &Channel::Beta, &policy, 100),
+            OfferDecision::ChannelMismatch { .. }
+        ));
+        // At the floor the same deferrals apply normally again.
+        let mut at_floor = offer("crabby-notes", "1.1.0", "1.2.0");
+        at_floor.security_floor = Some(v("1.1.0"));
+        assert!(matches!(
+            evaluate_offer(&at_floor, &Channel::Stable, &policy, 100),
+            OfferDecision::Pinned { .. }
+        ));
+    }
+
+    #[test]
     fn rollout_bucket_is_deterministic_and_gated() {
         let bucket = rollout_bucket("crabby-notes", "device-42");
         assert_eq!(bucket, rollout_bucket("crabby-notes", "device-42"));
@@ -641,6 +699,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "crabby-notes".into(),
                 version: v(version),
@@ -649,6 +708,7 @@ mod tests {
                 url: "https://example.invalid/notes.bin".into(),
                 release_notes: String::new(),
                 deltas: Vec::new(),
+                security_floor: None,
             }],
         }
     }

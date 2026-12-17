@@ -23,7 +23,13 @@
 //!   evaluated against [`Document::media_env`], `@supports`
 //!   against the applied property set, `@layer` flattened, and
 //!   `@container` approximated against the viewport; cascade by
-//!   specificity then order; inherited text properties; box model
+//!   specificity then order; CSS custom properties (`--name`,
+//!   case-sensitive, inherited) with `var()` substitution,
+//!   fallbacks and cycle detection (CSS Variables 1: a cyclic or
+//!   unresolvable custom property is guaranteed-invalid, and a
+//!   declaration whose substitution fails is invalid at
+//!   computed-value time, i.e. `unset`); inherited text
+//!   properties; box model
 //!   (margin/padding/width/height/max-width/border/background/
 //!   border-radius with elliptical/percentage radii, overlap
 //!   scaling, and rounded overflow clipping),
@@ -84,7 +90,13 @@
 //! not wired (SERVICE_WORKER.md); no transforms; flex
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
-//! synchronous fetch. SVG images decode via the render crate's
+//! synchronous fetch. Custom properties have no `@property`
+//! registration and no JS `getComputedStyle`/`style.setProperty`
+//! surface yet, `revert` on a custom property approximates as
+//! `inherit`, and a substituted value that is invalid for its
+//! property (e.g. `color: var(--length)`) leaves the earlier
+//! cascaded value instead of unsetting. SVG images decode via
+//! the render crate's
 //! SVG subset (shapes/paths/gradients/use; no text/filters). Form widgets are
 //! interactive and GET/POST (urlencoded) submission is wired in
 //! the shell; cookies/cache are real (see above).
@@ -3083,6 +3095,12 @@ fn supports_condition(cond: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Custom properties are supported (any `--name` test, and
+    // a `var()` value on a known property below, since the
+    // property check is what this evaluator decides).
+    if is_custom_property_name(&property) {
+        return true;
+    }
     // Properties apply_declarations understands (keep in sync).
     const KNOWN: &[&str] = &[
         "color",
@@ -3663,6 +3681,7 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
     // url(data:font/woff;base64,...) values survive intact.
     let mut decls: Vec<&str> = Vec::new();
     let mut depth = 0i32;
+    let mut brace_depth = 0i32;
     let mut quote: Option<char> = None;
     let mut start = 0usize;
     for (i, ch) in text.char_indices() {
@@ -3676,7 +3695,12 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
                 '"' | '\'' => quote = Some(ch),
                 '(' => depth += 1,
                 ')' => depth -= 1,
-                ';' if depth <= 0 => {
+                // A custom property value may carry a `{...}`
+                // block; semicolons inside it are value, not
+                // declaration separators.
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                ';' if depth <= 0 && brace_depth <= 0 => {
                     decls.push(&text[start..i]);
                     start = i + 1;
                 }
@@ -3689,17 +3713,31 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|decl| {
             let (name, value) = decl.split_once(':')?;
-            let name = name.trim().to_ascii_lowercase();
-            let value = value
-                .trim()
-                .strip_suffix("!important")
-                .unwrap_or(value.trim())
-                .trim()
-                .to_string();
-            if name.is_empty() || value.is_empty() {
+            let raw_name = name.trim();
+            // Custom property names are case-sensitive
+            // (`--Brand` is not `--brand`); every other
+            // property name is ASCII case-insensitive.
+            let name = if raw_name.starts_with("--") {
+                raw_name.to_string()
+            } else {
+                raw_name.to_ascii_lowercase()
+            };
+            let mut value = value.trim();
+            // `!important` / `! important`, any case. A quoted
+            // value ending in the literal text keeps it: the
+            // suffix check then sees the closing quote first.
+            let lower = value.to_ascii_lowercase();
+            if lower.ends_with("!important") {
+                value = value[..value.len() - "!important".len()].trim_end();
+            } else if lower.ends_with("! important") {
+                value = value[..value.len() - "! important".len()].trim_end();
+            }
+            // An empty custom property value (`--x:;`) is a
+            // real value; an empty ordinary value is not.
+            if name.is_empty() || (value.is_empty() && !name.starts_with("--")) {
                 None
             } else {
-                Some((name, value))
+                Some((name, value.to_string()))
             }
         })
         .collect()
@@ -4346,6 +4384,15 @@ pub struct ComputedStyle {
     /// overflow, the descendant clip shape.
     pub border_radius: BorderRadius,
     pub monospace: bool,
+    /// CSS custom properties in scope for this element
+    /// (inherited, then this element's cascade), already
+    /// `var()`-substituted at computed-value time. `None` is
+    /// the guaranteed-invalid value (`initial`, a reference
+    /// cycle, or an unresolvable reference with no fallback):
+    /// `var(--name, fallback)` uses the fallback and a bare
+    /// `var(--name)` makes its declaration invalid at
+    /// computed-value time. Names keep their authored case.
+    pub custom_properties: Vec<(String, Option<String>)>,
 }
 
 impl Default for ComputedStyle {
@@ -4413,6 +4460,7 @@ impl Default for ComputedStyle {
             border_color: None,
             border_radius: BorderRadius::default(),
             monospace: false,
+            custom_properties: Vec::new(),
         }
     }
 }
@@ -4480,6 +4528,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
         align: parent.align,
         line_height: parent.line_height,
         monospace: parent.monospace,
+        custom_properties: parent.custom_properties.clone(),
         ..ComputedStyle::default()
     };
     let tag = el.tag.as_str();
@@ -4716,9 +4765,445 @@ fn parse_corner_radius(v: &str, font_size: f32) -> Option<(RadiusValue, RadiusVa
     }
 }
 
-fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
+/// A custom property name: `--` plus at least one ident
+/// character. Names are case-sensitive; escapes in names are
+/// outside this subset (such a declaration is dropped, and a
+/// `var()` naming one is invalid at computed-value time).
+fn is_custom_property_name(name: &str) -> bool {
+    name.len() > 2
+        && name.starts_with("--")
+        && name[2..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
+}
+
+/// Substitute every `var(--name)` / `var(--name, fallback)` in
+/// `value` (CSS Variables 1 section 3). `lookup` returns the
+/// custom property's computed value, or `None` when it is
+/// undefined or guaranteed-invalid, in which case the
+/// fallback (itself substituted, commas and nested `var()`
+/// included) is used. No fallback, a malformed `var()`, or
+/// nesting/output past the caps makes the whole substitution
+/// fail: the declaration is invalid at computed-value time.
+/// `var(` inside a quoted string is text, not a reference,
+/// and a longer function name ending in `var` is not `var()`.
+fn substitute_vars(
+    value: &str,
+    lookup: &mut dyn FnMut(&str) -> Option<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            // Copy the whole UTF-8 char, honouring backslash
+            // escapes so `\"` does not end the string.
+            let ch_len = utf8_len(b);
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+            if b == b'\\' && i < bytes.len() {
+                let esc_len = utf8_len(bytes[i]);
+                out.push_str(&value[i..i + esc_len]);
+                i += esc_len;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let is_var = (b == b'v' || b == b'V')
+            && value[i..].len() >= 4
+            && value[i + 1..i + 3].eq_ignore_ascii_case("ar")
+            && bytes[i + 3] == b'('
+            && !out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !is_var {
+            let ch_len = utf8_len(b);
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        // Parse `var( --name [, fallback] )`.
+        let mut j = i + 4;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let name_start = j;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric()
+                || bytes[j] == b'-'
+                || bytes[j] == b'_'
+                || bytes[j] >= 0x80)
+        {
+            j += 1;
+        }
+        let name = &value[name_start..j];
+        if !is_custom_property_name(name) {
+            return None;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let (fallback, end) = match bytes.get(j) {
+            Some(b')') => (None, j + 1),
+            Some(b',') => {
+                // Fallback runs to the matching close paren;
+                // it may contain commas and nested functions.
+                let fb_start = j + 1;
+                let mut depth_paren = 1i32;
+                let mut k = fb_start;
+                let mut fb_quote: Option<u8> = None;
+                while k < bytes.len() && depth_paren > 0 {
+                    let c = bytes[k];
+                    match fb_quote {
+                        Some(q) => {
+                            if c == b'\\' {
+                                k += 1;
+                            } else if c == q {
+                                fb_quote = None;
+                            }
+                        }
+                        None => match c {
+                            b'"' | b'\'' => fb_quote = Some(c),
+                            b'(' => depth_paren += 1,
+                            b')' => depth_paren -= 1,
+                            _ => {}
+                        },
+                    }
+                    k += 1;
+                }
+                if depth_paren != 0 {
+                    return None;
+                }
+                (Some(value[fb_start..k - 1].trim()), k)
+            }
+            _ => return None,
+        };
+        match lookup(name) {
+            Some(resolved) => out.push_str(&resolved),
+            None => {
+                let fallback = fallback?;
+                out.push_str(&substitute_vars(fallback, lookup, depth + 1)?);
+            }
+        }
+        if out.len() > 64 * 1024 {
+            // Doubling chains (`--a: var(--b) var(--b)` ...)
+            // must not expand without bound.
+            return None;
+        }
+        i = end;
+    }
+    Some(out)
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Resolve the custom properties declared on this element:
+/// substitute `var()` references in their values against the
+/// full in-scope map (inherited values arrive already
+/// substituted, so a child overriding `--b` does not change
+/// an inherited `--a: var(--b)`). Every property in a
+/// reference cycle becomes guaranteed-invalid, fallbacks at
+/// the reference site inside the cycle do not rescue it, and
+/// an unresolvable reference without a fallback does the
+/// same (CSS Variables 1 sections 2.2-2.3).
+fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &[String]) {
+    use std::collections::{HashMap, HashSet};
+    struct Resolver {
+        raw: Vec<(String, Option<String>)>,
+        memo: HashMap<String, Option<String>>,
+        cyclic: HashSet<String>,
+    }
+    impl Resolver {
+        fn resolve(&mut self, name: &str, stack: &mut Vec<String>) -> Option<String> {
+            if let Some(done) = self.memo.get(name) {
+                return done.clone();
+            }
+            if let Some(pos) = stack.iter().position(|n| n == name) {
+                for member in &stack[pos..] {
+                    self.cyclic.insert(member.clone());
+                }
+                return None;
+            }
+            let raw = self
+                .raw
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| v.clone());
+            let Some(raw) = raw else {
+                // Undefined or guaranteed-invalid already.
+                self.memo.insert(name.to_string(), None);
+                return None;
+            };
+            if stack.len() >= 128 {
+                return None;
+            }
+            stack.push(name.to_string());
+            let substituted = {
+                let mut lookup = |n: &str| self.resolve(n, stack);
+                substitute_vars(&raw, &mut lookup, 0)
+            };
+            stack.pop();
+            let result = if self.cyclic.contains(name) {
+                None
+            } else {
+                substituted
+            };
+            self.memo.insert(name.to_string(), result.clone());
+            result
+        }
+    }
+    let mut resolver = Resolver {
+        raw: props.to_vec(),
+        memo: HashMap::new(),
+        cyclic: HashSet::new(),
+    };
+    for name in declared {
+        let mut stack = Vec::new();
+        resolver.resolve(name, &mut stack);
+    }
+    for (name, value) in props.iter_mut() {
+        if declared.iter().any(|d| d == name) {
+            if let Some(resolved) = resolver.memo.get(name) {
+                *value = resolved.clone();
+            }
+        }
+    }
+}
+
+/// Invalid at computed-value time: the property computes to
+/// `unset` (inherited value for inherited properties, initial
+/// otherwise), and the earlier cascaded declaration does not
+/// revive. `snapshot` is the style before this element's
+/// declarations (UA + inherited), which is exactly that
+/// unset value in this engine's model.
+fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str) {
+    match name {
+        "color" => style.color = snapshot.color,
+        "background" | "background-color" => style.background = snapshot.background,
+        "font-size" => style.font_size = snapshot.font_size,
+        "font-weight" => style.bold = snapshot.bold,
+        "font-style" => style.italic = snapshot.italic,
+        "font-family" => {
+            style.font_family = snapshot.font_family.clone();
+            style.monospace = snapshot.monospace;
+        }
+        "text-align" => style.align = snapshot.align,
+        "text-decoration" | "text-decoration-line" => style.underline = snapshot.underline,
+        "display" | "visibility" => style.display = snapshot.display,
+        "margin" => {
+            style.margin = snapshot.margin;
+            style.margin_auto_lr = snapshot.margin_auto_lr;
+        }
+        "margin-top" => style.margin[0] = snapshot.margin[0],
+        "margin-right" => style.margin[1] = snapshot.margin[1],
+        "margin-bottom" => style.margin[2] = snapshot.margin[2],
+        "margin-left" => style.margin[3] = snapshot.margin[3],
+        "padding" => style.padding = snapshot.padding,
+        "padding-top" => style.padding[0] = snapshot.padding[0],
+        "padding-right" => style.padding[1] = snapshot.padding[1],
+        "padding-bottom" => style.padding[2] = snapshot.padding[2],
+        "padding-left" => style.padding[3] = snapshot.padding[3],
+        "width" => {
+            style.width = snapshot.width;
+            style.width_pct = snapshot.width_pct;
+        }
+        "height" | "max-height" => {
+            style.height = snapshot.height;
+            style.height_pct = snapshot.height_pct;
+        }
+        "max-width" => style.max_width = snapshot.max_width,
+        "min-width" => style.min_width = snapshot.min_width,
+        "min-height" => style.min_height = snapshot.min_height,
+        "line-height" => style.line_height = snapshot.line_height,
+        "border" | "border-top" | "border-bottom" | "border-width" | "border-color" => {
+            style.border_width = snapshot.border_width;
+            style.border_color = snapshot.border_color;
+        }
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-start-start-radius"
+        | "border-top-right-radius"
+        | "border-start-end-radius"
+        | "border-bottom-right-radius"
+        | "border-end-end-radius"
+        | "border-bottom-left-radius"
+        | "border-end-start-radius" => style.border_radius = snapshot.border_radius,
+        "flex-direction" | "flex-flow" => {
+            style.flex_direction = snapshot.flex_direction;
+            style.flex_wrap = snapshot.flex_wrap;
+        }
+        "flex-wrap" => style.flex_wrap = snapshot.flex_wrap,
+        "justify-content" | "place-content" => {
+            style.justify = snapshot.justify;
+            style.align_content = snapshot.align_content;
+        }
+        "align-items" => style.align_items = snapshot.align_items,
+        "align-self" => style.align_self = snapshot.align_self,
+        "align-content" => style.align_content = snapshot.align_content,
+        "justify-items" => style.justify_items = snapshot.justify_items,
+        "justify-self" => style.justify_self = snapshot.justify_self,
+        "place-items" => {
+            style.align_items = snapshot.align_items;
+            style.justify_items = snapshot.justify_items;
+        }
+        "place-self" => {
+            style.align_self = snapshot.align_self;
+            style.justify_self = snapshot.justify_self;
+        }
+        "gap" => {
+            style.gap_row = snapshot.gap_row;
+            style.gap_col = snapshot.gap_col;
+        }
+        "row-gap" => style.gap_row = snapshot.gap_row,
+        "column-gap" => style.gap_col = snapshot.gap_col,
+        "flex-grow" => style.flex_grow = snapshot.flex_grow,
+        "flex-shrink" => style.flex_shrink = snapshot.flex_shrink,
+        "flex-basis" => {
+            style.flex_basis = snapshot.flex_basis;
+            style.flex_basis_pct = snapshot.flex_basis_pct;
+        }
+        "flex" => {
+            style.flex_grow = snapshot.flex_grow;
+            style.flex_shrink = snapshot.flex_shrink;
+            style.flex_basis = snapshot.flex_basis;
+            style.flex_basis_pct = snapshot.flex_basis_pct;
+        }
+        "order" => style.order = snapshot.order,
+        "grid-template-columns" => style.grid_cols = snapshot.grid_cols.clone(),
+        "grid-template-rows" => style.grid_rows = snapshot.grid_rows.clone(),
+        "grid-column" => {
+            style.grid_col_start = snapshot.grid_col_start;
+            style.grid_col_end = snapshot.grid_col_end;
+            style.grid_col_span = snapshot.grid_col_span;
+        }
+        "grid-column-start" => style.grid_col_start = snapshot.grid_col_start,
+        "grid-column-end" => style.grid_col_end = snapshot.grid_col_end,
+        "grid-row" => {
+            style.grid_row_start = snapshot.grid_row_start;
+            style.grid_row_end = snapshot.grid_row_end;
+            style.grid_row_span = snapshot.grid_row_span;
+        }
+        "grid-row-start" => style.grid_row_start = snapshot.grid_row_start,
+        "grid-row-end" => style.grid_row_end = snapshot.grid_row_end,
+        "grid-area" => style.grid_area = snapshot.grid_area.clone(),
+        "grid-template-areas" => style.grid_areas = snapshot.grid_areas.clone(),
+        "grid-auto-flow" => {
+            style.grid_auto_flow_column = snapshot.grid_auto_flow_column;
+            style.grid_auto_flow_dense = snapshot.grid_auto_flow_dense;
+        }
+        "position" => style.position = snapshot.position,
+        "float" => style.float = snapshot.float,
+        "clear" => style.clear = snapshot.clear,
+        "top" => style.offsets[0] = snapshot.offsets[0],
+        "right" => style.offsets[1] = snapshot.offsets[1],
+        "bottom" => style.offsets[2] = snapshot.offsets[2],
+        "left" => style.offsets[3] = snapshot.offsets[3],
+        "inset" => style.offsets = snapshot.offsets,
+        "z-index" => style.z_index = snapshot.z_index,
+        "overflow" | "overflow-x" | "overflow-y" => {
+            style.overflow_x = snapshot.overflow_x;
+            style.overflow_y = snapshot.overflow_y;
+            style.overflow_bfc = snapshot.overflow_bfc;
+        }
+        "contain" => style.contain = snapshot.contain,
+        "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-size" => {
+            style.contain_intrinsic_w = snapshot.contain_intrinsic_w;
+            style.contain_intrinsic_h = snapshot.contain_intrinsic_h;
+        }
+        _ => {}
+    }
+}
+
+/// Apply one element's cascaded declarations (all matched
+/// rules in cascade order, then inline style). Custom
+/// properties are collected first regardless of declaration
+/// order, because `var()` substitution happens at
+/// computed-value time against the element's final custom
+/// property values: `.a { color: var(--c) } .a { --c: red }`
+/// is red. `inherited_custom` is the parent's computed map,
+/// for `inherit`/`unset` on a custom property.
+fn apply_declarations(
+    style: &mut ComputedStyle,
+    decls: &[(String, String)],
+    inherited_custom: &[(String, Option<String>)],
+) {
+    let mut declared: Vec<String> = Vec::new();
     for (name, value) in decls {
-        let v = value.as_str();
+        if !is_custom_property_name(name) {
+            continue;
+        }
+        if !declared.contains(name) {
+            declared.push(name.clone());
+        }
+        let set = |style: &mut ComputedStyle, v: Option<String>| {
+            if let Some(slot) = style.custom_properties.iter_mut().find(|(n, _)| n == name) {
+                slot.1 = v;
+            } else {
+                style.custom_properties.push((name.clone(), v));
+            }
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            // `initial` is the guaranteed-invalid value.
+            "initial" => set(style, None),
+            // Custom properties are inherited by default, so
+            // `unset` is `inherit`; `revert`/`revert-layer`
+            // approximate as `inherit` (no origin tracking).
+            "inherit" | "unset" | "revert" | "revert-layer" => {
+                match inherited_custom.iter().find(|(n, _)| n == name) {
+                    Some((_, v)) => set(style, v.clone()),
+                    None => style.custom_properties.retain(|(n, _)| n != name),
+                }
+            }
+            _ => set(style, Some(value.trim().to_string())),
+        }
+    }
+    if !declared.is_empty() {
+        resolve_custom_properties(&mut style.custom_properties, &declared);
+    }
+    let snapshot = style.clone();
+    for (name, value) in decls {
+        if is_custom_property_name(name) {
+            continue;
+        }
+        let substituted = {
+            let props = &style.custom_properties;
+            let mut lookup = |n: &str| {
+                props
+                    .iter()
+                    .find(|(p, _)| p == n)
+                    .and_then(|(_, v)| v.clone())
+            };
+            substitute_vars(value, &mut lookup, 0)
+        };
+        let Some(substituted) = substituted.filter(|v| !v.trim().is_empty()) else {
+            restore_unset(style, &snapshot, name);
+            continue;
+        };
+        let v = substituted.as_str();
         match name.as_str() {
             "color" => {
                 if let Some(c) = CssColor::parse(v) {
@@ -5559,12 +6044,17 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
         }
     }
     matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
-    for (_, _, decls) in matched {
-        apply_declarations(&mut style, decls);
+    // One cascade-ordered list, applied in a single call so
+    // `var()` sees custom properties from every matched rule
+    // and the inline style, wherever they were declared.
+    let mut decls: Vec<(String, String)> = Vec::new();
+    for (_, _, rule_decls) in matched {
+        decls.extend(rule_decls.iter().cloned());
     }
     if let Some(inline) = el.attr("style") {
-        apply_declarations(&mut style, &parse_declarations(inline));
+        decls.extend(parse_declarations(inline));
     }
+    apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
 }
 
@@ -14009,14 +14499,18 @@ mod tests {
         // Cascade: a later invalid declaration drops whole and
         // the earlier value stands; a later valid one wins.
         let mut style = ComputedStyle::default();
-        apply_declarations(&mut style, &parse_declarations("contain: layout paint"));
+        apply_declarations(
+            &mut style,
+            &parse_declarations("contain: layout paint"),
+            &[],
+        );
         assert!(style.contain.layout && style.contain.paint);
-        apply_declarations(&mut style, &parse_declarations("contain: bogus"));
+        apply_declarations(&mut style, &parse_declarations("contain: bogus"), &[]);
         assert!(
             style.contain.layout && style.contain.paint,
             "invalid dropped"
         );
-        apply_declarations(&mut style, &parse_declarations("contain: none"));
+        apply_declarations(&mut style, &parse_declarations("contain: none"), &[]);
         assert_eq!(style.contain, Containment::NONE);
         // Not inherited: a child of a contained parent computes
         // to none.
@@ -14054,6 +14548,210 @@ mod tests {
         // @supports knows the property now.
         assert!(supports_condition("(contain: layout)"));
         assert!(supports_condition("(contain-intrinsic-size: 10px)"));
+    }
+
+    #[test]
+    fn custom_properties_var_substitution_and_cycles() {
+        // Direct cascade: definition order does not matter,
+        // names are case-sensitive, fallbacks nest, and a
+        // multi-token value substitutes into a shorthand.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "color: var(--Brand); --brand: rgb(9, 9, 9); \
+                 --Brand: rgb(1, 2, 3); --pad: 4px 8px; \
+                 margin: var(--pad); \
+                 background-color: var(--missing, var(--also-missing, rgb(4, 5, 6))); \
+                 width: VAR(--w, 120px)",
+            ),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(1, 2, 3), "case-sensitive name");
+        assert_eq!(style.margin, [4.0, 8.0, 4.0, 8.0]);
+        assert_eq!(style.background, Some(CssColor::rgb(4, 5, 6)));
+        assert_eq!(style.width, Some(120.0), "VAR() is var()");
+
+        // A bare unresolvable var() is invalid at
+        // computed-value time: the property unsets and the
+        // earlier cascaded declaration does not revive.
+        let mut style = ComputedStyle {
+            color: CssColor::rgb(7, 7, 7),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations("color: rgb(200, 0, 0); color: var(--nope)"),
+            &[],
+        );
+        assert_eq!(
+            style.color,
+            CssColor::rgb(7, 7, 7),
+            "IACVT unsets to inherited, red does not revive"
+        );
+        // Empty custom value and empty fallback substitute to
+        // nothing, which is likewise IACVT for color.
+        let mut style = ComputedStyle {
+            color: CssColor::rgb(7, 7, 7),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations("--e:; color: rgb(200, 0, 0); color: var(--e)"),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(7, 7, 7));
+        // Malformed var() is IACVT, not a literal.
+        let mut style = ComputedStyle {
+            color: CssColor::rgb(7, 7, 7),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations("color: rgb(200, 0, 0); color: var(brand)"),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(7, 7, 7));
+        // A quoted var( is text.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations("--x: serif; font-family: \"var(--x)\""),
+            &[],
+        );
+        assert_eq!(style.font_family, vec!["var(--x)".to_string()]);
+
+        // Cycles: every member is guaranteed-invalid even
+        // with fallbacks inside the cycle; a fallback at the
+        // use site still rescues.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "--a: var(--b, rgb(1, 1, 1)); --b: var(--a, rgb(2, 2, 2)); \
+                 --self: var(--self, rgb(3, 3, 3)); \
+                 color: var(--a, rgb(10, 20, 30)); \
+                 background-color: var(--self, rgb(40, 50, 60))",
+            ),
+            &[],
+        );
+        assert_eq!(style.color, CssColor::rgb(10, 20, 30));
+        assert_eq!(style.background, Some(CssColor::rgb(40, 50, 60)));
+        let lookup = |n: &str| {
+            style
+                .custom_properties
+                .iter()
+                .find(|(p, _)| p == n)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(lookup("--a"), Some(None), "cycle member invalid");
+        assert_eq!(lookup("--b"), Some(None), "cycle member invalid");
+        assert_eq!(lookup("--self"), Some(None), "self cycle invalid");
+
+        // Keywords: initial is guaranteed-invalid, inherit /
+        // unset take the parent's computed value.
+        let inherited = vec![("--c".to_string(), Some("rgb(11, 22, 33)".to_string()))];
+        let mut style = ComputedStyle {
+            custom_properties: inherited.clone(),
+            ..ComputedStyle::default()
+        };
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "--c: rgb(99, 99, 99); --c: inherit; \
+                 --d: initial; color: var(--c); \
+                 background-color: var(--d, rgb(1, 1, 1))",
+            ),
+            &inherited,
+        );
+        assert_eq!(style.color, CssColor::rgb(11, 22, 33));
+        assert_eq!(style.background, Some(CssColor::rgb(1, 1, 1)));
+
+        // Doubling chains hit the output cap and go invalid
+        // instead of expanding without bound.
+        let mut decls = String::from("--a0: xxxxxxxx;");
+        for i in 1..16 {
+            decls.push_str(&format!("--a{i}: var(--a{}) var(--a{});", i - 1, i - 1));
+        }
+        decls.push_str("color: var(--a15, rgb(5, 5, 5))");
+        let mut style = ComputedStyle::default();
+        apply_declarations(&mut style, &parse_declarations(&decls), &[]);
+        assert_eq!(style.color, CssColor::rgb(5, 5, 5), "cap -> fallback");
+
+        // @supports knows custom properties and var() values.
+        assert!(supports_condition("(--brand: red)"));
+        assert!(supports_condition("(color: var(--brand))"));
+    }
+
+    #[test]
+    fn custom_properties_inherit_resolved_values() {
+        // :root defines, descendants inherit; a child override
+        // applies to its subtree. An inherited --a: var(--b)
+        // keeps the value resolved where it was declared, so
+        // the child's --b override does not rewrite it.
+        let doc = parse_html(
+            "<html><head><style>\
+             :root { --b: rgb(255, 0, 0); --a: var(--b); --w: 90px; }\
+             .kid { --b: rgb(0, 0, 255); color: var(--a); \
+                    background-color: var(--b); width: var(--w); }\
+             .late { color: var(--c); } .late { --c: rgb(0, 128, 0); }\
+             </style></head><body>\
+             <div class=\"kid\">x</div><p class=\"late\">y</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let html = doc.root.find_first("html").unwrap();
+        let body = doc.body();
+        let root_style = computed_style(&doc, &[html], &ComputedStyle::default());
+        let body_style = computed_style(&doc, &[html, body], &root_style);
+        let kid = body
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::Element(e) if e.tag == "div" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let kid_style = computed_style(&doc, &[html, body, kid], &body_style);
+        assert_eq!(
+            kid_style.color,
+            CssColor::rgb(255, 0, 0),
+            "inherited --a resolved at :root"
+        );
+        assert_eq!(kid_style.background, Some(CssColor::rgb(0, 0, 255)));
+        assert_eq!(kid_style.width, Some(90.0), "inherited --w");
+        let late = body
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::Element(e) if e.tag == "p" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let late_style = computed_style(&doc, &[html, body, late], &body_style);
+        assert_eq!(
+            late_style.color,
+            CssColor::rgb(0, 128, 0),
+            "later rule defines the var an earlier rule uses"
+        );
+
+        // Layout/paint integration: themed box via variables,
+        // dark-scheme override through @media.
+        let layout = laid_out_vp(
+            "<html><head><style>body{margin:0}\
+             :root{--brand:rgb(18,52,86);--box:140px}\
+             .card{background:var(--brand);width:var(--box);height:40px;\
+                   border:var(--edge, 3px) solid var(--brand)}\
+             </style></head><body><div class=\"card\"></div></body></html>",
+            900.0,
+            800.0,
+            &ScrollState::default(),
+        );
+        let fill = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { w, color, .. } if *color == CssColor::rgb(18, 52, 86) => Some(*w),
+            _ => None,
+        });
+        assert_eq!(fill, Some(146.0), "140px width + 3px borders");
     }
 
     #[test]

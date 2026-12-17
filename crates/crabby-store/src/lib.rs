@@ -33,8 +33,16 @@
 //!   and a global hold are persisted in the state file and gate
 //!   which signature-verified offers become installable; held
 //!   offers stay visible with their decision label instead of
-//!   silently disappearing. Staged-rollout bucketing stays
-//!   publisher-side.
+//!   silently disappearing. Staged rollout is publisher-set in
+//!   the signed manifest (`rollout-percent:`) and evaluated
+//!   locally against a persisted device id that is never sent
+//!   anywhere; deferred offers stay visible with their wave.
+//! - Security floor: a signed per-app `floor:` line names the
+//!   minimum supported version. An installed build below the
+//!   floor is offered the update even when pin/skip/hold or the
+//!   rollout wave would defer it (channel and signature gates
+//!   still apply; nothing installs without the user). Absent
+//!   line = no floor, byte-identical canonical bytes.
 //! - Download progress modeling ([`DownloadProgress`]: percent,
 //!   throughput, ETA), update checking against a local manifest
 //!   file ([`check_updates`], [`load_signed_manifest_file`]), and
@@ -76,7 +84,9 @@ pub use library::{
     audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
     LibraryFinding, ReclaimReport,
 };
-pub use state::{load_state, save_state, state_path, StoreState, STATE_FILE};
+pub use state::{
+    generate_device_id, load_state, save_state, state_path, valid_device_id, StoreState, STATE_FILE,
+};
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
@@ -1051,7 +1061,9 @@ impl Store {
 //   crabby-store-manifest v1
 //   channel: stable
 //   generated-at: 2026-12-15T00:00:00Z
+//   rollout-percent: 25            (optional; absent = 100)
 //   app: <id>|<version>|<size_bytes>|<sha256_hex>|<url>|<notes>
+//   floor: <id>|<version>          (optional per app; absent = none)
 //   ...
 //   signature: <128 hex chars, Ed25519 over all bytes above this line>
 //
@@ -1081,6 +1093,13 @@ pub struct ManifestEntry {
     /// signed manifest) and reconstructs exactly this entry's
     /// artifact or is refused; see [`delta`]. Empty = full download.
     pub deltas: Vec<DeltaEntry>,
+    /// Signed minimum supported version for this app, if the
+    /// publisher set one (`floor:` line). Installed builds below
+    /// it are below the security floor: the update offer
+    /// overrides pin/skip/hold/rollout deferral (see
+    /// [`channels::evaluate_offer`]). `None` (line absent, every
+    /// manifest signed before this field existed) = no floor.
+    pub security_floor: Option<Version>,
 }
 
 /// One signed delta descriptor: patch `from_version`'s artifact
@@ -1097,6 +1116,14 @@ pub struct DeltaEntry {
 }
 
 impl ManifestEntry {
+    /// True when `installed` is below this entry's signed
+    /// security floor (no floor = never below).
+    pub fn below_security_floor(&self, installed: &Version) -> bool {
+        self.security_floor
+            .as_ref()
+            .is_some_and(|floor| installed < floor)
+    }
+
     /// Delta usable from exactly this installed version+hash, if
     /// the manifest carries one and it is actually smaller.
     pub fn delta_for(&self, from: &Version, from_sha256_hex: &str) -> Option<&DeltaEntry> {
@@ -1112,7 +1139,22 @@ impl ManifestEntry {
 pub struct Manifest {
     pub channel: String,
     pub generated_at: String,
+    /// Publisher staged-rollout wave, 0..=100: only devices
+    /// whose local bucket (see [`channels::rollout_bucket`]) is
+    /// below this percent are offered the update yet. `None`
+    /// (line absent, every manifest signed before this field
+    /// existed) means no staging: everyone. The line is inside
+    /// the signed canonical bytes when present, so a server
+    /// cannot widen or narrow the wave without the signing key.
+    pub rollout_percent: Option<u8>,
     pub entries: Vec<ManifestEntry>,
+}
+
+impl Manifest {
+    /// Wave percent with the absent-line default applied.
+    pub fn effective_rollout_percent(&self) -> u8 {
+        self.rollout_percent.unwrap_or(100)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1189,6 +1231,9 @@ impl Manifest {
         if !generated_ok {
             return invalid("generated-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
         }
+        if self.rollout_percent.is_some_and(|p| p > 100) {
+            return invalid("rollout-percent must be 0..=100");
+        }
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.entries {
             // App ids become directory names at install time, so
@@ -1263,6 +1308,17 @@ impl Manifest {
                     ));
                 }
             }
+            if let Some(floor) = &e.security_floor {
+                // A floor above the offered version would demand
+                // an update the manifest itself does not provide;
+                // that is a publisher error, refused outright.
+                if floor > &e.version {
+                    return invalid(format!(
+                        "security floor for {} is above the offered version",
+                        e.app_id
+                    ));
+                }
+            }
             if e.release_notes.contains(['|', '\n', '\r']) {
                 return invalid(format!(
                     "release notes for {} must be single-line",
@@ -1282,6 +1338,12 @@ impl Manifest {
         out.push('\n');
         out.push_str(&format!("channel: {}\n", self.channel));
         out.push_str(&format!("generated-at: {}\n", self.generated_at));
+        // Emitted only when set, so manifests signed before the
+        // field existed keep byte-identical canonical bytes and
+        // their signatures still verify.
+        if let Some(percent) = self.rollout_percent {
+            out.push_str(&format!("rollout-percent: {percent}\n"));
+        }
         for e in entries {
             out.push_str(&format!(
                 "app: {}|{}|{}|{}|{}|{}\n",
@@ -1292,6 +1354,12 @@ impl Manifest {
                 e.url,
                 e.release_notes
             ));
+            // Emitted only when set, so pre-floor manifests keep
+            // byte-identical canonical bytes; stripping or
+            // lowering the line after signing breaks the signature.
+            if let Some(floor) = &e.security_floor {
+                out.push_str(&format!("floor: {}|{}\n", e.app_id, floor.raw));
+            }
             let mut deltas: Vec<&DeltaEntry> = e.deltas.iter().collect();
             deltas.sort_by(|a, b| a.from_version.cmp(&b.from_version));
             for d in deltas {
@@ -1386,8 +1454,10 @@ impl SignedManifest {
         }
         let mut channel = None;
         let mut generated_at = None;
+        let mut rollout_percent: Option<u8> = None;
         let mut entries: Vec<ManifestEntry> = Vec::new();
         let mut pending_deltas: Vec<(String, DeltaEntry)> = Vec::new();
+        let mut pending_floors: Vec<(String, Version)> = Vec::new();
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
@@ -1397,6 +1467,20 @@ impl SignedManifest {
                 channel = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("generated-at: ") {
                 generated_at = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("rollout-percent: ") {
+                if rollout_percent.is_some() {
+                    return invalid("duplicate rollout-percent");
+                }
+                // Canonical form only: bare decimal, no sign or
+                // leading zeros, so the signed bytes the parser
+                // recomputes are the bytes the signer wrote.
+                let percent: u8 = v
+                    .parse()
+                    .map_err(|_| ManifestError::Invalid(format!("bad rollout-percent {v:?}")))?;
+                if percent > 100 || v != percent.to_string() {
+                    return invalid(format!("rollout-percent must be 0..=100: {v:?}"));
+                }
+                rollout_percent = Some(percent);
             } else if let Some(v) = line.strip_prefix("app: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
@@ -1415,7 +1499,23 @@ impl SignedManifest {
                     url: f[4].to_string(),
                     release_notes: f[5].to_string(),
                     deltas: Vec::new(),
+                    security_floor: None,
                 });
+            } else if let Some(v) = line.strip_prefix("floor: ") {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() != 2 {
+                    return invalid(format!("floor line needs 2 fields: {line:?}"));
+                }
+                let floor = Version::parse(f[1]).ok_or_else(|| {
+                    ManifestError::Invalid(format!("bad security floor {:?}", f[1]))
+                })?;
+                // Canonical form only, as with rollout-percent:
+                // the recomputed signed bytes must be the bytes
+                // the signer wrote (no "v" prefix, no padding).
+                if floor.raw != f[1] {
+                    return invalid(format!("security floor must be canonical: {line:?}"));
+                }
+                pending_floors.push((f[0].to_string(), floor));
             } else if let Some(v) = line.strip_prefix("delta: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
@@ -1448,6 +1548,15 @@ impl SignedManifest {
                 return invalid(format!("unknown manifest line: {line:?}"));
             }
         }
+        for (app_id, floor) in pending_floors {
+            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+                return invalid(format!("security floor for unknown app {app_id}"));
+            };
+            if entry.security_floor.is_some() {
+                return invalid(format!("duplicate security floor for {app_id}"));
+            }
+            entry.security_floor = Some(floor);
+        }
         for (app_id, delta) in pending_deltas {
             let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
                 return invalid(format!("delta for unknown app {app_id}"));
@@ -1458,6 +1567,7 @@ impl SignedManifest {
             channel: channel.ok_or_else(|| ManifestError::Invalid("missing channel".into()))?,
             generated_at: generated_at
                 .ok_or_else(|| ManifestError::Invalid("missing generated-at".into()))?,
+            rollout_percent,
             entries,
         };
         manifest.validate()?;
@@ -1516,12 +1626,23 @@ pub struct UpdateOffer {
     /// still checked against the descriptor before use, and any
     /// mismatch falls back to the full download.
     pub delta_size_bytes: Option<u64>,
+    /// Signed minimum supported version from the manifest
+    /// entry, when the publisher set one.
+    pub security_floor: Option<Version>,
 }
 
 impl UpdateOffer {
     /// Bytes the user actually downloads if the delta applies.
     pub fn download_size_bytes(&self) -> u64 {
         self.delta_size_bytes.unwrap_or(self.size_bytes)
+    }
+    /// Installed build is below the signed security floor:
+    /// this offer overrides deferral policy (pin/skip/hold/
+    /// rollout), never channel or signature gates.
+    pub fn below_security_floor(&self) -> bool {
+        self.security_floor
+            .as_ref()
+            .is_some_and(|floor| &self.installed < floor)
     }
     pub fn savings_bytes(&self) -> u64 {
         self.size_bytes.saturating_sub(self.download_size_bytes())
@@ -1550,6 +1671,7 @@ pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Ve
                         .map(|d| d.size_bytes)
                         .filter(|n| delta::is_worthwhile(*n, entry.size_bytes))
                         .min(),
+                    security_floor: entry.security_floor.clone(),
                 });
             }
         }
@@ -2163,6 +2285,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![
                 ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
@@ -2172,6 +2295,7 @@ mod tests {
                     url: "artifacts/crabbyfiles-0.1.4.zip".into(),
                     release_notes: "Bug fixes".into(),
                     deltas: Vec::new(),
+                    security_floor: None,
                 },
                 ManifestEntry {
                     app_id: "com.crabbyfiles.terminal".into(),
@@ -2181,6 +2305,7 @@ mod tests {
                     url: "artifacts/crabby-terminal.zip".into(),
                     release_notes: String::new(),
                     deltas: Vec::new(),
+                    security_floor: None,
                 },
             ],
         }
@@ -2194,6 +2319,138 @@ mod tests {
         let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
         assert_eq!(parsed, signed);
         parsed.verify(&pubkey).unwrap();
+    }
+
+    #[test]
+    fn rollout_percent_is_signed_and_absent_means_everyone() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        // Absent (every manifest signed before the field): no
+        // canonical line, so old signatures still verify, and
+        // the wave defaults to everyone.
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        assert!(!signed.to_text().contains("rollout-percent"));
+        let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
+        assert_eq!(parsed.manifest.rollout_percent, None);
+        assert_eq!(parsed.manifest.effective_rollout_percent(), 100);
+        parsed.verify(&pubkey).unwrap();
+
+        // Present: inside the signed bytes, round-trips, and a
+        // server widening the wave after signing breaks it.
+        let mut staged = demo_manifest();
+        staged.rollout_percent = Some(25);
+        let signed = SignedManifest::sign(staged, &TEST_SEED).unwrap();
+        assert!(signed.to_text().contains("rollout-percent: 25\n"));
+        let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
+        assert_eq!(parsed.manifest.rollout_percent, Some(25));
+        parsed.verify(&pubkey).unwrap();
+        let widened = signed
+            .to_text()
+            .replace("rollout-percent: 25", "rollout-percent: 100");
+        let parsed = SignedManifest::parse(&widened).unwrap();
+        assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        // Removing the line after signing also breaks it.
+        let stripped = signed.to_text().replace("rollout-percent: 25\n", "");
+        let parsed = SignedManifest::parse(&stripped).unwrap();
+        assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+
+        // Strict parse/validate: out of range, duplicate, and
+        // non-canonical forms fail closed.
+        for bad_line in [
+            "rollout-percent: 101",
+            "rollout-percent: 025",
+            "rollout-percent: -1",
+            "rollout-percent: soon",
+        ] {
+            let text = signed.to_text().replace("rollout-percent: 25", bad_line);
+            assert!(SignedManifest::parse(&text).is_err(), "{bad_line}");
+        }
+        let dup = signed.to_text().replace(
+            "rollout-percent: 25\n",
+            "rollout-percent: 25\nrollout-percent: 50\n",
+        );
+        assert!(SignedManifest::parse(&dup).is_err());
+        let mut invalid = demo_manifest();
+        invalid.rollout_percent = Some(101);
+        assert!(SignedManifest::sign(invalid, &TEST_SEED).is_err());
+    }
+
+    #[test]
+    fn security_floor_is_signed_and_absent_means_none() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        // Absent: no canonical line, old signatures still verify.
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        assert!(!signed.to_text().contains("floor:"));
+        assert_eq!(
+            SignedManifest::parse(&signed.to_text())
+                .unwrap()
+                .manifest
+                .entries[0]
+                .security_floor,
+            None
+        );
+
+        // Present: round-trips inside the signed bytes.
+        let mut m = demo_manifest();
+        m.entries[0].security_floor = Some(v("0.1.3"));
+        let signed = SignedManifest::sign(m, &TEST_SEED).unwrap();
+        assert!(signed
+            .to_text()
+            .contains("floor: com.crabbyfiles.files|0.1.3\n"));
+        let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
+        assert_eq!(parsed, signed);
+        parsed.verify(&pubkey).unwrap();
+
+        // Lowering or stripping the floor after signing breaks it.
+        for tampered in [
+            signed.to_text().replace(
+                "floor: com.crabbyfiles.files|0.1.3",
+                "floor: com.crabbyfiles.files|0.1.0",
+            ),
+            signed
+                .to_text()
+                .replace("floor: com.crabbyfiles.files|0.1.3\n", ""),
+        ] {
+            let parsed = SignedManifest::parse(&tampered).unwrap();
+            assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        }
+
+        // Strict parse: duplicate, unknown app, non-canonical.
+        let dup = signed.to_text().replace(
+            "floor: com.crabbyfiles.files|0.1.3\n",
+            "floor: com.crabbyfiles.files|0.1.3\nfloor: com.crabbyfiles.files|0.1.2\n",
+        );
+        assert!(SignedManifest::parse(&dup).is_err());
+        for bad in [
+            "floor: com.example.unknown|0.1.3",
+            "floor: com.crabbyfiles.files|v0.1.3",
+            "floor: com.crabbyfiles.files|soon",
+            "floor: com.crabbyfiles.files",
+        ] {
+            let text = signed
+                .to_text()
+                .replace("floor: com.crabbyfiles.files|0.1.3", bad);
+            assert!(SignedManifest::parse(&text).is_err(), "{bad}");
+        }
+
+        // A floor above the offered version is a publisher
+        // error: refused at sign/validate time. Floor equal to
+        // the offered version is legal (all older builds unsafe).
+        let mut m = demo_manifest();
+        m.entries[0].security_floor = Some(v("0.1.5"));
+        assert!(SignedManifest::sign(m, &TEST_SEED).is_err());
+        let mut m = demo_manifest();
+        m.entries[0].security_floor = Some(v("0.1.4"));
+        assert!(SignedManifest::sign(m, &TEST_SEED).is_ok());
+
+        // Offers carry the floor; below/at/above is exact.
+        let mut m = demo_manifest();
+        m.entries[0].security_floor = Some(v("0.1.3"));
+        for (installed, below) in [("0.1.2", true), ("0.1.3", false)] {
+            let offers = check_updates(&[("com.crabbyfiles.files".into(), v(installed))], &m);
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].security_floor, Some(v("0.1.3")));
+            assert_eq!(offers[0].below_security_floor(), below, "{installed}");
+        }
     }
 
     #[test]
@@ -2364,6 +2621,7 @@ mod tests {
             url: "artifacts/new-tool.zip".into(),
             release_notes: "First signed release".into(),
             deltas: Vec::new(),
+            security_floor: None,
         });
         // Planned local app listed in a signed manifest.
         m.entries.push(ManifestEntry {
@@ -2374,6 +2632,7 @@ mod tests {
             url: "artifacts/editor.zip".into(),
             release_notes: String::new(),
             deltas: Vec::new(),
+            security_floor: None,
         });
         let merged = merge_remote_catalog(&builtin_catalog(), &m, "Remote store manifest");
         let files = merged.get("com.crabbyfiles.files").unwrap();

@@ -35,6 +35,16 @@
 //!   backup, and restore never deletes anything.
 //! - A destination inside a source (or a source inside the
 //!   destination) is rejected, so a job cannot back itself up.
+//! - Exclude patterns ([`excludes`]) are path-aware globs
+//!   evaluated against each entry's path relative to its source
+//!   root, directories included: a bare name (`target`, `*.tmp`)
+//!   matches at any depth and prunes a matching directory's whole
+//!   subtree, `docs/*.md` floats, `/build` anchors to the root,
+//!   `build/` is directories-only, `**` spans segments, and a
+//!   later `!pattern` re-includes (last match wins, so
+//!   `build/` + `!build/keep.txt` keeps exactly that file). A
+//!   pruned directory is not recorded and is not recreated empty
+//!   on restore; the source root itself is never excluded.
 //! - Symlinks in sources are preserved as links, never followed:
 //!   each is recorded verbatim (relative, absolute or dangling
 //!   target, plus whether it pointed at a file/directory when
@@ -149,6 +159,8 @@ pub use encryption::{
     is_encrypted_file, EncryptedHeader,
 };
 pub mod compare;
+pub mod excludes;
+pub use excludes::{ExcludePattern, ExcludeSet};
 pub mod daemon;
 pub use compare::{
     compare_manifests, compare_snapshots, estimate_plan, plan_selective_restore, RestoreEstimate,
@@ -364,7 +376,10 @@ pub struct BackupJob {
     pub schedule: Schedule,
     pub retention: Retention,
     pub enabled: bool,
-    /// File-name patterns to skip: exact names or `*.ext` suffixes.
+    /// Exclude patterns to skip (see [`excludes`] for the glob
+    /// language): bare names match at any depth and prune
+    /// directories, `/` patterns match source-relative paths,
+    /// trailing `/` is directories-only, `!` re-includes.
     pub excludes: Vec<String>,
 }
 
@@ -413,6 +428,10 @@ impl BackupJob {
             return invalid("job has no destination");
         }
         self.schedule.validate()?;
+        // A malformed exclude pattern is a job error, reported by
+        // pattern text, never a pattern that silently matches
+        // nothing while the job backs up what it meant to skip.
+        ExcludeSet::parse_all(&self.excludes)?;
         if self.retention.keep_last == 0 {
             return invalid("retention must keep at least 1 snapshot");
         }
@@ -437,14 +456,11 @@ impl BackupJob {
         Ok(())
     }
 
-    fn excluded(&self, file_name: &str) -> bool {
-        self.excludes.iter().any(|pat| {
-            if let Some(suffix) = pat.strip_prefix('*') {
-                file_name.ends_with(suffix)
-            } else {
-                file_name == pat
-            }
-        })
+    /// The job's parsed exclude patterns (validated by
+    /// [`BackupJob::validate`]; parsing again here keeps the scan
+    /// honest for a job built without validation).
+    fn exclude_set(&self) -> Result<ExcludeSet> {
+        ExcludeSet::parse_all(&self.excludes)
     }
 }
 
@@ -1185,6 +1201,11 @@ pub struct ScanResult {
     pub skipped_symlinks: usize,
     /// Special files (FIFO/socket/device) seen and not backed up.
     pub skipped_special: usize,
+    /// Entries the exclude patterns skipped: each excluded
+    /// file/link/special file, plus each pruned directory once
+    /// (a pruned subtree's contents are not counted one by one;
+    /// an excluded directory descended into for a negation counts
+    /// its excluded contents individually instead).
     pub skipped_excluded: usize,
 }
 
@@ -1198,10 +1219,21 @@ fn modified_unix(md: &fs::Metadata) -> u64 {
 
 /// Walk every source, hashing each regular file. Directories are
 /// traversed in sorted order so scans (and manifests) are stable.
+/// Exclude patterns are decided per entry against its path
+/// relative to the source root (see [`excludes`]): an excluded
+/// directory is pruned without descending — and without a
+/// manifest record — unless a later negation could re-include
+/// something under it, in which case the scan descends and the
+/// directory is recorded only if something under it is kept.
 pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
     job.validate()?;
+    let excludes = job.exclude_set()?;
     let mut scan = ScanResult::default();
     let mut dirs: Vec<DirEntry> = Vec::new();
+    // Snapshot-relative paths of directories the patterns
+    // excluded but the scan descended into for a possible
+    // negation; filtered after the walk (see below).
+    let mut excluded_dirs: Vec<String> = Vec::new();
     for (index, source) in job.sources.iter().enumerate() {
         let md = fs::symlink_metadata(source)
             .map_err(|e| BackupError::NotFound(format!("source {}: {e}", source.display())))?;
@@ -1211,21 +1243,31 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             .unwrap_or_else(|| "root".into());
         let prefix = format!("{index}-{base}");
         if md.file_type().is_symlink() {
-            if job.excluded(&base) {
+            if excludes.is_excluded(&base, false) {
                 scan.skipped_excluded += 1;
             } else {
                 push_link(&mut scan, prefix, source)?;
             }
         } else if md.is_file() {
-            if job.excluded(&base) {
+            if excludes.is_excluded(&base, false) {
                 scan.skipped_excluded += 1;
             } else {
                 push_file(&mut scan, prefix, source.clone())?;
             }
         } else if md.is_dir() {
+            // The root itself is never excluded: it was chosen
+            // explicitly, patterns apply to its contents.
             check_rel_path(&prefix)?;
             dirs.push(dir_entry(prefix.clone(), &md));
-            walk_dir(job, source, &prefix, &mut scan, &mut dirs)?;
+            walk_dir(
+                &excludes,
+                source,
+                &prefix,
+                "",
+                &mut scan,
+                &mut dirs,
+                &mut excluded_dirs,
+            )?;
         } else {
             scan.skipped_special += 1;
         }
@@ -1234,6 +1276,40 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
     dirs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     dirs.dedup_by(|a, b| a.rel_path == b.rel_path);
     scan.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    if !excluded_dirs.is_empty() {
+        // An excluded directory the scan descended into (for a
+        // negation) is recorded only when something under it was
+        // actually kept — a kept file/link, or a kept directory
+        // below it. Otherwise it drops out entirely, exactly as
+        // if it had been pruned: restore must not recreate an
+        // excluded folder empty. Deepest first so a kept child
+        // directory keeps its excluded ancestors.
+        let excluded: std::collections::BTreeSet<&str> =
+            excluded_dirs.iter().map(|d| d.as_str()).collect();
+        let mut kept: std::collections::BTreeSet<String> = dirs
+            .iter()
+            .map(|d| d.rel_path.clone())
+            .filter(|d| !excluded.contains(d.as_str()))
+            .collect();
+        let mut deepest_first: Vec<&DirEntry> = dirs.iter().collect();
+        deepest_first.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
+        for dir in deepest_first {
+            if kept.contains(&dir.rel_path) {
+                continue;
+            }
+            let under = format!("{}/", dir.rel_path);
+            let keeps_something = scan
+                .files
+                .iter()
+                .any(|(f, _)| f.rel_path.starts_with(&under))
+                || scan.symlinks.iter().any(|l| l.rel_path.starts_with(&under))
+                || kept.iter().any(|k| k.starts_with(&under));
+            if keeps_something {
+                kept.insert(dir.rel_path.clone());
+            }
+        }
+        dirs.retain(|d| kept.contains(&d.rel_path));
+    }
     scan.empty_dirs = dirs
         .iter()
         .map(|d| d.rel_path.clone())
@@ -1253,11 +1329,13 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
 }
 
 fn walk_dir(
-    job: &BackupJob,
+    excludes: &ExcludeSet,
     dir: &Path,
     prefix: &str,
+    rel_inside: &str,
     scan: &mut ScanResult,
     dirs: &mut Vec<DirEntry>,
+    excluded_dirs: &mut Vec<String>,
 ) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -1265,26 +1343,47 @@ fn walk_dir(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            if job.excluded(&name) {
+        let rel = format!("{prefix}/{name}");
+        let inside = if rel_inside.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_inside}/{name}")
+        };
+        // Exclusion is decided before type dispatch, for special
+        // files too: an excluded FIFO counts as excluded, and an
+        // excluded directory prunes its subtree (counted once,
+        // contents uncounted) unless a later negation could
+        // re-include something under it.
+        let decision = excludes.decision(&inside, ft.is_dir());
+        if let Some((deciding, true)) = decision {
+            if !ft.is_dir() {
                 scan.skipped_excluded += 1;
-            } else {
-                push_link(scan, format!("{prefix}/{name}"), &path)?;
+                continue;
             }
+            if !excludes.may_reinclude_under(deciding, &inside) {
+                scan.skipped_excluded += 1;
+                continue;
+            }
+            // Descend for the negation; the directory record is
+            // kept only if something under it survives the walk.
+            check_rel_path(&rel)?;
+            let md = fs::symlink_metadata(&path)?;
+            dirs.push(dir_entry(rel.clone(), &md));
+            excluded_dirs.push(rel.clone());
+            walk_dir(excludes, &path, &rel, &inside, scan, dirs, excluded_dirs)?;
+            continue;
+        }
+        if ft.is_symlink() {
+            push_link(scan, rel, &path)?;
         } else if ft.is_dir() {
-            let rel = format!("{prefix}/{name}");
             check_rel_path(&rel)?;
             // Metadata of the directory itself (never a link:
             // symlink entries took the branch above).
             let md = fs::symlink_metadata(&path)?;
             dirs.push(dir_entry(rel.clone(), &md));
-            walk_dir(job, &path, &rel, scan, dirs)?;
+            walk_dir(excludes, &path, &rel, &inside, scan, dirs, excluded_dirs)?;
         } else if ft.is_file() {
-            if job.excluded(&name) {
-                scan.skipped_excluded += 1;
-            } else {
-                push_file(scan, format!("{prefix}/{name}"), path)?;
-            }
+            push_file(scan, rel, path)?;
         } else {
             // FIFO/socket/device: not a file, not a link, and
             // recreating one is not a backup's job. Counted so
@@ -4167,6 +4266,10 @@ pub struct Args {
     pub sources: Vec<String>,
     /// `--destination <path>` (with `--add-job`).
     pub destination: Option<String>,
+    /// `--exclude <pattern>` (repeatable, with `--add-job`):
+    /// replaces the default exclude list (`*.tmp`, `.DS_Store`)
+    /// when at least one is given. See [`excludes`].
+    pub excludes: Vec<String>,
     /// `--run-job <id>`: back up one job from the jobs file now.
     pub run_job: Option<String>,
     /// `--gc-plan <id>`: print the chunk GC plan for a job
@@ -4251,6 +4354,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         BackupError::Invalid("--destination needs a path".into())
                     })?);
             }
+            "--exclude" => {
+                a.excludes.push(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--exclude needs a pattern".into()))?,
+                );
+            }
             "--daemon-once" => {
                 a.daemon_once = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--daemon-once needs a jobs file path".into())
@@ -4299,7 +4408,8 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_BACKUP_RENDER works too;
                    CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
-                   restore-empty|verified picks the state)
+                   restore-empty|verified|restored|
+                   restore-conflict|jobs-error picks the state)
   --once           Print the demo job list to stdout and exit
   --daemon-once <jobs-file>
                    Run every due job from the jobs file once and
@@ -4311,9 +4421,17 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)
   --add-job <name> --source <path> [--source <path>...]
-                   --destination <path>
+                   --destination <path> [--exclude <pattern>...]
                    Create a job in the jobs file and exit;
-                   the window then shows and runs real jobs
+                   the window then shows and runs real jobs.
+                   --exclude replaces the default excludes
+                   (*.tmp, .DS_Store). Patterns are globs on the
+                   path relative to each source root: a bare
+                   name (target, *.tmp) matches at any depth and
+                   prunes a matching directory, docs/*.md floats,
+                   /build anchors to the root, build/ matches
+                   directories only, ** spans segments, and a
+                   later !pattern re-includes (last match wins)
   --run-job <id>   Back up one job from the jobs file now
   --gc-plan <id>   Print the job's chunk garbage-collection plan
                    (unreferenced chunks; deletes nothing)
@@ -5472,11 +5590,170 @@ mod tests {
     }
 
     #[test]
+    fn exclude_patterns_prune_directories_and_negations_reinclude() {
+        let tmp = TempDir::new("excludes");
+        let src = tmp.path().join("documents");
+        write(&src.join("keep.txt"), "keep");
+        write(&src.join("target/debug/app.bin"), "build output");
+        write(&src.join("crates/x/target/lib.rlib"), "more output");
+        write(&src.join("build/keep.txt"), "kept by negation");
+        write(&src.join("build/junk.bin"), "junk");
+        write(&src.join("build/sub/deep.bin"), "deep junk");
+        write(&src.join("notes/docs/draft.md"), "draft");
+        write(&src.join("docs/final.md"), "final");
+        write(&src.join("scratch.tmp/notes.txt"), "tmp dir contents");
+        let mut job = BackupJob::new("Documents", vec![src.clone()], tmp.path().join("backups"));
+        job.excludes = vec![
+            "target".into(),
+            "*.tmp".into(),
+            "build/".into(),
+            "!/build/keep.txt".into(),
+            "/docs/*.md".into(),
+        ];
+        let scan = scan_sources(&job).unwrap();
+        let files: Vec<&str> = scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                "0-documents/build/keep.txt",
+                "0-documents/keep.txt",
+                "0-documents/notes/docs/draft.md",
+            ],
+            "pruned subtrees absent, negation kept, anchored pattern only at root"
+        );
+        // Pruned directories leave no record at all; the excluded
+        // build/ is recorded only because keep.txt was kept, and
+        // its excluded sub/ (nothing kept) leaves no record.
+        let dirs: Vec<&str> = scan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                "0-documents",
+                "0-documents/build",
+                "0-documents/crates",
+                "0-documents/crates/x",
+                "0-documents/docs",
+                "0-documents/notes",
+                "0-documents/notes/docs",
+            ]
+        );
+        // crates/x and docs held only excluded content: empty-dir
+        // records, recreated empty. Pruned target/scratch.tmp are
+        // not empty dirs and will not be recreated.
+        assert_eq!(
+            scan.empty_dirs,
+            vec![
+                "0-documents/crates",
+                "0-documents/crates/x",
+                "0-documents/docs"
+            ]
+        );
+        // Counted once per pruned directory (target, nested
+        // target, scratch.tmp, build/sub), individually for
+        // build/junk.bin inside the descended build/, plus
+        // docs/final.md. The anchored negation is what lets the
+        // other directories prune instead of descending.
+        assert_eq!(scan.skipped_excluded, 6);
+
+        // End to end: the manifest carries exactly the scan, the
+        // snapshot verifies, and restore recreates no pruned dir.
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(report.skipped_excluded, 6);
+        assert!(verify_snapshot(&report.snapshot_dir).unwrap().is_healthy());
+        let target = tmp.path().join("restore-here");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/build/keep.txt")).unwrap(),
+            "kept by negation"
+        );
+        assert!(!target.join("0-documents/target").exists());
+        assert!(!target.join("0-documents/scratch.tmp").exists());
+        assert!(!target.join("0-documents/build/junk.bin").exists());
+        assert!(target.join("0-documents/docs").is_dir());
+    }
+
+    #[test]
+    fn excluded_directory_keeping_nothing_leaves_no_record() {
+        // A negation forces the descent, but when it keeps
+        // nothing the excluded directory must not come back as an
+        // empty-dir record.
+        let tmp = TempDir::new("excludes-none-kept");
+        let src = tmp.path().join("documents");
+        write(&src.join("keep.txt"), "keep");
+        write(&src.join("build/junk.bin"), "junk");
+        let mut job = BackupJob::new("Documents", vec![src], tmp.path().join("backups"));
+        job.excludes = vec!["build/".into(), "!build/absent.txt".into()];
+        let scan = scan_sources(&job).unwrap();
+        assert_eq!(scan.files.len(), 1);
+        assert!(
+            scan.dirs.iter().all(|d| d.rel_path != "0-documents/build"),
+            "{:?}",
+            scan.dirs
+        );
+        assert!(scan.empty_dirs.is_empty(), "{:?}", scan.empty_dirs);
+        assert_eq!(scan.skipped_excluded, 1, "junk.bin counted individually");
+    }
+
+    #[test]
+    fn source_root_is_never_excluded_and_bad_patterns_fail_validation() {
+        let tmp = TempDir::new("excludes-root");
+        // A source root literally named like an exclude pattern
+        // still backs up its contents.
+        let src = tmp.path().join("target");
+        write(&src.join("a.txt"), "alpha");
+        write(&src.join("inner/target/b.txt"), "pruned");
+        let mut job = BackupJob::new("Target", vec![src], tmp.path().join("backups"));
+        job.excludes = vec!["target".into()];
+        let scan = scan_sources(&job).unwrap();
+        let files: Vec<&str> = scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .collect();
+        assert_eq!(files, vec!["0-target/a.txt"]);
+
+        job.excludes = vec!["a**".into()];
+        let err = job.validate().unwrap_err();
+        assert!(err.to_string().contains("\"a**\""), "{err}");
+        assert!(scan_sources(&job).is_err());
+    }
+
+    #[test]
     fn args_and_png() {
         let a = parse_args(["--theme", "dark", "--once"].into_iter().map(String::from)).unwrap();
         assert_eq!(a.theme, Some(ThemeChoice::Dark));
         assert!(a.once);
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        let a = parse_args(
+            [
+                "--add-job",
+                "Docs",
+                "--source",
+                "/home/user/Documents",
+                "--destination",
+                "/mnt/backup",
+                "--exclude",
+                "target",
+                "--exclude",
+                "!/build/keep.txt",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.excludes, vec!["target", "!/build/keep.txt"]);
+        assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--exclude"));
         let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00], 2, 1);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.windows(4).any(|w| w == b"IDAT"));

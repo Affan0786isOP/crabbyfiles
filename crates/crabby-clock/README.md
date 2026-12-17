@@ -23,9 +23,15 @@ cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --theme glass --tab 
 ```
 
 Alarms, timers, focus, stopwatch, pins and preferences
-persist only with `--store PATH` (atomic
-write-temp-then-rename; v2/v3 stores and legacy v1 alarm
-files still load). A running timer or focus phase records
+persist only with `--store PATH` (durable atomic
+write-temp-then-rename, owner-only on Unix; v2/v3 stores
+and legacy v1 alarm files still load). Every save also
+writes a last-good backup (`PATH.bak`); a primary store
+that is missing, oversized or corrupt recovers from that
+backup, labelled in the status line, and a store where
+neither copy parses is left untouched instead of being
+overwritten (deleting Clock state means deleting both
+files). A running timer or focus phase records
 its absolute end, so it keeps counting across a restart; one
 that expired while the app was closed restores as Finished
 (timer) or completes exactly that one phase and arms the
@@ -35,13 +41,13 @@ remaining time.
 ## Window
 
 Light, Dark and Glass themes. Tabs: Clock (analog face,
-digital time, next-alarm countdown, 16-city world clock with
+digital time, next-alarm countdown, 22-city world clock with
 day/night icons and DST badges), Stopwatch (laps with
 fastest/slowest highlighting and average), Timer (presets,
 custom durations, progress bars), Alarms (editor with repeat
 days, toggle switches, snooze / dismiss banner when
 ringing), Focus (pomodoro cycles with progress ring, cycle
-dots, configurable durations and totals). Spacedots, configurable durations and totals). The world clock
+dots, configurable durations and totals). The world clock
 filters by city/country search (Enter selects the first
 match); stopwatch laps show the gap to the fastest lap with
 spread and a projected 10-lap total; the alarm editor lists
@@ -57,10 +63,12 @@ source was used.
 ## Honest limits
 
 - DST is a current-rules engine (US/EU/Australia/New
-  Zealand families), not a full timezone database:
-  historical rule changes are not modelled, and Cairo's
-  Friday-based DST is not encoded, so it may be an hour off
-  in its DST season. The world clock labels this.
+  Zealand/Egypt families; Cairo's last-Friday-of-April to
+  last-Thursday-of-October rule is encoded), not a full
+  timezone database: historical rule changes are not
+  modelled, so times before a rule change (e.g. Egypt
+  before DST returned in 2023) may differ from a full tz
+  database. The world clock labels this.
 - Alarms ring only while Crabby Clock is running; there is
   no system alarm service wired up yet.
 - The agent API is a library facade with permissions,
@@ -79,7 +87,8 @@ source was used.
   transition per city.
 - `persist` — strict line-oriented v4 store (alarms, timers,
   focus incl. running/paused phase, stopwatch, pins, prefs),
-  atomic save, v2/v3 stores and legacy v1 alarm files load.
+  durable atomic save with last-good `.bak` recovery,
+  v2/v3 stores and legacy v1 alarm files load.
 - `agent` — semantic facade: list/next-alarm/world-clock/
   focus reads, add/enable/delete alarm and add timer behind
   permissions + confirmation, audit trail.
