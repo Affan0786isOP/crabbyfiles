@@ -3422,18 +3422,6 @@ impl Mp4AacDecoder {
             .map(|i| i as u8)
     }
     /// Why this track does not synthesize, when it doesn't.
-    /// True when this is explicit HE-AAC: SBR wrapper
-    /// (AOT 5) over an AAC-LC core at half the output
-    /// rate, mono/stereo. Those tracks route through
-    /// core decode + SBR synthesis at the extension rate.
-    fn explicit_sbr(&self) -> bool {
-        let config = self.index.config();
-        config.audio_object_type == 5
-            && config.core_audio_object_type == Some(2)
-            && matches!(config.channels, Some(1) | Some(2))
-            && config.extension_sampling_frequency
-                == Some(config.sampling_frequency.saturating_mul(2))
-    }
     fn synthesis_gap(&self) -> Option<String> {
         let config = self.index.config();
         if config.audio_object_type == 29 {
