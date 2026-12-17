@@ -595,6 +595,13 @@ pub struct HitMeta {
     pub group: Option<String>,
     /// Keyboard shortcut text for AT ("Ctrl+F"), when any.
     pub shortcut: Option<String>,
+    /// Tree-item expansion state: `Some(true)` expanded,
+    /// `Some(false)` collapsed, `None` not expandable (leaf
+    /// or non-tree control). Maps to `A11yState::expanded`.
+    pub expanded: Option<bool>,
+    /// 1-based tree depth for tree items. Maps to
+    /// `SemanticNode::level`.
+    pub level: Option<u32>,
 }
 
 impl HitMeta {
@@ -608,6 +615,8 @@ impl HitMeta {
             access_key: None,
             group: None,
             shortcut: None,
+            expanded: None,
+            level: None,
         }
     }
     pub fn role(mut self, role: ui::Role) -> Self {
@@ -636,6 +645,14 @@ impl HitMeta {
     }
     pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
         self.shortcut = Some(shortcut.into());
+        self
+    }
+    pub fn expanded(mut self, expanded: Option<bool>) -> Self {
+        self.expanded = expanded;
+        self
+    }
+    pub fn level(mut self, level: Option<u32>) -> Self {
+        self.level = level.map(|l| l.max(1));
         self
     }
 }
