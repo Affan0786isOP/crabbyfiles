@@ -41,6 +41,11 @@ pub const CATEGORIES: &[Category] = &[
             u("Yard", "yd", 0.9144),
             u("Mile", "mi", 1609.344),
             u("Nautical mile", "nmi", 1852.0),
+            // Appended after the original units so existing unit
+            // indices (UI defaults) keep their meaning.
+            u("Micrometre", "µm", 0.000_001),
+            u("Astronomical unit", "au", 149_597_870_700.0),
+            u("Light-year", "ly", 9_460_730_472_580_800.0),
         ],
     },
     Category {
@@ -53,6 +58,10 @@ pub const CATEGORIES: &[Category] = &[
             u("Ounce", "oz", 0.028_349_523_125),
             u("Pound", "lb", 0.453_592_37),
             u("Stone", "st", 6.350_293_18),
+            u("Microgram", "µg", 0.000_000_001),
+            u("Carat", "ct", 0.000_2),
+            u("Troy ounce", "ozt", 0.031_103_476_8),
+            u("Short ton (US)", "ton", 907.184_74),
         ],
     },
     Category {
@@ -61,6 +70,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Celsius", "°C", 1.0),
             u("Fahrenheit", "°F", 1.0),
             u("Kelvin", "K", 1.0),
+            u("Rankine", "°R", 1.0),
         ],
     },
     Category {
@@ -72,6 +82,9 @@ pub const CATEGORIES: &[Category] = &[
             u("Acre", "ac", 4046.856_422_4),
             u("Square foot", "ft²", 0.092_903_04),
             u("Square mile", "mi²", 2_589_988.110_336),
+            u("Square centimetre", "cm²", 0.000_1),
+            u("Square inch", "in²", 0.000_645_16),
+            u("Square yard", "yd²", 0.836_127_36),
         ],
     },
     Category {
@@ -83,6 +96,12 @@ pub const CATEGORIES: &[Category] = &[
             u("US gallon", "gal", 3.785_411_784),
             u("US fluid ounce", "fl oz", 0.029_573_529_562_5),
             u("Imperial gallon", "imp gal", 4.546_09),
+            u("Cubic centimetre", "cm³", 0.001),
+            u("Cubic foot", "ft³", 28.316_846_592),
+            u("US cup", "cup", 0.236_588_236_5),
+            u("US pint", "pt", 0.473_176_473),
+            u("Tablespoon (US)", "tbsp", 0.014_786_764_781_25),
+            u("Teaspoon (US)", "tsp", 0.004_928_921_593_75),
         ],
     },
     Category {
@@ -107,6 +126,10 @@ pub const CATEGORIES: &[Category] = &[
             u("Kibibyte", "KiB", 1024.0),
             u("Mebibyte", "MiB", 1_048_576.0),
             u("Gibibyte", "GiB", 1_073_741_824.0),
+            u("Petabyte", "PB", 1_000_000_000_000_000.0),
+            u("Tebibyte", "TiB", 1_099_511_627_776.0),
+            u("Megabit", "Mbit", 125_000.0),
+            u("Gigabit", "Gbit", 125_000_000.0),
         ],
     },
     Category {
@@ -119,6 +142,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Day", "d", 86_400.0),
             u("Week", "wk", 604_800.0),
             u("Year (365.25 d)", "yr", 31_557_600.0),
+            u("Microsecond", "µs", 0.000_001),
+            u("Nanosecond", "ns", 0.000_000_001),
         ],
     },
     Category {
@@ -130,6 +155,9 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilocalorie", "kcal", 4184.0),
             u("Watt-hour", "Wh", 3600.0),
             u("Kilowatt-hour", "kWh", 3_600_000.0),
+            u("BTU", "BTU", 1055.055_852_62),
+            u("Electronvolt", "eV", 1.602_176_634e-19),
+            u("Foot-pound", "ft·lbf", 1.355_817_948_331_400_4),
         ],
     },
     Category {
@@ -141,6 +169,9 @@ pub const CATEGORIES: &[Category] = &[
             u("Atmosphere", "atm", 101_325.0),
             u("Pounds / sq inch", "psi", 6894.757_293_168),
             u("Millimetre of mercury", "mmHg", 133.322_387_415),
+            u("Torr", "Torr", 133.322_368_421_052_63),
+            u("Inch of mercury", "inHg", 3386.389),
+            u("Megapascal", "MPa", 1_000_000.0),
         ],
     },
     Category {
@@ -148,8 +179,10 @@ pub const CATEGORIES: &[Category] = &[
         units: &[
             u("Watt", "W", 1.0),
             u("Kilowatt", "kW", 1000.0),
-            u("Horsepower", "hp", 745.699_872),
-            u("BTU / hour", "BTU/h", 0.293_071_07),
+            u("Horsepower", "hp", 745.699_871_582_270_2),
+            u("BTU / hour", "BTU/h", 0.293_071_070_172_222_2),
+            u("Megawatt", "MW", 1_000_000.0),
+            u("Metric horsepower", "PS", 735.498_75),
         ],
     },
     Category {
@@ -159,6 +192,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilonewton", "kN", 1000.0),
             u("Pound-force", "lbf", 4.448_221_615_260_5),
             u("Kilogram-force", "kgf", 9.806_65),
+            u("Dyne", "dyn", 0.000_01),
+            u("Kip", "kip", 4448.221_615_260_5),
         ],
     },
     Category {
@@ -170,6 +205,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Turn", "turn", 360.0),
             u("Arcminute", "arcmin", 1.0 / 60.0),
             u("Arcsecond", "arcsec", 1.0 / 3600.0),
+            u("Milliradian", "mrad", 0.057_295_779_513_082_32),
         ],
     },
     Category {
@@ -196,6 +232,8 @@ fn to_celsius(value: f64, symbol: &str) -> f64 {
     match symbol {
         "°F" => (value - 32.0) * 5.0 / 9.0,
         "K" => value - 273.15,
+        // Rankine is absolute Fahrenheit-sized degrees.
+        "°R" => value * 5.0 / 9.0 - 273.15,
         _ => value,
     }
 }
@@ -204,37 +242,281 @@ fn from_celsius(value: f64, symbol: &str) -> f64 {
     match symbol {
         "°F" => value * 9.0 / 5.0 + 32.0,
         "K" => value + 273.15,
+        "°R" => (value + 273.15) * 9.0 / 5.0,
         _ => value,
     }
 }
 
-/// Convert within a category by unit indices. Returns `None` for
-/// out-of-range indices.
+/// Absolute zero in Celsius. Temperatures below it do not
+/// exist, so converting one is refused instead of producing a
+/// negative Kelvin/Rankine value. A hair of tolerance keeps
+/// `-459.67 °F` (which is exactly 0 K, but rounds a few ulps
+/// under in binary) on the accepted side.
+const ABSOLUTE_ZERO_C: f64 = -273.15;
+
+fn temperature_ok(celsius: f64) -> bool {
+    celsius >= ABSOLUTE_ZERO_C - 1e-9
+}
+
+/// Convert within a category by unit indices. Returns `None`
+/// for out-of-range indices, a non-finite value, a temperature
+/// below absolute zero, non-positive fuel economy, or a result
+/// that overflows the finite `f64` range (reported as
+/// undefined rather than shown as infinity).
 pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64> {
     let f = cat.units.get(from)?;
     let t = cat.units.get(to)?;
-    if cat.name == "Temperature" {
-        return Some(from_celsius(to_celsius(value, f.symbol), t.symbol));
+    if !value.is_finite() {
+        return None;
     }
-    if cat.name == "Fuel economy" {
-        return fuel_convert(value, f.symbol, t.symbol);
-    }
-    Some(value * f.to_base / t.to_base)
+    let result = if cat.name == "Temperature" {
+        let celsius = to_celsius(value, f.symbol);
+        if !temperature_ok(celsius) {
+            return None;
+        }
+        // Clamp the tolerance hair so 0 K never prints as -0 K
+        // or a tiny negative Rankine.
+        from_celsius(celsius.max(ABSOLUTE_ZERO_C), t.symbol)
+    } else if cat.name == "Fuel economy" {
+        fuel_convert(value, f.symbol, t.symbol)?
+    } else {
+        // Divide before multiplying when the target unit is the
+        // larger one, so e.g. 1e308 mm -> km stays finite
+        // instead of overflowing through the base unit.
+        if t.to_base > f.to_base {
+            value / (t.to_base / f.to_base)
+        } else {
+            value * (f.to_base / t.to_base)
+        }
+    };
+    result.is_finite().then_some(result)
 }
 
-/// Convert by names/symbols, e.g. `convert_named("Length", 1.0, "mi", "km")`.
+/// Normalise a typed unit for matching: case, spacing,
+/// hyphens, abbreviation periods, the Greek mu vs micro sign,
+/// and degree prefixes (`degrees Fahrenheit`, `°F`, `deg F`)
+/// all fold to one form. A bare `°` means angle degrees.
+fn normalize_unit(want: &str) -> String {
+    let lowered = want.trim().to_lowercase().replace('μ', "µ");
+    let mut s: String = lowered
+        .chars()
+        .map(|c| match c {
+            '-' | '·' | '(' | ')' => ' ',
+            '.' => '\0',
+            _ => c,
+        })
+        .filter(|c| *c != '\0')
+        .collect();
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s == "°" {
+        return "deg".into();
+    }
+    for prefix in ["degrees ", "degree ", "deg ", "° ", "°"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                s = rest.to_string();
+                break;
+            }
+        }
+    }
+    s
+}
+
+/// Singular candidates for a normalised unit: `feet` is handled
+/// by the alias table, but regular plurals (`metres`, `inches`,
+/// `lbs`, `hrs`) fold here.
+fn singular_forms(want: &str) -> Vec<String> {
+    let mut forms = vec![want.to_string()];
+    if let Some(stem) = want.strip_suffix("ies") {
+        forms.push(format!("{stem}y"));
+    }
+    if let Some(stem) = want.strip_suffix("es") {
+        forms.push(stem.to_string());
+    }
+    if let Some(stem) = want.strip_suffix('s') {
+        forms.push(stem.to_string());
+    }
+    forms
+}
+
+fn unit_matches(unit: &Unit, want_norm: &str) -> bool {
+    let symbol = normalize_unit(unit.symbol);
+    let name = normalize_unit(unit.name);
+    singular_forms(want_norm)
+        .iter()
+        .any(|form| form == &symbol || form == &name)
+}
+
+/// Typed aliases that are not a unit's name or symbol: US
+/// spellings, irregular plurals, ASCII fallbacks for symbols
+/// with superscripts/micro signs, and common abbreviations.
+/// (alias, category, canonical symbol). Matching is
+/// case-insensitive, so `MB` and `mb` both mean megabyte;
+/// megabit is spelled `Mbit` to stay distinct.
+const UNIT_ALIASES: &[(&str, &str, &str)] = &[
+    ("meter", "Length", "m"),
+    ("meters", "Length", "m"),
+    ("millimeter", "Length", "mm"),
+    ("millimeters", "Length", "mm"),
+    ("centimeter", "Length", "cm"),
+    ("centimeters", "Length", "cm"),
+    ("kilometer", "Length", "km"),
+    ("kilometers", "Length", "km"),
+    ("micrometer", "Length", "µm"),
+    ("micrometers", "Length", "µm"),
+    ("micron", "Length", "µm"),
+    ("microns", "Length", "µm"),
+    ("um", "Length", "µm"),
+    ("feet", "Length", "ft"),
+    ("foot", "Length", "ft"),
+    ("'", "Length", "ft"),
+    ("inches", "Length", "in"),
+    ("\"", "Length", "in"),
+    ("light year", "Length", "ly"),
+    ("light years", "Length", "ly"),
+    ("lightyear", "Length", "ly"),
+    ("astronomical units", "Length", "au"),
+    ("ug", "Mass", "µg"),
+    ("mcg", "Mass", "µg"),
+    ("metric ton", "Mass", "t"),
+    ("metric tons", "Mass", "t"),
+    ("lbs", "Mass", "lb"),
+    ("short ton", "Mass", "ton"),
+    ("us ton", "Mass", "ton"),
+    ("c", "Temperature", "°C"),
+    ("centigrade", "Temperature", "°C"),
+    ("f", "Temperature", "°F"),
+    ("k", "Temperature", "K"),
+    ("r", "Temperature", "°R"),
+    ("m2", "Area", "m²"),
+    ("sq m", "Area", "m²"),
+    ("square meter", "Area", "m²"),
+    ("square meters", "Area", "m²"),
+    ("km2", "Area", "km²"),
+    ("sq km", "Area", "km²"),
+    ("square kilometer", "Area", "km²"),
+    ("square kilometers", "Area", "km²"),
+    ("cm2", "Area", "cm²"),
+    ("sq cm", "Area", "cm²"),
+    ("square centimeter", "Area", "cm²"),
+    ("square centimeters", "Area", "cm²"),
+    ("in2", "Area", "in²"),
+    ("sq in", "Area", "in²"),
+    ("square inches", "Area", "in²"),
+    ("ft2", "Area", "ft²"),
+    ("sq ft", "Area", "ft²"),
+    ("square feet", "Area", "ft²"),
+    ("yd2", "Area", "yd²"),
+    ("sq yd", "Area", "yd²"),
+    ("square yards", "Area", "yd²"),
+    ("mi2", "Area", "mi²"),
+    ("sq mi", "Area", "mi²"),
+    ("square miles", "Area", "mi²"),
+    ("liter", "Volume", "l"),
+    ("liters", "Volume", "l"),
+    ("ltr", "Volume", "l"),
+    ("milliliter", "Volume", "ml"),
+    ("milliliters", "Volume", "ml"),
+    ("cc", "Volume", "cm³"),
+    ("cm3", "Volume", "cm³"),
+    ("cubic centimeter", "Volume", "cm³"),
+    ("cubic centimeters", "Volume", "cm³"),
+    ("m3", "Volume", "m³"),
+    ("cubic meter", "Volume", "m³"),
+    ("cubic meters", "Volume", "m³"),
+    ("ft3", "Volume", "ft³"),
+    ("cubic feet", "Volume", "ft³"),
+    ("gallon", "Volume", "gal"),
+    ("gallons", "Volume", "gal"),
+    ("fluid ounce", "Volume", "fl oz"),
+    ("fluid ounces", "Volume", "fl oz"),
+    ("floz", "Volume", "fl oz"),
+    ("tablespoon", "Volume", "tbsp"),
+    ("tablespoons", "Volume", "tbsp"),
+    ("teaspoon", "Volume", "tsp"),
+    ("teaspoons", "Volume", "tsp"),
+    ("kph", "Speed", "km/h"),
+    ("km/hr", "Speed", "km/h"),
+    ("kmph", "Speed", "km/h"),
+    ("kilometers per hour", "Speed", "km/h"),
+    ("kilometres per hour", "Speed", "km/h"),
+    ("miles per hour", "Speed", "mph"),
+    ("meters per second", "Speed", "m/s"),
+    ("metres per second", "Speed", "m/s"),
+    ("feet per second", "Speed", "ft/s"),
+    ("fps", "Speed", "ft/s"),
+    ("knots", "Speed", "kn"),
+    ("us", "Time", "µs"),
+    ("sec", "Time", "s"),
+    ("secs", "Time", "s"),
+    ("mins", "Time", "min"),
+    ("hr", "Time", "h"),
+    ("hrs", "Time", "h"),
+    ("electron volt", "Energy", "eV"),
+    ("electron volts", "Energy", "eV"),
+    ("foot pound", "Energy", "ft·lbf"),
+    ("foot pounds", "Energy", "ft·lbf"),
+    ("ft lb", "Energy", "ft·lbf"),
+    ("inches of mercury", "Pressure", "inHg"),
+    ("btu/hr", "Power", "BTU/h"),
+    ("pound force", "Force", "lbf"),
+    ("pounds force", "Force", "lbf"),
+    ("degree", "Angle", "deg"),
+    ("degrees", "Angle", "deg"),
+    ("gon", "Angle", "grad"),
+    ("revolution", "Angle", "turn"),
+    ("revolutions", "Angle", "turn"),
+    ("rev", "Angle", "turn"),
+    ("′", "Angle", "arcmin"),
+    ("″", "Angle", "arcsec"),
+    ("imperial mpg", "Fuel economy", "mpg imp"),
+];
+
+/// Find a unit inside one category by symbol, name, plural, or
+/// alias, case-insensitively.
+fn find_unit(cat: &Category, want: &str) -> Option<usize> {
+    // Case-sensitive symbol first: `kN` is kilonewton, `kn`
+    // is knot, and only case tells them apart.
+    if let Some(idx) = cat.units.iter().position(|u| u.symbol == want.trim()) {
+        return Some(idx);
+    }
+    let want_norm = normalize_unit(want);
+    if want_norm.is_empty() {
+        return None;
+    }
+    if let Some(idx) = cat.units.iter().position(|u| unit_matches(u, &want_norm)) {
+        return Some(idx);
+    }
+    UNIT_ALIASES
+        .iter()
+        .filter(|(alias, category_name, _)| {
+            *category_name == cat.name
+                && singular_forms(&want_norm).contains(&normalize_unit(alias))
+        })
+        .find_map(|(_, _, symbol)| cat.units.iter().position(|u| u.symbol == *symbol))
+}
+
+/// Convert by names/symbols/aliases, e.g.
+/// `convert_named("Length", 1.0, "mi", "km")` or
+/// `convert_named("Length", 5.0, "feet", "meters")`.
 pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> Result<f64, String> {
     let cat =
         category(category_name).ok_or_else(|| format!("unknown category {category_name:?}"))?;
     let find = |want: &str| {
-        cat.units
-            .iter()
-            .position(|unit| {
-                unit.symbol.eq_ignore_ascii_case(want) || unit.name.eq_ignore_ascii_case(want)
-            })
-            .ok_or_else(|| format!("unknown unit {want:?} in {}", cat.name))
+        find_unit(cat, want).ok_or_else(|| format!("unknown unit {want:?} in {}", cat.name))
     };
-    convert(cat, value, find(from)?, find(to)?).ok_or_else(|| "conversion failed".into())
+    let (from_idx, to_idx) = (find(from)?, find(to)?);
+    if !value.is_finite() {
+        return Err("value is not finite".into());
+    }
+    if cat.name == "Temperature" && !temperature_ok(to_celsius(value, cat.units[from_idx].symbol)) {
+        return Err("temperature is below absolute zero".into());
+    }
+    if cat.name == "Fuel economy" && value <= 0.0 {
+        return Err("fuel economy value must be positive".into());
+    }
+    convert(cat, value, from_idx, to_idx)
+        .ok_or_else(|| "conversion overflows the finite range".into())
 }
 
 /// Fuel economy is reciprocal (consumption vs distance per
@@ -245,18 +527,24 @@ fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     if value <= 0.0 || !value.is_finite() {
         return None;
     }
-    // 1 US mpg = 235.214583 l/100km; imperial = 282.480936.
+    // Exact from 1 mi = 1.609344 km and the gallon definitions:
+    // 1 US mpg = 235.21458333… l/100km, imperial = 282.48093633…
+    const US_MPG_L100: f64 = 235.214_583_333_333_34;
+    const IMP_MPG_L100: f64 = 282.480_936_331_822_2;
     let l_per_100 = match from {
         "l/100km" => value,
-        "mpg" => 235.214_583 / value,
-        "mpg imp" => 282.480_936 / value,
+        "mpg" => US_MPG_L100 / value,
+        "mpg imp" => IMP_MPG_L100 / value,
         "km/l" => 100.0 / value,
         _ => return None,
     };
+    if !l_per_100.is_finite() {
+        return None;
+    }
     Some(match to {
         "l/100km" => l_per_100,
-        "mpg" => 235.214_583 / l_per_100,
-        "mpg imp" => 282.480_936 / l_per_100,
+        "mpg" => US_MPG_L100 / l_per_100,
+        "mpg imp" => IMP_MPG_L100 / l_per_100,
         "km/l" => 100.0 / l_per_100,
         _ => return None,
     })
@@ -264,7 +552,8 @@ fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
 
 /// Every unit in a category converted from one value, in
 /// category order: (unit, converted value). Units whose
-/// conversion is undefined (fuel economy at zero) are omitted.
+/// conversion is undefined (fuel economy at zero, overflow,
+/// below absolute zero) are omitted.
 pub fn convert_all(cat: &Category, value: f64, from: usize) -> Vec<(&'static Unit, f64)> {
     cat.units
         .iter()
@@ -275,72 +564,176 @@ pub fn convert_all(cat: &Category, value: f64, from: usize) -> Vec<(&'static Uni
 
 /// Pick the most readable unit for a value: the largest unit
 /// whose converted magnitude is at least 1 (so 1500 m reads as
-/// 1.5 km, 0.5 m stays 50 cm). Temperature and fuel economy
-/// keep the source unit; their scales are not magnitude ladders.
+/// 1.5 km). A value too small for every unit reads in the
+/// smallest unit, and zero keeps the source unit. Temperature
+/// and fuel economy keep the source unit; their scales are not
+/// magnitude ladders. Undefined conversions (non-finite,
+/// below absolute zero, non-positive fuel economy) give `None`.
 pub fn best_unit(cat: &Category, value: f64, from: usize) -> Option<(&'static Unit, f64)> {
-    if cat.name == "Temperature" || cat.name == "Fuel economy" {
-        let unit = cat.units.get(from)?;
-        return Some((unit, value));
+    let source = cat.units.get(from)?;
+    // Validates finiteness / absolute zero / fuel positivity.
+    convert(cat, value, from, from)?;
+    if cat.name == "Temperature" || cat.name == "Fuel economy" || value == 0.0 {
+        return Some((source, value));
     }
-    let mut best: Option<(&'static Unit, f64)> = None;
-    for (unit, v) in convert_all(cat, value, from) {
-        if v.abs() >= 1.0 {
-            match best {
-                Some((_, bv)) if bv.abs() < v.abs() => {}
-                _ => best = Some((unit, v)),
+    let all = convert_all(cat, value, from);
+    // Smallest magnitude that is still at least 1.
+    let readable = all
+        .iter()
+        .filter(|(_, v)| v.abs() >= 1.0)
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+    // Otherwise the largest magnitude (the smallest unit).
+    let fallback = all.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+    readable.or(fallback).copied()
+}
+
+/// Split a leading number off a typed quantity. Accepts a
+/// sign, a leading-dot fraction (`.5 km`), thousands commas in
+/// the integer part (`1,500 m`), and an exponent (`1e-3 km`).
+/// A trailing `e` with no exponent digits belongs to the unit
+/// (`5eV`). Returns (value, rest).
+fn split_number(t: &str) -> Result<(f64, &str), String> {
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'-' | b'+') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
+        i += 1;
+    }
+    let int_part = &t[int_start..i];
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    // Exponent only when digits (after an optional sign) follow.
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'-' | b'+') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            i = j;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
             }
         }
     }
-    best.or_else(|| convert_all(cat, value, from).into_iter().last())
+    let (num, rest) = t.split_at(i);
+    // Thousands commas must group by three, like the engine.
+    if int_part.contains(',') {
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let grouped = groups[0].len() >= 1
+            && groups[0].len() <= 3
+            && groups[1..].iter().all(|g| g.len() == 3);
+        if !grouped {
+            return Err(format!("{num:?} is not a number"));
+        }
+    }
+    let cleaned: String = num.chars().filter(|c| *c != ',').collect();
+    let value: f64 = cleaned
+        .parse()
+        .map_err(|_| format!("{num:?} is not a number"))?;
+    if !value.is_finite() {
+        return Err(format!("{num:?} is not a finite number"));
+    }
+    Ok((value, rest))
 }
 
-/// Parse a typed quantity like `1.5 km`, `72°F`, `5ft` or
-/// `100 mph` into (value, category, unit index). The unit is
-/// matched by symbol or name, case-insensitively, across all
-/// categories; ambiguous symbols resolve to the first category
-/// that has them (documented, deterministic).
+/// Parse a compound feet/inches quantity: `5 ft 10 in`,
+/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres.
+/// The sign applies to the whole quantity.
+fn parse_feet_inches(t: &str) -> Option<f64> {
+    let (feet, rest) = split_number(t).ok()?;
+    let rest = rest.trim_start();
+    let after_feet = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
+        let lower = rest.to_lowercase();
+        lower.strip_prefix(mark).map(|_| &rest[mark.len()..])
+    })?;
+    // The feet marker must not run into another word (`5 ftx`).
+    if after_feet.chars().next().is_some_and(|c| c.is_alphabetic()) {
+        return None;
+    }
+    let after_feet = after_feet.trim_start();
+    if after_feet.is_empty() {
+        return None; // plain feet; the generic path handles it
+    }
+    let (inches, tail) = split_number(after_feet).ok()?;
+    if inches < 0.0 {
+        return None;
+    }
+    let tail = tail.trim();
+    if !(tail.is_empty()
+        || ["inches", "inch", "in", "\""]
+            .iter()
+            .any(|mark| tail.eq_ignore_ascii_case(mark)))
+    {
+        return None;
+    }
+    // A bare trailing number only means inches after `5'`.
+    if tail.is_empty() && !rest.starts_with('\'') {
+        return None;
+    }
+    let sign = if feet < 0.0 { -1.0 } else { 1.0 };
+    Some(sign * feet_inches_to_metres(feet.abs(), inches))
+}
+
+/// Parse a typed quantity like `1.5 km`, `72°F`, `5ft`,
+/// `100 mph`, `.5 km`, `1,500 m`, `5 feet` or `5'10"` into
+/// (value, category, unit index). The unit is matched by
+/// symbol, name, plural, or alias, case-insensitively, across
+/// all categories; exact symbols/names win over aliases, and
+/// within each pass the first category that has the unit wins
+/// (documented, deterministic). Compound feet/inches parse to
+/// metres in Length.
 pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), String> {
-    let t = text.trim();
+    let owned = text.replace('\u{2212}', "-");
+    let t = owned.trim();
     if t.is_empty() {
         return Err("enter a quantity like 1.5 km".into());
     }
-    // Split leading number (sign, digits, dot, exponent) from unit.
-    let mut split = 0;
-    for (i, c) in t.char_indices() {
-        if c.is_ascii_digit()
-            || matches!(c, '.' | '-' | '+' | 'e' | 'E') && i > 0
-            || i == 0 && matches!(c, '-' | '+')
-        {
-            split = i + c.len_utf8();
-        } else {
-            break;
-        }
+    if let Some(metres) = parse_feet_inches(t) {
+        let cat = category("Length").expect("Length category exists");
+        let idx = find_unit(cat, "m").expect("metre exists");
+        return Ok((metres, cat, idx));
     }
-    // A trailing e/E with no digits after it belongs to the unit.
-    let (num, unit) = t.split_at(split);
-    let (num, unit) = if num.ends_with(['e', 'E']) {
-        (&num[..num.len() - 1], &t[num.len() - 1..])
-    } else {
-        (num, unit)
-    };
-    let value: f64 = num
-        .trim()
-        .parse()
-        .map_err(|_| format!("{num:?} is not a number"))?;
-    let want = unit.trim();
+    let (value, rest) = split_number(t)?;
+    let want = rest.trim();
     if want.is_empty() {
         return Err("add a unit, e.g. 1.5 km".into());
     }
+    // Case-sensitive symbol pass first (`kN` vs `kn`), then
+    // case-insensitive symbol/name/plural, then aliases.
     for cat in CATEGORIES {
-        if let Some(idx) = cat
-            .units
-            .iter()
-            .position(|u| u.symbol.eq_ignore_ascii_case(want) || u.name.eq_ignore_ascii_case(want))
-        {
+        if let Some(idx) = cat.units.iter().position(|u| u.symbol == want) {
+            return Ok((value, cat, idx));
+        }
+    }
+    for cat in CATEGORIES {
+        if let Some(idx) = find_unit_exact(cat, want) {
+            return Ok((value, cat, idx));
+        }
+    }
+    for cat in CATEGORIES {
+        if let Some(idx) = find_unit(cat, want) {
             return Ok((value, cat, idx));
         }
     }
     Err(format!("unknown unit {want:?}"))
+}
+
+/// Exact symbol/name/plural match only (no aliases), so an
+/// alias in an early category cannot shadow a real symbol in
+/// a later one.
+fn find_unit_exact(cat: &Category, want: &str) -> Option<usize> {
+    let want_norm = normalize_unit(want);
+    if want_norm.is_empty() {
+        return None;
+    }
+    cat.units.iter().position(|u| unit_matches(u, &want_norm))
 }
 
 /// Compound imperial length: `5 ft 10 in` style result for a
@@ -350,8 +743,15 @@ pub fn metres_to_feet_inches(metres: f64) -> (i64, f64) {
     let total_inches = metres / 0.0254;
     let sign = if total_inches < 0.0 { -1 } else { 1 };
     let abs = total_inches.abs();
-    let feet = (abs / 12.0).floor() as i64;
-    (sign * feet, abs - feet as f64 * 12.0)
+    let mut feet = (abs / 12.0).floor() as i64;
+    let mut inches = abs - feet as f64 * 12.0;
+    // Floating-point can land a hair under a whole foot as
+    // exactly 12 inches; carry it so inches stays in [0, 12).
+    if inches >= 12.0 {
+        feet += 1;
+        inches -= 12.0;
+    }
+    (sign * feet, inches)
 }
 
 pub fn feet_inches_to_metres(feet: f64, inches: f64) -> f64 {
@@ -634,7 +1034,10 @@ mod tests {
             convert_named("Pressure", 1.0, "atm", "kPa").unwrap(),
             101.325,
         );
-        close(convert_named("Power", 1.0, "hp", "W").unwrap(), 745.699872);
+        close(
+            convert_named("Power", 1.0, "hp", "W").unwrap(),
+            745.6998715822702,
+        );
         close(
             convert_named("Angle", 180.0, "deg", "rad").unwrap(),
             std::f64::consts::PI,
@@ -678,5 +1081,267 @@ mod tests {
         assert_eq!(ft, 5);
         assert!((inch - 10.0).abs() < 0.01, "{inch}");
         close(feet_inches_to_metres(5.0, 10.0), 1.778);
+    }
+    #[test]
+    fn appended_units_convert() {
+        // Length/mass small and astronomical ends.
+        close(
+            convert_named("Length", 1.0, "au", "km").unwrap(),
+            149_597_870.7,
+        );
+        let ly_km = convert_named("Length", 1.0, "ly", "km").unwrap();
+        assert!((ly_km - 9.460_730_472_580_8e12).abs() / ly_km < 1e-12);
+        close(convert_named("Length", 2500.0, "µm", "mm").unwrap(), 2.5);
+        close(convert_named("Mass", 1.0, "ct", "g").unwrap(), 0.2);
+        close(convert_named("Mass", 1.0, "ozt", "g").unwrap(), 31.1034768);
+        close(convert_named("Mass", 1.0, "ton", "lb").unwrap(), 2000.0);
+        close(convert_named("Mass", 500_000.0, "µg", "g").unwrap(), 0.5);
+        // Area/volume cooking and cubic units.
+        close(convert_named("Area", 1.0, "ft²", "in²").unwrap(), 144.0);
+        close(convert_named("Area", 1.0, "yd²", "ft²").unwrap(), 9.0);
+        close(convert_named("Volume", 1.0, "cup", "tbsp").unwrap(), 16.0);
+        close(convert_named("Volume", 1.0, "tbsp", "tsp").unwrap(), 3.0);
+        close(convert_named("Volume", 1.0, "pt", "cup").unwrap(), 2.0);
+        close(convert_named("Volume", 1000.0, "cm³", "l").unwrap(), 1.0);
+        close(
+            convert_named("Volume", 1.0, "ft³", "l").unwrap(),
+            28.316846592,
+        );
+        // Data decimal/binary tops and bit rates.
+        close(convert_named("Data", 1.0, "PB", "TB").unwrap(), 1000.0);
+        close(convert_named("Data", 1.0, "TiB", "GiB").unwrap(), 1024.0);
+        close(convert_named("Data", 8.0, "Mbit", "MB").unwrap(), 1.0);
+        close(convert_named("Data", 1.0, "Gbit", "Mbit").unwrap(), 1000.0);
+        // Time/energy/pressure/power/force/angle depth.
+        close(convert_named("Time", 1.0, "µs", "ns").unwrap(), 1000.0);
+        close(
+            convert_named("Energy", 1.0, "BTU", "J").unwrap(),
+            1055.05585262,
+        );
+        let ev = convert_named("Energy", 1.0, "J", "eV").unwrap();
+        assert!((ev - 6.241_509_074_460_763e18).abs() / ev < 1e-12, "{ev}");
+        close(
+            convert_named("Energy", 1.0, "ft·lbf", "J").unwrap(),
+            1.3558179483314004,
+        );
+        close(
+            convert_named("Pressure", 760.0, "Torr", "atm").unwrap(),
+            1.0,
+        );
+        close(
+            convert_named("Pressure", 1.0, "MPa", "kPa").unwrap(),
+            1000.0,
+        );
+        close(convert_named("Power", 1.0, "MW", "kW").unwrap(), 1000.0);
+        close(convert_named("Power", 1.0, "PS", "W").unwrap(), 735.49875);
+        close(convert_named("Force", 1.0, "kip", "lbf").unwrap(), 1000.0);
+        close(convert_named("Force", 100_000.0, "dyn", "N").unwrap(), 1.0);
+        close(convert_named("Angle", 1000.0, "mrad", "rad").unwrap(), 1.0);
+    }
+
+    #[test]
+    fn rankine_and_absolute_zero() {
+        close(
+            convert_named("Temperature", 491.67, "°R", "°F").unwrap(),
+            32.0,
+        );
+        close(convert_named("Temperature", 0.0, "K", "°R").unwrap(), 0.0);
+        close(
+            convert_named("Temperature", -459.67, "°F", "K").unwrap(),
+            0.0,
+        );
+        close(
+            convert_named("Temperature", -273.15, "°C", "K").unwrap(),
+            0.0,
+        );
+        // Below absolute zero is refused in every scale.
+        assert!(convert_named("Temperature", -273.16, "°C", "K").is_err());
+        assert!(convert_named("Temperature", -1.0, "K", "°C").is_err());
+        assert!(convert_named("Temperature", -500.0, "°F", "°C").is_err());
+        assert!(convert_named("Temperature", -1.0, "°R", "K").is_err());
+        let temp = category("Temperature").unwrap();
+        assert!(convert(temp, -300.0, 0, 2).is_none());
+        assert_eq!(convert_all(temp, -300.0, 0).len(), 0);
+        assert!(best_unit(temp, -300.0, 0).is_none());
+    }
+
+    #[test]
+    fn non_finite_and_overflow_are_refused() {
+        assert!(convert_named("Length", f64::NAN, "m", "km").is_err());
+        assert!(convert_named("Length", f64::INFINITY, "m", "km").is_err());
+        // Result past the finite range: refused, not infinity.
+        assert!(convert_named("Length", 1e308, "km", "mm").is_err());
+        assert!(convert_named("Data", 1e308, "PB", "bit").is_err());
+        assert!(convert_named("Fuel economy", 1e-320, "mpg", "l/100km").is_err());
+        // …but a huge value into a larger unit stays finite
+        // (no overflow through the base unit on the way).
+        let v = convert_named("Length", 1e308, "mm", "km").unwrap();
+        assert!((v - 1e302).abs() / v < 1e-12, "{v}");
+        let len = category("Length").unwrap();
+        let km = find_unit(len, "km").unwrap();
+        // convert_all omits the units that would overflow.
+        let all = convert_all(len, 1e308, km);
+        assert!(all.iter().all(|(_, v)| v.is_finite()));
+        assert!(all.len() < len.units.len());
+        assert!(best_unit(len, f64::NAN, km).is_none());
+    }
+
+    #[test]
+    fn aliases_plurals_and_us_spellings() {
+        close(
+            convert_named("Length", 5.0, "feet", "meters").unwrap(),
+            1.524,
+        );
+        close(convert_named("Mass", 10.0, "lbs", "kg").unwrap(), 4.5359237);
+        close(
+            convert_named("Mass", 2.0, "metric tons", "kg").unwrap(),
+            2000.0,
+        );
+        close(convert_named("Length", 3.0, "microns", "um").unwrap(), 3.0);
+        close(
+            convert_named("Volume", 2.0, "liters", "cc").unwrap(),
+            2000.0,
+        );
+        close(
+            convert_named("Volume", 1.0, "gallons", "l").unwrap(),
+            3.785411784,
+        );
+        close(
+            convert_named("Area", 100.0, "sq ft", "m2").unwrap(),
+            9.290304,
+        );
+        close(
+            convert_named("Speed", 100.0, "kph", "mph").unwrap(),
+            62.1371192237334,
+        );
+        close(convert_named("Time", 2.0, "hrs", "mins").unwrap(), 120.0);
+        close(
+            convert_named("Temperature", 72.0, "degrees Fahrenheit", "C").unwrap(),
+            22.22222222222222,
+        );
+        close(
+            convert_named("Angle", 1.0, "revolutions", "degrees").unwrap(),
+            360.0,
+        );
+        // Case-insensitive symbols: mb is megabyte, Mbit is megabit.
+        close(convert_named("Data", 1.0, "mb", "KB").unwrap(), 1000.0);
+        close(convert_named("Data", 1.0, "Mbit", "KB").unwrap(), 125.0);
+    }
+
+    #[test]
+    fn quantity_parsing_depth() {
+        let (v, cat, idx) = parse_quantity(".5 km").unwrap();
+        close(v, 0.5);
+        assert_eq!(cat.units[idx].symbol, "km");
+        let (v, _, _) = parse_quantity("1,500 m").unwrap();
+        close(v, 1500.0);
+        assert!(parse_quantity("15,00 m").is_err());
+        let (v, cat, _) = parse_quantity("1e-3 km").unwrap();
+        close(v, 0.001);
+        assert_eq!(cat.name, "Length");
+        let (v, cat, idx) = parse_quantity("5eV").unwrap();
+        close(v, 5.0);
+        assert_eq!(cat.name, "Energy");
+        assert_eq!(cat.units[idx].symbol, "eV");
+        let (v, cat, _) = parse_quantity("72 F").unwrap();
+        close(v, 72.0);
+        assert_eq!(cat.name, "Temperature");
+        let (_, cat, idx) = parse_quantity("90°").unwrap();
+        assert_eq!(cat.name, "Angle");
+        assert_eq!(cat.units[idx].symbol, "deg");
+        let (v, _, _) = parse_quantity("-2.5 lbs").unwrap();
+        close(v, -2.5);
+        assert!(parse_quantity("1e999 km").is_err());
+        assert!(parse_quantity("5 parsecs").is_err());
+        // Compound feet/inches in its common spellings.
+        for text in ["5 ft 10 in", "5 feet 10 inches", "5'10\"", "5' 10", "5'10"] {
+            let (v, cat, idx) = parse_quantity(text).unwrap();
+            assert_eq!(cat.name, "Length", "{text}");
+            assert_eq!(cat.units[idx].symbol, "m", "{text}");
+            close(v, 1.778);
+        }
+        let (v, _, _) = parse_quantity("-5'10\"").unwrap();
+        close(v, -1.778);
+        let (v, _, _) = parse_quantity("6 ft 0 in").unwrap();
+        close(v, 1.8288);
+        // Bare trailing number after ft is not inches.
+        assert!(parse_quantity("5 ft 10").is_err());
+        assert!(parse_quantity("5 ft -2 in").is_err());
+        // Case is the only difference between knot and kilonewton.
+        let (_, cat, _) = parse_quantity("5 kn").unwrap();
+        assert_eq!(cat.name, "Speed");
+        let (_, cat, _) = parse_quantity("5 kN").unwrap();
+        assert_eq!(cat.name, "Force");
+    }
+
+    #[test]
+    fn best_unit_zero_and_tiny() {
+        let len = category("Length").unwrap();
+        let m = find_unit(len, "m").unwrap();
+        // Zero keeps the source unit, not the last in the list.
+        let (unit, v) = best_unit(len, 0.0, m).unwrap();
+        assert_eq!(unit.symbol, "m");
+        close(v, 0.0);
+        // Too small for every unit: smallest unit wins, not the
+        // arbitrary last one (nautical mile before this fix).
+        let (unit, v) = best_unit(len, 1e-9, m).unwrap();
+        assert_eq!(unit.symbol, "µm");
+        close(v, 0.001);
+        let mass = category("Mass").unwrap();
+        let kg = find_unit(mass, "kg").unwrap();
+        let (unit, _) = best_unit(mass, 0.0, kg).unwrap();
+        assert_eq!(unit.symbol, "kg");
+        // Fuel economy at zero is undefined, not the source unit.
+        let fuel = category("Fuel economy").unwrap();
+        assert!(best_unit(fuel, 0.0, 1).is_none());
+        let (unit, v) = best_unit(fuel, 30.0, 1).unwrap();
+        assert_eq!(unit.symbol, "mpg");
+        close(v, 30.0);
+    }
+
+    #[test]
+    fn symbols_are_unambiguous_across_categories() {
+        // parse_quantity resolves across categories, so a
+        // normalised symbol/name must belong to one unit only.
+        // (key, category, unit name); a unit whose name equals
+        // its symbol (Turn, Bar, BTU) is not an ambiguity.
+        let mut seen: Vec<(String, &str, &str)> = Vec::new();
+        for cat in CATEGORIES {
+            for unit in cat.units {
+                for key in [normalize_unit(unit.symbol), normalize_unit(unit.name)] {
+                    if let Some((_, other_cat, other_unit)) =
+                        seen.iter().find(|(k, _, _)| *k == key)
+                    {
+                        // The one documented case-only ambiguity:
+                        // kn (knot) vs kN (kilonewton), resolved
+                        // by the case-sensitive symbol pass.
+                        let documented = key == "kn"
+                            && [(*other_cat, *other_unit), (cat.name, unit.name)]
+                                .contains(&("Speed", "Knot"))
+                            && [(*other_cat, *other_unit), (cat.name, unit.name)]
+                                .contains(&("Force", "Kilonewton"));
+                        assert!(
+                            documented || (*other_cat, *other_unit) == (cat.name, unit.name),
+                            "unit key {key:?} is ambiguous"
+                        );
+                    } else {
+                        seen.push((key, cat.name, unit.name));
+                    }
+                }
+            }
+        }
+        // Every alias points at a real unit in its category.
+        for (alias, cat_name, symbol) in UNIT_ALIASES {
+            let cat = category(cat_name).unwrap_or_else(|| panic!("alias {alias}: no {cat_name}"));
+            assert!(
+                cat.units.iter().any(|u| u.symbol == *symbol),
+                "alias {alias} -> {symbol} missing in {cat_name}"
+            );
+            assert_eq!(
+                find_unit(cat, alias).map(|i| cat.units[i].symbol),
+                Some(*symbol),
+                "alias {alias}"
+            );
+        }
     }
 }
