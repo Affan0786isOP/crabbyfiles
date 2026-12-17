@@ -65,7 +65,13 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Ctrl+= / Ctrl+- / Ctrl+0 zoom the terminal font (9–28pt,
   clamped); grid, panes and selection follow. The size is
   persisted in the session file (saved on zoom and on close)
-  and restored on start.
+  and restored on start. The **Settings** button in the tab
+  bar (or Ctrl+,) opens a settings panel with the current
+  size and −/+/Reset controls (Esc closes; +/−/0 work while
+  it is open) — the same clamp/persist/geometry path as the
+  keyboard zoom, with accessible names/roles. Font size is
+  the panel's only setting; it says so and shows the
+  persistence state honestly.
 - **Link detection** (`src/links.rs`): URLs (incl. bare `www.`),
   e-mail addresses and file paths with `:line:col` (compiler
   errors, Windows drive paths) are underlined in the pane; the
@@ -185,8 +191,8 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: settings UI (font zoom is keyboard-only, though
-  now persisted), packaging/installer entry. Block selection
+- Not yet: packaging/installer entry; settings beyond font
+  size (the panel deliberately has no inert controls). Block selection
   is standalone-terminal only; the embedded CrabbyFiles pane
   still selects linearly. Selection uses absolute line
   coordinates: if scrollback trims at its cap while a selection
