@@ -93,6 +93,8 @@ use crabby_terminal::selection::{
 };
 use crabby_terminal::session::TabSession;
 use crabby_terminal::tabs::{sanitize_tab_title, TabSet, MAX_TABS};
+#[cfg(test)]
+use crabby_terminal::tabs::MAX_TAB_TITLE_CHARS;
 use crabby_terminal::{CELL_H, FONT_SIZE};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -4250,10 +4252,7 @@ mod tests {
         assert_ne!(app.theme.kind, before);
         assert!(app.session_save_pending);
         assert!(app.notice.as_deref().unwrap().contains("Theme:"));
-        assert_eq!(
-            app.snapshot_state().theme,
-            chrome_theme(app.theme.kind)
-        );
+        assert_eq!(app.snapshot_state().theme, chrome_theme(app.theme.kind));
         app.cycle_theme();
         app.cycle_theme();
         assert_eq!(app.theme.kind, before, "three cycles return");

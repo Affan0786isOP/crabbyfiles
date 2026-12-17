@@ -1014,8 +1014,8 @@ mod pty {
             // absolute PATH entries are searched: an empty or
             // relative entry would let the tab's cwd pick the
             // shell binary (execvp semantics we do not want).
-            let program_path = resolve_program_path(&profile.program)
-                .ok_or_else(|| invalid("program"))?;
+            let program_path =
+                resolve_program_path(&profile.program).ok_or_else(|| invalid("program"))?;
             let program = CString::new(program_path.as_os_str().as_bytes())
                 .map_err(|_| invalid("program"))?;
             let mut arg_strings: Vec<CString> = Vec::new();
@@ -1029,8 +1029,7 @@ mod pty {
                 .map(|a| a.as_ptr() as *const u8)
                 .collect();
             argv.push(std::ptr::null());
-            let cwd_c =
-                CString::new(cwd.as_os_str().as_bytes()).map_err(|_| invalid("cwd"))?;
+            let cwd_c = CString::new(cwd.as_os_str().as_bytes()).map_err(|_| invalid("cwd"))?;
             // Child environment built explicitly and handed to
             // execve: TERM/COLORTERM are forced for the child
             // only, and the app's own environment is never
@@ -1957,10 +1956,7 @@ mod tests {
 
     #[test]
     fn osc_scanner_and_dispatch_caps_agree() {
-        assert_eq!(
-            MAX_OSC_PAYLOAD,
-            crate::shell_integration::MAX_PAYLOAD_BYTES
-        );
+        assert_eq!(MAX_OSC_PAYLOAD, crate::shell_integration::MAX_PAYLOAD_BYTES);
     }
 
     /// Real PTY round-trip on Unix CI: bash echoes a marker.

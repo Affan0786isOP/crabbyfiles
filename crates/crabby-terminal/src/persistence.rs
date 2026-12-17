@@ -302,8 +302,8 @@ impl SessionState {
         // device is never a session. (A symlink to a regular
         // file is the user's own arrangement and still loads;
         // saves replace the link itself via rename.)
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("{} is not a regular file", path.display()));
         }
