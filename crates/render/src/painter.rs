@@ -28,6 +28,69 @@ use crate::framebuffer::Framebuffer;
 use crate::image::Image;
 use crate::scene::Scene;
 
+/// Per-corner elliptical radii in CSS corner order
+/// (top-left, top-right, bottom-right, bottom-left); each
+/// corner is `(horizontal, vertical)` in logical pixels. A
+/// corner with either radius zero is square. Callers resolve
+/// percentages and corner-overlap scaling before handing
+/// radii here (the browser engine does, per CSS Backgrounds);
+/// the painter only clamps negatives/non-finite values away.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CornerRadii {
+    pub corners: [(f32, f32); 4],
+}
+
+impl CornerRadii {
+    pub const ZERO: CornerRadii = CornerRadii {
+        corners: [(0.0, 0.0); 4],
+    };
+    pub fn uniform(radius: f32) -> CornerRadii {
+        CornerRadii {
+            corners: [(radius, radius); 4],
+        }
+    }
+    pub fn is_zero(&self) -> bool {
+        self.corners.iter().all(|&(rx, ry)| !(rx > 0.0 && ry > 0.0))
+    }
+    /// Radii scaled by `k` (device-pixel conversion), with
+    /// square corners normalized to `(0, 0)`.
+    fn scaled(&self, k: f32) -> CornerRadii {
+        let mut corners = [(0.0, 0.0); 4];
+        for (out, &(rx, ry)) in corners.iter_mut().zip(&self.corners) {
+            if rx > 0.0 && ry > 0.0 && rx.is_finite() && ry.is_finite() {
+                *out = (rx * k, ry * k);
+            }
+        }
+        CornerRadii { corners }
+    }
+    /// Radii shrunk by a uniform inset (border width): the
+    /// inner curve of a border ring / padding box.
+    fn inset(&self, by: f32) -> CornerRadii {
+        let mut corners = [(0.0, 0.0); 4];
+        for (out, &(rx, ry)) in corners.iter_mut().zip(&self.corners) {
+            let (rx, ry) = ((rx - by).max(0.0), (ry - by).max(0.0));
+            if rx > 0.0 && ry > 0.0 {
+                *out = (rx, ry);
+            }
+        }
+        CornerRadii { corners }
+    }
+}
+
+/// One rounded clip shape on the painter's clip stack, in
+/// device pixels. `clip_x`/`clip_y` model one-axis clipping
+/// (CSS `overflow-x: clip` with `overflow-y: visible`): the
+/// corner curve cuts only where the point is inside the box
+/// on the visible axis too, so content past the box on the
+/// visible axis is untouched.
+#[derive(Clone, Copy, Debug)]
+struct RoundedClipShape {
+    rect: Rect,
+    radii: CornerRadii,
+    clip_x: bool,
+    clip_y: bool,
+}
+
 enum Target<'a> {
     Cpu(&'a mut Framebuffer),
     Scene(&'a mut Scene),
@@ -41,7 +104,11 @@ pub struct Painter<'a> {
     height: u32,
     /// Current clip in *device* pixels.
     clip: Rect,
-    clip_stack: Vec<Rect>,
+    /// Rounded clip shapes (device px) intersected with
+    /// `clip`; empty in the common rectangular case.
+    rounded_clips: Vec<RoundedClipShape>,
+    /// Saved `(clip, rounded_clips.len())` per push.
+    clip_stack: Vec<(Rect, usize)>,
     scale: ScaleFactor,
 }
 
@@ -54,6 +121,7 @@ impl<'a> Painter<'a> {
             width,
             height,
             clip,
+            rounded_clips: Vec::new(),
             clip_stack: Vec::new(),
             scale: ScaleFactor::ONE,
         }
@@ -68,6 +136,7 @@ impl<'a> Painter<'a> {
             width,
             height,
             clip,
+            rounded_clips: Vec::new(),
             clip_stack: Vec::new(),
             scale: ScaleFactor::ONE,
         }
@@ -122,21 +191,85 @@ impl<'a> Painter<'a> {
     /// Restrict subsequent drawing to `rect` intersected with the current
     /// clip. Pair with [`Painter::pop_clip`].
     pub fn push_clip(&mut self, rect: Rect) {
-        self.clip_stack.push(self.clip);
+        self.clip_stack.push((self.clip, self.rounded_clips.len()));
         // Snap clip edges to device pixels: a fractional clip edge
         // would let a half-covered seam of the clipped content show.
         let device = self.scale.rect_to_device(rect);
         self.clip = self.clip.intersect(device).unwrap_or(Rect::ZERO);
     }
 
-    pub fn pop_clip(&mut self) {
-        if let Some(prev) = self.clip_stack.pop() {
-            self.clip = prev;
+    /// Like [`Painter::push_clip`], but the clip shape is the
+    /// rounded rectangle `rect` with per-corner elliptical
+    /// `radii` (CSS `border-radius` + `overflow` clipping):
+    /// drawing is cut by the corner curves with 1px
+    /// anti-aliased coverage on the CPU path, for fills, text
+    /// glyphs, and images alike. Nested rounded clips
+    /// intersect. In recording (GPU scene) mode the shape
+    /// degrades to its bounding-rect scissor -- the scene has
+    /// no rounded-scissor quad yet (labeled limit; the
+    /// browser paints on the CPU path).
+    pub fn push_rounded_clip(&mut self, rect: Rect, radii: CornerRadii) {
+        self.push_rounded_clip_axes(rect, radii, true, true);
+    }
+
+    /// [`Painter::push_rounded_clip`] for one-axis clipping:
+    /// with `clip_y == false` only the left/right edges and
+    /// the corner curves (where the point is vertically
+    /// inside the box) cut; content above/below the box
+    /// paints untouched, matching CSS one-axis `overflow`.
+    pub fn push_rounded_clip_axes(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        clip_x: bool,
+        clip_y: bool,
+    ) {
+        // The scissor bounds only the clipped axes; a visible
+        // axis expands to a large span so spill paints, and
+        // the shape below cuts the corner curve.
+        const SPAN: f32 = 1_000_000.0;
+        self.push_clip(Rect::new(
+            if clip_x { rect.x() } else { -SPAN },
+            if clip_y { rect.y() } else { -SPAN },
+            if clip_x { rect.width() } else { SPAN * 2.0 },
+            if clip_y { rect.height() } else { SPAN * 2.0 },
+        ));
+        if !radii.is_zero() {
+            // The shape keeps the unsnapped device rect: its
+            // curve is anti-aliased, unlike the hard scissor.
+            self.rounded_clips.push(RoundedClipShape {
+                rect: self.rect_s(rect),
+                radii: radii.scaled(self.scale.get()),
+                clip_x,
+                clip_y,
+            });
         }
+    }
+
+    pub fn pop_clip(&mut self) {
+        if let Some((prev, rounded_len)) = self.clip_stack.pop() {
+            self.clip = prev;
+            self.rounded_clips.truncate(rounded_len);
+        }
+    }
+
+    /// Coverage multiplier (0..=1) of the rounded clip stack
+    /// at a device-pixel point; 1 when no rounded clip is
+    /// active or the point is clear of every corner curve.
+    fn rounded_clip_coverage(&self, px: f32, py: f32) -> f32 {
+        let mut coverage = 1.0f32;
+        for shape in &self.rounded_clips {
+            coverage *= rounded_clip_shape_coverage(px, py, shape);
+            if coverage <= 0.0 {
+                return 0.0;
+            }
+        }
+        coverage
     }
 
     /// Set the clip directly (intersected with the framebuffer bounds).
     pub fn set_clip(&mut self, rect: Rect) {
+        self.rounded_clips.clear();
         let bounds = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
         let device = self.scale.rect_to_device(rect);
         self.clip = bounds.intersect(device).unwrap_or(Rect::ZERO);
@@ -161,6 +294,10 @@ impl<'a> Painter<'a> {
             || cy < self.clip.top()
             || cy >= self.clip.bottom()
         {
+            return;
+        }
+        let coverage = coverage * self.rounded_clip_coverage(cx, cy);
+        if coverage <= 0.0 {
             return;
         }
         self.fb().set_pixel(x, y, color.scale_alpha(coverage));
@@ -194,7 +331,10 @@ impl<'a> Painter<'a> {
             let mut span_start: Option<i32> = None;
             for x in cx0..cx1 {
                 let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
-                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                let mut coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage > 0.0 && !self.rounded_clips.is_empty() {
+                    coverage *= self.rounded_clip_coverage(x as f32 + 0.5, y as f32 + 0.5);
+                }
                 if opaque && coverage >= 1.0 {
                     if span_start.is_none() {
                         span_start = Some(x);
@@ -230,6 +370,7 @@ impl<'a> Painter<'a> {
         }
         // Fast path: fully opaque, pixel-aligned, inside clip.
         if color.is_opaque()
+            && self.rounded_clips.is_empty()
             && rect.x().fract() == 0.0
             && rect.y().fract() == 0.0
             && rect.width().fract() == 0.0
@@ -295,6 +436,71 @@ impl<'a> Painter<'a> {
         let path_r = (r - half).max(0.0);
         self.rasterize(rect, color, |px, py| {
             rounded_rect_sdf(px, py, path, path_r).abs() - half
+        });
+    }
+
+    /// Filled rectangle with per-corner elliptical radii
+    /// (CSS `border-radius` background painting), anti-aliased
+    /// via the corner-ellipse signed distance. Zero radii
+    /// degrade to [`Painter::fill_rect`]. Recording mode
+    /// approximates the curve with an arc-segment polygon tile
+    /// (the scene has no per-corner quad yet).
+    pub fn rounded_rect_corners(&mut self, rect: Rect, radii: CornerRadii, color: Color) {
+        let (rect, radii) = (self.rect_s(rect), radii.scaled(self.scale.get()));
+        if radii.is_zero() {
+            self.fill_rect_phys(rect, color);
+            return;
+        }
+        if let Target::Scene(scene) = &mut self.target {
+            let points = rounded_corners_points(rect, &radii);
+            scene.polygon(&points, color, self.clip);
+            return;
+        }
+        if rect.is_empty() {
+            return;
+        }
+        self.rasterize(rect, color, |px, py| {
+            rounded_corners_sdf(px, py, rect, &radii)
+        });
+    }
+
+    /// Border ring inside `rect` following per-corner
+    /// elliptical radii: the area between the outer curve
+    /// (`radii`) and the inner curve (`radii` shrunk by
+    /// `width`), anti-aliased on both edges. Recording mode
+    /// approximates with a bridged polygon ring tile (a faint
+    /// AA seam where the bridge crosses the ring is possible;
+    /// the CPU path is exact).
+    pub fn border_corners(&mut self, rect: Rect, radii: CornerRadii, width: f32, color: Color) {
+        let (rect, radii, width) = (
+            self.rect_s(rect),
+            radii.scaled(self.scale.get()),
+            self.s(width),
+        );
+        if rect.is_empty() || width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let inner_rect = rect.inflate(-width);
+        let inner_radii = radii.inset(width);
+        if let Target::Scene(scene) = &mut self.target {
+            let mut points = rounded_corners_points(rect, &radii);
+            if !inner_rect.is_empty() {
+                // Bridge to the inner loop, reversed, so the
+                // even-odd tile fill leaves the interior hollow.
+                let mut inner = rounded_corners_points(inner_rect, &inner_radii);
+                inner.reverse();
+                points.extend(inner);
+            }
+            scene.polygon(&points, color, self.clip);
+            return;
+        }
+        self.rasterize(rect, color, |px, py| {
+            let outer = rounded_corners_sdf(px, py, rect, &radii);
+            if inner_rect.is_empty() {
+                return outer;
+            }
+            let inner = rounded_corners_sdf(px, py, inner_rect, &inner_radii);
+            outer.max(-inner)
         });
     }
 
@@ -470,7 +676,10 @@ impl<'a> Painter<'a> {
             let mut span_start: Option<i32> = None;
             for x in cx0..cx1 {
                 let d = rounded_rect_sdf(x as f32 + 0.5, cy, rect, r);
-                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                let mut coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage > 0.0 && !self.rounded_clips.is_empty() {
+                    coverage *= self.rounded_clip_coverage(x as f32 + 0.5, cy);
+                }
                 if opaque && coverage >= 1.0 {
                     if span_start.is_none() {
                         span_start = Some(x);
@@ -569,7 +778,7 @@ impl<'a> Painter<'a> {
             for x in cx0..cx1 {
                 let px = x as f32 + 0.5;
                 let d = rounded_rect_sdf(px, py, rect, r);
-                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                let coverage = (0.5 - d).clamp(0.0, 1.0) * self.rounded_clip_coverage(px, py);
                 if coverage <= 0.0 {
                     continue;
                 }
@@ -688,6 +897,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let clip = self.clip;
+        let rounded = self.rounded_clips.clone();
         let cx0 = clip.x().floor() as i32;
         let cy0 = clip.y().floor() as i32;
         let cx1 = (clip.x() + clip.width()).ceil() as i32;
@@ -710,6 +920,20 @@ impl<'a> Painter<'a> {
             let dst_row = (fy * fw) as usize;
             for fx in x0..x1 {
                 let cov = bmp.data[src_row + (fx - x) as usize];
+                if cov == 0 {
+                    continue;
+                }
+                let cov = if rounded.is_empty() {
+                    cov
+                } else {
+                    let c = rounded
+                        .iter()
+                        .map(|shape| {
+                            rounded_clip_shape_coverage(fx as f32 + 0.5, fy as f32 + 0.5, shape)
+                        })
+                        .product::<f32>();
+                    (f32::from(cov) * c).round() as u8
+                };
                 if cov == 0 {
                     continue;
                 }
@@ -762,6 +986,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let clip = self.clip;
+        let rounded = self.rounded_clips.clone();
         let x0 = (rect.x() * k).floor() as i32;
         let y0 = (rect.y() * k).floor() as i32;
         let x1 = ((rect.x() + rect.width()) * k).ceil() as i32;
@@ -805,16 +1030,29 @@ impl<'a> Painter<'a> {
                     let val = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
                     px |= val << shift;
                 }
-                let a = px >> 24;
+                let mut a = px >> 24;
                 if a == 0 {
                     continue;
+                }
+                if !rounded.is_empty() {
+                    let c = rounded
+                        .iter()
+                        .map(|shape| {
+                            rounded_clip_shape_coverage(fx as f32 + 0.5, fy as f32 + 0.5, shape)
+                        })
+                        .product::<f32>();
+                    a = (a as f32 * c).round() as u32;
+                    if a == 0 {
+                        continue;
+                    }
                 }
                 let i = (fy * fw + fx) as usize;
                 pixels[i] = if a == 255 {
                     px
                 } else {
-                    Color::from_argb_u32(px)
-                        .blend_over(Color::from_argb_u32(pixels[i]))
+                    let mut src = Color::from_argb_u32(px);
+                    src.a = a as u8;
+                    src.blend_over(Color::from_argb_u32(pixels[i]))
                         .to_argb_u32()
                 };
             }
@@ -895,6 +1133,125 @@ impl<'a> Painter<'a> {
         }
         dh as f32
     }
+}
+
+/// Signed distance to a rectangle with per-corner elliptical
+/// radii (negative inside). In a corner's quadrant the
+/// distance is the ellipse implicit function over its
+/// gradient magnitude -- a close approximation near the
+/// curve, which is where the 1px AA band reads it; straight
+/// regions use the exact rectangle distance. Honest limit:
+/// far from the curve the value is approximate, but coverage
+/// saturates there either way.
+fn rounded_corners_sdf(px: f32, py: f32, rect: Rect, radii: &CornerRadii) -> f32 {
+    // (corner index, ellipse center) for the quadrant the
+    // point falls in, when that corner is rounded.
+    let [tl, tr, br, bl] = radii.corners;
+    let corner = if px < rect.left() + tl.0 && py < rect.top() + tl.1 && tl.0 > 0.0 {
+        Some((tl, rect.left() + tl.0, rect.top() + tl.1))
+    } else if px > rect.right() - tr.0 && py < rect.top() + tr.1 && tr.0 > 0.0 {
+        Some((tr, rect.right() - tr.0, rect.top() + tr.1))
+    } else if px > rect.right() - br.0 && py > rect.bottom() - br.1 && br.0 > 0.0 {
+        Some((br, rect.right() - br.0, rect.bottom() - br.1))
+    } else if px < rect.left() + bl.0 && py > rect.bottom() - bl.1 && bl.0 > 0.0 {
+        Some((bl, rect.left() + bl.0, rect.bottom() - bl.1))
+    } else {
+        None
+    };
+    match corner {
+        Some(((rx, ry), cx, cy)) => {
+            let (dx, dy) = (px - cx, py - cy);
+            let f = (dx / rx).powi(2) + (dy / ry).powi(2) - 1.0;
+            let grad = ((2.0 * dx / (rx * rx)).powi(2) + (2.0 * dy / (ry * ry)).powi(2)).sqrt();
+            if grad > 0.0 {
+                f / grad
+            } else {
+                -rx.min(ry)
+            }
+        }
+        None => rect_sdf(px, py, rect),
+    }
+}
+
+/// Coverage of one rounded clip shape at a device point.
+/// Points clear of the corner bands inside the box are fully
+/// covered; outside the box on a clipped axis coverage is
+/// zero (the rect scissor already enforces that, this keeps
+/// the function self-contained for glyph/image paths), and
+/// outside on a visible axis coverage is full.
+fn rounded_clip_shape_coverage(px: f32, py: f32, shape: &RoundedClipShape) -> f32 {
+    let rect = shape.rect;
+    let inside_x = px >= rect.left() && px < rect.right();
+    let inside_y = py >= rect.top() && py < rect.bottom();
+    if shape.clip_x && !inside_x {
+        // Anti-alias the straight edge like the shape SDF.
+        let d = (rect.left() - px).max(px - rect.right());
+        return (0.5 - d).clamp(0.0, 1.0);
+    }
+    if shape.clip_y && !inside_y {
+        let d = (rect.top() - py).max(py - rect.bottom());
+        return (0.5 - d).clamp(0.0, 1.0);
+    }
+    if !inside_x || !inside_y {
+        // Past the box on a visible axis: no cut.
+        return 1.0;
+    }
+    (0.5 - rounded_corners_sdf(px, py, rect, &shape.radii)).clamp(0.0, 1.0)
+}
+
+/// Arc-segment polygon approximating a per-corner rounded
+/// rectangle (recording-mode tiles). Segment count grows
+/// with radius so large curves stay smooth, capped so a
+/// huge radius cannot explode the tile rasterization.
+fn rounded_corners_points(rect: Rect, radii: &CornerRadii) -> Vec<Point> {
+    let [tl, tr, br, bl] = radii.corners;
+    // (radii, center, start angle) walking clockwise from
+    // the top-left corner's top point.
+    let corners = [
+        (
+            tl,
+            rect.left() + tl.0,
+            rect.top() + tl.1,
+            std::f32::consts::PI,
+        ),
+        (
+            tr,
+            rect.right() - tr.0,
+            rect.top() + tr.1,
+            -std::f32::consts::FRAC_PI_2,
+        ),
+        (br, rect.right() - br.0, rect.bottom() - br.1, 0.0),
+        (
+            bl,
+            rect.left() + bl.0,
+            rect.bottom() - bl.1,
+            std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    let mut points = Vec::new();
+    for ((rx, ry), cx, cy, start) in corners {
+        if rx <= 0.0 || ry <= 0.0 {
+            // Square corner: the rect corner itself.
+            let x = if cx <= rect.center().x {
+                rect.left()
+            } else {
+                rect.right()
+            };
+            let y = if cy <= rect.center().y {
+                rect.top()
+            } else {
+                rect.bottom()
+            };
+            points.push(Point::new(x, y));
+            continue;
+        }
+        let segments = ((rx.max(ry) / 4.0).ceil() as usize).clamp(4, 24);
+        for i in 0..=segments {
+            let angle = start + std::f32::consts::FRAC_PI_2 * i as f32 / segments as f32;
+            points.push(Point::new(cx + rx * angle.cos(), cy + ry * angle.sin()));
+        }
+    }
+    points
 }
 
 fn clamp_radius(rect: Rect, radius: f32) -> f32 {
@@ -1293,5 +1650,134 @@ mod tests {
             );
         }
         assert_eq!(fb.glass_scratch_capacity(), cap, "buffer reallocated");
+    }
+
+    #[test]
+    fn corner_radii_fill_cuts_elliptical_corners() {
+        let mut fb = fb_with_bg(100, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            // Wide, shallow ellipse corners (40x15), square BR.
+            let radii = CornerRadii {
+                corners: [(40.0, 15.0), (40.0, 15.0), (0.0, 0.0), (40.0, 15.0)],
+            };
+            p.rounded_rect_corners(Rect::new(0.0, 0.0, 100.0, 60.0), radii, Color::BLACK);
+        }
+        assert_eq!(fb.get_pixel(1, 1), Color::WHITE, "TL cutout");
+        assert_eq!(fb.get_pixel(98, 1), Color::WHITE, "TR cutout");
+        assert_eq!(fb.get_pixel(1, 58), Color::WHITE, "BL cutout");
+        assert_eq!(fb.get_pixel(99, 59), Color::BLACK, "square BR fills");
+        assert_eq!(fb.get_pixel(50, 30), Color::BLACK, "center");
+        assert_eq!(fb.get_pixel(50, 1), Color::BLACK, "top edge center");
+        assert_eq!(fb.get_pixel(2, 14), Color::BLACK, "inside ellipse flank");
+    }
+
+    #[test]
+    fn border_corners_ring_is_hollow_and_rounded() {
+        let mut fb = fb_with_bg(100, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.border_corners(
+                Rect::new(0.0, 0.0, 100.0, 60.0),
+                CornerRadii::uniform(20.0),
+                6.0,
+                Color::BLACK,
+            );
+        }
+        assert_eq!(fb.get_pixel(1, 1), Color::WHITE, "outer corner cut");
+        assert_eq!(fb.get_pixel(50, 2), Color::BLACK, "top ring");
+        assert_eq!(fb.get_pixel(50, 30), Color::WHITE, "hollow interior");
+        assert_eq!(fb.get_pixel(7, 7), Color::BLACK, "corner ring band");
+        assert_eq!(fb.get_pixel(97, 30), Color::BLACK, "right ring");
+    }
+
+    #[test]
+    fn rounded_clip_cuts_fill_glyph_and_image() {
+        let mut fb = fb_with_bg(80, 80);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.push_rounded_clip(Rect::new(0.0, 0.0, 80.0, 80.0), CornerRadii::uniform(40.0));
+            p.fill_rect(Rect::new(0.0, 0.0, 80.0, 80.0), Color::BLACK);
+            // Glyph block in the corner cutout must not paint;
+            // one at the center must.
+            let bmp = AlphaBitmap {
+                width: 4,
+                height: 4,
+                left: 0,
+                top: 4,
+                data: vec![255; 16],
+            };
+            p.glyph(&bmp, 0, 0, Color::rgb(255, 0, 0));
+            p.glyph(&bmp, 38, 38, Color::rgb(255, 0, 0));
+            // Image in the corner cutout likewise.
+            let img = crate::image::Image::new(4, 4, vec![0xffff_0000; 16]);
+            p.image_rect(&img, Rect::new(76.0, 0.0, 4.0, 4.0));
+            p.pop_clip();
+            // After pop, corner painting works again.
+            p.fill_rect(Rect::new(0.0, 76.0, 4.0, 4.0), Color::BLACK);
+        }
+        assert_eq!(fb.get_pixel(1, 1), Color::WHITE, "fill+glyph corner cut");
+        assert_eq!(fb.get_pixel(78, 1), Color::WHITE, "image corner cut");
+        assert_eq!(fb.get_pixel(40, 40), Color::rgb(255, 0, 0), "glyph center");
+        assert_eq!(fb.get_pixel(40, 10), Color::BLACK, "fill inside curve");
+        assert_eq!(fb.get_pixel(1, 78), Color::BLACK, "pop restores painting");
+    }
+
+    #[test]
+    fn rounded_clip_one_axis_and_nested() {
+        let mut fb = fb_with_bg(100, 100);
+        {
+            let mut p = Painter::new(&mut fb);
+            // Clip x only, box y 30..70: corner curve cuts
+            // inside the box, content above it spills.
+            p.push_rounded_clip_axes(
+                Rect::new(0.0, 30.0, 100.0, 40.0),
+                CornerRadii::uniform(20.0),
+                true,
+                false,
+            );
+            p.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+            p.pop_clip();
+        }
+        assert_eq!(
+            fb.get_pixel(1, 1),
+            Color::BLACK,
+            "visible axis spills above box"
+        );
+        assert_eq!(fb.get_pixel(50, 5), Color::BLACK, "above box paints");
+        assert_eq!(fb.get_pixel(1, 32), Color::WHITE, "corner cut inside box");
+        assert_eq!(fb.get_pixel(50, 32), Color::BLACK, "inside box paints");
+        // The one-axis shape itself: coverage above the box
+        // is full at the corner x, zero inside the cutout.
+        let shape = RoundedClipShape {
+            rect: Rect::new(0.0, 30.0, 100.0, 40.0),
+            radii: CornerRadii::uniform(20.0),
+            clip_x: true,
+            clip_y: false,
+        };
+        assert_eq!(rounded_clip_shape_coverage(2.0, 5.0, &shape), 1.0);
+        assert_eq!(rounded_clip_shape_coverage(2.0, 32.0, &shape), 0.0);
+        assert_eq!(rounded_clip_shape_coverage(50.0, 32.0, &shape), 1.0);
+        assert_eq!(rounded_clip_shape_coverage(102.0, 50.0, &shape), 0.0);
+        // Nested rounded clips intersect: inner small circle
+        // inside outer rounded box.
+        let mut fb = fb_with_bg(100, 100);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.push_rounded_clip(
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                CornerRadii::uniform(24.0),
+            );
+            p.push_rounded_clip(
+                Rect::new(25.0, 25.0, 50.0, 50.0),
+                CornerRadii::uniform(25.0),
+            );
+            p.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+            p.pop_clip();
+            p.pop_clip();
+        }
+        assert_eq!(fb.get_pixel(50, 50), Color::BLACK);
+        assert_eq!(fb.get_pixel(27, 27), Color::WHITE, "inner corner cut");
+        assert_eq!(fb.get_pixel(10, 50), Color::WHITE, "outside inner box");
     }
 }
