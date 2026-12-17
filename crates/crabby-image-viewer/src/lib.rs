@@ -40,6 +40,7 @@ pub mod i18n;
 pub mod jpeg_encode;
 pub mod library;
 pub mod recents;
+pub mod safeio;
 pub mod slideshow;
 pub mod tiff;
 pub mod view;
@@ -63,7 +64,7 @@ pub use filters::{
     resize_image, Filter, Resample,
 };
 pub use formats::{decode_qoi, decode_tga, encode_qoi, is_qoi, is_tga};
-pub use gallery::{is_image_path, scan_gallery, Gallery};
+pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
 pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };

@@ -333,9 +333,29 @@ impl PhotoLibrary {
             Some("crabby-library 1") => {}
             _ => return 0,
         }
+        // Caps: a planted sidecar (read is already bounded to
+        // 4 MiB) must not force unbounded per-line allocation.
+        const MAX_SIDECAR_LINES: usize = 20_000;
+        const MAX_FIELDS: usize = 256;
+        const MAX_TAGS: usize = 64;
+        const MAX_ALBUM_MEMBERS: usize = 5_000;
+        const MAX_FIELD_BYTES: usize = 4096;
         let mut applied = 0;
-        for line in lines {
-            let fields: Vec<String> = line.split('\t').map(unesc).collect();
+        for line in lines.take(MAX_SIDECAR_LINES) {
+            if line.len() > MAX_FIELD_BYTES * 4 {
+                continue;
+            }
+            let fields: Vec<String> = line
+                .split('\t')
+                .take(MAX_FIELDS)
+                .map(|f| {
+                    let mut end = f.len().min(MAX_FIELD_BYTES);
+                    while end > 0 && !f.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    unesc(&f[..end])
+                })
+                .collect();
             match fields.first().map(String::as_str) {
                 Some("photo") if fields.len() >= 4 => {
                     let path = PathBuf::from(&fields[1]);
@@ -345,6 +365,7 @@ impl PhotoLibrary {
                         photo.tags = fields[4..]
                             .iter()
                             .filter(|t| !t.trim().is_empty())
+                            .take(MAX_TAGS)
                             .cloned()
                             .collect();
                         applied += 1;
@@ -356,7 +377,7 @@ impl PhotoLibrary {
                         continue;
                     }
                     self.create_album(&name);
-                    for member in &fields[2..] {
+                    for member in fields[2..].iter().take(MAX_ALBUM_MEMBERS) {
                         let path = PathBuf::from(member);
                         if let Some(id) = self.photos.iter().find(|p| p.path == path).map(|p| p.id)
                         {
