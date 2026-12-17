@@ -7,26 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
-### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
-- **PDF**: Annex F hint-stream contents are now decoded and
-  cross-validated, closing the linearized placeholder limit.
-  The primary hint stream (plain or FlateDecode) plus any
-  overflow hint stream named by `/H`'s second pair are
-  combined; the page offset hint table and the shared object
-  hint table at `/S` are bit-decoded (byte-aligned columns,
-  signature groups skipped), stored logical offsets are
-  adjusted for the hint stream object, and page/group
-  offsets and lengths are checked against the actual xref
-  entries, object headers, and section bounds. All-zero
-  placeholder tables, truncated/corrupt tables, a zeroed
-  overflow pair, and mismatches are named warnings that never
-  block opening; counts/widths are capped before allocation.
-  The linearized sample now carries real hint tables
-  (poppler `pdfinfo`/`pdftotext` clean, Optimized: yes)
-  instead of zero-filled placeholder bytes. Generic
-  outline/thumbnail hint tables are bounds-checked by offset
-  only; encrypted hint contents are skipped. No UI change, no
-  new dependencies.
+### Added / Fixed (Media ALAC synthesis, 2026-12-16)
+- **Media**: ALAC mono/stereo PCM synthesis end to end
+  (`decode_alac_packet` in `crabby-media`): element
+  headers, adaptive Rice/Golomb residual decoding with
+  zero-run escape, adaptive LPC prediction (incl.
+  prediction-type-15 delta pre-pass and order-31 delta),
+  stereo matrixing, shifted low bytes for >16-bit
+  depths, verbatim escape frames and DSE/FIL skipping,
+  at 16/20/24/32-bit. `AlacDecoder` streams interleaved
+  f32 over the existing sample-table frame index with
+  frame-accurate seek; audio-only ALAC M4A now reports
+  `decodable()` true for mono/stereo. Verified
+  sample-exact against ffmpeg 8.1.2-encoded fixtures
+  (stereo 16-bit 44.1 kHz, mono 24-bit 48 kHz,
+  integer-formula signal cross-checked against ffmpeg's
+  own decode before pinning), spec-built escape packets,
+  and truncation/mutation no-panic sweeps. Honest
+  limits: multichannel (>2ch) ALAC and CCE/PCE elements
+  stay indexed-only with the limit named; 20/32-bit
+  compressed frames share the path but are not
+  fixture-proven (ffmpeg encodes at most 24-bit);
+  edit-list/gapless trimming and fragmented-MP4 ALAC
+  remain open. No UI surface changed, so no screenshots.
+  No new dependencies.
 
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
