@@ -1,12 +1,13 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Crabby Archive Manager
+Name=Crabby Archive
 GenericName=Archive Manager
-Comment=Open and create ZIP, TAR and 7z archives
-Exec=crabby-archive
+Comment=Archive manager (ZIP, TAR, gzip, xz, bzip2, zstd, 7z, RAR5)
+Exec=crabby-archive %F
 Icon=crabby-archive
 Terminal=false
-Categories=Utility;
-Keywords=crabby;zip;tar;7z;rar;extract;compress;decompress;gzip;
+Categories=Utility;Archiving;Compression;
+Keywords=archive;zip;extract;compress;
+MimeType=application/zip;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;application/zstd;application/x-7z-compressed;application/vnd.rar;
 StartupNotify=true

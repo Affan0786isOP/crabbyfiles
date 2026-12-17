@@ -308,6 +308,10 @@ app, the testing still owed before the app can be called done.
       crabby-archive 51+13 passed; crabby-core 456 passed,
       1 ignored, then zip64 fix re-verified 3/3 — full core
       rerun owed at integration)
+- [x] Leap 1 manifest/packaging prep (2026-12-17:
+      app_manifest check 19/19 clean, Archive generated
+      website/listing JSON committed, desktop entry aligned;
+      installer generation/signing/listing submission gated)
 - [ ] Solid-archive extraction incl. solid split-volume entries;
       RAR4 PPMd blocks and VM filters; pre-AES RAR4 unpack
       versions 15/20/26; RAR 7.0 algorithm-version-1 entries

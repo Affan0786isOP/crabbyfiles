@@ -20,8 +20,8 @@ binary_name = "crabby-archive"
 
 [associations]
 status = "proposed-owner-confirm"  # not yet registered with any OS
-extensions = ["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar"]
-mime_types = ["application/zip", "application/x-tar", "application/x-7z-compressed"]
+extensions = ["zip", "tar", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "cbz"]
+mime_types = ["application/zip", "application/x-tar", "application/gzip", "application/x-xz", "application/x-bzip2", "application/zstd", "application/x-7z-compressed", "application/vnd.rar"]
 default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
@@ -49,7 +49,12 @@ update_channel = "archive-stable"
 tag_prefix = "archive-v"
 
 [limits]
-honest_limits = ["Format support rides on crabby-core; exotic/encrypted variants may lag dedicated tools.", "Not yet released as a standalone download."]
+honest_limits = [
+  "RAR is extraction-only; RAR writing is not offered (proprietary format).",
+  "No encrypted-archive writer by policy; legacy password schemes are decrypt-for-compatibility only.",
+  "Real WinRAR/7-Zip-binary interop unproven; py7zr/libarchive/Info-ZIP/python proven.",
+  "Unsigned and not yet released as a standalone download; no default-handler claim yet.",
+]
 
 [owner]
-todo = ["Confirm accent color (proposal).", "Confirm RAR write claims before listing copy uses them (extraction vs creation)."]
+todo = ["Confirm accent color (proposal).", "Write the long listing description (owner-fill-in).", "Decide default-handler claims per platform before associations register."]
