@@ -184,6 +184,15 @@ app, the testing still owed before the app can be called done.
 
 ### Office (chief)
 
+- [ ] Leap-1 finalization (2026-12-17): office.* bus verbs run
+      over in-process demo models in register_suite; live
+      host-state wiring (running window's documents) and
+      capability-grant UX owed; manifest generated JSON drift
+      is checked by app_manifest.py check (CI wiring owed if
+      absent); accent color + file-association defaults await
+      owner confirmation; long description owner-fill-in;
+      native-speaker review of es/de/fr chrome strings and
+      real screen-reader pass over localized a11y labels owed
 - [ ] Standard end gate for the completed app
 - [ ] Whole-app run (2026-12-17) owed: real screen-reader pass
       over the new SuiteA11y semantics/focus/AT commands;
@@ -223,10 +232,15 @@ app, the testing still owed before the app can be called done.
 - [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
       scrolling catalog, category filter, channel dialog and
       rollback consent; AT-SPI tree is model-tested only
-- [ ] Suite-app i18n: Store strings are English-only like the
-      other suite apps (no suite i18n framework exists yet;
-      Explorer catalogs do not cover suite apps). Needs the
-      framework plus a native-speaker pass per language
+- [x] Suite-app i18n (Leap-1): Store chrome depth sections
+      (nav/categories, catalog, detail/install-plan,
+      updates/library, channel/policy) localized en/es/fr/de
+      and wired painted + semantic; locale-fr trio rendered
+- [ ] Store i18n remainder: catalog app content, release
+      notes, manifest/plan step detail, chip labels and
+      engine status/error text stay English; native-speaker
+      pass owed per language; ar/ru/ja + partial languages
+      not started for Store
 - [ ] Large-artifact behavior: 512 MiB download/stage/install,
       delta creation index memory on real-size binaries, and
       library audit over many large artifacts (UI-thread audit
@@ -301,10 +315,6 @@ app, the testing still owed before the app can be called done.
       crabby-archive 51+13 passed; crabby-core 456 passed,
       1 ignored, then zip64 fix re-verified 3/3 — full core
       rerun owed at integration)
-- [x] Leap 1 manifest/packaging prep (2026-12-17:
-      app_manifest check 19/19 clean, Archive generated
-      website/listing JSON committed, desktop entry aligned;
-      installer generation/signing/listing submission gated)
 - [ ] Solid-archive extraction incl. solid split-volume entries;
       RAR4 PPMd blocks and VM filters; pre-AES RAR4 unpack
       versions 15/20/26; RAR 7.0 algorithm-version-1 entries
@@ -337,6 +347,12 @@ app, the testing still owed before the app can be called done.
 
 ### Notes (Tejaswi)
 
+- [ ] Notes hardening follow-up: real folder-transport sync
+      (#254) re-verified against the hardened manifest/apply
+      caps and grammar; revision snapshots still do not carry
+      attachment records (history restores note content, not
+      attachment metadata); Windows ACL equivalent of the
+      Unix 0600 private-file saves unverified on real Windows
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
@@ -357,12 +373,8 @@ app, the testing still owed before the app can be called done.
 - [x] Format corpus (synthetic): TIFF multi-page/Deflate,
       animated WebP/GIF loops, QOI/TGA, ICC matrix/TRC
       conversion — unit-tested whole-app run 2026-12-17
-- [x] Leap 1 finalization 2026-12-17: A2B0 LUT (mft1/mft2,
-      XYZ/Lab PCS) synthetic conversion + hostile refusal,
-      chrome i18n catalog, AVIF/HEIC named refusal — unit
-      tests + locale-fr Light/Dark/Glass trio
 - [ ] Format corpus (real files): camera JPEG/P3 HEIC-adjacent
-      exports, real LUT ICC profiles, very large images
+      exports, LUT ICC profiles, very large images
 - [ ] Real Windows/Mac run (high-DPI scaling, color management)
 
 ### Task Manager (Tejaswi)
@@ -512,12 +524,23 @@ app, the testing still owed before the app can be called done.
 
 ### Clipboard (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run:
+      fmt clean, 65 lib + 14 bin tests, insights Light/Dark/
+      Glass recaptured and visually verified, gallery exact
+      1702 after merging main; affected crabby-search 28 +
+      crabby-agent 68 tests)
 - [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
       images, files) copy in Crabby, paste in other apps and
       vice versa
 - [ ] Sensitive-entry handling: never bulk-revealed, excluded
       from Search provider; backup-store recovery after corruption
+- [x] Whole-app run owed tests: sensitivity false negatives
+      (DB_PASSWORD / oauth_client_secret / X-Api-Key / long
+      pure-alpha bearer) with false-positive guards; hostile
+      transform corpus (no panic, output caps enforced during
+      generation); agent pin/clear-sensitive/stats + search
+      grammar parity; persist byte-budget save refusal;
+      GUI cap-drop status, reveal auto-hide, clear-all confirm
 
 ## Firewall bundle (2026-12-17)
 
