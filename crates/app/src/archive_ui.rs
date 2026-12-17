@@ -12,8 +12,12 @@
 //! the window. Extraction overwrites same-named files without
 //! prompting (like `unzip -o`); symlink/device entries are shown but
 //! never created on disk. RAR5 and RAR4 archives browse and extract
-//! stored entries; compressed/encrypted RAR entries report an
-//! honest unsupported error (the RAR algorithm is unpublished).
+//! stored entries, including split-volume sets: opening any
+//! `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole set
+//! from beside it (a missing volume is reported by name), and
+//! split stored entries reassemble across volumes;
+//! compressed/encrypted RAR entries report an honest unsupported
+//! error (the RAR algorithm is unpublished).
 
 use crate::*;
 use crabby_core::archive::{
@@ -37,12 +41,41 @@ const ARCHIVE_SUFFIXES: &[&str] = &[
 /// bytes are verified when opening; this is only the gate.)
 pub(crate) fn is_archive_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+    if ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    // Legacy RAR continuation volumes: name.r00, name.r01, ...
+    match lower.rsplit_once(".r") {
+        Some((stem, digits)) => {
+            !stem.is_empty() && digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
 }
 
 /// File name minus its archive suffix: `photos.tar.gz` -> `photos`.
 pub(crate) fn archive_stem(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
+    // Split-volume names stem to the set base: movie.part2.rar
+    // and old.r00 both extract into movie/ / old/.
+    if let Some(stem) = lower.strip_suffix(".rar") {
+        if let Some(pos) = stem.rfind(".part") {
+            let digits = &stem[pos + 5..];
+            if pos > 0 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return name[..pos].to_string();
+            }
+        }
+    }
+    if let Some(first) = crabby_core::rar::rar_first_volume_name(name) {
+        if first != name {
+            if let Some(stem) = first
+                .strip_suffix(".rar")
+                .or_else(|| first.strip_suffix(".RAR"))
+            {
+                return stem.to_string();
+            }
+        }
+    }
     for suffix in ARCHIVE_SUFFIXES {
         if lower.ends_with(suffix) && name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_string();
@@ -356,7 +389,7 @@ impl CompressFormat {
 /// preserving names below `dir`. Returns files written; symlink and
 /// unsafe entries are skipped. Existing files are overwritten.
 pub(crate) fn extract_selected(
-    data: &[u8],
+    read: &dyn Fn(usize) -> Result<Vec<u8>, String>,
     entries: &[ArchiveEntry],
     dir: &str,
     selected: &HashSet<String>,
@@ -400,7 +433,7 @@ pub(crate) fn extract_selected(
         } else {
             // Non-regular entries (tar devices/fifos) error here and
             // are skipped rather than aborting the whole extract.
-            let Ok(bytes) = read_archive_entry(data, index) else {
+            let Ok(bytes) = read(index) else {
                 continue;
             };
             if bytes.len() as u64 != entry.size {
@@ -421,7 +454,14 @@ pub(crate) fn extract_all(
     data: &[u8],
     entries: &[ArchiveEntry],
     dest: &Path,
+    rar_set: Option<&crabby_core::rar::RarVolumeSet>,
 ) -> Result<Vec<PathBuf>, String> {
+    // A complete RAR volume set extracts through core's set
+    // extractor (split stored entries reassemble across volumes,
+    // with zip-slip/budget/CRC pre-checks before writing).
+    if let Some(set) = rar_set {
+        return set.extract(dest).map_err(|e| e.to_string());
+    }
     if entries.len() == 1 && !entries[0].is_dir {
         let name = normalize_entry_name(&entries[0].name)
             .ok_or_else(|| crate::i18n::t("archive.unsafe_entry"))?;
@@ -446,6 +486,9 @@ pub(crate) struct ArchiveSession {
     pub display: String,
     pub format: ArchiveFormat,
     pub data: Vec<u8>,
+    /// Complete RAR volume set when opened from a split set on
+    /// disk (`data` is then empty; reads go through the set).
+    pub rar_set: Option<crabby_core::rar::RarVolumeSet>,
     pub entries: Vec<ArchiveEntry>,
     /// Entries hidden because their names are unsafe.
     pub skipped: usize,
@@ -459,7 +502,33 @@ pub(crate) struct ArchiveSession {
     pub status: String,
 }
 
+/// Listing entries for a merged RAR volume set.
+fn rar_archive_entries(set: &crabby_core::rar::RarVolumeSet) -> Vec<ArchiveEntry> {
+    set.entries()
+        .iter()
+        .map(|e| ArchiveEntry {
+            name: e.name.clone(),
+            size: e.size,
+            is_dir: e.is_dir,
+            modified_unix: e.mtime_unix,
+            // Link entries carry the symlink file type so the
+            // session shows and skips them like TAR links.
+            mode: if e.link_target.is_some() {
+                Some(0o120777)
+            } else {
+                e.mode
+            },
+        })
+        .collect()
+}
+
 impl ArchiveSession {
+    fn read_entry(&self, index: usize) -> Result<Vec<u8>, String> {
+        match &self.rar_set {
+            Some(set) => set.read_entry(index).map_err(|e| e.to_string()),
+            None => read_archive_entry(&self.data, index).map_err(|e| e.to_string()),
+        }
+    }
     fn refresh_rows(&mut self) {
         self.rows = rows_for(&self.entries, &self.dir);
         let live: HashSet<&str> = self.rows.iter().map(|r| r.full.as_str()).collect();
@@ -532,6 +601,42 @@ impl App {
         let Some(format) = detect_format(&data) else {
             return false; // named like an archive, isn't one
         };
+        if format == ArchiveFormat::Rar {
+            // Sequence the volume set beside the opened file; a
+            // missing volume is reported by name.
+            match crabby_core::rar::load_rar_volume_set_with_limit(path, MAX_ARCHIVE_BYTES) {
+                Ok(set) => {
+                    let entries = rar_archive_entries(&set);
+                    // Keep the set when it spans volumes, or when
+                    // the opened file is not the set's first
+                    // volume (entries then belong to that volume,
+                    // not the bytes just read).
+                    let rar_set = if set.is_multivolume()
+                        || set.volume_names().first().map(|n| n.as_str()) != Some(name.as_str())
+                    {
+                        Some(set)
+                    } else {
+                        None
+                    };
+                    let data = if rar_set.is_some() { Vec::new() } else { data };
+                    self.open_archive_session(
+                        path.to_path_buf(),
+                        name,
+                        format,
+                        data,
+                        entries,
+                        rar_set,
+                    );
+                }
+                Err(e) => {
+                    self.tab().status = crate::i18n::tf(
+                        "common.cannot_open",
+                        &[("name", &name), ("error", &e.to_string())],
+                    );
+                }
+            }
+            return true;
+        }
         self.open_archive_bytes(path.to_path_buf(), name, format, data);
         true
     }
@@ -550,48 +655,7 @@ impl App {
                 if entries.len() == 1 && entries[0].name == "data" {
                     entries[0].name = archive_stem(&display);
                 }
-                let skipped = entries
-                    .iter()
-                    .filter(|e| normalize_entry_name(&e.name).is_none())
-                    .count();
-                let mut session = ArchiveSession {
-                    path,
-                    display: display.clone(),
-                    format,
-                    data,
-                    entries,
-                    skipped,
-                    dir: String::new(),
-                    rows: Vec::new(),
-                    selected: HashSet::new(),
-                    anchor: None,
-                    scroll: 0.0,
-                    status: String::new(),
-                };
-                session.refresh_rows();
-                session.status = crate::i18n::tf(
-                    "archive.status",
-                    &[
-                        ("format", format_label(format)),
-                        ("count", &crate::i18n::fmt_int(session.entries.len() as i64)),
-                        ("size", &crate::i18n::fmt_size(session.total_size())),
-                        (
-                            "unsafe",
-                            &if skipped > 0 {
-                                crate::i18n::tf(
-                                    "archive.unsafe_hidden",
-                                    &[("count", &crate::i18n::fmt_int(skipped as i64))],
-                                )
-                            } else {
-                                String::new()
-                            },
-                        ),
-                    ],
-                );
-                self.network.session = None;
-                self.archive.session = Some(session);
-                self.focus = Focus::None;
-                self.tab().status = crate::i18n::tf("archive.browsing", &[("name", &display)]);
+                self.open_archive_session(path, display, format, data, entries, None);
             }
             Err(e) => {
                 self.tab().status = crate::i18n::tf(
@@ -600,6 +664,60 @@ impl App {
                 );
             }
         }
+    }
+
+    fn open_archive_session(
+        &mut self,
+        path: PathBuf,
+        display: String,
+        format: ArchiveFormat,
+        data: Vec<u8>,
+        entries: Vec<ArchiveEntry>,
+        rar_set: Option<crabby_core::rar::RarVolumeSet>,
+    ) {
+        let skipped = entries
+            .iter()
+            .filter(|e| normalize_entry_name(&e.name).is_none())
+            .count();
+        let mut session = ArchiveSession {
+            path,
+            display: display.clone(),
+            format,
+            data,
+            rar_set,
+            entries,
+            skipped,
+            dir: String::new(),
+            rows: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            scroll: 0.0,
+            status: String::new(),
+        };
+        session.refresh_rows();
+        session.status = crate::i18n::tf(
+            "archive.status",
+            &[
+                ("format", format_label(format)),
+                ("count", &crate::i18n::fmt_int(session.entries.len() as i64)),
+                ("size", &crate::i18n::fmt_size(session.total_size())),
+                (
+                    "unsafe",
+                    &if skipped > 0 {
+                        crate::i18n::tf(
+                            "archive.unsafe_hidden",
+                            &[("count", &crate::i18n::fmt_int(skipped as i64))],
+                        )
+                    } else {
+                        String::new()
+                    },
+                ),
+            ],
+        );
+        self.network.session = None;
+        self.archive.session = Some(session);
+        self.focus = Focus::None;
+        self.tab().status = crate::i18n::tf("archive.browsing", &[("name", &display)]);
     }
 
     pub(crate) fn archive_close(&mut self) {
@@ -636,7 +754,7 @@ impl App {
         let Some(index) = row.index else {
             return;
         };
-        let bytes = match read_archive_entry(&session.data, index) {
+        let bytes = match session.read_entry(index) {
             Ok(bytes) => bytes,
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
@@ -724,10 +842,15 @@ impl App {
             base
         };
         let result = if all {
-            extract_all(&session.data, &session.entries, &dest)
+            extract_all(
+                &session.data,
+                &session.entries,
+                &dest,
+                session.rar_set.as_ref(),
+            )
         } else {
             extract_selected(
-                &session.data,
+                &|index| session.read_entry(index),
                 &session.entries,
                 &session.dir,
                 &session.selected,
@@ -781,20 +904,39 @@ impl App {
                 return;
             }
         };
-        let entries = match list_archive(&data) {
-            Ok(mut entries) => {
-                if entries.len() == 1 && entries[0].name == "data" {
-                    entries[0].name = archive_stem(&name);
+        // RAR: load the complete volume set beside the file (a
+        // missing volume errors naming the expected file).
+        let rar_set = if detect_format(&data) == Some(ArchiveFormat::Rar) {
+            match crabby_core::rar::load_rar_volume_set_with_limit(path, MAX_ARCHIVE_BYTES) {
+                Ok(set) => Some(set),
+                Err(e) => {
+                    self.tab().status = crate::i18n::tf(
+                        "archive.cannot_extract",
+                        &[("name", &name), ("error", &e.to_string())],
+                    );
+                    return;
                 }
-                entries
             }
-            Err(e) => {
-                self.tab().status = crate::i18n::tf(
-                    "archive.cannot_extract",
-                    &[("name", &name), ("error", &e.to_string())],
-                );
-                return;
-            }
+        } else {
+            None
+        };
+        let entries = match &rar_set {
+            Some(set) => rar_archive_entries(set),
+            None => match list_archive(&data) {
+                Ok(mut entries) => {
+                    if entries.len() == 1 && entries[0].name == "data" {
+                        entries[0].name = archive_stem(&name);
+                    }
+                    entries
+                }
+                Err(e) => {
+                    self.tab().status = crate::i18n::tf(
+                        "archive.cannot_extract",
+                        &[("name", &name), ("error", &e.to_string())],
+                    );
+                    return;
+                }
+            },
         };
         let base = path
             .parent()
@@ -805,7 +947,7 @@ impl App {
         } else {
             base
         };
-        match extract_all(&data, &entries, &dest) {
+        match extract_all(&data, &entries, &dest, rar_set.as_ref()) {
             Ok(written) => {
                 self.reload();
                 self.tab().selected = written.iter().cloned().collect();
@@ -1301,6 +1443,11 @@ mod tests {
         assert_eq!(archive_stem("photos.tar.gz"), "photos");
         assert_eq!(archive_stem("photos.TAR.XZ"), "photos");
         assert_eq!(archive_stem("a.b.zip"), "a.b");
+        assert!(is_archive_name("movie.part2.rar"));
+        assert!(is_archive_name("old.r00"));
+        assert!(!is_archive_name("old.r0"));
+        assert_eq!(archive_stem("movie.part2.rar"), "movie");
+        assert_eq!(archive_stem("old.r00"), "old");
         assert_eq!(archive_stem("backup.tgz"), "backup");
         assert_eq!(archive_stem("noext"), "noext");
     }
@@ -1396,7 +1543,14 @@ mod tests {
             // Extract just the proj subtree from the root.
             let out = dir.join(format!("sel-{tag}"));
             let selected = HashSet::from(["proj".to_string()]);
-            let written = extract_selected(&data, &entries, "", &selected, &out).unwrap();
+            let written = extract_selected(
+                &|i| read_archive_entry(&data, i).map_err(|e| e.to_string()),
+                &entries,
+                "",
+                &selected,
+                &out,
+            )
+            .unwrap();
             assert_eq!(written.len(), 2);
             assert_eq!(
                 std::fs::read(out.join("proj/sub/b.txt")).unwrap(),
@@ -1407,7 +1561,14 @@ mod tests {
             // Extract one file from inside proj/.
             let out2 = dir.join(format!("one-{tag}"));
             let selected = HashSet::from(["proj/a.txt".to_string()]);
-            let written = extract_selected(&data, &entries, "proj", &selected, &out2).unwrap();
+            let written = extract_selected(
+                &|i| read_archive_entry(&data, i).map_err(|e| e.to_string()),
+                &entries,
+                "proj",
+                &selected,
+                &out2,
+            )
+            .unwrap();
             assert_eq!(written.len(), 1);
             assert_eq!(
                 std::fs::read(out2.join("a.txt")).unwrap(),
@@ -1416,7 +1577,7 @@ mod tests {
 
             // Extract all.
             let out3 = dir.join(format!("all-{tag}"));
-            let written = extract_all(&data, &entries, &out3).unwrap();
+            let written = extract_all(&data, &entries, &out3, None).unwrap();
             assert_eq!(written.len(), 3);
             assert!(out3.join("loose.md").exists());
         }

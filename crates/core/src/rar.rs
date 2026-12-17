@@ -19,26 +19,41 @@
 //! followed by an encryption salt and extended times. Service,
 //! comment, authenticity and recovery-record blocks are skipped.
 //!
+//! Multi-volume (split) sets: a file whose data crosses a volume
+//! boundary repeats its header in each volume (split-after on all
+//! but the last fragment, split-before on all but the first; the
+//! header always carries the full unpacked size and full-data
+//! CRC-32, while each volume's data area holds only that volume's
+//! fragment). [`load_rar_volume_set`] sequences the volume files
+//! beside the one opened (`.partN.rar` and legacy `.rar`/`.rNN`
+//! naming, opening any volume finds the first), merges fragments
+//! into logical entries, and reassembles stored entries across
+//! volumes with CRC-32 verification; a volume that is not present
+//! is [`ArchiveError::MissingVolume`] naming the expected file.
+//! [`list_rar_volumes`] / [`read_rar_entry_volumes`] /
+//! [`extract_rar_volumes`] do the same over in-memory volumes.
+//! Single-volume [`list_rar`] still lists a lone volume's
+//! fragments, and reading a fragment through it is `Unsupported`.
+//!
 //! Honest limits: the RAR compression algorithm itself is not
 //! published (the UnRAR source is the only public description, and it
 //! is license-restricted), so only **stored** entries (method 0) can
-//! be read or extracted, in either format generation. Compressed
-//! entries still list with full metadata; reading one returns
-//! [`ArchiveError::Unsupported`]. Encrypted headers/files and
-//! multi-volume (split) entries are likewise `Unsupported`, never
-//! silently mis-decoded; stored data is CRC-32-verified on read.
-//! Symlink/hardlink entries (RAR5 redirection extra record, RAR4
-//! Unix symlink mode) are listed but never created on disk,
-//! mirroring the TAR reader. There is no RAR writer (the format is
-//! proprietary).
+//! be read or extracted, in either format generation, split or not.
+//! Compressed entries still list with full metadata; reading one
+//! returns [`ArchiveError::Unsupported`]. Encrypted headers/files
+//! are likewise `Unsupported`, never silently mis-decoded; stored
+//! data is CRC-32-verified on read. Symlink/hardlink entries (RAR5
+//! redirection extra record, RAR4 Unix symlink mode) are listed
+//! but never created on disk, mirroring the TAR reader. There is
+//! no RAR writer (the format is proprietary).
 
 use crate::archive::{
     crc32, create_contained_dir, dos_datetime_to_unix, prepare_dest, safe_join,
     write_contained_file, ArchiveError, ExtractionBudget, Result,
 };
-#[cfg(any(unix, test))]
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 pub const RAR5_SIGNATURE: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
 const RAR4_SIGNATURE: &[u8; 7] = b"Rar!\x1a\x07\x00";
@@ -96,15 +111,43 @@ pub struct RarEntry {
     pub host_os: u64,
     /// An encryption extra record is present on this file.
     pub encrypted: bool,
-    /// The entry's data continues from/to another volume.
+    /// The entry's data continues from/to another volume (for a
+    /// merged multi-volume entry: it was split, and all fragments
+    /// are present).
     pub split: bool,
+    /// This fragment continues an entry from the previous volume
+    /// (always false on a merged logical entry).
+    pub split_before: bool,
+    /// This fragment continues into the next volume (always false
+    /// on a merged logical entry).
+    pub split_after: bool,
     /// Link target when a redirection extra record marks this entry
     /// as a symlink/hardlink/junction. Such entries are never
     /// created on disk by [`extract_rar`].
     pub link_target: Option<String>,
-    /// Offset of the data area within the archive bytes.
+    /// Offset of the (first) data area within its volume's bytes.
     data_offset: usize,
     data_crc32: Option<u32>,
+    /// Data fragments in volume order. A single-volume listing has
+    /// exactly one fragment in volume 0; a merged multi-volume
+    /// entry has one fragment per volume it spans, and an entry
+    /// wholly inside a later volume has one fragment there.
+    fragments: Vec<RarFragment>,
+    /// All fragments are present (not split, or merged from a
+    /// complete volume set), so the entry can be read through the
+    /// matching single- or multi-volume reader.
+    split_complete: bool,
+    /// Header said the unpacked size is unknown (RAR5); `size`
+    /// then holds the packed total.
+    unknown_size: bool,
+}
+
+/// One volume's slice of an entry's packed data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RarFragment {
+    volume: usize,
+    offset: usize,
+    len: u64,
 }
 
 impl RarEntry {
@@ -114,9 +157,19 @@ impl RarEntry {
         self.data_crc32
     }
 
-    /// True when [`read_rar_entry`] can return this entry's bytes.
+    /// True when this entry's bytes can be read: stored,
+    /// unencrypted, not a link, and every fragment present (use
+    /// [`read_rar_entry`] for a single-volume listing,
+    /// [`read_rar_entry_volumes`] / [`RarVolumeSet::read_entry`]
+    /// for a merged multi-volume entry).
     pub fn is_stored(&self) -> bool {
-        self.method == 0 && !self.encrypted && !self.split && self.link_target.is_none()
+        self.method == 0 && !self.encrypted && self.split_complete && self.link_target.is_none()
+    }
+
+    /// Number of volume fragments this entry's data spans in the
+    /// listing it came from (1 for an unsplit entry).
+    pub fn fragment_count(&self) -> usize {
+        self.fragments.len()
     }
 }
 
@@ -433,9 +486,18 @@ fn parse_file_header(data: &[u8], block: &BlockHeader, service: bool) -> Result<
         host_os,
         encrypted,
         split: block.flags & (FLAG_SPLIT_BEFORE | FLAG_SPLIT_AFTER) != 0,
+        split_before: block.flags & FLAG_SPLIT_BEFORE != 0,
+        split_after: block.flags & FLAG_SPLIT_AFTER != 0,
         link_target,
         data_offset: block.data.start,
         data_crc32,
+        fragments: vec![RarFragment {
+            volume: 0,
+            offset: block.data.start,
+            len: packed_size,
+        }],
+        split_complete: block.flags & (FLAG_SPLIT_BEFORE | FLAG_SPLIT_AFTER) == 0,
+        unknown_size: file_flags & FILE_FLAG_UNKNOWN_SIZE != 0,
     }))
 }
 
@@ -452,7 +514,11 @@ const HD_ADD_SIZE: u16 = 0x8000;
 /// Common block flag: older versions may skip/remove this block.
 const HD_SKIP_UNKNOWN: u16 = 0x4000;
 
+const MHD_VOLUME: u16 = 0x0001;
 const MHD_PASSWORD: u16 = 0x0080;
+
+/// End-of-archive header flags (RAR4).
+const EARC_NEXT_VOLUME: u16 = 0x0001;
 
 const LHD_SPLIT_BEFORE: u16 = 0x0001;
 const LHD_SPLIT_AFTER: u16 = 0x0002;
@@ -691,17 +757,42 @@ fn parse_rar4_file_header(
         host_os: u64::from(unix_host),
         encrypted: flags & (LHD_PASSWORD | LHD_SALT) != 0,
         split: flags & (LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER) != 0,
+        split_before: flags & LHD_SPLIT_BEFORE != 0,
+        split_after: flags & LHD_SPLIT_AFTER != 0,
         link_target,
         data_offset: offset + header.len(),
         data_crc32: Some(file_crc),
+        fragments: vec![RarFragment {
+            volume: 0,
+            offset: offset + header.len(),
+            len: packed_size,
+        }],
+        split_complete: flags & (LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER) == 0,
+        unknown_size: false,
     };
     Ok((entry, packed_size))
 }
 
+/// One parsed volume: its file entries (fragments, when split)
+/// plus the volume-set facts its main/end headers declare.
+struct VolumeParse {
+    entries: Vec<RarEntry>,
+    is_rar5: bool,
+    /// Main header says this archive is part of a volume set.
+    is_volume: bool,
+    /// 0-based volume number when the format records one (RAR5
+    /// main header, when the writer included it).
+    volume_number: Option<u64>,
+    /// End header says more volumes follow this one.
+    more_volumes: bool,
+}
+
 /// Walk RAR4 blocks starting just past the signature.
-fn parse_entries_rar4(data: &[u8], mut offset: usize) -> Result<Vec<RarEntry>> {
+fn parse_volume_rar4(data: &[u8], mut offset: usize) -> Result<VolumeParse> {
     let mut entries = Vec::new();
     let mut saw_main = false;
+    let mut is_volume = false;
+    let mut more_volumes = false;
     loop {
         if offset >= data.len() {
             break;
@@ -754,11 +845,15 @@ fn parse_entries_rar4(data: &[u8], mut offset: usize) -> Result<Vec<RarEntry>> {
                         "rar encrypted headers (password-protected archive)",
                     ));
                 }
+                is_volume = flags & MHD_VOLUME != 0;
                 saw_main = true;
             }
             HEAD3_FILE => entries.push(entry.expect("file entry parsed above")),
             HEAD3_SERVICE => {} // comment/recovery/etc: skipped
-            HEAD3_ENDARC => break,
+            HEAD3_ENDARC => {
+                more_volumes = flags & EARC_NEXT_VOLUME != 0;
+                break;
+            }
             // Old comment/authenticity/sub/protect/sign blocks and
             // any block older versions may skip: data area already
             // stepped over above.
@@ -774,26 +869,47 @@ fn parse_entries_rar4(data: &[u8], mut offset: usize) -> Result<Vec<RarEntry>> {
     if !saw_main {
         return Err(ArchiveError::Invalid("rar4 main header missing"));
     }
-    Ok(entries)
+    Ok(VolumeParse {
+        entries,
+        is_rar5: false,
+        is_volume,
+        // RAR4 records a volume number only in the end header
+        // (and writers omit it freely); sequencing there rests on
+        // the file names plus split-flag continuity instead.
+        volume_number: None,
+        more_volumes,
+    })
 }
 
-/// Walk all blocks, returning file entries in archive order.
-fn parse_entries(data: &[u8]) -> Result<Vec<RarEntry>> {
+/// Walk all blocks of one volume, returning its entries and
+/// volume-set facts.
+fn parse_volume(data: &[u8]) -> Result<VolumeParse> {
     let (signature_at, is_rar5) =
         find_signature(data).ok_or(ArchiveError::Invalid("rar signature not found"))?;
     if !is_rar5 {
-        return parse_entries_rar4(data, signature_at + RAR4_SIGNATURE.len());
+        return parse_volume_rar4(data, signature_at + RAR4_SIGNATURE.len());
     }
     let mut offset = signature_at + RAR5_SIGNATURE.len();
     let mut entries = Vec::new();
     let mut saw_main = false;
-    loop {
-        let Some(block) = parse_block(data, offset)? else {
-            break;
-        };
+    let mut is_volume = false;
+    let mut volume_number = None;
+    let mut more_volumes = false;
+    while let Some(block) = parse_block(data, offset)? {
         offset = block.next;
         match block.header_type {
-            HEADER_MAIN => saw_main = true,
+            HEADER_MAIN => {
+                // Archive flags vint: 0x0001 volume set, 0x0002
+                // volume-number field present (0-based), 0x0004
+                // solid, 0x0008 recovery record, 0x0010 locked.
+                let mut reader = Reader::new(&data[block.fields.clone()]);
+                let archive_flags = reader.vint()?;
+                is_volume = archive_flags & 0x0001 != 0;
+                if archive_flags & 0x0002 != 0 {
+                    volume_number = Some(reader.vint()?);
+                }
+                saw_main = true;
+            }
             HEADER_FILE => {
                 if let Some(entry) = parse_file_header(data, &block, false)? {
                     entries.push(entry);
@@ -808,7 +924,14 @@ fn parse_entries(data: &[u8]) -> Result<Vec<RarEntry>> {
                     "rar encrypted headers (password-protected archive)",
                 ));
             }
-            HEADER_END => break,
+            HEADER_END => {
+                // End flags vint: 0x0001 more volumes follow,
+                // 0x0002 volume-number field present.
+                let mut reader = Reader::new(&data[block.fields.clone()]);
+                let end_flags = reader.vint()?;
+                more_volumes = end_flags & 0x0001 != 0;
+                break;
+            }
             _ if block.flags & FLAG_SKIP_UNKNOWN != 0 => {}
             _ => {
                 return Err(ArchiveError::Unsupported(
@@ -820,19 +943,32 @@ fn parse_entries(data: &[u8]) -> Result<Vec<RarEntry>> {
     if !saw_main {
         return Err(ArchiveError::Invalid("rar main header missing"));
     }
-    Ok(entries)
+    Ok(VolumeParse {
+        entries,
+        is_rar5: true,
+        is_volume,
+        volume_number,
+        more_volumes,
+    })
+}
+
+fn parse_entries(data: &[u8]) -> Result<Vec<RarEntry>> {
+    Ok(parse_volume(data)?.entries)
 }
 
 /// List a RAR5 or RAR4 archive's file entries. Compressed
-/// entries list fine; only reading them is unsupported.
+/// entries list fine; only reading them is unsupported. A lone
+/// volume of a split set lists its fragments as-is (split flags
+/// set); use [`list_rar_volumes`] / [`load_rar_volume_set`] for
+/// the merged logical entries.
 pub fn list_rar(data: &[u8]) -> Result<Vec<RarEntry>> {
     parse_entries(data)
 }
 
-/// Read one entry's bytes. Only stored (method 0), unencrypted,
-/// non-split, non-link entries can be read; the data CRC32 is
-/// verified when the header carries one.
-pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
+/// Shared read path over an entry's fragments. `volumes` is the
+/// byte slice of each volume in set order (a single-element slice
+/// for a plain archive).
+fn read_entry_fragments(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
     if entry.is_dir {
         return Ok(Vec::new());
     }
@@ -841,50 +977,231 @@ pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
             "rar encrypted file (password-protected entry)",
         ));
     }
-    if entry.split {
-        return Err(ArchiveError::Unsupported(
-            "rar multi-volume entry (split across volumes)",
-        ));
-    }
     if entry.link_target.is_some() {
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
+    }
+    if !entry.split_complete {
+        return Err(ArchiveError::Unsupported(
+            "rar multi-volume entry (split across volumes; open the volume set)",
+        ));
     }
     if entry.method != 0 {
         return Err(ArchiveError::Unsupported(
             "rar compression method (only stored entries can be extracted)",
         ));
     }
-    let end = entry
-        .data_offset
-        .checked_add(entry.packed_size as usize)
-        .ok_or(ArchiveError::Invalid("rar data area overflow"))?;
-    let bytes = data
-        .get(entry.data_offset..end)
-        .ok_or(ArchiveError::Invalid("rar data area truncated"))?;
+    // Reassemble the stored fragments in volume order. The total
+    // allocation is bounded by the supplied volume bytes: every
+    // fragment must lie inside its volume.
+    let mut bytes = Vec::new();
+    for fragment in &entry.fragments {
+        let volume = volumes.get(fragment.volume).ok_or_else(|| {
+            ArchiveError::MissingVolume(format!(
+                "volume {} of the set (not supplied)",
+                fragment.volume + 1
+            ))
+        })?;
+        let end = fragment
+            .offset
+            .checked_add(fragment.len as usize)
+            .ok_or(ArchiveError::Invalid("rar data area overflow"))?;
+        let slice = volume
+            .get(fragment.offset..end)
+            .ok_or(ArchiveError::Invalid("rar data area truncated"))?;
+        bytes.extend_from_slice(slice);
+    }
+    if bytes.len() as u64 != entry.packed_size {
+        return Err(ArchiveError::Invalid(
+            "rar stored entry fragment sizes do not add up",
+        ));
+    }
     if bytes.len() as u64 != entry.size {
         return Err(ArchiveError::Invalid(
             "rar stored entry packed/unpacked size mismatch",
         ));
     }
     if let Some(expected) = entry.data_crc32 {
-        let actual = crc32(bytes);
+        let actual = crc32(&bytes);
         if actual != expected {
             return Err(ArchiveError::CrcMismatch { expected, actual });
         }
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
-/// Extract a RAR5 or RAR4 archive under `dest` (zip-slip safe via
-/// [`safe_join`]). Fails before writing anything if any entry
-/// cannot be extracted (compressed/encrypted/split); link entries
-/// are skipped, never created. Returns paths of files written.
-pub fn extract_rar(data: &[u8], dest: &std::path::Path) -> Result<Vec<PathBuf>> {
-    let entries = parse_entries(data)?;
-    // Pre-check so a half-extracted tree is never left behind:
-    // extractability, unsafe names, and the bomb budget.
+/// Read one entry's bytes from a single-volume archive. Only
+/// stored (method 0), unencrypted, non-split, non-link entries can
+/// be read; the data CRC32 is verified when the header carries
+/// one. An entry from a merged volume set whose data lies in (or
+/// spans) later volumes is refused here — use
+/// [`read_rar_entry_volumes`].
+pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
+    if entry.fragments.iter().any(|f| f.volume != 0) {
+        return Err(ArchiveError::Unsupported(
+            "rar multi-volume entry (split across volumes; open the volume set)",
+        ));
+    }
+    read_entry_fragments(&[data], entry)
+}
+
+/// Read one merged entry's bytes from a complete volume set
+/// (volumes in set order, as passed to [`list_rar_volumes`]).
+/// Stored entries are reassembled across volumes and CRC-32
+/// verified; compressed/encrypted entries stay `Unsupported`.
+pub fn read_rar_entry_volumes(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
+    read_entry_fragments(volumes, entry)
+}
+
+/// Merge per-volume fragment listings into logical entries,
+/// validating split continuity: a split-after fragment must be
+/// its volume's last file entry, the next volume must open with
+/// the matching split-before fragment (same name, unpacked size,
+/// method, encryption and CRC), and the set must end complete —
+/// a dangling split or a "more volumes" end header on the last
+/// supplied volume is [`ArchiveError::MissingVolume`].
+fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
+    if parsed.is_empty() {
+        return Err(ArchiveError::Invalid("rar volume set is empty"));
+    }
+    let is_rar5 = parsed[0].is_rar5;
+    let volume_count = parsed.len();
+    let mut merged: Vec<RarEntry> = Vec::new();
+    let mut pending: Option<RarEntry> = None;
+    for (volume_index, volume) in parsed.into_iter().enumerate() {
+        if volume.is_rar5 != is_rar5 {
+            return Err(ArchiveError::Invalid(
+                "rar volume set mixes RAR4 and RAR5 volumes",
+            ));
+        }
+        if let Some(number) = volume.volume_number {
+            if number > volume_index as u64 {
+                // The set as supplied starts (or jumps) past a
+                // volume that was not supplied.
+                return Err(ArchiveError::MissingVolume(format!(
+                    "volume {} of the set (not supplied)",
+                    volume_index + 1
+                )));
+            }
+            if number != volume_index as u64 {
+                return Err(ArchiveError::Invalid(
+                    "rar volume number does not match its position in the set",
+                ));
+            }
+        }
+        let last = volume_index + 1 == volume_count;
+        let entry_count = volume.entries.len();
+        for (entry_index, mut entry) in volume.entries.into_iter().enumerate() {
+            for fragment in &mut entry.fragments {
+                fragment.volume = volume_index;
+            }
+            if entry.split_after && entry_index + 1 != entry_count {
+                return Err(ArchiveError::Invalid(
+                    "rar split entry is not the last entry of its volume",
+                ));
+            }
+            if entry.split_before && entry_index != 0 {
+                return Err(ArchiveError::Invalid(
+                    "rar split continuation is not the first entry of its volume",
+                ));
+            }
+            if entry.split_before {
+                let Some(mut whole) = pending.take() else {
+                    return Err(ArchiveError::MissingVolume(
+                        "the previous volume of the set (entry continues from it)".to_string(),
+                    ));
+                };
+                if entry.name != whole.name
+                    || entry.method != whole.method
+                    || entry.encrypted != whole.encrypted
+                    || entry.is_dir != whole.is_dir
+                    || (!entry.unknown_size && !whole.unknown_size && entry.size != whole.size)
+                    || matches!(
+                        (entry.data_crc32, whole.data_crc32),
+                        (Some(a), Some(b)) if a != b
+                    )
+                {
+                    return Err(ArchiveError::Invalid(
+                        "rar split continuation does not match the entry it continues",
+                    ));
+                }
+                whole.packed_size = whole
+                    .packed_size
+                    .checked_add(entry.packed_size)
+                    .ok_or(ArchiveError::Invalid("rar packed size overflow"))?;
+                if whole.data_crc32.is_none() {
+                    whole.data_crc32 = entry.data_crc32;
+                }
+                whole.fragments.extend(entry.fragments);
+                if entry.split_after {
+                    pending = Some(whole);
+                } else {
+                    whole.split_before = false;
+                    whole.split_after = false;
+                    whole.split_complete = true;
+                    if whole.unknown_size {
+                        whole.size = whole.packed_size;
+                    }
+                    merged.push(whole);
+                }
+            } else {
+                if pending.is_some() {
+                    return Err(ArchiveError::Invalid(
+                        "rar split entry is not continued in the next volume",
+                    ));
+                }
+                if entry.is_dir && entry.split_after {
+                    return Err(ArchiveError::Invalid(
+                        "rar directory entry split across volumes",
+                    ));
+                }
+                if entry.split_after {
+                    pending = Some(entry);
+                } else {
+                    entry.split_complete = true;
+                    merged.push(entry);
+                }
+            }
+        }
+        if !last && !volume.more_volumes && pending.is_none() {
+            return Err(ArchiveError::Invalid(
+                "rar volumes supplied after the final volume of the set",
+            ));
+        }
+        if last && (volume.more_volumes || pending.is_some()) {
+            return Err(ArchiveError::MissingVolume(
+                "the next volume of the set (not supplied)".to_string(),
+            ));
+        }
+    }
+    debug_assert!(pending.is_none());
+    Ok(merged)
+}
+
+/// List a complete RAR volume set (volume bytes in set order) as
+/// merged logical entries: a file split across volumes appears
+/// once, with its full unpacked size, total packed size, and
+/// `split` set. Compressed/encrypted split entries list merged
+/// too; only reading them is unsupported. An incomplete set is
+/// [`ArchiveError::MissingVolume`].
+pub fn list_rar_volumes(volumes: &[&[u8]]) -> Result<Vec<RarEntry>> {
+    let parsed = volumes
+        .iter()
+        .map(|data| parse_volume(data))
+        .collect::<Result<Vec<_>>>()?;
+    merge_volumes(parsed)
+}
+
+/// Shared extraction: pre-check every entry (zip-slip names,
+/// bomb budget over declared sizes, full CRC-verified decode)
+/// before writing anything, so a failure never leaves a
+/// half-extracted tree. Link entries are skipped, never created.
+fn extract_entries(
+    entries: &[RarEntry],
+    dest: &Path,
+    read: &dyn Fn(&RarEntry) -> Result<Vec<u8>>,
+) -> Result<Vec<PathBuf>> {
     let mut budget = ExtractionBudget::default();
-    for entry in &entries {
+    for entry in entries {
         if entry.link_target.is_some() {
             continue;
         }
@@ -894,12 +1211,12 @@ pub fn extract_rar(data: &[u8], dest: &std::path::Path) -> Result<Vec<PathBuf>> 
             Some(entry.packed_size),
         )?;
         if !entry.is_dir {
-            read_rar_entry(data, entry)?;
+            read(entry)?;
         }
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         if entry.link_target.is_some() {
             continue;
         }
@@ -907,7 +1224,7 @@ pub fn extract_rar(data: &[u8], dest: &std::path::Path) -> Result<Vec<PathBuf>> 
             create_contained_dir(&dest, &entry.name)?;
             continue;
         }
-        let bytes = read_rar_entry(data, entry)?;
+        let bytes = read(entry)?;
         let path = write_contained_file(&dest, &entry.name, &bytes)?;
         #[cfg(unix)]
         if let Some(mode) = entry.mode {
@@ -917,6 +1234,382 @@ pub fn extract_rar(data: &[u8], dest: &std::path::Path) -> Result<Vec<PathBuf>> 
         written.push(path);
     }
     Ok(written)
+}
+
+/// Extract a single-volume RAR5 or RAR4 archive under `dest`
+/// (zip-slip safe via [`safe_join`]). Fails before writing
+/// anything if any entry cannot be extracted
+/// (compressed/encrypted/split); link entries are skipped, never
+/// created. Returns paths of files written.
+pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    let entries = parse_entries(data)?;
+    extract_entries(&entries, dest, &|entry| read_rar_entry(data, entry))
+}
+
+/// Extract a complete RAR volume set (volume bytes in set order)
+/// under `dest`: split stored entries are reassembled across
+/// volumes and CRC-verified, with the same zip-slip and
+/// bomb-budget pre-checks as [`extract_rar`] — nothing is
+/// written unless every entry checks out.
+pub fn extract_rar_volumes(volumes: &[&[u8]], dest: &Path) -> Result<Vec<PathBuf>> {
+    let entries = list_rar_volumes(volumes)?;
+    extract_entries(&entries, dest, &|entry| {
+        read_rar_entry_volumes(volumes, entry)
+    })
+}
+
+// ---------- volume naming & loading from disk ----------
+
+/// How a volume file name encodes its position in the set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VolumeNaming {
+    /// `name.partN.rar` (RAR5, and RAR4 new numbering). `prefix`
+    /// includes the original-case `.part`, `suffix` the
+    /// original-case `.rar`; `width` is the zero-padded digit
+    /// count (numbers wider than it simply grow).
+    Part {
+        prefix: String,
+        suffix: String,
+        width: usize,
+    },
+    /// Legacy: `name.rar` is volume 1, `name.r00` volume 2,
+    /// `name.r01` volume 3, ... `rar_ext`/`r_ext` keep the
+    /// original case (`.rar`/`.r` or `.RAR`/`.R`).
+    Legacy {
+        stem: String,
+        rar_ext: String,
+        r_ext: String,
+        width: usize,
+    },
+}
+
+impl VolumeNaming {
+    /// File name of the 1-based `index`-th volume.
+    fn name_for(&self, index: u32) -> String {
+        match self {
+            VolumeNaming::Part {
+                prefix,
+                suffix,
+                width,
+            } => format!("{prefix}{index:0width$}{suffix}"),
+            VolumeNaming::Legacy {
+                stem,
+                rar_ext,
+                r_ext,
+                width,
+            } => {
+                if index <= 1 {
+                    format!("{stem}{rar_ext}")
+                } else {
+                    let n = index - 2;
+                    format!("{stem}{r_ext}{n:0width$}")
+                }
+            }
+        }
+    }
+}
+
+/// Recognize volume naming in a file name. Returns the naming
+/// scheme and the 1-based index the name itself carries. A plain
+/// `name.rar` is legacy volume 1; anything else is `None`.
+fn parse_volume_naming(file_name: &str) -> Option<(VolumeNaming, u32)> {
+    let lower = file_name.to_ascii_lowercase();
+    // name.partN.rar
+    if let Some(stem) = lower.strip_suffix(".rar") {
+        if let Some(pos) = stem.rfind(".part") {
+            let digits = &stem[pos + 5..];
+            if pos > 0 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let index: u32 = digits.parse().ok()?;
+                if index == 0 {
+                    // .part0.rar is not a volume name; do not
+                    // fall through to plain-.rar legacy naming.
+                    return None;
+                }
+                if index >= 1 {
+                    return Some((
+                        VolumeNaming::Part {
+                            prefix: file_name[..pos + 5].to_string(),
+                            suffix: file_name[file_name.len() - 4..].to_string(),
+                            width: digits.len(),
+                        },
+                        index,
+                    ));
+                }
+            }
+        }
+        // Plain name.rar: legacy volume 1.
+        if !stem.is_empty() {
+            let rar_ext = &file_name[file_name.len() - 4..];
+            let r_ext = if rar_ext.starts_with(".R") {
+                ".R"
+            } else {
+                ".r"
+            };
+            return Some((
+                VolumeNaming::Legacy {
+                    stem: file_name[..file_name.len() - 4].to_string(),
+                    rar_ext: rar_ext.to_string(),
+                    r_ext: r_ext.to_string(),
+                    width: 2,
+                },
+                1,
+            ));
+        }
+        return None;
+    }
+    // name.rNN (legacy continuation volumes)
+    if lower.len() > 4 {
+        if let Some(dot) = lower.rfind(".r") {
+            let digits = &lower[dot + 2..];
+            if dot > 0 && digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let n: u32 = digits.parse().ok()?;
+                let upper = file_name[dot..].starts_with(".R");
+                return Some((
+                    VolumeNaming::Legacy {
+                        stem: file_name[..dot].to_string(),
+                        rar_ext: if upper { ".RAR" } else { ".rar" }.to_string(),
+                        r_ext: if upper { ".R" } else { ".r" }.to_string(),
+                        width: digits.len(),
+                    },
+                    n + 2,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// File name of volume `index` (1-based) in the set `file_name`
+/// belongs to, when its naming is recognized
+/// (`.partN.rar` / legacy `.rar` + `.rNN`).
+pub fn rar_volume_name_for(file_name: &str, index: u32) -> Option<String> {
+    if index == 0 {
+        return None;
+    }
+    parse_volume_naming(file_name).map(|(naming, _)| naming.name_for(index))
+}
+
+/// File name of the first volume of the set `file_name` belongs
+/// to, when its naming is recognized.
+pub fn rar_first_volume_name(file_name: &str) -> Option<String> {
+    rar_volume_name_for(file_name, 1)
+}
+
+/// File name of the volume after `file_name`, when its naming is
+/// recognized.
+pub fn next_rar_volume_name(file_name: &str) -> Option<String> {
+    let (naming, index) = parse_volume_naming(file_name)?;
+    Some(naming.name_for(index + 1))
+}
+
+/// Cap on volumes in one set (a set claiming more is refused
+/// rather than walking the directory forever).
+pub const MAX_RAR_VOLUMES: u32 = 4096;
+/// Default cap on the total bytes [`load_rar_volume_set`] holds
+/// in memory across all volumes.
+pub const MAX_RAR_VOLUME_SET_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A complete RAR volume set loaded from disk: every volume's
+/// bytes plus the merged logical entries.
+#[derive(Clone, Debug)]
+pub struct RarVolumeSet {
+    names: Vec<String>,
+    volumes: Vec<Vec<u8>>,
+    entries: Vec<RarEntry>,
+    is_rar5: bool,
+}
+
+impl RarVolumeSet {
+    /// Merged logical entries (split files appear once).
+    pub fn entries(&self) -> &[RarEntry] {
+        &self.entries
+    }
+
+    /// Volume file names in set order.
+    pub fn volume_names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
+    }
+
+    pub fn is_multivolume(&self) -> bool {
+        self.volumes.len() > 1
+    }
+
+    pub fn is_rar5(&self) -> bool {
+        self.is_rar5
+    }
+
+    /// Total bytes across all volumes.
+    pub fn total_bytes(&self) -> u64 {
+        self.volumes.iter().map(|v| v.len() as u64).sum()
+    }
+
+    /// Bytes of the first volume.
+    pub fn first_volume_bytes(&self) -> &[u8] {
+        &self.volumes[0]
+    }
+
+    /// Consume the set, returning the first volume's bytes (for
+    /// callers that only needed the set check on a single-volume
+    /// archive).
+    pub fn into_first_volume(self) -> Vec<u8> {
+        self.volumes.into_iter().next().unwrap_or_default()
+    }
+
+    /// Read the entry at `index` (as in [`RarVolumeSet::entries`]),
+    /// reassembling split stored data across volumes with CRC-32
+    /// verification. Compressed/encrypted entries are
+    /// `Unsupported`.
+    pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
+        read_rar_entry_volumes(&volumes, entry)
+    }
+
+    /// Extract the whole set under `dest` with the same zip-slip
+    /// and bomb-budget pre-checks as [`extract_rar`].
+    pub fn extract(&self, dest: &Path) -> Result<Vec<PathBuf>> {
+        let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
+        extract_entries(&self.entries, dest, &|entry| {
+            read_rar_entry_volumes(&volumes, entry)
+        })
+    }
+}
+
+/// Read one volume file, refusing to grow past `remaining_cap`
+/// bytes (metadata first, then a bounded read, so a growing file
+/// or device node cannot exhaust memory).
+fn read_volume_file(path: &Path, remaining_cap: u64) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if meta.is_file() && meta.len() > remaining_cap {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "rar volume set exceeds the {remaining_cap} byte in-memory limit"
+        )));
+    }
+    let file = fs::File::open(path)?;
+    let mut data = Vec::new();
+    file.take(remaining_cap + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > remaining_cap {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "rar volume set exceeds the {remaining_cap} byte in-memory limit"
+        )));
+    }
+    Ok(data)
+}
+
+/// Load the complete volume set `path` belongs to, sequencing
+/// sibling volume files by name (`.partN.rar` or legacy
+/// `.rar`/`.rNN`). Opening any volume loads the set from the
+/// first; a plain single-volume archive loads as a one-volume
+/// set. A needed volume that is not present beside the opened
+/// file is [`ArchiveError::MissingVolume`] naming the expected
+/// file; total bytes are capped at
+/// [`MAX_RAR_VOLUME_SET_BYTES`].
+pub fn load_rar_volume_set(path: &Path) -> Result<RarVolumeSet> {
+    load_rar_volume_set_with_limit(path, MAX_RAR_VOLUME_SET_BYTES)
+}
+
+/// [`load_rar_volume_set`] with an explicit total-bytes cap.
+pub fn load_rar_volume_set_with_limit(path: &Path, max_total_bytes: u64) -> Result<RarVolumeSet> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut naming = parse_volume_naming(&file_name);
+    // Start from the first volume: opening part3 / .r01 finds
+    // part1 / .rar beside it, or names it as missing.
+    if let Some((scheme, index)) = &naming {
+        if *index > 1 {
+            let first_name = scheme.name_for(1);
+            if !dir.join(&first_name).is_file() {
+                return Err(ArchiveError::MissingVolume(first_name));
+            }
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut volumes: Vec<Vec<u8>> = Vec::new();
+    let mut parsed: Vec<VolumeParse> = Vec::new();
+    let mut total: u64 = 0;
+    let mut index: u32 = 1;
+    loop {
+        if index > MAX_RAR_VOLUMES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "rar volume set has more than {MAX_RAR_VOLUMES} volumes"
+            )));
+        }
+        let (name, volume_path) = match &naming {
+            Some((scheme, _)) => {
+                let name = scheme.name_for(index);
+                let volume_path = dir.join(&name);
+                (name, volume_path)
+            }
+            None => (file_name.clone(), path.to_path_buf()),
+        };
+        if index > 1 && !volume_path.is_file() {
+            return Err(ArchiveError::MissingVolume(name));
+        }
+        let data = read_volume_file(&volume_path, max_total_bytes.saturating_sub(total))?;
+        total += data.len() as u64;
+        let volume = parse_volume(&data)?;
+        if index > 1 && !volume.is_volume {
+            return Err(ArchiveError::Invalid(
+                "rar continuation volume does not declare itself part of a volume set",
+            ));
+        }
+        let split_pending = volume.entries.last().is_some_and(|e| e.split_after);
+        let needs_next = volume.more_volumes || split_pending;
+        names.push(name);
+        volumes.push(data);
+        let is_rar5 = volume.is_rar5;
+        parsed.push(volume);
+        if !needs_next {
+            let entries = merge_volumes(parsed)?;
+            return Ok(RarVolumeSet {
+                names,
+                volumes,
+                entries,
+                is_rar5,
+            });
+        }
+        // A plain name.rar first volume may belong to either
+        // naming scheme (legacy .r00 next, or a renamed
+        // .part1.rar whose next is .part2.rar): prefer legacy,
+        // fall back to part naming when that file is present.
+        if index == 1 {
+            if let Some((VolumeNaming::Legacy { stem, .. }, _)) = &naming {
+                let legacy_next = naming.as_ref().unwrap().0.name_for(2);
+                if !dir.join(&legacy_next).is_file() {
+                    for width in [1usize, 2, 3] {
+                        let part_next = format!("{stem}.part{:0width$}.rar", 2);
+                        if dir.join(&part_next).is_file() {
+                            naming = Some((
+                                VolumeNaming::Part {
+                                    prefix: format!("{stem}.part"),
+                                    suffix: ".rar".to_string(),
+                                    width,
+                                },
+                                1,
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if naming.is_none() {
+            return Err(ArchiveError::MissingVolume(format!(
+                "the next volume after {file_name} (unrecognized volume naming)"
+            )));
+        }
+        index += 1;
+    }
 }
 
 #[cfg(test)]
@@ -985,6 +1678,10 @@ mod tests {
         directory: bool,
         extra: Vec<u8>,
         header_flags: u64,
+        /// Full unpacked size when `data` is only one fragment.
+        unpacked_size: Option<u64>,
+        /// Full-data CRC when `data` is only one fragment.
+        crc_override: Option<u32>,
     }
 
     fn file_block(spec: &FileSpec) -> Vec<u8> {
@@ -994,10 +1691,18 @@ mod tests {
             file_flags |= FILE_FLAG_DIRECTORY;
         }
         vint(&mut fields, file_flags);
-        vint(&mut fields, spec.data.len() as u64); // unpacked size
+        vint(
+            &mut fields,
+            spec.unpacked_size.unwrap_or(spec.data.len() as u64),
+        );
         vint(&mut fields, 0o100644); // unix attributes
         fields.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // mtime
-        fields.extend_from_slice(&crc32(spec.data).to_le_bytes());
+        fields.extend_from_slice(
+            &spec
+                .crc_override
+                .unwrap_or_else(|| crc32(spec.data))
+                .to_le_bytes(),
+        );
         vint(&mut fields, spec.method << 7); // compression info
         vint(&mut fields, 1); // host OS: unix
         vint(&mut fields, spec.name.len() as u64);
@@ -1019,6 +1724,8 @@ mod tests {
             directory: false,
             extra: Vec::new(),
             header_flags: 0,
+            unpacked_size: None,
+            crc_override: None,
         }
     }
 
@@ -1269,6 +1976,7 @@ mod tests {
         salt: bool,
         exttime: &'a [u8],
         high_sizes: Option<(u32, u32)>,
+        crc_override: Option<u32>,
     }
 
     fn rar4_stored<'a>(name: &'a [u8], data: &'a [u8]) -> Rar4Spec<'a> {
@@ -1287,6 +1995,7 @@ mod tests {
             salt: false,
             exttime: &[],
             high_sizes: None,
+            crc_override: None,
         }
     }
 
@@ -1306,7 +2015,12 @@ mod tests {
         let unp = spec.unp_size.unwrap_or(spec.data.len() as u64);
         fields.extend_from_slice(&(unp as u32).to_le_bytes());
         fields.push(spec.host);
-        fields.extend_from_slice(&crc32(spec.data).to_le_bytes());
+        fields.extend_from_slice(
+            &spec
+                .crc_override
+                .unwrap_or_else(|| crc32(spec.data))
+                .to_le_bytes(),
+        );
         fields.extend_from_slice(&spec.ftime.to_le_bytes());
         fields.push(29); // unpack version
         fields.push(spec.method);
@@ -1594,5 +2308,528 @@ mod tests {
         sfx.extend_from_slice(&data);
         let entries = list_rar(&sfx).unwrap();
         assert_eq!(read_rar_entry(&sfx, &entries[0]).unwrap(), b"abc");
+    }
+    // ---- multi-volume fixtures ----
+    // RAR5 volume: main header archive flags 0x0001 (volume set)
+    // | 0x0002 (volume number present, 0-based); end header flags
+    // 0x0001 when more volumes follow.
+    fn rar5_volume(number: u64, blocks: &[Vec<u8>], more: bool) -> Vec<u8> {
+        let mut main_fields = Vec::new();
+        vint(&mut main_fields, 0x0003);
+        vint(&mut main_fields, number);
+        let mut out = RAR5_SIGNATURE.to_vec();
+        out.extend_from_slice(&block(HEADER_MAIN, 0, &main_fields, &[], &[]));
+        for b in blocks {
+            out.extend_from_slice(b);
+        }
+        let mut end_fields = Vec::new();
+        vint(&mut end_fields, if more { 0x0003 } else { 0x0002 });
+        vint(&mut end_fields, number);
+        out.extend_from_slice(&block(HEADER_END, 0, &end_fields, &[], &[]));
+        out
+    }
+
+    fn split_spec<'a>(
+        name: &'a str,
+        fragment: &'a [u8],
+        full: &[u8],
+        header_flags: u64,
+    ) -> FileSpec<'a> {
+        FileSpec {
+            header_flags,
+            unpacked_size: Some(full.len() as u64),
+            crc_override: Some(crc32(full)),
+            ..stored(name, fragment)
+        }
+    }
+
+    /// Three RAR5 volumes: a whole file, a stored file split
+    /// across all three, then a whole file in the last volume.
+    fn rar5_three_volumes() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let full: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+        let v1 = rar5_volume(
+            0,
+            &[
+                file_block(&stored("first.txt", b"first")),
+                file_block(&split_spec(
+                    "big.bin",
+                    &full[..400],
+                    &full,
+                    FLAG_SPLIT_AFTER,
+                )),
+            ],
+            true,
+        );
+        let v2 = rar5_volume(
+            1,
+            &[file_block(&split_spec(
+                "big.bin",
+                &full[400..700],
+                &full,
+                FLAG_SPLIT_BEFORE | FLAG_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        let v3 = rar5_volume(
+            2,
+            &[
+                file_block(&split_spec(
+                    "big.bin",
+                    &full[700..],
+                    &full,
+                    FLAG_SPLIT_BEFORE,
+                )),
+                file_block(&stored("last.txt", b"last")),
+            ],
+            false,
+        );
+        (v1, v2, v3, full)
+    }
+
+    #[test]
+    fn rar5_split_stored_reassembles_across_volumes() {
+        let (v1, v2, v3, full) = rar5_three_volumes();
+        let volumes: Vec<&[u8]> = vec![&v1, &v2, &v3];
+        let entries = list_rar_volumes(&volumes).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "first.txt");
+        let big = &entries[1];
+        assert_eq!(big.name, "big.bin");
+        assert_eq!(big.size, 1000);
+        assert_eq!(big.packed_size, 1000);
+        assert!(big.split);
+        assert!(!big.split_before && !big.split_after);
+        assert_eq!(big.fragment_count(), 3);
+        assert!(big.is_stored());
+        assert_eq!(big.crc32(), Some(crc32(&full)));
+        assert_eq!(read_rar_entry_volumes(&volumes, big).unwrap(), full);
+        // Entry wholly in volume 3 reads through the set, and is
+        // refused through the single-volume reader (its fragment
+        // offset belongs to volume 3, not volume 1).
+        assert_eq!(
+            read_rar_entry_volumes(&volumes, &entries[2]).unwrap(),
+            b"last"
+        );
+        assert!(matches!(
+            read_rar_entry(&v1, &entries[2]),
+            Err(ArchiveError::Unsupported(_))
+        ));
+        assert!(matches!(
+            read_rar_entry(&v1, big),
+            Err(ArchiveError::Unsupported(_))
+        ));
+
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let written = extract_rar_volumes(&volumes, &dest).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), full);
+        assert_eq!(fs::read(dest.join("first.txt")).unwrap(), b"first");
+        assert_eq!(fs::read(dest.join("last.txt")).unwrap(), b"last");
+        let _ = fs::remove_dir_all(&dest);
+
+        // Incomplete set: missing-volume error, not a partial list.
+        assert!(matches!(
+            list_rar_volumes(&[&v1, &v2]),
+            Err(ArchiveError::MissingVolume(_))
+        ));
+        // Starting mid-set (continuation without its first volume).
+        assert!(matches!(
+            list_rar_volumes(&[&v2, &v3]),
+            Err(ArchiveError::MissingVolume(_))
+        ));
+        // Extra volume after the final one.
+        assert!(list_rar_volumes(&[&v1, &v2, &v3, &v3]).is_err());
+        // Volumes out of order: volume numbers betray it.
+        assert!(list_rar_volumes(&[&v2, &v1, &v3]).is_err());
+    }
+
+    #[test]
+    fn rar5_split_between_files_and_empty_fragment() {
+        // Volume boundary between files (no split entry): the set
+        // still sequences via the end header's more-volumes flag.
+        let v1 = rar5_volume(0, &[file_block(&stored("a.txt", b"a"))], true);
+        let v2 = rar5_volume(1, &[file_block(&stored("b.txt", b"b"))], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[1]).unwrap(),
+            b"b"
+        );
+        assert!(matches!(
+            list_rar_volumes(&[&v1]),
+            Err(ArchiveError::MissingVolume(_))
+        ));
+
+        // Zero-length middle fragment still reassembles.
+        let full = b"0123456789";
+        let v1 = rar5_volume(
+            0,
+            &[file_block(&split_spec(
+                "x.bin",
+                &full[..4],
+                full,
+                FLAG_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        let v2 = rar5_volume(
+            1,
+            &[file_block(&split_spec(
+                "x.bin",
+                &[],
+                full,
+                FLAG_SPLIT_BEFORE | FLAG_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        let v3 = rar5_volume(
+            2,
+            &[file_block(&split_spec(
+                "x.bin",
+                &full[4..],
+                full,
+                FLAG_SPLIT_BEFORE,
+            ))],
+            false,
+        );
+        let entries = list_rar_volumes(&[&v1, &v2, &v3]).unwrap();
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2, &v3], &entries[0]).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn rar5_split_compressed_encrypted_corrupt_and_evil() {
+        let full = b"0123456789abcdef";
+        // Compressed split entry: merges for listing, read/extract
+        // stay honest Unsupported and nothing is written.
+        let mut a = split_spec("packed.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+        a.method = 3;
+        let mut b = split_spec("packed.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+        b.method = 3;
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].split && !entries[0].is_stored());
+        assert!(matches!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+            Err(ArchiveError::Unsupported(_))
+        ));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mv-c-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar_volumes(&[&v1, &v2], &dest).is_err());
+        assert!(!dest.join("packed.bin").exists());
+        let _ = fs::remove_dir_all(&dest);
+
+        // Encrypted split entry likewise.
+        let mut a = split_spec("secret.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+        a.extra = extra_record(EXTRA_ENCRYPTION, &[0u8; 24]);
+        let mut b = split_spec("secret.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+        b.extra = extra_record(EXTRA_ENCRYPTION, &[0u8; 24]);
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert!(entries[0].encrypted);
+        assert!(matches!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+            Err(ArchiveError::Unsupported(_))
+        ));
+
+        // Corrupt byte in the second fragment: CRC over the
+        // reassembled data catches it; extract writes nothing.
+        let (v1, v2, v3, _full) = rar5_three_volumes();
+        let mut v2_bad = v2.clone();
+        let pos = v2_bad.len() - 30;
+        v2_bad[pos] ^= 0xff;
+        // (If that byte landed in a header, listing fails instead;
+        // either way the set must not extract.)
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mv-x-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar_volumes(&[&v1, &v2_bad, &v3], &dest).is_err());
+        assert!(!dest.join("big.bin").exists());
+        let _ = fs::remove_dir_all(&dest);
+
+        // Mismatched continuation (different name) is invalid.
+        let v1 = rar5_volume(
+            0,
+            &[file_block(&split_spec(
+                "a.bin",
+                &full[..8],
+                full,
+                FLAG_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        let v2 = rar5_volume(
+            1,
+            &[file_block(&split_spec(
+                "b.bin",
+                &full[8..],
+                full,
+                FLAG_SPLIT_BEFORE,
+            ))],
+            false,
+        );
+        assert!(matches!(
+            list_rar_volumes(&[&v1, &v2]),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // Zip-slip split entry: refused before writing.
+        let v1 = rar5_volume(
+            0,
+            &[file_block(&split_spec(
+                "../evil.bin",
+                &full[..8],
+                full,
+                FLAG_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        let v2 = rar5_volume(
+            1,
+            &[file_block(&split_spec(
+                "../evil.bin",
+                &full[8..],
+                full,
+                FLAG_SPLIT_BEFORE,
+            ))],
+            false,
+        );
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mv-e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(matches!(
+            extract_rar_volumes(&[&v1, &v2], &dest),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        let _ = fs::remove_dir_all(&dest);
+
+        // Bomb budget: declared 20 MiB from 16 packed bytes trips
+        // the ratio limit before anything is written.
+        let mut a = split_spec("bomb.bin", &full[..8], full, FLAG_SPLIT_AFTER);
+        a.unpacked_size = Some(20 * 1024 * 1024);
+        let mut b = split_spec("bomb.bin", &full[8..], full, FLAG_SPLIT_BEFORE);
+        b.unpacked_size = Some(20 * 1024 * 1024);
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mv-b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(matches!(
+            extract_rar_volumes(&[&v1, &v2], &dest),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        assert!(!dest.join("bomb.bin").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn volume_naming_sequences() {
+        assert_eq!(
+            rar_first_volume_name("movie.part3.rar").unwrap(),
+            "movie.part1.rar"
+        );
+        assert_eq!(
+            next_rar_volume_name("movie.part3.rar").unwrap(),
+            "movie.part4.rar"
+        );
+        assert_eq!(
+            rar_volume_name_for("movie.part01.rar", 2).unwrap(),
+            "movie.part02.rar"
+        );
+        assert_eq!(
+            rar_volume_name_for("movie.part001.rar", 12).unwrap(),
+            "movie.part012.rar"
+        );
+        assert_eq!(
+            next_rar_volume_name("movie.part99.rar").unwrap(),
+            "movie.part100.rar"
+        );
+        assert_eq!(
+            next_rar_volume_name("Movie.PART2.RAR").unwrap(),
+            "Movie.PART3.RAR"
+        );
+        // Legacy: .rar, .r00, .r01, ... .r99, .r100
+        assert_eq!(next_rar_volume_name("old.rar").unwrap(), "old.r00");
+        assert_eq!(next_rar_volume_name("old.r00").unwrap(), "old.r01");
+        assert_eq!(next_rar_volume_name("old.r99").unwrap(), "old.r100");
+        assert_eq!(rar_first_volume_name("old.r07").unwrap(), "old.rar");
+        assert_eq!(rar_volume_name_for("old.r07", 3).unwrap(), "old.r01");
+        assert_eq!(next_rar_volume_name("OLD.R00").unwrap(), "OLD.R01");
+        assert_eq!(rar_first_volume_name("OLD.R00").unwrap(), "OLD.RAR");
+        // Not volume names.
+        assert!(rar_first_volume_name("movie.part0.rar").is_none());
+        // Not part naming, but a plain .rar: legacy volume 1 of
+        // its own set.
+        assert_eq!(
+            rar_first_volume_name("movie.partx.rar").unwrap(),
+            "movie.partx.rar"
+        );
+        assert!(rar_first_volume_name("movie.zip").is_none());
+        assert!(rar_volume_name_for("movie.part1.rar", 0).is_none());
+    }
+
+    #[test]
+    fn load_volume_set_from_disk_part_naming() {
+        let (v1, v2, v3, full) = rar5_three_volumes();
+        let dir = std::env::temp_dir().join(format!("crabby-rar-mv-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("set.part01.rar"), &v1).unwrap();
+        fs::write(dir.join("set.part02.rar"), &v2).unwrap();
+        fs::write(dir.join("set.part03.rar"), &v3).unwrap();
+
+        // Opening the middle volume loads the whole set.
+        let set = load_rar_volume_set(&dir.join("set.part02.rar")).unwrap();
+        assert_eq!(set.volume_count(), 3);
+        assert!(set.is_multivolume() && set.is_rar5());
+        assert_eq!(
+            set.volume_names(),
+            ["set.part01.rar", "set.part02.rar", "set.part03.rar"]
+        );
+        assert_eq!(set.entries().len(), 3);
+        assert_eq!(set.read_entry(1).unwrap(), full);
+        let dest = dir.join("out");
+        let written = set.extract(&dest).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), full);
+
+        // Missing middle volume: error names the expected file.
+        fs::remove_file(dir.join("set.part02.rar")).unwrap();
+        match load_rar_volume_set(&dir.join("set.part01.rar")) {
+            Err(ArchiveError::MissingVolume(name)) => assert_eq!(name, "set.part02.rar"),
+            other => panic!("expected MissingVolume, got {other:?}"),
+        }
+        // Missing first volume, opened from a later one.
+        fs::remove_file(dir.join("set.part01.rar")).unwrap();
+        match load_rar_volume_set(&dir.join("set.part03.rar")) {
+            Err(ArchiveError::MissingVolume(name)) => assert_eq!(name, "set.part01.rar"),
+            other => panic!("expected MissingVolume, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rar4_legacy_volume_set_from_disk() {
+        // Legacy naming: old.rar (MHD_VOLUME | first-volume
+        // 0x0100), old.r00, old.r01; end headers flag the next
+        // volume (EARC_NEXT_VOLUME).
+        let full: Vec<u8> = (0u8..200).collect();
+        let frag = |name: &'static [u8], data: &'static [u8], flags: u16| {
+            let mut spec = rar4_stored(name, data);
+            spec.flags = flags;
+            spec.unp_size = Some(200);
+            spec.crc_override = Some(crc32(&full));
+            spec
+        };
+        // Leak fragment slices so the specs can borrow them.
+        let f1: &'static [u8] = Box::leak(full[..80].to_vec().into_boxed_slice());
+        let f2: &'static [u8] = Box::leak(full[80..150].to_vec().into_boxed_slice());
+        let f3: &'static [u8] = Box::leak(full[150..].to_vec().into_boxed_slice());
+        let volume = |main_flags: u16, blocks: &[Vec<u8>], more: bool| {
+            let mut out = RAR4_SIGNATURE.to_vec();
+            out.extend_from_slice(&rar4_main(main_flags));
+            for b in blocks {
+                out.extend_from_slice(b);
+            }
+            out.extend_from_slice(&rar4_block(
+                HEAD3_ENDARC,
+                if more { EARC_NEXT_VOLUME } else { 0 },
+                &[],
+                &[],
+            ));
+            out
+        };
+        let v1 = volume(
+            MHD_VOLUME | 0x0100,
+            &[
+                rar4_file(&rar4_stored(b"first.txt", b"first")),
+                rar4_file(&frag(b"big.bin", f1, LHD_SPLIT_AFTER)),
+            ],
+            true,
+        );
+        let v2 = volume(
+            MHD_VOLUME,
+            &[rar4_file(&frag(
+                b"big.bin",
+                f2,
+                LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER,
+            ))],
+            true,
+        );
+        let v3 = volume(
+            MHD_VOLUME,
+            &[
+                rar4_file(&frag(b"big.bin", f3, LHD_SPLIT_BEFORE)),
+                rar4_file(&rar4_stored(b"last.txt", b"last")),
+            ],
+            false,
+        );
+
+        let entries = list_rar_volumes(&[&v1, &v2, &v3]).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].size, 200);
+        assert_eq!(entries[1].fragment_count(), 3);
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2, &v3], &entries[1]).unwrap(),
+            full
+        );
+
+        let dir = std::env::temp_dir().join(format!("crabby-rar4-mv-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.rar"), &v1).unwrap();
+        fs::write(dir.join("old.r00"), &v2).unwrap();
+        fs::write(dir.join("old.r01"), &v3).unwrap();
+        // Open from .r01: sequences back to old.rar.
+        let set = load_rar_volume_set(&dir.join("old.r01")).unwrap();
+        assert!(!set.is_rar5());
+        assert_eq!(set.volume_names(), ["old.rar", "old.r00", "old.r01"]);
+        assert_eq!(set.read_entry(1).unwrap(), full);
+        let dest = dir.join("out");
+        set.extract(&dest).unwrap();
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), full);
+
+        // Missing .r00 names it.
+        fs::remove_file(dir.join("old.r00")).unwrap();
+        match load_rar_volume_set(&dir.join("old.rar")) {
+            Err(ArchiveError::MissingVolume(name)) => assert_eq!(name, "old.r00"),
+            other => panic!("expected MissingVolume, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_rar_first_volume_falls_back_to_part_naming() {
+        // First volume renamed to plain name.rar, continuation
+        // still name.part2.rar: the loader finds it.
+        let (v1, v2, v3, full) = rar5_three_volumes();
+        let dir = std::env::temp_dir().join(format!("crabby-rar-mv-plain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("set.rar"), &v1).unwrap();
+        fs::write(dir.join("set.part2.rar"), &v2).unwrap();
+        fs::write(dir.join("set.part3.rar"), &v3).unwrap();
+        let set = load_rar_volume_set(&dir.join("set.rar")).unwrap();
+        assert_eq!(
+            set.volume_names(),
+            ["set.rar", "set.part2.rar", "set.part3.rar"]
+        );
+        assert_eq!(set.read_entry(1).unwrap(), full);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Single-volume plain archive loads as a one-volume set.
+        let single = archive(&[file_block(&stored("a.txt", b"abc"))]);
+        let dir = std::env::temp_dir().join(format!("crabby-rar-single-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("one.rar"), &single).unwrap();
+        let set = load_rar_volume_set(&dir.join("one.rar")).unwrap();
+        assert_eq!(set.volume_count(), 1);
+        assert!(!set.is_multivolume());
+        assert_eq!(set.read_entry(0).unwrap(), b"abc");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
