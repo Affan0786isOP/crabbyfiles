@@ -902,6 +902,22 @@ nothing here claims real-Windows/Mac proof.
   tree published to the AT-SPI bridge on Unix, high-contrast
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
+- Clipboard: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y, issue #9): every control
+  registers name/role/selected/checked/disabled state (theme
+  radios, capture, Watch toggle, filter list, manual-add and
+  search text fields, entry list with pin/copy buttons,
+  detail actions, transform row, insights overlay; sensitive
+  entries named by masked preview only), Tab/Shift+Tab
+  traversal with visible focus ring, roving-group arrows with
+  selection following focus, Alt+C/W/F/I mnemonics,
+  Enter/Space plus AT Action/EditableText/Selection commands
+  routed through the same activate path as pointer clicks,
+  tree published to the AT-SPI bridge on Unix, high-contrast
+  palette honoured. Legacy Ctrl+F/T/U/P, Up/Down selection
+  and Enter-copy preserved. Not verified with a real screen
+  reader. Light/Dark/Glass
+  `apps/clipboard/clipboard-a11y-focus-*.png`.
 
 - Archive: RAR5 AES-256 decryption for stored entries and
   encrypted headers (worker branch `agent/rar-encrypted-headers`).
@@ -1011,6 +1027,10 @@ nothing here claims real-Windows/Mac proof.
    scale), Clock 27, Clipboard 24, Terminal 36, Task
    Manager 21, Paint 21, Text Editor 19 after round 4 +
    Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
+   scale), Clock 27, Clipboard 27, Terminal 27, Task
+   Manager 21, Paint 21, Text Editor 19 after round 4 +
+   Clock a11y + Notes scales/a11y + Clipboard a11y; gallery
+   1093 PNGs, index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.

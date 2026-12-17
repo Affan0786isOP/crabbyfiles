@@ -534,3 +534,55 @@ likewise unverified, Clock's bridge is AT-SPI-only (no UIA/
 NSAccessibility wiring in suite apps yet), and the remaining
 suite apps still need per-app `push_semantic` + key-routing
 adoption.
+
+## Update 2026-12-17 (Clipboard adoption, issue #9)
+
+- **Crabby Clipboard** adopts `SuiteA11y` end to end on the
+  Clock/Notes pattern: every control registers a
+  name/role/state via `push_semantic` (a test fails if any
+  control is left as a plain unnamed push or reuses an id) —
+  theme radios, Capture now, the Watch toggle (checked
+  state), the filter list and entry list (list items,
+  selected state, roving groups), pin toggles and copy
+  buttons per row, the search and manual-add text fields,
+  detail Copy/Pin/Reveal/Delete (Reveal a toggle, disabled
+  for non-sensitive entries), the transform prev/next/apply
+  row (Apply disabled for sensitive entries), Clear
+  sensitive/unpinned, and the Insights overlay (toggle,
+  close, most-copied list, prune). Sensitive entries are
+  named by their masked preview only; the secret text never
+  reaches the semantics tree (asserted in tests).
+- **Keyboard**: Tab/Shift+Tab traverse with a visible ring,
+  arrows/Home/End/PageUp/PageDown move within the roving
+  groups with selection following focus, Alt+C/W/F/I
+  mnemonics jump to Capture/Watch/Search/Insights, and
+  Enter/Space activates the focused control. Legacy
+  shortcuts are preserved: Ctrl+F search, Ctrl+T/U transform
+  cycle/apply, Ctrl+P pin, Up/Down selection in search or
+  with nothing focused, Enter copies, Delete removes.
+  Disabled controls are announced but skipped by traversal
+  and ignore pointer clicks.
+- **AT-SPI bridge in Clipboard**: the audited tree is
+  published per redraw and the Unix AT-SPI server is spawned
+  (`CRABBY_A11Y_DISABLE=1` opts out). Action, Focus,
+  EditableText set-text (search, manual add) and Selection
+  select-child (Theme, Filter, Entries groups) commands
+  route through the same activation paths as keyboard
+  input. Range/caret/multi-selection commands are honestly
+  unhandled — Clipboard has no such controls; the insights
+  overlay is not focus-trapped.
+- **Evidence**: unit tests cover Tab traversal with redraws
+  between keys, activation and mnemonic parity, roving-arrow
+  selection, AT-SPI role names for the published tree, a
+  clean semantics audit with and without the insights
+  overlay, AT command routing, and the no-secret-leak name
+  check. Screenshots: `screenshots/apps/clipboard/
+  clipboard-a11y-focus-{light,dark,glass}.png` (focus ring
+  on Capture now after Tab traversal, visually inspected).
+
+Honest limits, unchanged at the top: **no real Orca or
+AT-SPI desktop session has verified any of this**, and
+Narrator/VoiceOver remain unverified (Clipboard's bridge is
+AT-SPI-only, no UIA/NSAccessibility wiring in suite apps
+yet). The remaining suite apps still need per-app
+`push_semantic` + key-routing adoption.

@@ -120,6 +120,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   macroblock decoding — H.264 remains indexed-only, frames
   still report `Unsupported`. No UI change, no screenshots,
   no new dependencies.
+### Accessibility (Clipboard keyboard + AT-SPI wiring, issue #9)
+- **Clipboard** adopts `SuiteA11y` on the Clock/Notes
+  pattern: every control registers accessible
+  name/role/selected/checked/disabled state (theme radios,
+  Capture, Watch toggle, filter/entry roving lists with
+  pin/copy buttons, search/manual text fields, detail
+  actions, transform row, insights overlay; sensitive
+  entries named by masked preview only), Tab/Shift+Tab
+  traversal with visible focus ring, roving arrows with
+  selection following focus, Alt+C/W/F/I mnemonics,
+  Enter/Space activation, AT-SPI tree publishing on Unix
+  with Action/Focus/EditableText/Selection commands routed
+  through the same activate path, high-contrast palette
+  honoured. Legacy Ctrl+F/T/U/P, Up/Down and Enter-copy
+  preserved. Tests: `cargo test -p crabby-clipboard` 19 lib
+  + 8 bin passed (5 new a11y tests). Screenshots:
+  `clipboard-a11y-focus-{light,dark,glass}.png` (gallery
+  1090 to 1093, Clipboard 24 to 27; counts reconcile if
+  parallel screenshot PRs merge first). Honest limit: no
+  real Orca/screen-reader verification; AT-SPI only.
 
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
