@@ -99,6 +99,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Cookies/cache/forms persistence across restart; download
       handling end to end
 - [ ] Real Windows/Mac run (input, IME, high-DPI)
+- [ ] Browser download security (Tejaswi #227 cross-review):
+      agent start_download public http/https only (file:/data:/
+      loopback/private/link-local refused), redirect guard
+      (no https->http downgrade, no public->private hop,
+      Authorization stripped cross-origin, cookies recomputed
+      per hop), textual downloads full 32 MiB bytes, symlink/
+      dangling-symlink save tests — unit tests in PR; owed:
+      DNS-rebinding TOCTOU (check and connect resolve
+      separately; pinned-IP connect with TLS SNI/hostname
+      verification not yet), real-server redirect chain,
+      proxy-mode private-target behavior, GUI user-initiated
+      file download still allowed by design
 
 ### Mail (chief)
 

@@ -323,8 +323,12 @@ pub fn downloads_dir(override_dir: Option<&Path>) -> PathBuf {
 /// Collision-free path inside `dir` for `filename`:
 /// `name.ext`, then `name (2).ext`, `name (3).ext`, ...
 pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    // symlink_metadata, not exists(): a dangling symlink at
+    // the candidate name must count as taken, otherwise
+    // save_download retries the same name forever (hard_link
+    // rightly refuses to publish over it).
     let candidate = dir.join(filename);
-    if !candidate.exists() {
+    if std::fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     let (stem, ext) = match filename.rsplit_once('.') {
@@ -333,7 +337,7 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     };
     for n in 2..10_000 {
         let candidate = dir.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -524,6 +528,57 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.iter().all(|n| !n.ends_with(".part")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_download_never_follows_planted_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-browser-download-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        // Planted symlink at the final name and at the .part
+        // name: neither target may be overwritten, and the
+        // download lands under a collision-free name.
+        std::os::unix::fs::symlink(&victim, dir.join("report.pdf")).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("report (2).pdf.part0")).unwrap();
+        let saved = save_download(&dir, "report.pdf", b"downloaded").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"downloaded");
+        assert_ne!(saved, dir.join("report.pdf"));
+        // Dangling symlink at the final name counts as taken
+        // (regression: exists() said free, hard_link refused,
+        // every retry picked the same name).
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling.txt")).unwrap();
+        let saved = save_download(&dir, "dangling.txt", b"x").unwrap();
+        assert_eq!(saved.file_name().unwrap(), "dangling (2).txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_download_long_and_traversal_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-browser-download-names-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // >255-byte suggested name must save under a capped
+        // name keeping the extension, not fail.
+        let long = format!("{}.pdf", "a".repeat(300));
+        let saved = save_download(&dir, &long, b"data").unwrap();
+        let name = saved.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.ends_with(".pdf"), "{name}");
+        assert_eq!(saved.parent().unwrap(), dir.as_path());
+        // Traversal in the suggested name stays inside dir.
+        let saved = save_download(&dir, "../../evil.sh", b"data").unwrap();
+        assert_eq!(saved.parent().unwrap(), dir.as_path());
+        assert!(!saved.file_name().unwrap().to_string_lossy().contains('/'));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
