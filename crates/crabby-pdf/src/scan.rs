@@ -81,6 +81,12 @@ pub struct Scan {
     /// than the rendered page count when the scan hit a
     /// structural error; see `error`).
     pub page_texts: Vec<String>,
+    /// Positioned text runs per page, in page order and
+    /// drawing order within a page (Form XObject text at its
+    /// page-space position). Same length as `page_texts`;
+    /// feed to `crate::extract::layout_lines`/`layout_text`
+    /// for reading-order text. See [`crate::extract`].
+    pub page_runs: Vec<Vec<crate::extract::TextRun>>,
     /// Page object numbers in display order.
     pub page_objects: Vec<u32>,
     /// True when the scan found a catalog and a page tree and
@@ -167,11 +173,12 @@ pub fn scan(data: &[u8]) -> Scan {
     }
 
     for page_obj in &out.page_objects {
-        let text = objects
+        let (text, runs) = objects
             .get(page_obj)
-            .map(|o| page_text(*page_obj, o, objects))
+            .map(|o| page_text_and_runs(*page_obj, o, objects))
             .unwrap_or_default();
         out.page_texts.push(text);
+        out.page_runs.push(runs);
     }
     out
 }
@@ -1451,7 +1458,11 @@ pub fn decode_pdf_string(bytes: &[u8]) -> String {
 
 // ---------------------------------------------------------- page text
 
-fn page_text(page_num: u32, page: &Object, objects: &HashMap<u32, Object>) -> String {
+fn page_text_and_runs(
+    page_num: u32,
+    page: &Object,
+    objects: &HashMap<u32, Object>,
+) -> (String, Vec<crate::extract::TextRun>) {
     let mut refs = dict_ref_list(&page.dict, "Contents");
     if refs.is_empty() {
         if let Some(r) = dict_ref(&page.dict, "Contents") {
@@ -1483,7 +1494,66 @@ fn page_text(page_num: u32, page: &Object, objects: &HashMap<u32, Object>) -> St
         None,
         &mut out,
     );
-    out.trim().to_string()
+    // Layout runs over the same content/resources, entering
+    // Form XObjects through the same resolution the flat text
+    // uses. Resource names are scoped to the executing stream:
+    // inside form F they resolve against F's resources plus the
+    // page's (`for_form`), never an enclosing form's.
+    let page_res = resources.clone();
+    let mut resolve = |enclosing: Option<u32>, name: &str| {
+        let scope = match enclosing {
+            None => page_res.clone(),
+            Some(id) => page_res.for_form(&objects.get(&id)?.dict, objects),
+        };
+        let (num, dict, decoded) = resolve_form(name, &scope, objects)?;
+        let form_resources = page_res.for_form(&dict, objects);
+        Some(crate::extract::ResolvedForm {
+            id: num,
+            content: decoded,
+            fonts: form_resources.fonts,
+            matrix: form_matrix(&dict, objects),
+        })
+    };
+    let runs = crate::extract::extract_runs_with_forms(&content, &resources.fonts, &mut resolve);
+    (out.trim().to_string(), runs)
+}
+
+/// A form's `/Matrix [a b c d e f]` (direct array or indirect
+/// reference to one); identity when absent or malformed — a
+/// bad matrix must not move text to garbage coordinates.
+fn form_matrix(dict: &str, objects: &HashMap<u32, Object>) -> [f32; 6] {
+    const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let Some(pos) = find_key(dict, "/Matrix") else {
+        return IDENTITY;
+    };
+    let rest = dict[pos + "/Matrix".len()..].trim_start();
+    let array_text;
+    let text = if rest.starts_with('[') {
+        rest
+    } else if let Some(num) = parse_ref(rest) {
+        match objects.get(&num) {
+            Some(obj) => {
+                array_text = obj.dict.clone();
+                &array_text
+            }
+            None => return IDENTITY,
+        }
+    } else {
+        return IDENTITY;
+    };
+    let Some(end) = text.find(']') else {
+        return IDENTITY;
+    };
+    let nums: Vec<f32> = text[..end]
+        .trim_start_matches('[')
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f32>().ok())
+        .collect();
+    if nums.len() == 6 && nums.iter().all(|v| v.is_finite()) {
+        [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]]
+    } else {
+        IDENTITY
+    }
 }
 
 /// Filter-decode an object stream (FlateDecode via the render
@@ -1806,7 +1876,7 @@ pub fn extract_text(content: &[u8]) -> String {
 /// text shown before any `Tf` — fall back to WinAnsi-ish byte
 /// decoding, as before. This entry point has no object map, so
 /// `Do` cannot be resolved here; page extraction
-/// ([`page_text`]) enters Form XObjects.
+/// (page extraction) enters Form XObjects.
 pub fn extract_text_with_fonts(
     content: &[u8],
     fonts: &HashMap<String, crate::cmap::ToUnicode>,
@@ -2003,39 +2073,22 @@ fn extract_content(
     }
 }
 
-/// Enter the Form XObject named `name` at a `Do`, appending its
-/// text to `out` between newline separators (a form is a
-/// self-contained drawing — header, logo block, imported page —
-/// so its text must not fuse with the caller's words). Unknown
-/// names, image/PS XObjects, missing/truncated streams,
-/// unsupported stream filters, cycles and cap overruns are all
-/// skipped silently: the page text simply lacks that form,
-/// exactly as it did before forms were entered, and never
-/// contains garbage decoded from a stream we cannot read.
-#[allow(clippy::too_many_arguments)]
-fn enter_form(
+/// Resolve a `Do` name to a readable Form XObject: object
+/// number, dictionary text and decoded content stream.
+/// Unknown names, image/PS XObjects, missing/truncated
+/// streams and unsupported stream filters all return `None`:
+/// the page simply lacks that form, exactly as it did before
+/// forms were entered, and never contains garbage decoded
+/// from a stream we cannot read. Shared by flat text
+/// extraction and layout-run extraction so both enter exactly
+/// the same forms.
+fn resolve_form(
     name: &str,
     resources: &TextResources,
-    page_resources: &TextResources,
     objects: &HashMap<u32, Object>,
-    depth: usize,
-    stack: &mut Vec<u32>,
-    budget: &mut usize,
-    current_font: &Option<String>,
-    out: &mut String,
-) {
-    if depth >= MAX_FORM_DEPTH || *budget == 0 {
-        return;
-    }
-    let Some(&num) = resources.xobjects.get(name) else {
-        return;
-    };
-    if stack.contains(&num) {
-        return;
-    }
-    let Some(obj) = objects.get(&num) else {
-        return;
-    };
+) -> Option<(u32, String, Vec<u8>)> {
+    let &num = resources.xobjects.get(name)?;
+    let obj = objects.get(&num)?;
     // Only Form XObjects carry a content stream of text. The
     // subtype value must be exactly /Form (not /FormSomething).
     let is_form = find_key(&obj.dict, "/Subtype").is_some_and(|pos| {
@@ -2048,7 +2101,7 @@ fn enter_form(
         })
     });
     if !is_form {
-        return;
+        return None;
     }
     // decode_stream only really decodes FlateDecode; a form
     // behind another filter (LZW, ASCII85, ...) would extract
@@ -2068,18 +2121,42 @@ fn enter_form(
             })
             .collect();
         if names.iter().any(|n| !matches!(*n, "FlateDecode" | "Fl")) {
-            return;
+            return None;
         }
     }
-    let Some(stream) = &obj.stream else {
+    let stream = obj.stream.as_ref()?;
+    Some((num, obj.dict.clone(), decode_stream(obj, stream)))
+}
+
+/// Enter the Form XObject named `name` at a `Do`, appending its
+/// text to `out` between newline separators (a form is a
+/// self-contained drawing — header, logo block, imported page —
+/// so its text must not fuse with the caller's words). Cycles
+/// and cap overruns are skipped silently (see [`resolve_form`]
+/// for the unreadable-form cases).
+#[allow(clippy::too_many_arguments)]
+fn enter_form(
+    name: &str,
+    resources: &TextResources,
+    page_resources: &TextResources,
+    objects: &HashMap<u32, Object>,
+    depth: usize,
+    stack: &mut Vec<u32>,
+    budget: &mut usize,
+    current_font: &Option<String>,
+    out: &mut String,
+) {
+    if depth >= MAX_FORM_DEPTH || *budget == 0 {
+        return;
+    }
+    let Some((num, dict, decoded)) = resolve_form(name, resources, objects) else {
         return;
     };
-    let decoded = decode_stream(obj, stream);
-    if decoded.len() > *budget {
+    if stack.contains(&num) || decoded.len() > *budget {
         return;
     }
     *budget -= decoded.len();
-    let form_resources = page_resources.for_form(&obj.dict, objects);
+    let form_resources = page_resources.for_form(&dict, objects);
     let before = out.len();
     if !out.is_empty() && !out.ends_with(|c: char| c.is_whitespace()) {
         out.push('\n');
@@ -2839,5 +2916,50 @@ mod tests {
             !text.contains(&format!("level{MAX_FORM_DEPTH}")),
             "past the cap: {text:?}"
         );
+    }
+
+    #[test]
+    fn page_runs_enter_forms_at_matrix_position() {
+        // Header form drawn last, internal origin (0,0), placed
+        // at the top by /Matrix (indirect reference form): its
+        // run must sit at y=720 and read first in layout order,
+        // while flat page text keeps drawing order. An image
+        // XObject and an unknown name contribute no runs.
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 7 0 R >> \
+                              /XObject << /Head 5 0 R /Im1 8 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj(
+                "",
+                b"BT /F1 12 Tf 72 700 Td (body line) Tj ET /Im1 Do /Nope Do \
+                  q 1 0 0 1 0 0 cm /Head Do Q",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 20] /Matrix 9 0 R",
+                b"BT /F1 12 Tf 72 0 Td (page header) Tj ET",
+            ),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                b"BT (fake image text) Tj ET",
+            ),
+            b"[1 0 0 1 0 720]".to_vec(),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert!(s.complete, "{:?}", s.error);
+        assert_eq!(s.page_runs.len(), 1);
+        let runs = &s.page_runs[0];
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["body line", "page header"], "{runs:?}");
+        assert_eq!((runs[1].x, runs[1].y), (72.0, 720.0));
+        assert_eq!(crate::extract::layout_text(runs), "page header\nbody line");
+        // Flat text is unchanged: drawing order, form included.
+        assert!(s.page_texts[0].find("body line") < s.page_texts[0].find("page header"));
     }
 }
