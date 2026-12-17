@@ -4687,7 +4687,9 @@ fn main() {
                 }
                 Some(Event::PasteText(s)) => {
                     if app.terminal.open && app.terminal.focused {
-                        app.terminal.send_text(&s);
+                        // Bracketed when the shell enabled DECSET
+                        // 2004, else sanitized plain paste.
+                        app.terminal.send_paste(&s);
                     } else if app.paste_as_file_pending {
                         app.paste_as_file_pending = false;
                         if !app.paste_text_as_file(&s) {

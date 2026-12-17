@@ -253,6 +253,27 @@ impl TabSession {
         }
     }
 
+    /// Whether the foreground program in this pane enabled
+    /// bracketed paste (DECSET 2004, tracked by the VT grid).
+    pub fn bracketed_paste(&self) -> bool {
+        self.grid.bracketed_paste
+    }
+
+    /// Paste clipboard text into this pane: wrapped in
+    /// ESC[200~..ESC[201~ only when bracketed paste is on,
+    /// otherwise the safe sanitized plain paste (newlines act as
+    /// Enter). Returns `Some(bracketed)` when something was
+    /// sent, `None` for a paste that sanitized to nothing.
+    pub fn paste_text(&mut self, text: &str) -> Option<bool> {
+        let bracketed = self.grid.bracketed_paste;
+        let prepared = crate::selection::prepare_paste(text, bracketed);
+        if prepared.is_empty() {
+            return None;
+        }
+        self.send_text(&prepared);
+        Some(bracketed)
+    }
+
     pub fn send_text(&mut self, text: &str) {
         self.scroll_offset = 0;
         if let Some(pty) = &self.pty {
@@ -1022,6 +1043,18 @@ mod tests {
         // Revealing a live-screen line snaps back to the bottom.
         tab.reveal_line(lines.len() - 1);
         assert_eq!(tab.scroll_offset, 0);
+    }
+
+    #[test]
+    fn bracketed_paste_tracks_decset_2004() {
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), 80, 24);
+        assert!(!tab.bracketed_paste());
+        tab.feed_output(b"\x1b[?2004h");
+        assert!(tab.bracketed_paste());
+        tab.feed_output(b"\x1b[?2004l");
+        assert!(!tab.bracketed_paste());
+        // Empty-after-sanitize paste sends nothing.
+        assert_eq!(tab.paste_text("\x1b\x07"), None);
     }
 
     /// Real PTY round-trip on Unix CI: bash echoes a marker.

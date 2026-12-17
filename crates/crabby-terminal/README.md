@@ -40,19 +40,27 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - **Selection + clipboard** (`src/selection.rs`): drag to select
   (stream selection over scrollback + live screen, highlight in
   the pane), double-click selects a word/path/flag, Ctrl+Shift+C
-  copies to the OS clipboard, Ctrl+Shift+V pastes. Paste is
-  sanitized — control characters (incl. ESC) are stripped and
-  newlines become Enter, with a status-bar warning when a
-  multi-line paste will run command lines; bracketed paste is
-  not tracked by the grid yet, so this safe plain paste is the
-  honest behaviour. A plain click only focuses the pane.
+  copies to the OS clipboard, Ctrl+Shift+V pastes.
+  **Bracketed paste** (DECSET/DECRST 2004, tracked per pane by
+  the VT grid): when the foreground program enabled it, the
+  paste is wrapped in `ESC[200~` … `ESC[201~` so it is inserted
+  literally — a multi-line paste does not run — and any
+  embedded paste terminator in the clipboard is stripped so it
+  cannot close the bracket early and have the rest executed as
+  typing. With the mode off, paste is the safe plain fallback:
+  control characters (incl. ESC) are stripped and newlines
+  become Enter, with a status-bar warning when a multi-line
+  paste will run command lines. A plain click only focuses
+  the pane.
 - **Ctrl+click opens links**: http/https in the browser, e-mail
   as mailto:, file paths with the OS default app (relative paths
   resolved against the pane's cwd; missing files report in the
   status bar instead of failing silently). Other schemes are
   refused.
-- Ctrl+= / Ctrl+- / Ctrl+0 zoom the terminal font (9–28pt);
-  grid, panes and selection follow.
+- Ctrl+= / Ctrl+- / Ctrl+0 zoom the terminal font (9–28pt,
+  clamped); grid, panes and selection follow. The size is
+  persisted in the session file (saved on zoom and on close)
+  and restored on start.
 - **Link detection** (`src/links.rs`): URLs (incl. bare `www.`),
   e-mail addresses and file paths with `:line:col` (compiler
   errors, Windows drive paths) are underlined in the pane; the
@@ -71,11 +79,18 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   Terminal `settings.json` (JSONC), `alacritty.toml` or
   `kitty.conf` and prints importable profiles plus what was
   skipped and why (hidden/generated profiles, unset shell).
-- **Session persistence** (`src/persistence.rs`): with
-  `CRABBY_TERMINAL_SESSION=<path>`, tabs/profiles/cwds, the active
-  tab and the split layout are restored on start and saved on
-  close. Layout and directories only — running processes and
-  scrollback cannot survive a restart and are not claimed to.
+- **Session persistence** (`src/persistence.rs`): on by default
+  in the per-OS config dir (`~/.config/crabby-terminal/` on
+  Linux, `%APPDATA%\CrabbyTerminal\` on Windows,
+  `~/Library/Application Support/CrabbyTerminal/` on macOS);
+  `CRABBY_TERMINAL_SESSION=<path>` relocates the file and
+  `=off` disables it. Tabs/profiles/cwds, the active tab, the
+  split layout and the font size are restored on start and
+  saved on zoom/close. Layout, directories and font only —
+  running processes and scrollback cannot survive a restart
+  and are not claimed to. Older session files without a
+  `font-size` line restore at the default 13pt; out-of-range
+  or non-finite sizes are clamped/defaulted.
 - **Split panes** (two panes max, honest scope): `Split right` /
   `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
   pane is its own PTY session in the active tab's profile. Click a
@@ -103,8 +118,8 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: settings UI (font zoom is keyboard-only and not
-  persisted), block/rectangular selection, bracketed paste,
+- Not yet: settings UI (font zoom is keyboard-only, though
+  now persisted), block/rectangular selection,
   packaging/installer entry. Selection uses absolute line
   coordinates: if scrollback trims at its cap while a selection
   is held, the highlight can shift — typing or switching tabs
