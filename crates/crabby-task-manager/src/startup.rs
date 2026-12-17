@@ -1331,6 +1331,17 @@ fn set_windows_startup_enabled(
             dest.display()
         ));
     }
+    // A planted symlink named `Disabled` must not redirect
+    // the move outside the user Startup folder.
+    if let Ok(meta) = dest_dir.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to move {}: {} is a symlink, not a folder.",
+                entry.name,
+                dest_dir.display()
+            ));
+        }
+    }
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
     // Re-check after creating the folder, immediately before
@@ -2119,6 +2130,24 @@ mod tests {
         // No-op when already in the requested state.
         let msg = set_startup_enabled(&scan.entries[0], true, &user).unwrap();
         assert!(msg.contains("already enabled"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toggle_windows_refuses_symlinked_disabled_dir() {
+        let base = temp_dir("win-symlink");
+        let (user, common) = (base.join("user"), base.join("common"));
+        let elsewhere = base.join("elsewhere");
+        write(&user, "App.lnk", "bytes");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, user.join("Disabled")).unwrap();
+        let scan = scan_windows_startup_dirs(&user, &common);
+        let entry = scan.entries[0].clone();
+        let err = set_startup_enabled(&entry, false, &user).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(user.join("App.lnk").exists());
+        assert!(!elsewhere.join("App.lnk").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

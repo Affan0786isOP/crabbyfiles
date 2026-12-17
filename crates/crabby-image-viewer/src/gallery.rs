@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 /// absent: listing a file we cannot decode would be a broken
 /// promise in the filmstrip.
 pub const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm", "tif", "tiff",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm", "tif", "tiff", "svg", "qoi",
+    "tga", "icb", "vda", "vst",
 ];
 
 pub fn is_image_path(path: &Path) -> bool {

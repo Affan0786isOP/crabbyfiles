@@ -119,6 +119,7 @@ pub mod decoder;
 pub mod demo;
 pub mod flac;
 pub mod h264;
+pub mod h264_recon;
 pub mod library;
 pub mod matroska;
 pub mod mp3;
@@ -165,8 +166,9 @@ pub use aac_sbr::{
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
     aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
-    decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan, AacIcsInfo, AacRawDataBlock,
-    AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools, SbrPayloadSpan,
+    decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan, AacIcsInfo, AacPceElement,
+    AacProgramConfig, AacRawDataBlock, AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools,
+    SbrPayloadSpan,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,
@@ -191,6 +193,11 @@ pub use h264::{
     AvccConfig, CabacMacroblockInfo, CabacSlice, CavlcBlock, CavlcISlice, CavlcSlice, InterMbKind,
     IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition, NalHeader, NalType, Pps, SliceHeader,
     SliceType, Sps, VuiParams,
+};
+pub use h264_recon::{
+    chroma_qp, predict_intra_16x16, predict_intra_4x4, predict_intra_8x8, predict_intra_chroma,
+    reconstruct_cabac_i_picture, reconstruct_cavlc_i_picture, residual_4x4, residual_8x8,
+    IntraNeighbours, ReconFrame, ReconMb,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{

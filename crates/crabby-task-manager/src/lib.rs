@@ -909,23 +909,31 @@ pub struct HistoryStats {
 }
 
 pub fn history_stats(history: &[f32]) -> Option<HistoryStats> {
-    if history.is_empty() {
-        return None;
-    }
+    // Non-finite samples (a sampler glitch) are skipped, not
+    // averaged in: one NaN must not poison min/avg/peak, and a
+    // window with no finite sample has no stats to report.
     let mut min = f32::INFINITY;
     let mut peak = f32::NEG_INFINITY;
     let mut sum = 0.0f32;
+    let mut count = 0usize;
     for v in history {
+        if !v.is_finite() {
+            continue;
+        }
         let v = v.clamp(0.0, 100.0);
         min = min.min(v);
         peak = peak.max(v);
         sum += v;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
     }
     Some(HistoryStats {
         min,
-        avg: sum / history.len() as f32,
+        avg: sum / count as f32,
         peak,
-        count: history.len(),
+        count,
     })
 }
 
@@ -1871,6 +1879,11 @@ pub struct TreePrefs {
     /// Persisted tab to open on; `None` likewise means no
     /// stored choice and no `tab=` line.
     pub tab: Option<TabChoice>,
+    /// `key=value` lines this build does not recognise (a
+    /// newer version's settings, a hand-added note), kept
+    /// verbatim so saving never silently deletes them.
+    /// Bounded on parse; see [`parse_tree_prefs`].
+    pub unknown_lines: Vec<String>,
 }
 
 /// Launches a collapsed name may be absent before it is
@@ -1882,9 +1895,13 @@ pub const MAX_COLLAPSED_UNSEEN_LAUNCHES: u32 = 30;
 /// without bound.
 pub const MAX_COLLAPSED_NAMES: usize = 256;
 
-/// Lenient `key=value` parse: unknown keys, malformed lines
-/// and comments are ignored, never an error, so a hand-edited
-/// or future-version file still loads what it can.
+/// Lenient `key=value` parse: malformed lines and comments
+/// are ignored, never an error, so a hand-edited or
+/// future-version file still loads what it can. Unknown
+/// `key=value` lines are preserved in
+/// [`TreePrefs::unknown_lines`] (at most 64 lines of at most
+/// 512 chars) so a save round-trips them instead of silently
+/// dropping a newer version's settings.
 pub fn parse_tree_prefs(text: &str) -> TreePrefs {
     let mut prefs = TreePrefs::default();
     for line in text.lines() {
@@ -1941,7 +1958,17 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
                     }
                 }
             }
-            _ => {}
+            (key, value) => {
+                // Unknown key: preserve the line verbatim
+                // (bounded) so saving does not delete a
+                // future version's settings.
+                if prefs.unknown_lines.len() < 64 {
+                    let line = format!("{key}={value}");
+                    if line.chars().count() <= 512 {
+                        prefs.unknown_lines.push(line);
+                    }
+                }
+            }
         }
     }
     // An unseen count for a name that is not collapsed is
@@ -2020,6 +2047,12 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
             out.push_str(&format!("collapsed_unseen={count}\t{name}\n"));
         }
     }
+    for line in &prefs.unknown_lines {
+        if !line.contains(['\n', '\r']) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -2053,9 +2086,17 @@ pub fn tree_prefs_path_from_env(
 /// Load preferences; a missing or unreadable file is simply
 /// the defaults (first run), never an error dialog.
 pub fn load_tree_prefs(path: &std::path::Path) -> TreePrefs {
-    std::fs::read_to_string(path)
-        .map(|text| parse_tree_prefs(&text))
-        .unwrap_or_default()
+    // Bounded read: a corrupt or hostile prefs file cannot
+    // make the app materialise an unbounded string.
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return TreePrefs::default();
+    };
+    let mut text = String::new();
+    if file.take(256 * 1024).read_to_string(&mut text).is_err() {
+        return TreePrefs::default();
+    }
+    parse_tree_prefs(&text)
 }
 
 /// Save preferences, creating the config directory. Errors
@@ -2111,13 +2152,23 @@ fn export_state(state: char) -> String {
 /// name like `" lead"` survives parsers that trim unquoted
 /// fields.
 fn csv_field(field: &str) -> String {
+    // Spreadsheet formula injection: a process named or
+    // invoked as `=...`/`+...`/`-...`/`@...` must not become
+    // a live formula when the export is opened in a
+    // spreadsheet. A leading apostrophe forces text.
+    let trimmed = field.trim_start();
+    let field = if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    };
     if field.contains([',', '"', '\n', '\r'])
         || field.starts_with(char::is_whitespace)
         || field.ends_with(char::is_whitespace)
     {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
-        field.to_string()
+        field
     }
 }
 
@@ -2863,6 +2914,40 @@ mod tests {
         assert!(empty.contains("\"processes\": []"), "{empty}");
         assert!(empty.contains("\"process_count\": 0"), "{empty}");
         assert!(empty.contains("\"sampler_error\": null"), "{empty}");
+    }
+
+    #[test]
+    fn history_stats_skips_non_finite_samples() {
+        assert!(history_stats(&[f32::NAN, f32::INFINITY]).is_none());
+        let st = history_stats(&[10.0, f32::NAN, 30.0]).unwrap();
+        assert_eq!(st.count, 2);
+        assert_eq!(st.avg, 20.0);
+        assert_eq!((st.min, st.peak), (10.0, 30.0));
+    }
+
+    #[test]
+    fn tree_prefs_unknown_keys_survive_round_trip() {
+        let parsed = parse_tree_prefs("tree_mode=true\nfuture_setting=on\nother=x=y\n");
+        assert_eq!(parsed.unknown_lines, vec!["future_setting=on", "other=x=y"]);
+        let text = serialize_tree_prefs(&parsed);
+        assert!(text.contains("future_setting=on\n"), "{text}");
+        assert_eq!(parse_tree_prefs(&text), parsed);
+    }
+
+    #[test]
+    fn export_csv_neutralises_spreadsheet_formulas() {
+        let row = ProcRow {
+            proc: ProcInfo {
+                pid: 7,
+                name: "=cmd|' /C calc'!A0".into(),
+                cmdline: "@SUM(1+1)".into(),
+                ..Default::default()
+            },
+            cpu_pct: 1.0,
+        };
+        let csv = export_csv(&[row]);
+        assert!(csv.contains("'=cmd"), "{csv}");
+        assert!(csv.contains("'@SUM(1+1)"), "{csv}");
     }
 
     #[test]

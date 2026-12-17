@@ -260,6 +260,8 @@ struct App {
     /// Where tree preferences persist; `None` in tests and
     /// render mode, so neither touches the real config.
     prefs_path: Option<std::path::PathBuf>,
+    /// Unknown prefs lines from load, written back on save.
+    prefs_unknown_lines: Vec<String>,
     locale: Locale,
     details_open: bool,
 }
@@ -297,6 +299,7 @@ impl App {
             collapsed_names: HashSet::new(),
             collapsed_unseen: HashMap::new(),
             prefs_path: None,
+            prefs_unknown_lines: Vec::new(),
             locale: match std::env::var("CRABBY_TM_LOCALE") {
                 Ok(v) if !v.trim().is_empty() => {
                     locale_from_env(|k| (k == "LC_ALL").then(|| v.clone()))
@@ -508,6 +511,7 @@ impl App {
     fn load_tree_prefs(&mut self, path: std::path::PathBuf, apply_tab: bool) {
         let mut prefs = load_tree_prefs(&path);
         self.prefs_path = Some(path);
+        self.prefs_unknown_lines = std::mem::take(&mut prefs.unknown_lines);
         // One aging step per launch, against the first
         // sample: present names reset, absent names age,
         // names absent too long are pruned as stale. The
@@ -579,6 +583,7 @@ impl App {
             sort: Some(self.sort),
             descending: Some(self.descending),
             tab: Some(self.tab),
+            unknown_lines: self.prefs_unknown_lines.clone(),
         };
         if let Err(e) = save_tree_prefs(&path, &prefs) {
             self.status = format!("{} (tree preferences not saved: {e})", self.status);
@@ -861,11 +866,7 @@ impl App {
                         format!("{stem}-{n}.{ext}")
                     };
                     let path = dir.join(name);
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                    {
+                    match open_export_new(&path) {
                         Ok(mut f) => {
                             use std::io::Write;
                             f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
@@ -3384,7 +3385,9 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let w = 380.0f32.min(l.table.width() - 24.0);
     let panel = Rect::new(l.table.right() - w - 12.0, l.table.y() + 12.0, w, 300.0);
-    p.rounded_rect(panel, 12.0, t.control);
+    // Opaque overlay surface: Glass chrome is translucent and
+    // the table behind must not bleed through the text.
+    p.rounded_rect(panel, 12.0, t.dialog_surface());
     p.border(panel, 12.0, 1.0, t.border);
     let row = app
         .selected
@@ -3406,9 +3409,13 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 r.proc.threads
             ),
             format!(
-                "{}: {:.1}%   {}: {}",
+                "{}: {}   {}: {}",
                 tr(app.locale, "cpu"),
-                r.cpu_pct,
+                if r.cpu_pct.is_finite() {
+                    format!("{:.1}%", r.cpu_pct)
+                } else {
+                    "unavailable".into()
+                },
                 tr(app.locale, "memory"),
                 human_kb(r.proc.rss_kb)
             ),
@@ -4449,6 +4456,20 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     println!("rendered {path} ({w}x{h})");
 }
 
+/// Create a new export file, never overwriting. Exports
+/// carry full command lines, so on Unix the file is 0600
+/// regardless of umask.
+fn open_export_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -4478,11 +4499,7 @@ fn main() {
             (args.export_json.as_deref(), export_json(&rows, &snap)),
         ] {
             if let Some(path) = path {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                {
+                match open_export_new(std::path::Path::new(path)) {
                     Ok(mut f) => {
                         use std::io::Write;
                         if let Err(e) = f.write_all(body.as_bytes()) {

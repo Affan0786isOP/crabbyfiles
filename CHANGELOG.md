@@ -20,6 +20,52 @@ version (currently 0.2.0, pre-release; packaging prep on
   tab/action labels from the POSIX locale. Gallery +9 PNGs
   (details/locale-fr/startup-windows trios), processes-tab
   shots recaptured for the new Details/Export buttons.
+### Mail whole-app completion (chief, 2026-12-17)
+- **Multi-account**: account switcher (add/edit/switch),
+  persisted active account, per-account credential swap and
+  IDLE stop on switch.
+- **Interop**: .eml export, folder mbox export, .eml/mbox
+  import with Message-ID dedupe; List-Unsubscribe (mailto
+  draft, https shown never fetched); calendar invite card
+  with RSVP reply drafts (`METHOD:REPLY`).
+- **CONDSTORE depth**: per-message modseq persisted;
+  conditional `UNCHANGEDSINCE` flag push with conflict
+  adoption/reporting instead of silent overwrite; IDLE
+  auth-expiry now refreshes via a sync cycle and respawns.
+- **A11y/i18n/agent**: SuiteA11y registry over every
+  control (Tab/Enter, focus ring, announcements, clean
+  semantics publish); chrome catalog en/es/fr/de; agent
+  verbs for accounts, export/import, unsubscribe, invite
+  and RSVP drafts behind the existing permission model.
+- Screenshots: mail inbox/smart recaptured, accounts and
+  invite Light/Dark/Glass trios added (1675 to 1681).
+  Mock/local fixtures only; real-server, real-account,
+  screen-reader and native-speaker proof still owed
+  (docs/TESTING_BACKLOG.md).
+### Office whole-app run (chief, 2026-12-17)
+- **Office completed as one app run**: multi-tab Save now
+  writes the whole workbook (`.crabworkbook`, reopenable;
+  single-sheet keeps `.crabsheet`), Writer Replace-all GUI
+  (Ctrl+H), Slides presenter view (F5, notes hidden),
+  SuiteA11y keyboard focus/semantics/AT commands over every
+  control (Tab focus, Ctrl+Tab app cycle, high-contrast
+  palette), deny-by-default typed agent facade with audit log
+  (no file/network action), and an en/es/de/fr chrome i18n
+  catalog with English fallback. Honest limits in
+  `crates/crabby-office/GAPS.md`; owed real-hardware/screen-
+  reader checks in `docs/TESTING_BACKLOG.md`.
+### Image Viewer whole-app run (2026-12-17)
+- **Image Viewer**: QOI + TGA own decoders (QOI lossless export
+  joins PNG/JPEG/PPM/BMP; SVG/QOI/TGA join the gallery scan),
+  ICC colour management (PNG iCCP / JPEG APP2 / WebP ICCP /
+  TIFF 34675 extraction; matrix/TRC profiles convert to sRGB
+  for display, sRGB passthrough, LUT/non-RGB named and left
+  unconverted; QOI-linear converts), recent-photos persistence
+  with empty-state reopening (`--recent` CLI), and an agent
+  `read_color_profile` verb. Gallery +6
+  (`viewer-{color,recents}-{light,dark,glass}.png`, 1675 to
+  1681). Limits: no AVIF/HEIC decode, no LUT ICC conversion,
+  no real-Windows/Mac colour proof.
 
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator

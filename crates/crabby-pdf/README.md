@@ -24,16 +24,19 @@ W whole-word toggles in the search bar), Ctrl+plus / minus / 0
 zoom, Ctrl+P print setup, Ctrl+S save annotations, Ctrl+B bake,
 Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate view, Esc close
 dialog/search. The sidebar **Document tools** card wires Forms,
-Export text, Notes .md, Rotate, Undo and Redo.
+Files (embedded attachments), Export text, Notes .md, Rotate,
+Undo and Redo.
 
 QA hooks: `CRABBY_PDF_RENDER=/path/out.ppm` renders headless and
 exits, `CRABBY_PDF_DEMO=1` seeds annotations, fills the sample
 form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`,
-`CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|linearized` opens
-the object-stream/xref-stream, hybrid-reference,
-owner-restricted encrypted, or linearized sample instead of
-the plain one.
+`CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|linearized|layers|
+context|attachments` opens the object-stream/xref-stream,
+hybrid-reference, owner-restricted encrypted, linearized,
+layered, context-managed-layers, or embedded-attachments
+sample instead of the plain one;
+`CRABBY_PDF_RENDER_STATE=attachments` opens the Files dialog.
 
 ## What works (P1)
 
@@ -77,11 +80,22 @@ the plain one.
   to document default) wins over detection and carries
   across documents in the session.
 - Text search: find all, next/prev with wrap, case/whole-word
-  options in the model, snippets, status count. Extraction
+  options in the model, snippets, status count, and on-page
+  match rectangles (all matches pale, current match strong;
+  positions are proportional within the extraction run, so a
+  rectangle can be off by a glyph or two, and a match split
+  across runs gets no rectangle). Extraction
   applies each font's `/ToUnicode` CMap (bfchar/bfrange,
   codespaces, ligature/surrogate destinations), so CID-keyed
   subset fonts search as real Unicode; font resources resolve
   inline/referenced and inherit from page-tree parents.
+- Embedded files: catalog `/Names /EmbeddedFiles` name tree
+  (nested `/Kids` included) lists attachments with description,
+  MIME type and size in the Files dialog; saving writes a copy
+  next to the PDF under a filesystem-safe name and never
+  overwrites (numeric suffix instead). Non-Flate EF streams
+  and oversize files are named per-file, not faked. Poppler
+  `pdfdetach` agrees on the committed fixture.
 - Annotations: highlight/underline/strikeout/free-text by
   dragging (Notes-tab tool row or Ctrl+H/U/K/T; free text opens
   the editor dialog), sticky notes with editor dialog, sidebar
@@ -136,10 +150,9 @@ the plain one.
   decoded for xref/object streams (another filter there is an
   error, not a silent skip).
 - Fonts without a ToUnicode CMap fall back to WinAnsi-ish byte
-  decoding (clean for standard fonts, approximate otherwise),
-  and text inside Form XObjects (`Do`) is not extracted yet.
-  Search hits jump to the page; on-page match rectangles need
-  glyph positions the render crate does not expose yet.
+  decoding (clean for standard fonts, approximate otherwise).
+  Text inside Form XObjects (`Do`) is extracted recursively
+  (depth/byte capped, resource shadowing honoured).
 - Annotations live in the sidecar while editing; Bake writes a
   new annotated copy, the original PDF is never rewritten in place
   yet (model is shaped for baking real `/Annots` later).
@@ -185,7 +198,9 @@ the plain one.
 default read-only metadata; extracted text/search needs a
 separate `can_read_text` grant and is audited (never logging
 the query, text, or note contents); annotation control with
-confirmation for delete/clear/save. The PDF itself is never
+confirmation for delete/clear/save; attachment metadata is
+read-only, attachment bytes need `can_read_text` and are
+audited by index/size only. The PDF itself is never
 written — the only write is the host-configured annotation
 sidecar, saved atomically. Library facade only, not a network
 endpoint/MCP server, until a suite agent bus with caller
