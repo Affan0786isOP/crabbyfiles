@@ -29,6 +29,7 @@ cargo run -p crabby-paint -- --open photo.jpg
 cargo run -p crabby-paint -- --open art.crabbypaint
 cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 cargo run -p crabby-paint -- --view selection --render out.png
+cargo run -p crabby-paint -- --view zoom --render out.png
 ```
 
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
@@ -50,6 +51,12 @@ unconverted preedit is never saved into a text object.
 The font button opens a picker
 over the system family catalog (search, arrow keys, live
 preview rasterized in the chosen face, Use font to apply).
+Zooming past fit clips the canvas, checkerboard, selection
+outline/handles and text overlays to the canvas viewport
+(the card area above the zoom controls); pointer mapping
+uses the same viewport, so clicks on the tools/palette/
+toolbar never land on the canvas underneath. There is no
+pan/scroll yet — the zoomed view stays centred.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.

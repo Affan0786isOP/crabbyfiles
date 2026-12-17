@@ -272,6 +272,11 @@ struct App {
     cursor_canvas: Option<(i32, i32)>,
     // Last drawn canvas destination, for pointer mapping.
     canvas_dest: Rect,
+    /// Visible part of the canvas card above the zoom
+    /// controls. Zoomed canvas/selection rendering and
+    /// pointer mapping are clipped to this rect so they
+    /// never paint over (or hit through) the chrome.
+    canvas_viewport: Rect,
     canvas_scale: f32,
     /// Brush dynamics panel (paint_ops) + live stroke state.
     dynamics_open: bool,
@@ -372,6 +377,7 @@ impl App {
             shape_end: None,
             cursor_canvas: None,
             canvas_dest: Rect::ZERO,
+            canvas_viewport: Rect::ZERO,
             canvas_scale: 1.0,
             dynamics_open: false,
             dynamics: BrushDynamics::default(),
@@ -461,7 +467,10 @@ impl App {
     }
 
     fn to_canvas(&self, pt: Point) -> Option<(f32, f32)> {
-        if !self.canvas_dest.contains(pt) || self.canvas_scale <= 0.0 {
+        if !self.canvas_viewport.contains(pt)
+            || !self.canvas_dest.contains(pt)
+            || self.canvas_scale <= 0.0
+        {
             return None;
         }
         Some((
@@ -1222,6 +1231,7 @@ impl App {
         if self.text_drag.is_some() {
             // Drag-move a selected text object (clamped like
             // drawing, so it cannot be lost off-canvas).
+            let pt = self.canvas_viewport.clamp_point(pt);
             let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
                 .clamp(0.0, self.doc.width as f32 - 1.0);
             let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -1245,6 +1255,7 @@ impl App {
             return;
         }
         // Allow drawing slightly outside the dest rect by clamping.
+        let pt = self.canvas_viewport.clamp_point(pt);
         let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
             .clamp(0.0, self.doc.width as f32 - 1.0);
         let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -2768,6 +2779,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w - 32.0 - tools_w - palette_w - 24.0,
         content_h,
     );
+    // Canvas viewport: inside the card, above the zoom
+    // controls row (40px tall at the card bottom).
+    let canvas_viewport = Rect::new(
+        canvas_area.x() + 1.0,
+        canvas_area.y() + 1.0,
+        (canvas_area.width() - 2.0).max(0.0),
+        (canvas_area.height() - 50.0).max(0.0),
+    );
+    app.canvas_viewport = canvas_viewport;
 
     {
         let mut p = Painter::new(fb);
@@ -2785,7 +2805,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         draw_toolbar(app, text, &mut p, toolbar_y, w, &pal);
         app.hits.push_semantic(
-            canvas_area,
+            canvas_viewport,
             "canvas",
             HitMeta::button(format!(
                 "Canvas {} by {} pixels, {} tool, layer {}",
@@ -2825,6 +2845,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         app.canvas_dest = dest;
         app.canvas_scale = cs;
+        p.push_clip(canvas_viewport);
         p.shadow(
             dest,
             4.0,
@@ -2860,6 +2881,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             yy += cell;
             row += 1;
         }
+        p.pop_clip();
     }
 
     // Blit canvas pixels (nearest neighbour, alpha over checker).
@@ -2868,6 +2890,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
+        // Canvas overlays (border, shape preview, brush ring,
+        // selection/text handles, text entry) clip to the
+        // viewport; the IME candidate popup and everything
+        // after it draw unclipped.
+        p.push_clip(canvas_viewport);
+        let mut canvas_clipped = true;
         p.border(app.canvas_dest, 2.0, 1.0, pal.border);
         // Shape preview.
         if app.drawing && app.tool.is_shape() {
@@ -3228,6 +3256,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                         py = (by - popup_h - 6.0).max(8.0);
                     }
                     let popup = Rect::new(px, py, popup_w, popup_h);
+                    if canvas_clipped {
+                        p.pop_clip();
+                        canvas_clipped = false;
+                    }
                     p.shadow(
                         popup,
                         8.0,
@@ -3283,6 +3315,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     }
                 }
             }
+        }
+        if canvas_clipped {
+            p.pop_clip();
         }
         // Zoom controls under the canvas.
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
@@ -3378,11 +3413,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
 fn blit_canvas(app: &App, fb: &mut Framebuffer, scale: f32) {
     let dest = app.canvas_dest;
+    // Only the part inside the canvas viewport is visible;
+    // a zoomed dest rect extends past the chrome.
+    let Some(visible) = dest.intersect(app.canvas_viewport) else {
+        return;
+    };
     let (fb_w, fb_h) = (fb.width() as i32, fb.height() as i32);
-    let x0 = (dest.x() * scale).round() as i32;
-    let y0 = (dest.y() * scale).round() as i32;
-    let x1 = ((dest.x() + dest.width()) * scale).round() as i32;
-    let y1 = ((dest.y() + dest.height()) * scale).round() as i32;
+    let x0 = (visible.x() * scale).ceil() as i32;
+    let y0 = (visible.y() * scale).ceil() as i32;
+    let x1 = ((visible.x() + visible.width()) * scale).floor() as i32;
+    let y1 = ((visible.y() + visible.height()) * scale).floor() as i32;
     let pixels = fb.pixels_mut();
     for dy in y0.max(0)..y1.min(fb_h) {
         let cy = (((dy as f32 / scale) - dest.y()) / app.canvas_scale) as i32;
@@ -5084,8 +5124,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|a11y-focus]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|a11y-focus|zoom]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|zoom]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5173,6 +5213,13 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.tool = Tool::Select;
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.selection_action("copy");
+            true
+        }
+        "zoom" => {
+            app.tool = Tool::Select;
+            app.zoom = 3.0;
+            app.selection = Some(Selection::from_corners(300, 200, 660, 440));
+            app.status = "Zoom 300%: canvas and selection clipped to the canvas viewport.".into();
             true
         }
         "picker" => {
@@ -5883,6 +5930,7 @@ mod gui_wiring_tests {
         assert!((app.gradient_angle - 90.0).abs() < 0.01);
         // A dynamic stroke really paints, tapered at the ends.
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.brush_radius = 12.0;
         app.pointer_down(Point::new(100.0, 320.0));
@@ -5899,6 +5947,7 @@ mod gui_wiring_tests {
     fn text_tool_commit_undo_cancel_and_empty() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Select Text via the same hit id the grid pushes.
         let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
@@ -5968,6 +6017,7 @@ mod gui_wiring_tests {
     fn font_picker_select_confirm_cancel_and_commit() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Inject an embedded-only catalog so the test never
         // scans the host's font directories.
@@ -6066,6 +6116,7 @@ mod gui_wiring_tests {
     fn editable_text_select_drag_double_click_edit_and_delete() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.tool = Tool::Text;
         // Commit creates a retained object, not layer pixels.
@@ -6389,7 +6440,48 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn zoomed_canvas_clips_to_viewport_and_hit_testing() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        assert!(apply_screenshot_view(&mut app, "zoom"));
+        // Solid canvas so overflow pixels are unmistakable.
+        for px in app.canvas.pixels.iter_mut() {
+            *px = 0xffff00ff;
+        }
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        let vp = app.canvas_viewport;
+        // Zoomed dest extends well past the viewport...
+        assert!(app.canvas_dest.x() < vp.x());
+        assert!(app.canvas_dest.right() > vp.right());
+        assert!(app.canvas_dest.y() < vp.y());
+        assert!(app.canvas_dest.bottom() > vp.bottom());
+        // ...but magenta only paints inside it.
+        let magenta = 0xff00ff;
+        let inside = fb.pixels()[(vp.center().y as usize) * 1280 + vp.center().x as usize];
+        assert_eq!(inside & 0xffffff, magenta);
+        for (x, y) in [(8usize, 400usize), (1200, 400), (640, 30), (640, 800)] {
+            assert_ne!(
+                fb.pixels()[y * 1280 + x] & 0xffffff,
+                magenta,
+                "canvas leaked to ({x},{y})"
+            );
+        }
+        // Hit-testing matches: chrome points inside the dest
+        // rect but outside the viewport are not canvas.
+        assert!(app.to_canvas(Point::new(60.0, 400.0)).is_none());
+        assert!(app.to_canvas(Point::new(1200.0, 400.0)).is_none());
+        assert!(app.to_canvas(Point::new(640.0, 30.0)).is_none());
+        assert!(app.to_canvas(vp.center()).is_some());
+    }
+
+    #[test]
     fn screenshot_views_drive_real_state() {
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "zoom"));
+        assert_eq!(app.zoom, 3.0);
+        assert_eq!(app.tool, Tool::Select);
+        assert!(app.selection.is_some());
         let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "layers"));
         assert_eq!(app.doc.layers.len(), 3);
