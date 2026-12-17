@@ -12,9 +12,28 @@ temp directories:
 
 - **Job model** — name/slug, sources, destination, schedule
   (manual / hourly / daily / weekly, UTC model with `next_after`),
-  retention (keep-last-N and/or keep-days), excludes (`*.tmp`, exact
-  names), enabled flag. Validation rejects a destination inside a
-  source or vice versa.
+  retention (keep-last-N and/or keep-days), excludes, enabled flag.
+  Validation rejects a destination inside a source or vice versa,
+  and rejects a malformed exclude pattern by name.
+- **Exclude patterns** (`src/excludes.rs`) — path-aware globs on
+  each entry's path relative to its source root, directories
+  included (previously patterns only ever matched file/link names,
+  so a `target` exclude never stopped `target/` contents being
+  backed up). A bare name (`target`, `*.tmp`, `.DS_Store`) matches
+  at any depth and prunes a matching directory's whole subtree —
+  not recorded, not recreated empty on restore, counted once in
+  the run report. `docs/*.md` matches that path at any depth,
+  `/build` anchors to the source root, `build/` matches
+  directories only (a symlink to a directory is not one), `**`
+  spans whole segments, and within a segment `*` / `?` / `[...]`
+  work as usual; matching is case-sensitive. A later `!pattern`
+  re-includes (last match wins): `build/` then `!build/keep.txt`
+  backs up exactly that file, descending into the excluded
+  directory to find it and recording the directory only because
+  something under it was kept. The source root itself is never
+  excluded. Set them with repeatable `exclude <pattern>` jobs-file
+  lines or `--add-job --exclude <pattern>` (which replaces the
+  `*.tmp` / `.DS_Store` defaults).
 - **Snapshot manifest** — plain-text `manifest.txt` per snapshot:
   every file's relative path, size, mtime and SHA-256 (foundation's
   audited pure-Rust `crypto::Sha256`), plus an `empty-dir` record
@@ -56,6 +75,19 @@ temp directories:
   the OS allows (manifest-only `stored=0` where it refuses, e.g.
   Windows without symlink privilege); non-UTF-8 targets and
   special files (FIFO/socket/device) are skipped and counted.
+  Hard links are preserved as one inode, not two copies: paths
+  sharing an inode (Unix device+inode, link count > 1) record
+  the first sorted path as primary and a `hardlink` record on
+  each secondary (which still carries its own size/hash/chunks,
+  so it verifies and restores alone); restore lands a secondary
+  as a staged hard link to the hash-verified restored primary,
+  re-links an identical-but-separate existing secondary as a
+  metadata-only action on Unix, and falls back to a verified
+  byte copy when the primary is not restored or sits on another
+  filesystem. Duplicate content in separate inodes is never
+  merged. Detection is Unix-only (no stable Windows file
+  identity in std); a Unix-made manifest still restores its
+  links on Windows.
   Manifests
   written before dedup have no `chunk` records: those files stay
   plain under the snapshot's `files/`, parse byte-identically
@@ -167,7 +199,8 @@ writes to `<destination>/<job-id>-restore` (shown in the plan
 dialog before anything is written). Create a job with:
 
 ```sh
-crabby-backup --add-job Documents --source ~/Documents --destination /media/backup/crabby
+crabby-backup --add-job Documents --source ~/Documents --destination /media/backup/crabby \
+  --exclude 'target' --exclude '/build/**' --exclude '!build/keep.txt'
 # jobs file: $CRABBY_BACKUP_JOBS, else ~/.config/crabby/backup-jobs.txt
 # (--jobs <path> overrides; the file is plain text and editable)
 crabby-backup --daemon-once ~/.config/crabby/backup-jobs.txt  # host scheduler tick
@@ -200,7 +233,9 @@ cargo test -p crabby-backup
   (shell service, cron, Task Scheduler) must call
   `--daemon-once` periodically. Schedule times are UTC.
 - No in-window job editor or folder picker yet: jobs are created
-  with `--add-job` or by editing the jobs file.
+  with `--add-job` or by editing the jobs file. Exclude patterns
+  are one list for all of a job's sources (no per-source lists)
+  and match case-sensitively on every platform.
 - No compression, network destinations, or progress/cancel UI.
   Backups run synchronously on the UI thread. A snapshot folder
   alone is not self-contained: move/copy the whole `<job-id>/`
