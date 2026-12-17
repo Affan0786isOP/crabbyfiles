@@ -31,8 +31,11 @@
 //! parent/child tree mode (see below).
 //! Tree mode and collapsed subtrees (by process name) persist
 //! in ~/.config/crabby/task-manager.conf (CRABBY_TM_PREFS
-//! overrides; empty disables); render/--once never read or
-//! write it, so screenshots stay deterministic.
+//! overrides; empty disables); a collapsed name absent for
+//! more than 30 consecutive launches is pruned as stale on
+//! load and the pruning is reported in the status line.
+//! Render/--once never read or write it, so screenshots stay
+//! deterministic.
 //! CRABBY_TM_RENDER_STATE=end-tree-confirm|force-tree-confirm
 //! renders tree mode with the End tree / Force tree confirmation
 //! armed (descendants listed; arms only, never signals).
@@ -250,6 +253,10 @@ struct App {
     /// persisted form (pids are reused across restarts).
     /// `collapsed` is this set resolved against current rows.
     collapsed_names: HashSet<String>,
+    /// Consecutive launches each collapsed name was absent;
+    /// names stale beyond the lib threshold are pruned on
+    /// load so they cannot accumulate forever.
+    collapsed_unseen: HashMap<String, u32>,
     /// Where tree preferences persist; `None` in tests and
     /// render mode, so neither touches the real config.
     prefs_path: Option<std::path::PathBuf>,
@@ -286,6 +293,7 @@ impl App {
             tree_mode: false,
             collapsed: HashSet::new(),
             collapsed_names: HashSet::new(),
+            collapsed_unseen: HashMap::new(),
             prefs_path: None,
         };
         app.refresh();
@@ -436,6 +444,7 @@ impl App {
         if self.collapsed.remove(&pid) {
             if let Some(name) = &name {
                 self.collapsed_names.remove(name);
+                self.collapsed_unseen.remove(name);
                 let same: Vec<u32> = self
                     .rows
                     .iter()
@@ -450,6 +459,7 @@ impl App {
             self.collapsed.insert(pid);
             if let Some(name) = &name {
                 self.collapsed_names.insert(name.clone());
+                self.collapsed_unseen.remove(name);
                 self.apply_collapsed_names();
             }
             if let Some(sel) = self.selected {
@@ -465,8 +475,13 @@ impl App {
 
     /// Resolve persisted collapsed names against current
     /// rows. Names with no running process stay in
-    /// `collapsed_names` (retained for when it next starts).
+    /// `collapsed_names` (retained for when it next starts,
+    /// until stale-pruned on load). The pid set is rebuilt
+    /// from scratch each refresh: a collapsed process that
+    /// exited must not leave its pid collapsed for whatever
+    /// unrelated process reuses that pid.
     fn apply_collapsed_names(&mut self) {
+        self.collapsed.clear();
         if self.collapsed_names.is_empty() {
             return;
         }
@@ -482,12 +497,46 @@ impl App {
     /// interactive entry point: tests and render mode keep
     /// `prefs_path: None` and never touch the real config.
     fn load_tree_prefs(&mut self, path: std::path::PathBuf) {
-        let prefs = load_tree_prefs(&path);
+        let mut prefs = load_tree_prefs(&path);
         self.prefs_path = Some(path);
+        // One aging step per launch, against the first
+        // sample: present names reset, absent names age,
+        // names absent too long are pruned as stale. The
+        // aged state is written back so counts survive even
+        // if the user never toggles anything this launch.
+        let present: std::collections::BTreeSet<String> =
+            self.rows.iter().map(|r| r.proc.name.clone()).collect();
+        let pruned = age_collapsed_names(&mut prefs, &present);
         self.tree_mode = prefs.tree_mode;
         self.collapsed_names = prefs.collapsed_names.into_iter().collect();
+        self.collapsed_unseen = prefs.collapsed_unseen.into_iter().collect();
         self.collapsed.clear();
         self.apply_collapsed_names();
+        if !pruned.is_empty() {
+            // Cap the named list: up to MAX_COLLAPSED_NAMES
+            // names could prune at once, and the status line
+            // is one line.
+            let shown = pruned.len().min(4);
+            let mut list = pruned[..shown].join(", ");
+            if pruned.len() > shown {
+                list.push_str(&format!(", and {} more", pruned.len() - shown));
+            }
+            self.status = format!(
+                "Pruned {} stale collapsed subtree{} not seen in {} launches: {}",
+                pruned.len(),
+                if pruned.len() == 1 { "" } else { "s" },
+                MAX_COLLAPSED_UNSEEN_LAUNCHES,
+                list
+            );
+        }
+        // Write back only when aging had state to age: with
+        // no collapsed names there is nothing to persist,
+        // and an unreadable/corrupt prefs file (parsed as
+        // defaults) must not be silently overwritten -- or
+        // a fresh config created -- just for launching.
+        if !self.collapsed_names.is_empty() || !pruned.is_empty() {
+            self.save_tree_prefs();
+        }
     }
 
     /// Best-effort save after a tree toggle. A failure is
@@ -500,6 +549,12 @@ impl App {
         let prefs = TreePrefs {
             tree_mode: self.tree_mode,
             collapsed_names: self.collapsed_names.iter().cloned().collect(),
+            collapsed_unseen: self
+                .collapsed_unseen
+                .iter()
+                .filter(|(name, count)| **count > 0 && self.collapsed_names.contains(*name))
+                .map(|(name, count)| (name.clone(), *count))
+                .collect(),
         };
         if let Err(e) = save_tree_prefs(&path, &prefs) {
             self.status = format!("{} (tree preferences not saved: {e})", self.status);
@@ -2217,27 +2272,48 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let blue = Color::rgb(0x4c, 0xc2, 0xff);
     let purple = Color::rgb(0xa7, 0x8b, 0xfa);
     let left_w = area.width() * 0.62;
-    // CPU big graph.
+    // CPU big graph. Header carries the history window's
+    // average/peak and the busiest core's peak, so a spike
+    // that already left the graph is still visible as a
+    // number; empty history reports nothing, not 0%.
+    let cpu_stats = history_stats(&app.tracker.cpu_history)
+        .map(|st| format!("  ·  avg {:.0}%  peak {:.0}%", st.avg, st.peak))
+        .unwrap_or_default();
+    let busiest = app
+        .tracker
+        .core_history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| history_stats(h).map(|st| (i, st.peak)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, peak)| format!("  ·  busiest C{i} peak {peak:.0}%"))
+        .unwrap_or_default();
+    let cpu_header = format!(
+        "CPU  {:.0}%  ·  {} cores  ·  load {:.2} {:.2} {:.2}{}{}",
+        app.tracker.cpu_pct,
+        app.snap.cores.len(),
+        app.snap.load.0,
+        app.snap.load.1,
+        app.snap.load.2,
+        cpu_stats,
+        busiest
+    );
     text.draw(
         p,
-        &format!(
-            "CPU  {:.0}%  ·  {} cores  ·  load {:.2} {:.2} {:.2}",
-            app.tracker.cpu_pct,
-            app.snap.cores.len(),
-            app.snap.load.0,
-            app.snap.load.1,
-            app.snap.load.2
-        ),
+        &text.fit(&cpu_header, 15.0, left_w - 36.0),
         area.x() + 18.0,
         area.y() + 30.0,
         15.0,
         t.text,
     );
+    // Reserve the long-history strip (below) by giving the
+    // CPU graph a little less height on tall-enough panels.
+    let long_h = if area.height() > 300.0 { 52.0 } else { 0.0 };
     let cpu_g = Rect::new(
         area.x() + 18.0,
         area.y() + 42.0,
         left_w - 36.0,
-        area.height() * 0.34,
+        area.height() * 0.34 - long_h * 0.55,
     );
     area_graph(
         p,
@@ -2275,26 +2351,35 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
     // Memory graph below cores.
     let mem_y = cpu_g.bottom() + 12.0 + 54.0;
+    let mem_stats = history_stats(&app.tracker.mem_history)
+        .map(|st| format!("  ·  avg {:.0}%  peak {:.0}%", st.avg, st.peak))
+        .unwrap_or_default();
+    let mem_header = format!(
+        "Memory  {:.0}%  ·  {} of {}  ·  cache {}  ·  swap {}{}",
+        app.snap.mem.used_pct(),
+        human_kb(app.snap.mem.used_kb()),
+        human_kb(app.snap.mem.total_kb),
+        human_kb(app.snap.mem.cached_kb),
+        human_kb(app.snap.mem.swap_used_kb()),
+        mem_stats
+    );
     text.draw(
         p,
-        &format!(
-            "Memory  {:.0}%  ·  {} of {}  ·  cache {}  ·  swap {}",
-            app.snap.mem.used_pct(),
-            human_kb(app.snap.mem.used_kb()),
-            human_kb(app.snap.mem.total_kb),
-            human_kb(app.snap.mem.cached_kb),
-            human_kb(app.snap.mem.swap_used_kb())
-        ),
+        &text.fit(&mem_header, 15.0, left_w - 36.0),
         area.x() + 18.0,
         mem_y,
         15.0,
         t.text,
     );
+    // Long-history strip under the memory graph: one point
+    // per LONG_HISTORY_BUCKET samples (about ten minutes at
+    // the 1s refresh). Reserved only when the panel is tall
+    // enough that the memory graph stays readable.
     let mem_g = Rect::new(
         area.x() + 18.0,
         mem_y + 12.0,
         left_w - 36.0,
-        (area.bottom() - 18.0 - (mem_y + 12.0)).max(30.0),
+        (area.bottom() - 18.0 - long_h - (mem_y + 12.0)).max(30.0),
     );
     area_graph(
         p,
@@ -2302,6 +2387,45 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &[(app.tracker.mem_history.clone(), blue)],
         t.border.with_alpha(90),
     );
+    if long_h > 0.0 {
+        let strip_y = mem_g.bottom() + 8.0;
+        let half_w = (left_w - 36.0 - 12.0) / 2.0;
+        text.draw(
+            p,
+            &format!("CPU long history ({LONG_HISTORY_BUCKET}-sample avg)"),
+            area.x() + 18.0,
+            strip_y + 12.0,
+            12.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            &format!("Memory long history ({LONG_HISTORY_BUCKET}-sample avg)"),
+            area.x() + 18.0 + half_w + 12.0,
+            strip_y + 12.0,
+            12.0,
+            t.text_muted,
+        );
+        let strip_g = Rect::new(area.x() + 18.0, strip_y + 18.0, half_w, long_h - 26.0);
+        area_graph(
+            p,
+            strip_g,
+            &[(app.tracker.cpu_long_history.clone(), accent)],
+            t.border.with_alpha(90),
+        );
+        let strip_g2 = Rect::new(
+            area.x() + 18.0 + half_w + 12.0,
+            strip_y + 18.0,
+            half_w,
+            long_h - 26.0,
+        );
+        area_graph(
+            p,
+            strip_g2,
+            &[(app.tracker.mem_long_history.clone(), blue)],
+            t.border.with_alpha(90),
+        );
+    }
     // Right column: pressure + top app groups.
     let rx = area.x() + left_w + 6.0;
     let rw = area.right() - rx - 18.0;
@@ -4018,7 +4142,8 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
     // Build a short real history so graphs/CPU% are honest, not flat.
-    for _ in 0..14 {
+    // 34 samples also fills a few long-history buckets.
+    for _ in 0..34 {
         std::thread::sleep(Duration::from_millis(80));
         app.refresh();
     }
@@ -4891,12 +5016,50 @@ mod tests {
         app3.load_tree_prefs(path.clone());
         assert!(app3.tree_mode);
         assert!(app3.collapsed.is_empty());
+        // Stale collapsed name (absent past the threshold)
+        // is pruned on load, reported, and written back;
+        // a merely absent name is retained and aged.
+        std::fs::write(
+            &path,
+            format!(
+                "tree_mode=true\ncollapsed=shell\ncollapsed=ancient\n\
+                 collapsed=recent-absent\ncollapsed_unseen={}\tancient\n",
+                MAX_COLLAPSED_UNSEEN_LAUNCHES
+            ),
+        )
+        .unwrap();
+        let mut app5 = synthetic_app(0);
+        app5.rows = vec![mk(210, 1, "shell"), mk(211, 210, "editor")];
+        app5.load_tree_prefs(path.clone());
+        assert!(app5.collapsed.contains(&210));
+        assert!(!app5.collapsed_names.contains("ancient"));
+        assert!(app5.collapsed_names.contains("recent-absent"));
+        assert_eq!(app5.collapsed_unseen.get("recent-absent"), Some(&1));
+        assert!(app5.status.contains("Pruned 1 stale"), "{}", app5.status);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("ancient"), "{written}");
+        assert!(
+            written.contains("collapsed_unseen=1\trecent-absent"),
+            "{written}"
+        );
+        // Pid reuse: a collapsed pid whose process exited
+        // must not stay collapsed for its new owner.
+        app5.rows = vec![mk(210, 1, "other"), mk(211, 210, "editor")];
+        app5.apply_collapsed_names();
+        assert!(app5.collapsed.is_empty());
         // Malformed file: defaults, no panic, toggles still work.
         std::fs::write(&path, "garbage\x00\ntree_mode=maybe\n").unwrap();
         let mut app4 = synthetic_app(0);
         app4.rows = rows;
         app4.load_tree_prefs(path.clone());
         assert!(!app4.tree_mode);
+        // Load alone must not overwrite the malformed file:
+        // write-back happens only when aging had collapsed
+        // names to age.
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"garbage\x00\ntree_mode=maybe\n"
+        );
         app4.toggle_tree_mode();
         assert!(app4.tree_mode);
         let _ = std::fs::remove_dir_all(&dir);

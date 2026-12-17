@@ -96,7 +96,7 @@ pub use extract::{
     extract_runs, extract_runs_with_forms, extract_runs_with_optional_content, layout_lines,
     layout_text, FormResolver, PropertyDictResolver, ResolvedForm, TextLine, TextRun, TextWord,
 };
-pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
+pub use forms::{parse_form, write_form_values, FieldKind, FieldValue, Form, FormField};
 pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
     SharedObjectHintTable, SharedReference,
@@ -107,9 +107,9 @@ pub use optional_content::{
     LayerEvent, LayerUsageContext, LayerUser, LayerUserType, OptionalContent, OptionalContentGroup,
 };
 pub use outline_nav::{
-    active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
-    outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,
-    OutlineRow,
+    active_row, breadcrumb, collapse_key, group_hits_by_page, highlight_segments,
+    next_section_page, outline_rows, prev_section_page, search_outline, section_progress,
+    visible_rows, HitGroup, OutlineRow,
 };
 pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
 pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};

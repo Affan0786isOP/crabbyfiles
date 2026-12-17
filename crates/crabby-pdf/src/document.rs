@@ -71,9 +71,9 @@ pub struct Document {
     pub version: String,
     pub file_size: u64,
     /// AcroForm model parsed at open (empty when the document
-    /// has no form). The GUI edits this model and exports
-    /// XFDF/FDF; writing values back into PDF bytes is a later
-    /// slice (see `forms` module docs).
+    /// has no form). The GUI edits this model, exports XFDF,
+    /// and writes values back into a filled copy (see `forms`
+    /// module docs).
     pub form: Form,
     /// Set when the file was encrypted and has been decrypted
     /// in memory for reading (see [`crate::decrypt`]). The

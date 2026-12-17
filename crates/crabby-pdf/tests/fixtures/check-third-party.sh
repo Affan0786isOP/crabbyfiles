@@ -104,6 +104,15 @@ expect "context user poppler AS divergence" "Reviewer layer" pdftotext crabby-la
 check "pdftoppm layers" pdftoppm -png -r 36 -singlefile crabby-layers.pdf "${TMPDIR:-/tmp}/crabby-layers-check"
 check "pdftoppm context layers" pdftoppm -png -r 36 -singlefile crabby-layers-context.pdf "${TMPDIR:-/tmp}/crabby-layers-context-check"
 
+# Filled-form write-back: values + regenerated appearances
+# must read in poppler (appearance text extracts, AcroForm
+# and metadata survive the incremental update).
+check "pdfinfo crabby-filled.pdf" pdfinfo crabby-filled.pdf
+expect "filled form type" "Form:            AcroForm" pdfinfo crabby-filled.pdf
+expect "filled title" "Title:           Crabby PDF Sample" pdfinfo crabby-filled.pdf
+expect "filled appearance text" "Ada Lovelace" pdftotext crabby-filled.pdf -
+check "pdftoppm filled" pdftoppm -png -r 36 -singlefile crabby-filled.pdf "${TMPDIR:-/tmp}/crabby-filled-check"
+
 # Signature structure parses in poppler. CMS validation is
 # expected to fail on readers without RFC 8419 Ed25519 CMS
 # support (NSS/OpenSSL 3.0); that is reported, not hidden,
