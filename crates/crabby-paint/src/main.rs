@@ -387,6 +387,25 @@ struct App {
     last_text_click: Option<(Instant, (usize, u64), f32, f32)>,
     /// Embedded fallback face, loaded once for preview rows.
     embedded_font: Option<Font>,
+    /// Unsaved-changes tracking: set by every history push
+    /// (i.e. every undoable edit) and undo/redo, cleared by
+    /// Save Project / Open / New. Export does not clear it
+    /// (the layered project is still unsaved). New/Open over
+    /// a dirty document need a confirming second click.
+    dirty: bool,
+    /// Pending two-step confirmation: "new", "open",
+    /// "recent-file:<i>" or "overwrite:<path>".
+    pending_confirm: Option<String>,
+    /// Recently opened/saved file paths (persisted, cap 8).
+    recent_files: Vec<String>,
+    /// Image panel overlay: canvas resize, layer rename,
+    /// recent files.
+    image_open: bool,
+    resize_w: u32,
+    resize_h: u32,
+    resize_centre: bool,
+    rename_text: String,
+    focus_rename: bool,
     /// Rasterized glyphs for picker rows/sample/entry
     /// preview, keyed by (family index or `usize::MAX` for
     /// the chosen face, char, scaled size bucket).
@@ -553,6 +572,15 @@ impl App {
             text_drag: None,
             last_text_click: None,
             embedded_font: None,
+            dirty: false,
+            pending_confirm: None,
+            recent_files: Vec::new(),
+            image_open: false,
+            resize_w: 960,
+            resize_h: 640,
+            resize_centre: true,
+            rename_text: String::new(),
+            focus_rename: false,
             glyph_cache: std::collections::HashMap::new(),
         };
         if demo {
@@ -1000,6 +1028,7 @@ impl App {
             self.text_entry = None;
             self.editing_text = None;
             if let Some((layer, id)) = editing {
+                self.dirty = true;
                 self.history.push(&self.doc);
                 self.doc.remove_text_object(layer, id);
                 self.selected_text = None;
@@ -1034,6 +1063,7 @@ impl App {
                 "Text could not be rendered (off-canvas?); entry kept open, Esc cancels.".into();
             return false;
         };
+        self.dirty = true;
         self.history.push(&self.doc);
         let (layer, id) = match editing {
             Some((layer, id)) if self.doc.replace_text_object(layer, id, object.clone()) => {
@@ -1160,6 +1190,12 @@ impl App {
             self.set_font_query(query);
         } else if let Some(entry) = &mut self.text_entry {
             entry.commit_text(s);
+        } else if self.focus_rename {
+            for c in s.chars() {
+                if !c.is_control() && self.rename_text.len() < 256 {
+                    self.rename_text.push(c);
+                }
+            }
         } else if self.focus_path {
             for c in s.chars() {
                 if !c.is_control() && self.path.len() < 240 {
@@ -1190,6 +1226,7 @@ impl App {
         let Some((layer, id)) = self.selected_text else {
             return false;
         };
+        self.dirty = true;
         self.history.push(&self.doc);
         if self.doc.remove_text_object(layer, id).is_none() {
             self.history.undo(&mut self.doc);
@@ -1510,6 +1547,7 @@ impl App {
                     }
                 }
                 Tool::Fill => {
+                    self.dirty = true;
                     self.history.push(&self.doc);
                     let color = self.color;
                     let changed = self.doc.active_canvas_mut().flood_fill(
@@ -1522,6 +1560,7 @@ impl App {
                     self.status = format!("Filled {changed} pixels on the active layer.");
                 }
                 Tool::Pencil | Tool::Brush | Tool::Spray | Tool::Eraser => {
+                    self.dirty = true;
                     self.history.push(&self.doc);
                     self.drawing = true;
                     self.last_point = Some((cx, cy));
@@ -1821,6 +1860,7 @@ impl App {
         if let Some(drag) = self.text_drag.take() {
             if drag.moved {
                 // One undo step for the whole drag.
+                self.dirty = true;
                 self.history.push(&drag.snapshot);
                 self.status = "Text moved (undoable). Double-click to re-edit.".into();
             }
@@ -1839,6 +1879,7 @@ impl App {
                         sel.width, sel.height
                     );
                 } else {
+                    self.dirty = true;
                     self.history.push(&self.doc);
                     let width = (self.brush_radius * 0.7).max(1.5);
                     let (color, color2, filled) = (self.color, self.color2, self.fill_shapes);
@@ -1987,6 +2028,7 @@ impl App {
                     || self.text_entry.is_some()
                     || self.focus_path
                     || self.focus_hex
+                    || self.focus_rename
                 {
                     return false;
                 }
@@ -2122,6 +2164,7 @@ impl App {
                 }
             }
             Tool::Fill => {
+                self.dirty = true;
                 self.history.push(&self.doc);
                 let changed = self.doc.active_canvas_mut().flood_fill(
                     cx as i32,
@@ -2142,6 +2185,7 @@ impl App {
                 }
             }
             Tool::Pencil | Tool::Brush | Tool::Spray | Tool::Eraser => {
+                self.dirty = true;
                 self.history.push(&self.doc);
                 self.stamp_at(cx, cy);
                 self.refresh();
@@ -2167,7 +2211,33 @@ impl App {
         }
     }
 
+    /// Entry point for every control activation: unsaved-
+    /// changes guard for New/Open/recent, then the action,
+    /// then settings persistence (tool/colours/brush/text/
+    /// recent files survive sessions).
     fn activate(&mut self, id: &str) {
+        let guarded = id == "new" || id == "open" || id.starts_with("recent-file:");
+        if guarded && self.dirty && self.pending_confirm.as_deref() != Some(id) {
+            self.pending_confirm = Some(id.to_string());
+            self.status =
+                "Unsaved changes. Save Project first, or click again to discard them (undo can still restore the old document)."
+                    .into();
+            return;
+        }
+        if self.pending_confirm.as_deref() == Some(id) {
+            self.pending_confirm = None;
+        } else if !id.starts_with("overwrite:") {
+            // Any other action abandons a pending confirm,
+            // except the overwrite flow which manages its own.
+            if !matches!(id, "save-png" | "save-bmp" | "save-project") {
+                self.pending_confirm = None;
+            }
+        }
+        self.activate_inner(id);
+        self.persist_settings();
+    }
+
+    fn activate_inner(&mut self, id: &str) {
         if id == "canvas" {
             self.apply_at_cursor();
             return;
@@ -2375,6 +2445,7 @@ impl App {
                 if self.text_entry.is_some() {
                     self.cancel_text_entry();
                 } else if self.history.undo(&mut self.doc) {
+                    self.dirty = true;
                     self.selected_text = None;
                     self.refresh();
                     self.status = "Undone.".into();
@@ -2386,6 +2457,7 @@ impl App {
                 if self.text_entry.is_some() {
                     self.cancel_text_entry();
                 } else if self.history.redo(&mut self.doc) {
+                    self.dirty = true;
                     self.selected_text = None;
                     self.refresh();
                     self.status = "Redone.".into();
@@ -2398,11 +2470,13 @@ impl App {
                 self.selected_text = None;
                 self.size_index = (self.size_index + 1) % SIZES.len();
                 let (w, h) = SIZES[self.size_index];
+                self.dirty = true;
                 self.history.push(&self.doc);
                 self.doc = Document::new(w, h, BACKGROUND);
                 self.selection = None;
                 self.refresh();
                 self.reset_view();
+                self.dirty = false;
                 self.status = format!("New blank canvas {w} x {h} (undo restores the old one).");
             }
             "clear" => {
@@ -2413,6 +2487,7 @@ impl App {
                     return;
                 }
                 self.cancel_text_entry();
+                self.dirty = true;
                 self.history.push(&self.doc);
                 let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
                 self.doc.active_canvas_mut().clear(fill);
@@ -2530,6 +2605,49 @@ impl App {
                 self.selection = None;
                 self.status = "Selection cleared.".into();
             }
+            "image" => {
+                self.image_open = !self.image_open;
+                if self.image_open {
+                    self.dynamics_open = false;
+                    self.resize_w = self.doc.width;
+                    self.resize_h = self.doc.height;
+                    self.rename_text = self.doc.active_layer().name.clone();
+                    self.status =
+                        "Image panel: canvas size, layer name, recent files.".into();
+                } else {
+                    self.focus_rename = false;
+                    self.status = "Image panel closed".into();
+                }
+            }
+            "resize-w-minus" => self.resize_w = self.resize_w.saturating_sub(10).max(1),
+            "resize-w-plus" => self.resize_w = (self.resize_w + 10).min(8192),
+            "resize-h-minus" => self.resize_h = self.resize_h.saturating_sub(10).max(1),
+            "resize-h-plus" => self.resize_h = (self.resize_h + 10).min(8192),
+            "resize-anchor" => {
+                self.resize_centre = !self.resize_centre;
+                self.status = if self.resize_centre {
+                    "Resize anchor: centre (image stays centred).".into()
+                } else {
+                    "Resize anchor: top-left (image stays at top-left).".into()
+                };
+            }
+            "resize-apply" => self.apply_resize(),
+            "rename-field" => {
+                self.focus_rename = true;
+                self.focus_path = false;
+                self.focus_hex = false;
+                self.status = "Type the layer name, Enter renames, Esc cancels.".into();
+            }
+            "rename-apply" => self.apply_rename(),
+            _ if id.starts_with("recent-file:") => {
+                if let Ok(i) = id["recent-file:".len()..].parse::<usize>() {
+                    if let Some(path) = self.recent_files.get(i).cloned() {
+                        self.path = path;
+                        self.image_open = false;
+                        self.open_path();
+                    }
+                }
+            }
             "dynamics" => {
                 self.dynamics_open = !self.dynamics_open;
                 self.status = if self.dynamics_open {
@@ -2572,6 +2690,7 @@ impl App {
                     .into();
             return;
         }
+        self.dirty = true;
         self.history.push(&self.doc);
         f(self.doc.active_canvas_mut());
         self.refresh();
@@ -2590,6 +2709,7 @@ impl App {
         if self.text_entry.is_some() && !self.commit_text_entry() {
             return;
         }
+        self.dirty = true;
         self.history.push(&self.doc);
         if self.doc.active_layer().is_adjustment() {
             self.doc.set_active_adjustment(adjustment);
@@ -2628,6 +2748,7 @@ impl App {
         if self.text_entry.is_some() && !self.commit_text_entry() {
             return;
         }
+        self.dirty = true;
         self.history.push(&self.doc);
         f(&mut self.doc);
         self.refresh();
@@ -2656,6 +2777,9 @@ impl App {
             }
             "eye" => {
                 if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                    let snapshot = self.doc.clone();
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.doc.layers[i].visible = !self.doc.layers[i].visible;
                     if !self.doc.layers[i].visible
                         && self.selected_text.is_some_and(|(l, _)| l == i)
@@ -2680,6 +2804,9 @@ impl App {
                         "Blend mode is ignored on adjustment layers; opacity and mask gate the effect."
                             .into();
                 } else if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                    let snapshot = self.doc.clone();
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.doc.layers[i].blend = self.doc.layers[i].blend.next();
                     self.refresh();
                     self.status = format!(
@@ -2690,8 +2817,10 @@ impl App {
                 }
             }
             "add" => {
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.add_layer() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
                     self.status = format!("Added {}.", self.doc.active_layer().name);
                 } else {
@@ -2699,15 +2828,19 @@ impl App {
                 }
             }
             "dup" => {
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.duplicate_active() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
                     self.status = format!("Duplicated as {}.", self.doc.active_layer().name);
                 }
             }
             "del" => {
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.delete_active() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
                     self.status = "Layer deleted (undoable).".into();
                 } else {
@@ -2715,19 +2848,34 @@ impl App {
                 }
             }
             "up" => {
+                let snapshot = self.doc.clone();
                 if self.doc.move_active_up() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
+                    self.status = format!("{} moved up (undoable).", self.doc.active_layer().name);
+                } else {
+                    self.status = "Active layer is already on top.".into();
                 }
             }
             "down" => {
+                let snapshot = self.doc.clone();
                 if self.doc.move_active_down() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
+                    self.status =
+                        format!("{} moved down (undoable).", self.doc.active_layer().name);
+                } else {
+                    self.status = "Active layer is already at the bottom.".into();
                 }
             }
             "merge" => {
                 let had_text = self.doc.text_object_count() > 0;
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.merge_down() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
                     self.status = if had_text {
                         "Merged into the layer below; text on merged layers is now pixels (undoable)."
@@ -2746,6 +2894,7 @@ impl App {
                 }
             }
             "mask-add" => {
+                self.dirty = true;
                 self.history.push(&self.doc);
                 self.doc.active_layer_mut().add_mask(255);
                 self.refresh();
@@ -2755,8 +2904,10 @@ impl App {
                 );
             }
             "mask-invert" => {
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.active_layer_mut().invert_mask() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.refresh();
                     self.status = "Mask inverted (undoable).".into();
                 } else {
@@ -2764,8 +2915,10 @@ impl App {
                 }
             }
             "mask-apply" => {
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.apply_active_mask() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.mask_paint = None;
                     self.refresh();
                     self.status = "Mask applied into layer alpha and removed (undoable).".into();
@@ -2778,8 +2931,10 @@ impl App {
                 }
             }
             "mask-remove" => {
-                self.history.push(&self.doc);
+                let snapshot = self.doc.clone();
                 if self.doc.active_layer_mut().remove_mask() {
+                    self.dirty = true;
+                    self.history.push(&snapshot);
                     self.mask_paint = None;
                     self.refresh();
                     self.status = "Mask removed; layer fully shown (undoable).".into();
@@ -2794,6 +2949,7 @@ impl App {
                     _ => None,
                 };
                 if self.mask_paint.is_some() && !self.doc.active_layer().has_mask() {
+                    self.dirty = true;
                     self.history.push(&self.doc);
                     self.doc.active_layer_mut().add_mask(255);
                 }
@@ -2812,11 +2968,17 @@ impl App {
             }
             "opacity-down" | "opacity-up" => {
                 let delta = if action == "opacity-up" { 0.1 } else { -0.1 };
-                let layer = self.doc.active_layer_mut();
-                layer.opacity = (layer.opacity + delta).clamp(0.0, 1.0);
-                let pct = (layer.opacity * 100.0).round() as i32;
+                let before = self.doc.active_layer().opacity;
+                let after = (before + delta).clamp(0.0, 1.0);
+                if (after - before).abs() > f32::EPSILON {
+                    let snapshot = self.doc.clone();
+                    self.dirty = true;
+                    self.history.push(&snapshot);
+                    self.doc.active_layer_mut().opacity = after;
+                }
+                let pct = (after * 100.0).round() as i32;
                 self.refresh();
-                self.status = format!("Active layer opacity {pct}%.");
+                self.status = format!("Active layer opacity {pct}% (undoable).");
             }
             _ => {}
         }
@@ -2841,6 +3003,7 @@ impl App {
             .transform_selection(sel, transform, clear)
         {
             Some(dest) => {
+                self.dirty = true;
                 self.history.push(&snapshot);
                 self.selection = Some(dest);
                 self.refresh();
@@ -2899,6 +3062,7 @@ impl App {
                         );
                         self.clipboard = Some(frag);
                         if action == "cut" {
+                            self.dirty = true;
                             self.history.push(&self.doc);
                             let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
                             self.doc.active_canvas_mut().fill_region(sel, fill);
@@ -2914,6 +3078,7 @@ impl App {
                     self.status = "Nothing copied yet.".into();
                     return;
                 };
+                self.dirty = true;
                 self.history.push(&self.doc);
                 let (x, y) = self
                     .selection
@@ -2934,6 +3099,7 @@ impl App {
                     self.status = "Select a region first (Select tool).".into();
                     return;
                 };
+                self.dirty = true;
                 self.history.push(&self.doc);
                 let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
                 self.doc.active_canvas_mut().fill_region(sel, fill);
@@ -2952,6 +3118,7 @@ impl App {
                 if self.text_entry.is_some() && !self.commit_text_entry() {
                     return;
                 }
+                self.dirty = true;
                 self.history.push(&self.doc);
                 self.doc.crop(clipped);
                 self.selection = None;
@@ -2963,6 +3130,65 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn apply_resize(&mut self) {
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return;
+        }
+        let (ow, oh) = (self.doc.width, self.doc.height);
+        let (ox, oy) = if self.resize_centre {
+            (
+                (self.resize_w as i32 - ow as i32) / 2,
+                (self.resize_h as i32 - oh as i32) / 2,
+            )
+        } else {
+            (0, 0)
+        };
+        let snapshot = self.doc.clone();
+        if self
+            .doc
+            .resize_canvas(self.resize_w, self.resize_h, ox, oy, BACKGROUND)
+        {
+            self.dirty = true;
+            self.history.push(&snapshot);
+            self.selection = None;
+            self.selected_text = None;
+            self.refresh();
+            self.reset_view();
+            self.status = format!(
+                "Canvas resized {ow} x {oh} to {} x {} ({} anchored, undoable).",
+                self.resize_w,
+                self.resize_h,
+                if self.resize_centre { "centre" } else { "top-left" }
+            );
+        } else {
+            self.status =
+                "Resize refused: size unchanged or past the canvas/project budget; nothing changed."
+                    .into();
+        }
+    }
+
+    fn apply_rename(&mut self) {
+        let snapshot = self.doc.clone();
+        let index = self.doc.active;
+        if self.doc.rename_layer(index, &self.rename_text.clone()) {
+            self.dirty = true;
+            self.history.push(&snapshot);
+            self.rename_text = self.doc.layers[index].name.clone();
+            self.focus_rename = false;
+            self.status = format!("Layer renamed to {}.", self.doc.layers[index].name);
+        } else {
+            self.status =
+                "Rename refused: name is empty after removing control characters, or unchanged."
+                    .into();
+        }
+    }
+
+    fn note_recent_file(&mut self, path: &str) {
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_string());
+        self.recent_files.truncate(8);
     }
 
     fn save_project(&mut self) {
@@ -2982,6 +3208,8 @@ impl App {
         match save_project_file(&path, &self.doc) {
             Ok(bytes) => {
                 self.path = path.display().to_string();
+                self.dirty = false;
+                self.note_recent_file(&self.path.clone());
                 self.status = format!(
                     "Saved project {} ({} layers, {} editable text, masks/blend preserved, {} KB)",
                     path.display(),
@@ -3004,9 +3232,10 @@ impl App {
         self.cancel_text_entry();
         self.selected_text = None;
         let path = PathBuf::from(self.path.trim());
-        match std::fs::read(&path) {
+        match read_open_file(&path) {
             Ok(bytes) if is_project(&bytes) => match decode_project(&bytes) {
                 Ok(doc) => {
+                    self.dirty = true;
                     self.history.push(&self.doc);
                     self.status = format!(
                         "Opened project {} ({} x {}, {} layers)",
@@ -3016,6 +3245,8 @@ impl App {
                         doc.layers.len()
                     );
                     self.doc = doc;
+                    self.dirty = false;
+                    self.note_recent_file(&path.display().to_string());
                     self.selection = None;
                     self.mask_paint = None;
                     self.refresh();
@@ -3025,6 +3256,7 @@ impl App {
             },
             Ok(bytes) => match decode_to_canvas(&bytes) {
                 Ok(canvas) => {
+                    self.dirty = true;
                     self.history.push(&self.doc);
                     self.status = format!(
                         "Opened {} ({} x {}).",
@@ -3033,6 +3265,8 @@ impl App {
                         canvas.height
                     );
                     self.doc = Document::from_canvas(canvas, "Background");
+                    self.dirty = false;
+                    self.note_recent_file(&path.display().to_string());
                     self.selection = None;
                     self.refresh();
                     self.reset_view();
@@ -3061,9 +3295,22 @@ impl App {
         } else {
             encode_bmp(&self.canvas)
         };
-        match std::fs::write(&path, &bytes) {
+        if path.exists()
+            && self.pending_confirm.as_deref()
+                != Some(&format!("overwrite:{}", path.display()))
+        {
+            self.pending_confirm = Some(format!("overwrite:{}", path.display()));
+            self.status = format!(
+                "{} already exists. Click Save again to overwrite it (atomic replace).",
+                path.display()
+            );
+            return;
+        }
+        self.pending_confirm = None;
+        match write_atomic(&path, &bytes) {
             Ok(()) => {
                 self.path = path.display().to_string();
+                self.note_recent_file(&self.path.clone());
                 self.status = if ext == "png" {
                     format!("Saved {} ({} KB PNG).", path.display(), bytes.len() / 1024)
                 } else {
@@ -4014,7 +4261,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             .map(|(x, y)| format!("  ·  {x}, {y}"))
             .unwrap_or_default();
         let right = format!(
-            "{}  ·  {}{}  ·  #{:06x}{}",
+            "{}{}  ·  {}{}  ·  #{:06x}{}",
+            if app.dirty { "Unsaved  ·  " } else { "" },
             app.tool.label(),
             app.doc.active_layer().name,
             match app.mask_paint {
@@ -4026,6 +4274,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             cursor
         );
         draw_dynamics_panel(app, text, &mut p, canvas_area, &pal, glass);
+        draw_image_panel(app, text, &mut p, canvas_area, &pal, glass);
         draw_font_picker(app, text, &mut p, w, h, &pal);
         chrome::draw_statusbar(
             text,
@@ -4249,24 +4498,200 @@ fn draw_dynamics_panel(
     );
 }
 
+/// Image panel: canvas resize (steppers + anchor + apply),
+/// active-layer rename field, recent files. Overlay card
+/// like the Brush dynamics panel.
+fn draw_image_panel(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    canvas_area: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    if !app.image_open {
+        return;
+    }
+    let w = 308.0;
+    let h: f32 = 452.0;
+    let panel = Rect::new(
+        canvas_area.x() + canvas_area.width() - w - 12.0,
+        canvas_area.y() + 12.0,
+        w,
+        h.min(canvas_area.height() - 56.0),
+    );
+    p.shadow(
+        panel,
+        14.0,
+        Point::new(0.0, 4.0),
+        16.0,
+        Color::BLACK.with_alpha(70),
+    );
+    chrome::card(p, panel, pal, glass);
+    p.border(panel, 14.0, 1.0, pal.border);
+    chrome::heading(text, p, "Image", panel.x() + 16.0, panel.y() + 28.0, pal);
+    text.draw(
+        p,
+        &format!(
+            "Canvas {} x {} px{}",
+            app.doc.width,
+            app.doc.height,
+            if app.dirty { " · unsaved" } else { "" }
+        ),
+        panel.x() + 16.0,
+        panel.y() + 48.0,
+        11.5,
+        pal.muted,
+    );
+    // Resize steppers: label, -, value, + per axis.
+    for (row, (label, value, minus, plus)) in [
+        ("Width", app.resize_w, "resize-w-minus", "resize-w-plus"),
+        ("Height", app.resize_h, "resize-h-minus", "resize-h-plus"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let y = panel.y() + 62.0 + row as f32 * 40.0;
+        text.draw(p, label, panel.x() + 16.0, y + 20.0, 12.5, pal.ink);
+        for (i, (btn, id)) in [("-", *minus), ("+", *plus)].iter().enumerate() {
+            let r = Rect::new(panel.x() + 150.0 + i as f32 * 92.0, y, 40.0, 30.0);
+            small_button(text, p, r, btn, Btn::Normal, pal, r.contains(app.hover));
+            app.hits.push_semantic(
+                r,
+                *id,
+                HitMeta::button(format!(
+                    "{} canvas {} by 10 pixels",
+                    if *btn == "-" { "Decrease" } else { "Increase" },
+                    label.to_ascii_lowercase()
+                ))
+                .group("Canvas size"),
+            );
+        }
+        text.draw_center(
+            p,
+            &value.to_string(),
+            panel.x() + 216.0,
+            y + 20.0,
+            13.0,
+            pal.ink,
+            true,
+        );
+    }
+    let y = panel.y() + 146.0;
+    for (i, (label, id, selected)) in [
+        (
+            if app.resize_centre {
+                "Anchor: centre"
+            } else {
+                "Anchor: top-left"
+            },
+            "resize-anchor",
+            app.resize_centre,
+        ),
+        ("Apply resize", "resize-apply", false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = Rect::new(panel.x() + 16.0 + i as f32 * 142.0, y, 134.0, 30.0);
+        small_button(
+            text,
+            p,
+            r,
+            label,
+            if *selected {
+                Btn::Selected
+            } else if *id == "resize-apply" {
+                Btn::Accent
+            } else {
+                Btn::Normal
+            },
+            pal,
+            r.contains(app.hover),
+        );
+        app.hits.push_semantic(
+            r,
+            *id,
+            HitMeta::button(*label)
+                .role(if *id == "resize-anchor" {
+                    ui::Role::ToggleButton
+                } else {
+                    ui::Role::Button
+                })
+                .checked(*selected)
+                .group("Canvas size"),
+        );
+    }
+    // Layer rename.
+    let y = panel.y() + 196.0;
+    chrome::heading(text, p, "Layer name", panel.x() + 16.0, y, pal);
+    let field = Rect::new(panel.x() + 16.0, y + 10.0, w - 32.0 - 76.0, 32.0);
+    p.rounded_rect(field, 8.0, pal.field);
+    p.border(
+        field,
+        8.0,
+        if app.focus_rename { 1.8 } else { 1.0 },
+        if app.focus_rename { CRAB } else { pal.border },
+    );
+    let shown = text.fit(&app.rename_text.clone(), 12.5, field.width() - 20.0);
+    text.draw(p, &shown, field.x() + 10.0, y + 31.0, 12.5, pal.ink);
+    app.hits.push_semantic(
+        field,
+        "rename-field",
+        HitMeta::button(format!("Layer name {}", app.rename_text)).role(ui::Role::TextField),
+    );
+    let r = Rect::new(panel.x() + w - 16.0 - 68.0, y + 10.0, 68.0, 32.0);
+    small_button(text, p, r, "Rename", Btn::Normal, pal, r.contains(app.hover));
+    app.hits.push_semantic(
+        r,
+        "rename-apply",
+        HitMeta::button("Rename active layer").group("Layer name"),
+    );
+    // Recent files.
+    let y = panel.y() + 262.0;
+    chrome::heading(text, p, "Recent files", panel.x() + 16.0, y, pal);
+    if app.recent_files.is_empty() {
+        text.draw(
+            p,
+            "No recent files yet. Open or save one.",
+            panel.x() + 16.0,
+            y + 22.0,
+            11.5,
+            pal.faint,
+        );
+    }
+    for (i, path) in app.recent_files.iter().take(5).enumerate() {
+        let r = Rect::new(panel.x() + 16.0, y + 10.0 + i as f32 * 34.0, w - 32.0, 30.0);
+        chrome::list_row(p, r, pal, r.contains(app.hover), false);
+        let shown = text.fit(path, 12.0, r.width() - 20.0);
+        text.draw(p, &shown, r.x() + 10.0, r.y() + 20.0, 12.0, pal.ink);
+        app.hits.push_semantic(
+            r,
+            format!("recent-file:{i}"),
+            HitMeta::button(format!("Open recent file {path}")).group("Recent files"),
+        );
+    }
+}
+
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal: &Pal) {
     // Ribbon-style groups: File | Edit. Image adjustments live in
     // the right panel so labels never truncate here. Button width
     // is text + 36 (chrome pads 16px per side) — the old +24
     // clipped every label to "N...", "O...", "S...".
-    let buttons: [(&str, &str, Btn); 8] = [
+    let buttons: [(&str, &str, Btn); 9] = [
         ("New", "new", Btn::Normal),
         ("Open", "open", Btn::Normal),
         ("Save PNG", "save-png", Btn::Accent),
         ("Save BMP", "save-bmp", Btn::Normal),
         ("Save Project", "save-project", Btn::Normal),
         ("Brush", "dynamics", Btn::Normal),
+        ("Image", "image", Btn::Normal),
         ("Undo", "undo", Btn::Normal),
         ("Redo", "redo", Btn::Normal),
     ];
     let mut x = 16.0;
     for (i, (label, id, style)) in buttons.iter().enumerate() {
-        if i == 6 {
+        if i == 7 {
             // Group separator.
             p.line(
                 Point::new(x + 2.0, y + 6.0),
@@ -4282,17 +4707,23 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal
             "undo" if !app.history.can_undo() => Btn::Disabled,
             "redo" if !app.history.can_redo() => Btn::Disabled,
             "dynamics" if app.dynamics_open => Btn::Selected,
+            "image" if app.image_open => Btn::Selected,
             _ => *style,
         };
         chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 13.5);
         let mut meta = HitMeta::button(if *id == "dynamics" {
             "Brush dynamics panel".to_string()
+        } else if *id == "image" {
+            "Image panel: canvas size, layer name, recent files".to_string()
         } else {
             label.to_string()
         })
         .group("Toolbar");
         if *id == "dynamics" {
             meta = meta.role(ui::Role::ToggleButton).checked(app.dynamics_open);
+        }
+        if *id == "image" {
+            meta = meta.role(ui::Role::ToggleButton).checked(app.image_open);
         }
         if matches!(*id, "undo" if !app.history.can_undo())
             || matches!(*id, "redo" if !app.history.can_redo())
@@ -5799,9 +6230,10 @@ fn unescape_setting(s: &str) -> String {
     out
 }
 
-/// Settings file body: header plus one escaped
-/// `text-family<TAB>name` record. Unknown lines are ignored
-/// on load, so future settings stay additive.
+/// Settings file body: header plus escaped `key<TAB>value`
+/// records. Unknown lines are ignored on load, so settings
+/// stay additive; v1 files (family only) load as v2 with
+/// defaults for the rest.
 fn encode_settings(family: &str) -> String {
     format!(
         "crabby-paint settings v1\ntext-family\t{}\n",
@@ -5813,51 +6245,379 @@ fn encode_settings(family: &str) -> String {
 /// malformed or implausible record (empty, over-long, or
 /// carrying control characters — never guessed at).
 fn decode_settings(text: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("text-family\t") {
-            let family = unescape_setting(value).trim().to_string();
-            if family.is_empty()
-                || family.chars().count() > 256
-                || family.chars().any(|c| c.is_control())
-            {
-                return None;
-            }
-            return Some(family);
-        }
-    }
-    None
+    decode_settings_full(text).family
 }
 
-fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
+/// Everything Paint persists across sessions. Every field
+/// is optional on disk; implausible values are dropped
+/// individually, never guessed at.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Settings {
+    family: Option<String>,
+    tool: Option<usize>,
+    color: Option<u32>,
+    color2: Option<u32>,
+    brush_radius: Option<f32>,
+    soft_brush: Option<bool>,
+    fill_shapes: Option<bool>,
+    gradient_radial: Option<bool>,
+    dynamics_opacity: Option<f32>,
+    velocity_thinning: Option<f32>,
+    taper_in: Option<f32>,
+    taper_out: Option<f32>,
+    spacing: Option<f32>,
+    stabilizer: Option<f32>,
+    fill_tolerance: Option<u8>,
+    gradient_angle: Option<f32>,
+    text_size: Option<f32>,
+    text_bold: Option<bool>,
+    recent_colors: Vec<u32>,
+    recent_files: Vec<String>,
+}
+
+fn encode_settings_full(st: &Settings) -> String {
+    let mut out = String::from("crabby-paint settings v2\n");
+    let mut kv = |k: &str, v: String| {
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(&escape_setting(&v));
+        out.push('\n');
+    };
+    if let Some(f) = &st.family {
+        kv("text-family", f.clone());
+    }
+    if let Some(v) = st.tool {
+        kv("tool", v.to_string());
+    }
+    if let Some(v) = st.color {
+        kv("color", format!("{v:08x}"));
+    }
+    if let Some(v) = st.color2 {
+        kv("color2", format!("{v:08x}"));
+    }
+    if let Some(v) = st.brush_radius {
+        kv("brush-radius", v.to_string());
+    }
+    if let Some(v) = st.soft_brush {
+        kv("soft-brush", (v as u8).to_string());
+    }
+    if let Some(v) = st.fill_shapes {
+        kv("fill-shapes", (v as u8).to_string());
+    }
+    if let Some(v) = st.gradient_radial {
+        kv("gradient-radial", (v as u8).to_string());
+    }
+    if let Some(v) = st.dynamics_opacity {
+        kv("dyn-opacity", v.to_string());
+    }
+    if let Some(v) = st.velocity_thinning {
+        kv("dyn-velocity", v.to_string());
+    }
+    if let Some(v) = st.taper_in {
+        kv("dyn-taper-in", v.to_string());
+    }
+    if let Some(v) = st.taper_out {
+        kv("dyn-taper-out", v.to_string());
+    }
+    if let Some(v) = st.spacing {
+        kv("dyn-spacing", v.to_string());
+    }
+    if let Some(v) = st.stabilizer {
+        kv("stabilizer", v.to_string());
+    }
+    if let Some(v) = st.fill_tolerance {
+        kv("fill-tolerance", v.to_string());
+    }
+    if let Some(v) = st.gradient_angle {
+        kv("gradient-angle", v.to_string());
+    }
+    if let Some(v) = st.text_size {
+        kv("text-size", v.to_string());
+    }
+    if let Some(v) = st.text_bold {
+        kv("text-bold", (v as u8).to_string());
+    }
+    for c in &st.recent_colors {
+        kv("recent-color", format!("{c:08x}"));
+    }
+    for f in &st.recent_files {
+        kv("recent-file", f.clone());
+    }
+    out
+}
+
+fn decode_settings_full(text: &str) -> Settings {
+    let mut st = Settings::default();
+    let f32_in = |v: &str, lo: f32, hi: f32| {
+        v.parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite() && *x >= lo && *x <= hi)
+    };
+    for line in text.lines() {
+        let Some((key, raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let value = unescape_setting(raw);
+        match key {
+            "text-family" => {
+                let family = value.trim().to_string();
+                if !family.is_empty()
+                    && family.chars().count() <= 256
+                    && !family.chars().any(|c| c.is_control())
+                {
+                    st.family = Some(family);
+                }
+            }
+            "tool" => st.tool = value.parse().ok().filter(|i| *i < TOOLS.len()),
+            "color" => st.color = u32::from_str_radix(&value, 16).ok(),
+            "color2" => st.color2 = u32::from_str_radix(&value, 16).ok(),
+            "brush-radius" => st.brush_radius = f32_in(&value, 1.0, 48.0),
+            "soft-brush" => st.soft_brush = value.parse::<u8>().ok().map(|v| v != 0),
+            "fill-shapes" => st.fill_shapes = value.parse::<u8>().ok().map(|v| v != 0),
+            "gradient-radial" => {
+                st.gradient_radial = value.parse::<u8>().ok().map(|v| v != 0)
+            }
+            "dyn-opacity" => st.dynamics_opacity = f32_in(&value, 0.05, 1.0),
+            "dyn-velocity" => st.velocity_thinning = f32_in(&value, 0.0, 1.0),
+            "dyn-taper-in" => st.taper_in = f32_in(&value, 0.0, 0.5),
+            "dyn-taper-out" => st.taper_out = f32_in(&value, 0.0, 0.5),
+            "dyn-spacing" => st.spacing = f32_in(&value, 0.05, 1.0),
+            "stabilizer" => st.stabilizer = f32_in(&value, 0.0, 0.95),
+            "fill-tolerance" => st.fill_tolerance = value.parse().ok(),
+            "gradient-angle" => st.gradient_angle = f32_in(&value, -360.0, 360.0),
+            "text-size" => st.text_size = f32_in(&value, 12.0, 96.0),
+            "text-bold" => st.text_bold = value.parse::<u8>().ok().map(|v| v != 0),
+            "recent-color" => {
+                if let Ok(c) = u32::from_str_radix(&value, 16) {
+                    if st.recent_colors.len() < 8 && !st.recent_colors.contains(&c) {
+                        st.recent_colors.push(c);
+                    }
+                }
+            }
+            "recent-file" => {
+                let path = value.trim().to_string();
+                if !path.is_empty()
+                    && path.len() <= 1024
+                    && !path.chars().any(|c| c.is_control())
+                    && st.recent_files.len() < 8
+                    && !st.recent_files.contains(&path)
+                {
+                    st.recent_files.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    st
+}
+
+/// Atomic file replace: write a create-new temp file beside
+/// the destination, sync, rename over it. A crash or error
+/// leaves the previous file untouched and no partial file
+/// at the destination.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(path, encode_settings(family))
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "paint".into());
+    for attempt in 0..100u32 {
+        let tmp_name = format!(".{name}.tmp-{}-{attempt}", std::process::id());
+        let tmp = match dir {
+            Some(d) => d.join(&tmp_name),
+            None => PathBuf::from(&tmp_name),
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| std::fs::rename(&tmp, path));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a temporary file beside the destination",
+    ))
+}
+
+/// Largest file Open will read: the project pixel budget
+/// (256M px) at 4 bytes plus format overhead, rounded down
+/// to a hard cap so a hostile multi-GB file is refused by
+/// metadata size before any allocation.
+const MAX_OPEN_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_open_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > MAX_OPEN_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "file is {} MB; Paint opens at most {} MB",
+                meta.len() / (1024 * 1024),
+                MAX_OPEN_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?
+        .take(MAX_OPEN_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_OPEN_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "file grew past the open size limit while reading",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
+    // Preserve any other persisted settings: merge the new
+    // family into the existing file instead of clobbering
+    // tool/colours/recents written by persist_settings.
+    let mut st = load_settings_full(path).unwrap_or_default();
+    st.family = Some(family.to_string());
+    write_atomic(path, encode_settings_full(&st).as_bytes())
 }
 
 fn load_settings(path: &std::path::Path) -> Option<String> {
+    load_settings_full(path).and_then(|st| st.family)
+}
+
+fn load_settings_full(path: &std::path::Path) -> Option<Settings> {
     // A settings file is tiny; refuse to slurp anything huge.
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 64 * 1024 {
+    if !meta.is_file() || meta.len() > 64 * 1024 {
         return None;
     }
-    decode_settings(&std::fs::read_to_string(path).ok()?)
+    Some(decode_settings_full(
+        &std::fs::read_to_string(path).ok()?,
+    ))
 }
 
 impl App {
-    /// Restore the persisted font family name at startup.
-    /// Only the name is restored — the face resolves lazily
-    /// on first text entry (catalog scan) or picker open, and
-    /// a family that is no longer installed falls back with
-    /// the existing status message at that point.
+    /// Restore persisted settings at startup: tool, colours,
+    /// brush, dynamics, text size/bold, recent colours and
+    /// files, and the font family name (face resolves lazily
+    /// on first text entry or picker open).
     fn restore_settings(&mut self, path: Option<PathBuf>) {
         self.settings_path = path;
-        if let Some(family) = self.settings_path.as_deref().and_then(load_settings) {
+        let Some(st) = self.settings_path.as_deref().and_then(load_settings_full) else {
+            return;
+        };
+        if let Some(family) = st.family {
             self.text_family = Some(family);
             self.text_font = None;
         }
+        if let Some(i) = st.tool {
+            self.tool = TOOLS[i];
+        }
+        if let Some(c) = st.color {
+            self.color = c;
+        }
+        if let Some(c) = st.color2 {
+            self.color2 = c;
+        }
+        if let Some(v) = st.brush_radius {
+            self.brush_radius = v;
+        }
+        if let Some(v) = st.soft_brush {
+            self.soft_brush = v;
+        }
+        if let Some(v) = st.fill_shapes {
+            self.fill_shapes = v;
+        }
+        if let Some(v) = st.gradient_radial {
+            self.gradient_radial = v;
+        }
+        if let Some(v) = st.dynamics_opacity {
+            self.dynamics.opacity = v;
+        }
+        if let Some(v) = st.velocity_thinning {
+            self.dynamics.velocity_thinning = v;
+        }
+        if let Some(v) = st.taper_in {
+            self.dynamics.taper_in = v;
+        }
+        if let Some(v) = st.taper_out {
+            self.dynamics.taper_out = v;
+        }
+        if let Some(v) = st.spacing {
+            self.dynamics.spacing = v;
+        }
+        if let Some(v) = st.stabilizer {
+            self.stabilizer_smoothing = v;
+        }
+        if let Some(v) = st.fill_tolerance {
+            self.fill_tolerance = v;
+        }
+        if let Some(v) = st.gradient_angle {
+            self.gradient_angle = v;
+        }
+        if let Some(v) = st.text_size {
+            self.text_size = v;
+        }
+        if let Some(v) = st.text_bold {
+            self.text_bold = v;
+        }
+        self.recent = st.recent_colors;
+        self.recent_files = st.recent_files;
+    }
+
+    /// Persist current settings atomically. No-op in
+    /// demo/render/tests (settings_path is None there).
+    fn persist_settings(&self) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        let st = Settings {
+            family: self.text_family.clone(),
+            tool: TOOLS.iter().position(|t| *t == self.tool),
+            color: Some(self.color),
+            color2: Some(self.color2),
+            brush_radius: Some(self.brush_radius),
+            soft_brush: Some(self.soft_brush),
+            fill_shapes: Some(self.fill_shapes),
+            gradient_radial: Some(self.gradient_radial),
+            dynamics_opacity: Some(self.dynamics.opacity),
+            velocity_thinning: Some(self.dynamics.velocity_thinning),
+            taper_in: Some(self.dynamics.taper_in),
+            taper_out: Some(self.dynamics.taper_out),
+            spacing: Some(self.dynamics.spacing),
+            stabilizer: Some(self.stabilizer_smoothing),
+            fill_tolerance: Some(self.fill_tolerance),
+            gradient_angle: Some(self.gradient_angle),
+            text_size: Some(self.text_size),
+            text_bold: Some(self.text_bold),
+            recent_colors: self.recent.clone(),
+            recent_files: self.recent_files.clone(),
+        };
+        let _ = write_atomic(path, encode_settings_full(&st).as_bytes());
     }
 }
 
@@ -6469,6 +7229,7 @@ fn main() {
                     && app.text_entry.is_none()
                     && !app.focus_path
                     && !app.focus_hex
+                    && !app.focus_rename
                     && matches!(app.a11y.focused_id(), None | Some("canvas"));
                 if space_pan {
                     app.space_held = true;
@@ -6517,7 +7278,7 @@ fn main() {
                                 && c.eq_ignore_ascii_case(&'a')
                                 && app.text_entry.is_none()
                                 && !app.focus_path
-                                && !app.focus_hex =>
+                                && !app.focus_hex && !app.focus_rename =>
                         {
                             app.activate("sel-all")
                         }
@@ -6530,7 +7291,7 @@ fn main() {
                                 && app.text_entry.is_none()
                                 && app.selected_text.is_none()
                                 && !app.focus_path
-                                && !app.focus_hex =>
+                                && !app.focus_hex && !app.focus_rename =>
                         {
                             let step = if modifiers.shift { 10 } else { 1 };
                             let (dx, dy) = match key {
@@ -6549,7 +7310,7 @@ fn main() {
                                 && app.text_entry.is_none()
                                 && app.selected_text.is_some()
                                 && !app.focus_path
-                                && !app.focus_hex =>
+                                && !app.focus_hex && !app.focus_rename =>
                         {
                             app.delete_selected_text();
                         }
@@ -6558,7 +7319,7 @@ fn main() {
                                 && app.text_entry.is_none()
                                 && app.selected_text.is_some()
                                 && !app.focus_path
-                                && !app.focus_hex =>
+                                && !app.focus_hex && !app.focus_rename =>
                         {
                             if let Some((layer, id)) = app.selected_text {
                                 app.start_edit_text(layer, id);
@@ -6584,6 +7345,12 @@ fn main() {
                                 entry.newline();
                             }
                         }
+                        PKey::Backspace if app.focus_rename => {
+                            app.rename_text.pop();
+                        }
+                        PKey::Enter if app.focus_rename => {
+                            app.activate("rename-apply");
+                        }
                         PKey::Backspace if app.focus_path => {
                             app.path.pop();
                         }
@@ -6596,7 +7363,7 @@ fn main() {
                         }
                         PKey::Enter if app.focus_path => {
                             app.focus_path = false;
-                            app.open_path();
+                            app.activate("open");
                         }
                         PKey::Escape => {
                             // Esc cancels an in-progress
@@ -6617,11 +7384,13 @@ fn main() {
                                 } else if !app.cancel_text_entry() {
                                     app.focus_path = false;
                                     app.focus_hex = false;
+                                    app.focus_rename = false;
+                                    app.pending_confirm = None;
                                 }
                             }
                         }
                         PKey::Char('[')
-                            if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                            if !app.focus_path && !app.focus_hex && !app.focus_rename && app.text_entry.is_none() =>
                         {
                             if app.tool == Tool::Text {
                                 app.text_size = clamp_text_size(app.text_size - 4.0);
@@ -6631,7 +7400,7 @@ fn main() {
                             }
                         }
                         PKey::Char(']')
-                            if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                            if !app.focus_path && !app.focus_hex && !app.focus_rename && app.text_entry.is_none() =>
                         {
                             if app.tool == Tool::Text {
                                 app.text_size = clamp_text_size(app.text_size + 4.0);
@@ -6643,6 +7412,7 @@ fn main() {
                         PKey::Char(c)
                             if !app.focus_path
                                 && !app.focus_hex
+                                && !app.focus_rename
                                 && app.text_entry.is_none()
                                 && !primary =>
                         {
@@ -7884,4 +8654,125 @@ mod gui_wiring_tests {
         assert_eq!(app.pan, (0.0, 0.0));
         assert!(app.pan_hbar.is_none() && app.pan_vbar.is_none());
     }
+    #[test]
+    fn settings_v2_round_trip_and_v1_upgrade() {
+        let st = Settings {
+            family: Some("DejaVu Serif".into()),
+            tool: Some(14),
+            color: Some(0xff11_2233),
+            color2: Some(0xff44_5566),
+            brush_radius: Some(12.0),
+            soft_brush: Some(false),
+            fill_shapes: Some(true),
+            gradient_radial: Some(true),
+            dynamics_opacity: Some(0.5),
+            velocity_thinning: Some(0.25),
+            taper_in: Some(0.1),
+            taper_out: Some(0.2),
+            spacing: Some(0.3),
+            stabilizer: Some(0.4),
+            fill_tolerance: Some(42),
+            gradient_angle: Some(45.0),
+            text_size: Some(24.0),
+            text_bold: Some(true),
+            recent_colors: vec![0xffff_0000, 0xff00_ff00],
+            recent_files: vec!["/tmp/a b.crabbypaint".into(), "rel.png".into()],
+        };
+        assert_eq!(decode_settings_full(&encode_settings_full(&st)), st);
+        // v1 file: family only, rest defaults.
+        let v1 = decode_settings_full(&encode_settings("Serif"));
+        assert_eq!(v1.family.as_deref(), Some("Serif"));
+        assert_eq!(v1.tool, None);
+        // Implausible values dropped individually.
+        let bad = decode_settings_full(
+            "tool\t99\nbrush-radius\tNaN\nbrush-radius\t12\nrecent-file\tbad\u{7}path\n",
+        );
+        assert_eq!(bad.tool, None);
+        assert_eq!(bad.brush_radius, Some(12.0));
+        assert!(bad.recent_files.is_empty());
+    }
+
+    #[test]
+    fn dirty_guard_and_layer_ops_are_undoable() {
+        let mut app = App::new(ThemeKind::Light, false);
+        assert!(!app.dirty);
+        app.activate("layer:add");
+        assert!(app.dirty, "edit marks dirty");
+        assert_eq!(app.doc.layers.len(), 2);
+        // New over dirty needs a confirming second click.
+        app.activate("new");
+        assert_eq!(app.doc.layers.len(), 2, "guarded");
+        assert!(app.status.contains("Unsaved changes"), "{}", app.status);
+        app.activate("new");
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.dirty);
+        // Layer reorder/visibility/opacity/blend are undoable.
+        app.activate("layer:add");
+        let depth = app.history.undo_depth();
+        app.activate("layer:down");
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        app.activate("undo");
+        app.activate("layer:eye:1");
+        assert!(!app.doc.layers[1].visible);
+        app.activate("undo");
+        assert!(app.doc.layers[1].visible);
+        app.activate("layer:opacity-down");
+        assert!(app.doc.active_layer().opacity < 1.0);
+        app.activate("undo");
+        assert_eq!(app.doc.active_layer().opacity, 1.0);
+        // Failed layer op pushes no phantom undo step.
+        let mut app = App::new(ThemeKind::Light, false);
+        let depth = app.history.undo_depth();
+        app.activate("layer:del");
+        assert_eq!(app.history.undo_depth(), depth);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn image_panel_resize_rename_and_recent() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.activate("image");
+        assert!(app.image_open);
+        app.resize_w = 1000;
+        app.resize_h = 700;
+        app.activate("resize-apply");
+        assert_eq!((app.doc.width, app.doc.height), (1000, 700));
+        assert!(app.dirty);
+        app.activate("undo");
+        assert_eq!((app.doc.width, app.doc.height), (960, 640));
+        app.rename_text = "  Sky\u{202e} ".into();
+        app.activate("rename-apply");
+        assert_eq!(app.doc.active_layer().name, "Sky");
+        app.note_recent_file("/tmp/x.png");
+        app.note_recent_file("/tmp/y.png");
+        app.note_recent_file("/tmp/x.png");
+        assert_eq!(app.recent_files, vec!["/tmp/x.png", "/tmp/y.png"]);
+    }
+
+    #[test]
+    fn export_overwrite_confirm_and_bounded_open() {
+        let dir = std::env::temp_dir().join(format!("crabby-paint-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.png");
+        std::fs::write(&target, b"old").unwrap();
+        let mut app = App::new(ThemeKind::Light, false);
+        app.path = target.display().to_string();
+        app.activate("save-png");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old", "confirm first");
+        assert!(app.status.contains("already exists"), "{}", app.status);
+        app.activate("save-png");
+        assert_ne!(std::fs::read(&target).unwrap(), b"old", "atomic overwrite");
+        assert_eq!(app.recent_files.first().map(String::as_str), Some(target.display().to_string().as_str()));
+        // Oversized file refused by metadata, not slurped.
+        let big = dir.join("big.crabbypaint");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_OPEN_BYTES + 1).unwrap();
+        drop(f);
+        let err = read_open_file(&big).unwrap_err();
+        assert!(err.to_string().contains("at most"), "{err}");
+        // Directory refused.
+        assert!(read_open_file(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

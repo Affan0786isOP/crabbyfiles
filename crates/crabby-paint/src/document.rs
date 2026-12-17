@@ -1246,6 +1246,26 @@ pub const MAX_HISTORY_ENTRIES: usize = 256;
 /// " copy" suffix instead of growing on every duplicate.
 const MAX_LAYER_NAME_BYTES: usize = 256;
 
+/// Strip control and bidi/format characters, trim, and cap
+/// at 256 bytes on a char boundary. Shared by layer rename
+/// and project decode so a name means the same thing however
+/// it arrived.
+pub fn sanitize_layer_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_LAYER_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     pub width: u32,
@@ -1826,6 +1846,91 @@ impl Document {
         }
         self.width = clipped.width;
         self.height = clipped.height;
+        true
+    }
+
+    /// Resize the whole document canvas: every layer canvas
+    /// and mask, text objects shifted by the anchor offset.
+    /// `offset_x/y` place the old origin in the new canvas
+    /// (0,0 = top-left anchored; (new-old)/2 = centred).
+    /// Bottom layer grows with `background`, upper layers
+    /// transparent; new mask area reveals (255). Refuses
+    /// (without mutating) zero/oversized dimensions and a
+    /// total layer-pixel count past the project budget, so a
+    /// resize cannot OOM or create an unsavable document.
+    pub fn resize_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        offset_x: i32,
+        offset_y: i32,
+        background: u32,
+    ) -> bool {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return false;
+        }
+        let total = width as u64 * height as u64 * self.layers.len().max(1) as u64;
+        if total > 256_000_000 {
+            return false;
+        }
+        if width == self.width && height == self.height && offset_x == 0 && offset_y == 0 {
+            return false;
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            if layer.has_mask() {
+                let (ow, oh) = (layer.canvas.width, layer.canvas.height);
+                let old = layer.mask.take().unwrap();
+                let mut mask = vec![255u8; width as usize * height as usize];
+                for y in 0..oh as i32 {
+                    let dy = y + offset_y;
+                    if dy < 0 || dy >= height as i32 {
+                        continue;
+                    }
+                    for x in 0..ow as i32 {
+                        let dx = x + offset_x;
+                        if dx < 0 || dx >= width as i32 {
+                            continue;
+                        }
+                        if let Some(&v) = old.get((y as u32 * ow + x as u32) as usize) {
+                            mask[(dy as u32 * width + dx as u32) as usize] = v;
+                        }
+                    }
+                }
+                layer.mask = Some(mask);
+            }
+            layer.canvas.resize_anchored(
+                width,
+                height,
+                if i == 0 { background } else { 0 },
+                offset_x,
+                offset_y,
+            );
+            for obj in &mut layer.text_objects {
+                obj.x += offset_x as f32;
+                obj.y += offset_y as f32;
+                obj.raster_origin_x = obj.raster_origin_x.saturating_add(offset_x);
+                obj.raster_origin_y = obj.raster_origin_y.saturating_add(offset_y);
+            }
+        }
+        self.width = width;
+        self.height = height;
+        true
+    }
+
+    /// Rename a layer. The name is sanitized the same way
+    /// project decode sanitizes it (control/bidi-format
+    /// characters stripped, trimmed, capped at 256 bytes);
+    /// an empty result or bad index refuses without
+    /// mutating. Returns true when the name changed.
+    pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return false;
+        };
+        let clean = sanitize_layer_name(name);
+        if clean.is_empty() || clean == layer.name {
+            return false;
+        }
+        layer.name = clean;
         true
     }
 
@@ -3048,4 +3153,45 @@ mod tests {
         assert!(!obj.contains(100.0, 0.0, f32::NAN) || obj.contains(0.5, 0.5, f32::NAN));
         assert!(!obj.contains(f32::NAN, 0.0, 3.0));
     }
+    #[test]
+    fn resize_canvas_anchors_layers_masks_and_text() {
+        let mut doc = Document::new(4, 3, WHITE);
+        doc.layers[0].canvas.set(0, 0, RED);
+        assert!(doc.add_layer());
+        doc.layers[1].canvas.set(3, 2, RED);
+        doc.layers[1].add_mask(0);
+        // Grow centred: offset (+2, +1).
+        assert!(doc.resize_canvas(8, 5, 2, 1, WHITE));
+        assert_eq!((doc.width, doc.height), (8, 5));
+        assert_eq!(doc.layers[0].canvas.get(2, 1), Some(RED));
+        assert_eq!(doc.layers[0].canvas.get(0, 0), Some(WHITE), "bottom grows bg");
+        assert_eq!(doc.layers[1].canvas.get(0, 0), Some(0), "upper grows transparent");
+        assert_eq!(doc.layers[1].canvas.get(5, 3), Some(RED));
+        assert_eq!(doc.layers[1].mask_at(0, 0), 255, "new mask area reveals");
+        assert_eq!(doc.layers[1].mask_at(2, 1), 0, "old mask shifted");
+        // Shrink with negative offset crops top/left.
+        assert!(doc.resize_canvas(4, 3, -2, -1, WHITE));
+        assert_eq!(doc.layers[0].canvas.get(0, 0), Some(RED));
+        // Refusals do not mutate.
+        let before = doc.clone();
+        assert!(!doc.resize_canvas(0, 3, 0, 0, WHITE));
+        assert!(!doc.resize_canvas(8193, 3, 0, 0, WHITE));
+        assert!(!doc.resize_canvas(4, 3, 0, 0, WHITE), "no-op");
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn rename_layer_sanitizes_and_refuses_empty() {
+        let mut doc = Document::new(2, 2, WHITE);
+        assert!(doc.rename_layer(0, "  Sky\u{202e}line\n "));
+        assert_eq!(doc.layers[0].name, "Skyline");
+        assert!(!doc.rename_layer(0, "Skyline"), "unchanged");
+        assert!(!doc.rename_layer(0, " \u{202e}\t "));
+        assert!(!doc.rename_layer(9, "Nope"));
+        assert_eq!(doc.layers[0].name, "Skyline");
+        let long = "x".repeat(400);
+        assert!(doc.rename_layer(0, &long));
+        assert_eq!(doc.layers[0].name.len(), 256);
+    }
+
 }

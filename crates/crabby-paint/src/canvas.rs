@@ -594,6 +594,38 @@ impl Canvas {
         *self = next;
     }
 
+    /// Resize keeping the old image at (`offset_x`,
+    /// `offset_y`) in the new canvas (negative offsets crop
+    /// the top/left). New area is `background`. Dimensions
+    /// clamp to 1..=MAX_CANVAS_DIM as in `resize`.
+    pub fn resize_anchored(
+        &mut self,
+        width: u32,
+        height: u32,
+        background: u32,
+        offset_x: i32,
+        offset_y: i32,
+    ) {
+        let width = width.clamp(1, MAX_CANVAS_DIM);
+        let height = height.clamp(1, MAX_CANVAS_DIM);
+        let mut next = Canvas::new(width, height, background);
+        for y in 0..self.height as i32 {
+            let dy = y + offset_y;
+            if dy < 0 || dy >= height as i32 {
+                continue;
+            }
+            for x in 0..self.width as i32 {
+                let dx = x + offset_x;
+                if dx < 0 || dx >= width as i32 {
+                    continue;
+                }
+                next.pixels[(dy as u32 * width + dx as u32) as usize] =
+                    self.pixels[(y as u32 * self.width + x as u32) as usize];
+            }
+        }
+        *self = next;
+    }
+
     pub fn flip_horizontal(&mut self) {
         let w = self.width as usize;
         for y in 0..self.height as usize {
