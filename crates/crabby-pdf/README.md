@@ -56,7 +56,10 @@ the plain one.
 - Zoom: fit page, fit width, actual size, Acrobat-style ladder,
   Ctrl+wheel, scroll clamping, view rotation (image + annotation
   rects rotate together).
-- Outline/bookmarks sidebar with page numbers and depth indent.
+- Outline/bookmarks sidebar: page numbers, depth indent,
+  collapse/expand tree (chevron click, Left/Right), keyboard
+  traversal (Up/Down, Enter jumps to destination) and
+  TreeItem semantics naming level/state/page.
 - Layers (optional content, ISO 32000 §8.11): `/Order` display
   tree with collapsible headings, session toggles (locked and
   intent-exempt groups refuse honestly), alternate `/Configs`
@@ -79,12 +82,13 @@ the plain one.
   codespaces, ligature/surrogate destinations), so CID-keyed
   subset fonts search as real Unicode; font resources resolve
   inline/referenced and inherit from page-tree parents.
-- Annotations: highlight by dragging, sticky notes with editor
-  dialog, sidebar list, page+rect in PDF points, persisted to a
-  human-readable sidecar (`report.pdf.crabby.json`) next to the PDF.
-  Model also carries underline/strikeout/free-text kinds, author
-  and resolved review state, and markdown export; bake/import
-  round-trips all kinds as real /Annots.
+- Annotations: highlight/underline/strikeout/free-text by
+  dragging (Notes-tab tool row or Ctrl+H/U/K/T; free text opens
+  the editor dialog), sticky notes with editor dialog, sidebar
+  list, page+rect in PDF points, persisted to a human-readable
+  sidecar (`report.pdf.crabby.json`) next to the PDF. Author
+  and resolved review state and markdown export in the model;
+  bake/import round-trips all kinds as real /Annots.
 - Print setup model: paper, orientation, copies, page ranges
   (`1-3,5`, reversed ranges), odd/even subsets, reverse order,
   collated/grouped copies, booklet imposition, N-up, fit/actual
@@ -95,11 +99,15 @@ the plain one.
   to edit, click toggles checkboxes and cycles choices, Tab
   moves between fields, password fields masked, required-empty
   warning), XFDF export from the dialog, FDF export and XFDF
-  import in the model. The generated sample carries a 3-field
-  form so this works on first run. XFA detected, not filled;
-  push buttons and signatures are shown, never executed/signed;
-  writing values back into PDF bytes (appearance regeneration)
-  is a later slice.
+  import in the model, and **Save filled**: values written
+  back into `<name>.filled.pdf` as an incremental update with
+  regenerated `/AP` appearances (text/choice drawn, checkbox
+  on/off states + `/AS`, `/NeedAppearances false`, original
+  untouched; poppler-verified fixture
+  `tests/fixtures/crabby-filled.pdf`). The generated sample
+  carries a 3-field form so this works on first run. XFA
+  detected, not filled; push buttons and signatures are
+  shown, never executed/signed or written.
 - Exports: plain text with page markers (unextractable pages
   marked, not silently blank) and annotation markdown, written
   atomically next to the PDF (a planted symlink at the export
@@ -143,8 +151,11 @@ the plain one.
   does not evaluate Zoom/Language/User `/AS` in `pdftotext`,
   where Crabby follows ISO 32000. Acrobat is not available
   on the QA VM, so no Acrobat layers result is claimed.
-- No text editing; form filling is model + XFDF/FDF
-  hand-off until appearance-stream write-back lands.
+- No text editing. Form write-back appearances are Helvetica
+  sized to the widget (document `/DA` font/colour and `/Q`
+  alignment not reproduced; comb fields render as plain
+  text; an inline AcroForm dict keeps its
+  `/NeedAppearances` value).
   Signatures are Ed25519 detached CMS (RFC 8419): real and
   independently verifiable, but readers without RFC 8419
   support (poppler/NSS and OpenSSL 3.0 on the QA VM) parse
