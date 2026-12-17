@@ -47,6 +47,18 @@ multi-milestone project per codec. H.264 stage 1 has landed
 splitting, `avcC`, SPS/PPS and slice-header parsing verified
 against libx264 High/Baseline fixtures; the macroblock layer
 is the next milestone and no frame is reconstructed yet.
+multi-milestone project per codec. H.264 stages 1+2 have
+landed (`crates/crabby-media/src/h264.rs`): Annex B/AVCC NAL
+splitting, `avcC`, SPS/PPS and slice-header parsing, plus
+the CAVLC macroblock layer for I slices (mb_type, intra
+modes, coded block pattern, QP tracking, residual
+coefficient levels in scan order, exact RBSP consumption),
+verified against libx264 High/Baseline fixtures with FFmpeg
+macroblock-type/QP cross-checks. CABAC, P/B/SP/SI
+macroblock layers, prediction, inverse
+transform/quantisation, motion compensation and the loop
+filter are the next milestones; no frame is reconstructed
+yet and H.264 stays indexed-only.
 
 ## Audio tracks in video files
 

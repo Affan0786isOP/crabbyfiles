@@ -1276,6 +1276,33 @@ nothing here claims real-Windows/Mac proof.
    RAR5 AES-256 stored/header decryption landed PR #25,
    RAR4 unpack-version-29 compressed and RAR4 AES-128
    stored/header decryption landed round 6 / PR #36).
+1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
+   intensity-stereo application + playback wiring (ADTS
+   index, config parsing, dequantizer, IMDCT/filterbank and
+   Huffman spectral/scalefactor decoding landed rounds 4-5;
+   still indexed-only until those tools are applied),
+   video frame decoding (H.264 stage-1+2 landed: Annex
+   B/AVCC NAL splitting, avcC, SPS/PPS, slice headers, and
+   the CAVLC macroblock layer for I slices — mb_type,
+   Intra_4x4/chroma modes, CBP, QP tracking, residual
+   coefficient levels in scan order, exact RBSP
+   consumption — verified against libx264 High/Baseline
+   fixtures with FFmpeg mb_type/QP cross-checks; CAVLC
+   VLC tables are the normative H.264 Tables
+   9-4/9-5/9-7..9-10 transcribed from the specification,
+   same provenance question as AAC Huffman/SILK tables.
+   Still missing: CABAC and P/B/SP/SI macroblock layers,
+   prediction, inverse transform/quantisation, motion
+   compensation, loop filter — no picture is
+   reconstructed, H.264 stays indexed-only),
+   WASAPI/CoreAudio output backends.
+   Largest honest-stub surface in the suite. (CEA-708
+   decoding and ALAC synthesis landed; see Closed.)
+2. Archive: RAR4 compressed, solid-archive and encrypted
+   RAR extraction, including compressed/encrypted
+   split-volume entries (stored RAR4/RAR5 landed,
+   split-volume stored landed round 3, compressed RAR5
+   landed round 5).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
