@@ -6289,6 +6289,7 @@ mod gui_wiring_tests {
         let mut app = App::new(ThemeKind::Light, false);
         app.tool = Tool::Select;
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Solid 40x20 block selected exactly.
         app.doc
