@@ -25,10 +25,15 @@
 //!   embedded TrueType (`FontFile2`) glyphs, and system-font substitution
 //!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
 //!
+//! Optional content (layers, §8.11) is evaluated under the catalog
+//! default configuration: hidden `/OC … BDC … EMC` sequences and
+//! XObjects whose `/OC` entry is hidden paint nothing (state
+//! operators inside still execute, and hidden text still advances).
+//!
 //! Honest limits: encrypted PDFs are rejected; Type3 fonts, embedded CFF
 //! (`FontFile3`) outlines, shading patterns (`sh`, pattern fills fall back
-//! to gray), transparency groups/soft masks in ExtGState, optional-content
-//! visibility, and annotation appearance streams are not rendered. Text is
+//! to gray), transparency groups/soft masks in ExtGState, and annotation
+//! appearance streams are not rendered. Text is
 //! drawn glyph-by-glyph (no shaping/bidi), which matches how PDF itself
 //! positions glyphs.
 
@@ -359,6 +364,73 @@ struct PageInfo {
     resources: Option<Obj>,
 }
 
+/// One registered optional content group (layer), with its
+/// effective on-screen visibility under the catalog default
+/// configuration. See `PdfDocument::optional_content_groups`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfOptionalContentGroup {
+    pub object: u32,
+    pub name: String,
+    /// Raw ON/OFF state from the default configuration.
+    pub on: bool,
+    /// Effective visibility (intent-exempt groups are visible
+    /// even when OFF).
+    pub visible: bool,
+    pub intents: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct OptionalContentState {
+    present: bool,
+    groups: Vec<PdfOptionalContentGroup>,
+    states: HashMap<u32, bool>,
+    config_intents: Vec<String>,
+}
+
+impl Default for OptionalContentState {
+    fn default() -> Self {
+        OptionalContentState {
+            present: false,
+            groups: Vec::new(),
+            states: HashMap::new(),
+            config_intents: vec!["View".to_string()],
+        }
+    }
+}
+
+impl OptionalContentState {
+    fn intent_matches(&self, group_intents: &[String]) -> bool {
+        if self.config_intents.is_empty() {
+            return false;
+        }
+        group_intents.iter().any(|intent| {
+            intent == "All"
+                || self
+                    .config_intents
+                    .iter()
+                    .any(|config| config == "All" || config == intent)
+        })
+    }
+}
+
+/// PDF text string: UTF-16BE with BOM, else WinAnsi-ish bytes.
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .map(|c| {
+                if c.len() == 2 {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    c[0] as u16
+                }
+            })
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    bytes.iter().map(|&b| winansi_char(b)).collect()
+}
+
 /// A parsed PDF document, ready to render pages.
 pub struct PdfDocument {
     data: Vec<u8>,
@@ -368,6 +440,8 @@ pub struct PdfDocument {
     /// Decoded object-stream cache: objstm number -> objects by index.
     objstm_cache: std::cell::RefCell<HashMap<u32, Vec<Obj>>>,
     version: String,
+    optional_content: OptionalContentState,
+    oc_warnings: std::cell::RefCell<Vec<String>>,
 }
 
 impl PdfDocument {
@@ -385,6 +459,8 @@ impl PdfDocument {
             pages: Vec::new(),
             objstm_cache: std::cell::RefCell::new(HashMap::new()),
             version,
+            optional_content: OptionalContentState::default(),
+            oc_warnings: std::cell::RefCell::new(Vec::new()),
         };
         let mut ok = false;
         let mut visited = Vec::new();
@@ -437,6 +513,8 @@ impl PdfDocument {
                 return Err(corrupt("pdf has no pages"));
             }
         }
+        let optional_content = doc.parse_optional_content();
+        doc.optional_content = optional_content;
         Ok(doc)
     }
 
@@ -511,7 +589,7 @@ impl PdfDocument {
             }
             for (dict, raw) in streams {
                 if let Ok(bytes) = self.decode_stream(&dict, &raw) {
-                    interp.run(&bytes, &resources, &mut state, 0);
+                    interp.run(&bytes, &resources, &mut state, 0, 0, false);
                 }
             }
         }
@@ -1080,6 +1158,606 @@ impl PdfDocument {
                 ])
             }
             _ => None,
+        }
+    }
+
+    // ---- optional content (layers, ISO 32000 §8.11) ---------------------
+    //
+    // Same rules as crabby-pdf's `optional_content` module (the
+    // extraction side): catalog `/OCProperties` + default
+    // configuration `/D` (`/BaseState`, `/ON`, `/OFF`, View-event
+    // `/AS` View-category usage applications, `/RBGroups`),
+    // intent matching against the configuration `/Intent`
+    // (default `/View`; a `/Design`-only group does not hide
+    // content on screen), OCMD `/P` policies and `/VE`
+    // visibility expressions. Unsupported/malformed expressions
+    // evaluate hidden and are reported through
+    // `optional_content_warnings`; missing/deleted references
+    // have no effect (visible).
+
+    fn oc_warn(&self, message: String) {
+        let mut warnings = self.oc_warnings.borrow_mut();
+        if warnings.len() < 64 && !warnings.contains(&message) {
+            warnings.push(message);
+        }
+    }
+
+    /// True when the catalog carries `/OCProperties`.
+    pub fn has_optional_content(&self) -> bool {
+        self.optional_content.present
+    }
+
+    /// Registered optional content groups with their effective
+    /// on-screen visibility under the default configuration.
+    pub fn optional_content_groups(&self) -> &[PdfOptionalContentGroup] {
+        &self.optional_content.groups
+    }
+
+    /// Warnings from optional-content parsing/evaluation
+    /// (unsupported `/VE` operators, malformed memberships,
+    /// unapplied `/AS` categories, …), deduplicated.
+    pub fn optional_content_warnings(&self) -> Vec<String> {
+        self.oc_warnings.borrow().clone()
+    }
+
+    fn oc_name_list(&self, value: &Obj) -> Option<Vec<String>> {
+        match self.resolve(value) {
+            Obj::Name(name) => Some(vec![name]),
+            Obj::Array(items) => {
+                let mut names = Vec::new();
+                for item in &items {
+                    match self.resolve(item) {
+                        Obj::Name(name) => names.push(name),
+                        _ => return None,
+                    }
+                }
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+
+    fn oc_ref_list(&self, dict: &[(String, Obj)], key: &str) -> Vec<u32> {
+        let Some(value) = dict_get(dict, key) else {
+            return Vec::new();
+        };
+        match self.resolve(value) {
+            Obj::Array(items) => items
+                .iter()
+                .filter_map(|item| match item {
+                    Obj::Ref(num, _) => Some(*num),
+                    Obj::Null => None,
+                    _ => {
+                        self.oc_warn(format!(
+                            "/{key} entry is not an indirect reference; ignored"
+                        ));
+                        None
+                    }
+                })
+                .collect(),
+            Obj::Ref(num, _) => vec![num],
+            Obj::Null => Vec::new(),
+            _ => {
+                self.oc_warn(format!("/{key} is not an array of references; ignored"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn parse_optional_content(&self) -> OptionalContentState {
+        let mut state = OptionalContentState::default();
+        let Some(root) = dict_get(&self.trailer, "Root").cloned() else {
+            return state;
+        };
+        let catalog = self.resolve(&root);
+        let Some(catalog) = catalog.as_dict() else {
+            return state;
+        };
+        let Some(props_value) = dict_get(catalog, "OCProperties").cloned() else {
+            return state;
+        };
+        state.present = true;
+        let props = self.resolve(&props_value);
+        let Some(props) = props.as_dict().cloned() else {
+            self.oc_warn(
+                "catalog /OCProperties is not a readable dictionary; \
+                 optional-content visibility not applied"
+                    .to_string(),
+            );
+            return state;
+        };
+
+        let mut group_dicts: Vec<(u32, Vec<(String, Obj)>)> = Vec::new();
+        match self.dict_resolved(&props, "OCGs") {
+            Some(Obj::Array(items)) => {
+                let mut seen = std::collections::HashSet::new();
+                for item in &items {
+                    match item {
+                        Obj::Ref(num, _) => {
+                            if !seen.insert(*num) {
+                                self.oc_warn(format!(
+                                    "optional content group {num} 0 R is registered twice in /OCGs"
+                                ));
+                                continue;
+                            }
+                            match self.resolve(item).as_dict().cloned() {
+                                Some(dict) => group_dicts.push((*num, dict)),
+                                None => self.oc_warn(format!(
+                                    "optional content group {num} 0 R in /OCGs is missing or unreadable"
+                                )),
+                            }
+                        }
+                        Obj::Null => {}
+                        _ => self.oc_warn(
+                            "/OCGs entry is not an indirect reference; ignored".to_string(),
+                        ),
+                    }
+                }
+            }
+            Some(_) => {
+                self.oc_warn("/OCProperties /OCGs is not an array; no groups registered".into())
+            }
+            None => self.oc_warn("/OCProperties has no /OCGs array; no groups registered".into()),
+        }
+
+        let config = match self.dict_resolved(&props, "D") {
+            Some(obj) => match obj.as_dict().cloned() {
+                Some(dict) => dict,
+                None => {
+                    self.oc_warn(
+                        "/OCProperties /D is not a readable dictionary; all groups start ON".into(),
+                    );
+                    Vec::new()
+                }
+            },
+            None => {
+                self.oc_warn(
+                    "/OCProperties has no default configuration /D; all groups start ON".into(),
+                );
+                Vec::new()
+            }
+        };
+
+        if let Some(intent) = dict_get(&config, "Intent") {
+            match self.oc_name_list(intent) {
+                Some(names) if !names.is_empty() => state.config_intents = names,
+                Some(_) => {
+                    state.config_intents = Vec::new();
+                    self.oc_warn(
+                        "default configuration /Intent is empty; optional content has no effect"
+                            .into(),
+                    );
+                }
+                None => self
+                    .oc_warn("default configuration /Intent is malformed; assuming /View".into()),
+            }
+        }
+
+        let base_on = match self
+            .dict_resolved(&config, "BaseState")
+            .and_then(|o| o.as_name().map(str::to_string))
+            .as_deref()
+        {
+            None | Some("ON") | Some("Unchanged") => true,
+            Some("OFF") => false,
+            Some(other) => {
+                self.oc_warn(format!(
+                    "default configuration /BaseState /{other} is not ON/OFF/Unchanged; assuming ON"
+                ));
+                true
+            }
+        };
+        let mut on_state: HashMap<u32, bool> =
+            group_dicts.iter().map(|(num, _)| (*num, base_on)).collect();
+        let on_list = self.oc_ref_list(&config, "ON");
+        let off_list = self.oc_ref_list(&config, "OFF");
+        for num in &on_list {
+            match on_state.get_mut(num) {
+                Some(s) => *s = true,
+                None => self.oc_warn(format!(
+                    "default configuration /ON lists unregistered group {num} 0 R"
+                )),
+            }
+        }
+        for num in &off_list {
+            if on_list.contains(num) {
+                self.oc_warn(format!("group {num} 0 R is in both /ON and /OFF; OFF wins"));
+            }
+            match on_state.get_mut(num) {
+                Some(s) => *s = false,
+                None => self.oc_warn(format!(
+                    "default configuration /OFF lists unregistered group {num} 0 R"
+                )),
+            }
+        }
+
+        // /AS usage applications: View event + View category.
+        if let Some(Obj::Array(apps)) = self.dict_resolved(&config, "AS") {
+            for app in &apps {
+                self.oc_apply_usage_application(app, &group_dicts, &mut on_state);
+            }
+        }
+
+        // /RBGroups radio-button exclusivity: first ON wins.
+        if let Some(Obj::Array(rb_groups)) = self.dict_resolved(&config, "RBGroups") {
+            for rb in &rb_groups {
+                let Obj::Array(members) = self.resolve(rb) else {
+                    continue;
+                };
+                let mut kept_on = false;
+                for member in &members {
+                    let Obj::Ref(num, _) = member else { continue };
+                    if on_state.get(num) == Some(&true) {
+                        if kept_on {
+                            on_state.insert(*num, false);
+                            self.oc_warn(format!(
+                                "radio-button group has several ON members; {num} 0 R turned OFF"
+                            ));
+                        } else {
+                            kept_on = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (num, dict) in &group_dicts {
+            if self
+                .dict_resolved(dict, "Type")
+                .and_then(|o| o.as_name().map(str::to_string))
+                .as_deref()
+                != Some("OCG")
+            {
+                self.oc_warn(format!(
+                    "registered optional content object {num} 0 R has no /Type /OCG"
+                ));
+            }
+            let name = match self.dict_resolved(dict, "Name") {
+                Some(Obj::Str(bytes)) => decode_pdf_text_string(&bytes),
+                _ => String::new(),
+            };
+            let intents = match dict_get(dict, "Intent") {
+                Some(value) => self.oc_name_list(value).unwrap_or_else(|| {
+                    self.oc_warn(format!(
+                        "group {num} 0 R /Intent is malformed; assuming /View"
+                    ));
+                    vec!["View".to_string()]
+                }),
+                None => vec!["View".to_string()],
+            };
+            let on = on_state.get(num).copied().unwrap_or(true);
+            let visible = !state.intent_matches(&intents) || on;
+            state.states.insert(*num, visible);
+            state.groups.push(PdfOptionalContentGroup {
+                object: *num,
+                name,
+                on,
+                visible,
+                intents,
+            });
+        }
+        state
+    }
+
+    fn oc_apply_usage_application(
+        &self,
+        app: &Obj,
+        group_dicts: &[(u32, Vec<(String, Obj)>)],
+        on_state: &mut HashMap<u32, bool>,
+    ) {
+        let app = self.resolve(app);
+        let Some(app) = app.as_dict() else {
+            self.oc_warn("/AS usage application is not a readable dictionary; ignored".into());
+            return;
+        };
+        let event = self
+            .dict_resolved(app, "Event")
+            .and_then(|o| o.as_name().map(str::to_string));
+        match event.as_deref() {
+            Some("View") => {}
+            Some("Print") | Some("Export") => {
+                self.oc_warn(format!(
+                    "/AS {} usage application is not applied to on-screen extraction/rendering",
+                    event.unwrap()
+                ));
+                return;
+            }
+            other => {
+                self.oc_warn(format!(
+                    "/AS usage application has unsupported /Event {}; ignored",
+                    other
+                        .map(|n| format!("/{n}"))
+                        .unwrap_or_else(|| "(missing)".into())
+                ));
+                return;
+            }
+        }
+        let categories = match dict_get(app, "Category") {
+            Some(value) => self.oc_name_list(value).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for category in &categories {
+            if category != "View" {
+                self.oc_warn(format!(
+                    "/AS View application category /{category} is not evaluated \
+                     (only /View usage recommendations are applied)"
+                ));
+            }
+        }
+        if !categories.iter().any(|c| c == "View") {
+            return;
+        }
+        let Some(Obj::Array(members)) = self.dict_resolved(app, "OCGs") else {
+            self.oc_warn(
+                "/AS View application lists no /OCGs; no groups automatically managed".into(),
+            );
+            return;
+        };
+        for member in &members {
+            let Obj::Ref(num, _) = member else { continue };
+            let Some((_, group)) = group_dicts.iter().find(|(n, _)| n == num) else {
+                self.oc_warn(format!(
+                    "/AS View application lists unregistered group {num} 0 R"
+                ));
+                continue;
+            };
+            let view_state = self
+                .dict_resolved(group, "Usage")
+                .and_then(|usage| {
+                    usage
+                        .as_dict()
+                        .and_then(|usage| self.dict_resolved(usage, "View"))
+                })
+                .and_then(|view| {
+                    view.as_dict()
+                        .and_then(|view| self.dict_resolved(view, "ViewState"))
+                })
+                .and_then(|o| o.as_name().map(str::to_string));
+            match view_state.as_deref() {
+                Some("ON") => {
+                    on_state.insert(*num, true);
+                }
+                Some("OFF") => {
+                    on_state.insert(*num, false);
+                }
+                Some(other) => self.oc_warn(format!(
+                    "group {num} 0 R /Usage /View /ViewState /{other} is not ON/OFF; ignored"
+                )),
+                None => {}
+            }
+        }
+    }
+
+    /// Visibility of an `/OC` value (group or membership
+    /// dictionary, inline or referenced).
+    fn oc_visible_value(&self, value: &Obj) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.eval_oc_value(value, 0, &mut seen).unwrap_or(true)
+    }
+
+    /// Visibility named by a dictionary's `/OC` entry (Form /
+    /// image XObject); absent entry = visible.
+    fn oc_dict_entry_visible(&self, dict: &[(String, Obj)]) -> bool {
+        match dict_get(dict, "OC") {
+            Some(value) => self.oc_visible_value(value),
+            None => true,
+        }
+    }
+
+    /// `None` = no effect (null/deleted/not optional content).
+    fn eval_oc_value(
+        &self,
+        value: &Obj,
+        depth: usize,
+        seen: &mut std::collections::HashSet<u32>,
+    ) -> Option<bool> {
+        if depth > 50 {
+            self.oc_warn(
+                "optional-content visibility expression nested too deeply; treated as hidden"
+                    .into(),
+            );
+            return Some(false);
+        }
+        match value {
+            Obj::Null => None,
+            Obj::Ref(num, _) => {
+                if let Some(visible) = self.optional_content.states.get(num) {
+                    return Some(*visible);
+                }
+                if !seen.insert(*num) {
+                    self.oc_warn(format!(
+                        "optional-content membership reference {num} 0 R is cyclic; treated as hidden"
+                    ));
+                    return Some(false);
+                }
+                let resolved = self.get_object(*num);
+                let result = match resolved.as_dict() {
+                    Some(dict) => {
+                        let dict = dict.clone();
+                        match self.eval_oc_dict(&dict, depth + 1, seen) {
+                            Some(visible) => Some(visible),
+                            None => {
+                                self.oc_warn(format!(
+                                    "optional content group {num} 0 R is not registered in /OCProperties; treated as ON"
+                                ));
+                                Some(true)
+                            }
+                        }
+                    }
+                    None => {
+                        if matches!(resolved, Obj::Null) {
+                            None // deleted/missing: no effect
+                        } else {
+                            self.oc_warn(
+                                "optional-content value is not a group or membership dictionary; treated as visible"
+                                    .into(),
+                            );
+                            Some(true)
+                        }
+                    }
+                };
+                seen.remove(num);
+                result
+            }
+            Obj::Dict(dict) | Obj::Stream(dict, _) => self.eval_oc_dict(dict, depth, seen),
+            _ => {
+                self.oc_warn(
+                    "optional-content value is not a group or membership dictionary; treated as visible"
+                        .into(),
+                );
+                Some(true)
+            }
+        }
+    }
+
+    fn eval_oc_dict(
+        &self,
+        dict: &[(String, Obj)],
+        depth: usize,
+        seen: &mut std::collections::HashSet<u32>,
+    ) -> Option<bool> {
+        let kind = self
+            .dict_resolved(dict, "Type")
+            .and_then(|o| o.as_name().map(str::to_string));
+        match kind.as_deref() {
+            // Inline/unregistered group: no configured state
+            // can name it, so ON (intent exemption is also
+            // visible).
+            Some("OCG") => Some(true),
+            Some("OCMD") => Some(self.eval_ocmd(dict, depth, seen)),
+            _ if dict_get(dict, "OCGs").is_some() || dict_get(dict, "VE").is_some() => {
+                self.oc_warn("optional content membership dictionary has no /Type /OCMD".into());
+                Some(self.eval_ocmd(dict, depth, seen))
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_ocmd(
+        &self,
+        dict: &[(String, Obj)],
+        depth: usize,
+        seen: &mut std::collections::HashSet<u32>,
+    ) -> bool {
+        if let Some(ve) = dict_get(dict, "VE") {
+            let ve = self.resolve(ve);
+            return self.eval_oc_expression(&ve, depth + 1, seen);
+        }
+        let policy = self
+            .dict_resolved(dict, "P")
+            .and_then(|o| o.as_name().map(str::to_string));
+        if let Some(other) = &policy {
+            if !matches!(other.as_str(), "AnyOn" | "AllOn" | "AnyOff" | "AllOff") {
+                self.oc_warn(format!(
+                    "optional content membership /P /{other} is not a known policy; treated as hidden"
+                ));
+                return false;
+            }
+        }
+        let mut states: Vec<bool> = Vec::new();
+        match dict_get(dict, "OCGs") {
+            Some(value) => match self.resolve(value) {
+                Obj::Array(items) => {
+                    for item in &items {
+                        if let Some(visible) = self.eval_oc_value(item, depth + 1, seen) {
+                            states.push(visible);
+                        }
+                    }
+                }
+                single => {
+                    // A single dictionary/reference, or null.
+                    if let Some(original) = dict_get(dict, "OCGs") {
+                        let _ = single;
+                        if let Some(visible) = self.eval_oc_value(original, depth + 1, seen) {
+                            states.push(visible);
+                        }
+                    }
+                }
+            },
+            None => {}
+        }
+        if states.is_empty() {
+            return true; // no groups: no effect
+        }
+        match policy.as_deref() {
+            Some("AllOn") => states.iter().all(|v| *v),
+            Some("AnyOff") => states.iter().any(|v| !*v),
+            Some("AllOff") => states.iter().all(|v| !*v),
+            _ => states.iter().any(|v| *v), // AnyOn (default)
+        }
+    }
+
+    fn eval_oc_expression(
+        &self,
+        value: &Obj,
+        depth: usize,
+        seen: &mut std::collections::HashSet<u32>,
+    ) -> bool {
+        if depth > 50 {
+            self.oc_warn(
+                "optional-content /VE expression nested too deeply; treated as hidden".into(),
+            );
+            return false;
+        }
+        let Obj::Array(items) = value else {
+            self.oc_warn("optional-content /VE is not an array; treated as hidden".into());
+            return false;
+        };
+        let operator = items
+            .first()
+            .map(|o| self.resolve(o))
+            .and_then(|o| o.as_name().map(str::to_string));
+        let Some(operator) = operator else {
+            self.oc_warn(
+                "optional-content /VE does not start with /And, /Or or /Not; treated as hidden"
+                    .into(),
+            );
+            return false;
+        };
+        if !matches!(operator.as_str(), "And" | "Or" | "Not") {
+            self.oc_warn(format!(
+                "optional-content /VE operator /{operator} is unsupported; treated as hidden"
+            ));
+            return false;
+        }
+        let operands = &items[1..];
+        if operands.is_empty() || (operator == "Not" && operands.len() != 1) {
+            self.oc_warn(format!(
+                "optional-content /VE /{operator} has {} operand(s); treated as hidden",
+                operands.len()
+            ));
+            return false;
+        }
+        let mut values = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let value = match operand {
+                Obj::Array(_) => self.eval_oc_expression(operand, depth + 1, seen),
+                Obj::Ref(_, _) | Obj::Dict(_) | Obj::Stream(_, _) => {
+                    match self.eval_oc_value(operand, depth + 1, seen) {
+                        Some(visible) => visible,
+                        None => {
+                            self.oc_warn(
+                                "optional-content /VE operand is missing or deleted; treated as hidden"
+                                    .into(),
+                            );
+                            return false;
+                        }
+                    }
+                }
+                _ => {
+                    self.oc_warn(
+                        "optional-content /VE operand is not a group, membership dictionary or nested expression; treated as hidden"
+                            .into(),
+                    );
+                    return false;
+                }
+            };
+            values.push(value);
+        }
+        match operator.as_str() {
+            "And" => values.iter().all(|v| *v),
+            "Or" => values.iter().any(|v| *v),
+            _ => !values[0], // Not
         }
     }
 
@@ -2563,6 +3241,9 @@ struct Interp<'a> {
     canvas: &'a mut Canvas,
     fonts: HashMap<String, Rc<FontInfo>>,
     ops: u64,
+    /// Marked-content visibility stack (cumulative AND),
+    /// persisted across a page's Contents array pieces.
+    marked: Vec<bool>,
 }
 
 impl<'a> Interp<'a> {
@@ -2572,6 +3253,7 @@ impl<'a> Interp<'a> {
             canvas,
             fonts: HashMap::new(),
             ops: 0,
+            marked: Vec::new(),
         }
     }
 
@@ -2999,7 +3681,20 @@ impl PathBuilder {
 }
 
 impl<'a> Interp<'a> {
-    fn run(&mut self, content: &[u8], resources: &Obj, state: &mut GState, depth: u32) {
+    /// `marked_floor`: an `EMC` in this stream may not pop
+    /// below this depth (a form's marked content is its own).
+    /// `restore_marked`: truncate the stack back to the floor
+    /// on exit (forms; a page's Contents pieces share one
+    /// logical stream, so they do not restore).
+    fn run(
+        &mut self,
+        content: &[u8],
+        resources: &Obj,
+        state: &mut GState,
+        depth: u32,
+        marked_floor: usize,
+        restore_marked: bool,
+    ) {
         if depth > 12 {
             return;
         }
@@ -3057,6 +3752,10 @@ impl<'a> Interp<'a> {
                     .map(|o| o.as_f32().unwrap_or(0.0))
                     .collect()
             };
+            // Optional-content visibility for this operator:
+            // state/path operators still execute when hidden,
+            // painting operators are suppressed.
+            let visible = self.marked.last().copied().unwrap_or(true);
             match op.as_str() {
                 // ---- graphics state
                 "q" => saved.push(state.clone()),
@@ -3192,7 +3891,12 @@ impl<'a> Interp<'a> {
                 // ---- painting
                 "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n" => {
                     let polys = path.take();
-                    if let Some(even_odd) = pending_clip.take() {
+                    if !visible {
+                        // Hidden painting (including its clip
+                        // modification) is suppressed; the path
+                        // is still consumed.
+                        pending_clip = None;
+                    } else if let Some(even_odd) = pending_clip.take() {
                         state.clip = Some(clip_with_path(
                             self.canvas.w,
                             self.canvas.h,
@@ -3206,7 +3910,7 @@ impl<'a> Interp<'a> {
                     let do_stroke = matches!(op.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*");
                     let close_first = matches!(op.as_str(), "s" | "b" | "b*");
                     let even_odd = op.ends_with('*');
-                    if do_fill {
+                    if visible && do_fill {
                         fill_path(
                             self.canvas,
                             &polys,
@@ -3216,7 +3920,7 @@ impl<'a> Interp<'a> {
                             clip,
                         );
                     }
-                    if do_stroke {
+                    if visible && do_stroke {
                         self.stroke_path(&polys, close_first, state);
                     }
                 }
@@ -3266,7 +3970,7 @@ impl<'a> Interp<'a> {
                 }
                 "Tj" => {
                     if let Some(Obj::Str(bytes)) = stack.last().cloned() {
-                        self.show_text(resources, state, &bytes, &mut text_matrix, 0.0);
+                        self.show_text(resources, state, &bytes, &mut text_matrix, visible);
                     }
                 }
                 "TJ" => {
@@ -3274,7 +3978,13 @@ impl<'a> Interp<'a> {
                         for item in &items {
                             match item {
                                 Obj::Str(bytes) => {
-                                    self.show_text(resources, state, bytes, &mut text_matrix, 0.0);
+                                    self.show_text(
+                                        resources,
+                                        state,
+                                        bytes,
+                                        &mut text_matrix,
+                                        visible,
+                                    );
                                 }
                                 other => {
                                     if let Some(adj) = other.as_f32() {
@@ -3304,26 +4014,78 @@ impl<'a> Interp<'a> {
                     line_matrix = t.mul(line_matrix);
                     text_matrix = line_matrix;
                     if let Some(bytes) = bytes {
-                        self.show_text(resources, state, &bytes, &mut text_matrix, 0.0);
+                        self.show_text(resources, state, &bytes, &mut text_matrix, visible);
                     }
                 }
                 // ---- XObjects and inline images
                 "Do" => {
-                    if let Some(Obj::Name(name)) = stack.last().cloned() {
-                        self.do_xobject(resources, &name, state, depth);
+                    if visible {
+                        if let Some(Obj::Name(name)) = stack.last().cloned() {
+                            self.do_xobject(resources, &name, state, depth);
+                        }
                     }
                 }
                 "BI" => {
-                    self.inline_image(&mut lex, resources, state);
+                    // Always parsed/consumed; drawn only when visible.
+                    self.inline_image(&mut lex, resources, state, visible);
                 }
                 "sh" => {
                     // Shading patterns are not rendered (documented limit).
                 }
-                "MP" | "DP" | "BMC" | "BDC" | "EMC" | "BX" | "EX" => {}
+                "BDC" => {
+                    let own = self.marked_content_visible(resources, &stack);
+                    if self.marked.len() < 1024 {
+                        self.marked.push(visible && own);
+                    }
+                }
+                "BMC" => {
+                    if self.marked.len() < 1024 {
+                        self.marked.push(visible);
+                    }
+                }
+                "EMC" => {
+                    if self.marked.len() > marked_floor {
+                        self.marked.pop();
+                    } else {
+                        self.doc
+                            .oc_warn("unmatched EMC in content stream".to_string());
+                    }
+                }
+                "MP" | "DP" | "BX" | "EX" => {}
                 _ => {}
             }
             stack.clear();
             let _ = in_text;
+        }
+        if restore_marked {
+            self.marked.truncate(marked_floor);
+        }
+    }
+
+    /// Visibility verdict of a `BDC` operand pair: `/OC /name`
+    /// (a `/Properties` entry), `/OC <<dict>>` (inline group /
+    /// membership), or another tag whose property dictionary
+    /// carries an `/OC` entry. Anything else is visible.
+    fn marked_content_visible(&self, resources: &Obj, stack: &[Obj]) -> bool {
+        match stack {
+            [Obj::Name(tag), Obj::Name(name)] if tag == "OC" => {
+                let properties = self.resource_dict(resources, "Properties");
+                match dict_get(&properties, name) {
+                    Some(value) => self.doc.oc_visible_value(value),
+                    None => {
+                        self.doc.oc_warn(format!(
+                            "marked content /OC /{name} has no /Properties entry; treated as visible"
+                        ));
+                        true
+                    }
+                }
+            }
+            [Obj::Name(tag), value] if tag == "OC" => self.doc.oc_visible_value(value),
+            [Obj::Name(_), Obj::Dict(dict)] => match dict_get(dict, "OC") {
+                Some(value) => self.doc.oc_visible_value(value),
+                None => true,
+            },
+            _ => true,
         }
     }
 
@@ -3402,7 +4164,7 @@ impl<'a> Interp<'a> {
         state: &GState,
         bytes: &[u8],
         text_matrix: &mut Matrix,
-        _extra: f32,
+        visible: bool,
     ) {
         if state.font_size == 0.0 || state.render_mode == 3 {
             // Still advance for invisible text.
@@ -3436,7 +4198,9 @@ impl<'a> Interp<'a> {
             let fs = state.font_size;
             let text_space = Matrix([fs * state.h_scale / 100.0, 0.0, 0.0, fs, 0.0, state.rise]);
             let render_matrix = state.ctm.mul(text_matrix.mul(text_space));
-            if state.render_mode != 3 {
+            // Hidden optional content still advances the text
+            // matrix below; only painting is suppressed.
+            if visible && state.render_mode != 3 {
                 if let Some(gf) = &glyph_font {
                     let gid = font.glyph_id(gf, code, unicode.as_deref());
                     if gid != 0 {
@@ -3506,6 +4270,11 @@ impl<'a> Interp<'a> {
         let Obj::Stream(dict, raw) = resolved else {
             return;
         };
+        // An XObject whose own /OC entry is hidden paints
+        // nothing (image or form alike).
+        if !self.doc.oc_dict_entry_visible(&dict) {
+            return;
+        }
         let subtype = self
             .doc
             .dict_resolved(&dict, "Subtype")
@@ -3554,13 +4323,27 @@ impl<'a> Interp<'a> {
                     .doc
                     .dict_resolved(&dict, "Resources")
                     .unwrap_or_else(|| resources.clone());
-                self.run(&bytes, &form_resources, &mut form_state, depth + 1);
+                let floor = self.marked.len();
+                self.run(
+                    &bytes,
+                    &form_resources,
+                    &mut form_state,
+                    depth + 1,
+                    floor,
+                    true,
+                );
             }
             _ => {}
         }
     }
 
-    fn inline_image(&mut self, lex: &mut Lexer, resources: &Obj, state: &mut GState) {
+    fn inline_image(
+        &mut self,
+        lex: &mut Lexer,
+        resources: &Obj,
+        state: &mut GState,
+        visible: bool,
+    ) {
         // BI key value ... ID <data> EI ; abbreviations per spec table.
         let mut dict: Vec<(String, Obj)> = Vec::new();
         loop {
@@ -3634,7 +4417,9 @@ impl<'a> Interp<'a> {
             lex.pos = lex.data.len();
         }
         let raw = lex.data[start..end].to_vec();
-        self.draw_image(&dict, &raw, resources, state);
+        if visible {
+            self.draw_image(&dict, &raw, resources, state);
+        }
     }
 
     /// Draw an image XObject / inline image into the unit square under CTM.
@@ -4349,6 +5134,128 @@ mod tests {
         assert_eq!((img.width, img.height), (306, 396));
         assert!(is_pdf(&basic()));
         assert!(!is_pdf(b"not a pdf"));
+    }
+
+    #[test]
+    fn optional_content_hidden_layers_do_not_paint() {
+        // Synthetic spec-built fixture (ISO 32000 \u{00a7}8.11),
+        // cross-checked with Poppler pdftoppm: the OFF layer's
+        // red rect and the hidden form's magenta rect are
+        // absent, the ON layer's green rect and the /VE
+        // membership's blue rect paint. (Poppler diverges on
+        // /Design intent and /AS usage applications, which it
+        // ignores; those are covered on the extraction side.)
+        fn make_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+            let mut pdf = b"%PDF-1.6\n".to_vec();
+            let mut offsets = Vec::new();
+            for (i, body) in objects.iter().enumerate() {
+                offsets.push(pdf.len());
+                pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+                pdf.extend_from_slice(body);
+                pdf.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = pdf.len();
+            pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+            pdf.extend_from_slice(b"0000000000 65535 f \n");
+            for off in &offsets {
+                pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            pdf
+        }
+        fn stream_obj(dict_extra: &str, data: &[u8]) -> Vec<u8> {
+            let mut out =
+                format!("<< /Length {} {dict_extra} >>\nstream\n", data.len()).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+            out
+        }
+        let content = b"1 0 0 rg /OC /Off BDC 72 650 100 40 re f EMC \
+            0 1 0 rg /OC /On BDC 72 590 100 40 re f EMC \
+            0 0 1 rg /OC /VE BDC 72 530 100 40 re f EMC \
+            /OC /On BDC /OC /Off BDC 1 0 1 rg 72 470 100 40 re f EMC EMC \
+            /HiddenForm Do /VisibleForm Do \
+            0 0 0 rg /OC /BadVE BDC 72 290 100 40 re f EMC";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R] \
+               /D << /BaseState /ON /OFF [7 0 R] >> >> >>"
+                .to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Properties << /On 6 0 R /Off 7 0 R /VE 8 0 R /BadVE 9 0 R >> \
+                             /XObject << /HiddenForm 10 0 R /VisibleForm 11 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /OCG /Name (On layer) >>".to_vec(),
+            b"<< /Type /OCG /Name (Off layer) >>".to_vec(),
+            b"<< /Type /OCMD /VE [/And 6 0 R [/Not 7 0 R]] >>".to_vec(),
+            b"<< /Type /OCMD /VE [/Xor 6 0 R 7 0 R] >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /OC 7 0 R",
+                b"1 0 1 rg 72 410 100 40 re f",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /OC 6 0 R",
+                b"1 1 0 rg 72 350 100 40 re f",
+            ),
+        ];
+        let doc = PdfDocument::open(&make_pdf(&objects)).unwrap();
+        let groups = doc.optional_content_groups();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].visible && !groups[1].visible);
+        assert_eq!(groups[1].name, "Off layer");
+        let img = doc.render_page(0, 1.0).unwrap();
+        // Rect centres: PDF y -> device y = 792 - y.
+        assert_eq!(
+            px(&img, 120, 792 - 670),
+            (255, 255, 255),
+            "OFF layer red hidden"
+        );
+        assert_eq!(
+            px(&img, 120, 792 - 610),
+            (0, 255, 0),
+            "ON layer green paints"
+        );
+        assert_eq!(
+            px(&img, 120, 792 - 550),
+            (0, 0, 255),
+            "VE membership blue paints"
+        );
+        assert_eq!(
+            px(&img, 120, 792 - 490),
+            (255, 255, 255),
+            "nested hidden magenta"
+        );
+        assert_eq!(
+            px(&img, 120, 792 - 430),
+            (255, 255, 255),
+            "hidden form magenta"
+        );
+        assert_eq!(
+            px(&img, 120, 792 - 370),
+            (255, 255, 0),
+            "visible form yellow"
+        );
+        assert_eq!(
+            px(&img, 120, 792 - 310),
+            (255, 255, 255),
+            "unsupported VE black hidden"
+        );
+        assert!(
+            doc.optional_content_warnings()
+                .iter()
+                .any(|w| w.contains("/Xor")),
+            "{:?}",
+            doc.optional_content_warnings()
+        );
     }
 
     #[test]

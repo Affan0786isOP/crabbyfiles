@@ -29,8 +29,13 @@ Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform (case and
 line operations, extraction, JSON pretty-print/minify,
 Base64/hex/URL encode-decode, and more; or its refusal for
-sensitive entries) before Apply adds a new entry; Insights shows the kind breakdown, most-copied
-entries and retention with a prune-now action.
+sensitive entries) before Apply adds a new entry; Insights
+shows the kind breakdown, most-copied entries and retention
+with a prune-now action. Headless screenshot states:
+`CRABBY_CLIPBOARD_RENDER_STATE=empty|code-filter|url-detail`
+(plus the earlier insights/search/sensitive/pinned/watch/
+revealed/a11y-focus/no-matches/manual-entry/color-detail/
+transform-preview states).
 
 ## Privacy and honest limits
 
@@ -47,7 +52,15 @@ entries and retention with a prune-now action.
   backup beside the store (`<store>.bak`, same protections,
   sensitive entries withheld from both); deleting the store
   to erase history means deleting the backup too, while an
-  in-app clear empties both.
+  in-app clear empties both. The load status line itemises
+  what did not load — unreadable lines, sensitive and
+  duplicate entries dropped, entries over the history cap
+  (once the persist layer reports them), and retention
+  pruning — including on backup recovery, counts only,
+  never contents. GUI masking re-detects sensitive-looking
+  text instead of trusting the stored flag alone, so
+  previews, accessible names, detail facts and transform
+  previews stay masked even if a flag is stale.
 - No background watcher service: Capture is on-demand and
   Watch polls only while the window is open, so copies made
   while the app is closed are not recorded.
@@ -61,7 +74,11 @@ entries and retention with a prune-now action.
 
 - `model` — entries, classification, sensitive detection,
   history with dedupe/pin/cap/search, relative times, demo
-  seed (fake token, labelled, shows masking).
+  seed (fake token, labelled, shows masking). Unpinned
+  entries are bounded by count (200) *and* by total text
+  bytes (16 MiB default byte budget, oldest unpinned
+  dropped first; pinned exempt from both, sensitive
+  entries count toward the budget while in memory).
 - `persist` — line-oriented store v2 (v1 still loads;
   source now preserved), durable atomic save (unique temp,
   fsync, rename, directory fsync), per-line corruption
@@ -81,7 +98,11 @@ entries and retention with a prune-now action.
   recovery) / Unreadable (something exists, neither copy
   readable, saving off) so no host can start empty with
   saving on over a store it never read — including a
-  corrupt backup whose primary is gone.
+  corrupt backup whose primary is gone. A save whose
+  serialised form would exceed the 64 MiB load bound
+  (possible only via many large pinned entries, which are
+  cap-exempt) is refused before either file is touched, so
+  the previous loadable store and backup survive.
 - `transform` — pure text transforms applied as new entries
   (original kept); sensitive entries are refused outright,
   so a transformed secret is never produced or persisted.

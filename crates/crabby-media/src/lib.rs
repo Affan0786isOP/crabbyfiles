@@ -47,15 +47,20 @@
 //!   reference PCM), and AAC-LC mono/stereo ADTS streams
 //!   and MP4/M4A AAC tracks play ([`mp4::index_aac_frames`]
 //!   + [`mp4::Mp4AacDecoder`], ffmpeg M4A fixtures matching
-//!   reference PCM); other AAC profiles/layouts (HE-AAC,
-//!   multichannel, Main/SSR/LTP) stay indexed-only; HE-AAC
-//!   SBR extension payloads are parsed and envelope-decoded
-//!   ([`aac_sbr`]: header/grid/dtdf, band tables,
-//!   envelope/noise Huffman data, QMF analysis/synthesis,
-//!   patch map, limiter table, dequantization and envelope
-//!   gains) and flagged unapplied; HF whitening/smoothing/
-//!   noise application, decoder wiring and PS not
-//!   implemented. ALAC-in-MP4/M4A
+//!   reference PCM); other AAC profiles/layouts (HE-AAC
+//!   v2/PS, multichannel, Main/SSR/LTP) stay indexed-only;
+//!   HE-AAC SBR extension payloads are parsed and
+//!   envelope-decoded ([`aac_sbr`]: header/grid/dtdf, band
+//!   tables, envelope/noise Huffman data, QMF
+//!   analysis/synthesis, patch map, limiter table,
+//!   dequantization, envelope gains and HF generation with
+//!   inverse filtering, gain smoothing and noise/sinusoid
+//!   addition) and wired into the ADTS decoder: implicit
+//!   SBR is probed from the first frames and decodes to
+//!   2x-rate PCM via a per-channel `SbrHfGenerator`, with
+//!   concealed SBR failures surfaced via `sbr_error`; PS
+//!   stereo reconstruction is not implemented.
+//!   ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
@@ -136,10 +141,10 @@ pub use aac_sbr::{
     apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,
     dequantize_sbr_coupled_envelope, dequantize_sbr_coupled_noise, dequantize_sbr_envelope,
     dequantize_sbr_noise, derive_sbr_band_tables, derive_sbr_limiter_bands, derive_sbr_patches,
-    parse_sbr_extension_data, sbr_qmf_prototype, SbrBandTables, SbrChannelData, SbrChannelGrid,
-    SbrDecoded, SbrEnvelopeGains, SbrExtension, SbrFrameClass, SbrHeader, SbrPatch, SbrPrevChannel,
-    SbrQmfAnalysis, SbrQmfSample, SbrQmfSynthesis, EXT_SBR_DATA, EXT_SBR_DATA_CRC,
-    SBR_SAMPLE_RATES,
+    derive_sbr_time_grid, parse_sbr_extension_data, sbr_chirp_factor, sbr_qmf_prototype,
+    SbrBandTables, SbrChannelData, SbrChannelGrid, SbrDecoded, SbrEnvelopeGains, SbrExtension,
+    SbrFrameClass, SbrHeader, SbrHfFrame, SbrHfGenerator, SbrPatch, SbrPrevChannel, SbrQmfAnalysis,
+    SbrQmfSample, SbrQmfSynthesis, SbrTimeGrid, EXT_SBR_DATA, EXT_SBR_DATA_CRC, SBR_SAMPLE_RATES,
 };
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
@@ -164,11 +169,11 @@ pub use celt::{
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use h264::{
-    parse_annex_b_access_units, parse_avcc, parse_cavlc_i_slice, parse_cavlc_slice,
-    parse_nal_header, parse_pps, parse_slice_header, parse_sps, split_annex_b,
-    split_length_prefixed, AccessUnitInfo, AvccConfig, CavlcBlock, CavlcISlice, CavlcSlice,
-    InterMbKind, IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition, NalHeader, NalType, Pps,
-    SliceHeader, SliceType, Sps, VuiParams,
+    parse_annex_b_access_units, parse_avcc, parse_cabac_i_slice, parse_cavlc_i_slice,
+    parse_cavlc_slice, parse_nal_header, parse_pps, parse_slice_header, parse_sps, split_annex_b,
+    split_length_prefixed, AccessUnitInfo, AvccConfig, CabacMacroblockInfo, CabacSlice, CavlcBlock,
+    CavlcISlice, CavlcSlice, InterMbKind, IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition,
+    NalHeader, NalType, Pps, SliceHeader, SliceType, Sps, VuiParams,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{

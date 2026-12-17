@@ -3367,6 +3367,11 @@ pub struct RestoreReport {
     /// content bytes.
     pub hardlinks_created: usize,
     pub bytes: u64,
+    /// Zero bytes seek-skipped as holes while landing restored
+    /// files (a subset of `bytes`): all-zero chunks and zero
+    /// runs in legacy plain files are not written, so sparse
+    /// sources stay sparse where the filesystem allows.
+    pub sparse_bytes: u64,
     /// Recorded empty directories created / already present.
     pub empty_dirs_created: usize,
     pub empty_dirs_skipped: usize,
@@ -3533,12 +3538,13 @@ fn land_staged_restore(temp_path: &Path, destination: &Path) -> Result<()> {
 /// landed file keeps the permissions `fs::copy` would have
 /// produced: the existing destination's on overwrite, else the
 /// snapshot file's.
-fn restore_plain_file(a: &RestoreAction) -> Result<()> {
+fn restore_plain_file(a: &RestoreAction) -> Result<u64> {
     let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<u64> {
         let mut source = fs::File::open(&a.source)?;
         let mut hasher = Sha256::new();
         let mut size = 0u64;
+        let mut holes = 0u64;
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = source.read(&mut buf)?;
@@ -3546,9 +3552,19 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
                 break;
             }
             hasher.update(&buf[..n]);
-            temp_file.write_all(&buf[..n])?;
+            // Zero runs land as holes, not written zeros (the
+            // hash above still covers every byte).
+            if buf[..n].iter().all(|&b| b == 0) {
+                use std::io::{Seek, SeekFrom};
+                temp_file.seek(SeekFrom::Current(n as i64))?;
+                holes += n as u64;
+            } else {
+                temp_file.write_all(&buf[..n])?;
+            }
             size += n as u64;
         }
+        // A trailing hole still lands at full size.
+        temp_file.set_len(size)?;
         if size != a.size || hex(&hasher.finalize()) != a.sha256_hex.to_ascii_lowercase() {
             return invalid(format!(
                 "restore refused: snapshot file {:?} does not match its manifest hash; destination untouched",
@@ -3563,7 +3579,7 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
             };
             fs::set_permissions(&temp_path, perms)?;
         }
-        Ok(())
+        Ok(holes)
     })();
     drop(temp_file);
     if let Err(e) = outcome {
@@ -3574,7 +3590,7 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    Ok(())
+    outcome
 }
 
 /// Assemble a chunked file to a temp file beside its destination,
@@ -3584,12 +3600,17 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
 /// crash or disk-full mid-copy truncated the old file). Any
 /// failure removes the temp file and leaves the destination
 /// untouched.
-fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+fn restore_chunked_file(a: &RestoreAction) -> Result<u64> {
     let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
-    let assembled = dedup::assemble_chunks(&a.source, &a.chunks, Some(&mut temp_file));
+    let assembled = dedup::assemble_chunks_sparse(&a.source, &a.chunks, &mut temp_file);
     let outcome = match assembled {
-        Ok((size, hash)) if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() => {
-            temp_file.sync_all().map_err(BackupError::from)
+        Ok((size, hash, holes))
+            if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() =>
+        {
+            temp_file
+                .sync_all()
+                .map(|()| holes)
+                .map_err(BackupError::from)
         }
         Ok(_) => invalid(format!(
             "restore refused: assembled {:?} does not match its manifest hash; destination untouched",
@@ -3609,7 +3630,7 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    Ok(())
+    outcome
 }
 
 /// Job directory owning a restore plan's snapshot, when the
@@ -4368,9 +4389,9 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 if linked {
                     report.hardlinks_created += 1;
                 } else if a.chunks.is_empty() {
-                    restore_plain_file(a)?;
+                    report.sparse_bytes += restore_plain_file(a)?;
                 } else {
-                    restore_chunked_file(a)?;
+                    report.sparse_bytes += restore_chunked_file(a)?;
                 }
                 apply_restored_metadata(a)?;
                 if !linked {
@@ -6217,6 +6238,29 @@ mod tests {
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn sparse_file_restores_with_hole_bytes_reported() {
+        let (tmp, job) = fixture();
+        let src = &job.sources[0];
+        // Mostly-zero file (VM-image shape) plus the fixture's
+        // small text files.
+        let mut data = b"header".to_vec();
+        data.extend(std::iter::repeat(0u8).take(2 * 1024 * 1024));
+        data.extend_from_slice(b"footer");
+        fs::write(src.join("vm.img"), &data).unwrap();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore-sparse");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(fs::read(target.join("0-documents/vm.img")).unwrap(), data);
+        assert!(
+            done.sparse_bytes >= 1024 * 1024,
+            "hole bytes reported: {}",
+            done.sparse_bytes
+        );
+        assert!(done.sparse_bytes <= done.bytes);
     }
 }
 

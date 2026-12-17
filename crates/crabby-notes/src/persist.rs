@@ -431,22 +431,118 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
+/// YAML double-quoted scalar. Escapes everything that could break
+/// the one-key-per-line front matter (quotes, backslashes,
+/// newlines and other control characters), so a hostile or odd
+/// title/tag can never inject extra front-matter keys.
 fn yaml_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn yaml_unquote(s: &str) -> String {
     let s = s.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else {
-        s.to_string()
+    if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
+        return s.to_string();
     }
+    let inner = &s[1..s.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(c) => out.push(c),
+                    None => {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
-/// One note as a markdown document with front matter.
+/// Split a YAML flow sequence body on commas that are not inside
+/// double quotes (exported tags are quoted, so a tag may itself
+/// contain commas/brackets). Backslash escapes inside quotes are
+/// kept verbatim for `yaml_unquote`.
+fn split_flow_items(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if in_quotes => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            ',' if !in_quotes => items.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() || !items.is_empty() {
+        items.push(cur);
+    }
+    items
+}
+
+/// RFC 3339 UTC timestamp (`2026-12-17T15:04:05Z`) from Unix
+/// seconds, for human-readable front matter alongside the epoch
+/// fields the importer round-trips.
+fn rfc3339_utc(unix: i64) -> String {
+    let secs = unix.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        crate::civil_date(unix),
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// One note as a markdown document with front matter. The body
+/// is written verbatim, so checklist items (`- [ ]` / `- [x]`)
+/// and `[[wiki links]]` survive export unchanged and re-import
+/// as the same markdown source.
 pub fn export_note_markdown(store: &Store, note: &Note) -> String {
     let mut out = String::from("---\n");
     out.push_str(&format!("title: {}\n", yaml_quote(note.display_title())));
@@ -454,16 +550,27 @@ pub fn export_note_markdown(store: &Store, note: &Note) -> String {
         out.push_str(&format!("notebook: {}\n", yaml_quote(&nb.name)));
     }
     if !note.tags.is_empty() {
-        out.push_str(&format!("tags: [{}]\n", note.tags.join(", ")));
+        let tags: Vec<String> = note.tags.iter().map(|t| yaml_quote(t)).collect();
+        out.push_str(&format!("tags: [{}]\n", tags.join(", ")));
     }
     out.push_str(&format!("pinned: {}\n", note.pinned));
     out.push_str(&format!("archived: {}\n", note.archived));
     out.push_str(&format!("created_at: {}\n", note.created_at));
+    out.push_str(&format!(
+        "created: {}\n",
+        yaml_quote(&rfc3339_utc(note.created_at))
+    ));
     out.push_str(&format!("updated_at: {}\n", note.updated_at));
+    out.push_str(&format!(
+        "updated: {}\n",
+        yaml_quote(&rfc3339_utc(note.updated_at))
+    ));
     for att in &note.attachments {
         out.push_str(&format!(
             "attachment: {} ({} bytes, {})\n",
-            att.relative_path, att.size_bytes, att.mime
+            yaml_quote(&att.relative_path),
+            att.size_bytes,
+            att.mime
         ));
     }
     out.push_str("---\n\n");
@@ -558,8 +665,8 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                     "notebook" => notebook_name = Some(yaml_unquote(value)),
                     "tags" => {
                         let inner = value.trim_start_matches('[').trim_end_matches(']');
-                        tags = inner
-                            .split(',')
+                        tags = split_flow_items(inner)
+                            .iter()
                             .map(|t| normalize_tag(&yaml_unquote(t)))
                             .filter(|t| !t.is_empty())
                             .collect();
@@ -647,6 +754,11 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     id
 }
 
+fn export_notes_markdown<'a>(
+    store: &Store,
+    dir: &Path,
+    notes: impl Iterator<Item = &'a Note>,
+) -> Result<Vec<PathBuf>> {
 /// What an export-all run wrote: the note files, the attachment
 /// files copied alongside them, and the attachment paths that
 /// could not be copied (missing on disk, or an unsafe recorded
@@ -700,6 +812,8 @@ pub fn export_all_markdown_with_attachments(
     std::fs::create_dir_all(dir)?;
     let mut report = ExportReport::default();
     let mut used: HashSet<String> = HashSet::new();
+    let mut written = Vec::new();
+    for note in notes {
     let mut copied: HashSet<PathBuf> = HashSet::new();
     for note in store.notes.iter().filter(|n| !n.trashed) {
         let base = slugify(note.display_title());
@@ -738,6 +852,44 @@ pub fn export_all_markdown_with_attachments(
         }
     }
     Ok(report)
+}
+
+/// Export every non-trashed note (archived included, flagged in
+/// front matter) to `<dir>/<slug>.md`, suffixing `-2`, `-3`, …
+/// on slug collisions. Returns the written paths.
+pub fn export_all_markdown(store: &Store, dir: &Path) -> Result<Vec<PathBuf>> {
+    export_notes_markdown(store, dir, store.notes.iter().filter(|n| !n.trashed))
+}
+
+/// Export every live note (neither archived nor trashed) to
+/// `<dir>/<slug>.md`. Returns the written paths.
+pub fn export_live_markdown(store: &Store, dir: &Path) -> Result<Vec<PathBuf>> {
+    export_notes_markdown(
+        store,
+        dir,
+        store.notes.iter().filter(|n| !n.trashed && !n.archived),
+    )
+}
+
+/// Export the live notes of one notebook (archived/trashed notes
+/// filed under it stay behind) to `<dir>/<slug>.md`. An unknown
+/// notebook id exports nothing and writes no directory.
+pub fn export_notebook_markdown(
+    store: &Store,
+    notebook_id: Id,
+    dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    if store.notebook(notebook_id).is_none() {
+        return Ok(Vec::new());
+    }
+    export_notes_markdown(
+        store,
+        dir,
+        store
+            .notes
+            .iter()
+            .filter(|n| n.notebook_id == Some(notebook_id) && !n.trashed && !n.archived),
+    )
 }
 
 /// Import every `.md` / `.markdown` file directly inside `dir`
@@ -943,6 +1095,85 @@ mod tests {
         assert_eq!(ids.len(), written.len());
         assert!(fresh.notes.iter().any(|n| n.pinned));
         assert!(fresh.notebooks.iter().any(|n| n.name == "Personal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_export_escapes_front_matter_and_roundtrips() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work \"Q\" \\ notes\npinned: true", 0x2f6fed);
+        let id = s.create_note(
+            "Title \"x\" \\ y\narchived: true",
+            "- [x] done\n- [ ] open\n\nSee [[Other Note]] and [[A|alias]].\n",
+            Some(nb),
+            1_700_000_000,
+        );
+        // Tags are stored normalized; commas/brackets/quotes in a
+        // tag must not split the flow sequence on re-import.
+        s.add_tag(id, "deep,work", 1_700_000_000);
+        s.add_tag(id, "a]b\"c", 1_700_000_000);
+        let note = s.note(id).unwrap().clone();
+        let md = export_note_markdown(&s, &note);
+        // No injected front-matter keys: exactly one pinned/archived.
+        assert_eq!(md.matches("\npinned:").count(), 1, "{md}");
+        assert_eq!(md.matches("\narchived:").count(), 1, "{md}");
+        assert!(md.contains("created: \"2023-11-14T22:13:20Z\""), "{md}");
+        // Checklist + wiki links verbatim in the body.
+        assert!(md.contains("- [x] done\n- [ ] open\n"));
+        assert!(md.contains("[[Other Note]] and [[A|alias]]"));
+        let imported = parse_imported_markdown(&md, "fallback");
+        assert_eq!(imported.title, note.title);
+        assert_eq!(
+            imported.notebook_name.as_deref(),
+            Some("Work \"Q\" \\ notes\npinned: true")
+        );
+        assert_eq!(imported.tags, note.tags);
+        assert!(!imported.pinned && !imported.archived, "no key injection");
+        assert_eq!(imported.body, note.body);
+        // Unquoted legacy tags still import.
+        let legacy = parse_imported_markdown("---\ntitle: T\ntags: [one, two]\n---\n\nbody\n", "f");
+        assert_eq!(legacy.tags, vec!["one".to_string(), "two".to_string()]);
+    }
+
+    #[test]
+    fn notebook_and_live_export_skip_archived_and_trashed() {
+        let dir = std::env::temp_dir().join(format!("crabby-notes-nb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work", 0x2f6fed);
+        let other = s.create_notebook("Home", 0x00aa00);
+        let live = s.create_note("Live", "a\n", Some(nb), 10);
+        let arch = s.create_note("Archived", "b\n", Some(nb), 10);
+        s.set_archived(arch, true, 11);
+        let trash = s.create_note("Trashed", "c\n", Some(nb), 10);
+        s.trash(trash, 11);
+        s.create_note("Elsewhere", "d\n", Some(other), 10);
+        s.create_note("Unfiled", "e\n", None, 10);
+        let _ = live;
+
+        let written = export_notebook_markdown(&s, nb, &dir.join("nb")).unwrap();
+        assert_eq!(written.len(), 1);
+        assert!(written[0].ends_with("live.md"));
+        // Unknown notebook: no paths, no directory created.
+        let missing = dir.join("missing");
+        assert!(export_notebook_markdown(&s, 999_999, &missing)
+            .unwrap()
+            .is_empty());
+        assert!(!missing.exists());
+
+        let live_written = export_live_markdown(&s, &dir.join("live")).unwrap();
+        assert_eq!(live_written.len(), 3, "live + elsewhere + unfiled");
+        // export_all keeps its documented semantics: archived in,
+        // trashed out.
+        let all_written = export_all_markdown(&s, &dir.join("all")).unwrap();
+        assert_eq!(all_written.len(), 4);
+
+        // Notebook export re-imports into the same notebook name.
+        let mut fresh = Store::new();
+        let ids = import_markdown_dir(&mut fresh, &dir.join("nb"), 99).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(fresh.notes[0].title, "Live");
+        assert!(fresh.notebooks.iter().any(|n| n.name == "Work"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

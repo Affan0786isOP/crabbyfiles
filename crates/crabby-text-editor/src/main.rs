@@ -212,11 +212,88 @@ struct RefRow {
 /// F2 rename prompt: the symbol as seeded (prepareRename
 /// placeholder/range text, else word at caret), the editable
 /// new name, and the origin the rename request must use even
-/// though the prompt is modal.
+/// though the prompt is modal. `text_hash` fingerprints the
+/// document the prompt was opened on: if the text changes
+/// under the modal (external reload), the recorded position
+/// may no longer name the same symbol and submit cancels
+/// instead of renaming whatever moved there.
 struct RenamePrompt {
     old: String,
     uri: String,
     position: LspPosition,
+    text_hash: u64,
+}
+
+/// Longest rename name accepted, seeded or typed. Real symbol
+/// names are far shorter; this bounds what a broken server
+/// placeholder or a paste can put in the prompt / request.
+const MAX_RENAME_NAME_CHARS: usize = 256;
+
+/// A rename name must be one non-empty token: no whitespace or
+/// control characters, bounded length. (Qualified names with
+/// punctuation such as `foo::bar` stay allowed; whether the
+/// name is legal in the language is the server's call.)
+fn validate_rename_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("type a new name (Esc cancels)".into());
+    }
+    if name.chars().count() > MAX_RENAME_NAME_CHARS {
+        return Err(format!(
+            "the new name is over {MAX_RENAME_NAME_CHARS} characters"
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("the new name cannot contain whitespace or control characters".into());
+    }
+    Ok(())
+}
+
+/// FNV-1a fingerprint of a document's text, for stale-prompt
+/// detection. Not a security hash; equality is all we need.
+fn rename_text_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Validate a prepareRename answer against the live document
+/// before seeding the prompt from it. The range must be a
+/// single-line, non-empty token containing the caret, and the
+/// placeholder a plausible name; anything else (a range
+/// elsewhere, spanning lines, or a placeholder with spaces)
+/// is ignored and the caller falls back to the word at the
+/// caret. Returns (seed, selection byte range to highlight).
+fn valid_prepare_seed(
+    text: &str,
+    range: Option<LspRange>,
+    placeholder: Option<&str>,
+    caret: LspPosition,
+) -> Option<(String, Option<(usize, usize)>)> {
+    let selection = range.and_then(|range| {
+        if range.start.line != range.end.line
+            || range.start.line != caret.line
+            || range.start >= range.end
+            || caret < range.start
+            || caret > range.end
+        {
+            return None;
+        }
+        let start = position_to_offset(text, range.start);
+        let end = position_to_offset(text, range.end);
+        let slice = text.get(start..end)?;
+        validate_rename_name(slice).ok()?;
+        Some((start, end, slice.to_string()))
+    });
+    if let Some(placeholder) = placeholder.filter(|p| validate_rename_name(p).is_ok()) {
+        return Some((
+            placeholder.to_string(),
+            selection.map(|(start, end, _)| (start, end)),
+        ));
+    }
+    selection.map(|(start, end, slice)| (slice, Some((start, end))))
 }
 
 struct RefsPanel {
@@ -1297,6 +1374,30 @@ impl App {
         }
     }
 
+    /// didOpen/didChange for every file-backed tab, not just the
+    /// active one. Rename is workspace-wide: without this the
+    /// server computes edits for other tabs from whatever text
+    /// it last saw (possibly the on-disk text, missing unsaved
+    /// edits), and the returned ranges land in the wrong place.
+    /// The client dedupes unchanged text, so this is cheap.
+    fn lsp_sync_all_tabs(&mut self) {
+        let docs: Vec<(String, Language, String)> = self
+            .editor
+            .tabs
+            .iter()
+            .filter_map(|doc| {
+                doc.path
+                    .as_ref()
+                    .map(|path| (uri_for_path(path), doc.language(), doc.text.clone()))
+            })
+            .collect();
+        if let Some(client) = &mut self.lsp {
+            for (uri, language, text) in &docs {
+                let _ = client.did_open(uri, *language, text);
+            }
+        }
+    }
+
     /// Drain server notifications; true when the UI should redraw.
     fn lsp_poll(&mut self) -> bool {
         let Some(client) = &mut self.lsp else {
@@ -1651,7 +1752,9 @@ impl App {
             self.lsp_no_server();
             return;
         }
-        self.lsp_sync_active();
+        // Rename is workspace-wide: every tab's live text must
+        // reach the server before it computes anything.
+        self.lsp_sync_all_tabs();
         let client = self.lsp.as_mut().expect("checked above");
         if !client.supports_rename() {
             self.status = "Language server does not offer rename".into();
@@ -1677,21 +1780,21 @@ impl App {
                 }
             }
         }
-        if seed.is_none() {
-            if let Some(range) = range {
-                let doc = self.editor.doc();
-                let (start, end) = (
-                    position_to_offset(&doc.text, range.start),
-                    position_to_offset(&doc.text, range.end),
-                );
-                if end > start && !doc.text[start..end].contains('\n') {
-                    seed = Some(doc.text[start..end].to_string());
-                }
+        // Only seed from the server's answer when it checks out
+        // against the live document (single-line token at the
+        // caret, plausible placeholder); otherwise fall back to
+        // the word at the caret below.
+        let prepared = {
+            let doc = self.editor.doc();
+            valid_prepare_seed(&doc.text, range, seed.as_deref(), pos)
+        };
+        let mut selection: Option<(usize, usize)> = None;
+        let seed = match prepared {
+            Some((seed, sel)) => {
+                selection = sel;
+                seed
             }
-        }
-        let seed = match seed {
-            Some(seed) if !seed.is_empty() => seed,
-            _ => {
+            None => {
                 let word = self.symbol_at_caret();
                 // symbol_at_caret falls back to "symbol" off-word.
                 let doc = self.editor.doc();
@@ -1711,25 +1814,19 @@ impl App {
                 word
             }
         };
-        if let Some(range) = range {
-            let doc = self.editor.doc();
-            let (start, end) = (
-                position_to_offset(&doc.text, range.start),
-                position_to_offset(&doc.text, range.end),
-            );
-            if end > start {
-                let doc = self.editor.doc_mut();
-                doc.move_to(end, false);
-                doc.anchor = start;
-                doc.reseed_multi();
-                self.reveal_caret();
-            }
+        if let Some((start, end)) = selection {
+            let doc = self.editor.doc_mut();
+            doc.move_to(end, false);
+            doc.anchor = start;
+            doc.reseed_multi();
+            self.reveal_caret();
         }
         self.rename_text = seed.clone();
         self.rename = Some(RenamePrompt {
             old: seed.clone(),
             uri,
             position: pos,
+            text_hash: rename_text_hash(&self.editor.doc().text),
         });
         self.focus = Focus::Rename;
         self.status = format!(
@@ -1745,14 +1842,15 @@ impl App {
             self.focus = Focus::Editor;
             return;
         };
-        let (old, uri, pos) = (prompt.old.clone(), prompt.uri.clone(), prompt.position);
+        let (old, uri, pos, text_hash) = (
+            prompt.old.clone(),
+            prompt.uri.clone(),
+            prompt.position,
+            prompt.text_hash,
+        );
         let new_name = self.rename_text.trim().to_string();
-        if new_name.is_empty() {
-            self.status = "Rename: type a new name (Esc cancels)".into();
-            return;
-        }
-        if new_name.chars().any(char::is_whitespace) {
-            self.status = "Rename: the new name cannot contain whitespace".into();
+        if let Err(e) = validate_rename_name(&new_name) {
+            self.status = format!("Rename: {e}");
             return;
         }
         if new_name == old {
@@ -1767,11 +1865,32 @@ impl App {
             self.status = "Rename cancelled: the active file changed".into();
             return;
         }
-        self.lsp_sync_active();
+        if rename_text_hash(&self.editor.doc().text) != text_hash {
+            // The document changed under the modal prompt (e.g.
+            // an external reload): the recorded position may now
+            // name a different symbol. Cancel rather than rename
+            // whatever moved there; F2 again re-seeds honestly.
+            self.rename = None;
+            self.focus = Focus::Editor;
+            self.status =
+                "Rename cancelled: the document changed since the prompt opened (F2 to retry)"
+                    .into();
+            return;
+        }
+        self.lsp_sync_all_tabs();
         let Some(client) = &mut self.lsp else {
             self.lsp_no_server();
             return;
         };
+        if !client.supports_rename() {
+            // Withdrawn (dynamic unregister) while the prompt was
+            // open: a server that no longer offers rename is not
+            // asked.
+            self.rename = None;
+            self.focus = Focus::Editor;
+            self.status = "Rename cancelled: the language server withdrew rename".into();
+            return;
+        }
         let edit = match client.rename(&uri, pos, &new_name, Duration::from_secs(10)) {
             Ok(edit) => edit,
             Err(e) => {
@@ -1784,6 +1903,25 @@ impl App {
             self.focus = Focus::Editor;
             self.status = format!("Server returned no edits for '{old}'");
             return;
+        }
+        // Refuse edits computed against a stale document version:
+        // if the server pinned a version for a file, it must be
+        // the version we last sent for that file. A pinned
+        // version for a file we never opened cannot be verified
+        // either. The prompt stays open so Enter can retry once
+        // the server catches up. Unversioned edits still go
+        // through the full text validation in apply.
+        if let Some(client) = &self.lsp {
+            for (edit_uri, version) in &edit.versions {
+                if let Some(version) = version {
+                    if client.document_version(edit_uri) != Some(*version) {
+                        self.status = format!(
+                            "Rename refused, nothing changed: server edit for {edit_uri} is for document version {version}, which is not the current text (Enter to retry)"
+                        );
+                        return;
+                    }
+                }
+            }
         }
         match self.apply_workspace_edit(&edit) {
             Ok((files, edits, sync)) => {
@@ -1814,14 +1952,23 @@ impl App {
     /// edits validated against that text before any tab
     /// mutates. Closed files open as new tabs — rename never
     /// writes to disk silently; touched tabs stay dirty, one
-    /// undo step each. Returns (files, edits, docs to re-sync
-    /// with the server).
+    /// undo step each. A broken/hostile server cannot make this
+    /// open unbounded tabs or read unbounded files: closed-file
+    /// count and bytes are capped, and a file open in two tabs
+    /// refuses (only one tab could be edited; the other would
+    /// silently keep the old name). Returns (files, edits, docs
+    /// to re-sync with the server).
     fn apply_workspace_edit(
         &mut self,
         edit: &LspWorkspaceEdit,
     ) -> Result<(usize, usize, Vec<(String, Language, String)>), String> {
+        /// Caps on closed files one rename may open as tabs.
+        const MAX_RENAME_NEW_TABS: usize = 64;
+        const MAX_RENAME_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_RENAME_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
         struct Plan {
             path: PathBuf,
+            canon: PathBuf,
             tab: Option<usize>,
             loaded: Option<Document>,
             new_text: String,
@@ -1829,28 +1976,85 @@ impl App {
             anchor: usize,
         }
         let mut plans: Vec<Plan> = Vec::new();
+        let mut new_tabs = 0usize;
+        let mut read_bytes = 0u64;
         for (uri, edits) in &edit.changes {
             let path = path_for_uri(uri)
                 .ok_or_else(|| format!("rename edit is not a local file: {uri}"))?;
             let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if plans.iter().any(|plan: &Plan| {
-                std::fs::canonicalize(&plan.path).unwrap_or_else(|_| plan.path.clone()) == canon
-            }) {
+            if plans.iter().any(|plan: &Plan| plan.canon == canon) {
                 return Err(format!("rename edits {} twice", path.display()));
             }
-            let tab = self.editor.tabs.iter().position(|doc| {
-                doc.path.as_ref().is_some_and(|p| {
-                    std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon
+            let matching: Vec<usize> = self
+                .editor
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| {
+                    doc.path.as_ref().is_some_and(|p| {
+                        std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon
+                    })
                 })
-            });
+                .map(|(i, _)| i)
+                .collect();
+            if matching.len() > 1 {
+                return Err(format!(
+                    "{} is open in {} tabs; close the duplicates and rename again",
+                    path.display(),
+                    matching.len()
+                ));
+            }
+            let tab = matching.first().copied();
             let (text, loaded, cursor, anchor) = match tab {
                 Some(i) => {
                     let doc = &self.editor.tabs[i];
                     (doc.text.clone(), None, doc.cursor, doc.anchor)
                 }
                 None => {
-                    let bytes = std::fs::read(&path)
+                    new_tabs += 1;
+                    if new_tabs > MAX_RENAME_NEW_TABS {
+                        return Err(format!(
+                            "rename would open over {MAX_RENAME_NEW_TABS} new tabs; refused, nothing changed"
+                        ));
+                    }
+                    // Bounded read: metadata first, then a capped
+                    // reader so a file growing under us (or a
+                    // special file) cannot balloon memory.
+                    let meta = std::fs::metadata(&path)
                         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "rename edit is not a regular file: {}",
+                            path.display()
+                        ));
+                    }
+                    if meta.len() > MAX_RENAME_FILE_BYTES {
+                        return Err(format!(
+                            "{} is over the {} MiB rename limit; open it first and rename again",
+                            path.display(),
+                            MAX_RENAME_FILE_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    read_bytes += meta.len();
+                    if read_bytes > MAX_RENAME_TOTAL_BYTES {
+                        return Err(format!(
+                            "rename would read over {} MiB of closed files; refused, nothing changed",
+                            MAX_RENAME_TOTAL_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    use std::io::Read as _;
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&path)
+                        .and_then(|file| {
+                            file.take(MAX_RENAME_FILE_BYTES + 1).read_to_end(&mut bytes)
+                        })
+                        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+                    if bytes.len() as u64 > MAX_RENAME_FILE_BYTES {
+                        return Err(format!(
+                            "{} grew past the rename size limit; refused",
+                            path.display()
+                        ));
+                    }
                     let doc = Document::from_bytes(path.clone(), &bytes)?;
                     (doc.text.clone(), Some(doc), 0, 0)
                 }
@@ -1864,6 +2068,7 @@ impl App {
             let anchor = map_offset_through_edits(&text, edits, anchor).unwrap_or(anchor);
             plans.push(Plan {
                 path,
+                canon,
                 tab,
                 loaded,
                 new_text,
@@ -4257,6 +4462,7 @@ Outline + minimap: click to jump/scroll."
                 line: 11,
                 character: 13,
             },
+            text_hash: rename_text_hash(&app.editor.doc().text),
         });
         app.rename_text = "open_document".into();
         app.focus = Focus::Rename;
@@ -5172,6 +5378,12 @@ fn handle_key(
         }
         Key::Left => app.editor.doc_mut().move_left(m.shift),
         Key::Right => app.editor.doc_mut().move_right(m.shift),
+        Key::Up if app.editor.doc().multi.is_multi() => {
+            app.editor.doc_mut().multi_move_vertical(-1, m.shift)
+        }
+        Key::Down if app.editor.doc().multi.is_multi() => {
+            app.editor.doc_mut().multi_move_vertical(1, m.shift)
+        }
         Key::Up => app.editor.doc_mut().move_vertical(-1, m.shift),
         Key::Down => app.editor.doc_mut().move_vertical(1, m.shift),
         Key::Home => app.editor.doc_mut().move_home(m.shift),
@@ -5326,6 +5538,7 @@ mod a11y_tests {
                 line: 11,
                 character: 13,
             },
+            text_hash: rename_text_hash(&app.editor.doc().text),
         });
         app.rename_text = "open_document".into();
         app.focus = Focus::Rename;
@@ -5466,6 +5679,7 @@ mod render_state_tests {
         app.editor.active = 0;
         let tabs_before = app.editor.tabs.len();
         let edit = LspWorkspaceEdit {
+            versions: Vec::new(),
             changes: vec![
                 rename_edit(&uri_for_path(&a), 0, 3, 7, "close"),
                 rename_edit(&uri_for_path(&b), 0, 0, 4, "close"),
@@ -5505,6 +5719,7 @@ mod render_state_tests {
         // Valid edit for a.rs, out-of-bounds for b.rs: whole
         // rename refuses, a.rs untouched, no b.rs tab opened.
         let edit = LspWorkspaceEdit {
+            versions: Vec::new(),
             changes: vec![
                 rename_edit(&uri_for_path(&a), 0, 3, 7, "close"),
                 rename_edit(&uri_for_path(&b), 9, 0, 4, "close"),
@@ -5517,9 +5732,108 @@ mod render_state_tests {
         assert_eq!(app.editor.tabs.len(), tabs_before);
         // Non-file URI refuses too.
         let edit = LspWorkspaceEdit {
+            versions: Vec::new(),
             changes: vec![rename_edit("untitled:Untitled-1", 0, 0, 4, "close")],
         };
         assert!(app.apply_workspace_edit(&edit).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_name_and_prepare_seed_validation() {
+        assert!(validate_rename_name("open_document").is_ok());
+        assert!(validate_rename_name("foo::bar").is_ok());
+        for bad in ["", "two words", "a\tb", "a\u{7}b", &"x".repeat(257)] {
+            assert!(validate_rename_name(bad).is_err(), "{bad:?}");
+        }
+        let text = "fn open() {}\nopen();\n";
+        let caret = LspPosition {
+            line: 0,
+            character: 4,
+        };
+        let range = LspRange {
+            start: LspPosition {
+                line: 0,
+                character: 3,
+            },
+            end: LspPosition {
+                line: 0,
+                character: 7,
+            },
+        };
+        // Good range + placeholder seeds and selects the token.
+        let (seed, sel) = valid_prepare_seed(text, Some(range), Some("open"), caret).unwrap();
+        assert_eq!(seed, "open");
+        assert_eq!(sel, Some((3, 7)));
+        // Range not containing the caret is ignored entirely.
+        let elsewhere = LspRange {
+            start: LspPosition {
+                line: 1,
+                character: 0,
+            },
+            end: LspPosition {
+                line: 1,
+                character: 4,
+            },
+        };
+        assert_eq!(valid_prepare_seed(text, Some(elsewhere), None, caret), None);
+        // Multi-line range and whitespace placeholder both fall
+        // back (None here: caller uses the word at the caret).
+        let multiline = LspRange {
+            start: range.start,
+            end: LspPosition {
+                line: 1,
+                character: 4,
+            },
+        };
+        assert_eq!(
+            valid_prepare_seed(text, Some(multiline), Some("two words"), caret),
+            None
+        );
+        // A valid placeholder with no range still seeds (the
+        // {range, placeholder} / defaultBehavior shapes).
+        let (seed, sel) = valid_prepare_seed(text, None, Some("open"), caret).unwrap();
+        assert_eq!((seed.as_str(), sel), ("open", None));
+        // Hash distinguishes changed text (stale-prompt check).
+        assert_ne!(rename_text_hash(text), rename_text_hash("fn close() {}\n"));
+        assert_eq!(rename_text_hash(text), rename_text_hash(text));
+    }
+
+    #[test]
+    fn workspace_edit_refuses_duplicate_tabs_and_oversized_closed_file() {
+        let dir = std::env::temp_dir().join(format!("crabby-rename-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.rs");
+        std::fs::write(&a, "fn open() {}\n").unwrap();
+        let mut app = demo_app(ThemeKind::Dark);
+        app.editor.tabs[0] =
+            crabby_text_editor::Document::from_path(a.clone(), "fn open() {}\n".into());
+        app.editor
+            .tabs
+            .push(crabby_text_editor::Document::from_path(
+                a.clone(),
+                "fn open() {}\n".into(),
+            ));
+        app.editor.active = 0;
+        let edit = LspWorkspaceEdit {
+            versions: Vec::new(),
+            changes: vec![rename_edit(&uri_for_path(&a), 0, 3, 7, "close")],
+        };
+        let err = app.apply_workspace_edit(&edit).unwrap_err();
+        assert!(err.contains("2 tabs"), "{err}");
+        assert_eq!(app.editor.tabs[0].text, "fn open() {}\n");
+        // Oversized closed file refuses before reading it whole.
+        app.editor.tabs.pop();
+        let big = dir.join("big.rs");
+        std::fs::write(&big, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        let edit = LspWorkspaceEdit {
+            versions: Vec::new(),
+            changes: vec![rename_edit(&uri_for_path(&big), 0, 0, 1, "y")],
+        };
+        let tabs_before = app.editor.tabs.len();
+        let err = app.apply_workspace_edit(&edit).unwrap_err();
+        assert!(err.contains("rename limit"), "{err}");
+        assert_eq!(app.editor.tabs.len(), tabs_before);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

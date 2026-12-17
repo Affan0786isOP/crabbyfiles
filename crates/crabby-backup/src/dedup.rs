@@ -31,6 +31,17 @@
 //!   it without the job's `chunks/` store loses the chunked files'
 //!   bytes (verify reports them missing; it never invents data).
 //!   Back up / move the whole `<job-id>/` folder.
+//! - All-zero chunks are stored and restored as holes: ingest
+//!   `set_len`s a zero chunk instead of writing it, and restore
+//!   seeks over zero chunks (and zero runs in legacy plain
+//!   files) instead of writing them, so a sparse source (VM
+//!   image, database file) does not allocate its zero regions
+//!   again on restore. The bytes are still read and
+//!   hash-verified chunk by chunk; only the writes are skipped.
+//!   Whether a hole actually saves allocation is the
+//!   filesystem's call (ext4/APFS yes; NTFS needs a sparse flag
+//!   std cannot set, tmpfs stores pages either way), and holes
+//!   are chunk-granular (16-256 KiB), not extent-exact.
 //! - Chunks are plain (not encrypted, not compressed), like the
 //!   snapshot folders before them; `.crabenc` remains the
 //!   encryption layer for exports.
@@ -50,7 +61,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -234,7 +245,14 @@ fn store_chunk(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<bool> {
     let temp = fanout.join(format!(".tmp-{sha256_hex}-{}-{seq}", std::process::id()));
     {
         let mut f = fs::File::create(&temp)?;
-        f.write_all(chunk)?;
+        if chunk.iter().all(|&b| b == 0) {
+            // Zero chunk as a hole (see crate docs): same length,
+            // same bytes on read, no allocation where the
+            // filesystem supports sparse files.
+            f.set_len(chunk.len() as u64)?;
+        } else {
+            f.write_all(chunk)?;
+        }
         f.sync_all()?;
     }
     match fs::rename(&temp, &path) {
@@ -334,8 +352,54 @@ pub fn assemble_chunks(
     refs: &[ChunkRef],
     mut out: Option<&mut dyn Write>,
 ) -> std::result::Result<(u64, String), ChunkFault> {
+    let (total, hash, _) = assemble_inner(store, refs, &mut |bytes| match out.as_deref_mut() {
+        Some(w) => w
+            .write_all(bytes)
+            .map(|()| 0)
+            .map_err(|_| ChunkFault::Corrupt),
+        None => Ok(0),
+    })?;
+    Ok((total, hash))
+}
+
+/// Like [`assemble_chunks`], but writing to a fresh file with
+/// all-zero chunks seek-skipped as holes instead of written
+/// (see crate docs). `out` must be empty and positioned at 0;
+/// its length is set to the assembled total so a trailing zero
+/// chunk still lands at full size. Returns total size,
+/// whole-file SHA-256, and the hole bytes skipped. Every chunk
+/// is still read and hash-verified exactly as in
+/// [`assemble_chunks`] — a corrupt zero chunk (non-zero bytes
+/// under a zero chunk's hash) is refused, never skipped.
+pub fn assemble_chunks_sparse(
+    store: &Path,
+    refs: &[ChunkRef],
+    out: &mut fs::File,
+) -> std::result::Result<(u64, String, u64), ChunkFault> {
+    let (total, hash, holes) = assemble_inner(store, refs, &mut |bytes| {
+        if !bytes.is_empty() && bytes.iter().all(|&b| b == 0) {
+            out.seek(SeekFrom::Current(bytes.len() as i64))
+                .map_err(|_| ChunkFault::Corrupt)?;
+            Ok(bytes.len() as u64)
+        } else {
+            out.write_all(bytes).map_err(|_| ChunkFault::Corrupt)?;
+            Ok(0)
+        }
+    })?;
+    out.set_len(total).map_err(|_| ChunkFault::Corrupt)?;
+    Ok((total, hash, holes))
+}
+
+/// Shared assembly: verify each chunk, hand its bytes to `sink`,
+/// sum the hole bytes the sink reports skipping.
+fn assemble_inner(
+    store: &Path,
+    refs: &[ChunkRef],
+    sink: &mut dyn FnMut(&[u8]) -> std::result::Result<u64, ChunkFault>,
+) -> std::result::Result<(u64, String, u64), ChunkFault> {
     let mut file_hasher = Sha256::new();
     let mut total = 0u64;
+    let mut holes = 0u64;
     for r in refs {
         let path = chunk_path(store, &r.sha256_hex).map_err(|_| ChunkFault::Corrupt)?;
         if fs::symlink_metadata(&path)
@@ -356,11 +420,9 @@ pub fn assemble_chunks(
         }
         file_hasher.update(&bytes);
         total += bytes.len() as u64;
-        if let Some(w) = out.as_deref_mut() {
-            w.write_all(&bytes).map_err(|_| ChunkFault::Corrupt)?;
-        }
+        holes += sink(&bytes)?;
     }
-    Ok((total, hex(&file_hasher.finalize())))
+    Ok((total, hex(&file_hasher.finalize()), holes))
 }
 
 // ---------------------------------------------------------------- GC
@@ -867,5 +929,68 @@ mod tests {
         run_backup(&job, 1_765_000_000).unwrap();
         fs::create_dir_all(job.snapshots_dir().join(".partial-20990101-000000")).unwrap();
         assert!(plan_gc(&job).is_err());
+    }
+
+    #[test]
+    fn sparse_zero_chunks_ingest_and_assemble_as_holes() {
+        let tmp = TempDir::new("sparse");
+        let store = tmp.path().join("chunks");
+        let src = tmp.path().join("vm.img");
+        // Data, a long zero region, data, trailing zeros: the
+        // trailing hole must still land at full size.
+        let mut data = sample_bytes(40 * 1024, 11);
+        data.extend(std::iter::repeat(0u8).take(1024 * 1024));
+        data.extend(sample_bytes(40 * 1024, 12));
+        data.extend(std::iter::repeat(0u8).take(512 * 1024));
+        fs::write(&src, &data).unwrap();
+        let (refs, size, hash, _) = ingest_file(&store, &src).unwrap();
+        assert_eq!(size, data.len() as u64);
+        // Zero chunks were stored (readable at full length).
+        assert!(refs.iter().any(|r| r.len as usize >= CHUNK_MIN_LEN));
+        let out_path = tmp.path().join("restored.img");
+        let mut out = fs::File::create(&out_path).unwrap();
+        let (total, assembled_hash, holes) =
+            assemble_chunks_sparse(&store, &refs, &mut out).unwrap();
+        drop(out);
+        assert_eq!(total, data.len() as u64);
+        assert_eq!(assembled_hash, hash);
+        assert!(
+            holes >= 1024 * 1024,
+            "zero regions should be holes, got {holes}"
+        );
+        assert_eq!(fs::read(&out_path).unwrap(), data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Where the filesystem supports holes, allocated
+            // blocks are far below the logical size. tmpfs
+            // reports 0 blocks, which also satisfies this.
+            let allocated = fs::metadata(&out_path).unwrap().blocks() * 512;
+            assert!(
+                allocated < data.len() as u64 / 2,
+                "allocated {allocated} for {} logical",
+                data.len()
+            );
+        }
+        // A corrupt zero chunk is refused, never skipped: write
+        // non-zero bytes under a zero chunk's hash name.
+        let zero_ref = refs
+            .iter()
+            .find(|r| {
+                fs::read(chunk_path(&store, &r.sha256_hex).unwrap())
+                    .map(|b| !b.is_empty() && b.iter().all(|&x| x == 0))
+                    .unwrap_or(false)
+            })
+            .expect("a zero chunk exists")
+            .clone();
+        let victim = chunk_path(&store, &zero_ref.sha256_hex).unwrap();
+        let mut bad = vec![0u8; zero_ref.len as usize];
+        bad[0] = 1;
+        fs::write(&victim, &bad).unwrap();
+        let mut sink = fs::File::create(tmp.path().join("nope.img")).unwrap();
+        assert_eq!(
+            assemble_chunks_sparse(&store, &refs, &mut sink),
+            Err(ChunkFault::Corrupt)
+        );
     }
 }

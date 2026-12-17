@@ -51,6 +51,83 @@ use ui::ThemeKind;
 
 const TABS: [&str; 5] = ["Clock", "Stopwatch", "Timer", "Alarms", "Focus"];
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+/// GUI caps matching the agent facade (200 alarms/timers), so
+/// held keys / AT activation cannot grow the lists (and every
+/// persist/draw/tick pass over them) without bound. Laps are
+/// capped well below the store sanity cap for the same reason.
+const MAX_GUI_ALARMS: usize = 200;
+const MAX_GUI_TIMERS: usize = 200;
+const MAX_GUI_LAPS: usize = 1_000;
+const MAX_LABEL_CHARS: usize = 48;
+const MAX_QUERY_CHARS: usize = 32;
+/// Timer duration ceiling matching the agent facade (7 days);
+/// repeated "+1 min" extends refuse past it instead of
+/// overflowing the model's end/duration arithmetic.
+const MAX_TIMER_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Characters that must never reach a label, status line or
+/// accessible name: C0/C1/DEL controls, bidi overrides and
+/// isolates, zero-width/directional marks, BOM, soft hyphen.
+/// Store labels are user/hostile input, not trusted text.
+fn is_spoof_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Display form of a stored label: spoof characters stripped,
+/// whitespace collapsed, capped at 64 chars with an ellipsis,
+/// empty falls back. Used for every status/banner/card/a11y
+/// rendering of alarm and timer labels in this module.
+fn sanitize_display(text: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for c in text.chars() {
+        if is_spoof_char(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        out.push(c);
+        last_space = false;
+    }
+    let out = out.trim_end().to_string();
+    if out.is_empty() {
+        return fallback.to_string();
+    }
+    if out.chars().count() > 64 {
+        let mut capped: String = out.chars().take(63).collect();
+        capped.push('\u{2026}');
+        capped
+    } else {
+        out
+    }
+}
+
+/// Input form for typed/AT text fields: spoof characters
+/// stripped, capped by chars (not bytes, so multibyte text
+/// gets the same budget on every input path).
+fn sanitize_input(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !is_spoof_char(*c))
+        .take(max_chars)
+        .collect()
+}
+
+/// Honest truncation note for list panels that cannot scroll:
+/// items past the visible area are named, not silently hidden.
+fn hidden_note(shown: usize, total: usize, kind: &str) -> Option<String> {
+    (total > shown).then(|| {
+        format!("Showing {shown} of {total} {kind}; the rest still run but are not shown.")
+    })
+}
 
 /// Time source: real wall clock, or frozen for demo/render QA.
 struct TimeSource {
@@ -69,7 +146,7 @@ impl TimeSource {
     }
     fn frozen(unix_secs: i64) -> Self {
         Self {
-            base_unix_ms: unix_secs * 1000,
+            base_unix_ms: unix_secs.saturating_mul(1000),
             start: Instant::now(),
             frozen: true,
         }
@@ -124,6 +201,10 @@ struct App {
     store_unreadable: bool,
     last_tick_unix: i64,
     ringing: Option<u64>,
+    /// Alarms that came due while another was ringing (or
+    /// were missed while closed beyond the first): promoted
+    /// one at a time on snooze/dismiss instead of being lost.
+    ringing_queue: Vec<u64>,
     finished_timer: Option<u64>,
     // Alarm editor
     edit_id: Option<u64>,
@@ -137,6 +218,44 @@ struct App {
     city_search_focus: bool,
     // Custom timer
     custom_minutes: i64,
+}
+
+/// Repair duplicate/zero/u64::MAX ids across alarms+timers
+/// (shared allocation space). Returns (repaired, dropped):
+/// fresh ids are assigned above the current maximum; when no
+/// fresh id remains the excess records are dropped rather
+/// than aliasing an existing alarm/timer.
+fn repair_ids(alarms: &mut Vec<Alarm>, timers: &mut Vec<CountdownTimer>) -> (usize, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut fresh = alarms
+        .iter()
+        .map(|a| a.id)
+        .chain(timers.iter().map(|t| t.id))
+        .filter(|id| *id != 0 && *id != u64::MAX)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let (mut repaired, mut dropped) = (0usize, 0usize);
+    let mut fix = |id: &mut u64, seen: &mut std::collections::HashSet<u64>| -> bool {
+        if *id != 0 && *id != u64::MAX && seen.insert(*id) {
+            return true;
+        }
+        while fresh != u64::MAX && seen.contains(&fresh) {
+            fresh += 1;
+        }
+        if fresh == u64::MAX {
+            dropped += 1;
+            return false;
+        }
+        *id = fresh;
+        seen.insert(fresh);
+        fresh = fresh.saturating_add(1);
+        repaired += 1;
+        true
+    };
+    alarms.retain_mut(|a| fix(&mut a.id, &mut seen));
+    timers.retain_mut(|t| fix(&mut t.id, &mut seen));
+    (repaired, dropped)
 }
 
 impl App {
@@ -180,6 +299,7 @@ impl App {
             store_unreadable: false,
             last_tick_unix: 0,
             ringing: None,
+            ringing_queue: Vec::new(),
             finished_timer: None,
             edit_id: None,
             edit_hour: 7,
@@ -197,7 +317,13 @@ impl App {
             app.status = "Demo data: frozen clock, seeded stopwatch, timers and alarms.".into();
         } else if let Some(path) = &app.store_path {
             match load_store(path, now_ms) {
-                Ok(store) => {
+                Ok(mut store) => {
+                    // Hostile/legacy stores can carry duplicate,
+                    // zero or u64::MAX ids: actions find by id,
+                    // so duplicates would alias two alarms, and
+                    // max+1 would overflow. Repair in place and
+                    // say so; unrepairable excess is dropped.
+                    let (repaired, dropped_ids) = repair_ids(&mut store.alarms, &mut store.timers);
                     app.next_id = store
                         .alarms
                         .iter()
@@ -205,7 +331,7 @@ impl App {
                         .chain(store.timers.iter().map(|t| t.id))
                         .max()
                         .unwrap_or(0)
-                        + 1;
+                        .saturating_add(1);
                     let missed = missed_alarms(
                         &store.alarms,
                         store.last_seen_unix,
@@ -217,17 +343,18 @@ impl App {
                     } else {
                         let first = missed[0];
                         app.ringing = Some(first.id);
+                        app.ringing_queue = missed[1..].iter().map(|a| a.id).collect();
                         Some(if missed.len() == 1 {
                             format!(
                                 "Missed alarm while Crabby Clock was closed: {} ({}).",
-                                first.label,
+                                sanitize_display(&first.label, "Alarm"),
                                 first.time_label()
                             )
                         } else {
                             format!(
                                 "Missed {} alarms while closed, first: {} ({}).",
                                 missed.len(),
-                                first.label,
+                                sanitize_display(&first.label, "Alarm"),
                                 first.time_label()
                             )
                         })
@@ -270,13 +397,24 @@ impl App {
                     }
                     app.hour12 = store.prefs.hour12;
                     app.sort_by_offset = store.prefs.sort_by_offset;
-                    app.custom_minutes = store.prefs.custom_minutes;
+                    app.custom_minutes = store.prefs.custom_minutes.clamp(1, 24 * 60);
                     if let Some(name) = &store.prefs.selected_city {
                         if let Some(i) = WORLD_CITIES.iter().position(|c| c.name == name) {
                             app.selected_city = i;
                         }
                     }
-                    app.pinned_cities = store.pinned_cities;
+                    // Unknown/duplicate pins from a hostile store
+                    // would sit in the list forever, unremovable
+                    // from the GUI: keep only known cities, once.
+                    let mut seen_pins = std::collections::HashSet::new();
+                    app.pinned_cities = store
+                        .pinned_cities
+                        .into_iter()
+                        .filter(|name| {
+                            WORLD_CITIES.iter().any(|c| c.name == name)
+                                && seen_pins.insert(name.clone())
+                        })
+                        .collect();
                     if let Some(stopwatch) = store.stopwatch {
                         app.stopwatch = stopwatch;
                     }
@@ -290,7 +428,17 @@ impl App {
                             backup_path(path).display()
                         )
                     });
-                    let notes: Vec<String> = [recovered_note, missed_note, focus_note]
+                    let repair_note = (repaired > 0 || dropped_ids > 0).then(|| {
+                        format!(
+                            "Store had {repaired} duplicate/invalid alarm/timer ids repaired{}; next save rewrites them.",
+                            if dropped_ids > 0 {
+                                format!(", {dropped_ids} dropped (id space exhausted)")
+                            } else {
+                                String::new()
+                            }
+                        )
+                    });
+                    let notes: Vec<String> = [recovered_note, repair_note, missed_note, focus_note]
                         .into_iter()
                         .flatten()
                         .collect();
@@ -363,10 +511,34 @@ impl App {
             .start(now_ms - (25 * 60_000 - (17 * 60_000 + 32_000)));
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+    /// Next unused alarm/timer id, skipping ids already in
+    /// use; None when the u64 space is exhausted (a store
+    /// containing u64::MAX must not overflow the counter).
+    fn alloc_id(&mut self) -> Option<u64> {
+        let mut candidate = self.next_id.max(1);
+        loop {
+            let used = self.alarms.iter().any(|a| a.id == candidate)
+                || self.timers.iter().any(|t| t.id == candidate);
+            if !used {
+                self.next_id = candidate.saturating_add(1);
+                return Some(candidate);
+            }
+            candidate = candidate.checked_add(1)?;
+        }
+    }
+
+    /// Promote the next queued ringing alarm, skipping ones
+    /// deleted or disabled while they waited. Returns its
+    /// display label when one starts ringing.
+    fn promote_ringing(&mut self) -> Option<String> {
+        while let Some(id) = self.ringing_queue.first().copied() {
+            self.ringing_queue.remove(0);
+            if let Some(a) = self.alarms.iter().find(|a| a.id == id && a.enabled) {
+                self.ringing = Some(id);
+                return Some(sanitize_display(&a.label, "Alarm"));
+            }
+        }
+        None
     }
 
     /// Cities matching the search query, in display order.
@@ -401,7 +573,7 @@ impl App {
             .iter()
             .filter_map(|a| {
                 a.next_trigger(now, self.offset_min)
-                    .map(|t| (t, a.label.clone()))
+                    .map(|t| (t, sanitize_display(&a.label, "Alarm")))
             })
             .collect();
         out.sort_by_key(|(t, _)| *t);
@@ -411,9 +583,18 @@ impl App {
     fn snooze_ringing(&mut self, minutes: i64) {
         let now_unix = self.time.now_unix();
         if let Some(rid) = self.ringing.take() {
-            if let Some(a) = self.alarms.iter_mut().find(|a| a.id == rid) {
-                a.snooze(now_unix, minutes);
-                self.status = format!("Snoozed {} for {minutes} minutes.", a.label);
+            match self.alarms.iter_mut().find(|a| a.id == rid) {
+                Some(a) => {
+                    a.snooze(now_unix, minutes);
+                    self.status = format!(
+                        "Snoozed {} for {minutes} minutes.",
+                        sanitize_display(&a.label, "Alarm")
+                    );
+                }
+                None => self.status = "That alarm no longer exists.".into(),
+            }
+            if let Some(next) = self.promote_ringing() {
+                self.status = format!("{} Next ringing: {next}.", self.status);
             }
             self.persist();
         }
@@ -457,32 +638,63 @@ impl App {
     fn tick(&mut self) {
         let now_ms = self.time.now_ms();
         let now_unix = self.time.now_unix();
-        let mut timer_finished = false;
+        let mut finished_labels: Vec<String> = Vec::new();
         for timer in &mut self.timers {
             if timer.poll(now_ms) {
                 self.finished_timer = Some(timer.id);
-                self.status = format!("Timer finished: {}.", timer.label);
-                timer_finished = true;
+                finished_labels.push(sanitize_display(&timer.label, "Timer"));
             }
         }
-        if timer_finished {
+        if !finished_labels.is_empty() {
+            // Every finish is named/counted: with several
+            // timers ending on one tick, only the last banner
+            // can show, so the status must not imply one.
+            self.status = if finished_labels.len() == 1 {
+                format!("Timer finished: {}.", finished_labels[0])
+            } else {
+                format!(
+                    "{} timers finished: {}.",
+                    finished_labels.len(),
+                    finished_labels.join(", ")
+                )
+            };
             self.persist();
         }
         if let Some(finished) = self.focus.poll(now_ms) {
             self.focus_finished = Some(finished);
-            self.status = format!(
+            let note = format!(
                 "{} finished. {} is ready when you are.",
                 finished.label(),
                 self.focus.phase.label()
             );
+            self.status = if finished_labels.is_empty() {
+                note
+            } else {
+                format!("{} {note}", self.status)
+            };
             self.persist();
         }
-        if self.ringing.is_none() && now_unix > self.last_tick_unix {
-            for alarm in &self.alarms {
-                if alarm.triggered_between(self.last_tick_unix, now_unix, self.offset_min) {
-                    self.ringing = Some(alarm.id);
-                    self.status = format!("Alarm ringing: {}.", alarm.label);
-                    break;
+        if now_unix > self.last_tick_unix {
+            // Alarms due while another rings queue instead of
+            // being silently dropped as last_tick advances.
+            let due: Vec<u64> = self
+                .alarms
+                .iter()
+                .filter(|a| a.triggered_between(self.last_tick_unix, now_unix, self.offset_min))
+                .map(|a| a.id)
+                .collect();
+            for id in due {
+                if self.ringing == Some(id) || self.ringing_queue.contains(&id) {
+                    continue;
+                }
+                if self.ringing.is_none() {
+                    self.ringing = Some(id);
+                    if let Some(a) = self.alarms.iter().find(|a| a.id == id) {
+                        self.status =
+                            format!("Alarm ringing: {}.", sanitize_display(&a.label, "Alarm"));
+                    }
+                } else {
+                    self.ringing_queue.push(id);
                 }
             }
         }
@@ -515,8 +727,12 @@ impl App {
                 true
             }
             PKey::Enter if self.city_search_focus => {
-                if let Some((i, _)) = self.visible_cities().first().copied() {
-                    self.activate(&format!("city:{i}"));
+                match self.visible_cities().first().copied() {
+                    Some((i, _)) => self.activate(&format!("city:{i}")),
+                    None => {
+                        self.status =
+                            "No cities match that search. Clear it to see every city.".into()
+                    }
                 }
                 self.city_search_focus = false;
                 true
@@ -587,13 +803,15 @@ impl App {
                     _ => false,
                 }
             }
-            PKey::Char(c) if !editing => match (self.tab, c) {
-                (1, 'l') | (1, 'L') => {
-                    self.activate("sw-lap");
-                    true
+            PKey::Char(c) if !editing && !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                match (self.tab, c) {
+                    (1, 'l') | (1, 'L') => {
+                        self.activate("sw-lap");
+                        true
+                    }
+                    _ => false,
                 }
-                _ => false,
-            },
+            }
             _ => false,
         }
     }
@@ -631,11 +849,11 @@ impl App {
                 }
                 ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
                     "city-search" => {
-                        self.city_query = text.chars().take(32).collect();
+                        self.city_query = sanitize_input(&text, MAX_QUERY_CHARS);
                         self.tab = 0;
                     }
                     "edit-label" => {
-                        self.edit_label = text.chars().take(48).collect();
+                        self.edit_label = sanitize_input(&text, MAX_LABEL_CHARS);
                         self.tab = 3;
                     }
                     _ => {}
@@ -766,7 +984,15 @@ impl App {
                 self.persist();
             }
             "sw-lap" => {
-                if let Some(lap) = self.stopwatch.lap(now_ms) {
+                if !self.stopwatch.is_running() {
+                    // A lap while paused records a zero/duplicate
+                    // split and can become the "fastest" lap.
+                    self.status = "Stopwatch is not running; lap not recorded.".into();
+                } else if self.stopwatch.laps.len() >= MAX_GUI_LAPS {
+                    self.status = format!(
+                        "Lap limit reached ({MAX_GUI_LAPS}); reset the stopwatch to record more."
+                    );
+                } else if let Some(lap) = self.stopwatch.lap(now_ms) {
                     self.status = format!(
                         "Lap {}: {}.",
                         lap.index,
@@ -783,18 +1009,35 @@ impl App {
             "alarm-snooze" => self.snooze_ringing(10),
             "alarm-dismiss" => {
                 if let Some(rid) = self.ringing.take() {
-                    if let Some(a) = self.alarms.iter_mut().find(|a| a.id == rid) {
-                        a.acknowledge();
-                        self.status = format!("Dismissed {}.", a.label);
+                    match self.alarms.iter_mut().find(|a| a.id == rid) {
+                        Some(a) => {
+                            a.acknowledge();
+                            self.status =
+                                format!("Dismissed {}.", sanitize_display(&a.label, "Alarm"));
+                        }
+                        None => self.status = "That alarm no longer exists.".into(),
+                    }
+                    if let Some(next) = self.promote_ringing() {
+                        self.status = format!("{} Next ringing: {next}.", self.status);
                     }
                     self.persist();
                 }
             }
             "timer-dismiss" => {
                 if let Some(tid) = self.finished_timer.take() {
-                    if let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) {
-                        t.reset();
+                    match self.timers.iter_mut().find(|t| t.id == tid) {
+                        Some(t) => {
+                            t.reset();
+                            self.status = format!(
+                                "Dismissed finished timer {}.",
+                                sanitize_display(&t.label, "Timer")
+                            );
+                        }
+                        None => self.status = "That timer no longer exists.".into(),
                     }
+                    // The reset must persist, or a restart
+                    // resurrects the finished banner.
+                    self.persist();
                 }
             }
             "focus-toggle" => {
@@ -835,12 +1078,20 @@ impl App {
                 self.status = "New alarm: set time, days and label, then Add.".into();
             }
             "custom-add" => {
-                let id = self.alloc_id();
-                let label = format!("{} min timer", self.custom_minutes);
-                self.timers
-                    .push(CountdownTimer::new(id, label, self.custom_minutes * 60_000));
-                self.status = "Timer added. Press Start on its card.".into();
-                self.persist();
+                if self.timers.len() >= MAX_GUI_TIMERS {
+                    self.status = format!(
+                        "Timer limit reached ({MAX_GUI_TIMERS}); delete a timer before adding another."
+                    );
+                } else if let Some(id) = self.alloc_id() {
+                    let minutes = self.custom_minutes.clamp(1, 24 * 60);
+                    let label = format!("{minutes} min timer");
+                    self.timers
+                        .push(CountdownTimer::new(id, label, minutes * 60_000));
+                    self.status = "Timer added. Press Start on its card.".into();
+                    self.persist();
+                } else {
+                    self.status = "No timer ids left; delete a timer first.".into();
+                }
             }
             _ => {
                 if let Some(rest) = id.strip_prefix("focus-step:") {
@@ -867,12 +1118,19 @@ impl App {
                 } else if let Some(n) = id.strip_prefix("preset:") {
                     if let Ok(i) = n.parse::<usize>() {
                         if let Some((label, ms)) = TIMER_PRESETS.get(i) {
-                            let tid = self.alloc_id();
-                            let mut t = CountdownTimer::new(tid, *label, *ms);
-                            t.start(now_ms);
-                            self.timers.push(t);
-                            self.status = format!("{label} timer started.");
-                            self.persist();
+                            if self.timers.len() >= MAX_GUI_TIMERS {
+                                self.status = format!(
+                                    "Timer limit reached ({MAX_GUI_TIMERS}); delete a timer before adding another."
+                                );
+                            } else if let Some(tid) = self.alloc_id() {
+                                let mut t = CountdownTimer::new(tid, *label, *ms);
+                                t.start(now_ms);
+                                self.timers.push(t);
+                                self.status = format!("{label} timer started.");
+                                self.persist();
+                            } else {
+                                self.status = "No timer ids left; delete a timer first.".into();
+                            }
                         }
                     }
                 } else if let Some(rest) = id.strip_prefix("timer-") {
@@ -910,41 +1168,71 @@ impl App {
     }
 
     fn timer_action(&mut self, action: &str, tid: u64, now_ms: i64) {
+        let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) else {
+            if action == "delete" {
+                self.status = "That timer no longer exists.".into();
+            }
+            return;
+        };
         match action {
             "toggle" => {
-                if let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) {
-                    match t.state {
-                        TimerState::Running => t.pause(now_ms),
-                        _ => t.start(now_ms),
-                    }
+                match t.state {
+                    TimerState::Running => t.pause(now_ms),
+                    _ => t.start(now_ms),
                 }
+                self.status = format!(
+                    "{} {}.",
+                    sanitize_display(&t.label, "Timer"),
+                    match t.state {
+                        TimerState::Running => "running",
+                        TimerState::Paused => "paused",
+                        _ => "started",
+                    }
+                );
             }
             "extend" => {
-                if let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) {
-                    let remaining = t.extend(now_ms, 60_000);
+                if t.state == TimerState::Finished {
+                    // The model leaves finished timers alone;
+                    // claiming an extension would be a lie.
                     self.status = format!(
-                        "{} extended by 1 min ({} left).",
-                        t.label,
-                        format_duration_ms(remaining, false)
+                        "{} already finished; restart it instead of extending.",
+                        sanitize_display(&t.label, "Timer")
                     );
+                    return;
                 }
+                if t.duration_ms.saturating_add(60_000) > MAX_TIMER_MS {
+                    self.status = format!(
+                        "{} is at the 7-day timer limit; not extended.",
+                        sanitize_display(&t.label, "Timer")
+                    );
+                    return;
+                }
+                let remaining = t.extend(now_ms, 60_000);
+                self.status = format!(
+                    "{} extended by 1 min ({} left).",
+                    sanitize_display(&t.label, "Timer"),
+                    format_duration_ms(remaining, false)
+                );
                 if self.finished_timer == Some(tid) {
                     self.finished_timer = None;
                 }
             }
             "reset" => {
-                if let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) {
-                    t.reset();
-                }
+                t.reset();
+                self.status = format!("{} reset.", sanitize_display(&t.label, "Timer"));
                 if self.finished_timer == Some(tid) {
                     self.finished_timer = None;
                 }
             }
             "delete" => {
+                let label = sanitize_display(&t.label, "Timer");
                 self.timers.retain(|t| t.id != tid);
-                self.status = "Timer deleted.".into();
+                if self.finished_timer == Some(tid) {
+                    self.finished_timer = None;
+                }
+                self.status = format!("Deleted timer {label}.");
             }
-            _ => {}
+            _ => return,
         }
         self.persist();
     }
@@ -952,35 +1240,63 @@ impl App {
     fn alarm_action(&mut self, action: &str, aid: u64) {
         match action {
             "toggle" => {
-                if let Some(a) = self.alarms.iter_mut().find(|a| a.id == aid) {
-                    a.enabled = !a.enabled;
-                    if a.enabled {
-                        a.snooze_until_unix = None;
+                match self.alarms.iter_mut().find(|a| a.id == aid) {
+                    Some(a) => {
+                        a.enabled = !a.enabled;
+                        if a.enabled {
+                            a.snooze_until_unix = None;
+                        } else {
+                            // A disabled alarm must not keep
+                            // ringing or wait in the queue.
+                            if self.ringing == Some(aid) {
+                                self.ringing = None;
+                            }
+                            self.ringing_queue.retain(|id| *id != aid);
+                        }
+                        self.status = format!(
+                            "{} {}.",
+                            sanitize_display(&a.label, "Alarm"),
+                            if a.enabled { "enabled" } else { "disabled" }
+                        );
                     }
-                    self.status = format!(
-                        "{} {}.",
-                        a.label,
-                        if a.enabled { "enabled" } else { "disabled" }
-                    );
+                    None => {
+                        self.status = "That alarm no longer exists.".into();
+                        return;
+                    }
                 }
                 self.persist();
             }
             "delete" => {
+                let Some(a) = self.alarms.iter().find(|a| a.id == aid) else {
+                    self.status = "That alarm no longer exists.".into();
+                    return;
+                };
+                let label = sanitize_display(&a.label, "Alarm");
                 self.alarms.retain(|a| a.id != aid);
                 if self.edit_id == Some(aid) {
                     self.edit_id = None;
                 }
-                self.status = "Alarm deleted.".into();
+                if self.ringing == Some(aid) {
+                    self.ringing = None;
+                    self.promote_ringing();
+                }
+                self.ringing_queue.retain(|id| *id != aid);
+                self.status = format!("Deleted alarm {label}.");
                 self.persist();
             }
             "edit" => {
-                if let Some(a) = self.alarms.iter().find(|a| a.id == aid).cloned() {
-                    self.edit_id = Some(a.id);
-                    self.edit_hour = a.hour;
-                    self.edit_minute = a.minute;
-                    self.edit_label = a.label;
-                    self.edit_days = a.days;
-                    self.status = "Editing alarm. Save applies the changes.".into();
+                match self.alarms.iter().find(|a| a.id == aid).cloned() {
+                    Some(a) => {
+                        self.edit_id = Some(a.id);
+                        // Hostile store values must not put the
+                        // editor into 25:99 territory.
+                        self.edit_hour = a.hour % 24;
+                        self.edit_minute = a.minute % 60;
+                        self.edit_label = sanitize_input(&a.label, MAX_LABEL_CHARS);
+                        self.edit_days = a.days;
+                        self.status = "Editing alarm. Save applies the changes.".into();
+                    }
+                    None => self.status = "That alarm no longer exists.".into(),
                 }
             }
             _ => {}
@@ -988,26 +1304,52 @@ impl App {
     }
 
     fn save_edited_alarm(&mut self) {
-        let label = if self.edit_label.trim().is_empty() {
+        let cleaned = sanitize_input(self.edit_label.trim(), MAX_LABEL_CHARS);
+        let label = if cleaned.trim().is_empty() {
             "Alarm".to_string()
         } else {
-            self.edit_label.trim().to_string()
+            cleaned.trim().to_string()
         };
+        let hour = self.edit_hour % 24;
+        let minute = self.edit_minute % 60;
         match self.edit_id {
             Some(aid) => {
-                if let Some(a) = self.alarms.iter_mut().find(|a| a.id == aid) {
-                    a.hour = self.edit_hour;
-                    a.minute = self.edit_minute;
-                    a.label = label;
-                    a.days = self.edit_days;
-                    a.enabled = true;
-                    a.snooze_until_unix = None;
+                match self.alarms.iter_mut().find(|a| a.id == aid) {
+                    Some(a) => {
+                        let was_disabled = !a.enabled;
+                        a.hour = hour;
+                        a.minute = minute;
+                        a.label = label;
+                        a.days = self.edit_days;
+                        a.enabled = true;
+                        a.snooze_until_unix = None;
+                        self.status = if was_disabled {
+                            "Alarm saved and enabled.".into()
+                        } else {
+                            "Alarm saved.".into()
+                        };
+                    }
+                    None => {
+                        // Deleted under the editor: do not claim
+                        // a save that changed nothing.
+                        self.edit_id = None;
+                        self.status = "That alarm no longer exists; nothing was saved.".into();
+                        return;
+                    }
                 }
-                self.status = "Alarm saved.".into();
             }
             None => {
-                let id = self.alloc_id();
-                let mut a = Alarm::new(id, label, self.edit_hour, self.edit_minute);
+                if self.alarms.len() >= MAX_GUI_ALARMS {
+                    self.status = format!(
+                        "Alarm limit reached ({MAX_GUI_ALARMS}); delete an alarm before adding another."
+                    );
+                    return;
+                }
+                let Some(id) = self.alloc_id() else {
+                    self.status = "No alarm ids left; delete an alarm first.".into();
+                    return;
+                };
+                let mut a = Alarm::new(id, label, hour, minute);
                 a.days = self.edit_days;
                 self.alarms.push(a);
                 self.edit_id = Some(id);
@@ -1113,7 +1455,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             .alarms
             .iter()
             .find(|a| a.id == rid)
-            .map(|a| a.label.clone())
+            .map(|a| sanitize_display(&a.label, "Alarm"))
             .unwrap_or_else(|| "Alarm".into());
         (
             "Alarm — snooze:".to_string(),
@@ -1133,7 +1475,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             .timers
             .iter()
             .find(|t| t.id == tid)
-            .map(|t| t.label.clone())
+            .map(|t| sanitize_display(&t.label, "Timer"))
             .unwrap_or_else(|| "Timer".into());
         (
             "Timer finished".to_string(),
@@ -1164,7 +1506,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     text.draw_bold(p, &title, r.x() + 66.0, r.y() + 32.0, 15.0, Color::WHITE);
     text.draw(
         p,
-        &body,
+        &text.fit(&body, 14.0, (bw - 420.0).max(80.0)),
         r.x() + 66.0,
         r.y() + 56.0,
         14.0,
@@ -1375,13 +1717,17 @@ fn draw_clock_tab(
         .iter()
         .filter_map(|a| {
             a.next_trigger(now, app.offset_min)
-                .map(|t| (t, a.label.clone()))
+                .map(|t| (t, sanitize_display(&a.label, "Alarm")))
         })
         .min_by_key(|(t, _)| *t);
     if let Some((when, label)) = next_alarm {
         text.draw_center(
             p,
-            &format!("Next alarm: {label} in {}", format_remaining(when - now)),
+            &text.fit(
+                &format!("Next alarm: {label} in {}", format_remaining(when - now)),
+                12.5,
+                left_w - 28.0,
+            ),
             x + left_w / 2.0,
             y + radius * 2.0 + 164.0,
             12.5,
@@ -1582,7 +1928,14 @@ fn draw_clock_tab(
     if ordered.is_empty() {
         text.draw(
             p,
-            &format!("No cities match {:?}.", app.city_query),
+            &text.fit(
+                &format!(
+                    "No cities match {:?}.",
+                    sanitize_display(&app.city_query, "")
+                ),
+                14.0,
+                ww - 8.0,
+            ),
             wx + 4.0,
             y + 104.0,
             14.0,
@@ -1925,6 +2278,7 @@ fn draw_stopwatch_tab(
     );
     text.draw_right(p, "Total", lx + lw - 20.0, y + 56.0, 12.0, pal.faint, false);
     let deltas = app.stopwatch.lap_deltas_ms();
+    let mut shown_laps = 0usize;
     let mut cy = y + 66.0;
     for lap in app.stopwatch.laps.iter().rev() {
         if cy + 36.0 > y + h - 8.0 {
@@ -1983,6 +2337,10 @@ fn draw_stopwatch_tab(
             false,
         );
         cy += 38.0;
+        shown_laps += 1;
+    }
+    if let Some(note) = hidden_note(shown_laps, app.stopwatch.laps.len(), "laps") {
+        text.draw(p, &note, lx + 16.0, y + h - 14.0, 12.0, pal.muted);
     }
 }
 
@@ -2096,6 +2454,9 @@ fn draw_timer_tab(
             chh,
         );
         if r.y() + chh > y + h {
+            if let Some(note) = hidden_note(i, app.timers.len(), "timers") {
+                text.draw(p, &note, x, y + h - 6.0, 12.5, pal.muted);
+            }
             break;
         }
         chrome::card(p, r, pal, glass);
@@ -2104,7 +2465,7 @@ fn draw_timer_tab(
         }
         text.draw_bold(
             p,
-            &text.fit(&timer.label, 15.0, cw - 90.0),
+            &text.fit(&sanitize_display(&timer.label, "Timer"), 15.0, cw - 90.0),
             r.x() + 16.0,
             r.y() + 30.0,
             15.0,
@@ -2181,7 +2542,10 @@ fn draw_timer_tab(
             app.hits.push_semantic(
                 br,
                 format!("timer-{action}:{}", timer.id),
-                HitMeta::button(format!("{label} timer {}", timer.label)),
+                HitMeta::button(format!(
+                    "{label} timer {}",
+                    sanitize_display(&timer.label, "Timer")
+                )),
             );
         }
     }
@@ -2444,9 +2808,12 @@ fn draw_alarms_tab(
         }
     }
     let mut cy = y + 32.0;
-    for alarm in app.alarms.clone() {
+    for (alarm_index, alarm) in app.alarms.clone().into_iter().enumerate() {
         let r = Rect::new(x, cy, list_w, 84.0);
         if cy + 84.0 > y + h {
+            if let Some(note) = hidden_note(alarm_index, app.alarms.len(), "alarms") {
+                text.draw(p, &note, x, y + h - 6.0, 12.5, pal.muted);
+            }
             break;
         }
         chrome::card(p, r, pal, glass);
@@ -2464,7 +2831,11 @@ fn draw_alarms_tab(
         );
         text.draw_bold(
             p,
-            &text.fit(&alarm.label, 15.0, list_w - 320.0),
+            &text.fit(
+                &sanitize_display(&alarm.label, "Alarm"),
+                15.0,
+                list_w - 320.0,
+            ),
             r.x() + 140.0,
             r.y() + 34.0,
             15.0,
@@ -2507,9 +2878,13 @@ fn draw_alarms_tab(
         app.hits.push_semantic(
             sw,
             format!("alarm-toggle:{}", alarm.id),
-            HitMeta::button(format!("Alarm {} {}", alarm.time_label(), alarm.label))
-                .role(ui::Role::ToggleButton)
-                .checked(alarm.enabled),
+            HitMeta::button(format!(
+                "Alarm {} {}",
+                alarm.time_label(),
+                sanitize_display(&alarm.label, "Alarm")
+            ))
+            .role(ui::Role::ToggleButton)
+            .checked(alarm.enabled),
         );
         let edit_r = Rect::new(r.x() + list_w - 172.0, r.y() + 24.0, 72.0, 34.0);
         chrome::button(
@@ -2525,7 +2900,11 @@ fn draw_alarms_tab(
         app.hits.push_semantic(
             edit_r,
             format!("alarm-edit:{}", alarm.id),
-            HitMeta::button(format!("Edit alarm {} {}", alarm.time_label(), alarm.label)),
+            HitMeta::button(format!(
+                "Edit alarm {} {}",
+                alarm.time_label(),
+                sanitize_display(&alarm.label, "Alarm")
+            )),
         );
         let del_r = Rect::new(r.x() + list_w - 92.0, r.y() + 24.0, 84.0, 34.0);
         chrome::button(
@@ -2544,7 +2923,7 @@ fn draw_alarms_tab(
             HitMeta::button(format!(
                 "Delete alarm {} {}",
                 alarm.time_label(),
-                alarm.label
+                sanitize_display(&alarm.label, "Alarm")
             )),
         );
         cy += 96.0;
@@ -2619,7 +2998,7 @@ fn draw_alarms_tab(
     let shown = if app.edit_label.is_empty() {
         "Alarm".to_string()
     } else {
-        app.edit_label.clone()
+        sanitize_display(&app.edit_label, "Alarm")
     };
     let shown = text.fit(&shown, 15.0, editor_w - 64.0);
     text.draw(
@@ -2839,17 +3218,29 @@ fn parse_args() -> Result<Args, String> {
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
             "--offset-min" => {
                 let v = value(&mut it, "--offset-min")?;
-                a.offset_min = Some(
-                    v.parse()
-                        .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?,
-                );
+                let n: i32 = v
+                    .parse()
+                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
+                // Real UTC offsets span -12:00..=+14:00; anything
+                // wider is a typo that would skew every civil
+                // conversion in the window.
+                if !(-720..=840).contains(&n) {
+                    return Err(format!("--offset-min must be within -720..=840, got {n}"));
+                }
+                a.offset_min = Some(n);
             }
             "--now" => {
                 let v = value(&mut it, "--now")?;
-                a.now = Some(
-                    v.parse()
-                        .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?,
-                );
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                // 0000-01-01..=9999-12-31: outside this the
+                // frozen millisecond clock and civil conversion
+                // overflow instead of rendering.
+                if !(-62_167_219_200..=253_402_300_799).contains(&n) {
+                    return Err(format!("--now out of supported range: {n}"));
+                }
+                a.now = Some(n);
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
@@ -3048,6 +3439,35 @@ fn apply_render_state(app: &mut App, state: &str) {
                 .map(|a| a.id);
             app.activate("alarm-snooze:10");
         }
+        "alarm-new" => {
+            app.tab = 3;
+            // Open the new-alarm editor through the real
+            // activation path, pick weekend days and focus
+            // the label field as a user starting an alarm.
+            app.activate("edit-new");
+            // Default editor days are weekdays; toggle them
+            // off and the weekend on for a weekend alarm.
+            for day in 1..=5 {
+                app.activate(&format!("edit-day:{day}"));
+            }
+            app.activate("edit-day:0");
+            app.activate("edit-day:6");
+            app.activate("edit-label");
+        }
+        "focus-paused" => {
+            app.tab = 4;
+            // Pause the running demo focus phase through the
+            // real toggle so remaining time and status are
+            // the paused user's.
+            app.activate("focus-toggle");
+        }
+        "24-hour" => {
+            app.tab = 0;
+            // Toggle the demo's 12-hour preference through
+            // the real activation so every digital time and
+            // the toggle state render in 24-hour form.
+            app.activate("hour12");
+        }
         "focus-break" => {
             app.tab = 4;
             app.activate("focus-skip");
@@ -3192,14 +3612,14 @@ fn main() {
             Some(Event::Text(s)) => {
                 if app.city_search_focus && app.tab == 0 {
                     for c in s.chars() {
-                        if !c.is_control() && app.city_query.len() < 32 {
+                        if !is_spoof_char(c) && app.city_query.chars().count() < MAX_QUERY_CHARS {
                             app.city_query.push(c);
                         }
                     }
                     dirty = true;
                 } else if app.focus_label && app.tab == 3 {
                     for c in s.chars() {
-                        if !c.is_control() && app.edit_label.len() < 48 {
+                        if !is_spoof_char(c) && app.edit_label.chars().count() < MAX_LABEL_CHARS {
                             app.edit_label.push(c);
                         }
                     }
@@ -3427,6 +3847,32 @@ mod gui_wiring_tests {
         assert_eq!(app.focus.phase, FocusPhase::ShortBreak);
         assert_eq!(app.focus.state, TimerState::Idle);
         assert_eq!(app.focus.completed_total, 3);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "alarm-new");
+        assert_eq!(app.tab, 3);
+        assert_eq!(app.edit_id, None);
+        assert!(app.focus_label);
+        assert_eq!(
+            app.edit_days,
+            [true, false, false, false, false, false, true]
+        );
+        assert!(app.status.contains("New alarm"), "{}", app.status);
+
+        let mut app = demo();
+        let remaining = app.focus.remaining_ms(app.time.now_ms());
+        apply_render_state(&mut app, "focus-paused");
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.focus.state, TimerState::Paused);
+        assert_eq!(app.focus.remaining_ms(app.time.now_ms()), remaining);
+        assert_eq!(app.status, "Focus paused.");
+
+        let mut app = demo();
+        assert!(app.hour12);
+        apply_render_state(&mut app, "24-hour");
+        assert_eq!(app.tab, 0);
+        assert!(!app.hour12);
+        assert_eq!(app.status, "24-hour clock.");
 
         let mut app = demo();
         let alarm_labels: Vec<String> = app.alarms.iter().map(|a| a.label.clone()).collect();
@@ -3737,5 +4183,136 @@ mod gui_wiring_tests {
                 "tab {tab}: {issues:?}"
             );
         }
+    }
+
+    #[test]
+    fn hostile_labels_sanitized_and_caps_refuse() {
+        // Bidi/control/zero-width spoofing never reaches display.
+        let hostile = "Wake\u{202e}pu\u{200b}\u{1b}[31m  up";
+        assert_eq!(sanitize_display(hostile, "Alarm"), "Wakepu[31m up");
+        assert_eq!(sanitize_display("\u{202e}\u{200b}", "Alarm"), "Alarm");
+        assert_eq!(
+            sanitize_display(&"x".repeat(100), "Alarm").chars().count(),
+            64
+        );
+        assert_eq!(sanitize_input("a\u{202e}bcdef", 3), "abc");
+        assert!(hidden_note(3, 3, "timers").is_none());
+        assert!(hidden_note(3, 9, "timers").unwrap().contains("3 of 9"));
+
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        // Timer/alarm caps refuse with a status, adding nothing.
+        while app.timers.len() < MAX_GUI_TIMERS {
+            let id = app.alloc_id().unwrap();
+            app.timers.push(CountdownTimer::new(id, "t", 60_000));
+        }
+        app.activate("preset:0");
+        assert_eq!(app.timers.len(), MAX_GUI_TIMERS);
+        assert!(app.status.contains("Timer limit"), "{}", app.status);
+        while app.alarms.len() < MAX_GUI_ALARMS {
+            let id = app.alloc_id().unwrap();
+            app.alarms.push(Alarm::new(id, "a", 7, 0));
+        }
+        app.edit_id = None;
+        app.activate("edit-save");
+        assert_eq!(app.alarms.len(), MAX_GUI_ALARMS);
+        assert!(app.status.contains("Alarm limit"), "{}", app.status);
+        // Lap cap + paused lap refusal.
+        app.stopwatch.reset();
+        app.activate("sw-lap");
+        assert!(app.status.contains("not running"), "{}", app.status);
+        assert!(app.stopwatch.laps.is_empty());
+    }
+
+    #[test]
+    fn ringing_queue_and_honest_actions() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        let ids: Vec<u64> = app.alarms.iter().map(|a| a.id).collect();
+        app.ringing = Some(ids[0]);
+        app.ringing_queue = vec![ids[1], 999_999];
+        app.activate("alarm-dismiss");
+        assert_eq!(app.ringing, Some(ids[1]), "queued alarm rings next");
+        assert!(app.status.contains("Next ringing"), "{}", app.status);
+        app.activate("alarm-snooze:5");
+        assert!(app.ringing.is_none(), "missing queued id skipped");
+
+        // Not-found actions do not claim success.
+        app.activate("alarm-delete:424242");
+        assert!(app.status.contains("no longer exists"), "{}", app.status);
+        app.activate("timer-delete:424242");
+        assert!(app.status.contains("no longer exists"), "{}", app.status);
+        app.edit_id = Some(424242);
+        app.activate("edit-save");
+        assert!(app.status.contains("nothing was saved"), "{}", app.status);
+        assert!(app.edit_id.is_none());
+
+        // Extending a finished timer is refused honestly.
+        let tea = app.timers.iter().find(|t| t.label == "Tea").unwrap().id;
+        let now = app.time.now_ms();
+        app.timers
+            .iter_mut()
+            .find(|t| t.id == tea)
+            .unwrap()
+            .start(now - 999_999);
+        app.tick();
+        assert!(app.status.contains("Timer finished: Tea"), "{}", app.status);
+        app.activate(&format!("timer-extend:{tea}"));
+        assert!(app.status.contains("already finished"), "{}", app.status);
+        // Dismiss resets and clears the banner.
+        app.activate("timer-dismiss");
+        assert!(app.finished_timer.is_none());
+        assert!(
+            app.status.contains("Dismissed finished timer Tea"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_repaired_and_alloc_exhaustion() {
+        let mut alarms = vec![
+            Alarm::new(5, "a", 7, 0),
+            Alarm::new(5, "b", 8, 0),
+            Alarm::new(0, "c", 9, 0),
+            Alarm::new(u64::MAX, "d", 10, 0),
+        ];
+        let mut timers = vec![CountdownTimer::new(5, "t", 1_000)];
+        let (repaired, dropped) = repair_ids(&mut alarms, &mut timers);
+        assert_eq!((repaired, dropped), (4, 0));
+        let mut all: Vec<u64> = alarms
+            .iter()
+            .map(|a| a.id)
+            .chain(timers.iter().map(|t| t.id))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 5);
+        assert!(all.iter().all(|id| *id != 0 && *id != u64::MAX));
+
+        // Allocator skips in-use ids and reports exhaustion.
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.next_id = u64::MAX;
+        app.alarms.push(Alarm::new(u64::MAX, "max", 7, 0));
+        assert!(app.alloc_id().is_none());
     }
 }
