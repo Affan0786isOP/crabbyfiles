@@ -53,6 +53,7 @@ use crabby_image_viewer::edit::{
     Histogram,
 };
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
+use crabby_image_viewer::i18n::{strings, Locale};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 use crabby_image_viewer::recents::{default_recents_path, Recents};
 use crabby_image_viewer::slideshow::{
@@ -232,6 +233,7 @@ enum Action {
 
 struct App {
     theme: Theme,
+    locale: Locale,
     items: Vec<Item>,
     index: usize,
     image: Option<Image>,
@@ -340,6 +342,7 @@ impl App {
         let theme = a11y.theme(theme.kind);
         Self {
             theme,
+            locale: Locale::from_env(),
             items: Vec::new(),
             index: 0,
             image: None,
@@ -1481,30 +1484,30 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
         "--".into()
     };
     let defs: [(Action, String, f32); 14] = [
-        (Action::Gallery, "Gallery".into(), 68.0),
-        (Action::Albums, "Albums".into(), 66.0),
-        (Action::Edit, "Edit".into(), 48.0),
+        (Action::Gallery, strings(app.locale).gallery.into(), 76.0),
+        (Action::Albums, strings(app.locale).albums.into(), 66.0),
+        (Action::Edit, strings(app.locale).edit.into(), 72.0),
         (Action::Prev, "‹".into(), 36.0),
         (Action::Next, "›".into(), 36.0),
         (Action::ZoomOut, "-".into(), 36.0),
         (Action::ZoomLabel, zoom, 62.0),
         (Action::ZoomIn, "+".into(), 36.0),
-        (Action::Fit, "Fit".into(), 44.0),
+        (Action::Fit, strings(app.locale).fit.into(), 68.0),
         (Action::Actual, "1:1".into(), 44.0),
-        (Action::Rotate, "Rotate".into(), 64.0),
-        (Action::Info, "Info".into(), 52.0),
+        (Action::Rotate, strings(app.locale).rotate.into(), 64.0),
+        (Action::Info, strings(app.locale).info.into(), 52.0),
         (
             Action::Slideshow,
             if app.slideshow && !app.slide_paused {
-                "Pause".into()
+                strings(app.locale).pause.into()
             } else if app.slideshow {
-                "Resume".into()
+                strings(app.locale).resume.into()
             } else {
-                "Play".into()
+                strings(app.locale).play.into()
             },
             56.0,
         ),
-        (Action::Theme, "Theme".into(), 62.0),
+        (Action::Theme, strings(app.locale).theme.into(), 62.0),
     ];
     // Buttons grow sub-linearly with display scale so their
     // (fully scaled) labels keep fitting; the row stays inside
@@ -2617,11 +2620,17 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
             ACCENT
         },
     );
-    text.centered(p, "Open demo gallery", btn, 15.0, Color::WHITE);
+    text.centered(p, strings(app.locale).open_demo, btn, 15.0, Color::WHITE);
     let rects = recent_rects(app, vp);
     if !rects.is_empty() {
         let head = Rect::new(vp.x(), vp.center().y + 140.0, vp.width(), 22.0);
-        text.centered(p, "Recent photos", head, 13.0, Color::WHITE.with_alpha(170));
+        text.centered(
+            p,
+            strings(app.locale).recent,
+            head,
+            13.0,
+            Color::WHITE.with_alpha(170),
+        );
         for (i, r) in rects.into_iter().enumerate() {
             if r.contains(app.hover) {
                 p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(28));
@@ -4805,6 +4814,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
 // ---------- main ----------
 struct Args {
     demo: bool,
+    locale: Option<Locale>,
     theme: ThemeKind,
     render: Option<PathBuf>,
     view: String,
@@ -4818,6 +4828,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         demo: std::env::var("CRABBY_IMAGE_DEMO").is_ok(),
+        locale: None,
         theme: match std::env::var("CRABBY_IMAGE_THEME").as_deref() {
             Ok("light") => ThemeKind::Light,
             Ok("dark") => ThemeKind::Dark,
@@ -4835,6 +4846,7 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--demo" => args.demo = true,
+            "--locale" => args.locale = it.next().and_then(|v| Locale::parse(&v)),
             "--theme" => {
                 args.theme = match it.next().as_deref() {
                     Some("light") => ThemeKind::Light,
@@ -4952,6 +4964,13 @@ fn demo_multipage_tiff() -> Vec<u8> {
 /// error, slideshow, slideshow-controls, slideshow-settings,
 /// tiff-pages, edit-crop, edit-rgb.
 fn apply_render_state(app: &mut App, state: &str) {
+    if state == "locale-fr" {
+        app.locale = Locale::Fr;
+        if app.items.is_empty() {
+            app.open_demo();
+        }
+        return;
+    }
     match state {
         "gallery" | "grid" => app.grid = true,
         "albums" => app.albums_open = true,
@@ -5296,6 +5315,9 @@ fn main() {
     }
 
     let mut app = App::new(suite::theme_for(args.theme));
+    if let Some(locale) = args.locale {
+        app.locale = locale;
+    }
     if args.demo {
         app.open_demo();
     } else if let Some(first) = args.paths.first() {
