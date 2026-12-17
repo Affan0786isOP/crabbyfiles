@@ -19,7 +19,12 @@
 //! CRABBY_EDIT_SESSION=<path> relocates the session file,
 //! CRABBY_EDIT_SESSION=off disables persistence.
 //!
-//! Usage: crabby-text-editor [FILE...]
+//! Usage: crabby-text-editor [--locale en|es|fr|de] [FILE...]
+//! Chrome language: --locale > CRABBY_EDIT_LOCALE >
+//! CRABBY_LOCALE > CRABBY_LANG > LC_ALL > LANG > en (regional
+//! tags like fr_FR.UTF-8 accepted; --locale is strict and an
+//! invalid/missing value exits 2, env values are lenient).
+//! Status messages and document content stay untranslated.
 //! Env hooks for screenshots/tests:
 //!   CRABBY_EDIT_RENDER=/path/out.ppm  headless render, then exit
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
@@ -52,7 +57,7 @@
 //!   edits land in tabs, unsaved, never written silently),
 //!   Shift+Alt+F format selection/document. See
 //!   lsp.rs for the exact protocol subset; no server is bundled.
-//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex
+//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex|locale-fr
 //!     demo screenshot states (issue #11)
 
 use std::cell::RefCell;
@@ -74,6 +79,7 @@ use crabby_text_editor::session::{
     MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
 };
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
+use crabby_text_editor::strings;
 use crabby_text_editor::{
     compute_folds, highlight, Document, Editor, Language, LspCompletionItem, LspDiagnostic,
     LspLocation, LspPosition, LspRange, LspSeverity, LspWorkspaceEdit, MinimapKind, TokenKind,
@@ -168,7 +174,9 @@ enum Focus {
     Palette,
 }
 
-/// One command-palette entry (Ctrl+Shift+P). The palette is
+/// One command-palette entry (Ctrl+Shift+P); the second field
+/// is a strings.rs chrome key, the third a shortcut hint
+/// (`@key` = localized hint). The palette is
 /// the discoverable home for commands without toolbar buttons;
 /// every entry runs the same code path as its keybinding.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,65 +209,65 @@ enum Command {
 }
 
 const COMMANDS: &[(Command, &str, &str)] = &[
-    (Command::SaveAll, "Save all files", "Ctrl+Alt+S"),
-    (Command::ToggleWrap, "Toggle word wrap", "Alt+Z"),
-    (Command::ToggleRegex, "Toggle regex find", "find bar .*"),
+    (Command::SaveAll, "cmd_save_all", "Ctrl+Alt+S"),
+    (Command::ToggleWrap, "cmd_toggle_wrap", "Alt+Z"),
+    (Command::ToggleRegex, "cmd_toggle_regex", "find bar .*"),
     (
         Command::SortAsc,
-        "Sort lines ascending",
-        "selection or document",
+        "cmd_sort_asc",
+        "@selection_or_document",
     ),
     (
         Command::SortDesc,
-        "Sort lines descending",
-        "selection or document",
+        "cmd_sort_desc",
+        "@selection_or_document",
     ),
-    (Command::JoinLines, "Join lines", ""),
-    (Command::MoveLinesUp, "Move lines up", "Ctrl+Shift+Up"),
-    (Command::MoveLinesDown, "Move lines down", "Ctrl+Shift+Down"),
+    (Command::JoinLines, "cmd_join_lines", ""),
+    (Command::MoveLinesUp, "cmd_move_up", "Ctrl+Shift+Up"),
+    (Command::MoveLinesDown, "cmd_move_down", "Ctrl+Shift+Down"),
     (
         Command::UpperCase,
-        "Transform to uppercase",
-        "selection or word",
+        "cmd_uppercase",
+        "@selection_or_word",
     ),
     (
         Command::LowerCase,
-        "Transform to lowercase",
-        "selection or word",
+        "cmd_lowercase",
+        "@selection_or_word",
     ),
     (
         Command::TitleCase,
-        "Transform to title case",
-        "selection or word",
+        "cmd_titlecase",
+        "@selection_or_word",
     ),
     (
         Command::TrimTrailing,
-        "Trim trailing whitespace",
-        "selection or document",
+        "cmd_trim_trailing",
+        "@selection_or_document",
     ),
-    (Command::FinalNewline, "Ensure final newline", ""),
+    (Command::FinalNewline, "cmd_final_newline", ""),
     (
         Command::BracketMatch,
-        "Go to matching bracket",
+        "cmd_bracket",
         "Ctrl+Shift+\\",
     ),
-    (Command::IndentInfo, "Show detected indentation", ""),
-    (Command::FoldAll, "Fold all blocks", "Ctrl+Alt+["),
-    (Command::UnfoldAll, "Unfold all blocks", "Ctrl+Alt+]"),
-    (Command::DeleteLine, "Delete line", "Ctrl+Shift+K"),
-    (Command::DuplicateLine, "Duplicate line", "Ctrl+D"),
-    (Command::ToggleComment, "Toggle comment", "Ctrl+/"),
-    (Command::Outline, "Toggle outline", "Ctrl+Shift+O"),
-    (Command::Theme, "Cycle theme", "Light/Dark/Glass"),
-    (Command::Find, "Find", "Ctrl+F"),
-    (Command::Replace, "Replace", "Ctrl+H"),
-    (Command::GotoLine, "Go to line", "Ctrl+G"),
+    (Command::IndentInfo, "cmd_indent_info", ""),
+    (Command::FoldAll, "cmd_fold_all", "Ctrl+Alt+["),
+    (Command::UnfoldAll, "cmd_unfold_all", "Ctrl+Alt+]"),
+    (Command::DeleteLine, "cmd_delete_line", "Ctrl+Shift+K"),
+    (Command::DuplicateLine, "duplicate_line", "Ctrl+D"),
+    (Command::ToggleComment, "cmd_toggle_comment", "Ctrl+/"),
+    (Command::Outline, "cmd_toggle_outline", "Ctrl+Shift+O"),
+    (Command::Theme, "cmd_cycle_theme", "Light/Dark/Glass"),
+    (Command::Find, "find", "Ctrl+F"),
+    (Command::Replace, "replace", "Ctrl+H"),
+    (Command::GotoLine, "goto_line", "Ctrl+G"),
 ];
 
 /// Palette filter: case-insensitive subsequence match over
 /// the command name; empty query lists everything in declared
 /// order.
-fn palette_matches(query: &str) -> Vec<usize> {
+fn palette_matches(query: &str, lang: &str) -> Vec<usize> {
     let q: Vec<char> = query
         .to_lowercase()
         .chars()
@@ -268,10 +276,13 @@ fn palette_matches(query: &str) -> Vec<usize> {
     COMMANDS
         .iter()
         .enumerate()
-        .filter(|(_, (_, name, _))| {
+        .filter(|(_, (_, key, _))| {
             if q.is_empty() {
                 return true;
             }
+            // Match the localized name, and English too so
+            // muscle-memory queries keep working in any locale.
+            let name = format!("{} {}", strings::tr(lang, key), strings::tr("en", key));
             let mut qi = 0;
             for c in name.to_lowercase().chars() {
                 if qi < q.len() && c == q[qi] {
@@ -440,6 +451,8 @@ struct App {
     goto_open: bool,
     goto_text: String,
     status: String,
+    /// Chrome language primary subtag (en/es/fr/de).
+    lang: String,
     font_size: f32,
     pending_close: Option<usize>,
     /// Save-as overwrite confirmation: first Enter arms
@@ -541,7 +554,8 @@ impl App {
             path_text: String::new(),
             goto_open: false,
             goto_text: String::new(),
-            status: "Ready".into(),
+            status: strings::tr(&strings::session_language(), "ready").into(),
+            lang: strings::session_language(),
             font_size: 14.0,
             pending_close: None,
             pending_overwrite: None,
@@ -584,6 +598,10 @@ impl App {
             outline_cache: RefCell::new(None),
             bracket_cache: RefCell::new(None),
         }
+    }
+
+    fn s(&self, key: &str) -> &'static str {
+        strings::tr(&self.lang, key)
     }
 
     fn theme_choice(&self) -> ThemeChoice {
@@ -2900,22 +2918,27 @@ fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
         .collect()
 }
 
-fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
+fn toolbar_buttons(w: f32, lang: &str) -> Vec<(Rect, Action, &'static str)> {
+    // Widths are the English minimums; longer localized labels
+    // widen their button (approx. 7.2px/char at 12.5px + padding)
+    // instead of truncating.
     let items: [(Action, &str, f32); 10] = [
-        (Action::New, "New", 52.0),
-        (Action::Open, "Open", 58.0),
-        (Action::Save, "Save", 54.0),
-        (Action::Find, "Find", 52.0),
-        (Action::Replace, "Replace", 72.0),
-        (Action::Comment, "Comment", 78.0),
-        (Action::Duplicate, "Duplicate line", 108.0),
-        (Action::Goto, "Go to line", 84.0),
-        (Action::Outline, "Outline", 72.0),
-        (Action::Wrap, "Wrap", 58.0),
+        (Action::New, "new", 52.0),
+        (Action::Open, "open", 58.0),
+        (Action::Save, "save", 54.0),
+        (Action::Find, "find", 52.0),
+        (Action::Replace, "replace", 72.0),
+        (Action::Comment, "comment", 78.0),
+        (Action::Duplicate, "duplicate_line", 108.0),
+        (Action::Goto, "goto_line", 84.0),
+        (Action::Outline, "outline", 72.0),
+        (Action::Wrap, "wrap", 58.0),
     ];
     let mut out = Vec::new();
     let mut x = 10.0;
-    for (i, (action, label, bw)) in items.into_iter().enumerate() {
+    for (i, (action, key, min_w)) in items.into_iter().enumerate() {
+        let label = strings::tr(lang, key);
+        let bw = min_w.max(label.chars().count() as f32 * 7.2 + 20.0);
         if i == 3 || i == 5 {
             x += 10.0; // group separator gap
         }
@@ -2926,8 +2949,12 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
     let right: [(Action, &str, f32); 3] = [
         (Action::FontDown, "A-", 36.0),
         (Action::FontUp, "A+", 36.0),
-        (Action::Theme, "Theme", 62.0),
+        (Action::Theme, strings::tr(lang, "theme"), 62.0),
     ];
+    let right: Vec<(Action, &str, f32)> = right
+        .into_iter()
+        .map(|(a, l, min_w)| (a, l, min_w.max(l.chars().count() as f32 * 7.2 + 20.0)))
+        .collect();
     let total: f32 = right.iter().map(|r| r.2 + 4.0).sum();
     let mut x = w - 10.0 - total;
     for (action, label, bw) in right {
@@ -2938,7 +2965,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
 }
 
 /// Find card geometry: (card, find_field, replace_field, buttons).
-fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) {
+fn find_layout(w: f32, lang: &str) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) {
     let cw = 560.0f32.min(w - 24.0);
     let card = Rect::new(w - cw - 12.0, tab_h() + tool_h() + 10.0, cw, 92.0);
     let field_w = cw - 238.0;
@@ -2953,8 +2980,8 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) 
         btn(bx + 84.0, card.y() + 10.0, 38.0, Action::ToggleCase, "Aa"),
         btn(bx + 126.0, card.y() + 10.0, 38.0, Action::ToggleWord, "W"),
         btn(bx + 168.0, card.y() + 10.0, 38.0, Action::ToggleRegex, ".*"),
-        btn(bx, card.y() + 50.0, 80.0, Action::ReplaceOne, "Replace"),
-        btn(bx + 84.0, card.y() + 50.0, 80.0, Action::ReplaceAll, "All"),
+        btn(bx, card.y() + 50.0, 80.0, Action::ReplaceOne, strings::tr(lang, "replace_one")),
+        btn(bx + 84.0, card.y() + 50.0, 80.0, Action::ReplaceAll, strings::tr(lang, "replace_all")),
     ];
     (card, find_f, repl_f, buttons)
 }
@@ -3039,91 +3066,92 @@ fn expand_tabs(line: &str) -> String {
 
 /// Semantic id + accessible name for a toolbar/find action.
 fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
+    let lang = &app.lang;
     match action {
         Action::New => (
             "act:new",
-            HitMeta::button("New tab")
+            HitMeta::button(strings::tr(lang, "new_tab"))
                 .shortcut("Ctrl+N")
                 .access_key('n'),
         ),
         Action::Open => (
             "act:open",
-            HitMeta::button("Open file")
+            HitMeta::button(strings::tr(lang, "open_file"))
                 .shortcut("Ctrl+O")
                 .access_key('o'),
         ),
         Action::Save => (
             "act:save",
-            HitMeta::button("Save").shortcut("Ctrl+S").access_key('s'),
+            HitMeta::button(strings::tr(lang, "save")).shortcut("Ctrl+S").access_key('s'),
         ),
         Action::Find => (
             "act:find",
-            HitMeta::button("Find").shortcut("Ctrl+F").access_key('f'),
+            HitMeta::button(strings::tr(lang, "find")).shortcut("Ctrl+F").access_key('f'),
         ),
-        Action::Replace => ("act:replace", HitMeta::button("Replace").shortcut("Ctrl+H")),
+        Action::Replace => ("act:replace", HitMeta::button(strings::tr(lang, "replace")).shortcut("Ctrl+H")),
         Action::Comment => (
             "act:comment",
-            HitMeta::button("Toggle comment").shortcut("Ctrl+/"),
+            HitMeta::button(strings::tr(lang, "cmd_toggle_comment")).shortcut("Ctrl+/"),
         ),
         Action::Duplicate => (
             "act:duplicate",
-            HitMeta::button("Duplicate line").shortcut("Ctrl+D"),
+            HitMeta::button(strings::tr(lang, "duplicate_line")).shortcut("Ctrl+D"),
         ),
-        Action::Goto => ("act:goto", HitMeta::button("Go to line").shortcut("Ctrl+G")),
+        Action::Goto => ("act:goto", HitMeta::button(strings::tr(lang, "goto_line")).shortcut("Ctrl+G")),
         Action::Outline => (
             "act:outline",
-            HitMeta::button("Outline")
+            HitMeta::button(strings::tr(lang, "outline"))
                 .role(ui::Role::ToggleButton)
                 .checked(app.outline_open)
                 .shortcut("Ctrl+Shift+O"),
         ),
         Action::Wrap => (
             "act:wrap",
-            HitMeta::button("Word wrap")
+            HitMeta::button(strings::tr(lang, "word_wrap"))
                 .role(ui::Role::ToggleButton)
                 .checked(app.wrap)
                 .shortcut("Alt+Z"),
         ),
         Action::FontDown => (
             "act:font-down",
-            HitMeta::button("Decrease font size").shortcut("Ctrl+-"),
+            HitMeta::button(strings::tr(lang, "decrease_font")).shortcut("Ctrl+-"),
         ),
         Action::FontUp => (
             "act:font-up",
-            HitMeta::button("Increase font size").shortcut("Ctrl+="),
+            HitMeta::button(strings::tr(lang, "increase_font")).shortcut("Ctrl+="),
         ),
-        Action::Theme => ("act:theme", HitMeta::button("Cycle theme")),
+        Action::Theme => ("act:theme", HitMeta::button(strings::tr(lang, "cmd_cycle_theme"))),
         Action::FindPrev => (
             "act:find-prev",
-            HitMeta::button("Previous match").shortcut("Shift+F3"),
+            HitMeta::button(strings::tr(lang, "previous_match")).shortcut("Shift+F3"),
         ),
         Action::FindNext => (
             "act:find-next",
-            HitMeta::button("Next match").shortcut("F3"),
+            HitMeta::button(strings::tr(lang, "next_match")).shortcut("F3"),
         ),
-        Action::ReplaceOne => ("act:replace-one", HitMeta::button("Replace")),
-        Action::ReplaceAll => ("act:replace-all", HitMeta::button("Replace all")),
+        Action::ReplaceOne => ("act:replace-one", HitMeta::button(strings::tr(lang, "replace"))),
+        Action::ReplaceAll => ("act:replace-all", HitMeta::button(strings::tr(lang, "replace_all_full"))),
         Action::ToggleCase => (
             "act:toggle-case",
-            HitMeta::button("Match case")
+            HitMeta::button(strings::tr(lang, "match_case"))
                 .role(ui::Role::ToggleButton)
                 .checked(app.case_sensitive),
         ),
         Action::ToggleWord => (
             "act:toggle-word",
-            HitMeta::button("Whole word")
+            HitMeta::button(strings::tr(lang, "whole_word"))
                 .role(ui::Role::ToggleButton)
                 .checked(app.whole_word),
         ),
         Action::ToggleRegex => (
             "act:toggle-regex",
-            HitMeta::button("Use regular expression")
+            HitMeta::button(strings::tr(lang, "use_regex"))
                 .role(ui::Role::ToggleButton)
                 .checked(app.regex_find),
         ),
         Action::CloseFind => (
             "act:close-find",
-            HitMeta::button("Close find").shortcut("Esc"),
+            HitMeta::button(strings::tr(lang, "close_find")).shortcut("Esc"),
         ),
     }
 }
@@ -3178,17 +3206,17 @@ fn draw(
                 HitMeta::button(format!(
                     "{}{}",
                     doc.title(),
-                    if doc.dirty { ", unsaved changes" } else { "" }
+                    if doc.dirty { app.s("unsaved_changes_suffix") } else { "" }
                 ))
                 .role(ui::Role::Tab)
                 .selected(active)
-                .group("Editor tabs"),
+                .group(app.s("editor_tabs")),
             );
             if active {
                 app.hits.push_semantic(
                     Rect::new(rect.right() - 30.0, rect.y(), 30.0, rect.height()),
                     format!("close:{i}"),
-                    HitMeta::button(format!("Close tab {}", doc.title())).shortcut("Ctrl+W"),
+                    HitMeta::button(strings::tr(&app.lang, "close_tab_named").replacen("{}", &doc.title(), 1)).shortcut("Ctrl+W"),
                 );
             }
         }
@@ -3259,7 +3287,7 @@ fn draw(
             app.hits.push_semantic(
                 plus,
                 "new-tab",
-                HitMeta::button("New tab").shortcut("Ctrl+N"),
+                HitMeta::button(app.s("new_tab")).shortcut("Ctrl+N"),
             );
         }
         ui_text.draw(
@@ -3275,10 +3303,10 @@ fn draw(
     // ---- toolbar
     p.fill_rect(Rect::new(0.0, tab_h(), w, tool_h()), t.surface);
     p.fill_rect(Rect::new(0.0, tab_h() + tool_h() - 1.0, w, 1.0), t.border);
-    for (rect, action, label) in toolbar_buttons(w) {
+    for (rect, action, label) in toolbar_buttons(w, &app.lang) {
         if !modal {
             let (id, meta) = action_meta(action, app);
-            app.hits.push_semantic(rect, id, meta.group("Toolbar"));
+            app.hits.push_semantic(rect, id, meta.group(app.s("toolbar")));
         }
         let hovered = rect.contains(app.hover);
         let toggled =
@@ -3318,10 +3346,11 @@ fn draw(
             area,
             "editor-surface",
             HitMeta::button(format!(
-                "Editor, {}, line {}, column {}",
-                app.editor.doc().title(),
-                line + 1,
-                col + 1
+                "{}",
+                strings::tr(&app.lang, "editor_surface")
+                    .replacen("{}", &app.editor.doc().title(), 1)
+                    .replacen("{}", &(line + 1).to_string(), 1)
+                    .replacen("{}", &(col + 1).to_string(), 1)
             ))
             .role(ui::Role::TextField),
         );
@@ -3675,16 +3704,30 @@ fn draw(
     // Empty-document ghost hints.
     if doc.text.is_empty() {
         let hints = [
-            "Start typing, or open a file.",
-            "",
-            "Ctrl+O  Open        Ctrl+S  Save        Ctrl+N  New tab",
-            "Ctrl+F  Find        Ctrl+H  Replace     Ctrl+/  Comment",
-            "Ctrl+D  Duplicate   Ctrl+W  Close tab   Ctrl+Q  Quit",
+            app.s("start_typing").to_string(),
+            String::new(),
+            format!(
+                "Ctrl+O  {}        Ctrl+S  {}        Ctrl+N  {}",
+                app.s("open"),
+                app.s("save"),
+                app.s("new_tab")
+            ),
+            format!(
+                "Ctrl+F  {}        Ctrl+H  {}     Ctrl+/  {}",
+                app.s("find"),
+                app.s("replace"),
+                app.s("comment")
+            ),
+            format!(
+                "Ctrl+D  {}   Ctrl+W  {}",
+                app.s("duplicate_line"),
+                app.s("close_tab")
+            ),
         ];
         for (i, hint) in hints.iter().enumerate() {
             mono.draw(
                 &mut p,
-                hint,
+                hint.as_str(),
                 gutter_w + 28.0,
                 area.y() + 44.0 + i as f32 * (lh + 4.0),
                 app.font_size,
@@ -3715,7 +3758,7 @@ fn draw(
 
     // ---- find / replace card
     if app.find_open {
-        let (card, find_f, repl_f, buttons) = find_layout(area.right());
+        let (card, find_f, repl_f, buttons) = find_layout(area.right(), &app.lang);
         p.shadow(
             card,
             10.0,
@@ -3726,19 +3769,19 @@ fn draw(
         p.rounded_rect(card, 10.0, t.surface);
         p.border(card, 10.0, 1.0, t.border);
         for (field, value, placeholder, focused) in [
-            (find_f, &app.find_query, "Find", app.focus == Focus::Find),
+            (find_f, &app.find_query, app.s("find"), app.focus == Focus::Find),
             (
                 repl_f,
                 &app.replace_text,
-                "Replace with",
+                app.s("replace_with"),
                 app.focus == Focus::Replace,
             ),
         ] {
             if !modal {
-                let (id, name) = if placeholder == "Find" {
-                    ("find-field", "Find")
+                let (id, name) = if placeholder == app.s("find") {
+                    ("find-field", app.s("find"))
                 } else {
-                    ("replace-field", "Replace with")
+                    ("replace-field", app.s("replace_with"))
                 };
                 app.hits
                     .push_semantic(field, id, HitMeta::button(name).role(ui::Role::TextField));
@@ -3782,7 +3825,7 @@ fn draw(
         let count_label = if app.find_query.is_empty() {
             String::new()
         } else if matches.is_empty() {
-            "No results".to_string()
+            app.s("no_results").to_string()
         } else {
             let cur = matches.iter().position(|&(s, e)| s == sel_a && e == sel_b);
             match cur {
@@ -3809,7 +3852,7 @@ fn draw(
             if !modal {
                 let (id, meta) = action_meta(action, app);
                 app.hits
-                    .push_semantic(rect, id, meta.group("Find and replace"));
+                    .push_semantic(rect, id, meta.group(app.s("find_and_replace")));
             }
             let toggled = (action == Action::ToggleCase && app.case_sensitive)
                 || (action == Action::ToggleWord && app.whole_word)
@@ -3839,7 +3882,7 @@ fn draw(
             app.hits.push_semantic(
                 Rect::new(card.right() - 28.0, card.y(), 24.0, 24.0),
                 id,
-                meta.group("Find and replace"),
+                meta.group(app.s("find_and_replace")),
             );
         }
         ui_text.draw(
@@ -3865,8 +3908,8 @@ fn draw(
         p.rounded_rect(card, 10.0, t.surface);
         p.border(card, 10.0, 1.0, t.border);
         let label = match mode {
-            PathMode::Open => "Open file — path (~/ works), Enter to open, Esc to cancel",
-            PathMode::SaveAs => "Save as — path (~/ works), Enter to save, Esc to cancel",
+            PathMode::Open => app.s("open_file_card"),
+            PathMode::SaveAs => app.s("save_as_card"),
         };
         ui_text.draw(
             &mut p,
@@ -3880,8 +3923,8 @@ fn draw(
             field,
             "path-field",
             HitMeta::button(match mode {
-                PathMode::Open => "Open file path",
-                PathMode::SaveAs => "Save as path",
+                PathMode::Open => app.s("open_file_path"),
+                PathMode::SaveAs => app.s("save_as_path"),
             })
             .role(ui::Role::TextField),
         );
@@ -3921,10 +3964,7 @@ fn draw(
         p.border(card, 10.0, 1.0, t.border);
         ui_text.draw(
             &mut p,
-            &format!(
-                "Go to line (1\u{2013}{}) \u{2014} line or line:column, Enter to jump, Esc to cancel",
-                doc.line_count()
-            ),
+            &app.s("goto_card").replacen("{}", &doc.line_count().to_string(), 1),
             card.x() + 14.0,
             card.y() + 22.0,
             12.5,
@@ -3933,7 +3973,7 @@ fn draw(
         app.hits.push_semantic(
             field,
             "goto-field",
-            HitMeta::button("Go to line").role(ui::Role::TextField),
+            HitMeta::button(app.s("goto_line")).role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -3956,7 +3996,7 @@ fn draw(
 
     // ---- command palette (Ctrl+Shift+P, modal)
     if app.focus == Focus::Palette {
-        let matches = palette_matches(&app.palette_query);
+        let matches = palette_matches(&app.palette_query, &app.lang);
         let shown = matches.len().min(10);
         let cw = 560.0f32.min(w - 24.0);
         let card = Rect::new(
@@ -3978,14 +4018,14 @@ fn draw(
         app.hits.push_semantic(
             field,
             "palette-field",
-            HitMeta::button("Command palette").role(ui::Role::TextField),
+            HitMeta::button(app.s("command_palette")).role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
         if app.palette_query.is_empty() {
             ui_text.draw(
                 &mut p,
-                "Type a command name",
+                app.s("type_command"),
                 field.x() + 10.0,
                 field.center().y + 4.5,
                 13.5,
@@ -4011,7 +4051,7 @@ fn draw(
         if matches.is_empty() {
             ui_text.draw(
                 &mut p,
-                "No matching command",
+                app.s("no_matching_command"),
                 card.x() + 14.0,
                 card.y() + 54.0 + 20.0,
                 13.0,
@@ -4024,7 +4064,15 @@ fn draw(
             .saturating_sub(shown.saturating_sub(1))
             .min(matches.len().saturating_sub(shown));
         for (row, &idx) in matches.iter().skip(start).take(shown).enumerate() {
-            let (_, name, hint) = COMMANDS[idx];
+            let (_, key, hint) = COMMANDS[idx];
+            let name = app.s(key);
+            let hint_owned;
+            let hint = if let Some(hk) = hint.strip_prefix('@') {
+                hint_owned = app.s(hk).to_string();
+                hint_owned.as_str()
+            } else {
+                hint
+            };
             let rect = Rect::new(
                 card.x() + 8.0,
                 card.y() + 52.0 + row as f32 * 30.0,
@@ -4034,7 +4082,7 @@ fn draw(
             app.hits.push_semantic(
                 rect,
                 &format!("palette:{idx}"),
-                HitMeta::button(name).group("Command palette"),
+                HitMeta::button(name).group(app.s("command_palette")),
             );
             if start + row == app.palette_selected {
                 p.rounded_rect(rect, 6.0, t.surface_selected);
@@ -4078,10 +4126,7 @@ fn draw(
         ui_text.draw(
             &mut p,
             &ui_text.fit(
-                &format!(
-                    "Rename '{}' \u{2014} Enter to rename, Esc to cancel",
-                    prompt.old
-                ),
+                &app.s("rename_card").replacen("{}", &prompt.old, 1),
                 12.5,
                 cw - 28.0,
             ),
@@ -4093,7 +4138,7 @@ fn draw(
         app.hits.push_semantic(
             field,
             "rename-field",
-            HitMeta::button(format!("New name for {}", prompt.old)).role(ui::Role::TextField),
+            HitMeta::button(app.s("new_name_for").replacen("{}", &prompt.old, 1)).role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -4115,7 +4160,7 @@ fn draw(
         }
         ui_text.draw(
             &mut p,
-            "Edits land in tabs, unsaved \u{2014} nothing is written to disk",
+            app.s("rename_unsaved_note"),
             card.x() + 14.0,
             card.y() + 84.0,
             11.5,
@@ -4132,14 +4177,14 @@ fn draw(
         );
         ui_text.draw(
             &mut p,
-            "OUTLINE",
+            app.s("outline_title"),
             panel.x() + 16.0,
             panel.y() + 24.0,
             12.0,
             t.text_muted,
         );
         let items = doc.outline();
-        let count = format!("{} symbols", items.len());
+        let count = app.s("symbols_count").replacen("{}", &items.len().to_string(), 1);
         let cw = ui_text.width(&count, 11.5);
         ui_text.draw(
             &mut p,
@@ -4151,7 +4196,7 @@ fn draw(
         );
         ui_text.draw(
             &mut p,
-            "lexical · click to jump",
+            app.s("outline_lexical_hint"),
             panel.x() + 16.0,
             panel.y() + 42.0,
             11.0,
@@ -4169,7 +4214,7 @@ fn draw(
         if items.is_empty() {
             ui_text.draw(
                 &mut p,
-                "No symbols in this file.",
+                app.s("no_symbols"),
                 panel.x() + 16.0,
                 panel.y() + OUTLINE_HEAD_H + 24.0,
                 12.5,
@@ -4177,7 +4222,7 @@ fn draw(
             );
             ui_text.draw(
                 &mut p,
-                "Functions, types and headings",
+                app.s("outline_hint"),
                 panel.x() + 16.0,
                 panel.y() + OUTLINE_HEAD_H + 44.0,
                 12.0,
@@ -4185,7 +4230,7 @@ fn draw(
             );
             ui_text.draw(
                 &mut p,
-                "appear here as you type.",
+                app.s("appear_here"),
                 panel.x() + 16.0,
                 panel.y() + OUTLINE_HEAD_H + 62.0,
                 12.0,
@@ -4227,7 +4272,7 @@ fn draw(
                     ))
                     .role(ui::Role::ListItem)
                     .selected(current == Some(idx))
-                    .group("Outline symbols"),
+                    .group(app.s("outline_symbols")),
                 );
             }
             let is_current = current == Some(idx);
@@ -4300,11 +4345,11 @@ fn draw(
             app.hits.push_semantic(
                 strip,
                 "minimap",
-                HitMeta::button(format!(
-                    "Minimap, line {} of {}",
-                    cur_line + 1,
-                    doc.line_count()
-                ))
+                HitMeta::button(
+                    app.s("minimap")
+                        .replacen("{}", &(cur_line + 1).to_string(), 1)
+                        .replacen("{}", &doc.line_count().to_string(), 1),
+                )
                 .role(ui::Role::Image),
             );
         }
@@ -4380,8 +4425,11 @@ fn draw(
         ui_text.draw(
             &mut p,
             &format!(
-                "PROBLEMS  {}  \u{b7}  {errors} errors  \u{b7}  {warnings} warnings{}",
+                "{}  {}  \u{b7}  {errors} {}  \u{b7}  {warnings} {}{}",
+                app.s("problems"),
                 app.lsp_diags.len(),
+                app.s("errors"),
+                app.s("warnings"),
                 app.lsp_label
                     .as_ref()
                     .map(|label| format!("  \u{b7}  {label}"))
@@ -4433,7 +4481,7 @@ fn draw(
             );
         }
         if app.lsp_diags.len() > 4 {
-            let more = format!("+{} more", app.lsp_diags.len() - 4);
+            let more = app.s("more_count").replacen("{}", &(app.lsp_diags.len() - 4).to_string(), 1);
             let mw = ui_text.width(&more, 11.5);
             ui_text.draw(
                 &mut p,
@@ -4460,15 +4508,17 @@ fn draw(
             &mut p,
             &ui_text.fit(
                 &format!(
-                    "REFERENCES  {}  \u{b7}  '{}'  \u{b7}  {files} file{}{}  \u{b7}  Up/Down select  \u{b7}  Enter jump  \u{b7}  Esc close{}",
+                    "{}  {}  \u{b7}  '{}'  \u{b7}  {files} {}{}  \u{b7}  {}{}",
+                    app.s("references_title"),
                     panel.rows.len(),
                     panel.symbol,
-                    if files == 1 { "" } else { "s" },
+                    app.s("files_word"),
                     if panel.truncated {
-                        "  \u{b7}  truncated, more exist"
+                        app.s("truncated_more")
                     } else {
                         ""
                     },
+                    app.s("refs_hint"),
                     app.lsp_label
                         .as_ref()
                         .map(|label| format!("  \u{b7}  {label}"))
@@ -4501,17 +4551,17 @@ fn draw(
                 app.hits.push_semantic(
                     rect,
                     format!("refs:{idx}"),
-                    HitMeta::button(format!(
-                        "Reference {} of {}: {} line {}, {}",
-                        idx + 1,
-                        panel.rows.len(),
-                        row.file_label,
-                        row.location.range.start.line + 1,
-                        row.preview
-                    ))
+                    HitMeta::button(
+                        app.s("reference_of")
+                            .replacen("{}", &(idx + 1).to_string(), 1)
+                            .replacen("{}", &panel.rows.len().to_string(), 1)
+                            .replacen("{}", &row.file_label, 1)
+                            .replacen("{}", &(row.location.range.start.line + 1).to_string(), 1)
+                            .replacen("{}", &row.preview, 1),
+                    )
                     .role(ui::Role::ListItem)
                     .selected(idx == panel.selected)
-                    .group("References"),
+                    .group(app.s("references")),
                 );
             }
             if idx == panel.selected {
@@ -4595,7 +4645,7 @@ fn draw(
         p.border(card, 10.0, 1.0, t.border);
         ui_text.draw(
             &mut p,
-            "HOVER  \u{b7}  Esc to dismiss",
+            app.s("hover_dismiss"),
             card.x() + 14.0,
             card.y() + 20.0,
             11.0,
@@ -4691,16 +4741,18 @@ fn draw(
     p.fill_rect(Rect::new(0.0, sy, w, 1.0), app.a11y.palette(t.kind).accent);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
-        "Ln {}, Col {}{}{}   ·   {}",
-        cur_line + 1,
-        cur_col + 1,
+        "{}{}{}   ·   {}",
+        app.s("line_col")
+            .replacen("{}", &(cur_line + 1).to_string(), 1)
+            .replacen("{}", &(cur_col + 1).to_string(), 1),
         if sel_chars > 0 {
-            format!("  ({sel_chars} selected)")
+            app.s("selected_count").replacen("{}", &sel_chars.to_string(), 1)
         } else {
             String::new()
         },
         if doc.multi.is_multi() {
-            format!("  ·  {} cursors", doc.multi.count())
+            app.s("cursors_count")
+                .replacen("{}", &doc.multi.count().to_string(), 1)
         } else {
             String::new()
         },
@@ -4730,20 +4782,26 @@ fn draw(
         String::new()
     };
     let right = format!(
-        "{lsp_seg}{}   ·   {}   ·   {}   ·   {}   ·   {} words   ·   {} symbols{}{}   ·   {}",
+        "{lsp_seg}{}   ·   {}   ·   {}   ·   {}   ·   {} {}   ·   {} {}{}{}   ·   {}",
         doc.language().name(),
         doc.encoding.label(),
         doc.line_ending.label(),
         doc.detect_indent().label(),
         doc.word_count(),
+        app.s("words"),
         app.outline_count_cached(),
-        if app.wrap { "   ·   Wrap" } else { "" },
+        app.s("symbols"),
+        if app.wrap {
+            format!("   ·   {}", app.s("wrap"))
+        } else {
+            String::new()
+        },
         if app.regex_find && app.find_open {
             "   ·   Regex"
         } else {
             ""
         },
-        if doc.dirty { "● Unsaved" } else { "Saved" }
+        if doc.dirty { app.s("unsaved") } else { app.s("saved") }
     );
     let rw = ui_text.width(&right, 12.0);
     ui_text.draw(
@@ -5077,6 +5135,15 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.run_action(Action::Replace);
             app.status = "Regex find: fn (\\w+) \u{b7} $1 in replace".into();
         }
+        Some("locale-fr") => {
+            // French chrome QA: demo scene (toolbar, find card,
+            // outline, status bar) in French. An explicit
+            // --locale still wins (main re-applies it after
+            // demo setup); document/status copy stays English
+            // apart from the Ready label.
+            app.lang = "fr".into();
+            app.status = app.s("ready").into();
+        }
         Some("close-confirm") => {
             // Closing the dirty untitled tab arms the discard
             // confirmation instead of dropping the buffer.
@@ -5092,11 +5159,44 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
 fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // --locale is strict: a missing or unsupported value is a
+    // usage error (exit 2), never a silent English fallback.
+    let mut cli_locale: Option<String> = None;
+    {
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            if arg == "--locale" {
+                match it.next() {
+                    Some(value) => cli_locale = Some(value.clone()),
+                    None => {
+                        eprintln!("crabby-text-editor: --locale needs a value (en|es|fr|de)");
+                        std::process::exit(2);
+                    }
+                }
+            } else if let Some(value) = arg.strip_prefix("--locale=") {
+                cli_locale = Some(value.to_string());
+            }
+        }
+    }
+    let cli_lang = match &cli_locale {
+        Some(tag) => match strings::resolve_language(Some(tag), |_| None) {
+            Ok(lang) => Some(lang),
+            Err(e) => {
+                eprintln!("crabby-text-editor: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "Crabby Text Editor
 
-Usage: crabby-text-editor [FILE...]
+Usage: crabby-text-editor [--locale en|es|fr|de] [FILE...]
+
+Chrome language: --locale > CRABBY_EDIT_LOCALE > CRABBY_LOCALE >
+CRABBY_LANG > LC_ALL > LANG > en; regional tags accepted, an
+invalid --locale exits 2. Status messages stay English.
 
 Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
 Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
@@ -5127,6 +5227,9 @@ Outline + minimap: click to jump/scroll."
     };
     let demo = std::env::var("CRABBY_EDIT_DEMO").is_ok() || args.iter().any(|a| a == "--demo");
     let mut app = if demo { demo_app(kind) } else { App::new(kind) };
+    if let Some(lang) = &cli_lang {
+        app.lang = lang.clone();
+    }
     if demo && std::env::var_os("CRABBY_EDIT_DEPTH").is_some() {
         // Screenshot QA for multi-cursor + folding: select every
         // "CrabbyEditor" occurrence, fold the impl block.
@@ -5429,6 +5532,10 @@ Outline + minimap: click to jump/scroll."
         app.status =
             "Rename 'open' \u{2014} Enter renames across files (tabs stay unsaved), Esc cancels"
                 .into();
+    }
+    if let Some(lang) = &cli_lang {
+        // Explicit --locale wins over demo render states too.
+        app.lang = lang.clone();
     }
     for arg in &args {
         if !arg.starts_with('-') {
@@ -5810,14 +5917,14 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             return;
         }
     }
-    for (rect, action, _) in toolbar_buttons(w) {
+    for (rect, action, _) in toolbar_buttons(w, &app.lang) {
         if rect.contains(pt) {
             app.run_action(action);
             return;
         }
     }
     if app.find_open {
-        let (card, find_f, repl_f, buttons) = find_layout(editor_rect(app, w, h).right());
+        let (card, find_f, repl_f, buttons) = find_layout(editor_rect(app, w, h).right(), &app.lang);
         if find_f.contains(pt) {
             app.focus = Focus::Find;
             return;
@@ -6233,7 +6340,7 @@ fn handle_key(
     if app.focus == Focus::Palette && !primary {
         match key {
             Key::Down | Key::Up => {
-                let n = palette_matches(&app.palette_query).len();
+                let n = palette_matches(&app.palette_query, &app.lang).len();
                 if n > 0 {
                     app.palette_selected = if key == Key::Down {
                         (app.palette_selected + 1).min(n - 1)
@@ -6244,7 +6351,7 @@ fn handle_key(
                 return false;
             }
             Key::Enter => {
-                let matches = palette_matches(&app.palette_query);
+                let matches = palette_matches(&app.palette_query, &app.lang);
                 if let Some(&idx) = matches.get(app.palette_selected) {
                     app.run_command(COMMANDS[idx].0);
                 } else {

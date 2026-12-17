@@ -30,6 +30,7 @@ pub mod save;
 pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
+pub mod strings;
 pub mod wrap;
 
 pub use agent::{
