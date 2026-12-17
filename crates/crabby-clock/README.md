@@ -74,13 +74,16 @@ source was used.
 
 ## Honest limits
 
-- DST is a current-rules engine (US/EU/Australia/New
-  Zealand/Egypt families; Cairo's last-Friday-of-April to
-  last-Thursday-of-October rule is encoded), not a full
-  timezone database: historical rule changes are not
-  modelled, so times before a rule change (e.g. Egypt
-  before DST returned in 2023) may differ from a full tz
-  database. The world clock labels this.
+- DST is an era-aware rule engine (US/Canada from 1987,
+  EU/UK from 1996, Sydney/Auckland from their 2007
+  seasons, Egypt from 2015 incl. the 2015-2022 abolition,
+  Mexico 1996-2022 and Brazil 2015-2019 before their
+  abolitions), not a full timezone database: instants
+  before a family's modelled era, one-off decree changes
+  outside those eras, and historical standard-offset
+  changes are not modelled, and the checked DST helpers
+  return None there instead of guessing. Future years
+  extrapolate current rules. The world clock labels this.
 - Alarms ring only while Crabby Clock is running; there is
   no system alarm service wired up yet.
 - The agent API is a library facade with permissions,
@@ -95,8 +98,9 @@ source was used.
   trigger, repeat days, snooze, triggered-between window),
   focus cycles, world cities. All state machines take `now`
   as a parameter for deterministic tests.
-- `dst` — DST rule families, effective offset and next
-  transition per city.
+- `dst` — era-aware DST rule families, effective offset,
+  next transition, local-time gap/repeat resolution, and
+  checked variants that refuse pre-era instants.
 - `persist` — strict line-oriented v4 store (alarms, timers,
   focus incl. running/paused phase, stopwatch, pins, prefs),
   durable atomic save with last-good `.bak` recovery,
