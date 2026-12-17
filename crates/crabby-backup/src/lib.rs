@@ -75,6 +75,16 @@
 //! - Retention pruning only removes snapshot directories that live
 //!   directly under this job's `snapshots/` folder and contain a
 //!   parseable manifest; it is never run implicitly by a backup.
+//! - Restore landing is staged and verified: chunked and legacy
+//!   plain files alike are written to a temp file beside the
+//!   destination, checked against the manifest SHA-256, fsynced,
+//!   and renamed into place (on Windows the replaced file is
+//!   renamed aside first and removed only once the new file is
+//!   in place, with rollback on failure), so corrupt snapshot
+//!   content or a crash mid-restore never truncates or replaces
+//!   a good target file. Limit: landing replaces the destination
+//!   inode, so hard links to an overwritten target keep the old
+//!   bytes (the previous copy-over preserved the inode).
 //! - Restore is plan-first: [`plan_restore`] classifies every file
 //!   against the target (copy / overwrite / skip / keep-both / fail)
 //!   before [`execute_restore`] touches anything. Directories that
@@ -2607,20 +2617,15 @@ fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool 
     false
 }
 
-/// Assemble a chunked file to a temp file beside its destination,
-/// verify the whole-file hash against the manifest, then land it:
-/// rename when the destination is absent, copy-over when it exists
-/// (rename-over-existing is not portable). Any failure removes
-/// the temp file and leaves the destination untouched.
-fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+/// Create the staging temp file beside a restore destination
+/// (same directory, so landing is a same-filesystem rename).
+fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent = a
-        .destination
+    let parent = destination
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let mut temp = None;
     for _ in 0..100 {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let candidate = parent.join(format!(".crabby-restore-{}-{seq}", std::process::id()));
@@ -2629,17 +2634,152 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(file) => {
-                temp = Some((candidate, file));
-                break;
-            }
+            Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    let Some((temp_path, mut temp_file)) = temp else {
-        return invalid("restore refused: cannot create a temp file beside the destination");
-    };
+    invalid("restore refused: cannot create a temp file beside the destination")
+}
+
+/// Land a hash-verified, fsynced staging temp at its destination
+/// without ever truncating the destination in place: a crash or
+/// copy failure mid-restore leaves either the old file or the
+/// new file, never a half-written mixture. Unix rename replaces
+/// atomically; elsewhere (Windows rename refuses an existing
+/// destination) the old file is first renamed aside under a
+/// unique staging name, the new file renamed in, and the old
+/// copy removed only after the new one is in place — if landing
+/// the new file fails, the old copy is renamed back. The parent
+/// directory is fsynced best-effort on Unix so the rename itself
+/// is durable; some filesystems refuse directory fsync, and the
+/// file data was already synced before landing.
+fn land_staged_restore(temp_path: &Path, destination: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::rename(temp_path, destination)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(destination).is_err() {
+            fs::rename(temp_path, destination)?;
+        } else {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let parent = destination
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut aside = None;
+            for _ in 0..100 {
+                let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+                let candidate =
+                    parent.join(format!(".crabby-restore-old-{}-{seq}", std::process::id()));
+                if fs::symlink_metadata(&candidate).is_err() {
+                    aside = Some(candidate);
+                    break;
+                }
+            }
+            let Some(aside) = aside else {
+                return invalid(
+                    "restore refused: cannot find a free staging name beside the destination",
+                );
+            };
+            fs::rename(destination, &aside)?;
+            if let Err(e) = fs::rename(temp_path, destination) {
+                // Roll the old file back; if even that fails, name
+                // where its bytes survive instead of losing them.
+                return match fs::rename(&aside, destination) {
+                    Ok(()) => Err(e.into()),
+                    Err(_) => invalid(format!(
+                        "restore failed landing {} ({e}); previous file preserved at {}",
+                        destination.display(),
+                        aside.display()
+                    )),
+                };
+            }
+            if let Err(e) = fs::remove_file(&aside) {
+                return invalid(format!(
+                    "restore landed {} but could not remove the replaced copy at {}: {e}",
+                    destination.display(),
+                    aside.display()
+                ));
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(parent) = destination.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Restore a legacy plain (pre-dedup) file with the same safety
+/// as a chunked one: stream it to a staging temp beside the
+/// destination while hashing, refuse (destination untouched,
+/// temp removed) if size or SHA-256 differs from the manifest,
+/// fsync, then land atomically. Before this, legacy files were
+/// `fs::copy`d straight over the destination unverified, so a
+/// corrupt snapshot file silently replaced a good target and a
+/// crash mid-copy truncated it. With no recorded mode, the
+/// landed file keeps the permissions `fs::copy` would have
+/// produced: the existing destination's on overwrite, else the
+/// snapshot file's.
+fn restore_plain_file(a: &RestoreAction) -> Result<()> {
+    let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
+    let outcome = (|| -> Result<()> {
+        let mut source = fs::File::open(&a.source)?;
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            temp_file.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        if size != a.size || hex(&hasher.finalize()) != a.sha256_hex.to_ascii_lowercase() {
+            return invalid(format!(
+                "restore refused: snapshot file {:?} does not match its manifest hash; destination untouched",
+                a.rel_path
+            ));
+        }
+        temp_file.sync_all()?;
+        if a.mode.is_none() {
+            let perms = match fs::symlink_metadata(&a.destination) {
+                Ok(md) => md.permissions(),
+                Err(_) => fs::symlink_metadata(&a.source)?.permissions(),
+            };
+            fs::set_permissions(&temp_path, perms)?;
+        }
+        Ok(())
+    })();
+    drop(temp_file);
+    if let Err(e) = outcome {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    if let Err(e) = land_staged_restore(&temp_path, &a.destination) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Assemble a chunked file to a temp file beside its destination,
+/// verify the whole-file hash against the manifest, fsync, then
+/// land it atomically (see [`land_staged_restore`]; previously an
+/// overwrite copy-overed the temp onto the destination, so a
+/// crash or disk-full mid-copy truncated the old file). Any
+/// failure removes the temp file and leaves the destination
+/// untouched.
+fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+    let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
     let assembled = dedup::assemble_chunks(&a.source, &a.chunks, Some(&mut temp_file));
     let outcome = match assembled {
         Ok((size, hash)) if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() => {
@@ -2659,15 +2799,11 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    let landed = if a.destination.exists() {
-        fs::copy(&temp_path, &a.destination).map(|_| ())
-    } else {
-        fs::rename(&temp_path, &a.destination)
-    };
-    if landed.is_ok() && a.destination.exists() {
+    if let Err(e) = land_staged_restore(&temp_path, &a.destination) {
         let _ = fs::remove_file(&temp_path);
+        return Err(e);
     }
-    landed.map_err(BackupError::from)
+    Ok(())
 }
 
 /// Job directory owning a restore plan's snapshot, when the
@@ -2750,10 +2886,12 @@ fn apply_restored_metadata(a: &RestoreAction) -> Result<()> {
 /// planning (a `Copy` /
 /// `Rename` destination that now exists, an `Overwrite` target
 /// that vanished). All checks run before the first write.
-/// Never deletes. Chunked files are assembled to a temp file in
-/// the destination folder and hash-verified against the manifest
-/// before landing, so a corrupt chunk never leaves partial or
-/// wrong bytes at the destination.
+/// Never deletes. Every file — chunked assembly and legacy
+/// plain alike — is staged to a temp file in the destination
+/// folder, hash-verified against the manifest and fsynced
+/// before landing by rename, so corrupt snapshot content never
+/// leaves partial or wrong bytes at the destination and an
+/// overwrite never truncates the old file in place.
 pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     // Serialize against backup/GC/retention of the same job for
     // the whole preflight+write, so chunks/snapshot files cannot
@@ -2852,6 +2990,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                         a.source.display()
                     ))
                 }
+            }
+            if !is_sha256_hex(&a.sha256_hex) {
+                return invalid(format!(
+                    "restore refused: malformed manifest hash for {:?}",
+                    a.rel_path
+                ));
             }
         } else {
             // Chunked file: source must be the chunk store that
@@ -3155,7 +3299,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     }
                 }
                 if a.chunks.is_empty() {
-                    fs::copy(&a.source, &a.destination)?;
+                    restore_plain_file(a)?;
                 } else {
                     restore_chunked_file(a)?;
                 }
@@ -3970,6 +4114,128 @@ mod tests {
         let gc = dedup::plan_gc(&job).unwrap();
         assert_eq!(gc.snapshots_scanned, 2);
         assert!(gc.unreferenced.is_empty(), "{}", gc.summary());
+    }
+
+    fn legacy_snapshot(job: &BackupJob, body: &[u8]) -> PathBuf {
+        let legacy_id = snapshot_id_for(1_700_000_000);
+        let legacy_dir = job.snapshots_dir().join(&legacy_id);
+        write(
+            &legacy_dir.join("files/0-documents/a.txt"),
+            std::str::from_utf8(body).unwrap(),
+        );
+        let legacy = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: legacy_id,
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-documents/a.txt".into(),
+                size: body.len() as u64,
+                modified_unix: 1,
+                sha256_hex: hex(&foundation::crypto::sha256(body)),
+                chunks: Vec::new(),
+                mode: None,
+            }],
+        };
+        fs::write(legacy_dir.join(MANIFEST_NAME), legacy.to_text()).unwrap();
+        legacy_dir
+    }
+
+    fn assert_no_restore_temps(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".crabby-restore"),
+                "staging temp left behind: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_legacy_snapshot_never_overwrites_good_target() {
+        let (tmp, job) = fixture();
+        let legacy_dir = legacy_snapshot(&job, b"alpha");
+        let target = tmp.path().join("target");
+        write(&target.join("0-documents/a.txt"), "good local copy");
+        // Same size, wrong bytes: only the hash catches this.
+        write(&legacy_dir.join("files/0-documents/a.txt"), "ALPHA");
+        let plan = plan_restore(&legacy_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let err = execute_restore(&plan).unwrap_err().to_string();
+        assert!(err.contains("does not match its manifest hash"), "{err}");
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/a.txt")).unwrap(),
+            "good local copy",
+            "corrupt legacy file must not replace the target"
+        );
+        assert_no_restore_temps(&target.join("0-documents"));
+        // Truncated snapshot file restoring to an absent target:
+        // refused, and nothing lands at the destination.
+        write(&legacy_dir.join("files/0-documents/a.txt"), "alp");
+        let fresh = tmp.path().join("fresh");
+        let plan = plan_restore(&legacy_dir, &fresh, ConflictPolicy::FailOnConflict).unwrap();
+        assert!(execute_restore(&plan).is_err());
+        assert!(!fresh.join("0-documents/a.txt").exists());
+        assert_no_restore_temps(&fresh.join("0-documents"));
+    }
+
+    #[test]
+    fn legacy_overwrite_lands_verified_bytes_and_keeps_target_permissions() {
+        let (tmp, job) = fixture();
+        let legacy_dir = legacy_snapshot(&job, b"alpha");
+        let target = tmp.path().join("target");
+        write(&target.join("0-documents/a.txt"), "stale longer content");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                target.join("0-documents/a.txt"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+        let plan = plan_restore(&legacy_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().overwritten, 1);
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/a.txt")).unwrap(),
+            "alpha"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // No recorded mode: overwrite keeps the destination's
+            // permissions, as the old copy-over did.
+            assert_eq!(
+                fs::metadata(target.join("0-documents/a.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
+        assert_no_restore_temps(&target.join("0-documents"));
+    }
+
+    #[test]
+    fn chunked_overwrite_lands_without_staging_leftovers() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("target");
+        write(&target.join("0-documents/a.txt"), "alpha");
+        write(&target.join("0-documents/sub/b.txt"), "local edits");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().overwritten, 1);
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/sub/b.txt")).unwrap(),
+            "bravo bravo"
+        );
+        assert_no_restore_temps(&target.join("0-documents/sub"));
     }
 
     #[test]
