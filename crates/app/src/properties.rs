@@ -2740,6 +2740,7 @@ mod tests {
         dlg
     }
 
+    #[cfg(unix)]
     #[test]
     fn multi_aggregate_and_toggle_cycle() {
         use crabby_core::BitState;
@@ -2794,6 +2795,7 @@ mod tests {
         assert!(!dlg.mode_dirty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn multi_octal_override_applies_to_all() {
         let mut dlg = dlg_with_multi_modes(vec![Some(0o644), Some(0o600), None]);
@@ -2831,6 +2833,7 @@ mod tests {
         assert!(!dlg.octal_error());
     }
 
+    #[cfg(unix)]
     #[test]
     fn multi_uniform_and_unreadable_states() {
         // Uniform selection shows its octal mode and is not dirty.
