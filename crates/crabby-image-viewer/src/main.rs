@@ -206,6 +206,11 @@ struct App {
     edit_drag: Option<(usize, EditStack)>,
     chrome: bool,
     slideshow: bool,
+    slide_paused: bool,
+    slide_interval_secs: u64,
+    slide_loop: bool,
+    slide_shuffle: bool,
+    slide_rng: u64,
     slide_deadline: Instant,
     hover: Point,
     drag: Option<(Point, Point)>, // start point, start pan
@@ -269,6 +274,11 @@ impl App {
             edit_drag: None,
             chrome: true,
             slideshow: false,
+            slide_paused: false,
+            slide_interval_secs: 3,
+            slide_loop: true,
+            slide_shuffle: false,
+            slide_rng: 0x9e37_79b9_7f4a_7c15,
             slide_deadline: Instant::now(),
             hover: Point::new(-100.0, -100.0),
             drag: None,
@@ -487,6 +497,85 @@ impl App {
         if index < self.items.len() && index != self.index {
             self.index = index;
             self.load_current();
+            self.slide_deadline = Instant::now() + Duration::from_secs(self.slide_interval_secs);
+        }
+    }
+
+    fn slideshow_status(&self) -> String {
+        let state = if !self.slideshow {
+            "stopped"
+        } else if self.slide_paused {
+            "paused"
+        } else {
+            "playing"
+        };
+        format!(
+            "Slideshow {state} \u{b7} {}s \u{b7} loop {} \u{b7} shuffle {} \u{b7} Space {} \u{b7} ,/. interval \u{b7} L loop \u{b7} S shuffle",
+            self.slide_interval_secs,
+            if self.slide_loop { "on" } else { "off" },
+            if self.slide_shuffle { "on" } else { "off" },
+            if self.slideshow && !self.slide_paused {
+                "pause"
+            } else {
+                "play"
+            },
+        )
+    }
+
+    fn toggle_slideshow(&mut self) {
+        if !self.slideshow {
+            self.slideshow = true;
+            self.slide_paused = false;
+        } else {
+            self.slide_paused = !self.slide_paused;
+        }
+        self.slide_deadline = Instant::now() + Duration::from_secs(self.slide_interval_secs);
+        self.status = self.slideshow_status();
+    }
+
+    fn stop_slideshow(&mut self) {
+        self.slideshow = false;
+        self.slide_paused = false;
+        self.status = self.slideshow_status();
+    }
+
+    fn adjust_slide_interval(&mut self, delta: i64) {
+        self.slide_interval_secs = (self.slide_interval_secs as i64 + delta).clamp(1, 30) as u64;
+        if self.slideshow && !self.slide_paused {
+            self.slide_deadline = Instant::now() + Duration::from_secs(self.slide_interval_secs);
+        }
+        self.status = self.slideshow_status();
+    }
+
+    /// One automatic advance. Shuffle never repeats the current
+    /// photo; with loop off the show ends on the last photo
+    /// instead of wrapping (manual arrows still wrap).
+    fn advance_slide(&mut self) {
+        if self.items.len() < 2 {
+            return;
+        }
+        if self.slide_shuffle {
+            // xorshift64*: deterministic, no new dependency.
+            let mut x = self.slide_rng.max(1);
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.slide_rng = x;
+            let pick =
+                ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as usize) % (self.items.len() - 1);
+            let next = if pick >= self.index { pick + 1 } else { pick };
+            self.goto(next);
+        } else if self.index + 1 < self.items.len() {
+            self.step(1);
+        } else if self.slide_loop {
+            self.goto(0);
+        } else {
+            self.slideshow = false;
+            self.slide_paused = false;
+            self.status = format!(
+                "Slideshow ended (loop off) \u{b7} {}s \u{b7} Space replay \u{b7} L loop",
+                self.slide_interval_secs
+            );
         }
     }
     fn step(&mut self, delta: i32) {
@@ -496,7 +585,6 @@ impl App {
         let n = self.items.len() as i32;
         let next = (self.index as i32 + delta).rem_euclid(n) as usize;
         self.goto(next);
-        self.slide_deadline = Instant::now() + Duration::from_secs(3);
     }
 
     /// Move within a multi-page TIFF. Clamps at both ends (a
@@ -623,15 +711,7 @@ impl App {
                     self.edit_open = false;
                 }
             }
-            Action::Slideshow => {
-                self.slideshow = !self.slideshow;
-                self.slide_deadline = Instant::now() + Duration::from_secs(3);
-                self.status = if self.slideshow {
-                    "Slideshow playing (Space to pause)".into()
-                } else {
-                    "Slideshow paused".into()
-                };
-            }
+            Action::Slideshow => self.toggle_slideshow(),
             Action::Theme => {
                 self.theme = match self.theme.kind {
                     ThemeKind::Glass => suite::theme_for(ThemeKind::Dark),
@@ -652,8 +732,12 @@ impl App {
                 dirty = true;
             }
         }
-        if self.slideshow && self.items.len() > 1 && Instant::now() >= self.slide_deadline {
-            self.step(1);
+        if self.slideshow
+            && !self.slide_paused
+            && self.items.len() > 1
+            && Instant::now() >= self.slide_deadline
+        {
+            self.advance_slide();
             dirty = true;
         }
         dirty
@@ -1115,8 +1199,10 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
         (Action::Info, "Info".into(), 52.0),
         (
             Action::Slideshow,
-            if app.slideshow {
+            if app.slideshow && !app.slide_paused {
                 "Pause".into()
+            } else if app.slideshow {
+                "Resume".into()
             } else {
                 "Play".into()
             },
@@ -1272,7 +1358,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             Action::Albums => app.albums_open,
             Action::Edit => app.edit_open,
             Action::Info => app.info,
-            Action::Slideshow => app.slideshow,
+            Action::Slideshow => app.slideshow && !app.slide_paused,
             Action::Fit => app.fit_mode,
             _ => false,
         };
@@ -3142,7 +3228,9 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
     }
     match key {
         Key::Escape => {
-            if app.edit_open {
+            if app.slideshow {
+                app.stop_slideshow();
+            } else if app.edit_open {
                 app.edit_open = false;
             } else if app.albums_open {
                 app.albums_open = false;
@@ -3193,6 +3281,16 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             }
             '[' => app.set_tiff_page(-1),
             ']' => app.set_tiff_page(1),
+            ',' if !app.edit_open => app.adjust_slide_interval(-1),
+            '.' if !app.edit_open => app.adjust_slide_interval(1),
+            'l' if !app.edit_open => {
+                app.slide_loop = !app.slide_loop;
+                app.status = app.slideshow_status();
+            }
+            's' if !app.edit_open => {
+                app.slide_shuffle = !app.slide_shuffle;
+                app.status = app.slideshow_status();
+            }
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
             'f' if app.edit_open => {
@@ -3267,7 +3365,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow play/pause, Esc stop,\n,/. slideshow interval, L loop, S shuffle, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -3360,7 +3458,7 @@ fn demo_multipage_tiff() -> Vec<u8> {
 /// the real app model into the surface being captured, and
 /// unknown names are inert. States: viewer (default), gallery,
 /// albums, library, edit, anim, apng, exif/info, zoom, empty,
-/// error, slideshow, tiff-pages.
+/// error, slideshow, slideshow-controls, tiff-pages.
 fn apply_render_state(app: &mut App, state: &str) {
     match state {
         "gallery" | "grid" => app.grid = true,
@@ -3483,6 +3581,7 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.edit_open = false;
             app.info = false;
             app.slideshow = false;
+            app.slide_paused = false;
             app.album_filter = None;
             app.album_title.clear();
             app.status.clear();
@@ -3513,8 +3612,24 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.edit_open = false;
             app.info = false;
             app.slideshow = false;
+            app.slide_paused = false;
             app.status.clear();
             app.rebuild_library();
+        }
+        "slideshow-controls" => {
+            // Drive the real keyboard path: start, interval
+            // 3s -> 5s, shuffle on, loop off.
+            app.slideshow = false;
+            app.slide_paused = false;
+            app.slide_interval_secs = 3;
+            app.slide_loop = true;
+            app.slide_shuffle = false;
+            let vp = app.last_vp;
+            key(app, Key::Space, false, vp);
+            key(app, Key::Char('.'), false, vp);
+            key(app, Key::Char('.'), false, vp);
+            key(app, Key::Char('s'), false, vp);
+            key(app, Key::Char('l'), false, vp);
         }
         "slideshow" => {
             // Playing slideshow through the real toolbar
@@ -4035,6 +4150,78 @@ mod gui_wiring_tests {
         let sidecar = app.library.to_sidecar();
         assert!(sidecar.contains("keeper"));
     }
+
+    #[test]
+    fn keyboard_slideshow_controls_pause_interval_loop_shuffle() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        let vp = Rect::new(0.0, top_h(), 1180.0, 600.0);
+        assert!(app.items.len() > 2);
+        // Space starts; status carries interval/loop/shuffle.
+        key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow && !app.slide_paused);
+        assert!(app.status.contains("3s"), "{}", app.status);
+        assert!(app.status.contains("loop on"), "{}", app.status);
+        // Interval keys clamp 1..=30.
+        key(&mut app, Key::Char('.'), false, vp);
+        assert_eq!(app.slide_interval_secs, 4);
+        key(&mut app, Key::Char(','), false, vp);
+        key(&mut app, Key::Char(','), false, vp);
+        key(&mut app, Key::Char(','), false, vp);
+        assert_eq!(app.slide_interval_secs, 1);
+        app.adjust_slide_interval(100);
+        assert_eq!(app.slide_interval_secs, 30);
+        app.adjust_slide_interval(-27);
+        assert_eq!(app.slide_interval_secs, 3);
+        // Space pauses (tick does not advance), Space resumes.
+        key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow && app.slide_paused);
+        assert!(app.status.contains("paused"), "{}", app.status);
+        let idx = app.index;
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert_eq!(app.index, idx);
+        // Manual next/prev still work while paused.
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, (idx + 1) % app.items.len());
+        key(&mut app, Key::Left, false, vp);
+        assert_eq!(app.index, idx);
+        key(&mut app, Key::Space, false, vp);
+        assert!(!app.slide_paused);
+        // Loop off: advance past last ends the show.
+        key(&mut app, Key::Char('l'), false, vp);
+        assert!(!app.slide_loop);
+        app.goto(app.items.len() - 1);
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert!(!app.slideshow);
+        assert!(app.status.contains("ended (loop off)"), "{}", app.status);
+        // Loop on wraps.
+        key(&mut app, Key::Char('l'), false, vp);
+        key(&mut app, Key::Space, false, vp);
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert_eq!(app.index, 0);
+        assert!(app.slideshow);
+        // Shuffle advance never repeats current.
+        key(&mut app, Key::Char('s'), false, vp);
+        assert!(app.slide_shuffle);
+        for _ in 0..12 {
+            let before = app.index;
+            app.advance_slide();
+            assert_ne!(app.index, before);
+        }
+        // Escape stops outright (distinct from pause).
+        key(&mut app, Key::Escape, false, vp);
+        assert!(!app.slideshow && !app.slide_paused);
+        assert!(app.status.contains("stopped"), "{}", app.status);
+        // Render state drives the same keys.
+        apply_render_state(&mut app, "slideshow-controls");
+        assert!(app.slideshow && !app.slide_paused);
+        assert_eq!(app.slide_interval_secs, 5);
+        assert!(app.slide_shuffle && !app.slide_loop);
+    }
+
     #[test]
     fn render_states_drive_empty_error_slideshow_and_unknown_is_inert() {
         // Empty: launch surface, nothing open.
@@ -4063,7 +4250,11 @@ mod gui_wiring_tests {
         app.open_demo();
         apply_render_state(&mut app, "slideshow");
         assert!(app.slideshow);
-        assert_eq!(app.status, "Slideshow playing (Space to pause)");
+        assert!(
+            app.status.starts_with("Slideshow playing"),
+            "{}",
+            app.status
+        );
         assert!(app.image.is_some());
 
         // Unknown names are inert.
