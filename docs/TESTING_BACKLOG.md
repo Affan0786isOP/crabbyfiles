@@ -340,6 +340,17 @@ app, the testing still owed before the app can be called done.
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
       Run keys) on each real OS
 
+### Recovery (Tejaswi, system-tools bundle)
+
+- [x] Bundle end gate 2026-12-17: crabby-recovery tests,
+      crabby-agent tests, fr-locale Light/Dark/Glass renders
+- [ ] Privileged helper design/review before any create,
+      restore, reset, drive-write or prune execution exists
+- [ ] Real Windows VSS/reagentc and macOS tmutil proof on
+      hardware (parsers are fixture-tested only)
+- [ ] Real screen-reader pass over SuiteA11y hits
+- [ ] Provider detail strings i18n (UI labels done En/Fr/De/Es)
+
 ## Remy lane
 
 ### Paint (Remy)
@@ -455,6 +466,29 @@ app, the testing still owed before the app can be called done.
       typed-phrase destructive confirmation for agent actions
 - [ ] Backend rule-reorder apply design (analysis-only today)
 
+## Settings / Control Panel bundle (2026-12-17, chief)
+
+- [x] End gate 2026-12-17: fmt clean; foundation 108,
+      crabby-shell 407+5, crabby-agent lib 24 + integration
+      suites passed; CLI export/search/applets/import/history
+      smoke (sensitive refused); bundle-{i18n-es,search,applets}
+      Light/Dark/Glass trios visually verified, gallery exact
+      (1832 at author gate; 1838 after union with #234)
+- [ ] Real Windows/Mac/Linux: applet sibling launches, deep-link
+      category switches, export/import round-trip on a real
+      profile, history file permissions
+- [ ] Per-module row-body i18n beyond category/chrome labels
+      (es/fr/de/pt landed; hi/ja/ar/ru/zh/ko/it/nl/pl/tr/uk/id
+      catalogues still owed, English fallback today)
+- [ ] Screen-reader pass (Orca/UIA/VoiceOver) over Settings
+      sidebar/search/applet rows; keyboard-only applet activation
+
+### Disk Management (diskmgmt bundle)
+- [ ] GPT/MBR probe against real disks + sgdisk/fdisk cross-check (synthetic fixtures only so far)
+- [ ] 4K-sector GPT, hybrid MBR, backup-header recovery cases
+- [ ] SMART/NVMe health attributes (not implemented)
+- [ ] Real Windows/macOS volume enumeration proof
+- [ ] Screen-reader pass; wire i18n label model into GUI chrome
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
 - [ ] Validator/generator drift check wired into CI or the
@@ -490,6 +524,19 @@ app, the testing still owed before the app can be called done.
       release; no C/framework/webview regression
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
+
+## Device Manager bundle (2026-12-17)
+- [ ] Real Bluetooth adapter + driver-version sysfs proof on
+      hardware with hci devices (VM may expose none)
+- [ ] Screen-reader pass over accessibility_tree model
+      (Orca/UIA/VoiceOver); i18n beyond chrome labels
+- [ ] Enable/disable/uninstall on real Windows/macOS hardware
+- [ ] Notifications bundle: concurrent posters to shared
+      store (locking), GUI reload under --serve-dbus + --post
+      load, D-Bus Notify from real apps (notify-send, Firefox),
+      Windows toast/macOS UNUserNotificationCenter transport,
+      AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
+      screenshot trio visual QA
 
 - [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
   screen-reader bridge over `access::describe_view`; follow mode
