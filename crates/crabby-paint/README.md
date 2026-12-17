@@ -132,7 +132,11 @@ tool shortcuts.
   flatten, selection geometry, and bounded whole-document
   undo history (byte-capped).
 - `text_tool` / `font_picker` — text entry + object
-  rendering from the model, and the system family catalog.
+  rendering from the model, and the system family catalog
+  (sanitized/capped family names, Latin-first representative
+  faces, bounded verified face loading, ranked token search
+  with diacritic folding; a no-match search selects nothing
+  rather than confirming a hidden family).
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
   spacing/stabilizer) and multi-stop gradient fills.
 - `project` — layered `.crabbypaint` format (defensive decode:
