@@ -4,7 +4,10 @@ Standalone layered drawing app for the Crabby suite:
 pencil, soft/hard brush, spray, eraser (transparency on upper
 layers), flood fill, gradient, line/rectangle/rounded/
 ellipse/triangle/star shapes, rectangular selection with
-copy/cut/paste/crop, layers with visibility/opacity/blend
+copy/cut/paste/crop and content transforms (Select tool:
+flip H/V, rotate 90 CW/CCW, scale 50%/200% about the
+centre with premultiplied-alpha bilinear resampling,
+arrow-key nudge 1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
 modes/merge, colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
@@ -25,6 +28,7 @@ cargo run -p crabby-paint -- --demo
 cargo run -p crabby-paint -- --open photo.jpg
 cargo run -p crabby-paint -- --open art.crabbypaint
 cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
+cargo run -p crabby-paint -- --view selection --render out.png
 ```
 
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
@@ -72,6 +76,13 @@ tool shortcuts.
   apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
+- Selection transforms act on the active layer's pixels
+  only: text objects and the layer mask do not move with
+  them, the transformed bounding box replaces what was
+  under it (flips/rotations/moves are pixel-exact), and a
+  transform whose result would leave the canvas is
+  refused outright rather than clipped. There is no
+  free-angle rotate, skew, or drag-handle scaling yet.
 - PNG/BMP export flattens layers (text included); use
   Save Project (`.crabbypaint`, uncompressed v2 with
   checksum; v1 files still open) to keep layers/masks/

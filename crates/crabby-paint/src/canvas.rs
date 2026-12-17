@@ -12,6 +12,20 @@
 //! via `text_tool`. Honest limits: PNG export uses the shared suite-ui
 //! encoder (filtered, compressed), BMP export is 32-bit uncompressed.
 
+/// A `width` x `height` rectangle centred on `sel` (within a
+/// pixel when the size difference is odd). Truncating
+/// division keeps the anchor stable: rotating a rectangle
+/// four times, or CW then CCW, returns to the exact origin
+/// instead of drifting a pixel per turn.
+fn centred(sel: crate::document::Selection, width: u32, height: u32) -> crate::document::Selection {
+    crate::document::Selection {
+        x: sel.x + (sel.width as i32 - width as i32) / 2,
+        y: sel.y + (sel.height as i32 - height as i32) / 2,
+        width,
+        height,
+    }
+}
+
 /// Blend `src` over `dst` (both ARGB, non-premultiplied).
 pub fn blend_over(dst: u32, src: u32) -> u32 {
     let sa = (src >> 24) & 0xff;
@@ -92,6 +106,23 @@ pub fn harmonies(color: u32) -> [u32; 5] {
         hsv_to_argb(h + 120.0, s, v),
         hsv_to_argb(h + 240.0, s, v),
     ]
+}
+
+/// A transform applied to the *contents* of a rectangular
+/// selection on one canvas (see [`Canvas::transform_region`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectionTransform {
+    FlipHorizontal,
+    FlipVertical,
+    Rotate90Cw,
+    Rotate90Ccw,
+    /// Uniform scale about the selection centre (0.5 halves,
+    /// 2.0 doubles). Bilinear resampling in premultiplied
+    /// alpha, so transparent pixels do not bleed their RGB
+    /// into opaque neighbours.
+    Scale(f32),
+    /// Shift the contents by whole pixels (arrow-key nudge).
+    Move(i32, i32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -361,6 +392,69 @@ impl Canvas {
         self.width = h;
         self.height = w;
         self.pixels = next;
+    }
+
+    pub fn rotate_90_ccw(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let mut next = vec![0u32; self.pixels.len()];
+        for y in 0..h {
+            for x in 0..w {
+                // (x, y) -> (y, w-1-x) in an h-wide, w-tall canvas.
+                next[((w - 1 - x) * h + y) as usize] = self.pixels[(y * w + x) as usize];
+            }
+        }
+        self.width = h;
+        self.height = w;
+        self.pixels = next;
+    }
+
+    /// Bilinear resample to `width` x `height` (each at least
+    /// 1), in premultiplied alpha. Destination pixel centres
+    /// map back into source space, so halving averages each
+    /// 2x2 block and doubling stays smooth without ringing.
+    pub fn scaled(&self, width: u32, height: u32) -> Canvas {
+        let (dw, dh) = (width.clamp(1, 8192), height.clamp(1, 8192));
+        let mut out = Canvas::new(dw, dh, 0);
+        for dy in 0..dh {
+            let sy = ((dy as f32 + 0.5) * self.height as f32 / dh as f32 - 0.5)
+                .clamp(0.0, (self.height - 1) as f32);
+            let y0 = sy.floor() as u32;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let fy = sy - y0 as f32;
+            for dx in 0..dw {
+                let sx = ((dx as f32 + 0.5) * self.width as f32 / dw as f32 - 0.5)
+                    .clamp(0.0, (self.width - 1) as f32);
+                let x0 = sx.floor() as u32;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let fx = sx - x0 as f32;
+                // Premultiplied sums: [a, r*a, g*a, b*a] / 255.
+                let mut acc = [0f32; 4];
+                for (px, weight) in [
+                    (
+                        self.get(x0 as i32, y0 as i32).unwrap_or(0),
+                        (1.0 - fx) * (1.0 - fy),
+                    ),
+                    (self.get(x1 as i32, y0 as i32).unwrap_or(0), fx * (1.0 - fy)),
+                    (self.get(x0 as i32, y1 as i32).unwrap_or(0), (1.0 - fx) * fy),
+                    (self.get(x1 as i32, y1 as i32).unwrap_or(0), fx * fy),
+                ] {
+                    let a = ((px >> 24) & 0xff) as f32;
+                    acc[0] += a * weight;
+                    for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+                        acc[i + 1] += ((px >> shift) & 0xff) as f32 * a / 255.0 * weight;
+                    }
+                }
+                let a = acc[0].round().clamp(0.0, 255.0) as u32;
+                let px = if a == 0 {
+                    0
+                } else {
+                    let chan = |v: f32| (v * 255.0 / acc[0]).round().clamp(0.0, 255.0) as u32;
+                    (a << 24) | (chan(acc[1]) << 16) | (chan(acc[2]) << 8) | chan(acc[3])
+                };
+                out.pixels[(dy * dw + dx) as usize] = px;
+            }
+        }
+        out
     }
 
     pub fn invert(&mut self) {
@@ -684,6 +778,89 @@ impl Canvas {
             }
             None => false,
         }
+    }
+
+    /// Transform the contents of `sel` in place and return the
+    /// selection's new rectangle.
+    ///
+    /// Semantics, deliberately simple and lossless where the
+    /// transform allows: the clipped region is lifted out, the
+    /// original rectangle is cleared to `clear` (the caller
+    /// passes the background colour on the bottom layer and
+    /// transparent above it, as cut/delete do), and the
+    /// transformed fragment *replaces* pixels in its new
+    /// bounding box — it is not alpha-blended over what was
+    /// there, so flips/rotations/moves preserve every pixel
+    /// exactly, semi-transparent ones included. Rotate and
+    /// scale keep the selection centre (within a pixel);
+    /// move shifts by whole pixels.
+    ///
+    /// Returns `None` *without mutating* when the selection
+    /// misses the canvas, the scale factor is not finite and
+    /// positive, or the transformed bounding box would leave
+    /// the canvas — contents are never silently clipped.
+    pub fn transform_region(
+        &mut self,
+        sel: crate::document::Selection,
+        transform: SelectionTransform,
+        clear: u32,
+    ) -> Option<crate::document::Selection> {
+        let sel = sel.clipped(self.width, self.height)?;
+        let mut frag = self.copy_region(sel)?;
+        let dest = match transform {
+            SelectionTransform::FlipHorizontal => {
+                frag.flip_horizontal();
+                sel
+            }
+            SelectionTransform::FlipVertical => {
+                frag.flip_vertical();
+                sel
+            }
+            SelectionTransform::Rotate90Cw => {
+                frag.rotate_90_cw();
+                centred(sel, frag.width, frag.height)
+            }
+            SelectionTransform::Rotate90Ccw => {
+                frag.rotate_90_ccw();
+                centred(sel, frag.width, frag.height)
+            }
+            SelectionTransform::Scale(factor) => {
+                if !factor.is_finite() || factor <= 0.0 {
+                    return None;
+                }
+                let nw = (sel.width as f32 * factor).round();
+                let nh = (sel.height as f32 * factor).round();
+                if nw > self.width as f32 || nh > self.height as f32 {
+                    return None;
+                }
+                frag = frag.scaled((nw as u32).max(1), (nh as u32).max(1));
+                centred(sel, frag.width, frag.height)
+            }
+            SelectionTransform::Move(dx, dy) => crate::document::Selection {
+                x: sel.x.checked_add(dx)?,
+                y: sel.y.checked_add(dy)?,
+                width: sel.width,
+                height: sel.height,
+            },
+        };
+        // The whole bounding box must stay on the canvas.
+        if dest.x < 0
+            || dest.y < 0
+            || dest.x as i64 + dest.width as i64 > self.width as i64
+            || dest.y as i64 + dest.height as i64 > self.height as i64
+        {
+            return None;
+        }
+        self.fill_region(sel, clear);
+        for y in 0..frag.height as i32 {
+            for x in 0..frag.width as i32 {
+                if let Some(px) = frag.get(x, y) {
+                    let i = ((dest.y + y) as u32 * self.width + (dest.x + x) as u32) as usize;
+                    self.pixels[i] = px;
+                }
+            }
+        }
+        Some(dest)
     }
 
     /// Brightness (-1..1) and contrast (0..3, 1 = unchanged).
@@ -1136,5 +1313,192 @@ mod tests {
         c.rect_shape(0, 0, 2, 2, 1.0, 0xff40_4040, true);
         c.sharpen();
         assert!(((c.get(2, 1).unwrap() >> 16) & 0xff) < 0x40);
+    }
+
+    #[test]
+    fn selection_transform_flip_rotate_move_exact() {
+        use crate::document::Selection;
+        // 3x2 pattern with a semi-transparent pixel: flips,
+        // rotations and moves must preserve pixels exactly
+        // (replace, not alpha-blend over the cleared area).
+        let a = 0xff10_2030;
+        let b = 0x80ff_0000;
+        let d = 0xff00_ff00;
+        let e = 0xff00_00ff;
+        let mut c = Canvas::from_pixels(8, 8, vec![WHITE; 64]).unwrap();
+        let sel = Selection {
+            x: 2,
+            y: 2,
+            width: 3,
+            height: 2,
+        };
+        for (x, y, px) in [
+            (2, 2, a),
+            (3, 2, b),
+            (4, 2, d),
+            (2, 3, e),
+            (3, 3, RED),
+            (4, 3, BLACK),
+        ] {
+            c.pixels[(y * 8 + x) as usize] = px;
+        }
+        // Flip horizontal mirrors within the same rectangle.
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::FlipHorizontal, WHITE),
+            Some(sel)
+        );
+        assert_eq!(c.get(2, 2), Some(d));
+        assert_eq!(c.get(3, 2), Some(b), "semi-transparent pixel exact");
+        assert_eq!(c.get(4, 2), Some(a));
+        assert_eq!(c.get(2, 3), Some(BLACK));
+        // Flip vertical, then rotate CW: 3x2 becomes 2x3,
+        // centred on the old rectangle (x 2..5, y 2..4 ->
+        // x 2..4, y 2..5), vacated cells cleared.
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::FlipVertical, WHITE),
+            Some(sel)
+        );
+        let rotated = c
+            .transform_region(sel, SelectionTransform::Rotate90Cw, WHITE)
+            .unwrap();
+        assert_eq!(
+            rotated,
+            Selection {
+                x: 2,
+                y: 2,
+                width: 2,
+                height: 3
+            }
+        );
+        assert_eq!(c.get(4, 2), Some(WHITE), "vacated column cleared");
+        // Rotating CCW from there restores the 3x2 rectangle.
+        let back = c
+            .transform_region(rotated, SelectionTransform::Rotate90Ccw, WHITE)
+            .unwrap();
+        assert_eq!(back, sel);
+        // Move shifts contents and the rectangle together.
+        let moved = c
+            .transform_region(sel, SelectionTransform::Move(2, 3), WHITE)
+            .unwrap();
+        assert_eq!(
+            moved,
+            Selection {
+                x: 4,
+                y: 5,
+                width: 3,
+                height: 2
+            }
+        );
+        assert_eq!(c.get(2, 2), Some(WHITE), "source cleared");
+        assert_ne!(c.get(4, 5), Some(WHITE));
+    }
+
+    #[test]
+    fn selection_transform_scale_and_refusals() {
+        use crate::document::Selection;
+        // Halving a 4x4 half-red/half-white block averages
+        // cleanly; doubling a solid block stays solid and
+        // centred, clearing the ring it shrank from / grows
+        // over only inside its bounding box.
+        let mut c = Canvas::new(16, 16, WHITE);
+        c.rect_shape(4, 4, 7, 7, 1.0, RED, true);
+        let sel = Selection {
+            x: 4,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
+        let half = c
+            .transform_region(sel, SelectionTransform::Scale(0.5), WHITE)
+            .unwrap();
+        assert_eq!(
+            half,
+            Selection {
+                x: 5,
+                y: 5,
+                width: 2,
+                height: 2
+            }
+        );
+        assert_eq!(c.get(5, 5), Some(RED));
+        assert_eq!(c.get(4, 4), Some(WHITE), "shrunk-from ring cleared");
+        let double = c
+            .transform_region(half, SelectionTransform::Scale(2.0), WHITE)
+            .unwrap();
+        assert_eq!(double, sel);
+        assert_eq!(c.get(4, 4), Some(RED));
+        assert_eq!(c.get(7, 7), Some(RED));
+        assert_eq!(c.get(3, 3), Some(WHITE), "outside bbox untouched");
+
+        // Premultiplied scaling: transparent red must not tint
+        // the opaque white it averages with.
+        let frag = Canvas::from_pixels(2, 1, vec![0x00ff_0000, WHITE]).unwrap();
+        let px = frag.scaled(1, 1).get(0, 0).unwrap();
+        assert_eq!(px >> 24, 0x80);
+        assert_eq!(px & 0x00ff_ffff, 0x00ff_ffff, "no red bleed: {px:08x}");
+
+        // Refusals never mutate: off-canvas move, oversize
+        // scale, bad factors, selection missing the canvas.
+        let before = c.pixels.clone();
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::Move(20, 0), WHITE),
+            None
+        );
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::Move(-5, 0), WHITE),
+            None
+        );
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::Scale(8.0), WHITE),
+            None
+        );
+        for factor in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                c.transform_region(sel, SelectionTransform::Scale(factor), WHITE),
+                None,
+                "factor {factor}"
+            );
+        }
+        assert_eq!(
+            c.transform_region(
+                Selection {
+                    x: 40,
+                    y: 40,
+                    width: 4,
+                    height: 4
+                },
+                SelectionTransform::FlipHorizontal,
+                WHITE
+            ),
+            None
+        );
+        assert_eq!(c.pixels, before, "refused transforms do not mutate");
+
+        // A partly off-canvas selection transforms its clipped
+        // part and reports the clipped rectangle.
+        let mut c = Canvas::new(6, 6, WHITE);
+        c.pixels[0] = RED;
+        let clipped = c
+            .transform_region(
+                Selection {
+                    x: -2,
+                    y: 0,
+                    width: 4,
+                    height: 1,
+                },
+                SelectionTransform::FlipHorizontal,
+                WHITE,
+            )
+            .unwrap();
+        assert_eq!(
+            clipped,
+            Selection {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1
+            }
+        );
+        assert_eq!(c.get(1, 0), Some(RED));
     }
 }

@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Paint selection transforms, 2026-12-17)
+- **Paint**: the rectangular selection's contents can now be
+  transformed on the active layer — flip horizontal/vertical,
+  rotate 90° CW/CCW, scale 50%/200% about the selection
+  centre (premultiplied-alpha bilinear resampling, so
+  transparent pixels do not bleed colour), arrow-key nudge
+  (1 px, Shift 10 px), and Ctrl+A select all. The Select
+  tool swaps the brush-size block for a Transform panel.
+  Flips/rotations/moves are pixel-exact (the transformed
+  bounding box replaces what was under it); a transform
+  whose result would leave the canvas is refused with no
+  mutation and no undo step, never silently clipped. Text
+  objects and layer masks are not transformed, and there
+  is no free-angle rotate/skew or drag-handle scaling yet.
+  Core `Canvas::transform_region` / `SelectionTransform` /
+  `Canvas::scaled` / `rotate_90_ccw`, new `--view selection`
+  QA state with Light/Dark/Glass screenshots (Paint 30 to
+  33, visually inspected). No new dependencies.
+
 ### Added (Calculator keyboard/AT-SPI accessibility, 2026-12-17)
 - **Calculator**: full `SuiteA11y` wiring on the Clock/Notes
   pattern, closing the last core-suite app with no

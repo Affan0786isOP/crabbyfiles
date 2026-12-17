@@ -19,7 +19,10 @@
 //! entry caret with the converting clause highlighted, a
 //! candidate popup where the backend supplies one, commit
 //! inserts and cancel discards only the preedit),
-//! rectangular selection with copy/cut/paste/crop, spray,
+//! rectangular selection with copy/cut/paste/crop and
+//! content transforms (flip/rotate/scale/nudge on the
+//! active layer, refused rather than clipped at the
+//! canvas edge), spray,
 //! linear/radial gradient and shape tools. The Brush panel
 //! (toolbar / D) wires paint_ops brush dynamics (opacity,
 //! velocity thinning, taper, stabilizer, spacing) plus fill
@@ -45,7 +48,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas};
+use crabby_paint::canvas::{
+    decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas, SelectionTransform,
+};
 use crabby_paint::document::{DocHistory, Document, Selection};
 use crabby_paint::encode_png_argb;
 use crabby_paint::font_picker::{FontCatalog, FontPicker};
@@ -1583,6 +1588,29 @@ impl App {
             "sel-paste" => self.selection_action("paste"),
             "sel-delete" => self.selection_action("delete"),
             "sel-crop" => self.selection_action("crop"),
+            "sel-all" => self.selection_action("all"),
+            "sel-flip-h" => self.selection_transform(
+                SelectionTransform::FlipHorizontal,
+                "Selection flipped horizontally",
+            ),
+            "sel-flip-v" => self.selection_transform(
+                SelectionTransform::FlipVertical,
+                "Selection flipped vertically",
+            ),
+            "sel-rot-cw" => self.selection_transform(
+                SelectionTransform::Rotate90Cw,
+                "Selection rotated 90 degrees clockwise",
+            ),
+            "sel-rot-ccw" => self.selection_transform(
+                SelectionTransform::Rotate90Ccw,
+                "Selection rotated 90 degrees counter-clockwise",
+            ),
+            "sel-scale-half" => {
+                self.selection_transform(SelectionTransform::Scale(0.5), "Selection scaled to 50%")
+            }
+            "sel-scale-double" => {
+                self.selection_transform(SelectionTransform::Scale(2.0), "Selection scaled to 200%")
+            }
             "sel-none" => {
                 self.selection = None;
                 self.status = "Selection cleared.".into();
@@ -1812,8 +1840,56 @@ impl App {
         }
     }
 
+    /// Flip/rotate/scale/nudge the selection's contents on
+    /// the active layer. One undo step on success; a refused
+    /// transform (its bounding box would leave the canvas)
+    /// changes nothing and pushes no history. Text objects
+    /// and the layer mask are not transformed — like the
+    /// adjustments, this acts on layer pixels only.
+    fn selection_transform(&mut self, transform: SelectionTransform, done: &str) {
+        let Some(sel) = self.selection else {
+            self.status = "Select a region first (Select tool).".into();
+            return;
+        };
+        let snapshot = self.doc.clone();
+        let clear = if self.doc.active == 0 { BACKGROUND } else { 0 };
+        match self
+            .doc
+            .active_canvas_mut()
+            .transform_region(sel, transform, clear)
+        {
+            Some(dest) => {
+                self.history.push(&snapshot);
+                self.selection = Some(dest);
+                self.refresh();
+                self.status = format!(
+                    "{done} on {} ({} x {} px, undoable).",
+                    self.doc.active_layer().name,
+                    dest.width,
+                    dest.height
+                );
+            }
+            None => {
+                self.status =
+                    "Transform refused: the result would leave the canvas; nothing changed.".into();
+            }
+        }
+    }
+
     fn selection_action(&mut self, action: &str) {
         match action {
+            "all" => {
+                self.selection = Some(Selection {
+                    x: 0,
+                    y: 0,
+                    width: self.doc.width,
+                    height: self.doc.height,
+                });
+                self.status = format!(
+                    "Selected the whole canvas ({} x {} px).",
+                    self.doc.width, self.doc.height
+                );
+            }
             "copy" | "cut" => {
                 let Some(sel) = self.selection else {
                     self.status = "Select a region first (Select tool).".into();
@@ -3132,38 +3208,42 @@ fn draw_tools(
         draw_text_controls(app, text, p, x, cy, w, pal);
         return;
     }
-    // Brush size presets.
-    text.draw(p, "Brush size", x + 14.0, cy + 14.0, 12.0, pal.muted);
-    text.draw_right(
-        p,
-        &format!("{} px", (app.brush_radius * 2.0) as i32),
-        x + w - 14.0,
-        cy + 14.0,
-        12.0,
-        pal.muted,
-        false,
-    );
-    cy += 24.0;
-    for (i, radius) in [2.0f32, 4.0, 7.0, 12.0, 20.0, 32.0].iter().enumerate() {
-        let col = i % 3;
-        let row = i / 3;
-        let cell = (w - 28.0 - 16.0) / 3.0;
-        let r = Rect::new(
-            x + 14.0 + col as f32 * (cell + 8.0),
-            cy + row as f32 * 37.0,
-            cell,
-            32.0,
+    // Brush size presets. The Select tool swaps this block
+    // for the Transform controls below (contextual, like the
+    // Text tool's controls), so both fit the panel.
+    if app.tool != Tool::Select {
+        text.draw(p, "Brush size", x + 14.0, cy + 14.0, 12.0, pal.muted);
+        text.draw_right(
+            p,
+            &format!("{} px", (app.brush_radius * 2.0) as i32),
+            x + w - 14.0,
+            cy + 14.0,
+            12.0,
+            pal.muted,
+            false,
         );
-        let active = (app.brush_radius - radius).abs() < 0.1;
-        chrome::list_row(p, r, pal, r.contains(app.hover), active);
-        p.circle(
-            Point::new(r.x() + cell / 2.0, r.y() + 17.0),
-            (radius * 0.42).clamp(1.5, 13.0),
-            if active { CRAB } else { pal.muted },
-        );
-        app.hits.push(r, format!("brush:{radius}"));
+        cy += 24.0;
+        for (i, radius) in [2.0f32, 4.0, 7.0, 12.0, 20.0, 32.0].iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let cell = (w - 28.0 - 16.0) / 3.0;
+            let r = Rect::new(
+                x + 14.0 + col as f32 * (cell + 8.0),
+                cy + row as f32 * 37.0,
+                cell,
+                32.0,
+            );
+            let active = (app.brush_radius - radius).abs() < 0.1;
+            chrome::list_row(p, r, pal, r.contains(app.hover), active);
+            p.circle(
+                Point::new(r.x() + cell / 2.0, r.y() + 17.0),
+                (radius * 0.42).clamp(1.5, 13.0),
+                if active { CRAB } else { pal.muted },
+            );
+            app.hits.push(r, format!("brush:{radius}"));
+        }
+        cy += 80.0;
     }
-    cy += 80.0;
     // Selection actions.
     if cy + 96.0 < y + h {
         chrome::heading(text, p, "Selection", x + 14.0, cy + 14.0, pal);
@@ -3199,6 +3279,57 @@ fn draw_tools(
             if enabled {
                 app.hits.push(r, *id);
             }
+        }
+        cy += 76.0;
+    }
+    // Transform controls, contextual to the Select tool
+    // (they take the brush-size block's space). They act on
+    // the selection's contents on the active layer.
+    if app.tool == Tool::Select && cy + 96.0 < y + h {
+        chrome::heading(text, p, "Transform", x + 14.0, cy + 14.0, pal);
+        cy += 24.0;
+        let actions: [(&str, &str); 6] = [
+            ("Flip H", "sel-flip-h"),
+            ("Flip V", "sel-flip-v"),
+            ("CW 90", "sel-rot-cw"),
+            ("CCW 90", "sel-rot-ccw"),
+            ("50%", "sel-scale-half"),
+            ("200%", "sel-scale-double"),
+        ];
+        for (i, (label, id)) in actions.iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let cell = (w - 28.0 - 16.0) / 3.0;
+            let r = Rect::new(
+                x + 14.0 + col as f32 * (cell + 8.0),
+                cy + row as f32 * 38.0,
+                cell,
+                32.0,
+            );
+            let enabled = app.selection.is_some();
+            small_button(
+                text,
+                p,
+                r,
+                label,
+                if enabled { Btn::Normal } else { Btn::Disabled },
+                pal,
+                r.contains(app.hover),
+            );
+            if enabled {
+                app.hits.push(r, *id);
+            }
+        }
+        cy += 76.0;
+        if cy + 14.0 < y + h {
+            text.draw(
+                p,
+                "Arrows nudge, Shift 10px",
+                x + 14.0,
+                cy + 10.0,
+                10.5,
+                pal.faint,
+            );
         }
     }
 }
@@ -4195,7 +4326,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -4220,7 +4351,13 @@ highlighted, candidate popup where the platform supplies
 one); the IME commit inserts, Esc cancels the composition
 only, and preedit is never saved into the text object.
 Layers with opacity/blend/merge and paintable masks (M cycles
-paint-hide/reveal/off); selection copy/cut/paste/crop.
+paint-hide/reveal/off); selection copy/cut/paste/crop
+plus transforms of the selection's contents on the active
+layer (Select tool panel: flip H/V, rotate 90 CW/CCW,
+scale 50%/200% about the centre, arrow keys nudge 1px,
+Shift 10px, Ctrl+A selects all; a transform whose result
+would leave the canvas is refused, never clipped; text
+objects and layer masks are not transformed).
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
@@ -4433,6 +4570,16 @@ fn main() {
         app.refresh();
         app.status = "Star drawn on Highlights.".into();
     }
+    if args.view == "selection" {
+        // Select tool with its Transform controls, after a
+        // real horizontal flip of the house/path region on
+        // Background through the same path the Flip H button
+        // uses (selection outline + status show the result).
+        app.tool = Tool::Select;
+        app.doc.active = 0;
+        app.selection = Some(Selection::from_corners(90, 300, 380, 630));
+        app.activate("sel-flip-h");
+    }
     if let Some(open) = &args.open {
         app.path = open.clone();
         app.open_path();
@@ -4568,6 +4715,38 @@ fn main() {
                         }
                         PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
                             app.activate("open")
+                        }
+                        PKey::Char(c)
+                            if primary
+                                && c.eq_ignore_ascii_case(&'a')
+                                && app.text_entry.is_none()
+                                && !app.focus_path
+                                && !app.focus_hex =>
+                        {
+                            app.activate("sel-all")
+                        }
+                        // Arrow keys nudge the selection's
+                        // contents on the active layer (Shift =
+                        // 10 px). Not while typing, editing a
+                        // field, or with a text object selected.
+                        PKey::Left | PKey::Right | PKey::Up | PKey::Down
+                            if app.selection.is_some()
+                                && app.text_entry.is_none()
+                                && app.selected_text.is_none()
+                                && !app.focus_path
+                                && !app.focus_hex =>
+                        {
+                            let step = if modifiers.shift { 10 } else { 1 };
+                            let (dx, dy) = match key {
+                                PKey::Left => (-step, 0),
+                                PKey::Right => (step, 0),
+                                PKey::Up => (0, -step),
+                                _ => (0, step),
+                            };
+                            app.selection_transform(
+                                SelectionTransform::Move(dx, dy),
+                                "Selection nudged",
+                            );
                         }
                         PKey::Delete
                             if app.tool == Tool::Text
@@ -4771,6 +4950,82 @@ mod gui_wiring_tests {
         assert!(app.gradient_radial);
         // Demo seeds a mask on Highlights.
         assert!(app.doc.layers[1].has_mask());
+    }
+
+    #[test]
+    fn selection_transforms_via_panel_ids_undo_and_refusal() {
+        let mut app = App::new(ThemeKind::Light, false);
+        // Paint an asymmetric mark, select it, flip it through
+        // the same hit id the Transform panel pushes.
+        app.doc.active_canvas_mut().pixels[10 * 960 + 10] = 0xffff_0000;
+        app.refresh();
+        app.selection = Some(Selection {
+            x: 10,
+            y: 10,
+            width: 4,
+            height: 2,
+        });
+        let depth = app.history.undo_depth();
+        app.activate("sel-flip-h");
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        assert_eq!(app.canvas.get(13, 10), Some(0xffff_0000));
+        assert_eq!(app.canvas.get(10, 10), Some(BACKGROUND));
+        assert!(
+            app.status.contains("flipped horizontally"),
+            "{}",
+            app.status
+        );
+        // Undo restores, redo reapplies.
+        app.activate("undo");
+        assert_eq!(app.canvas.get(10, 10), Some(0xffff_0000));
+        app.activate("redo");
+        assert_eq!(app.canvas.get(13, 10), Some(0xffff_0000));
+        // Rotate swaps the rectangle; scale halves it.
+        app.activate("sel-rot-cw");
+        assert_eq!(
+            app.selection,
+            Some(Selection {
+                x: 11,
+                y: 9,
+                width: 2,
+                height: 4
+            })
+        );
+        app.activate("sel-scale-half");
+        assert_eq!(
+            app.selection,
+            Some(Selection {
+                x: 11,
+                y: 10,
+                width: 1,
+                height: 2
+            })
+        );
+        // A nudge off the canvas is refused: no mutation, no
+        // undo step, status says so.
+        app.selection = Some(Selection {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        });
+        let before = app.canvas.pixels.clone();
+        let depth = app.history.undo_depth();
+        app.selection_transform(SelectionTransform::Move(-1, 0), "Selection nudged");
+        assert_eq!(app.canvas.pixels, before);
+        assert_eq!(app.history.undo_depth(), depth);
+        assert!(app.status.contains("refused"), "{}", app.status);
+        // Ctrl+A path selects the whole canvas.
+        app.activate("sel-all");
+        assert_eq!(
+            app.selection,
+            Some(Selection {
+                x: 0,
+                y: 0,
+                width: 960,
+                height: 640
+            })
+        );
     }
 
     #[test]
