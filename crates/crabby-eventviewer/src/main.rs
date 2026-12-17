@@ -1697,16 +1697,28 @@ fn write_export_no_clobber(path: &str, text: &str) -> Result<(), String> {
         }
     })?;
     // Mode at creation is umask-masked; pin owner-only exactly.
+    // Any failure after creation removes the partial file, so a
+    // failed export never leaves a truncated log behind (and a
+    // retry to the same path is not blocked by our own debris).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("cannot write {path}: {e}"))?;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(format!("cannot write {path}: {e}"));
+        }
     }
     use std::io::Write;
-    file.write_all(text.as_bytes())
+    if let Err(e) = file
+        .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write {path}: {e}"))
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("cannot write {path}: {e}"));
+    }
+    Ok(())
 }
 
 fn print_once(args: &Args) {
