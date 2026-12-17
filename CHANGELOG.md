@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (core-suite integration round 2, 2026-12-16)
+- Merged 15 core-suite branches into main: Backup empty-dir
+  records + job-list paging; Browser regex named groups /
+  `\k<name>` / lookbehind and CSS `contain`; Calculator
+  multi-function graphing with intersections; Mail on-demand
+  single-part re-fetch for oversized attachments; Store GUI
+  rollback confirmation + data-risk flow; Terminal
+  bracketed paste (DECSET 2004) + persisted font zoom; Image
+  Viewer own baseline JPEG export encoder; Text Editor
+  snippet regex transforms; Archive RAR4 stored-entry
+  extraction with CRC verification; Media ADTS AAC frame
+  index (indexed-only decoder, honest) and CEA-708 caption
+  decoding from `c708` tracks; Explorer typed drag-out
+  support/outcome + Wayland drag-source model; PDF masked
+  password prompt UI (detailed entry below); Task Manager
+  honest network/disk I/O counters. Screenshot gallery
+  recounted at 1042 PNGs (1015 + 27 new Light/Dark/Glass
+  shots, Calculator graphing recaptured in place), index
+  regenerated against disk, no exact duplicates. Fixed the
+  pre-existing clippy `never_loop` error in
+  `crates/core/src/sftp.rs`. Detail and remaining limits in
+  `docs/CORE_SUITE_GAPS.md`. No new dependencies; evidence
+  is VM/headless/CI only.
+
 ### Added / Fixed (PDF password prompt, 2026-12-16)
 - **PDF**: GUI password prompt end to end for encrypted PDFs
   with a non-empty user password (previously a clear open

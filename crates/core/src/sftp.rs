@@ -1488,7 +1488,7 @@ impl SftpClient {
             .u32(INITIAL_WINDOW)
             .u32(MAX_CHANNEL_PACKET);
         t.write_packet(&w.finish())?;
-        let (server_channel, server_window, server_max_packet) = loop {
+        let (server_channel, server_window, server_max_packet) = {
             let payload = t.read_msg()?;
             match payload.first() {
                 Some(91) => {
@@ -1500,7 +1500,7 @@ impl SftpClient {
                     let sender = r.u32()?;
                     let window = r.u32()?;
                     let max_packet = r.u32()?;
-                    break (sender, window as u64, max_packet as usize);
+                    (sender, window as u64, max_packet as usize)
                 }
                 Some(92) => {
                     let mut r = Reader::new(&payload[1..]);

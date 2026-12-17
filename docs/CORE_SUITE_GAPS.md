@@ -404,36 +404,167 @@ nothing here claims real-Windows/Mac proof.
   screenshot-verified on the Linux VM only. Light/Dark/Glass in
   screenshots/file-explorer/properties/ (gallery 967 PNGs).
 
+- Backup: empty directories are recorded in the snapshot
+  manifest (`empty-dir` records, incl. nested empties, empty
+  source root, and dirs whose only content was excluded),
+  verified, compared, and restored plan-first (a blocking
+  file/symlink blocks the whole restore, never deleted or
+  followed); pre-existing manifests parse byte-identically.
+  Job list pages past three jobs. Light/Dark/Glass in
+  `screenshots/apps/backup/backup-jobs-paging-*.png`.
+- Browser: JS regex named capture groups `(?<name>...)`,
+  `\k<name>` backreferences (forward refs, Annex B literal
+  `\k` without named groups), variable-length atomic
+  lookbehind, `match.groups`, `$<name>` replacement and the
+  groups replacer argument, under the shared step budget.
+  Limit: lookahead remains a labelled SyntaxError.
+- Browser: CSS `contain` parsing (none/strict/content/size/
+  inline-size/layout/style/paint, invalid dropped whole, not
+  inherited) with layout/paint/size containment and
+  contain-intrinsic-size placeholders; any active containment
+  on html/body disables body overflow/background propagation
+  (closing the earlier "`contain` is not parsed" limit).
+  Light/Dark/Glass `apps/browser/browser-contain-*.png`.
+- Calculator: multi-function graphing, up to 4 functions
+  y1..y4 with per-slot colour/visibility/selection, presets,
+  trace/analysis following the selection, numerically
+  computed pairwise intersections (markers + list), curves
+  broken at asymptotes; graphing shots recaptured in place.
+- Mail: on-demand single-part re-fetch for metadata-only
+  (oversized) attachments: recorded MIME section/encoding
+  (legacy imports discovered + backfilled), read-only EXAMINE
+  with UIDVALIDITY check, `UID FETCH BODY.PEEK[<section>]`
+  in 1 MiB chunks under a 64 MiB decoded cap, strict transfer
+  decoding, declared-size check, background GUI fetch to
+  Downloads, honest offline/auth/server failures. Mock-server
+  tested; no real IMAP server proof.
+  Light/Dark/Glass `apps/mail/mail-attachment-refetch-*.png`.
+- Store: GUI rollback confirmation + data-risk flow; rollback
+  offered only when planner-eligible modulo explicit
+  confirmation and data-risk acknowledgement (both bound to
+  the exact candidate), execution re-plans and installs the
+  signature-verified artifact via the shared verified path.
+  Preview/demo never executes or persists.
+  Light/Dark/Glass `apps/store/store-rollback-*.png`.
+- Terminal: bracketed paste (DECSET 2004) per pane in the
+  shared model (embedded terminal included); embedded paste
+  markers stripped repeatedly so a crafted clipboard cannot
+  close the bracket early; non-bracketed paste keeps the
+  sanitized path + multi-line warning. Font zoom 9-28pt
+  persisted in the session file (on by default in the per-OS
+  config dir, relocatable/disableable; QA renders never touch
+  the real file). Light/Dark/Glass
+  `apps/terminal/terminal-bracketed-paste-*.png`.
+- Image Viewer: own pure-Rust baseline JPEG export encoder
+  (ITU T.81/JFIF, Annex K tables, 4:2:0 default, 4:4:4 +
+  restart markers in API, quality 1-100, alpha flattened on
+  white), format-cycle + quality chip in Edit. Validated by
+  own-decoder PSNR round-trip plus PIL/libjpeg and ffmpeg
+  decode on the VM. Light/Dark/Glass
+  `apps/image-viewer/viewer-edit-jpeg-*.png`.
+- Text Editor: snippet regex transforms
+  `${VAR/regex/format/flags}` / `${1/...}` on an own bounded
+  Pike VM (no new deps): capture refs, upcase/downcase/
+  capitalize/camelcase/pascalcase/snakecase/kebabcase,
+  conditionals. Limits: tabstop transforms use the initial
+  default/choice value, expansion is one-shot (not live
+  while typing), malformed/unsupported transforms stay
+  literal with a warning.
+- Archive: RAR4 (1.5-4.x) stored-entry listing/extraction
+  with CRC-32 verification, zip-slip-safe extraction and
+  bomb budget (RAR5 stored already existed); 64-bit sizes,
+  DOS + extended-time mtimes, encoded-Unicode/UTF-8 names,
+  Unix modes, symlink entries listed never created, SFX
+  stubs. Limits: compressed, encrypted and split-volume
+  RAR entries are honest Unsupported; no RAR writing.
+- Media: ADTS AAC frame index + AudioSpecificConfig parser
+  (MPEG-2/4, profiles, channel configs incl. 7.1/PCE, CRC,
+  VBR fullness, resync with next-frame confirmation,
+  truncated-tail/format-change accounting, seek cues; SBR/PS
+  extension parsing). Limit: decoder is indexed-only and
+  honest about it (`decodable()` false; Huffman/IMDCT/
+  filterbank synthesis not implemented), so AAC audio still
+  does not play.
+- Media: CEA-708 caption decoding from MP4/MOV `c708`
+  tracks (pure-Rust DTVCC: cc_data triplets, packets,
+  service blocks incl. extended services, window/pen
+  commands, G0-G3 text) into the embedded cue sheet from
+  sample tables and fragmented `moof` samples with edit-list
+  mapping, closing the earlier `c708` named-skip. Limits:
+  CEA-608 compatibility triplets, non-selected services and
+  unimplemented extension commands are counted + warned, not
+  merged/rendered; Matroska has no CEA-708 CodecID, so
+  carriage is MP4/MOV-only.
+- Explorer: drag-out typed support/outcome
+  (Started / Unsupported with reason / Rejected) across
+  X11 XDND, Wayland `wl_data_device` (drag-source model,
+  action negotiation, pre-v3 send-then-cancelled reads as
+  accepted) and macOS; specific reasons instead of a bare
+  "not supported" (missing manager/seat/serial distinguished).
+  Limits: copy-only everywhere, no Wayland drag icon,
+  Windows drag-out still unimplemented, no
+  real-compositor/Windows/Mac proof.
+- PDF: masked password prompt UI end to end (modal in
+  Light/Dark/Glass, wrong/empty retry with attempt count,
+  cancel leaves document untouched, non-password failures
+  close with the real reason, password used once, scrubbed,
+  never retained/logged/persisted), closing the earlier
+  "no password prompt UI" limit. Limit: typed text submits
+  as UTF-8 (spec encoding for R5/R6; legacy R2-R4 non-ASCII
+  PDFDocEncoding passwords may differ).
+  Light/Dark/Glass `apps/pdf/pdf-password-*.png` +
+  `pdf-password-error-*.png`.
+- Task Manager: honest network/disk I/O counters: rates are
+  `Option` end to end (None = sampling/unavailable,
+  Some(0) = measured idle), per-source availability
+  (available / unsupported platform / unreadable), malformed
+  /proc rows dropped whole, PSI absence is None not 0%,
+  manual refresh divides by real elapsed time, cumulative
+  kernel totals shown. Unsupported/sampling render states
+  added; resource shots recaptured + unsupported trio
+  (Task Manager 21 shots). Limit: non-Linux platforms still
+  have no I/O counter source, now shown honestly instead of
+  fake 0 B/s.
+- Core: fixed the pre-existing clippy `never_loop` error in
+  `crates/core/src/sftp.rs` (channel-open loop that never
+  looped is now a block expression); `cargo clippy -p
+  crabby-core` passes with warnings only.
+
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
-   video frame decoding, WASAPI/CoreAudio output backends;
-   plus CEA-708 (`c708`) caption decoding. Largest
-   honest-stub surface
-   in the suite.
-2. Archive: compressed RAR extraction, third-party
+1. Media decode depth: SILK/Hybrid Opus, AAC synthesis
+   (ADTS index + config parsing landed; Huffman/IMDCT/
+   filterbank still missing) and ALAC (MP4/M4A), video frame
+   decoding, WASAPI/CoreAudio output backends. Largest
+   honest-stub surface in the suite. (CEA-708 decoding
+   landed; see Closed.)
+2. Archive: compressed/encrypted/split-volume RAR
+   extraction (stored RAR4/RAR5 landed), third-party
    7z interop verification (including a real 7-Zip/py7zr-written
    AES-encrypted archive and header-encrypted archive, and a
    third-party reader opening Crabby-written 7z). RAR writing
    stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
-   (object-stream/xref-stream and Standard-handler
-   decryption landed; Ghostscript encrypted fixtures are
-   committed, but an Acrobat/qpdf producer corpus —
-   AES-256 R6, linearized, hybrid — a password prompt UI,
-   and third-party-reader checks of Crabby-written updates
-   are still owed).
-4. Explorer: drag-out on unsupported platforms; real-Windows
-   proof of the NTFS ACL read/apply path (model + UI landed,
+   (object-stream/xref-stream, Standard-handler decryption
+   and the password prompt UI landed; Ghostscript encrypted
+   fixtures are committed, but an Acrobat/qpdf producer
+   corpus — AES-256 R6, linearized, hybrid — and
+   third-party-reader checks of Crabby-written updates are
+   still owed).
+4. Explorer: Windows drag-out (X11/Wayland/macOS typed
+   outcomes landed, copy-only); real-Windows proof of the
+   NTFS ACL read/apply path (model + UI landed,
    compile-checked for windows-gnu, never run on Windows).
 5. Task Manager: Windows process sampler (suspend/resume +
    priority machinery landed, compile-checked windows-gnu,
-   no rows to act on yet), network/disk I/O counters display
-   on unsupported platforms.
+   no rows to act on yet) and a non-Linux network/disk I/O
+   counter source (Linux counters + honest unsupported
+   states landed).
 6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
-   Task Manager 18, Paint 21 after this round; gallery
-   1015 PNGs, index recounted.
+   Task Manager 21, Paint 21 after this round; gallery
+   1042 PNGs, index regenerated against disk, sha256 audit
+   finds no exact duplicates.
 7. Real-hardware verification debt across all apps: Windows
-    and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
-    a third-party 7z reader opening Crabby-written archives.
-    CI (Linux/Windows/macOS/Nix) is the current ceiling.
+   and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
+   a third-party 7z reader opening Crabby-written archives.
+   CI (Linux/Windows/macOS/Nix) is the current ceiling.
