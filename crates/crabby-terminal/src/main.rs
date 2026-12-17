@@ -57,6 +57,9 @@
 
 //! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
 //! (chunked RGBA + a=p re-placement) through the APC path;
+//! CRABBY_TERMINAL_ITERM2=1 seeds an iTerm2 OSC 1337 inline
+//! image (width= cell sizing + a multipart second image)
+//! through the real OSC path (screenshot QA);
 //! CRABBY_TERMINAL_SCROLLBACK=1 seeds numbered output scrolled
 //! back into history; CRABBY_TERMINAL_ZOOM=1 seeds 20pt font
 //! zoom; CRABBY_TERMINAL_PROFILE_MISSING=1 opens and activates
@@ -2225,7 +2228,7 @@ fn main() {
             tab.feed_output(feed.as_bytes());
         }
         app.notice = Some(
-            "Sixel image rendered in the grid \u{b7} scrolls with scrollback \u{b7} kitty graphics also supported, iTerm2 OSC 1337 consumed, not rendered yet"
+            "Sixel image rendered in the grid \u{b7} scrolls with scrollback \u{b7} kitty + iTerm2 OSC 1337 graphics also supported"
                 .into(),
         );
         app.blink_on = true;
@@ -2355,7 +2358,126 @@ fn main() {
             tab.feed_output(feed.as_bytes());
         }
         app.notice = Some(
-            "Kitty image rendered in the grid \u{b7} scrolls with scrollback \u{b7} iTerm2 OSC 1337 consumed, not rendered yet"
+            "Kitty image rendered in the grid \u{b7} scrolls with scrollback \u{b7} sixel + iTerm2 OSC 1337 graphics also supported"
+                .into(),
+        );
+        app.blink_on = true;
+    }
+    if std::env::var_os("CRABBY_TERMINAL_ITERM2").is_some() {
+        // Screenshot QA: an iTerm2 inline-image test pattern
+        // (PPM bytes, base64 in OSC 1337 File= with width=
+        // cell sizing, then the same image again as a
+        // MultipartFile/FilePart/FileEnd transfer at height=
+        // sizing) fed through the real OSC path, labelled
+        // demo data.
+        fn iterm2_pattern() -> Vec<u8> {
+            let (w, h) = (480usize, 240usize);
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for y in 0..h {
+                for x in 0..w {
+                    let (r, g, b): (u8, u8, u8) = if x < 3 || y < 3 || x >= w - 3 || y >= h - 3 {
+                        (245, 247, 250)
+                    } else if y < 70 {
+                        let bars = [
+                            (230, 40, 50),
+                            (242, 115, 26),
+                            (242, 204, 26),
+                            (64, 191, 77),
+                            (26, 179, 179),
+                            (38, 89, 230),
+                            (115, 64, 217),
+                            (217, 64, 166),
+                        ];
+                        bars[(x * 8 / w).min(7)]
+                    } else if y < 140 {
+                        if (x / 30 + y / 30).is_multiple_of(2) {
+                            (235, 224, 199)
+                        } else {
+                            (20, 26, 36)
+                        }
+                    } else {
+                        let (cx, cy, rad) = (w / 2, 190, 42);
+                        let d2 =
+                            (x as isize - cx as isize).pow(2) + (y as isize - cy as isize).pow(2);
+                        if d2 < rad * rad {
+                            (240, 107, 36)
+                        } else if d2 < (rad + 6) * (rad + 6) {
+                            (245, 247, 250)
+                        } else {
+                            let t = (x + y) as f32 / (w + h) as f32;
+                            (
+                                (26.0 + 115.0 * t) as u8,
+                                (51.0 + 140.0 * t) as u8,
+                                (140.0 - 51.0 * t) as u8,
+                            )
+                        }
+                    };
+                    ppm.extend_from_slice(&[r, g, b]);
+                }
+            }
+            ppm
+        }
+        fn b64(data: &[u8]) -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in data.chunks(3) {
+                let b = [
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                ];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                out.push(T[(n >> 18) as usize & 63] as char);
+                out.push(T[(n >> 12) as usize & 63] as char);
+                out.push(if chunk.len() > 1 {
+                    T[(n >> 6) as usize & 63] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    T[n as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        let warm = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < warm {
+            app.poll_all((cols, rows), None);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if let Some(tab) = app.tabs.active_mut() {
+            let ppm = iterm2_pattern();
+            let encoded = b64(&ppm);
+            let mut feed = String::from(
+                "\x1b[2J\x1b[H$ imgcat test-pattern.ppm\r\niTerm2 inline images (OSC 1337 File=): width=72 cell sizing, aspect preserved\r\n",
+            );
+            feed += &format!(
+                "\x1b]1337;File=name={};size={};inline=1;width=72:{encoded}\x07",
+                b64(b"test-pattern.ppm"),
+                ppm.len()
+            );
+            feed += "\r\nsame image via MultipartFile/FilePart/FileEnd, height=4:\r\n";
+            // Multipart in 64 KiB base64 parts, as through tmux.
+            let parts: Vec<&str> = encoded
+                .as_bytes()
+                .chunks(65536)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            for (i, part) in parts.iter().enumerate() {
+                if i == 0 {
+                    feed += &format!("\x1b]1337;MultipartFile=inline=1;height=4:{part}\x07");
+                } else {
+                    feed += &format!("\x1b]1337;FilePart={part}\x07");
+                }
+            }
+            feed += "\x1b]1337;FileEnd\x07";
+            feed += "\r\n480x240 test pattern above; this caption is plain text below it\r\n$ ";
+            tab.feed_output(feed.as_bytes());
+        }
+        app.notice = Some(
+            "iTerm2 OSC 1337 image rendered in the grid \u{b7} scrolls with scrollback \u{b7} inline=0 downloads are never written to disk"
                 .into(),
         );
         app.blink_on = true;

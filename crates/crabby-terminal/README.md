@@ -139,11 +139,31 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   reply, never silence): file/temp-file/shared-memory
   transmission (`t=f/t/s` — terminal output must not name
   local files to read), Unicode placeholders (`U=1`),
-  relative placements, animation (`a=f/a/c`). iTerm2 inline
-  images (OSC 1337) are **not rendered yet** — payloads are
-  consumed as string sequences so they never print as text.
-  No XTWINOPS pixel-size replies yet, so clients that size
-  images from the window pixel size may fall back.
+  relative placements, animation (`a=f/a/c`). No XTWINOPS
+  pixel-size replies yet, so clients that size images from
+  the window pixel size may fall back.
+- **iTerm2 inline images** (OSC 1337, same shared grid):
+  `File=<args>:<base64>` (BEL or ST terminated) and the
+  multipart `MultipartFile=` / `FilePart=` / `FileEnd` form
+  render on the sixel/kitty placement model (anchor, scroll
+  into scrollback, alt-screen save/restore, ED erase, shared
+  retention budget). `inline=1` displays; a download request
+  (`inline` absent or `0`) is consumed and dropped — terminal
+  output never writes a file, and `name=` is never used as a
+  path. `width=`/`height=` accept cells (bare number), `Npx`,
+  `N%` of the grid, or `auto`; one dimension given preserves
+  aspect, both given fit inside the box unless
+  `preserveAspectRatio=0` stretches, and an auto image wider
+  than the line scales down to fit. `size=` must match the
+  decoded payload. Raster formats only — PNG/JPEG/GIF/WebP/
+  BMP/Netpbm via the render crate's own decoders (animated
+  images show the first frame); PDF/SVG payloads are refused
+  rather than handed to those decoders. Bounds: 4 MiB per OSC
+  string (other OSCs keep a 512-byte cap), 16 MiB multipart
+  base64, header dimensions checked against the shared
+  4096x4096 / 2 Mpx caps before decoding. The protocol has
+  no reply channel, so malformed/oversized payloads drop
+  silently instead of printing.
 
 ## Architecture / honest caveats
 
