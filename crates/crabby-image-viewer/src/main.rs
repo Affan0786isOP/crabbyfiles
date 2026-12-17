@@ -22,6 +22,11 @@
 //!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
+//!   CRABBY_UI_SCALE=125|150 --demo --render out.ppm
+//! Display scale: the logical size stays fixed (1280x800 by
+//! default) while the framebuffer and painter scale follow
+//! `CRABBY_UI_SCALE`, so 125% renders 1600x1000 and 150%
+//! renders 1920x1200 of real scaled painting, not an upscale.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -59,6 +64,46 @@ fn status_h() -> f32 {
 }
 const INFO_W: f32 = 308.0;
 const EDIT_W: f32 = 330.0;
+
+/// Display/UI scale (1.0 = 100%) from the shared density
+/// settings (`CRABBY_UI_SCALE` in screenshot QA). Headless
+/// renders paint at this scale into a proportionally larger
+/// framebuffer with the logical size fixed, matching the live
+/// window's `scale_factor` path.
+fn ui_scale() -> f32 {
+    crabby_suite_ui::current_density().ui()
+}
+
+/// Sub-linear growth for fixed layout geometry at display
+/// scale: text grows with the full scale, so panels, toolbar
+/// buttons and the filmstrip must grow too or labels truncate
+/// (at 150% "Gallery"/"Albums"/"Rotate"/"Theme" ellipsised in
+/// fixed-width buttons), but growing them at the full rate
+/// would crowd out the photo. `rate` is the fraction of the
+/// scale excess applied.
+fn grown(base: f32, scale: f32, rate: f32) -> f32 {
+    base * (1.0 + (scale - 1.0).max(0.0) * rate)
+}
+
+fn info_w() -> f32 {
+    grown(INFO_W, ui_scale(), 0.55)
+}
+fn edit_w() -> f32 {
+    grown(EDIT_W, ui_scale(), 0.5)
+}
+fn film_h() -> f32 {
+    grown(FILM_H, ui_scale(), 0.35)
+}
+
+/// Physical framebuffer size for a logical size at display
+/// scale (1280x800 -> 1600x1000 at 125%, 1920x1200 at 150%).
+fn render_physical_size(logical: (u32, u32), scale: f32) -> (u32, u32) {
+    let scale = scale.max(0.1);
+    (
+        ((logical.0 as f32 * scale).round() as u32).max(1),
+        ((logical.1 as f32 * scale).round() as u32).max(1),
+    )
+}
 
 // ---------- text (same pattern as crabby-shell) ----------
 struct Text {
@@ -987,9 +1032,9 @@ impl App {
 
 fn right_w(app: &App) -> f32 {
     if app.edit_open {
-        EDIT_W
+        edit_w()
     } else if app.info {
-        INFO_W
+        info_w()
     } else {
         0.0
     }
@@ -1026,7 +1071,7 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
         return Rect::new(0.0, 0.0, (w - right_w(app)).max(50.0), h);
     }
     let film = if app.items.len() > 1 && !app.albums_open {
-        FILM_H
+        film_h()
     } else {
         0.0
     };
@@ -1069,12 +1114,19 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
         ),
         (Action::Theme, "Theme".into(), 62.0),
     ];
-    let total: f32 = defs.iter().map(|d| d.2 + 6.0).sum();
+    // Buttons grow sub-linearly with display scale so their
+    // (fully scaled) labels keep fitting; the row stays inside
+    // the density-scaled title band instead of a fixed 34px.
+    let factor = grown(1.0, ui_scale(), 0.6);
+    let gap = 6.0 * factor;
+    let total: f32 = defs.iter().map(|d| d.2 * factor + gap).sum();
+    let bh = (top_h() * 0.63).clamp(34.0, 54.0);
+    let by = (top_h() - bh) / 2.0;
     let mut x = w - total - 8.0;
     defs.into_iter()
         .map(|(action, label, bw)| {
-            let r = Rect::new(x, 10.0, bw, 34.0);
-            x += bw + 6.0;
+            let r = Rect::new(x, by, bw * factor, bh);
+            x += bw * factor + gap;
             (r, action, label)
         })
         .collect()
@@ -1084,19 +1136,24 @@ fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
     if app.items.len() < 2 || app.grid || app.albums_open || !app.chrome {
         return Vec::new();
     }
-    let cell_w = 104.0;
+    let cell_w = grown(104.0, ui_scale(), 0.35);
     let visible = ((w - 24.0) / cell_w).floor().max(1.0) as usize;
     let start = app
         .index
         .saturating_sub(visible / 2)
         .min(app.items.len().saturating_sub(visible));
-    let y = h - status_h() - FILM_H + 8.0;
+    let y = h - status_h() - film_h() + 8.0;
     (start..(start + visible).min(app.items.len()))
         .enumerate()
         .map(|(slot, i)| {
             (
                 i,
-                Rect::new(12.0 + slot as f32 * cell_w, y, cell_w - 8.0, FILM_H - 16.0),
+                Rect::new(
+                    12.0 + slot as f32 * cell_w,
+                    y,
+                    cell_w - 8.0,
+                    film_h() - 16.0,
+                ),
             )
         })
         .collect()
@@ -1194,7 +1251,8 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         suite::CRAB.with_alpha(210),
     );
     // Gradient crab app tile (drawn mark, never a letter/emoji).
-    let tile = Rect::new(12.0, top_h() / 2.0 - 16.0, 32.0, 32.0);
+    let tile_s = grown(32.0, ui_scale(), 0.6);
+    let tile = Rect::new(12.0, top_h() / 2.0 - tile_s / 2.0, tile_s, tile_s);
     p.rounded_rect_gradient(tile, 9.0, pal.accent_top, pal.accent);
     p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
     suite::crab_mark(
@@ -1204,13 +1262,25 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         Color::WHITE,
     );
     let buttons = toolbar(app, w);
-    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - 60.0;
+    let title_x = tile.right() + 10.0;
+    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 12.0;
     let title = app
         .current()
         .map(|i| i.name.clone())
         .unwrap_or_else(|| "Crabby Image Viewer".into());
-    let title = text.fit(&title, 16.0, title_max.max(40.0));
-    text.draw(p, &title, 54.0, top_h() / 2.0 + 6.0, 16.0, pal.on_chrome);
+    // Title type grows sub-linearly at display scale: at the
+    // full rate the filename ellipsised beside the wider
+    // toolbar even though the band had room for it.
+    let title_size = 16.0 / grown(1.0, ui_scale(), 0.65);
+    let title = text.fit(&title, title_size, title_max.max(40.0));
+    text.draw(
+        p,
+        &title,
+        title_x,
+        top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
+        title_size,
+        pal.on_chrome,
+    );
     for (r, action, label) in buttons {
         let active = match action {
             Action::Gallery => app.grid,
@@ -1453,7 +1523,7 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         return;
     }
     let theme = app.theme;
-    let strip = Rect::new(0.0, h - status_h() - FILM_H, w, FILM_H);
+    let strip = Rect::new(0.0, h - status_h() - film_h(), w, film_h());
     // Navy filmstrip tray matching the toolbar/status chrome.
     let pal = suite::palette(theme.kind);
     let (top, bottom) = if theme.is_glass() {
@@ -1966,8 +2036,8 @@ struct EditLayout {
 fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
-        panel: Rect::new(w - EDIT_W, top, EDIT_W, h - status_h() - top),
-        sliders_top: top + 136.0,
+        panel: Rect::new(w - edit_w(), top, edit_w(), h - status_h() - top),
+        sliders_top: top + grown(136.0, ui_scale(), 0.5),
         // Density-token row height, clamped so filters + export
         // options still fit the panel at large densities.
         slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(24.0, 27.0),
@@ -2359,23 +2429,36 @@ struct CurationLayout {
 }
 
 fn curation_layout(panel: Rect, bottom: f32) -> CurationLayout {
+    // Card geometry grows sub-linearly with display scale so
+    // the scaled labels ("Favorited", album button) keep
+    // fitting their controls at 125%/150%.
+    let f = grown(1.0, ui_scale(), 0.45);
+    let card_h = 178.0 * f;
     let card = Rect::new(
         panel.x() + 14.0,
-        bottom - 192.0,
+        bottom - card_h - 14.0,
         panel.width() - 28.0,
-        178.0,
+        card_h,
     );
     let x = card.x() + 14.0;
     let inner = card.width() - 28.0;
+    let fav_w = grown(118.0, ui_scale(), 0.6);
+    let star_w = grown(26.0, ui_scale(), 0.45);
+    let add_w = grown(58.0, ui_scale(), 0.6);
     CurationLayout {
         card,
-        favorite: Rect::new(x, card.y() + 36.0, 118.0, 34.0),
+        favorite: Rect::new(x, card.y() + 36.0 * f, fav_w, 34.0 * f),
         stars: std::array::from_fn(|i| {
-            Rect::new(x + 128.0 + i as f32 * 26.0, card.y() + 36.0, 24.0, 34.0)
+            Rect::new(
+                x + fav_w + 10.0 + i as f32 * star_w,
+                card.y() + 36.0 * f,
+                star_w - 2.0,
+                34.0 * f,
+            )
         }),
-        tag_field: Rect::new(x, card.y() + 94.0, inner - 66.0, 34.0),
-        tag_add: Rect::new(x + inner - 58.0, card.y() + 94.0, 58.0, 34.0),
-        album: Rect::new(x, card.y() + 136.0, inner, 34.0),
+        tag_field: Rect::new(x, card.y() + 94.0 * f, inner - add_w - 8.0, 34.0 * f),
+        tag_add: Rect::new(x + inner - add_w, card.y() + 94.0 * f, add_w, 34.0 * f),
+        album: Rect::new(x, card.y() + 136.0 * f, inner, 34.0 * f),
     }
 }
 
@@ -2393,11 +2476,12 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         },
     );
     p.border(card, 12.0, 1.0, theme.border);
+    let f = grown(1.0, ui_scale(), 0.45);
     text.draw(
         p,
         "Library",
         card.x() + 14.0,
-        card.y() + 24.0,
+        card.y() + 24.0 * f,
         14.0,
         theme.text,
     );
@@ -2434,7 +2518,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         draw_star(
             p,
             r.center(),
-            10.0,
+            grown(10.0, ui_scale(), 0.45),
             if filled {
                 ACCENT
             } else {
@@ -2455,7 +2539,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         &tag_line,
         card.x() + 14.0,
-        card.y() + 86.0,
+        card.y() + 86.0 * f,
         12.0,
         theme.text_muted,
     );
@@ -2536,7 +2620,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
 fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
     let layout = curation_layout(panel, bottom);
     if layout.favorite.contains(pt) {
         app.toggle_favorite();
@@ -2559,7 +2643,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
     if theme.is_glass() {
         p.glass_panel(
             panel,
@@ -2576,14 +2660,22 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         1.0,
         theme.border,
     );
-    text.draw(p, "Info", panel.x() + 18.0, top + 34.0, 19.0, theme.text);
+    let f = grown(1.0, ui_scale(), 0.5);
+    text.draw(
+        p,
+        "Info",
+        panel.x() + 18.0,
+        top + 34.0 * f,
+        19.0,
+        theme.text,
+    );
     let name = app.current().map(|i| i.name.clone()).unwrap_or_default();
-    let name = text.fit(&name, 13.0, INFO_W - 36.0);
+    let name = text.fit(&name, 13.0, panel.width() - 36.0);
     text.draw(
         p,
         &name,
         panel.x() + 18.0,
-        top + 58.0,
+        top + 58.0 * f,
         13.0,
         theme.text_muted,
     );
@@ -2622,24 +2714,28 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             "No EXIF metadata in this image.",
             panel.x() + 18.0,
-            top + 96.0,
+            top + 96.0 * f,
             13.0,
             theme.text_muted,
         );
     }
-    let mut y = top + 88.0;
+    let mut y = top + 88.0 * f;
     for (label, value) in rows {
-        if y > bottom - 212.0 {
+        if y > bottom - grown(178.0, ui_scale(), 0.45) - 30.0 {
             break;
         }
         text.draw(p, &label, panel.x() + 18.0, y, 12.5, theme.text_faint);
-        let value = text.fit(&value, 13.5, INFO_W - 140.0);
+        // Value gets whatever the (scaled) label leaves, so
+        // long values stop ellipsising at 125%/150% just
+        // because the reserve was a fixed 140px.
+        let label_w = text.width(&label, 12.5);
+        let value = text.fit(&value, 13.5, (panel.width() - 48.0 - label_w).max(40.0));
         let vw = text.width(&value, 13.5);
         text.draw(p, &value, panel.right() - 18.0 - vw, y, 13.5, theme.text);
-        y += 27.0;
+        y += 27.0 * grown(1.0, ui_scale(), 0.25);
         p.line(
-            Point::new(panel.x() + 18.0, y - 18.0),
-            Point::new(panel.right() - 18.0, y - 18.0),
+            Point::new(panel.x() + 18.0, y - 18.0 * f),
+            Point::new(panel.right() - 18.0, y - 18.0 * f),
             1.0,
             theme.border.with_alpha(90),
         );
@@ -2689,15 +2785,6 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         "Scroll zoom · drag pan · double-click fit/100% · arrows navigate · I info · V favorite · G gallery"
             .into()
     };
-    let hint = text.fit(&hint, 12.5, w * 0.44);
-    text.draw(
-        p,
-        &hint,
-        w / 2.0 - text.width(&hint, 12.5) / 2.0,
-        bar.center().y + 4.5,
-        12.5,
-        pal.on_chrome_muted,
-    );
     let right = if app.image.is_none() {
         String::new()
     } else {
@@ -2720,6 +2807,24 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.5,
         pal.on_chrome,
     );
+    // Hint gets the space actually left between the left and
+    // right segments (a fixed 44% of width ellipsised it at
+    // 125%/150% even when the bar had room), centred in it.
+    let left_end = 14.0 + text.width(&left, 12.5);
+    let right_start = w - text.width(&right, 12.5) - 14.0;
+    let avail = (right_start - left_end - 32.0).max(0.0);
+    if avail > 60.0 {
+        let hint = text.fit(&hint, 12.5, avail);
+        let hint_w = text.width(&hint, 12.5);
+        text.draw(
+            p,
+            &hint,
+            left_end + (right_start - left_end - hint_w) / 2.0,
+            bar.center().y + 4.5,
+            12.5,
+            pal.on_chrome_muted,
+        );
+    }
 }
 
 // ---------- input ----------
@@ -2772,11 +2877,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    if app.edit_open && x >= w - EDIT_W {
+    if app.edit_open && x >= w - edit_w() {
         edit_panel_click(app, pt, w, h);
         return;
     }
-    if app.info && x >= w - INFO_W {
+    if app.info && x >= w - info_w() {
         if !curation_click(app, pt, w, h) {
             app.tag_focus = false;
         }
@@ -3363,9 +3468,16 @@ fn main() {
 
     let text = Text::load();
     if let Some(path) = &args.render {
+        // Display scale: logical size fixed, framebuffer and
+        // painter scale follow CRABBY_UI_SCALE (125% ->
+        // 1600x1000, 150% -> 1920x1200 at the default size),
+        // the same painting path as the live window's
+        // scale_factor. Not an image upscale.
         let (w, h) = args.size;
-        let mut fb = Framebuffer::new(w, h);
-        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let scale = ui_scale();
+        let (pw, ph) = render_physical_size((w, h), scale);
+        let mut fb = Framebuffer::new(pw, ph);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         if app.status == "__zoom__" {
             app.status.clear();
             let vp = viewport(&app, w as f32, h as f32);
@@ -3376,9 +3488,9 @@ fn main() {
                 3.0,
             );
             app.info = true;
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         }
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        let mut ppm = format!("P6\n{pw} {ph}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
                 ((px >> 16) & 0xff) as u8,
@@ -3453,7 +3565,7 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                if app.edit_open && (x as f32) >= w as f32 - EDIT_W {
+                if app.edit_open && (x as f32) >= w as f32 - edit_w() {
                     let layout = edit_layout(w as f32, h as f32);
                     for i in 0..10 {
                         let track = edit_slider_track(&layout, i);
@@ -3632,6 +3744,36 @@ fn main() {
 #[cfg(test)]
 mod gui_wiring_tests {
     use super::*;
+
+    #[test]
+    fn display_scale_framebuffer_dimensions_and_sublinear_layout() {
+        // Logical size fixed; physical framebuffer scales.
+        assert_eq!(render_physical_size((1280, 800), 1.0), (1280, 800));
+        assert_eq!(render_physical_size((1280, 800), 1.25), (1600, 1000));
+        assert_eq!(render_physical_size((1280, 800), 1.5), (1920, 1200));
+        // Panels grow at display scale but sub-linearly, so the
+        // photo keeps the majority of the logical width.
+        let info125 = grown(INFO_W, 1.25, 0.55);
+        let info150 = grown(INFO_W, 1.5, 0.55);
+        assert!(INFO_W < info125 && info125 < info150);
+        assert!(info150 < INFO_W * 1.5);
+        assert!(1280.0 - info150 > 800.0);
+        // Toolbar buttons grow enough for scaled labels while
+        // leaving room for the title at 150%.
+        let widths = [
+            68.0, 66.0, 48.0, 36.0, 36.0, 36.0, 62.0, 36.0, 44.0, 44.0, 64.0, 52.0, 56.0, 62.0,
+        ];
+        let factor150 = grown(1.0, 1.5, 0.6);
+        let total150: f32 = widths
+            .iter()
+            .map(|bw| bw * factor150 + 6.0 * factor150)
+            .sum();
+        assert!(total150 > widths.iter().sum::<f32>());
+        assert!(1280.0 - total150 - 8.0 > 180.0, "title room {total150}");
+        // 100% is untouched.
+        assert_eq!(grown(INFO_W, 1.0, 0.55), INFO_W);
+        assert_eq!(grown(1.0, 1.0, 0.6), 1.0);
+    }
 
     #[test]
     fn filter_and_export_options_drive_pipeline() {
