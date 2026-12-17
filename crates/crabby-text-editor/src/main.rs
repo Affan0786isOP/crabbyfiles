@@ -195,6 +195,7 @@ enum Action {
     CloseFind,
     Goto,
     Outline,
+    Wrap,
 }
 
 /// One row of the references panel: the server location plus
@@ -330,6 +331,10 @@ struct App {
     pending_quit: bool,
     dragging: bool,
     outline_open: bool,
+    wrap: bool,
+    /// Last computed wrap width in columns (draw/ensure_visible
+    /// refresh it; key movement uses it between frames).
+    wrap_cols: usize,
     outline_scroll: usize,
     minimap_drag: bool,
     /// Collapsed folds remembered per file path (most recent
@@ -402,6 +407,8 @@ impl App {
             pending_quit: false,
             dragging: false,
             outline_open: true,
+            wrap: false,
+            wrap_cols: 80,
             outline_scroll: 0,
             minimap_drag: false,
             file_folds: Vec::new(),
@@ -495,6 +502,7 @@ impl App {
             theme: self.theme_choice(),
             font_size: self.font_size,
             outline_open: self.outline_open,
+            wrap: self.wrap,
             tabs: self
                 .editor
                 .tabs
@@ -583,6 +591,7 @@ impl App {
         self.dark = kind != ThemeKind::Light;
         self.font_size = state.font_size;
         self.outline_open = state.outline_open;
+        self.wrap = state.wrap;
         self.recent = state.recent.clone();
         self.file_folds = state.file_folds.clone();
         // Find-bar settings restore always, like theme/font;
@@ -1085,6 +1094,7 @@ impl App {
             "act:duplicate" => self.run_action(Action::Duplicate),
             "act:goto" => self.run_action(Action::Goto),
             "act:outline" => self.run_action(Action::Outline),
+            "act:wrap" => self.run_action(Action::Wrap),
             "act:font-down" => self.run_action(Action::FontDown),
             "act:font-up" => self.run_action(Action::FontUp),
             "act:theme" => self.run_action(Action::Theme),
@@ -1323,6 +1333,17 @@ impl App {
                     )
                 } else {
                     "Outline hidden".into()
+                };
+            }
+            Action::Wrap => {
+                self.wrap = !self.wrap;
+                if self.wrap {
+                    self.editor.doc_mut().scroll_col = 0;
+                }
+                self.status = if self.wrap {
+                    "Word wrap on".into()
+                } else {
+                    "Word wrap off".into()
                 };
             }
             Action::FontDown => self.font_size = (self.font_size - 1.0).max(10.0),
@@ -2454,7 +2475,7 @@ fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
 }
 
 fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
-    let items: [(Action, &str, f32); 9] = [
+    let items: [(Action, &str, f32); 10] = [
         (Action::New, "New", 52.0),
         (Action::Open, "Open", 58.0),
         (Action::Save, "Save", 54.0),
@@ -2464,6 +2485,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
         (Action::Duplicate, "Duplicate line", 108.0),
         (Action::Goto, "Go to line", 84.0),
         (Action::Outline, "Outline", 72.0),
+        (Action::Wrap, "Wrap", 58.0),
     ];
     let mut out = Vec::new();
     let mut x = 10.0;
@@ -2628,6 +2650,13 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
                 .role(ui::Role::ToggleButton)
                 .checked(app.outline_open)
                 .shortcut("Ctrl+Shift+O"),
+        ),
+        Action::Wrap => (
+            "act:wrap",
+            HitMeta::button("Word wrap")
+                .role(ui::Role::ToggleButton)
+                .checked(app.wrap)
+                .shortcut("Alt+Z"),
         ),
         Action::FontDown => (
             "act:font-down",
@@ -2823,7 +2852,8 @@ fn draw(
             app.hits.push_semantic(rect, id, meta.group("Toolbar"));
         }
         let hovered = rect.contains(app.hover);
-        let toggled = action == Action::Outline && app.outline_open;
+        let toggled = (action == Action::Outline && app.outline_open)
+            || (action == Action::Wrap && app.wrap);
         suite::button_surface(
             &mut p,
             rect,
@@ -2903,11 +2933,38 @@ fn draw(
             )
         })
         .collect();
+    // Display rows: (line, segment start col, segment end col,
+    // is first segment). Without wrap each line is one row;
+    // with wrap a long line occupies several rows and
+    // horizontal scrolling is off (scroll_col ignored).
+    let wrap_cols = (((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0)) as usize;
+    app.wrap_cols = wrap_cols;
+    let mut display_rows: Vec<(usize, usize, usize, bool)> = Vec::new();
+    {
+        let mut idx = first_idx;
+        while display_rows.len() < visible {
+            let Some(&line_idx) = vis_lines.get(idx) else {
+                break;
+            };
+            if app.wrap {
+                for (i, (a, b)) in
+                    crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols)
+                        .into_iter()
+                        .enumerate()
+                {
+                    display_rows.push((line_idx, a, b, i == 0));
+                    if display_rows.len() >= visible {
+                        break;
+                    }
+                }
+            } else {
+                display_rows.push((line_idx, 0, usize::MAX, true));
+            }
+            idx += 1;
+        }
+    }
     p.push_clip(area);
-    for row in 0..visible {
-        let Some(&line_idx) = vis_lines.get(first_idx + row) else {
-            break;
-        };
+    for (row, &(line_idx, seg_start, seg_end, first_seg)) in display_rows.iter().enumerate() {
         let y = area.y() + 6.0 + row as f32 * lh;
         let baseline = y + lh * 0.72;
         if line_idx == cur_line {
@@ -2920,7 +2977,8 @@ fn draw(
                 },
             );
         }
-        // Line number.
+        // Line number (first wrapped segment only).
+        if first_seg {
         let num = format!("{}", line_idx + 1);
         let nw = mono.width(&num, app.font_size - 1.5);
         mono.draw(
@@ -2936,8 +2994,9 @@ fn draw(
             },
         );
 
+        }
         // Fold chevron in the gutter for foldable lines.
-        if folds.iter().any(|f| f.start_line == line_idx) {
+        if first_seg && folds.iter().any(|f| f.start_line == line_idx) {
             // ASCII chevrons: the UI font has no ▸/▾ glyphs
             // (they rendered as tofu boxes in screenshot QA).
             let chevron = if doc.folds.is_collapsed(line_idx) {
@@ -2949,7 +3008,18 @@ fn draw(
         }
         let (ls, le) = doc.line_range(line_idx);
         let line = &doc.text[ls..le];
-        let x0 = gutter_w + 14.0 - doc.scroll_col as f32 * char_w;
+        let seg_vcol = if app.wrap {
+            visual_col(line, seg_start)
+        } else {
+            doc.scroll_col
+        };
+        let x0 = gutter_w + 14.0 - seg_vcol as f32 * char_w;
+        if app.wrap {
+            // Clip this row's text/highlights to its segment so
+            // the rest of the logical line does not paint over
+            // neighbouring rows.
+            p.push_clip(Rect::new(gutter_w, y, area.width() - gutter_w, lh));
+        }
 
         // Find-match highlights.
         for &(ms, me) in &matches {
@@ -3045,8 +3115,12 @@ fn draw(
         }
         draw_run(&mut p, plain_from, total_v, t.text);
 
-        // Caret.
-        if line_idx == cur_line && blink_on && app.focus == Focus::Editor {
+        // Caret (on the wrapped segment that contains it).
+        let caret_here = !app.wrap
+            || (cur_col >= seg_start
+                && (cur_col < seg_end
+                    || (cur_col == seg_end && seg_end >= line.chars().count())));
+        if line_idx == cur_line && caret_here && blink_on && app.focus == Focus::Editor {
             let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
             p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
         }
@@ -3057,7 +3131,11 @@ fn draw(
                     continue;
                 }
                 let (l, c) = doc.line_col(sel.head);
-                if l == line_idx {
+                if l == line_idx
+                    && (!app.wrap
+                        || (c >= seg_start
+                            && (c < seg_end || seg_end >= line.chars().count())))
+                {
                     let cx = x0 + visual_col(line, c) as f32 * char_w;
                     p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
                 }
@@ -3090,7 +3168,7 @@ fn draw(
                 up = !up;
             }
         }
-        if let Some(severity) = worst {
+        if let Some(severity) = worst.filter(|_| first_seg) {
             p.circle(
                 Point::new(19.0, baseline - 4.0),
                 3.2,
@@ -3098,12 +3176,20 @@ fn draw(
             );
         }
         // Folded-block placeholder chip.
-        if let Some(hidden) = doc.folds.placeholder(&folds, line_idx) {
+        if let Some(hidden) = doc.folds.placeholder(&folds, line_idx).filter(|_| first_seg) {
             let label = format!("+{hidden} lines");
-            let lx = x0 + total_v as f32 * char_w + 10.0;
+            let chip_v = if app.wrap {
+                total_v.min(seg_vcol + wrap_cols)
+            } else {
+                total_v
+            };
+            let lx = x0 + chip_v as f32 * char_w + 10.0;
             let lw = ui_text.width(&label, 11.5) + 14.0;
             p.rounded_rect(Rect::new(lx, y + 2.0, lw, lh - 4.0), 5.0, t.control);
             ui_text.draw(&mut p, &label, lx + 7.0, baseline, 11.5, t.text_muted);
+        }
+        if app.wrap {
+            p.pop_clip();
         }
     }
     p.pop_clip();
@@ -4135,8 +4221,42 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
             doc.scroll_line = start;
         }
     }
+    let digits = format!("{}", app.editor.doc().line_count()).len().max(3);
+    let gutter_w = digits as f32 * char_w + 26.0;
+    let cols_visible = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
+    app.wrap_cols = cols_visible;
     let doc = app.editor.doc_mut();
     let (line, col) = doc.line_col(doc.cursor);
+    if app.wrap {
+        // Scroll unit stays the logical line; count display
+        // rows from the first visible line to the caret's row
+        // and advance scroll_line until the caret row fits.
+        doc.scroll_col = 0;
+        let folds = compute_folds(doc);
+        let vis = doc.folds.visible_lines(&folds, doc.line_count());
+        let cur_idx = vis.iter().position(|&l| l == line).unwrap_or(0);
+        let mut first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
+        if cur_idx < first_idx {
+            doc.scroll_line = line;
+            return;
+        }
+        loop {
+            let mut rows = 0usize;
+            for &l in &vis[first_idx..cur_idx] {
+                rows += crabby_text_editor::wrap::wrap_line(doc.line_text(l), cols_visible)
+                    .len();
+            }
+            let segs =
+                crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols_visible);
+            rows += crabby_text_editor::wrap::segment_for_col(&segs, col);
+            if rows < visible || first_idx >= cur_idx {
+                break;
+            }
+            first_idx += 1;
+        }
+        doc.scroll_line = vis[first_idx];
+        return;
+    }
     {
         let folds = compute_folds(doc);
         let vis = doc.folds.visible_lines(&folds, doc.line_count());
@@ -4150,9 +4270,6 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     }
     let line_text = doc.line_text(line).to_string();
     let vcol = visual_col(&line_text, col);
-    let digits = format!("{}", doc.line_count()).len().max(3);
-    let gutter_w = digits as f32 * char_w + 26.0;
-    let cols_visible = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
     if vcol < doc.scroll_col {
         doc.scroll_col = vcol;
     } else if vcol >= doc.scroll_col + cols_visible {
@@ -4175,11 +4292,33 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     let folds = compute_folds(doc);
     let vis = doc.folds.visible_lines(&folds, doc.line_count());
     let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
-    let line = vis
-        .get(first_idx + row)
-        .copied()
-        .unwrap_or_else(|| doc.line_count().saturating_sub(1));
-    let vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize + doc.scroll_col;
+    let mouse_vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize;
+    let (line, vcol) = if app.wrap {
+        // Walk display rows to the clicked row; the click
+        // column is relative to that row's segment.
+        let cols = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
+        let mut remaining = row;
+        let mut found = None;
+        for &l in &vis[first_idx..] {
+            let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(l), cols);
+            if remaining < segs.len() {
+                let (seg_start, _) = segs[remaining];
+                found = Some((l, visual_col(doc.line_text(l), seg_start) + mouse_vcol));
+                break;
+            }
+            remaining -= segs.len();
+        }
+        found.unwrap_or_else(|| {
+            let l = doc.line_count().saturating_sub(1);
+            (l, visual_col(doc.line_text(l), usize::MAX / 2).min(usize::MAX / 2))
+        })
+    } else {
+        let line = vis
+            .get(first_idx + row)
+            .copied()
+            .unwrap_or_else(|| doc.line_count().saturating_sub(1));
+        (line, mouse_vcol + doc.scroll_col)
+    };
     // Visual col -> char col (tabs).
     let text = doc.line_text(line);
     let mut v = 0usize;
@@ -5075,6 +5214,81 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
     }
 }
 
+
+/// Up/Down in wrap mode move by display row: within the
+/// logical line's segments first, then to the neighbouring
+/// visible line's nearest segment, keeping the column offset
+/// inside the segment.
+fn move_display_row(app: &mut App, delta: isize, extend: bool) {
+    let cols = app.wrap_cols.max(8);
+    let doc = app.editor.doc();
+    let (line, col) = doc.line_col(doc.cursor);
+    let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols);
+    let seg_idx = crabby_text_editor::wrap::segment_for_col(&segs, col);
+    let (seg_start, seg_end) = segs[seg_idx];
+    let offset_in_seg = col - seg_start;
+    let target_seg = seg_idx as isize + delta;
+    let (target_line, target_col) = if target_seg >= 0 && (target_seg as usize) < segs.len() {
+        let (a, b) = segs[target_seg as usize];
+        (line, a + offset_in_seg.min(b - a))
+    } else {
+        let folds = compute_folds(doc);
+        let vis = doc.folds.visible_lines(&folds, doc.line_count());
+        let Some(pos) = vis.iter().position(|&l| l == line) else {
+            return;
+        };
+        let next = pos as isize + delta;
+        if next < 0 || next as usize >= vis.len() {
+            // Document edge: go to line start/end like
+            // move_vertical does at the boundary.
+            let doc = app.editor.doc_mut();
+            if delta < 0 {
+                let off = doc.line_range(line).0;
+                doc.move_to(off, extend);
+            } else {
+                let off = doc.line_range(line).1;
+                doc.move_to(off, extend);
+            }
+            return;
+        }
+        let nl = vis[next as usize];
+        let nsegs = crabby_text_editor::wrap::wrap_line(doc.line_text(nl), cols);
+        let (a, b) = if delta > 0 {
+            nsegs[0]
+        } else {
+            *nsegs.last().unwrap()
+        };
+        (nl, a + offset_in_seg.min(b - a))
+    };
+    let _ = seg_end;
+    let off = app.editor.doc().offset_of(target_line, target_col);
+    app.editor.doc_mut().move_to(off, extend);
+}
+
+/// Home/End in wrap mode go to the display row's start/end
+/// first, then to the logical line's (second press).
+fn wrap_home_end(app: &mut App, home: bool, extend: bool) {
+    let cols = app.wrap_cols.max(8);
+    let doc = app.editor.doc();
+    let (line, col) = doc.line_col(doc.cursor);
+    let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols);
+    let seg_idx = crabby_text_editor::wrap::segment_for_col(&segs, col);
+    let (seg_start, seg_end) = segs[seg_idx];
+    if home {
+        if col > seg_start {
+            let off = doc.offset_of(line, seg_start);
+            app.editor.doc_mut().move_to(off, extend);
+        } else {
+            app.editor.doc_mut().move_home(extend);
+        }
+    } else if col < seg_end {
+        let off = doc.offset_of(line, seg_end);
+        app.editor.doc_mut().move_to(off, extend);
+    } else {
+        app.editor.doc_mut().move_end(extend);
+    }
+}
+
 /// Returns true when the app should quit.
 /// Tab-triggered snippet expansion: the word before the caret
 /// must exactly match a built-in snippet prefix for the language.
@@ -5122,6 +5336,10 @@ fn handle_key(
 ) -> bool {
     let primary = m.primary();
     if app.chrome_key(key, m) {
+        return false;
+    }
+    if m.alt && !primary && matches!(key, Key::Char('z') | Key::Char('Z')) {
+        app.run_action(Action::Wrap);
         return false;
     }
     // Ctrl+K folding chord: the second key may carry Ctrl or not
@@ -5521,8 +5739,12 @@ fn handle_key(
         Key::Down if app.editor.doc().multi.is_multi() => {
             app.editor.doc_mut().multi_move_vertical(1, m.shift)
         }
+        Key::Up if app.wrap => move_display_row(app, -1, m.shift),
+        Key::Down if app.wrap => move_display_row(app, 1, m.shift),
         Key::Up => app.editor.doc_mut().move_vertical(-1, m.shift),
         Key::Down => app.editor.doc_mut().move_vertical(1, m.shift),
+        Key::Home if app.wrap => wrap_home_end(app, true, m.shift),
+        Key::End if app.wrap => wrap_home_end(app, false, m.shift),
         Key::Home => app.editor.doc_mut().move_home(m.shift),
         Key::End => app.editor.doc_mut().move_end(m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),

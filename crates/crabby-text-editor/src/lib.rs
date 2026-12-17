@@ -30,6 +30,7 @@ pub mod save;
 pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
+pub mod wrap;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,

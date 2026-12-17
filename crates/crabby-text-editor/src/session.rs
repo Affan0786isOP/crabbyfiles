@@ -171,6 +171,8 @@ pub struct SessionState {
     pub theme: ThemeChoice,
     pub font_size: f32,
     pub outline_open: bool,
+    /// Soft word wrap (additive; absent in older files = off).
+    pub wrap: bool,
     pub tabs: Vec<TabState>,
     pub active: usize,
     /// Most recent first.
@@ -188,6 +190,7 @@ impl Default for SessionState {
             theme: ThemeChoice::Dark,
             font_size: 14.0,
             outline_open: true,
+            wrap: false,
             tabs: Vec::new(),
             active: 0,
             recent: Vec::new(),
@@ -523,6 +526,9 @@ impl SessionState {
                             _ => {}
                         }
                     }
+                }
+                ["wrap", flag] => {
+                    state.wrap = *flag == "1";
                 }
                 ["active", idx] => {
                     if !seen_active {
@@ -894,6 +900,7 @@ mod tests {
             theme: ThemeChoice::Glass,
             font_size: 16.0,
             outline_open: false,
+            wrap: true,
             tabs: vec![
                 TabState {
                     path: Some(PathBuf::from("/home/u/dev/main.rs")),
