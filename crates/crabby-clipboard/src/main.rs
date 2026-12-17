@@ -2196,15 +2196,16 @@ Delete removes. The detail pane previews the selected
 transform before Apply; Insights shows kind breakdown,
 most-copied entries and retention. Env
 CRABBY_CLIPBOARD_RENDER_STATE=insights|transform-preview|
-search|sensitive|pinned|watch|revealed|a11y-focus renders
-those states.
+search|sensitive|pinned|watch|revealed|a11y-focus|empty|
+code-filter|url-detail renders those states.
 made while the app is closed are not recorded. Ctrl+F
 search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform before
 Apply; Insights shows kind breakdown, most-copied entries
 and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
 transform-preview|search|sensitive|no-matches|
-manual-entry|color-detail renders those states.
+manual-entry|color-detail|empty|code-filter|url-detail
+renders those states.
 ";
 
 /// Headless screenshot states (issue #11). Each drives the
@@ -2266,6 +2267,31 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 app.selected = Some(e.id);
             }
             app.status = "Colour entry detail: swatch and RGB facts.".into();
+        }
+        Some("empty") => {
+            // Real model clear, as after deleting every entry:
+            // the list shows the empty-history guidance, which
+            // is distinct from the no-matches message.
+            app.history.clear_all();
+            app.selected = None;
+            app.revealed = None;
+            app.status = "History cleared. Capture now or turn on Watch to record copies.".into();
+        }
+        Some("code-filter") => {
+            app.filter = Filter::Kind(EntryKind::Code);
+            app.selected = app.visible().first().map(|e| e.id);
+            app.status = "Code filter: only code entries are listed.".into();
+        }
+        Some("url-detail") => {
+            if let Some(e) = app
+                .history
+                .entries
+                .iter()
+                .find(|e| e.kind == EntryKind::Url && !e.sensitive)
+            {
+                app.selected = Some(e.id);
+            }
+            app.status = "URL entry detail: host and scheme facts.".into();
         }
         _ => {}
     }
@@ -2877,6 +2903,30 @@ mod gui_wiring_tests {
             .expect("colour entry selected");
         assert_eq!(selected.kind, EntryKind::Color);
         assert!(selected.detail_facts().iter().any(|(k, _)| *k == "RGB"));
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("empty"));
+        assert!(app.history.entries.is_empty());
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+        assert_eq!(app.revealed, None);
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("code-filter"));
+        assert!(app.filter == Filter::Kind(EntryKind::Code));
+        assert!(!app.visible().is_empty());
+        assert!(app.visible().iter().all(|e| e.kind == EntryKind::Code));
+        assert_eq!(app.selected, app.visible().first().map(|e| e.id));
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("url-detail"));
+        let selected = app
+            .selected
+            .and_then(|id| app.history.get(id))
+            .expect("URL entry selected");
+        assert_eq!(selected.kind, EntryKind::Url);
+        assert!(!selected.sensitive);
+        assert!(selected.detail_facts().iter().any(|(k, _)| *k == "Host"));
 
         let mut app = App::new(ThemeKind::Light, true, None);
         let status = app.status.clone();
