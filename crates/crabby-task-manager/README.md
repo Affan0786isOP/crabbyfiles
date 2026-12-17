@@ -13,7 +13,6 @@ itself and its ancestors. The Startup tab lists login
 autostart apps per platform and toggles only the user's own
 entries. Pure Rust on the Crabby UI engine, no frameworks.
 
-
 ![Glass theme](../../docs/screenshot-task-manager-glass.png)
 
 | Light | Dark |
