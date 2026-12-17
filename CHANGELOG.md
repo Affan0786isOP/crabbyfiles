@@ -7,6 +7,40 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Calculator keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Calculator**: adopts `SuiteA11y` on the Clock/Notes pattern —
+  every control on all six tabs registers name/role/selected/
+  checked/disabled via `push_semantic` in Tab order (theme radios,
+  tab strip, expression display as a text field carrying expression/
+  result/angle/memory, Copy, memory row, standard/scientific
+  keypads with spoken key names, unit category/from/to radios and
+  digit pad, programmer base/word radios, bitwise ops, digit pad
+  and bit toggles, graph expression field/presets/legend, date and
+  loan steppers, dataset field, history list, status bar).
+  Tab/Shift+Tab traverse with a visible focus ring (Tab no longer
+  cycles app tabs), arrows move spatially over the keypad and
+  within roving groups with selection following focus, Space
+  presses the focused control, Alt+C/Alt+E copy/evaluate, and
+  AT-SPI Action/Focus/EditableText/Selection commands route
+  through the same activation path as pointer clicks; the audited
+  tree is published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Existing keyboard input is
+  preserved: digits/operators still type the expression wherever
+  focus is, Enter still evaluates on Standard/Scientific (and
+  applies the pending programmer operation) even with a key
+  focused, Backspace/Escape/Ctrl+C/Ctrl+V unchanged. Disabled
+  memory keys and invalid programmer digits are now registered
+  and refused instead of unregistered; the programmer hex digit
+  C no longer shares the Clear id (it cleared instead of typing
+  C). Palette honours high contrast / reduced transparency.
+  New render state `CRABBY_CALCULATOR_RENDER_STATE=a11y-focus`;
+  Light/Dark/Glass
+  `screenshots/apps/calculator/calculator-a11y-focus-*.png`.
+  Honest limits: no real Orca/AT-SPI desktop verification,
+  Narrator/VoiceOver unverified, no caret/selection interface on
+  the text fields, graph curves and statistics rows exposed as
+  summary labels, history rows only for visible entries.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
