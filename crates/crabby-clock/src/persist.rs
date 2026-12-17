@@ -1,12 +1,15 @@
 //! Persistence: a strict line-oriented store format with atomic
 //! save (write temp, then rename), following the suite pattern.
-//! The v4 store holds alarms (incl. snooze), timers, focus
-//! state (including a running/paused phase's remaining time),
-//! the stopwatch, pinned world cities and display preferences,
-//! so Clock state survives a restart; v3/v2 stores and legacy
-//! v1 alarm files still load (missing records come back as
-//! defaults, and a pre-v4 focus phase restores Idle as it did
-//! when written).
+//! The v5 store holds alarms (incl. snooze), timers (incl.
+//! repeat cycles), focus state (including a running/paused
+//! phase's remaining time and daily totals), the stopwatch,
+//! pinned world cities and display preferences (incl. locale
+//! and seconds-hand), so Clock state survives a restart;
+//! v4/v3/v2 stores and legacy v1 alarm files still load
+//! (missing records/fields come back as defaults, and a
+//! pre-v4 focus phase restores Idle as it did when written).
+//! Older builds refuse a v5 store as a future version rather
+//! than silently dropping the new fields on their next save.
 //!
 //! A store written by a newer Clock (header version above
 //! the ones below) is refused outright, never treated as
@@ -75,7 +78,7 @@ fn future_version(header: &str) -> Option<u64> {
     let version: u64 = version.parse().ok()?;
     let known = match kind {
         "crabby-clock-alarms" => 1,
-        "crabby-clock-store" => 4,
+        "crabby-clock-store" => 5,
         _ => return None,
     };
     (version > known).then_some(version)
@@ -255,12 +258,20 @@ use crate::model::{CountdownTimer, FocusPhase, FocusSession, Lap, Stopwatch, Tim
 pub const STORE_HEADER: &str = "crabby-clock-store 2";
 pub const STORE_HEADER_V3: &str = "crabby-clock-store 3";
 pub const STORE_HEADER_V4: &str = "crabby-clock-store 4";
+pub const STORE_HEADER_V5: &str = "crabby-clock-store 5";
 
 /// Display preferences that survive a restart.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClockPrefs {
     pub hour12: bool,
     pub sort_by_offset: bool,
+    /// UI locale code (`en|es|de|fr|pt`); empty = not chosen
+    /// (detect from environment). Stored as a code, not an
+    /// enum, so persist stays independent of the strings
+    /// table; unknown codes are refused on load.
+    pub locale: String,
+    /// Show the analog seconds hand.
+    pub show_seconds: bool,
     /// Selected world-clock city, by name (stable across
     /// catalogue reordering).
     pub selected_city: Option<String>,
@@ -272,6 +283,8 @@ impl Default for ClockPrefs {
         Self {
             hour12: true,
             sort_by_offset: false,
+            locale: String::new(),
+            show_seconds: true,
             selected_city: None,
             custom_minutes: 5,
         }
@@ -368,21 +381,27 @@ fn state_from_key(s: &str) -> Option<TimerState> {
     }
 }
 
-/// Serialise the full store (v4). Running timers, a running
+/// Serialise the full store (v5). Running timers, a running
 /// focus phase and a running stopwatch record absolute
 /// wall-clock instants (Unix ms) so elapsed/remaining time
 /// survives a restart; `now_ms` also snapshots paused
 /// remaining time and the last-seen stamp.
 pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
-    let mut out = String::from(STORE_HEADER_V4);
+    let mut out = String::from(STORE_HEADER_V5);
     out.push('\n');
     out.push_str(&format!("seen {}\n", now_ms / 1000));
     let prefs = &store.prefs;
     out.push_str(&format!(
-        "prefs hour12={} sort={} custom={} selected={}\n",
+        "prefs hour12={} sort={} custom={} locale={} seconds={} selected={}\n",
         prefs.hour12 as u8,
         prefs.sort_by_offset as u8,
         prefs.custom_minutes.clamp(1, 24 * 60),
+        if prefs.locale.is_empty() {
+            "-"
+        } else {
+            prefs.locale.as_str()
+        },
+        prefs.show_seconds as u8,
         clean_label(prefs.selected_city.as_deref().unwrap_or(""))
     ));
     for name in &store.pinned_cities {
@@ -405,18 +424,20 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
     }
     for t in &store.timers {
         out.push_str(&format!(
-            "timer {} {} {} {} {} {}\n",
+            "timer {} {} {} {} {} {} {} {}\n",
             t.id,
             t.duration_ms,
             state_key(t.state),
             t.remaining_ms(now_ms),
             t.ends_at_ms().unwrap_or(-1),
+            t.cycles_total.clamp(1, 999),
+            t.cycles_done,
             clean_label(&t.label)
         ));
     }
     if let Some(f) = &store.focus {
         out.push_str(&format!(
-            "focus {} {} {} {} {} {} {} {} {} {} {}\n",
+            "focus {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
             f.focus_minutes,
             f.short_break_minutes,
             f.long_break_minutes,
@@ -427,7 +448,10 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             f.focused_ms_total,
             state_key(f.state),
             f.remaining_ms(now_ms),
-            f.ends_at_ms().unwrap_or(-1)
+            f.ends_at_ms().unwrap_or(-1),
+            f.completed_today,
+            f.focused_ms_today,
+            f.today_stamp
         ));
     }
     if let Some(sw) = &store.stopwatch {
@@ -486,12 +510,14 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
         return Err(future_error(header));
     }
     // Records are version-gated: a v2 store carrying v3
-    // records (or a v3 store carrying the v4 focus shape) was
+    // records (or a v3 store carrying the v4 focus shape, or
+    // a v4 store carrying v5 timer/focus/prefs fields) was
     // not written by that version and is refused, not guessed.
     let version: u8 = match header {
         STORE_HEADER => 2,
         STORE_HEADER_V3 => 3,
         STORE_HEADER_V4 => 4,
+        STORE_HEADER_V5 => 5,
         _ => return Err("not a crabby-clock store file (bad header)".into()),
     };
     let mut store = Store::default();
@@ -521,7 +547,9 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if store.timers.len() >= MAX_TIMERS {
                 return Err(parse("timer count over cap"));
             }
-            let mut parts = rest.splitn(6, ' ');
+            // v5 timer lines carry cycles_total/cycles_done
+            // before the label; earlier lines go straight to it.
+            let mut parts = rest.splitn(if version >= 5 { 8 } else { 6 }, ' ');
             let mut next = |what: &str| parts.next().ok_or_else(|| parse(what));
             let id: u64 = next("timer id")?.parse().map_err(|_| parse("timer id"))?;
             // One id space across alarms and timers.
@@ -556,6 +584,36 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if !consistent {
                 return Err(parse("timer state/remaining/end"));
             }
+            // v5: cycles_total/cycles_done precede the label.
+            let (cycles_total, cycles_done) = if version >= 5 {
+                let total: u32 = next("timer cycles")?
+                    .parse()
+                    .ok()
+                    .filter(|v| (1..=999).contains(v))
+                    .ok_or_else(|| parse("timer cycles"))?;
+                let done: u32 = next("timer cycles done")?
+                    .parse()
+                    .ok()
+                    .filter(|v| *v <= total)
+                    .ok_or_else(|| parse("timer cycles done"))?;
+                // A finished timer has done all its cycles; a
+                // live one has not. Anything else was not
+                // written by the v5 writer. (A running timer
+                // whose end passed while closed restores
+                // Finished with cycles_done < total: that is
+                // the honest "expired while closed" state, so
+                // only the stored state is checked here.)
+                let cycles_consistent = match state {
+                    TimerState::Finished => done == total,
+                    _ => done < total,
+                };
+                if !cycles_consistent {
+                    return Err(parse("timer cycles/state"));
+                }
+                (total, done)
+            } else {
+                (1, 0)
+            };
             let label = clean_label(parts.next().unwrap_or(""));
             if label.chars().count() > MAX_LABEL_CHARS {
                 return Err(parse("timer label over cap"));
@@ -565,7 +623,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             } else {
                 label
             };
-            store.timers.push(CountdownTimer::restore(
+            let mut timer = CountdownTimer::restore(
                 id,
                 label,
                 duration,
@@ -573,7 +631,10 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 remaining,
                 (ends >= 0).then_some(ends),
                 now_ms,
-            ));
+            );
+            timer.cycles_total = cycles_total;
+            timer.cycles_done = cycles_done;
+            store.timers.push(timer);
         } else if let Some(rest) = line.strip_prefix("seen ") {
             if seen_seen {
                 return Err(parse("duplicate seen record"));
@@ -590,7 +651,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 return Err(parse("prefs record"));
             }
             seen_prefs = true;
-            store.prefs = parse_prefs(rest).ok_or_else(|| parse("prefs record"))?;
+            store.prefs = parse_prefs(rest, version).ok_or_else(|| parse("prefs record"))?;
         } else if let Some(rest) = line.strip_prefix("pin ") {
             if version < 3 {
                 return Err(parse("pin record"));
@@ -692,11 +753,19 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             }
             seen_focus = true;
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            // v4 appends remaining-ms and ends-at-ms; the 9-field
-            // v2/v3 record carries no run state and restores Idle,
-            // exactly as those versions behaved when written.
-            // The shape must match the header version exactly.
-            if parts.len() != if version == 4 { 11 } else { 9 } {
+            // v4 appends remaining-ms and ends-at-ms; v5 also
+            // appends daily totals (completed_today,
+            // focused_ms_today, today_stamp); the 9-field
+            // v2/v3 record carries no run state and restores
+            // Idle, exactly as those versions behaved when
+            // written. The shape must match the header
+            // version exactly.
+            let expected_fields = match version {
+                5 => 14,
+                4 => 11,
+                _ => 9,
+            };
+            if parts.len() != expected_fields {
                 return Err(parse("focus record"));
             }
             let num = |i: usize, what: &str| -> Result<i64, String> {
@@ -729,7 +798,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             f.completed_in_set = completed_in_set as u32;
             f.completed_total = completed_total as u32;
             f.focused_ms_total = focused_ms_total;
-            if parts.len() == 11 {
+            if parts.len() >= 11 {
                 let remaining = num(9, "focus remaining")?;
                 let ends = num(10, "focus end")?;
                 let phase_ms = f.phase_duration_ms();
@@ -750,6 +819,25 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             } else {
                 f.restore_state(TimerState::Idle, 0, None, now_ms);
             }
+            if parts.len() == 14 {
+                let completed_today = num(11, "focus completed today")?;
+                let focused_ms_today = num(12, "focus focused today")?;
+                let today_stamp = num(13, "focus today stamp")?;
+                // Daily totals cannot exceed lifetime totals,
+                // and the stamp is a plausible day number.
+                if completed_today < 0
+                    || completed_today > completed_total
+                    || focused_ms_today < 0
+                    || focused_ms_today > focused_ms_total
+                    || !(-100_000..=3_000_000).contains(&today_stamp)
+                    || (today_stamp == 0 && (completed_today != 0 || focused_ms_today != 0))
+                {
+                    return Err(parse("focus daily totals"));
+                }
+                f.completed_today = completed_today as u32;
+                f.focused_ms_today = focused_ms_today;
+                f.today_stamp = today_stamp;
+            }
             store.focus = Some(f);
         } else {
             return Err(parse("record"));
@@ -761,16 +849,20 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
     Ok(store)
 }
 
-fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
-    // `hour12=1 sort=0 custom=5 selected=New York` — selected is
-    // last because city names contain spaces. The writer always
-    // emits all three fields exactly once plus `selected=`;
-    // anything else (missing/duplicate/unknown field, custom
-    // outside the writer's 1..=1440 clamp) is refused.
+fn parse_prefs(rest: &str, version: u8) -> Option<ClockPrefs> {
+    // `hour12=1 sort=0 custom=5 locale=es seconds=1
+    // selected=New York` — selected is last because city
+    // names contain spaces. The writer always emits every
+    // field for its version exactly once plus `selected=`;
+    // anything else (missing/duplicate/unknown field, v5
+    // fields in an older store, custom outside the writer's
+    // 1..=1440 clamp, unknown locale code) is refused.
     let (fields, selected) = rest.split_once("selected=")?;
     let mut hour12 = None;
     let mut sort = None;
     let mut custom = None;
+    let mut locale = None;
+    let mut seconds = None;
     for field in fields.split_whitespace() {
         let (key, value) = field.split_once('=')?;
         match key {
@@ -784,8 +876,21 @@ fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
                         .filter(|v| (1..=24 * 60).contains(v))?,
                 )
             }
+            "locale" if version >= 5 && locale.is_none() => {
+                locale = Some(match value {
+                    "-" => String::new(),
+                    "en" | "es" | "de" | "fr" | "pt" => value.to_string(),
+                    _ => return None,
+                })
+            }
+            "seconds" if version >= 5 && seconds.is_none() => {
+                seconds = Some(parse_flag(value)?)
+            }
             _ => return None,
         }
+    }
+    if version >= 5 && (locale.is_none() || seconds.is_none()) {
+        return None;
     }
     let selected = clean_label(selected);
     if selected.chars().count() > MAX_CITY_CHARS {
@@ -794,6 +899,8 @@ fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
     Some(ClockPrefs {
         hour12: hour12?,
         sort_by_offset: sort?,
+        locale: locale.unwrap_or_default(),
+        show_seconds: seconds.unwrap_or(true),
         selected_city: (!selected.is_empty()).then_some(selected),
         custom_minutes: custom?,
     })
@@ -825,6 +932,16 @@ fn validate_store(store: &Store) -> Result<(), String> {
         if !(0..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
             return Err("timer duration out of range; refusing to save".into());
         }
+        if !(1..=999).contains(&t.cycles_total) || t.cycles_done > t.cycles_total {
+            return Err("timer cycles out of range; refusing to save".into());
+        }
+        // Match the loader's cycles/state agreement, except a
+        // timer that expired while closed (Finished with
+        // cycles left) must still save: normalise that case
+        // by refusing only the impossible live state.
+        if t.state != TimerState::Finished && t.cycles_done >= t.cycles_total {
+            return Err("live timer has no cycles left; refusing to save".into());
+        }
         if clean_label(&t.label).chars().count() > MAX_LABEL_CHARS {
             return Err(format!(
                 "timer label over {MAX_LABEL_CHARS} chars; refusing to save"
@@ -848,6 +965,9 @@ fn validate_store(store: &Store) -> Result<(), String> {
             || !(1..=12).contains(&(f.cycles_before_long as i64))
             || f.completed_in_set >= f.cycles_before_long
             || !(0..=MAX_FOCUSED_MS).contains(&f.focused_ms_total)
+            || f.completed_today > f.completed_total
+            || !(0..=f.focused_ms_total).contains(&f.focused_ms_today)
+            || !(-100_000..=3_000_000).contains(&f.today_stamp)
         {
             return Err("focus session out of range; refusing to save".into());
         }
@@ -878,6 +998,12 @@ fn validate_store(store: &Store) -> Result<(), String> {
         return Err(format!(
             "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
         ));
+    }
+    if !matches!(
+        store.prefs.locale.as_str(),
+        "" | "en" | "es" | "de" | "fr" | "pt"
+    ) {
+        return Err("locale preference unknown; refusing to save".into());
     }
     if let Some(city) = &store.prefs.selected_city {
         if clean_label(city).chars().count() > MAX_CITY_CHARS {
@@ -1210,6 +1336,8 @@ mod store_tests {
             prefs: ClockPrefs {
                 hour12: false,
                 sort_by_offset: true,
+                locale: "es".into(),
+                show_seconds: false,
                 selected_city: Some("New York".into()),
                 custom_minutes: 45,
             },
@@ -1218,7 +1346,7 @@ mod store_tests {
             ..Store::default()
         };
         let text = serialize_store_full(&store, 2_010_000);
-        assert!(text.starts_with(STORE_HEADER_V4));
+        assert!(text.starts_with(STORE_HEADER_V5));
         let back = deserialize_store(&text, 2_010_000).unwrap();
         // Snooze survives (it was silently dropped before v3).
         assert_eq!(back.alarms, vec![alarm]);
@@ -1269,7 +1397,7 @@ mod store_tests {
             ..Store::default()
         };
         let text = serialize_store_full(&store, 1_000_000);
-        assert!(text.starts_with(STORE_HEADER_V4));
+        assert!(text.starts_with(STORE_HEADER_V5));
         let back = deserialize_store(&text, 1_600_000).unwrap();
         let f = back.focus.unwrap();
         assert_eq!(f.state, TimerState::Running);
@@ -1593,5 +1721,69 @@ mod store_tests {
             assert_eq!(dir_mode & 0o777, 0o700);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn store_v5_cycles_daily_locale_and_old_versions() {
+        // Repeating timer mid-run + focus daily totals +
+        // locale/seconds prefs roundtrip through v5.
+        let mut timer = CountdownTimer::new(2, "Intervals", 60_000);
+        timer.set_cycles_total(4);
+        timer.start(0);
+        assert!(timer.poll(60_000)); // cycle 1 done, restarted
+        assert_eq!((timer.cycles_done, timer.state), (1, TimerState::Running));
+        let mut focus = FocusSession::new(25, 5, 15, 4);
+        focus.completed_total = 3;
+        focus.focused_ms_total = 75 * 60_000;
+        focus.completed_today = 2;
+        focus.focused_ms_today = 50 * 60_000;
+        focus.today_stamp = 20_000;
+        let store = Store {
+            timers: vec![timer],
+            focus: Some(focus),
+            prefs: ClockPrefs {
+                locale: "de".into(),
+                show_seconds: false,
+                ..ClockPrefs::default()
+            },
+            ..Store::default()
+        };
+        let text = serialize_store_full(&store, 60_000);
+        assert!(text.starts_with(STORE_HEADER_V5));
+        let back = deserialize_store(&text, 60_000).unwrap();
+        assert_eq!(back.timers[0].cycles_total, 4);
+        assert_eq!(back.timers[0].cycles_done, 1);
+        assert_eq!(back.timers[0].remaining_ms(60_000), 60_000);
+        let f = back.focus.unwrap();
+        assert_eq!((f.completed_today, f.focused_ms_today, f.today_stamp), (2, 50 * 60_000, 20_000));
+        assert_eq!(back.prefs.locale, "de");
+        assert!(!back.prefs.show_seconds);
+
+        // A v4 store still loads; new fields default.
+        let v4 = "crabby-clock-store 4\nseen 100\nprefs hour12=0 sort=1 custom=9 selected=Tokyo\n\
+                  timer 2 60000 idle 60000 -1 Tea\n\
+                  focus 25 5 15 4 focus 1 3 4500000 idle 1500000 -1\n";
+        let back = deserialize_store(v4, 100_000).unwrap();
+        assert_eq!(back.timers[0].cycles_total, 1);
+        assert_eq!(back.focus.unwrap().completed_today, 0);
+        assert_eq!(back.prefs.locale, "");
+        assert!(back.prefs.show_seconds);
+        assert_eq!(back.prefs.custom_minutes, 9);
+
+        // v5 fields smuggled into a v4 store are refused, as
+        // are inconsistent v5 records; v6 is a future version.
+        for bad in [
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=5 locale=es seconds=1 selected=\n",
+            "crabby-clock-store 5\nprefs hour12=1 sort=0 custom=5 locale=xx seconds=1 selected=\n",
+            "crabby-clock-store 5\nprefs hour12=1 sort=0 custom=5 selected=\n",
+            "crabby-clock-store 5\ntimer 1 60000 idle 60000 -1 0 0 Tea\n",
+            "crabby-clock-store 5\ntimer 1 60000 idle 60000 -1 4 4 Tea\n",
+            "crabby-clock-store 5\ntimer 1 60000 finished 0 -1 4 2 Tea\n",
+            "crabby-clock-store 5\nfocus 25 5 15 4 focus 0 1 1500000 idle 1500000 -1 2 3000000 20000\n",
+            "crabby-clock-store 5\nfocus 25 5 15 4 focus 0 1 1500000 idle 1500000 -1 1 1500000 0\n",
+        ] {
+            assert!(deserialize_store(bad, 0).is_err(), "{bad:?}");
+        }
+        let err = deserialize_store("crabby-clock-store 6\nseen 1\n", 0).unwrap_err();
+        assert!(err.contains("newer crabby-clock"), "{err}");
     }
 }

@@ -96,6 +96,43 @@ impl Stopwatch {
     /// Rebuild from persisted state. Negative values clamp to
     /// zero; laps are taken as stored (the store parser
     /// validates their consistency).
+    /// Laps as CSV (`lap,lap_ms,total_ms`) for export to a
+    /// spreadsheet or notes app. Header always present, even
+    /// with no laps, so the shape is stable.
+    pub fn laps_csv(&self) -> String {
+        let mut out = String::from("lap,lap_ms,total_ms\n");
+        for lap in &self.laps {
+            out.push_str(&format!("{},{},{}\n", lap.index, lap.lap_ms, lap.total_ms));
+        }
+        out
+    }
+
+    /// Laps as plain text lines (`Lap 1: 0:12.340 (total
+    /// 0:12.340)`), fastest/slowest marked when there are at
+    /// least two laps. Empty string when there are no laps.
+    pub fn laps_text(&self) -> String {
+        let fastest = self.fastest_lap().map(|l| l.index);
+        let slowest = self.slowest_lap().map(|l| l.index);
+        let mut lines = Vec::new();
+        for lap in &self.laps {
+            let mark = if self.laps.len() >= 2 && Some(lap.index) == fastest {
+                " (fastest)"
+            } else if self.laps.len() >= 2 && Some(lap.index) == slowest {
+                " (slowest)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Lap {}: {} (total {}){}",
+                lap.index,
+                crate::time::format_duration_ms(lap.lap_ms, true),
+                crate::time::format_duration_ms(lap.total_ms, true),
+                mark
+            ));
+        }
+        lines.join("\n")
+    }
+
     pub fn restore(accumulated_ms: i64, started_at_ms: Option<i64>, laps: Vec<Lap>) -> Self {
         Self {
             accumulated_ms: accumulated_ms.max(0),
@@ -131,6 +168,13 @@ pub struct CountdownTimer {
     pub label: String,
     pub duration_ms: i64,
     pub state: TimerState,
+    /// Total cycles to run (1 = ordinary timer). Interval
+    /// training / repeated reminders set this above 1; each
+    /// finished cycle restarts the countdown and `poll`
+    /// reports it, so the UI can ring per cycle.
+    pub cycles_total: u32,
+    /// Cycles already finished in the current run.
+    pub cycles_done: u32,
     ends_at_ms: Option<i64>,
     remaining_when_paused_ms: i64,
 }
@@ -142,6 +186,8 @@ impl CountdownTimer {
             label: label.into(),
             duration_ms: duration_ms.max(0),
             state: TimerState::Idle,
+            cycles_total: 1,
+            cycles_done: 0,
             ends_at_ms: None,
             remaining_when_paused_ms: duration_ms.max(0),
         }
@@ -165,6 +211,9 @@ impl CountdownTimer {
         1.0 - (self.remaining_ms(now_ms) as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
     }
     pub fn start(&mut self, now_ms: i64) {
+        if self.state == TimerState::Finished || self.state == TimerState::Idle {
+            self.cycles_done = 0;
+        }
         let remaining = match self.state {
             TimerState::Paused => self.remaining_when_paused_ms,
             _ => self.duration_ms,
@@ -183,6 +232,14 @@ impl CountdownTimer {
         self.state = TimerState::Idle;
         self.ends_at_ms = None;
         self.remaining_when_paused_ms = self.duration_ms;
+        self.cycles_done = 0;
+    }
+
+    /// Set total cycles (clamped 1..=999). Lowering it to or
+    /// below the cycles already done finishes the timer on
+    /// the next poll rather than rewinding history.
+    pub fn set_cycles_total(&mut self, cycles: u32) {
+        self.cycles_total = cycles.clamp(1, 999);
     }
     /// Absolute end instant while running (for persistence).
     pub fn ends_at_ms(&self) -> Option<i64> {
@@ -221,14 +278,30 @@ impl CountdownTimer {
         t
     }
 
-    /// Advance; returns true exactly once, on the finishing tick.
+    /// Advance; returns true on each cycle-finishing tick.
+    /// With cycles remaining the countdown restarts from the
+    /// previous cycle's end (no drift from a late poll, and
+    /// a long sleep burns through whole cycles at once,
+    /// reported as one finish with `cycles_done` advanced);
+    /// on the final cycle the state becomes Finished.
     pub fn poll(&mut self, now_ms: i64) -> bool {
-        if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
-            self.state = TimerState::Finished;
-            self.ends_at_ms = None;
-            return true;
+        if self.state != TimerState::Running || self.remaining_ms(now_ms) > 0 {
+            return false;
         }
-        false
+        let mut end = self.ends_at_ms.unwrap_or(now_ms);
+        loop {
+            self.cycles_done = self.cycles_done.saturating_add(1);
+            if self.cycles_done >= self.cycles_total.max(1) || self.duration_ms <= 0 {
+                self.state = TimerState::Finished;
+                self.ends_at_ms = None;
+                return true;
+            }
+            end = end.saturating_add(self.duration_ms);
+            if end > now_ms {
+                self.ends_at_ms = Some(end);
+                return true;
+            }
+        }
     }
 }
 
@@ -885,6 +958,15 @@ pub struct FocusSession {
     pub completed_total: u32,
     /// Focused time actually elapsed in completed focus phases.
     pub focused_ms_total: i64,
+    /// Daily totals for `today_stamp` (a local day number,
+    /// days since the Unix epoch in the caller's offset).
+    /// They reset when a phase completes on a new day;
+    /// `today_totals` also reports zeroes for a stale stamp
+    /// without mutating, so the UI never shows yesterday's
+    /// count as today's.
+    pub completed_today: u32,
+    pub focused_ms_today: i64,
+    pub today_stamp: i64,
     pub state: TimerState,
     ends_at_ms: Option<i64>,
     remaining_when_paused_ms: i64,
@@ -907,6 +989,9 @@ impl FocusSession {
             completed_in_set: 0,
             completed_total: 0,
             focused_ms_total: 0,
+            completed_today: 0,
+            focused_ms_today: 0,
+            today_stamp: 0,
             state: TimerState::Idle,
             ends_at_ms: None,
             remaining_when_paused_ms: 0,
@@ -965,22 +1050,49 @@ impl FocusSession {
     /// finished, exactly once; the next phase is armed (Idle)
     /// but not started.
     pub fn poll(&mut self, now_ms: i64) -> Option<FocusPhase> {
+        self.poll_on_day(now_ms, now_ms.div_euclid(86_400_000))
+    }
+
+    /// Poll with the caller's local day number, so daily
+    /// totals roll over at local midnight, not UTC midnight.
+    pub fn poll_on_day(&mut self, now_ms: i64, local_day: i64) -> Option<FocusPhase> {
         if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
             let finished = self.phase;
-            self.advance(finished, true);
+            self.advance(finished, true, local_day);
             return Some(finished);
         }
         None
+    }
+
+    /// (completed, focused_ms) for `local_day`; zeroes when
+    /// the stored stamp is a different day.
+    pub fn today_totals(&self, local_day: i64) -> (u32, i64) {
+        if self.today_stamp == local_day {
+            (self.completed_today, self.focused_ms_today)
+        } else {
+            (0, 0)
+        }
     }
 
     /// Skip the current phase without counting it as focused time
     /// (a skipped focus still advances the set, like most timers).
     pub fn skip(&mut self) {
         let current = self.phase;
-        self.advance(current, false);
+        let day = self.today_stamp;
+        self.advance(current, false, day);
     }
 
-    fn advance(&mut self, finished: FocusPhase, count_focus: bool) {
+    pub fn skip_on_day(&mut self, local_day: i64) {
+        let current = self.phase;
+        self.advance(current, false, local_day);
+    }
+
+    fn advance(&mut self, finished: FocusPhase, count_focus: bool, local_day: i64) {
+        if self.today_stamp != local_day {
+            self.today_stamp = local_day;
+            self.completed_today = 0;
+            self.focused_ms_today = 0;
+        }
         self.state = TimerState::Idle;
         self.ends_at_ms = None;
         self.phase = match finished {
@@ -989,6 +1101,10 @@ impl FocusSession {
                     self.focused_ms_total = self
                         .focused_ms_total
                         .saturating_add(self.focus_minutes * 60_000);
+                    self.focused_ms_today = self
+                        .focused_ms_today
+                        .saturating_add(self.focus_minutes * 60_000);
+                    self.completed_today = self.completed_today.saturating_add(1);
                 }
                 self.completed_total = self.completed_total.saturating_add(1);
                 self.completed_in_set += 1;
@@ -1048,7 +1164,7 @@ impl FocusSession {
                 }
                 _ => {
                     let finished = self.phase;
-                    self.advance(finished, true);
+                    self.advance(finished, true, now_ms.div_euclid(86_400_000));
                     Some(finished)
                 }
             },
@@ -1547,5 +1663,73 @@ mod tests {
         let la = search_cities("la");
         assert!(la.iter().any(|c| c.name == "Los Angeles"));
         assert!(la.len() < WORLD_CITIES.len() / 2, "la flooded: {}", la.len());
+    }
+    #[test]
+    fn repeating_timer_cycles_without_drift() {
+        let mut t = CountdownTimer::new(1, "Intervals", 60_000);
+        t.set_cycles_total(3);
+        t.start(0);
+        assert!(!t.poll(59_999));
+        assert!(t.poll(60_000));
+        assert_eq!((t.cycles_done, t.state), (1, TimerState::Running));
+        assert_eq!(t.remaining_ms(60_000), 60_000);
+        // Late poll at 150s: cycle 2 ended at 120s, cycle 3
+        // has 30s left (no drift from the late poll).
+        assert!(t.poll(150_000));
+        assert_eq!(t.cycles_done, 2);
+        assert_eq!(t.remaining_ms(150_000), 30_000);
+        assert!(t.poll(180_000));
+        assert_eq!((t.cycles_done, t.state), (3, TimerState::Finished));
+        assert!(!t.poll(240_000));
+        // Restarting a finished repeating timer resets cycles.
+        t.start(300_000);
+        assert_eq!(t.cycles_done, 0);
+        // Sleep through everything: one finish, all cycles done.
+        assert!(t.poll(300_000 + 10 * 60_000));
+        assert_eq!((t.cycles_done, t.state), (3, TimerState::Finished));
+        // Ordinary timer unchanged.
+        let mut one = CountdownTimer::new(2, "Tea", 1_000);
+        one.start(0);
+        assert!(one.poll(1_000));
+        assert_eq!(one.state, TimerState::Finished);
+    }
+
+    #[test]
+    fn focus_daily_totals_roll_over() {
+        let mut f = FocusSession::new(25, 5, 15, 4);
+        f.start(0);
+        assert_eq!(f.poll_on_day(25 * 60_000, 20_000), Some(FocusPhase::Focus));
+        assert_eq!(f.today_totals(20_000), (1, 25 * 60_000));
+        assert_eq!(f.today_totals(20_001), (0, 0));
+        // Break, then next focus completes next day: daily
+        // totals reset, lifetime totals keep growing.
+        f.skip_on_day(20_000);
+        f.start(30 * 60_000);
+        assert_eq!(
+            f.poll_on_day(55 * 60_000, 20_001),
+            Some(FocusPhase::Focus)
+        );
+        assert_eq!(f.today_totals(20_001), (1, 25 * 60_000));
+        assert_eq!(f.completed_total, 2);
+        assert_eq!(f.focused_ms_total, 50 * 60_000);
+        // Skipped focus does not count toward today.
+        f.skip_on_day(20_001);
+        f.skip_on_day(20_001);
+        assert_eq!(f.today_totals(20_001), (1, 25 * 60_000));
+    }
+
+    #[test]
+    fn stopwatch_lap_export() {
+        let mut sw = Stopwatch::new();
+        assert_eq!(sw.laps_csv(), "lap,lap_ms,total_ms\n");
+        assert_eq!(sw.laps_text(), "");
+        sw.start(0);
+        sw.lap(12_340);
+        sw.lap(22_340);
+        assert_eq!(sw.laps_csv(), "lap,lap_ms,total_ms\n1,12340,12340\n2,10000,22340\n");
+        let text = sw.laps_text();
+        assert!(text.contains("Lap 1:"), "{text}");
+        assert!(text.contains("(slowest)"), "{text}");
+        assert!(text.contains("(fastest)"), "{text}");
     }
 }
