@@ -40,7 +40,7 @@ pub mod writer;
 
 pub use export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
-pub use sheet::{CellAddr, CellValue, Sheet};
+pub use sheet::{CellAddr, CellValue, Sheet, SheetClipboard};
 pub use slides::{Deck, Shape, ShapeKind, Slide};
 pub use writer::{Block, Document, Paragraph, Run};
 
