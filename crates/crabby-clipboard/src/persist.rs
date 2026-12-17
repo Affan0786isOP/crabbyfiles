@@ -313,6 +313,17 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// withheld from both files.
 pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
     let (text, withheld) = serialize_history(history);
+    // Never write a store our own loader would refuse:
+    // pinned entries are exempt from the model's caps, so
+    // enough large pins can serialise past the load bound.
+    // Refuse before touching either file, leaving the
+    // previous (loadable) store and backup intact.
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "history serialises to {} bytes, over the {MAX_STORE_BYTES}-byte store limit              (pinned entries are exempt from the caps); nothing was written —              unpin or delete large entries and save again",
+            text.len()
+        ));
+    }
     write_store_file(path, &text)?;
     let backup = backup_path(path);
     write_store_file(&backup, &text).map_err(|e| {
@@ -905,6 +916,40 @@ mod tests {
         let report = load_history_with_report(&path).unwrap();
         assert!(report.recovered_from_backup);
         assert!(report.history.entries.is_empty(), "clear emptied both");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn save_refuses_store_over_load_limit_and_writes_nothing() {
+        let path = temp_store("oversized-save");
+        std::fs::write(&path, "previous loadable store\n").unwrap();
+        // Pinned entries are exempt from model caps, so
+        // enough large pins serialise past MAX_STORE_BYTES;
+        // writing that would produce a store the loader
+        // refuses (and clobber the backup with it too).
+        let mut h = History::default();
+        let chunk = "x".repeat(crate::model::MAX_ENTRY_BYTES - 16);
+        for i in 0..260u64 {
+            h.insert_entry(Entry {
+                id: i + 1,
+                text: format!("{i:04}{chunk}"),
+                kind: crate::model::EntryKind::Text,
+                pinned: true,
+                created_unix: i as i64,
+                source: Source::Manual,
+                sensitive: false,
+                copy_count: 0,
+            });
+        }
+        let (text, _) = serialize_history(&h);
+        assert!(text.len() as u64 > MAX_STORE_BYTES);
+        let err = save_history(&h, &path).unwrap_err();
+        assert!(err.contains("nothing was written"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous loadable store\n",
+            "previous store untouched"
+        );
+        assert!(!backup_path(&path).exists(), "backup not clobbered");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -88,6 +88,13 @@ temp directories:
   merged. Detection is Unix-only (no stable Windows file
   identity in std); a Unix-made manifest still restores its
   links on Windows.
+  All-zero chunks are stored and restored as holes
+  (seek-skipped on restore, `set_len` at ingest; legacy plain
+  files skip zero runs too), so a sparse source does not
+  allocate its zero regions again where the filesystem
+  supports holes (NTFS needs a sparse flag std cannot set);
+  the restore report counts `sparse_bytes`. Chunks are still
+  read and hash-verified before any hole is skipped.
   Manifests
   written before dedup have no `chunk` records: those files stay
   plain under the snapshot's `files/`, parse byte-identically

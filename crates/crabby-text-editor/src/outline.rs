@@ -2,7 +2,8 @@
 //!
 //! Lexical, not a parser — same honesty rule as the highlighter:
 //! declarations are recognised by line shape per language family,
-//! so a `fn` inside a string or comment can appear. That is the
+//! so a `fn` inside a string can appear (comment lines are
+//! skipped). That is the
 //! standard trade for a Notepad-class editor and it is labelled as
 //! such in the UI ("Outline" from line shapes, click to jump).
 //!
@@ -132,6 +133,22 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
     if s.is_empty() {
         return None;
     }
+    // Comment lines never declare symbols (a `fn` mentioned in a
+    // doc comment is prose). Markdown headings start with '#'
+    // too, so that family is exempt.
+    if lang != Language::Markdown
+        && (s.starts_with("//")
+            || s.starts_with("/*")
+            || s.starts_with('*')
+            || s.starts_with("<!--")
+            || (s.starts_with('#')
+                && matches!(
+                    lang,
+                    Language::Python | Language::Shell | Language::Toml | Language::Yaml
+                )))
+    {
+        return None;
+    }
     match lang {
         Language::Markdown => {
             let hashes = s.chars().take_while(|&c| c == '#').count();
@@ -157,6 +174,14 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
                         if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                             return Some((name, SymbolKind::Constant, depth));
                         }
+                    }
+                }
+            }
+            if let Some(rest) = kw(s, "static") {
+                let rest = kw(rest, "mut").unwrap_or(rest);
+                if let Some(name) = first_ident(rest) {
+                    if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        return Some((name, SymbolKind::Constant, depth));
                     }
                 }
             }
@@ -195,6 +220,20 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
             None
         }
         Language::Python => {
+            if depth == 0 {
+                if let Some(name) = first_ident(s) {
+                    let tail = s[name.len()..].trim_start();
+                    if tail.starts_with('=')
+                        && !tail.starts_with("==")
+                        && name.len() > 1
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    {
+                        return Some((name, SymbolKind::Constant, 0));
+                    }
+                }
+            }
             let s = strip_qualifiers(s, &["async"]);
             for (word, kind) in [("def", SymbolKind::Function), ("class", SymbolKind::Class)] {
                 if let Some(rest) = kw(s, word) {
@@ -217,6 +256,43 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
                 if let Some(rest) = kw(s, word) {
                     if let Some(name) = first_ident(rest.trim_start_matches('*')) {
                         return Some((name, kind, depth));
+                    }
+                }
+            }
+            if let Some(rest) = kw(s, "type") {
+                if let Some(name) = first_ident(rest) {
+                    return Some((name, SymbolKind::Struct, depth));
+                }
+            }
+            // Class/object methods: `name(args) {`, `async name()`,
+            // `get name()`, `static name()`, `constructor()`.
+            {
+                let m = strip_qualifiers(
+                    s,
+                    &[
+                        "public",
+                        "private",
+                        "protected",
+                        "static",
+                        "async",
+                        "get",
+                        "set",
+                        "readonly",
+                    ],
+                );
+                let m = m.strip_prefix('*').unwrap_or(m);
+                if let Some(name) = first_ident(m) {
+                    let tail = m[name.len()..].trim_start();
+                    const NOT_METHOD: &[&str] = &[
+                        "if", "for", "while", "switch", "catch", "return", "function", "class",
+                        "new", "typeof", "else", "do",
+                    ];
+                    if tail.starts_with('(')
+                        && (s.trim_end().ends_with('{') || s.trim_end().ends_with("){"))
+                        && !NOT_METHOD.contains(&name.as_str())
+                        && depth >= 1
+                    {
+                        return Some((name, SymbolKind::Function, depth));
                     }
                 }
             }
@@ -247,6 +323,13 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
                     return Some((name, SymbolKind::Function, depth));
                 }
             }
+            for word in ["const", "var"] {
+                if let Some(rest) = kw(s, word) {
+                    if let Some(name) = first_ident(rest) {
+                        return Some((name, SymbolKind::Constant, depth));
+                    }
+                }
+            }
             if let Some(rest) = kw(s, "type") {
                 if let Some(name) = first_ident(rest) {
                     let kind = if rest.contains("interface") {
@@ -260,7 +343,18 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
             None
         }
         Language::C | Language::Cpp => {
-            let s = strip_qualifiers(s, &["static", "inline", "virtual", "constexpr", "template"]);
+            let s = strip_qualifiers(
+                s,
+                &[
+                    "static",
+                    "inline",
+                    "virtual",
+                    "constexpr",
+                    "explicit",
+                    "friend",
+                    "extern",
+                ],
+            );
             for (word, kind) in [
                 ("class", SymbolKind::Class),
                 ("struct", SymbolKind::Struct),
@@ -269,18 +363,83 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
                 ("union", SymbolKind::Struct),
             ] {
                 if let Some(rest) = kw(s, word) {
+                    // `enum class Name` / `enum struct Name`.
+                    let rest = kw(rest, "class")
+                        .or_else(|| kw(rest, "struct"))
+                        .unwrap_or(rest);
                     if let Some(name) = first_ident(rest) {
                         return Some((name, kind, depth));
+                    }
+                }
+            }
+            // Function definition/declaration: `ret name(args) {`,
+            // `ret name(args);`, `Foo::bar(args) const {`,
+            // `~Foo() {`. The name is the identifier (possibly
+            // `Class::name`) immediately before the first '(';
+            // control keywords and calls (no return type / no
+            // trailing brace or semicolon shape) are excluded.
+            {
+                let t = s.trim_end();
+                if (t.ends_with('{') || t.ends_with(';') || t.ends_with('}'))
+                    && t.contains('(')
+                    && !t.starts_with('#')
+                {
+                    if let Some(open) = t.find('(') {
+                        let head = t[..open].trim_end();
+                        let name_start = head
+                            .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '~')))
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let name = &head[name_start..];
+                        let bare = name.rsplit("::").next().unwrap_or(name);
+                        const NOT_FN: &[&str] = &[
+                            "if",
+                            "for",
+                            "while",
+                            "switch",
+                            "catch",
+                            "return",
+                            "sizeof",
+                            "else",
+                            "do",
+                            "new",
+                            "delete",
+                            "static_cast",
+                            "reinterpret_cast",
+                            "const_cast",
+                            "dynamic_cast",
+                        ];
+                        // A definition needs a return type (or a
+                        // qualified/destructor name) before the
+                        // name, so plain calls `foo(x);` at any
+                        // depth do not outline.
+                        let has_prefix =
+                            name_start > 0 || name.contains("::") || name.starts_with('~');
+                        if has_prefix
+                            && !bare.is_empty()
+                            && bare
+                                .trim_start_matches('~')
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_alphabetic() || c == '_')
+                            && !NOT_FN.contains(&bare.trim_start_matches('~'))
+                        {
+                            return Some((name.to_string(), SymbolKind::Function, depth));
+                        }
                     }
                 }
             }
             None
         }
         Language::Shell => {
+            let had_function_kw = kw(s, "function").is_some();
             let s = strip_qualifiers(s, &["function"]);
             if let Some(name) = first_ident(s) {
                 let tail = s[name.len()..].trim_start();
-                if tail.starts_with("()") {
+                if tail.starts_with("()")
+                    || tail.starts_with("( )")
+                    || (had_function_kw && tail.starts_with('{'))
+                {
                     return Some((name, SymbolKind::Function, depth));
                 }
             }
@@ -288,33 +447,54 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
         }
         Language::Toml => {
             if s.starts_with('[') {
-                let name = s.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+                let name = s
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim()
+                    .to_string();
                 if !name.is_empty() {
-                    return Some((name, SymbolKind::Section, 0));
+                    let depth = name.matches('.').count().min(6);
+                    return Some((name, SymbolKind::Section, depth));
                 }
             }
             None
         }
         Language::Yaml => {
-            if depth == 0 {
-                if let Some((key, _)) = s.split_once(':') {
+            if depth <= 2 && !s.starts_with('-') {
+                if let Some((key, value)) = s.split_once(':') {
+                    // Nested leaf keys (`host: localhost`) are
+                    // values, not sections; only mapping parents
+                    // (empty value) outline below the top level.
+                    if raw.starts_with(char::is_whitespace) && !value.trim().is_empty() {
+                        return None;
+                    }
                     let key = key.trim();
                     if !key.is_empty()
                         && key
                             .chars()
                             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
                     {
-                        return Some((key.to_string(), SymbolKind::Section, 0));
+                        let depth = if raw.starts_with(char::is_whitespace) {
+                            depth.max(1)
+                        } else {
+                            depth
+                        };
+                        return Some((key.to_string(), SymbolKind::Section, depth));
                     }
                 }
             }
             None
         }
         Language::Json => {
-            if depth <= 1 {
+            if depth <= 3 {
                 if let Some(rest) = s.strip_prefix('"') {
                     if let Some((key, tail)) = rest.split_once('"') {
                         if tail.trim_start().starts_with(':') && !key.is_empty() {
+                            let depth = if raw.starts_with(char::is_whitespace) {
+                                depth.max(1)
+                            } else {
+                                depth
+                            };
                             return Some((key.to_string(), SymbolKind::Section, depth));
                         }
                     }
@@ -323,15 +503,60 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
             None
         }
         Language::Css => {
-            if depth == 0 && s.ends_with('{') && !s.starts_with('@') {
+            if s.ends_with('{') {
                 let name = s.trim_end_matches('{').trim().to_string();
-                if !name.is_empty() {
-                    return Some((name, SymbolKind::Selector, 0));
+                // Declarations (`color: red;`) never end with '{';
+                // a selector/at-rule line does. Nested (SCSS)
+                // selectors keep their indent depth.
+                if !name.is_empty() && !name.contains(';') {
+                    let depth = if raw.starts_with(char::is_whitespace) {
+                        depth.max(1)
+                    } else {
+                        depth
+                    };
+                    return Some((name, SymbolKind::Selector, depth));
                 }
             }
             None
         }
-        Language::Html | Language::Plain => None,
+        Language::Html => {
+            let lower = s.to_ascii_lowercase();
+            for lvl in 1..=6usize {
+                let open = format!("<h{lvl}");
+                if lower.starts_with(&open) {
+                    if let Some(gt) = s.find('>') {
+                        let text = s[gt + 1..]
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !text.is_empty() {
+                            return Some((text, SymbolKind::Heading, lvl - 1));
+                        }
+                    }
+                }
+            }
+            for tag in [
+                "main", "section", "article", "nav", "header", "footer", "form", "aside",
+            ] {
+                if lower.starts_with(&format!("<{tag}"))
+                    && (lower.contains(" id=\"") || lower.contains(" id='"))
+                {
+                    if let Some(pos) = lower.find("id=") {
+                        let rest = &s[pos + 3..];
+                        let quote = rest.chars().next().unwrap_or('"');
+                        if let Some(id) = rest[1..].split(quote).next() {
+                            if !id.is_empty() {
+                                return Some((format!("{tag}#{id}"), SymbolKind::Section, depth));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Language::Plain => None,
     }
 }
 
@@ -359,7 +584,25 @@ impl Document {
     pub fn outline(&self) -> Vec<OutlineItem> {
         let lang = self.language();
         let mut out = Vec::new();
+        let mut fence: Option<&str> = None;
         for (line, raw) in self.text.lines().enumerate() {
+            if lang == Language::Markdown {
+                let t = raw.trim_start();
+                match fence {
+                    Some(f) => {
+                        if t.starts_with(f) {
+                            fence = None;
+                        }
+                        continue;
+                    }
+                    None => {
+                        if t.starts_with("```") || t.starts_with("~~~") {
+                            fence = Some(if t.starts_with("```") { "```" } else { "~~~" });
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some((name, kind, depth)) = outline_line(lang, raw) {
                 out.push(OutlineItem {
                     name,
@@ -504,6 +747,94 @@ mod tests {
         );
         let names: Vec<String> = js.outline().into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["go", "run", "Shape"]);
+    }
+
+    #[test]
+    fn c_cpp_outline_functions_and_types() {
+        let d = doc(
+            "a.cpp",
+            "#include <vector>\nnamespace app {\nenum class Mode { A };\nclass Editor {\npublic:\n    void open(const char* path) {\n    }\n    ~Editor() {}\n};\nint compute(int x) {\n    if (x) {\n    }\n    return x;\n}\nvoid helper();\n}\n",
+        );
+        let names: Vec<String> = d.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(
+            names,
+            ["app", "Mode", "Editor", "open", "~Editor", "compute", "helper"]
+        );
+    }
+
+    #[test]
+    fn outline_depth_across_languages() {
+        // Rust static, Python constant, JS type alias + method,
+        // Go const/var, shell function forms; comment mentions
+        // never outline.
+        let rs = doc(
+            "a.rs",
+            "// fn ghost() {}\nstatic MAX: usize = 9;\nstatic mut COUNT: usize = 0;\n",
+        );
+        let names: Vec<String> = rs.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["MAX", "COUNT"]);
+
+        let py = doc("a.py", "# def ghost():\nMAX_SIZE = 10\nx = 1\n");
+        let names: Vec<String> = py.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["MAX_SIZE"]);
+
+        let ts = doc(
+            "a.ts",
+            "type Shape = { x: number };\nclass App {\n    async run() {\n    }\n    get title() {\n        return '';\n    }\n}\n",
+        );
+        let names: Vec<String> = ts.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Shape", "App", "run", "title"]);
+
+        let go = doc(
+            "a.go",
+            "package main\nconst Limit = 3\nvar cache = map[string]int{}\n",
+        );
+        let names: Vec<String> = go.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Limit", "cache"]);
+
+        let sh = doc("a.sh", "function build {\n}\ntest_it() {\n}\n");
+        let names: Vec<String> = sh.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["build", "test_it"]);
+    }
+
+    #[test]
+    fn outline_sections_and_landmarks() {
+        let css = doc(
+            "a.css",
+            "@media (min-width: 600px) {\n  .card:hover {\n    color: red;\n  }\n}\n",
+        );
+        let items = css.outline();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "@media (min-width: 600px)");
+        assert_eq!((items[1].name.as_str(), items[1].depth), (".card:hover", 1));
+
+        let html = doc(
+            "a.html",
+            "<main id=\"app\">\n<h1>Title</h1>\n<section id='news'>\n<h2>News</h2>\n</section>\n</main>\n",
+        );
+        let names: Vec<String> = html.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["main#app", "Title", "section#news", "News"]);
+
+        let toml = doc(
+            "a.toml",
+            "[package]\nname = \"x\"\n[[bin]]\nname = \"y\"\n[deps.serde]\n",
+        );
+        let items = toml.outline();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["package", "bin", "deps.serde"]);
+        assert_eq!(items[2].depth, 1);
+
+        let yaml = doc(
+            "a.yaml",
+            "server:\n  host: localhost\n  tls:\n    enabled: true\n",
+        );
+        let names: Vec<String> = yaml.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["server", "tls"]);
+
+        // Fenced markdown headings are code, not outline.
+        let md = doc("a.md", "# Real\n```\n# ghost\n```\n");
+        let names: Vec<String> = md.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Real"]);
     }
 
     #[test]

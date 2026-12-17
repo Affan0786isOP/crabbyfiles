@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief batch A + round 16 landing, 2026-12-17)
+- **Chief integration**: worker PRs #106 (Calculator
+  percentiles/trimmed mean/MAD/SEM/Spearman) and #113
+  (Paint zoomed-canvas/selection viewport clipping, plus
+  the batch-A Clock/Paint merge fixes) cherry-picked from
+  staging chief/integration-batch-a-oldest onto main
+  3b4a9b48 (PRs #103/#105/#107/#108/#110 already merged
+  upstream by other chiefs, not duplicated), plus round-16
+  depth: Explorer FTP SIZE + REST resume, Browser
+  hsl()/hwb() + modern rgb() space syntax, Mail sidebar
+  badges from LIST-STATUS counts, Calendar RRULE
+  BYHOUR/BYMINUTE/BYSECOND, Backup sparse zero-chunk
+  storage/restore, Office Sheets XMATCH, Store signed
+  manifest expiry. Gallery 1540 to 1555 PNGs
+  (Calculator/Paint/Browser/Mail/Calendar trios +15), index
+  recounted refs == disk, no missing/stale/duplicate refs,
+  sha256 audit finds no new exact duplicates (pre-existing
+  media-aac-huffman/synth trio remains byte-identical).
+  Mock/synthetic fixtures only where the branches used
+  them; no real-Windows/Mac/real-server proof.
+
 ### Integrated (chief round 14 landing, 2026-12-17)
 - **Chief integration**: worker PR integration B
   (PRs #72-#84: Store a11y library-audit graft;

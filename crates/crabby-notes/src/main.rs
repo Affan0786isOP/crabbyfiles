@@ -1123,6 +1123,38 @@ impl App {
                 self.sync_buffers();
                 self.status = "No notes match that search. Clear it to see every note.".into();
             }
+            Some("tag-view") => {
+                // The sidebar tag slice (distinct from the "+ Tag"
+                // input state): every live demo note carries #demo,
+                // archived/trashed ones stay out.
+                self.view = View::Tag("demo".into());
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.status = "#demo tag: every live note carrying that tag.".into();
+            }
+            Some("unfiled") => {
+                // Real unfiled note on the demo store (the seeded
+                // unfiled note is trashed, so Unfiled starts empty):
+                // quick capture with no notebook and no tags.
+                let id = self.store.create_note(
+                    "Quick capture (demo)",
+                    "# Quick capture\n\nJotted down before filing:\n\n- [ ] File this under a notebook\n- [x] Captured without choosing one first\n",
+                    None,
+                    now_unix(),
+                );
+                self.view = View::Unfiled;
+                self.query.clear();
+                self.selected = Some(id);
+                self.after_change("Unfiled: notes not in any notebook yet.");
+                self.selected = Some(id);
+                self.sync_buffers();
+            }
+            Some("new-note") => {
+                // The real "+ Note" action: an Untitled note with
+                // the title field focused for typing.
+                self.new_note();
+            }
             _ => {}
         }
     }
@@ -4011,7 +4043,8 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
-library|export-notebook|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
+ library|export-notebook|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
+tag-view|unfiled|new-note
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
@@ -4857,13 +4890,60 @@ mod gui_wiring_tests {
             "Welcome to Crabby Notes (demo)"
         );
 
+        // Tag view: the #demo slice holds the four live demo
+        // notes; the archived and trashed #demo notes stay out.
+        let mut app = demo_app();
+        app.apply_render_state(Some("tag-view"));
+        assert_eq!(app.view, View::Tag("demo".into()));
+        assert!(app.query.is_empty());
+        assert_eq!(app.visible_ids().len(), 4);
+        assert!(app.visible_ids().iter().all(|id| app
+            .store
+            .note(*id)
+            .unwrap()
+            .tags
+            .contains(&"demo".to_string())));
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Welcome to Crabby Notes (demo)"
+        );
+
+        // Unfiled: a real quick-capture note with no notebook is
+        // the only live unfiled note (the seeded one is trashed).
+        let mut app = demo_app();
+        assert_eq!(app.store.count(&View::Unfiled), 0);
+        app.apply_render_state(Some("unfiled"));
+        assert_eq!(app.view, View::Unfiled);
+        assert_eq!(app.visible_ids().len(), 1);
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert_eq!(selected.title, "Quick capture (demo)");
+        assert_eq!(selected.notebook_id, None);
+        assert!(selected.tags.is_empty());
+
+        // New note: the real "+ Note" action leaves an Untitled
+        // note selected with the title field focused.
+        let mut app = demo_app();
+        let notes_before = app.store.notes.len();
+        app.apply_render_state(Some("new-note"));
+        assert_eq!(app.store.notes.len(), notes_before + 1);
+        assert_eq!(app.focus, Focus::Title);
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Untitled note"
+        );
+        assert!(app.status.contains("New note created"));
+
         // Unknown / absent states change nothing.
         let mut app = demo_app();
         let before = app.selected;
+        let status_before = app.status.clone();
+        let notes_before = app.store.notes.len();
         app.apply_render_state(Some("bogus"));
         app.apply_render_state(None);
         assert_eq!(app.view, View::All);
         assert!(app.query.is_empty());
         assert_eq!(app.selected, before);
+        assert_eq!(app.status, status_before);
+        assert_eq!(app.store.notes.len(), notes_before);
     }
 }
