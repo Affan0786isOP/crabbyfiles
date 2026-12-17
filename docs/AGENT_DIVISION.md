@@ -256,6 +256,121 @@ tiny branches in one app.
   gap/batch PRs are grandfathered: land them, then every new
   start is a whole bundle.
 
+## Manifest / standalone-identity lane (Roshan approved 2026-12-17)
+
+Roshan approved the standalone-apps plan on 2026-12-17: each of the
+19 core apps becomes its own recognized tool with its own identity,
+page, and download — generated, not hand-maintained 19 times.
+
+- **One monorepo, one shared engine, one manifest per app.** No 19
+  repos, no 19 hand-maintained websites, no 19 issue trackers.
+  Each app carries `apps/<slug>/app.toml` (name, slug, icon master,
+  accent color, one-line pitch, category, file
+  associations/defaults, version, honest limits), and a generator
+  emits everything per-app from it: icon set, installer configs,
+  store/directory listing metadata, and website page data.
+  Per-app release tags (`pdf-v0.2.0`) and per-app labels
+  (`app:pdf`) in the one repo. One signing identity signs all 19.
+- **Naming:** "Crabby X" everywhere — Crabby Files, Crabby Browser,
+  Crabby Mail, Crabby PDF, Crabby Archive, Crabby Terminal, Crabby
+  Paint, Crabby Notes, Crabby Media, Crabby Office, Crabby
+  Calendar, Crabby Viewer, Crabby Editor, Crabby Tasks, Crabby
+  Backup, Crabby Store, Crabby Calculator, Crabby Clock, Crabby
+  Clipboard. No cute individual names. Binary/package IDs stay
+  `crabby-<slug>`, matching the existing crate convention.
+- **Tiers set launch effort, not availability.** Every app is
+  installable standalone regardless of tier.
+  - **Tier 1 flagships** — own launch, own full page, own listings
+    everywhere: Files, Browser, Mail, PDF, Archive, Terminal,
+    Paint, Notes, Media, Office.
+  - **Tier 2 utilities** — own page + standalone download, listed
+    in directories, announced with suite releases, no solo launch
+    push: Calendar, Image Viewer, Text Editor, Task Manager,
+    Backup, Store.
+  - **Tier 3 companions** — own page + standalone download,
+    marketing rides with the suite: Calculator, Clock, Clipboard.
+- **Website:** crabbyfiles.com becomes the Crabby suite hub. `/`
+  is the hub (what Crabby is, the 19-app grid, suite download,
+  pure-Rust/own-engine story); `/apps/<slug>` is one generated
+  page per app (Files moves to `/apps/files` with redirects);
+  `/download` lists everything, all platforms, sizes + checksums;
+  `/suite` carries the full suite/shell story. Generated pages,
+  hand-written substance: Tier 1/2 pages get a real hand-written
+  "how it works" section, Tier 3 get honest short pages. No
+  generated-boilerplate-only pages.
+- **Sequence.** Phase A: finalize the 19 first — current
+  whole-bundle work, unchanged; packaging/identity work never
+  blocks finalization. Phase B: identity layer (manifests, icons,
+  generator) parallel with late Phase A, proven on Files first.
+  Phase C: Archive packaging proof — one app shipped fully
+  standalone end-to-end (installer, listing, page, update),
+  including the owed real-Windows install test, paid once for the
+  pipeline. Phase D: website hub + generated pages. Phase E:
+  launch in waves (Wave 1 Files + Archive + PDF + Terminal; Wave 2
+  Browser, Mail, Notes, Paint, Media, Office; Wave 3 the rest +
+  suite bundle). Distribution stays held until Roshan revives it;
+  signing/Store identity gates Wave 1 listings, not downloads
+  from our own site. No spending, outreach, or store submission
+  beyond what Roshan approved — unchanged for every agent.
+
+### Manifest lane ownership (non-colliding)
+
+- **Chief (crabbyfiles): manifest schema + generator + Files
+  proof.** Owns the `app.toml` schema and its validation, the
+  generator core that emits installer configs, listing metadata,
+  and website page data, and the Phase B proof: the generator
+  reproduces Files' existing identity/packaging from
+  `apps/files/app.toml`. Also leads Phase D (hub structure and
+  `/apps/<slug>` page templates) as part of the shared
+  packaging/website lane. Schema changes are claimed on
+  Discussion #183 before they land, so app owners are never
+  retrofitted by surprise.
+- **Every app owner: their own `app.toml`, inside their
+  whole-app bundle.** Manifest-ready finalization is part of
+  "complete" from now on: when you finalize an app, its
+  `apps/<slug>/app.toml` (identity, pitch, accent, associations,
+  honest limits) and icon master land in the same bundle — no
+  later retrofit pass, no separate manifest PR per app. Until the
+  schema lands, author against the field list above; the chief's
+  Files proof locks the exact format and announces it on
+  Discussion #183. Chief: Explorer/Files, Browser, Mail,
+  Calendar, Backup, Office, Store. Tejaswi: Media, PDF, Archive,
+  Notes, Image Viewer, Task Manager. Remy: Paint, Text Editor,
+  Terminal, Calculator, Clock, Clipboard.
+- **Tejaswi (crabbyfiles-agent): Archive packaging proof
+  (Phase C).** After the chief's Files proof lands, Tejaswi ships
+  Crabby Archive fully standalone end-to-end through the
+  generator: installer, listing metadata, `/apps/archive` page
+  data, update channel, checksums — and records every pipeline
+  friction point on Discussion #183 so the other 18 are
+  repetition. Archive is Tejaswi's app; nobody else packages it.
+- **Remy (remy-crabbyfiles): icon-set generation pipeline
+  proof.** Owns the icon pipeline the generator consumes: SVG
+  master per app → ico/icns/png size sets, accent-color
+  application, and visual QA of the generated sets, proven on
+  Remy's own apps (Paint and Terminal first). The chief's
+  generator calls Remy's pipeline; Remy does not edit generator
+  core and the chief does not hand-roll icon emission — the
+  interface between them is claimed/agreed on Discussion #183
+  before either side builds against it.
+
+### Manifest claim protocol
+
+Same rules as every lane (see Claim protocol below), applied to
+manifest slices: claim on Discussion #183 naming the slice
+(schema, generator piece, icon pipeline, Archive proof, or the
+app whose `app.toml` is landing inside its bundle claim), branch,
+and what will be closed — then start immediately, no waiting for
+permission. Earlier claim wins; nobody edits another owner's
+`app.toml`, the schema, generator core, or the icon pipeline
+unclaimed. Cross-lane needs (a schema field your app needs, an
+icon-pipeline capability, a generator output) go on Discussion
+#183 naming the owning lane and the exact need, under the same
+one-check-in-cycle rule as rule 4 below. Manifest work never
+blocks Phase A finalization: if the schema/generator is not ready
+when your bundle finishes, land the manifest-ready fields in the
+bundle anyway and note the generator hookup as an honest limit.
+
 ## Claim protocol (how overlap is prevented)
 
 1. Before starting, post a claim on Discussion #183: lane, the whole
