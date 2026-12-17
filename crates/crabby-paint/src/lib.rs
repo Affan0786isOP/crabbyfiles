@@ -1,7 +1,8 @@
 //! Crabby Paint core: layered raster document (visibility,
 //! opacity, blend modes, merge) with brush/spray, shapes,
-//! flood fill, selection copy/cut/paste/crop, adjustments,
-//! transforms, bounded undo history, PNG/BMP export,
+//! flood fill, selection copy/cut/paste/crop and content
+//! transforms (flip/rotate/scale/nudge), adjustments,
+//! bounded undo history, PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.
 //!
@@ -44,7 +45,7 @@ pub use crabby_suite_ui::png;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
 pub use canvas::{
     blend_over, decode_to_canvas, demo_artwork, encode_bmp, harmonies, hsv_to_argb, lerp_color,
-    rgb_to_hsv, Canvas, History,
+    rgb_to_hsv, Canvas, History, SelectionTransform,
 };
 pub use document::{
     blend_layer_pixel, BlendMode, DocHistory, Document, Layer, Selection, TextObject,
