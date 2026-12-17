@@ -32,19 +32,16 @@
 //!   Neither makes Opus decodable yet (`decodable()` false).
 //!   Raw ADTS AAC ([`aac`]) is parsed and frame-indexed
 //!   (exact duration/bitrate/seek cues, AudioSpecificConfig
-//!   incl. SBR/PS and GA flags) but not synthesized yet.
-//!   The synthesis filterbank itself now exists
-//!   ([`aac_synth`]: inverse quantization, IMDCT, sine/KBD
-//!   windows, all four window sequences, overlap-add,
-//!   perfect-reconstruction tested), but Huffman spectral/
-//!   scalefactor decoding and the TNS/PNS/MS tools feeding
-//!   it are still missing, so AAC stays indexed-only like
-//!   Opus. ALAC-in-MP4/M4A
-//!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
-//!   full magic cookie, indexes frames from the sample
-//!   tables (exact coded samples/seek cues) and
-//!   synthesizes PCM (Rice/Golomb, LPC, matrixing),
-//!   verified lossless against ffmpeg fixtures.
+//!   incl. SBR/PS and GA flags); synthesis stage 1
+//!   ([`aac_synth`]: raw-data-block/ICS/section structure,
+//!   requantize/MS/intensity transforms, IMDCT filterbank
+//!   with perfect-reconstruction tests) is landed, but the
+//!   Huffman scalefactor/spectral tables are still missing,
+//!   so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
+//!   ([`alac`] + [`mp4::index_alac_frames`]) likewise parses
+//!   the full magic cookie and indexes frames from the
+//!   sample tables (exact coded samples/seek cues) with
+//!   synthesis named as missing.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -111,8 +108,9 @@ pub use aac::{
     AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use aac_synth::{
-    aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,
-    AAC_FRAME_SAMPLES, AAC_LONG_COEFFS, AAC_SHORT_COEFFS,
+    apply_ms_range, intensity_scale, parse_raw_data_block, requantize_value,
+    section_codebook_label, AacElement, AacSection, ChannelStructure, Filterbank, FrameStructure,
+    IcsInfo, ProgramConfig, StructureStop, WindowSequence, WindowShape,
 };
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use alac::{AlacConfig, AlacDecoder};

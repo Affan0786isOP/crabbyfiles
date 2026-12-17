@@ -25,16 +25,15 @@
 //! Matroska `CodecPrivate`, and LATM, so this is the shared
 //! configuration layer for a future synthesis stage.
 //!
-//! What is not: PCM synthesis from a bitstream. The IMDCT +
-//! window/overlap-add filterbank and inverse quantization
-//! now exist in [`crate::aac_synth`] (known-vector and
-//! perfect-reconstruction tested), but Huffman spectral/
-//! scalefactor decoding and the TNS/PNS/MS/intensity tools
-//! that would feed it a spectrum are not implemented, and
-//! nothing here pretends otherwise — [`AacDecoder`] is
-//! indexed-only (`decodable()` is false, `read_frames`
-//! returns an honest `Unsupported` naming the missing
-//! stage), exactly like Ogg Opus. ALAC synthesis is likewise still absent; its
+//! What is not: PCM synthesis. Synthesis stage 1 lives in
+//! [`crate::aac_synth`] (raw-data-block/ICS/section structure,
+//! requantize/MS/intensity transforms, IMDCT filterbank), but
+//! the Huffman scalefactor/spectral codebooks and scalefactor-
+//! band offset tables are not implemented, and nothing here
+//! pretends otherwise — [`AacDecoder`] is indexed-only
+//! (`decodable()` is false, `read_frames` returns an honest
+//! `Unsupported` naming the missing stage), exactly like Ogg
+//! Opus. ALAC synthesis is likewise still absent; its
 //! magic cookie and MP4 frame index live in [`crate::alac`]. ADTS CRC-16 values are
 //! located (header length accounts for them) but not verified,
 //! and LATM/LOAS framing is not parsed.
@@ -728,26 +727,41 @@ impl AdtsIndex {
 /// position are real; PCM synthesis is not implemented and
 /// `read_frames` says so instead of emitting silence.
 pub struct AacDecoder {
+    data: Vec<u8>,
     index: AdtsIndex,
     position_sample: u64,
 }
 
 impl AacDecoder {
     pub fn new(data: Vec<u8>) -> DecodeResult<Self> {
+        let index = AdtsIndex::parse(&data)?;
         Ok(Self {
-            index: AdtsIndex::parse(&data)?,
+            data,
+            index,
             position_sample: 0,
         })
     }
     pub fn index(&self) -> &AdtsIndex {
         &self.index
     }
+    /// Structure of one indexed frame (elements, ICS, section
+    /// codebooks) up to `scale_factor_data`; see
+    /// [`crate::aac_synth::parse_raw_data_block`]. This is
+    /// analysis, not synthesis: no PCM is produced.
+    pub fn frame_structure(
+        &self,
+        frame_index: usize,
+    ) -> DecodeResult<crate::aac_synth::FrameStructure> {
+        let frame = self.index.frames().get(frame_index).ok_or_else(|| {
+            DecodeError::Invalid(format!("AAC frame index {frame_index} out of range"))
+        })?;
+        crate::aac_synth::parse_raw_data_block(&self.data[frame.payload_range()])
+    }
     fn synthesis_gap(&self) -> String {
         format!(
             "{} PCM synthesis is not implemented yet (ADTS frames are indexed \
-             for duration/seek; Huffman spectral/scalefactor decode and the \
-             TNS/PNS/MS tools feeding the IMDCT filterbank are the missing \
-             stage)",
+             for duration/seek and frame structure/filterbank are landed; \
+             the Huffman scalefactor/spectral tables are the missing stage)",
             self.index.first_header().profile.label()
         )
     }
@@ -1151,7 +1165,7 @@ mod tests {
         assert!(!dec.decodable());
         let reason = dec.unsupported_reason().unwrap();
         assert!(reason.contains("AAC LC"), "{reason}");
-        assert!(reason.contains("IMDCT"), "{reason}");
+        assert!(reason.contains("Huffman"), "{reason}");
         let mut out = Vec::new();
         match dec.read_frames(&mut out, 1024) {
             Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented"), "{m}"),
