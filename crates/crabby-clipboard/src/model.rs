@@ -1775,6 +1775,7 @@ mod tests {
         // expires, future-dated (clock skew) is kept.
         assert_eq!(h.prune_expired(1_000_000, RetentionPolicy::default()), 1);
         assert_eq!(h.entries[0].text, "future");
+    }
 
     #[test]
     fn cleared_flag_secret_never_leaks_through_model() {

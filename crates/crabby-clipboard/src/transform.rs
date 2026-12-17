@@ -1418,6 +1418,9 @@ mod tests {
         // Pretty-printing shares the strict validation now.
         assert!(json_pretty("{[}]").is_err());
         assert!(json_pretty(r#"{"a":01}"#).is_err());
+    }
+
+    #[test]
     fn new_case_and_line_transforms() {
         assert_eq!(
             apply_text("hello brave_world", Transform::PascalCase).unwrap(),
