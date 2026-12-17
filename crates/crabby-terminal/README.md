@@ -114,11 +114,36 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   below the image. Bounds: 4 MiB DCS payload (over-cap strings
   are consumed to ST and discarded), images clipped to
   4096x4096 / 2 Mpx, at most 16 placements / 4 Mpx retained
-  (oldest evicted). Kitty graphics (APC) and iTerm2 inline
-  images (OSC 1337) are **not rendered yet** — their payloads
-  are consumed as string sequences so they never print as text.
-  No DA/XTWINOPS capability replies are sent yet, so programs
-  that probe before drawing may still fall back to text.
+  (oldest evicted).
+- **Kitty graphics** (`APC _ G`, same shared grid): transmit
+  (`a=t`), transmit+display (`a=T`), place (`a=p`), delete
+  (`a=d`, all selectors: all/id/number/range/cursor/cell/
+  cell+z/column/row/z; uppercase frees the stored data),
+  query (`a=q`); formats RGB (`f=24`), RGBA (`f=32`), PNG
+  (`f=100`, own decoder, IHDR checked against the caps
+  before decoding); chunked transfers (`m=1`); zlib
+  compression (`o=z`, bounded inflate); image ids (`i=`) and
+  terminal-assigned ids for image numbers (`I=`), placement
+  ids (`p=`, reuse replaces), source rectangle (`x/y/w/h`),
+  cell-box sizing (`c`/`r`, one alone preserves aspect),
+  in-cell offset (`X`/`Y`), z-index (negative under text),
+  cursor policy (`C`), quiet replies (`q=1`/`q=2`), and
+  OK/error replies written back to the PTY (also primary/
+  secondary DA and DSR, which graphics detection pairs with
+  `a=q`). Placements scroll/erase/save with the alternate
+  screen exactly like sixel. Bounds: 4 MiB per APC string,
+  16 MiB chunked base64 / decoded payload, sixel's
+  4096x4096 / 2 Mpx image caps, 32 stored images, shared
+  16-placement / 4 Mpx budgets, display boxes up to
+  1024x1024 cells. Not supported (honest `ENOTSUPPORTED`
+  reply, never silence): file/temp-file/shared-memory
+  transmission (`t=f/t/s` — terminal output must not name
+  local files to read), Unicode placeholders (`U=1`),
+  relative placements, animation (`a=f/a/c`). iTerm2 inline
+  images (OSC 1337) are **not rendered yet** — payloads are
+  consumed as string sequences so they never print as text.
+  No XTWINOPS pixel-size replies yet, so clients that size
+  images from the window pixel size may fall back.
 
 ## Architecture / honest caveats
 

@@ -248,11 +248,17 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     out: &mut Vec<u8>,
+    max_out: usize,
 ) -> Result<()> {
     loop {
         let symbol = lit.decode(reader)?;
         match symbol {
-            0..=255 => out.push(symbol as u8),
+            0..=255 => {
+                if out.len() >= max_out {
+                    return Err(ImageError::Corrupt("inflated data exceeds limit"));
+                }
+                out.push(symbol as u8);
+            }
             256 => return Ok(()),
             257..=285 => {
                 let idx = (symbol - 257) as usize;
@@ -265,6 +271,9 @@ fn inflate_block(
                     + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
                 if distance > out.len() {
                     return Err(ImageError::Corrupt("distance too far back"));
+                }
+                if out.len() + length > max_out {
+                    return Err(ImageError::Corrupt("inflated data exceeds limit"));
                 }
                 let start = out.len() - distance;
                 for i in 0..length {
@@ -279,6 +288,15 @@ fn inflate_block(
 
 /// Inflate a zlib stream (RFC 1950 wrapper around DEFLATE).
 pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>> {
+    inflate_zlib_limited(data, usize::MAX)
+}
+
+/// Inflate a zlib stream, failing instead of allocating past
+/// `max_out` bytes. For payloads whose expanded size is known
+/// in advance (PNG scanlines, kitty `o=z` raw pixels) this is
+/// the decompression-bomb bound: a small hostile stream must
+/// not expand without limit.
+pub fn inflate_zlib_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>> {
     if data.len() < 2 {
         return Err(ImageError::Corrupt("zlib stream too short"));
     }
@@ -319,6 +337,9 @@ pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>> {
                 if all.len() < 4 + len {
                     return Err(ImageError::Corrupt("stored block truncated"));
                 }
+                if out.len() + len > max_out {
+                    return Err(ImageError::Corrupt("inflated data exceeds limit"));
+                }
                 out.extend_from_slice(&all[4..4 + len]);
                 // Reposition reader after the stored payload.
                 let consumed_from_rest = (4 + len).saturating_sub(bytes_len_hint(&all, rest));
@@ -334,7 +355,7 @@ pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>> {
                 lit_lengths[280..].fill(8);
                 let lit = Huffman::new(&lit_lengths)?;
                 let dist = Huffman::new(&[5u8; 30])?;
-                inflate_block(&mut reader, &lit, &dist, &mut out)?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, max_out)?;
             }
             2 => {
                 let hlit = reader.bits(5)? as usize + 257;
@@ -394,7 +415,7 @@ pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>> {
                 }
                 let lit = Huffman::new(&lengths[..hlit])?;
                 let dist = Huffman::new(&lengths[hlit..])?;
-                inflate_block(&mut reader, &lit, &dist, &mut out)?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, max_out)?;
             }
             _ => return Err(ImageError::Corrupt("reserved deflate block type")),
         }
@@ -517,9 +538,6 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
         return Err(ImageError::Corrupt("invalid PNG depth for color type"));
     }
 
-    let raw = inflate_zlib(&idat)?;
-    let mut pixels = vec![0u32; (width * height) as usize];
-
     // Adam7 pass geometry: (x_start, y_start, x_step, y_step).
     let passes: &[(u32, u32, u32, u32)] = if interlace == 1 {
         &[
@@ -538,6 +556,26 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
     };
 
     let bits_per_pixel = channels * bit_depth as usize;
+    // Exact inflated size the IHDR geometry implies; cap the
+    // inflate there so a crafted IDAT cannot expand past the
+    // scanlines the header declares (decompression bomb).
+    let mut expected_raw = 0usize;
+    for &(x_start, y_start, x_step, y_step) in passes {
+        if width <= x_start || height <= y_start {
+            continue;
+        }
+        let pass_w = (width - x_start).div_ceil(x_step);
+        let pass_h = (height - y_start).div_ceil(y_step);
+        let row_bytes = (pass_w as usize * bits_per_pixel).div_ceil(8);
+        expected_raw = expected_raw
+            .checked_add(pass_h as usize * (1 + row_bytes))
+            .ok_or(ImageError::Corrupt("PNG dimensions overflow"))?;
+    }
+    let raw = inflate_zlib_limited(&idat, expected_raw)?;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(ImageError::Corrupt("PNG dimensions overflow"))?;
+    let mut pixels = vec![0u32; pixel_count];
     let mut offset = 0usize;
     for &(x_start, y_start, x_step, y_step) in passes {
         if width <= x_start || height <= y_start {

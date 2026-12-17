@@ -42,7 +42,9 @@
 //! CRABBY_TERMINAL_PASTE=1 seeds bracketed-paste mode + zoomed
 //! font with a status notice (screenshot QA);
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
-//! through the real DCS path (screenshot QA).
+//! through the real DCS path (screenshot QA);
+//! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
+//! (chunked RGBA + a=p re-placement) through the APC path.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -906,6 +908,58 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 }
 
+/// Draw one terminal image placement (sixel native pixels or
+/// a kitty cell box) with nearest-neighbour sampling,
+/// run-length merged per destination row and clipped to the
+/// pane, so sampling work is bounded by the visible area
+/// however large the declared display box is.
+#[allow(clippy::too_many_arguments)]
+fn draw_term_image(
+    p: &mut Painter,
+    ix: f32,
+    iy: f32,
+    dest_w: f32,
+    dest_h: f32,
+    width: usize,
+    height: usize,
+    pixels: &[Option<Color>],
+    clip: Rect,
+) {
+    if width == 0 || height == 0 || dest_w <= 0.0 || dest_h <= 0.0 {
+        return;
+    }
+    let x0 = ix.floor().max(clip.left().floor()) as i32;
+    let x1 = (ix + dest_w).ceil().min(clip.right().ceil()) as i32;
+    let y0 = iy.floor().max(clip.top().floor()) as i32;
+    let y1 = (iy + dest_h).ceil().min(clip.bottom().ceil()) as i32;
+    let src = |dx: i32, dy: i32| -> Option<Color> {
+        let sx = (((dx as f32 - ix) / dest_w) * width as f32)
+            .floor()
+            .clamp(0.0, (width - 1) as f32) as usize;
+        let sy = (((dy as f32 - iy) / dest_h) * height as f32)
+            .floor()
+            .clamp(0.0, (height - 1) as f32) as usize;
+        pixels.get(sy * width + sx).copied().flatten()
+    };
+    for dy in y0..y1 {
+        let mut dx = x0;
+        while dx < x1 {
+            let Some(color) = src(dx, dy) else {
+                dx += 1;
+                continue;
+            };
+            let start = dx;
+            while dx < x1 && src(dx, dy) == Some(color) {
+                dx += 1;
+            }
+            p.fill_rect(
+                Rect::new(start as f32, dy as f32, (dx - start) as f32, 1.0),
+                color,
+            );
+        }
+    }
+}
+
 /// One terminal pane: optional header strip (split mode), VT grid,
 /// cursor (focused pane only), scrollbar and scrollback badge.
 #[allow(clippy::too_many_arguments)]
@@ -991,12 +1045,35 @@ fn draw_pane(
     let cell_h = cell_h(app.font_size);
     let origin_x = rect.x() + 12.0;
     let origin_y = rect.y() + head + 6.0;
-    p.push_clip(Rect::new(
+    let clip = Rect::new(
         rect.x(),
         rect.y() + head,
         rect.width(),
         rect.height() - head,
-    ));
+    );
+    p.push_clip(clip);
+    // Images (sixel + kitty, z-sorted): negative z under text.
+    let images = tab.visible_images(tab.scroll_offset);
+    let draw_images = |p: &mut Painter, under: bool| {
+        for v in images.iter().filter(|v| (v.z < 0) == under) {
+            draw_term_image(
+                p,
+                origin_x + v.col as f32 * cell_w + v.offset_x as f32,
+                origin_y + v.row as f32 * cell_h + v.offset_y as f32,
+                v.disp_cols
+                    .map(|c| c as f32 * cell_w)
+                    .unwrap_or(v.width as f32),
+                v.disp_rows
+                    .map(|r| r as f32 * cell_h)
+                    .unwrap_or(v.height as f32),
+                v.width,
+                v.height,
+                &v.pixels,
+                clip,
+            );
+        }
+    };
+    draw_images(p, true);
     for row in 0..tab.rows() {
         let Some(line) = tab.visible_line(tab.scroll_offset, row) else {
             continue;
@@ -1101,29 +1178,7 @@ fn draw_pane(
             }
         }
     }
-    // Sixel images over the cells (1:1 pixels, run-length
-    // merged per row; the pane clip bounds them).
-    for image in tab.visible_images(tab.scroll_offset) {
-        let ix = origin_x + image.col as f32 * cell_w;
-        let iy = origin_y + image.row as f32 * cell_h;
-        for py in 0..image.height {
-            let mut px = 0;
-            while px < image.width {
-                let Some(color) = image.pixels[py * image.width + px] else {
-                    px += 1;
-                    continue;
-                };
-                let start = px;
-                while px < image.width && image.pixels[py * image.width + px] == Some(color) {
-                    px += 1;
-                }
-                p.fill_rect(
-                    Rect::new(ix + start as f32, iy + py as f32, (px - start) as f32, 1.0),
-                    color,
-                );
-            }
-        }
-    }
+    draw_images(p, false);
     if focused && app.blink_on && tab.scroll_offset == 0 && tab.cursor().2 && !tab.exited {
         let x = origin_x + tab.cursor().0 as f32 * cell_w;
         let y = origin_y + tab.cursor().1 as f32 * cell_h;
@@ -1781,7 +1836,137 @@ fn main() {
             tab.feed_output(feed.as_bytes());
         }
         app.notice = Some(
-            "Sixel image rendered in the grid \u{b7} scrolls with scrollback \u{b7} kitty/iTerm2 payloads are consumed, not rendered yet"
+            "Sixel image rendered in the grid \u{b7} scrolls with scrollback \u{b7} kitty graphics also supported, iTerm2 OSC 1337 consumed, not rendered yet"
+                .into(),
+        );
+        app.blink_on = true;
+    }
+    if std::env::var_os("CRABBY_TERMINAL_KITTY").is_some() {
+        // Screenshot QA: a kitty-graphics test pattern (RGBA,
+        // chunked m=1 transfer, c/r cell-box sizing, then an
+        // a=p re-placement of the same image id at a smaller
+        // size) fed through the real APC path, labelled demo
+        // data. q=2 keeps replies out of the shell's input.
+        fn kitty_pattern() -> String {
+            let (w, h) = (480usize, 240usize);
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    // Rounded transparent corners show alpha.
+                    let corner = (x < 24 && y < 24 && (24 - x).pow(2) + (24 - y).pow(2) > 24 * 24)
+                        || (x >= w - 24
+                            && y < 24
+                            && (x - (w - 25)).pow(2) + (24 - y).pow(2) > 24 * 24)
+                        || (x < 24
+                            && y >= h - 24
+                            && (24 - x).pow(2) + (y - (h - 25)).pow(2) > 24 * 24)
+                        || (x >= w - 24
+                            && y >= h - 24
+                            && (x - (w - 25)).pow(2) + (y - (h - 25)).pow(2) > 24 * 24);
+                    let (r, g, b, a): (u8, u8, u8, u8) = if corner {
+                        (0, 0, 0, 0)
+                    } else if x < 3 || y < 3 || x >= w - 3 || y >= h - 3 {
+                        (245, 247, 250, 255)
+                    } else if y < 70 {
+                        let bars = [
+                            (230, 40, 50),
+                            (242, 115, 26),
+                            (242, 204, 26),
+                            (64, 191, 77),
+                            (26, 179, 179),
+                            (38, 89, 230),
+                            (115, 64, 217),
+                            (217, 64, 166),
+                        ];
+                        let c = bars[(x * 8 / w).min(7)];
+                        (c.0, c.1, c.2, 255)
+                    } else if y < 140 {
+                        if (x / 30 + y / 30).is_multiple_of(2) {
+                            (235, 224, 199, 255)
+                        } else {
+                            (20, 26, 36, 255)
+                        }
+                    } else {
+                        let (cx, cy, rad) = (w / 2, 190, 42);
+                        let d2 =
+                            (x as isize - cx as isize).pow(2) + (y as isize - cy as isize).pow(2);
+                        if d2 < rad * rad {
+                            (240, 107, 36, 255)
+                        } else if d2 < (rad + 6) * (rad + 6) {
+                            (245, 247, 250, 255)
+                        } else {
+                            let t = (x + y) as f32 / (w + h) as f32;
+                            (
+                                (26.0 + 115.0 * t) as u8,
+                                (51.0 + 140.0 * t) as u8,
+                                (140.0 - 51.0 * t) as u8,
+                                255,
+                            )
+                        }
+                    };
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::new();
+            for chunk in rgba.chunks(3) {
+                let b = [
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                ];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                b64.push(T[(n >> 18) as usize & 63] as char);
+                b64.push(T[(n >> 12) as usize & 63] as char);
+                b64.push(if chunk.len() > 1 {
+                    T[(n >> 6) as usize & 63] as char
+                } else {
+                    '='
+                });
+                b64.push(if chunk.len() > 2 {
+                    T[n as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+            let mut out = String::new();
+            let chunks: Vec<&str> = b64
+                .as_bytes()
+                .chunks(4096)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let last = i + 1 == chunks.len();
+                if i == 0 {
+                    out += &format!(
+                        "\x1b_Ga=T,f=32,s={w},v={h},i=42,p=1,c=76,r=13,C=1,q=2,m={};{chunk}\x1b\\",
+                        if last { 0 } else { 1 }
+                    );
+                } else {
+                    out += &format!("\x1b_Gm={};{chunk}\x1b\\", if last { 0 } else { 1 });
+                }
+            }
+            out
+        }
+        let warm = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < warm {
+            app.poll_all((cols, rows), None);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if let Some(tab) = app.tabs.active_mut() {
+            let mut feed = String::from(
+                "\x1b[2J\x1b[H$ kitten icat test-pattern.png\r\nkitty graphics (APC G): RGBA transmit+display, chunked m=1, c/r cell sizing\x1b[2;81Ha=p re-place, same id:\x1b[3;1H",
+            );
+            feed += &kitty_pattern();
+            // Second placement of the stored image, smaller.
+            feed += "\x1b[3;81H\x1b_Ga=p,i=42,p=2,c=30,r=6,C=1,q=2\x1b\\";
+            feed += "\x1b[10;81Hone upload, two placements";
+            feed += "\x1b[11;81H(delete: a=d,d=i,i=42)";
+            feed += "\x1b[17;1H480x240 RGBA test pattern above; this caption is plain text below it\r\n$ ";
+            tab.feed_output(feed.as_bytes());
+        }
+        app.notice = Some(
+            "Kitty image rendered in the grid \u{b7} scrolls with scrollback \u{b7} iTerm2 OSC 1337 consumed, not rendered yet"
                 .into(),
         );
         app.blink_on = true;

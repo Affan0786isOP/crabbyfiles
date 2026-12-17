@@ -2,10 +2,11 @@
 //! macOS `forkpty`, Windows ConPTY), an ANSI/VT parser (SGR colors
 //! incl. 256/RGB, cursor movement, erase, scroll regions, alternate
 //! screen, OSC title, DECSET 2004 bracketed-paste mode), sixel
-//! graphics (DCS ... q, see `SixelImage`), and scrollback.
-//! Kitty graphics (APC) and iTerm2 inline images (OSC 1337) are
-//! not rendered yet, but their payloads are consumed as string
-//! sequences so they never print as text. Rendering lives in
+//! graphics (DCS ... q, see `SixelImage`), kitty graphics
+//! (APC _ G, see `kitty_dispatch`), and scrollback. iTerm2
+//! inline images (OSC 1337) are not rendered yet, but their
+//! payloads are consumed as string sequences so they never
+//! print as text. Rendering lives in
 //! `views.rs`; this module is the model plus the PTY session.
 //! Std-only; FFI straight to libc/libutil or kernel32 symbols
 //! already in the process. Other platforms (and Windows older
@@ -90,15 +91,20 @@ enum ParseState {
     /// `q`, otherwise consumed and ignored (XTGETTCAP etc.).
     Dcs,
     DcsEsc,
-    /// APC/SOS/PM string (ESC _ / X / ^ ... ST), e.g. kitty
-    /// graphics: consumed and ignored, never printed.
+    /// APC string (ESC _ ... ST): kitty graphics when it starts
+    /// with `G`, otherwise consumed and ignored.
+    Apc,
+    ApcEsc,
+    /// SOS/PM string (ESC X / ^ ... ST): consumed and ignored,
+    /// never printed.
     Str,
     StrEsc,
 }
 
-/// One decoded sixel image: row-major pixels, `None` is
-/// transparent (unset with P2=1). Shared by `Arc` so renderers
-/// can hold a frame's placements without copying pixels.
+/// One decoded image (sixel or kitty): row-major pixels,
+/// `None` is transparent (sixel P2=1 unset, kitty alpha 0).
+/// Shared by `Arc` so renderers can hold a frame's placements
+/// without copying pixels.
 #[derive(Debug)]
 pub(crate) struct SixelImage {
     pub width: usize,
@@ -121,16 +127,64 @@ impl SixelImage {
     }
 }
 
-/// A sixel image anchored to the grid. `row` is relative to the
+/// An image anchored to the grid. `row` is relative to the
 /// live screen top: negative rows are in scrollback, so images
 /// scroll with the text they were printed next to and are
-/// evicted once they scroll past the scrollback cap.
+/// evicted once they scroll past the scrollback cap. Kitty
+/// placements additionally carry their image/placement ids,
+/// cell-box size (`c`/`r`; `None` = native pixels, the sixel
+/// case), in-cell pixel offset (`X`/`Y`) and z-index.
 #[derive(Debug)]
 pub(crate) struct ImagePlacement {
     pub col: usize,
     pub row: isize,
     pub image: Arc<SixelImage>,
+    pub image_id: Option<u32>,
+    pub placement_id: Option<u32>,
+    pub disp_cols: Option<usize>,
+    pub disp_rows: Option<usize>,
+    pub offset_x: usize,
+    pub offset_y: usize,
+    pub z: i32,
 }
+
+impl ImagePlacement {
+    /// Cell rows spanned (kitty `r` when given, else native
+    /// pixels at the model's cell height).
+    pub fn rows_spanned(&self) -> usize {
+        self.disp_rows
+            .unwrap_or_else(|| self.image.rows_spanned())
+            .max(1)
+    }
+    /// Cell columns spanned (kitty `c` when given, else native
+    /// pixels at the model's approximate cell width).
+    pub fn cols_spanned(&self) -> usize {
+        self.disp_cols
+            .unwrap_or_else(|| (self.image.width as f32 / CELL_W).ceil() as usize)
+            .max(1)
+    }
+}
+
+/// A placement intersecting the visible window, as renderers
+/// consume it: window row (may be negative / past the bottom
+/// for partly scrolled-out images; clip when drawing), column,
+/// pixels, and the kitty display geometry.
+pub(crate) struct VisibleImage {
+    pub row: isize,
+    pub col: usize,
+    pub image: Arc<SixelImage>,
+    pub disp_cols: Option<usize>,
+    pub disp_rows: Option<usize>,
+    pub offset_x: usize,
+    pub offset_y: usize,
+    pub z: i32,
+}
+
+/// Approximate mono cell width at `FONT_SIZE` (the renderers
+/// measure the real font advance; the grid only needs this to
+/// span native-pixel images over cells and to preserve aspect
+/// when only one of kitty `c`/`r` is given).
+pub(crate) const CELL_W: f32 = 7.8;
 
 /// Sixel bounds: a hostile or buggy program must not be able to
 /// allocate unbounded memory through one DCS string. Payloads
@@ -144,6 +198,40 @@ pub(crate) const MAX_SIXEL_H: usize = 4096;
 pub(crate) const MAX_SIXEL_PIXELS: usize = 2_097_152;
 pub(crate) const MAX_PLACEMENTS: usize = 16;
 pub(crate) const MAX_TOTAL_PIXELS: usize = 4_194_304;
+
+/// Kitty bounds, same spirit as the sixel caps: one APC string
+/// is capped like a DCS string, a chunked transfer's total
+/// base64 and its decoded payload are capped, images share
+/// the sixel dimension/pixel caps, at most `MAX_KITTY_IMAGES`
+/// transmitted images are retained for later placement (and
+/// `MAX_TOTAL_PIXELS` stored pixels in total), oldest evicted
+/// first. Display boxes are capped so cursor arithmetic and
+/// renderer sampling stay bounded (renderers also clip).
+pub(crate) const MAX_APC_PAYLOAD: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_KITTY_B64: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_KITTY_DECODED: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_KITTY_IMAGES: usize = 32;
+pub(crate) const MAX_KITTY_CELLS: usize = 1024;
+
+/// A transmitted kitty image retained for `a=p` placement.
+/// `number` is the client-chosen `I=` image number, if any;
+/// several images may share a number (newest wins lookups).
+#[derive(Debug)]
+struct StoredImage {
+    id: u32,
+    number: Option<u32>,
+    image: Arc<SixelImage>,
+    seq: u64,
+}
+
+/// An in-progress chunked kitty transfer (`m=1` seen, final
+/// `m=0` chunk not yet): the first chunk's control data plus
+/// the concatenated base64 payload so far.
+struct KittyChunk {
+    control: Vec<(u8, String)>,
+    payload: Vec<u8>,
+    overflow: bool,
+}
 
 /// Terminal screen model: grid + cursor + scrollback + ANSI parser.
 pub(crate) struct TermGrid {
@@ -174,6 +262,17 @@ pub(crate) struct TermGrid {
     osc: Vec<u8>,
     dcs: Vec<u8>,
     dcs_overflow: bool,
+    apc: Vec<u8>,
+    apc_overflow: bool,
+    /// Transmitted kitty images awaiting / backing placements.
+    kitty_images: Vec<StoredImage>,
+    kitty_chunk: Option<KittyChunk>,
+    kitty_seq: u64,
+    next_kitty_id: u32,
+    /// Bytes to write back to the PTY (kitty graphics replies,
+    /// DA/DSR answers). The session layer drains this after
+    /// each feed; capped so a query flood cannot grow it.
+    responses: Vec<u8>,
     utf8: Vec<u8>,
     wrap_pending: bool,
 }
@@ -207,6 +306,13 @@ impl TermGrid {
             osc: Vec::new(),
             dcs: Vec::new(),
             dcs_overflow: false,
+            apc: Vec::new(),
+            apc_overflow: false,
+            kitty_images: Vec::new(),
+            kitty_chunk: None,
+            kitty_seq: 0,
+            next_kitty_id: 1,
+            responses: Vec::new(),
             utf8: Vec::new(),
             wrap_pending: false,
         }
@@ -262,17 +368,43 @@ impl TermGrid {
     }
 
     /// Placements intersecting the visible window when scrolled
-    /// back `offset` lines, as (row in window, col, image).
-    /// Row may be negative / past the bottom for images partly
-    /// scrolled out; renderers clip.
-    pub fn visible_images(&self, offset: usize) -> Vec<(isize, usize, Arc<SixelImage>)> {
+    /// back `offset` lines, sorted by z-index (then insertion
+    /// order) so renderers can draw in order. Row may be
+    /// negative / past the bottom for images partly scrolled
+    /// out; renderers clip.
+    pub fn visible_images(&self, offset: usize) -> Vec<VisibleImage> {
         let top = -(offset as isize);
         let bottom = top + self.rows as isize;
-        self.images
+        let mut out: Vec<VisibleImage> = self
+            .images
             .iter()
-            .filter(|pl| pl.row < bottom && pl.row + pl.image.rows_spanned() as isize > top)
-            .map(|pl| (pl.row - top, pl.col, Arc::clone(&pl.image)))
-            .collect()
+            .filter(|pl| pl.row < bottom && pl.row + pl.rows_spanned() as isize > top)
+            .map(|pl| VisibleImage {
+                row: pl.row - top,
+                col: pl.col,
+                image: Arc::clone(&pl.image),
+                disp_cols: pl.disp_cols,
+                disp_rows: pl.disp_rows,
+                offset_x: pl.offset_x,
+                offset_y: pl.offset_y,
+                z: pl.z,
+            })
+            .collect();
+        out.sort_by_key(|v| v.z);
+        out
+    }
+
+    /// Drain pending PTY-bound replies (kitty graphics
+    /// OK/error, DA, DSR). Session layers call this after
+    /// feeding output and write the bytes to the PTY.
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.responses)
+    }
+
+    fn respond(&mut self, bytes: &[u8]) {
+        if self.responses.len() + bytes.len() <= 64 * 1024 {
+            self.responses.extend_from_slice(bytes);
+        }
     }
 
     fn blank(&self) -> Cell {
@@ -295,7 +427,7 @@ impl TermGrid {
             }
             let floor = -(MAX_SCROLLBACK as isize);
             self.images
-                .retain(|pl| pl.row + pl.image.rows_spanned() as isize > floor);
+                .retain(|pl| pl.row + pl.rows_spanned() as isize > floor);
         } else {
             // Scroll region / alt screen: images inside the
             // region move with it, ones pushed past its top go.
@@ -485,7 +617,7 @@ impl TermGrid {
                     self.erase_cells(from, self.cells.len());
                     let cy = self.cursor_y as isize;
                     self.images
-                        .retain(|pl| pl.row + pl.image.rows_spanned() as isize <= cy);
+                        .retain(|pl| pl.row + pl.rows_spanned() as isize <= cy);
                 }
                 1 => {
                     let to = self.cursor_y * self.cols + self.cursor_x + 1;
@@ -568,6 +700,29 @@ impl TermGrid {
                 self.cursor_x = self.saved_cursor.0.min(self.cols - 1);
                 self.cursor_y = self.saved_cursor.1.min(self.rows - 1);
             }
+            b'c' => {
+                // Device attributes. Primary DA advertises only
+                // what is implemented: VT220-class (62), sixel
+                // (4), color text (22). Kitty-graphics clients
+                // pair their a=q probe with DA to tell "no
+                // graphics" from "no answer yet", so this reply
+                // is part of graphics detection. Secondary DA
+                // gets a generic VT220 answer; tertiary (=) and
+                // other forms stay silent.
+                if raw.starts_with('>') {
+                    self.respond(b"\x1b[>1;0;0c");
+                } else if !raw.starts_with('=') {
+                    self.respond(b"\x1b[?62;4;22c");
+                }
+            }
+            b'n' => match params.first().copied().unwrap_or(0) {
+                5 => self.respond(b"\x1b[0n"),
+                6 => {
+                    let reply = format!("\x1b[{};{}R", self.cursor_y + 1, self.cursor_x + 1);
+                    self.respond(reply.as_bytes());
+                }
+                _ => {}
+            },
             b'h' | b'l' if private => {
                 let set = final_byte == b'h';
                 for mode in &params {
@@ -696,10 +851,38 @@ impl TermGrid {
                         self.esc_byte(b);
                     }
                 }
+                ParseState::Apc => match b {
+                    0x1b => self.state = ParseState::ApcEsc,
+                    // CAN / SUB abort the string, discarding it
+                    // (and any chunked transfer it belonged to).
+                    0x18 | 0x1a => {
+                        self.apc.clear();
+                        self.apc_overflow = false;
+                        self.kitty_chunk = None;
+                        self.state = ParseState::Ground;
+                    }
+                    _ => {
+                        if self.apc.len() < MAX_APC_PAYLOAD {
+                            self.apc.push(b);
+                        } else {
+                            self.apc_overflow = true;
+                        }
+                    }
+                },
+                ParseState::ApcEsc => {
+                    if b == b'\\' {
+                        self.apc_dispatch();
+                        self.state = ParseState::Ground;
+                    } else {
+                        self.apc.clear();
+                        self.apc_overflow = false;
+                        self.esc_byte(b);
+                    }
+                }
                 ParseState::Str => match b {
                     0x1b => self.state = ParseState::StrEsc,
                     0x18 | 0x1a => self.state = ParseState::Ground,
-                    _ => {} // APC/SOS/PM payload: consumed, ignored
+                    _ => {} // SOS/PM payload: consumed, ignored
                 },
                 ParseState::StrEsc => {
                     if b == b'\\' {
@@ -729,9 +912,15 @@ impl TermGrid {
                 self.dcs_overflow = false;
                 self.state = ParseState::Dcs;
             }
-            // APC (kitty graphics), SOS, PM: string sequences
-            // terminated by ST; consumed so payloads never print.
-            b'_' | b'X' | b'^' => self.state = ParseState::Str,
+            // APC (kitty graphics when it starts with G).
+            b'_' => {
+                self.apc.clear();
+                self.apc_overflow = false;
+                self.state = ParseState::Apc;
+            }
+            // SOS, PM: string sequences terminated by ST;
+            // consumed so payloads never print.
+            b'X' | b'^' => self.state = ParseState::Str,
             b'(' | b')' | b'*' | b'+' | b'#' => self.state = ParseState::Charset,
             b'7' => {
                 self.saved_cursor = (self.cursor_x, self.cursor_y);
@@ -801,15 +990,9 @@ impl TermGrid {
         }
     }
 
-    fn place_image(&mut self, image: SixelImage) {
-        let rows_spanned = image.rows_spanned();
-        let col = self.cursor_x;
-        self.images.push(ImagePlacement {
-            col,
-            row: self.cursor_y as isize,
-            image: Arc::new(image),
-        });
-        // Retention budget: oldest placements evicted first.
+    /// Placement retention budget (sixel + kitty share it):
+    /// oldest placements evicted first.
+    fn trim_placements(&mut self) {
         while self.images.len() > MAX_PLACEMENTS
             || self
                 .images
@@ -820,6 +1003,24 @@ impl TermGrid {
         {
             self.images.remove(0);
         }
+    }
+
+    fn place_image(&mut self, image: SixelImage) {
+        let rows_spanned = image.rows_spanned();
+        let col = self.cursor_x;
+        self.images.push(ImagePlacement {
+            col,
+            row: self.cursor_y as isize,
+            image: Arc::new(image),
+            image_id: None,
+            placement_id: None,
+            disp_cols: None,
+            disp_rows: None,
+            offset_x: 0,
+            offset_y: 0,
+            z: 0,
+        });
+        self.trim_placements();
         // Cursor moves to the line below the image (xterm
         // default; DECSET 8452 "sixel scrolling" off), scrolling
         // the screen -- and the placement with it -- as needed.
@@ -829,6 +1030,552 @@ impl TermGrid {
             self.newline();
         }
         self.cursor_x = col;
+    }
+
+    /// APC string finished (ST seen). Kitty graphics is
+    /// `ESC _ G <control> ; <base64 payload> ESC \`; every
+    /// other APC is consumed and ignored.
+    fn apc_dispatch(&mut self) {
+        let payload = std::mem::take(&mut self.apc);
+        let overflow = std::mem::take(&mut self.apc_overflow);
+        if payload.first() != Some(&b'G') {
+            return;
+        }
+        let body = &payload[1..];
+        let (control_raw, data) = match body.iter().position(|&c| c == b';') {
+            Some(i) => (&body[..i], &body[i + 1..]),
+            None => (body, &[][..]),
+        };
+        let Some(control) = parse_kitty_control(control_raw) else {
+            // Malformed control data: answer EINVAL when an id
+            // is still extractable, else stay silent.
+            let id = kitty_raw_id(control_raw);
+            self.kitty_reply(id, None, None, 0, Some("EINVAL:malformed control data"));
+            self.kitty_chunk = None;
+            return;
+        };
+        self.kitty_dispatch(control, data, overflow);
+    }
+
+    /// Send a kitty graphics reply: `ESC _ G i=<id>[,I=<n>]
+    /// [,p=<pid>] ; OK | <CODE>:<message> ESC \`. Suppressed
+    /// when no id/number was given (implicit-id images get no
+    /// reply, per spec), by `q=1` for OK and `q=2` for errors.
+    fn kitty_reply(
+        &mut self,
+        id: Option<u32>,
+        number: Option<u32>,
+        placement: Option<u32>,
+        quiet: u32,
+        error: Option<&str>,
+    ) {
+        if id.is_none() && number.is_none() {
+            return;
+        }
+        // q=1 suppresses OK replies, q=2 suppresses those
+        // and error replies too.
+        match error {
+            None if quiet >= 1 => return,
+            Some(_) if quiet >= 2 => return,
+            _ => {}
+        }
+        let mut out = String::from("\x1b_G");
+        let mut first = true;
+        for (key, value) in [("i", id), ("I", number), ("p", placement)] {
+            if let Some(v) = value {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str(&format!("{key}={v}"));
+            }
+        }
+        out.push(';');
+        out.push_str(error.unwrap_or("OK"));
+        out.push_str("\x1b\\");
+        self.respond(out.as_bytes());
+    }
+
+    fn kitty_dispatch(&mut self, control: Vec<(u8, String)>, data: &[u8], overflow: bool) {
+        let get = |k: u8| {
+            control
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        let more = get(b'm') == Some("1");
+        // Chunk continuation: a command carrying only `m` (and
+        // optionally `q`) while a transfer is in progress
+        // appends to it. Any other command abandons the
+        // in-progress transfer (chunks must be consecutive).
+        let is_continuation = control.iter().all(|(k, _)| matches!(k, b'm' | b'q'));
+        if self.kitty_chunk.is_some() && is_continuation {
+            let mut chunk = self.kitty_chunk.take().unwrap();
+            if chunk.payload.len() + data.len() > MAX_KITTY_B64 {
+                chunk.overflow = true;
+            } else {
+                chunk.payload.extend_from_slice(data);
+            }
+            chunk.overflow |= overflow;
+            if more {
+                self.kitty_chunk = Some(chunk);
+            } else {
+                let payload = chunk.payload;
+                self.kitty_command(chunk.control, &payload, chunk.overflow);
+            }
+            return;
+        }
+        self.kitty_chunk = None;
+        if more {
+            // First chunk of a transfer. Only transmit actions
+            // chunk; anything else with m=1 is an error.
+            let action = get(b'a')
+                .map(|v| v.as_bytes().first().copied())
+                .unwrap_or(Some(b't'));
+            if !matches!(action, Some(b't' | b'T')) {
+                let (id, number, quiet) = kitty_ids(&control);
+                self.kitty_reply(
+                    id,
+                    number,
+                    None,
+                    quiet,
+                    Some("EINVAL:m=1 on non-transmit action"),
+                );
+                return;
+            }
+            self.kitty_chunk = Some(KittyChunk {
+                control,
+                payload: data.to_vec(),
+                overflow,
+            });
+            return;
+        }
+        self.kitty_command(control, data, overflow);
+    }
+
+    fn kitty_command(&mut self, control: Vec<(u8, String)>, data: &[u8], overflow: bool) {
+        let ctl = KittyControl::parse(&control);
+        let (reply_id, reply_number, quiet) = kitty_ids(&control);
+        let fail = |grid: &mut Self, msg: &'static str| {
+            grid.kitty_reply(reply_id, reply_number, ctl.placement, quiet, Some(msg));
+        };
+        if overflow {
+            fail(self, "ENOMEM:payload too large");
+            return;
+        }
+        if ctl.malformed {
+            fail(self, "EINVAL:malformed control data");
+            return;
+        }
+        if reply_id.is_some() && reply_number.is_some() {
+            fail(self, "EINVAL:i and I are mutually exclusive");
+            return;
+        }
+        match ctl.action {
+            b't' | b'T' => self.kitty_transmit(&ctl, data, ctl.action == b'T'),
+            b'q' => {
+                // Query: validate like a transmit but store and
+                // display nothing. This is the support probe.
+                match kitty_validate_transmit(&ctl) {
+                    Ok(()) => self.kitty_reply(reply_id, reply_number, None, quiet, None),
+                    Err(msg) => fail(self, msg),
+                }
+            }
+            b'p' => self.kitty_place_existing(&ctl),
+            b'd' => self.kitty_delete(&ctl),
+            // Animation frames / playback / composition and
+            // anything unknown: honest error, never silence
+            // when the client gave an id to answer to.
+            b'f' | b'a' | b'c' => fail(self, "ENOTSUPPORTED:animation not supported"),
+            _ => fail(self, "EINVAL:unknown action"),
+        }
+    }
+
+    fn kitty_transmit(&mut self, ctl: &KittyControl, data: &[u8], display: bool) {
+        let quiet = ctl.quiet;
+        let fail = |grid: &mut Self, msg: &'static str| {
+            grid.kitty_reply(ctl.id, ctl.number, ctl.placement, quiet, Some(msg));
+        };
+        if let Err(msg) = kitty_validate_transmit(ctl) {
+            fail(self, msg);
+            return;
+        }
+        if display && ctl.virtual_placement {
+            fail(self, "ENOTSUPPORTED:unicode placeholders not supported");
+            return;
+        }
+        if ctl.relative {
+            fail(self, "ENOTSUPPORTED:relative placements not supported");
+            return;
+        }
+        let Some(decoded) = base64_decode(data) else {
+            fail(self, "EINVAL:invalid base64 payload");
+            return;
+        };
+        if decoded.len() > MAX_KITTY_DECODED {
+            fail(self, "ENOMEM:payload too large");
+            return;
+        }
+        if let Some(size) = ctl.size {
+            if size != decoded.len() {
+                fail(self, "EINVAL:size does not match payload");
+                return;
+            }
+        }
+        let image = match decode_kitty_image(ctl, &decoded) {
+            Ok(image) => image,
+            Err(msg) => {
+                fail(self, msg);
+                return;
+            }
+        };
+        // Resolve the image id: explicit `i`, else a fresh id
+        // for `I=` (reported in the reply), else an implicit
+        // id that gets no reply.
+        let id = match ctl.id {
+            Some(id) if id != 0 => id,
+            _ => self.alloc_kitty_id(),
+        };
+        // Retransmitting an id replaces the image and removes
+        // its old placements.
+        self.images.retain(|pl| pl.image_id != Some(id));
+        self.kitty_images.retain(|img| img.id != id);
+        self.kitty_seq += 1;
+        let seq = self.kitty_seq;
+        self.kitty_images.push(StoredImage {
+            id,
+            number: ctl.number,
+            image: Arc::new(image),
+            seq,
+        });
+        self.trim_kitty_images();
+        if display {
+            if let Err(msg) = self.kitty_place(ctl, id) {
+                // The image stays stored; only placement failed.
+                self.kitty_reply(
+                    ctl.id.or(ctl.number.map(|_| id)),
+                    ctl.number,
+                    ctl.placement,
+                    quiet,
+                    Some(msg),
+                );
+                return;
+            }
+        }
+        self.kitty_reply(
+            ctl.id.or(ctl.number.map(|_| id)),
+            ctl.number,
+            ctl.placement,
+            quiet,
+            None,
+        );
+    }
+
+    fn kitty_place_existing(&mut self, ctl: &KittyControl) {
+        let quiet = ctl.quiet;
+        if ctl.virtual_placement {
+            self.kitty_reply(
+                ctl.id,
+                ctl.number,
+                ctl.placement,
+                quiet,
+                Some("ENOTSUPPORTED:unicode placeholders not supported"),
+            );
+            return;
+        }
+        if ctl.relative {
+            self.kitty_reply(
+                ctl.id,
+                ctl.number,
+                ctl.placement,
+                quiet,
+                Some("ENOTSUPPORTED:relative placements not supported"),
+            );
+            return;
+        }
+        let Some(id) = self.resolve_kitty_id(ctl) else {
+            self.kitty_reply(
+                ctl.id,
+                ctl.number,
+                ctl.placement,
+                quiet,
+                Some("ENOENT:no such image"),
+            );
+            return;
+        };
+        match self.kitty_place(ctl, id) {
+            Ok(()) => self.kitty_reply(
+                ctl.id.or(ctl.number.map(|_| id)),
+                ctl.number,
+                ctl.placement,
+                quiet,
+                None,
+            ),
+            Err(msg) => self.kitty_reply(ctl.id, ctl.number, ctl.placement, quiet, Some(msg)),
+        }
+    }
+
+    /// Place stored image `id` at the cursor per the display
+    /// keys (source rect `x/y/w/h`, cell box `c/r`, offset
+    /// `X/Y`, z-index, cursor policy `C`). A nonzero placement
+    /// id replaces the existing placement with the same
+    /// (image, placement) pair.
+    fn kitty_place(&mut self, ctl: &KittyControl, id: u32) -> Result<(), &'static str> {
+        let Some(stored) = self.kitty_images.iter().find(|img| img.id == id) else {
+            return Err("ENOENT:no such image");
+        };
+        let image = Arc::clone(&stored.image);
+        let image = crop_image(&image, ctl)?;
+        let (disp_cols, disp_rows) = kitty_disp_cells(ctl, &image)?;
+        let cols_spanned = disp_cols
+            .unwrap_or_else(|| (image.width as f32 / CELL_W).ceil() as usize)
+            .max(1);
+        let rows_spanned = disp_rows.unwrap_or_else(|| image.rows_spanned()).max(1);
+        if let Some(pid) = ctl.placement.filter(|p| *p != 0) {
+            self.images
+                .retain(|pl| !(pl.image_id == Some(id) && pl.placement_id == Some(pid)));
+        }
+        let (col, row) = (self.cursor_x, self.cursor_y as isize);
+        self.images.push(ImagePlacement {
+            col,
+            row,
+            image,
+            image_id: Some(id),
+            placement_id: ctl.placement.filter(|p| *p != 0),
+            disp_cols,
+            disp_rows,
+            offset_x: ctl.offset_x.min(4096),
+            offset_y: ctl.offset_y.min(4096),
+            z: ctl.z,
+        });
+        self.trim_placements();
+        if !ctl.no_cursor_move {
+            // Cursor lands on the cell after the image's last
+            // column, on its last row, wrapping and scrolling
+            // as needed (the placement scrolls with the text).
+            let advance = col + cols_spanned;
+            let target_col = advance % self.cols.max(1);
+            let extra_rows = advance / self.cols.max(1);
+            let target_row = self.cursor_y + rows_spanned - 1 + extra_rows;
+            self.wrap_pending = false;
+            if target_row >= self.rows {
+                let scroll = target_row - (self.rows - 1);
+                // scroll_up caps at the region height; loop the
+                // remainder through newline-style scrolling.
+                let mut left = scroll;
+                while left > 0 {
+                    let step = left.min(self.rows);
+                    self.scroll_up(step);
+                    left -= step;
+                    if step == 0 {
+                        break;
+                    }
+                }
+                self.cursor_y = self.rows - 1;
+            } else {
+                self.cursor_y = target_row;
+            }
+            self.cursor_x = target_col.min(self.cols - 1);
+        }
+        Ok(())
+    }
+
+    fn alloc_kitty_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_kitty_id;
+            self.next_kitty_id = self.next_kitty_id.wrapping_add(1).max(1);
+            if !self.kitty_images.iter().any(|img| img.id == id) {
+                return id;
+            }
+        }
+    }
+
+    /// Image id for a command: explicit `i`, else the newest
+    /// image with number `I`.
+    fn resolve_kitty_id(&self, ctl: &KittyControl) -> Option<u32> {
+        if let Some(id) = ctl.id.filter(|i| *i != 0) {
+            return self
+                .kitty_images
+                .iter()
+                .any(|img| img.id == id)
+                .then_some(id);
+        }
+        let number = ctl.number?;
+        self.kitty_images
+            .iter()
+            .filter(|img| img.number == Some(number))
+            .max_by_key(|img| img.seq)
+            .map(|img| img.id)
+    }
+
+    fn trim_kitty_images(&mut self) {
+        while self.kitty_images.len() > MAX_KITTY_IMAGES
+            || self
+                .kitty_images
+                .iter()
+                .map(|img| img.image.width * img.image.height)
+                .sum::<usize>()
+                > MAX_TOTAL_PIXELS
+        {
+            if self.kitty_images.len() <= 1 {
+                break;
+            }
+            self.kitty_images.remove(0);
+        }
+    }
+
+    /// `a=d`: delete placements by selector `d` (default `a`).
+    /// Lowercase removes placements only; uppercase also frees
+    /// the stored image data once no placement of it remains.
+    /// Only kitty placements are touched; sixel placements
+    /// (no image id) are never deleted by kitty commands.
+    fn kitty_delete(&mut self, ctl: &KittyControl) {
+        let quiet = ctl.quiet;
+        let mode = ctl.delete.unwrap_or(b'a');
+        if matches!(mode, b'f' | b'F') {
+            self.kitty_reply(
+                ctl.id,
+                ctl.number,
+                ctl.placement,
+                quiet,
+                Some("ENOTSUPPORTED:animation frames not supported"),
+            );
+            return;
+        }
+        if !matches!(
+            mode,
+            b'a' | b'A'
+                | b'i'
+                | b'I'
+                | b'n'
+                | b'N'
+                | b'r'
+                | b'R'
+                | b'c'
+                | b'C'
+                | b'p'
+                | b'P'
+                | b'q'
+                | b'Q'
+                | b'x'
+                | b'X'
+                | b'y'
+                | b'Y'
+                | b'z'
+                | b'Z'
+        ) {
+            self.kitty_reply(
+                ctl.id,
+                ctl.number,
+                ctl.placement,
+                quiet,
+                Some("EINVAL:unknown delete mode"),
+            );
+            return;
+        }
+        let free_data = mode.is_ascii_uppercase();
+        let lower = mode.to_ascii_lowercase();
+        // Target image for id/number selectors.
+        let target_id = match lower {
+            b'i' => ctl.id.filter(|i| *i != 0),
+            b'n' => self.resolve_kitty_id(ctl),
+            _ => None,
+        };
+        if matches!(lower, b'i' | b'n')
+            && target_id
+                .map(|id| !self.kitty_images.iter().any(|img| img.id == id))
+                .unwrap_or(true)
+        {
+            self.kitty_reply(
+                ctl.id,
+                ctl.number,
+                ctl.placement,
+                quiet,
+                Some("ENOENT:no such image"),
+            );
+            return;
+        }
+        let (cx, cy) = (self.cursor_x, self.cursor_y as isize);
+        let contains = |pl: &ImagePlacement, col: usize, row: isize| {
+            col >= pl.col
+                && col < pl.col + pl.cols_spanned()
+                && row >= pl.row
+                && row < pl.row + pl.rows_spanned() as isize
+        };
+        let mut removed_ids: Vec<u32> = Vec::new();
+        self.images.retain(|pl| {
+            let Some(image_id) = pl.image_id else {
+                return true; // sixel: untouched
+            };
+            let hit = match lower {
+                b'a' => pl.row + pl.rows_spanned() as isize > 0 && pl.row < self.rows as isize,
+                b'i' | b'n' => {
+                    Some(image_id) == target_id
+                        && ctl
+                            .placement
+                            .filter(|p| *p != 0)
+                            .map(|pid| pl.placement_id == Some(pid))
+                            .unwrap_or(true)
+                }
+                b'r' => {
+                    let (lo, hi) = (ctl.x as u32, ctl.y as u32);
+                    image_id >= lo.min(hi) && image_id <= lo.max(hi)
+                }
+                b'c' => contains(pl, cx, cy),
+                b'p' => contains(pl, ctl.x.saturating_sub(1), ctl.y as isize - 1),
+                b'q' => contains(pl, ctl.x.saturating_sub(1), ctl.y as isize - 1) && pl.z == ctl.z,
+                b'x' => {
+                    let col = ctl.x.saturating_sub(1);
+                    col >= pl.col && col < pl.col + pl.cols_spanned()
+                }
+                b'y' => {
+                    let row = ctl.y as isize - 1;
+                    row >= pl.row && row < pl.row + pl.rows_spanned() as isize
+                }
+                b'z' => pl.z == ctl.z,
+                _ => false,
+            };
+            if hit && !removed_ids.contains(&image_id) {
+                removed_ids.push(image_id);
+            }
+            !hit
+        });
+        if free_data {
+            // Free stored data for images whose placements this
+            // delete removed and that no placement still shows.
+            // For id/range selectors the targeted images are
+            // freed even if they had no placement on screen.
+            let mut candidates = removed_ids;
+            match lower {
+                b'i' | b'n' => {
+                    if let Some(id) = target_id {
+                        if !candidates.contains(&id) {
+                            candidates.push(id);
+                        }
+                    }
+                }
+                b'r' => {
+                    let (lo, hi) = (
+                        (ctl.x as u32).min(ctl.y as u32),
+                        (ctl.x as u32).max(ctl.y as u32),
+                    );
+                    for img in &self.kitty_images {
+                        if img.id >= lo && img.id <= hi && !candidates.contains(&img.id) {
+                            candidates.push(img.id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.kitty_images.retain(|img| {
+                !candidates.contains(&img.id)
+                    || self.images.iter().any(|pl| pl.image_id == Some(img.id))
+            });
+        }
+        // Replies only when the client named an image.
+        if ctl.id.is_some() || ctl.number.is_some() {
+            self.kitty_reply(ctl.id, ctl.number, ctl.placement, quiet, None);
+        }
     }
 
     fn osc_dispatch(&mut self) {
@@ -1130,6 +1877,366 @@ fn hls_to_rgb(h: u32, l: u32, s: u32) -> Color {
     };
     let conv = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     Color::rgb(conv(r), conv(g), conv(b))
+}
+
+/// Parsed kitty graphics control data (`key=value` pairs).
+/// Unknown keys are ignored (forward compatibility), except
+/// the relative-placement keys, which we reject honestly
+/// instead of silently misplacing the image.
+#[derive(Default)]
+struct KittyControl {
+    action: u8,
+    format: u32,
+    medium: u8,
+    width: usize,
+    height: usize,
+    size: Option<usize>,
+    data_offset: usize,
+    id: Option<u32>,
+    number: Option<u32>,
+    placement: Option<u32>,
+    cols: Option<usize>,
+    rows: Option<usize>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    offset_x: usize,
+    offset_y: usize,
+    z: i32,
+    no_cursor_move: bool,
+    quiet: u32,
+    delete: Option<u8>,
+    virtual_placement: bool,
+    relative: bool,
+    compression: Option<u8>,
+    malformed: bool,
+}
+
+impl KittyControl {
+    fn parse(control: &[(u8, String)]) -> Self {
+        let mut ctl = KittyControl {
+            action: b't',
+            format: 32,
+            medium: b'd',
+            ..Default::default()
+        };
+        let num = |ctl: &mut KittyControl, value: &str| -> usize {
+            match value.parse::<u64>() {
+                Ok(v) => v.min(usize::MAX as u64) as usize,
+                Err(_) => {
+                    ctl.malformed = true;
+                    0
+                }
+            }
+        };
+        for (key, value) in control {
+            match key {
+                b'a' => ctl.action = value.as_bytes().first().copied().unwrap_or(0),
+                b'f' => ctl.format = num(&mut ctl, value) as u32,
+                b't' => ctl.medium = value.as_bytes().first().copied().unwrap_or(0),
+                b's' => ctl.width = num(&mut ctl, value),
+                b'v' => ctl.height = num(&mut ctl, value),
+                b'S' => ctl.size = Some(num(&mut ctl, value)),
+                b'O' => ctl.data_offset = num(&mut ctl, value),
+                b'i' => ctl.id = Some(num(&mut ctl, value).min(u32::MAX as usize) as u32),
+                b'I' => ctl.number = Some(num(&mut ctl, value).min(u32::MAX as usize) as u32),
+                b'p' => ctl.placement = Some(num(&mut ctl, value).min(u32::MAX as usize) as u32),
+                b'c' => ctl.cols = Some(num(&mut ctl, value)),
+                b'r' => ctl.rows = Some(num(&mut ctl, value)),
+                b'x' => ctl.x = num(&mut ctl, value),
+                b'y' => ctl.y = num(&mut ctl, value),
+                b'w' => ctl.w = num(&mut ctl, value),
+                b'h' => ctl.h = num(&mut ctl, value),
+                b'X' => ctl.offset_x = num(&mut ctl, value),
+                b'Y' => ctl.offset_y = num(&mut ctl, value),
+                b'z' => match value.parse::<i64>() {
+                    Ok(v) => ctl.z = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    Err(_) => ctl.malformed = true,
+                },
+                b'C' => ctl.no_cursor_move = num(&mut ctl, value) == 1,
+                b'q' => ctl.quiet = num(&mut ctl, value) as u32,
+                b'd' => ctl.delete = value.as_bytes().first().copied(),
+                b'U' => ctl.virtual_placement = num(&mut ctl, value) == 1,
+                b'o' => ctl.compression = value.as_bytes().first().copied(),
+                b'P' | b'Q' | b'H' | b'V' => ctl.relative = true,
+                _ => {}
+            }
+        }
+        ctl
+    }
+}
+
+/// Split raw control bytes into key/value pairs. `None` when a
+/// pair is not `key=value` with a single-byte key.
+fn parse_kitty_control(raw: &[u8]) -> Option<Vec<(u8, String)>> {
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for pair in raw.split(|&c| c == b',') {
+        if pair.len() < 3 || pair[1] != b'=' {
+            return None;
+        }
+        out.push((pair[0], String::from_utf8_lossy(&pair[2..]).into_owned()));
+    }
+    Some(out)
+}
+
+/// Best-effort image id from malformed control data, so the
+/// EINVAL reply can still be addressed.
+fn kitty_raw_id(raw: &[u8]) -> Option<u32> {
+    for pair in raw.split(|&c| c == b',') {
+        if pair.len() >= 3 && pair[0] == b'i' && pair[1] == b'=' {
+            return std::str::from_utf8(&pair[2..]).ok()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn kitty_ids(control: &[(u8, String)]) -> (Option<u32>, Option<u32>, u32) {
+    let get = |k: u8| {
+        control
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == k)
+            .and_then(|(_, v)| v.parse::<u32>().ok())
+    };
+    (get(b'i'), get(b'I'), get(b'q').unwrap_or(0))
+}
+
+/// Validate the transmission keys shared by `a=t`/`a=T`/`a=q`.
+/// Only direct transmission (`t=d`) is supported: file,
+/// temp-file and shared-memory media would let terminal
+/// output name local files to read and display, so they get
+/// an honest ENOTSUPPORTED instead.
+fn kitty_validate_transmit(ctl: &KittyControl) -> Result<(), &'static str> {
+    if ctl.medium != b'd' {
+        return Err("ENOTSUPPORTED:only direct transmission is supported");
+    }
+    if !matches!(ctl.format, 24 | 32 | 100) {
+        return Err("ENOTSUPPORTED:unsupported image format");
+    }
+    if let Some(o) = ctl.compression {
+        if o != b'z' {
+            return Err("ENOTSUPPORTED:unsupported compression");
+        }
+    }
+    if ctl.data_offset != 0 {
+        return Err("ENOTSUPPORTED:data offset not supported");
+    }
+    if ctl.format != 100 {
+        if ctl.width == 0 || ctl.height == 0 {
+            return Err("EINVAL:width and height are required");
+        }
+        if ctl.width > MAX_SIXEL_W
+            || ctl.height > MAX_SIXEL_H
+            || ctl
+                .width
+                .checked_mul(ctl.height)
+                .is_none_or(|px| px > MAX_SIXEL_PIXELS)
+        {
+            return Err("ENOMEM:image too large");
+        }
+    }
+    Ok(())
+}
+
+/// Decode a transmitted payload (already base64-decoded) into
+/// pixels: `f=24` RGB, `f=32` RGBA (alpha 0 = transparent),
+/// `f=100` PNG via the render crate's decoder, with the IHDR
+/// dimensions checked against the caps before decoding so a
+/// hostile header cannot force a huge allocation. `o=z`
+/// zlib-decompresses first, bounded to the expected size.
+fn decode_kitty_image(ctl: &KittyControl, data: &[u8]) -> Result<SixelImage, &'static str> {
+    let raw: Vec<u8>;
+    let data: &[u8] = if ctl.compression == Some(b'z') {
+        let expected = match ctl.format {
+            24 => ctl.width * ctl.height * 3,
+            32 => ctl.width * ctl.height * 4,
+            _ => MAX_KITTY_DECODED,
+        };
+        raw = render::image::inflate_zlib_limited(data, expected)
+            .map_err(|_| "EINVAL:invalid zlib payload")?;
+        &raw
+    } else {
+        data
+    };
+    match ctl.format {
+        24 | 32 => {
+            let bpp = if ctl.format == 24 { 3 } else { 4 };
+            if data.len() != ctl.width * ctl.height * bpp {
+                return Err("EINVAL:payload size does not match dimensions");
+            }
+            let mut pixels = Vec::with_capacity(ctl.width * ctl.height);
+            for px in data.chunks_exact(bpp) {
+                pixels.push(if bpp == 4 && px[3] == 0 {
+                    None
+                } else if bpp == 4 {
+                    Some(Color::rgba(px[0], px[1], px[2], px[3]))
+                } else {
+                    Some(Color::rgb(px[0], px[1], px[2]))
+                });
+            }
+            Ok(SixelImage {
+                width: ctl.width,
+                height: ctl.height,
+                pixels: pixels.into(),
+            })
+        }
+        100 => {
+            // IHDR is the first chunk: signature (8), length
+            // (4), "IHDR" (4), width (4 BE), height (4 BE).
+            if data.len() < 24 || !data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+                return Err("EINVAL:invalid PNG payload");
+            }
+            let w = u32::from_be_bytes(data[16..20].try_into().unwrap()) as usize;
+            let h = u32::from_be_bytes(data[20..24].try_into().unwrap()) as usize;
+            if w == 0 || h == 0 {
+                return Err("EINVAL:invalid PNG payload");
+            }
+            if w > MAX_SIXEL_W
+                || h > MAX_SIXEL_H
+                || w.checked_mul(h).is_none_or(|px| px > MAX_SIXEL_PIXELS)
+            {
+                return Err("ENOMEM:image too large");
+            }
+            let img = render::image::decode_png(data).map_err(|_| "EINVAL:invalid PNG payload")?;
+            if img.width as usize != w || img.height as usize != h {
+                return Err("EINVAL:invalid PNG payload");
+            }
+            let pixels: Vec<Option<Color>> = img
+                .pixels
+                .iter()
+                .map(|&argb| {
+                    let c = Color::from_argb_u32(argb);
+                    (c.a != 0).then_some(c)
+                })
+                .collect();
+            Ok(SixelImage {
+                width: w,
+                height: h,
+                pixels: pixels.into(),
+            })
+        }
+        _ => Err("ENOTSUPPORTED:unsupported image format"),
+    }
+}
+
+/// Apply the source rectangle (`x/y/w/h`; `w`/`h` 0 = to the
+/// edge, clamped to the image). A full-image rect shares the
+/// stored pixels instead of copying.
+fn crop_image(
+    image: &Arc<SixelImage>,
+    ctl: &KittyControl,
+) -> Result<Arc<SixelImage>, &'static str> {
+    if ctl.x >= image.width || ctl.y >= image.height {
+        return Err("EINVAL:source rectangle outside image");
+    }
+    let w = if ctl.w == 0 {
+        image.width - ctl.x
+    } else {
+        ctl.w.min(image.width - ctl.x)
+    };
+    let h = if ctl.h == 0 {
+        image.height - ctl.y
+    } else {
+        ctl.h.min(image.height - ctl.y)
+    };
+    if ctl.x == 0 && ctl.y == 0 && w == image.width && h == image.height {
+        return Ok(Arc::clone(image));
+    }
+    let mut pixels = Vec::with_capacity(w * h);
+    for row in ctl.y..ctl.y + h {
+        pixels.extend_from_slice(
+            &image.pixels[row * image.width + ctl.x..row * image.width + ctl.x + w],
+        );
+    }
+    Ok(Arc::new(SixelImage {
+        width: w,
+        height: h,
+        pixels: pixels.into(),
+    }))
+}
+
+/// Display cell box from `c`/`r`: both given = that box; one
+/// given = the other computed to preserve aspect (at the
+/// model's cell metrics); neither = native pixels (`None`).
+fn kitty_disp_cells(
+    ctl: &KittyControl,
+    image: &SixelImage,
+) -> Result<(Option<usize>, Option<usize>), &'static str> {
+    let cap = |v: usize| v.clamp(1, MAX_KITTY_CELLS);
+    match (ctl.cols, ctl.rows) {
+        (Some(c), Some(r)) => {
+            if c == 0 || r == 0 || c > MAX_KITTY_CELLS || r > MAX_KITTY_CELLS {
+                return Err("ENOMEM:display size too large");
+            }
+            Ok((Some(c), Some(r)))
+        }
+        (Some(c), None) => {
+            if c == 0 || c > MAX_KITTY_CELLS {
+                return Err("ENOMEM:display size too large");
+            }
+            let rows =
+                (c as f32 * CELL_W * image.height as f32 / image.width.max(1) as f32 / CELL_H)
+                    .ceil() as usize;
+            Ok((Some(c), Some(cap(rows))))
+        }
+        (None, Some(r)) => {
+            if r == 0 || r > MAX_KITTY_CELLS {
+                return Err("ENOMEM:display size too large");
+            }
+            let cols =
+                (r as f32 * CELL_H * image.width as f32 / image.height.max(1) as f32 / CELL_W)
+                    .ceil() as usize;
+            Ok((Some(cap(cols)), Some(r)))
+        }
+        (None, None) => Ok((None, None)),
+    }
+}
+
+/// Standard base64 decode (whitespace ignored, padding
+/// optional). `None` on any invalid character or length.
+fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = data
+        .iter()
+        .copied()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let pad = clean.iter().rev().take_while(|&&c| c == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let body = &clean[..clean.len() - pad];
+    if body.len() % 4 == 1 || body.contains(&b'=') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4 + 3);
+    for chunk in body.chunks(4) {
+        let mut acc: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            acc |= val(c)? << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Bracketed-paste markers (DECSET 2004): the terminal wraps a
@@ -2040,6 +3147,10 @@ impl TerminalPane {
                     }
                     Ok(bytes) => {
                         self.grid.feed(&bytes);
+                        let responses = self.grid.take_responses();
+                        if !responses.is_empty() {
+                            session.write(&responses);
+                        }
                         dirty = true;
                     }
                     Err(_) => break,
@@ -2302,8 +3413,8 @@ mod tests {
         g.feed(b"\x1bP0;1;0q\"1;1;4;6#1;2;100;0;0#1!4~\x1b\\after");
         assert_eq!(g.image_count(), 1);
         let imgs = g.visible_images(0);
-        let (row, col, img) = &imgs[0];
-        assert_eq!((*row, *col), (0, 0));
+        let img = &imgs[0].image;
+        assert_eq!((imgs[0].row, imgs[0].col), (0, 0));
         assert_eq!((img.width, img.height), (4, 6));
         assert_eq!(img.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
         assert_eq!(img.pixel(3, 5), Some(Color::rgb(255, 0, 0)));
@@ -2320,7 +3431,7 @@ mod tests {
         // Band 1: top pixel only ('@' = bit0); $ returns, second
         // color paints bottom pixel ('_' = bit5); - next band.
         g.feed(b"\x1bP0;1;0q#0;1;120;50;100#1;2;0;0;100#0@#1$_-#0~\x1b\\");
-        let img = &g.visible_images(0)[0].2;
+        let img = &g.visible_images(0)[0].image;
         assert_eq!((img.width, img.height), (1, 12));
         assert_eq!(img.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
         assert_eq!(img.pixel(0, 5), Some(Color::rgb(0, 0, 255)));
@@ -2330,7 +3441,7 @@ mod tests {
         // here, pane bg is transparent).
         let mut g2 = TermGrid::new(40, 10);
         g2.feed(b"\x1bP0;0;0q\"1;1;2;6#1;2;100;100;100#1@\x1b\\");
-        let img2 = &g2.visible_images(0)[0].2;
+        let img2 = &g2.visible_images(0)[0].image;
         assert_eq!(img2.pixel(0, 0), Some(Color::rgb(255, 255, 255)));
         assert_eq!(img2.pixel(1, 5), Some(Color::BLACK));
     }
@@ -2345,9 +3456,12 @@ mod tests {
         assert_eq!(g.image_count(), 1);
         assert_eq!(g.screen_text()[0], "hi");
         assert_eq!(g.screen_text()[1], "  bye");
-        // Kitty graphics APC and a non-sixel DCS are consumed,
-        // never printed as text.
-        g.feed(b"\x1b_Ga=T,f=100;QUJD\x1b\\\x1bP+q544e\x1b\\done");
+        // A corrupt kitty PNG and a non-sixel DCS are consumed,
+        // never printed as text; the kitty error is answered.
+        g.feed(b"\x1b_Ga=T,f=100,i=9;QUJD\x1b\\\x1bP+q544e\x1b\\done");
+        assert_eq!(g.image_count(), 1);
+        let reply = String::from_utf8(g.take_responses()).unwrap();
+        assert!(reply.contains("i=9;EINVAL"), "{reply:?}");
         let text = g.screen_text().join("\n");
         assert!(!text.contains("QUJD") && !text.contains("544e"), "{text}");
         assert!(text.contains("done"));
@@ -2369,7 +3483,7 @@ mod tests {
         assert!(g.visible_images(0).is_empty());
         let back = g.visible_images(g.scrollback_len());
         assert_eq!(back.len(), 1);
-        assert!(back[0].0 >= 0 && back[0].0 < 4);
+        assert!(back[0].row >= 0 && back[0].row < 4);
         // ED 2 clears live images but keeps scrollback ones;
         // ED 3 clears everything incl. scrollback.
         let mut g2 = TermGrid::new(20, 4);
@@ -2391,7 +3505,7 @@ mod tests {
         // Hostile repeat / declared size are clipped to budget.
         let mut g2 = TermGrid::new(20, 4);
         g2.feed(b"\x1bP0;1;0q\"1;1;99999;99999#1;2;100;0;0#1!999999999~\x1b\\");
-        let img = &g2.visible_images(0)[0].2;
+        let img = &g2.visible_images(0)[0].image;
         assert!(img.width <= MAX_SIXEL_W && img.height <= MAX_SIXEL_H);
         assert!(img.width * img.height <= MAX_SIXEL_PIXELS);
         // Placement retention budget evicts oldest.
@@ -2400,6 +3514,442 @@ mod tests {
             g3.feed(b"\x1bP0;1;0q#1;2;100;0;0#1~\x1b\\");
         }
         assert_eq!(g3.image_count(), MAX_PLACEMENTS);
+    }
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn kitty(control: &str, payload: &[u8]) -> Vec<u8> {
+        format!("\x1b_G{control};{}\x1b\\", b64(payload)).into_bytes()
+    }
+
+    fn replies(g: &mut TermGrid) -> String {
+        String::from_utf8(g.take_responses()).unwrap()
+    }
+
+    #[test]
+    fn kitty_transmit_display_rgb_rgba_cursor_and_reply() {
+        let mut g = TermGrid::new(40, 10);
+        // 2x1 RGB red/green, displayed in a 2x1 cell box.
+        g.feed(&kitty(
+            "a=T,f=24,s=2,v=1,i=5,p=1,c=2,r=1",
+            &[255, 0, 0, 0, 255, 0],
+        ));
+        assert_eq!(g.image_count(), 1);
+        let v = &g.visible_images(0)[0];
+        assert_eq!((v.disp_cols, v.disp_rows), (Some(2), Some(1)));
+        assert_eq!(v.image.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(v.image.pixel(1, 0), Some(Color::rgb(0, 255, 0)));
+        // Cursor after the last column, on the last row.
+        assert_eq!((g.cursor_x, g.cursor_y), (2, 0));
+        assert_eq!(replies(&mut g), "\x1b_Gi=5,p=1;OK\x1b\\");
+        g.feed(b"hi");
+        assert_eq!(g.screen_text()[0], "  hi");
+        // RGBA: alpha 0 is transparent, partial alpha kept.
+        let mut g2 = TermGrid::new(40, 10);
+        g2.feed(&kitty(
+            "a=T,f=32,s=2,v=1,i=6,C=1",
+            &[9, 9, 9, 0, 1, 2, 3, 128],
+        ));
+        let img = &g2.visible_images(0)[0].image;
+        assert_eq!(img.pixel(0, 0), None);
+        assert_eq!(img.pixel(1, 0), Some(Color::rgba(1, 2, 3, 128)));
+        // C=1: cursor did not move.
+        assert_eq!((g2.cursor_x, g2.cursor_y), (0, 0));
+        // No c/r: native pixels, cursor spans them in cells.
+        let mut g3 = TermGrid::new(40, 10);
+        g3.feed(&kitty("a=T,f=24,s=16,v=34,i=7", &vec![7u8; 16 * 34 * 3]));
+        assert_eq!(g3.visible_images(0)[0].disp_cols, None);
+        assert_eq!(g3.cursor_y, 1, "34px = 2 cell rows, cursor on last");
+        assert!(g3.cursor_x >= 2 && g3.cursor_x <= 3);
+    }
+
+    #[test]
+    fn kitty_chunked_transfer_and_place_existing() {
+        let mut g = TermGrid::new(40, 10);
+        let payload = b64(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        let (a, rest) = payload.split_at(8);
+        let (b, c) = rest.split_at(4);
+        // Transmit-only, chunked, split across feeds too.
+        g.feed(format!("\x1b_Ga=t,f=24,s=2,v=2,i=7,m=1;{a}\x1b\\").as_bytes());
+        g.feed(format!("\x1b_Gm=1;{b}\x1b").as_bytes());
+        g.feed(format!("\\\x1b_Gm=0;{c}\x1b\\").as_bytes());
+        assert_eq!(g.image_count(), 0, "a=t does not display");
+        assert_eq!(replies(&mut g), "\x1b_Gi=7;OK\x1b\\");
+        // Place it twice; same placement id replaces.
+        g.feed(b"\x1b_Ga=p,i=7,p=1,c=4,r=2\x1b\\");
+        g.feed(b"\x1b[5;10H\x1b_Ga=p,i=7,p=2,c=4,r=2,C=1\x1b\\");
+        assert_eq!(g.image_count(), 2);
+        g.feed(b"\x1b[8;1H\x1b_Ga=p,i=7,p=1,c=2,r=1,C=1\x1b\\");
+        assert_eq!(g.image_count(), 2, "p=1 replaced, not added");
+        let rows: Vec<isize> = g.visible_images(0).iter().map(|v| v.row).collect();
+        assert!(rows.contains(&7) && rows.contains(&4), "{rows:?}");
+        // An intervening command abandons a chunked transfer.
+        g.feed(format!("\x1b_Ga=t,f=24,s=2,v=2,i=8,m=1;{a}\x1b\\").as_bytes());
+        g.feed(b"hello");
+        g.feed(format!("\x1b_Gm=0;{c}\x1b\\").as_bytes());
+        g.feed(b"\x1b_Ga=p,i=8\x1b\\");
+        assert!(replies(&mut g).contains("ENOENT"));
+        // Unknown image placement is ENOENT, not silence.
+        g.feed(b"\x1b_Ga=p,i=999\x1b\\");
+        assert!(replies(&mut g).contains("i=999;ENOENT"));
+    }
+
+    #[test]
+    fn kitty_png_query_quiet_and_errors() {
+        // 2x1 RGBA PNG, stored-block zlib (built here so the
+        // fixture is self-describing).
+        fn png_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut crc = 0xffff_ffffu32;
+                for &byte in data {
+                    crc ^= byte as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+            fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let mut crc_data = kind.to_vec();
+                crc_data.extend_from_slice(data);
+                out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+            }
+            let mut raw = Vec::new();
+            for y in 0..h as usize {
+                raw.push(0);
+                raw.extend_from_slice(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]);
+            }
+            let mut zlib = vec![0x78, 0x01, 0x01];
+            zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+            zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+            zlib.extend_from_slice(&raw);
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in &raw {
+                a = (a + byte as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            chunk(&mut png, b"IHDR", &ihdr);
+            chunk(&mut png, b"IDAT", &zlib);
+            chunk(&mut png, b"IEND", &[]);
+            png
+        }
+        let png = png_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]);
+        let mut g = TermGrid::new(40, 10);
+        // Query probe: OK, nothing stored or displayed.
+        g.feed(&kitty("a=q,i=31,s=1,v=1,f=24", &[0, 0, 0]));
+        assert_eq!(replies(&mut g), "\x1b_Gi=31;OK\x1b\\");
+        assert_eq!(g.image_count(), 0);
+        g.feed(b"\x1b_Ga=p,i=31\x1b\\");
+        assert!(replies(&mut g).contains("ENOENT"), "query stored nothing");
+        // PNG transmit+display.
+        g.feed(&kitty("a=T,f=100,i=3,c=4,r=2", &png));
+        let img = &g.visible_images(0)[0].image;
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(img.pixel(1, 0), Some(Color::rgba(0, 0, 255, 128)));
+        assert_eq!(replies(&mut g), "\x1b_Gi=3;OK\x1b\\");
+        // q=1 suppresses OK, q=2 suppresses errors too.
+        g.feed(&kitty("a=T,f=100,i=4,q=1", &png));
+        assert_eq!(replies(&mut g), "");
+        g.feed(&kitty("a=T,f=100,i=5,q=2", b"not a png"));
+        assert_eq!(replies(&mut g), "");
+        g.feed(&kitty("a=T,f=100,i=5,q=2", &png));
+        assert_eq!(replies(&mut g), "", "q=2 also suppresses OK");
+        // Corrupt / unsupported get addressed errors.
+        g.feed(&kitty("a=T,f=100,i=6", b"not a png"));
+        assert!(replies(&mut g).contains("i=6;EINVAL"));
+        g.feed(&kitty("a=T,f=999,s=1,v=1,i=7", &[0]));
+        assert!(replies(&mut g).contains("i=7;ENOTSUPPORTED"));
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=8,t=f", b"/tmp/x"));
+        assert!(
+            replies(&mut g).contains("i=8;ENOTSUPPORTED"),
+            "file medium refused"
+        );
+        g.feed(b"\x1b_Ga=T,U=1,i=9,f=24,s=1,v=1;AAAA\x1b\\");
+        assert!(
+            replies(&mut g).contains("i=9;ENOTSUPPORTED"),
+            "placeholders refused"
+        );
+        g.feed(b"\x1b_Ga=f,i=9\x1b\\");
+        assert!(
+            replies(&mut g).contains("ENOTSUPPORTED"),
+            "animation refused"
+        );
+        // Implicit id (no i/I): displayed, no reply.
+        let before = g.image_count();
+        g.feed(&kitty("a=T,f=24,s=1,v=1", &[1, 2, 3]));
+        assert_eq!(g.image_count(), before + 1);
+        assert_eq!(replies(&mut g), "");
+    }
+
+    #[test]
+    fn kitty_delete_variants() {
+        let mut g = TermGrid::new(40, 12);
+        let px = [200u8, 0, 0];
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=10,p=1,c=4,r=2,C=1", &px));
+        g.feed(b"\x1b[4;1H");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=11,p=1,c=4,r=2,z=5,C=1", &px));
+        g.feed(b"\x1b[8;20H");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=12,p=1,c=4,r=2,C=1", &px));
+        assert_eq!(g.image_count(), 3);
+        let _ = replies(&mut g);
+        // By z-index.
+        g.feed(b"\x1b_Ga=d,d=z,z=5\x1b\\");
+        assert_eq!(g.image_count(), 2);
+        // At a cell (1-based x,y inside the third image).
+        g.feed(b"\x1b_Ga=d,d=p,x=21,y=8\x1b\\");
+        assert_eq!(g.image_count(), 1);
+        // Lowercase by id keeps the data: re-place works.
+        g.feed(b"\x1b_Ga=d,d=i,i=10\x1b\\");
+        assert_eq!(g.image_count(), 0);
+        assert_eq!(replies(&mut g), "\x1b_Gi=10;OK\x1b\\");
+        g.feed(b"\x1b_Ga=p,i=10,c=2,r=1,C=1\x1b\\");
+        assert_eq!(g.image_count(), 1);
+        // Uppercase frees the data once no placement remains.
+        g.feed(b"\x1b_Ga=d,d=I,i=10\x1b\\");
+        assert_eq!(g.image_count(), 0);
+        g.feed(b"\x1b_Ga=p,i=10\x1b\\");
+        assert!(replies(&mut g).contains("ENOENT"));
+        // At cursor / by column / by row / by range / all.
+        g.feed(b"\x1b[1;1H");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=20,c=4,r=2,C=1", &px));
+        g.feed(b"\x1b[1;1H\x1b_Ga=d,d=c\x1b\\");
+        assert_eq!(g.image_count(), 0, "delete at cursor");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=21,c=4,r=2,C=1", &px));
+        g.feed(b"\x1b_Ga=d,d=x,x=2\x1b\\");
+        assert_eq!(g.image_count(), 0, "delete by column");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=22,c=4,r=2,C=1", &px));
+        g.feed(b"\x1b_Ga=d,d=y,y=1\x1b\\");
+        assert_eq!(g.image_count(), 0, "delete by row");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=23,c=4,r=2,C=1", &px));
+        g.feed(b"\x1b_Ga=d,d=R,x=20,y=30\x1b\\");
+        assert_eq!(g.image_count(), 0, "delete by id range");
+        g.feed(b"\x1b_Ga=p,i=23\x1b\\");
+        assert!(
+            replies(&mut g).contains("ENOENT"),
+            "range delete freed data"
+        );
+        // d=a removes visible kitty placements, sixel untouched.
+        g.feed(b"\x1bP0;1;0q#1;2;100;0;0#1~\x1b\\");
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=24,c=4,r=2,C=1", &px));
+        assert_eq!(g.image_count(), 2);
+        g.feed(b"\x1b_Ga=d\x1b\\");
+        assert_eq!(g.image_count(), 1, "sixel survives kitty delete-all");
+        // Unknown delete mode / unknown image are errors.
+        g.feed(b"\x1b_Ga=d,d=!,i=24\x1b\\");
+        assert!(replies(&mut g).contains("EINVAL"));
+        g.feed(b"\x1b_Ga=d,d=i,i=777\x1b\\");
+        assert!(replies(&mut g).contains("ENOENT"));
+    }
+
+    #[test]
+    fn kitty_sizing_crop_offset_z_and_number() {
+        let mut g = TermGrid::new(60, 20);
+        // 4x2 image: c only -> rows preserve aspect.
+        let data: Vec<u8> = (0..4 * 2).flat_map(|i| [i as u8 * 30, 0, 0]).collect();
+        g.feed(&kitty("a=t,f=24,s=4,v=2,i=30", &data));
+        g.feed(b"\x1b_Ga=p,i=30,c=20,C=1\x1b\\");
+        let v = &g.visible_images(0)[0];
+        assert_eq!(v.disp_cols, Some(20));
+        assert!(
+            v.disp_rows.unwrap() >= 4 && v.disp_rows.unwrap() <= 6,
+            "{:?}",
+            v.disp_rows
+        );
+        // r only -> cols preserve aspect; crop + offset + z.
+        g.feed(b"\x1b_Ga=p,i=30,p=9,x=1,y=0,w=2,h=1,r=2,X=3,Y=4,z=-1,C=1\x1b\\");
+        g.feed(b"\x1b_Ga=p,i=30,p=10,c=2,r=1,z=3,C=1\x1b\\");
+        let vis = g.visible_images(0);
+        assert_eq!(vis.len(), 3);
+        assert_eq!(vis[0].z, -1, "z-sorted, negative first (under text)");
+        assert_eq!(vis[2].z, 3);
+        assert_eq!((vis[0].image.width, vis[0].image.height), (2, 1), "cropped");
+        assert_eq!(vis[0].image.pixel(0, 0), Some(Color::rgb(30, 0, 0)));
+        assert_eq!((vis[0].offset_x, vis[0].offset_y), (3, 4));
+        // Source rect outside the image is EINVAL.
+        g.feed(b"\x1b_Ga=p,i=30,x=99\x1b\\");
+        assert!(replies(&mut g).contains("EINVAL"));
+        // Image number: terminal assigns the id and reports it.
+        g.feed(&kitty("a=T,f=24,s=1,v=1,I=13,c=2,r=1,C=1", &[1, 2, 3]));
+        let reply = replies(&mut g);
+        assert!(reply.contains(",I=13;OK"), "{reply:?}");
+        let assigned: u32 = reply
+            .trim_start_matches("\x1b_Gi=")
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(assigned, 0);
+        // Place by number (newest with that number), delete by number.
+        g.feed(b"\x1b[10;1H\x1b_Ga=p,I=13,c=2,r=1,C=1\x1b\\");
+        assert!(replies(&mut g).contains("I=13;OK"));
+        let before = g.image_count();
+        g.feed(b"\x1b_Ga=d,d=N,I=13\x1b\\");
+        assert_eq!(g.image_count(), before - 2);
+        g.feed(b"\x1b_Ga=p,I=13\x1b\\");
+        assert!(replies(&mut g).contains("ENOENT"));
+        // i and I together are EINVAL.
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=1,I=2", &[0, 0, 0]));
+        assert!(replies(&mut g).contains("EINVAL"));
+    }
+
+    #[test]
+    fn kitty_bounds_and_corrupt_payloads() {
+        let mut g = TermGrid::new(40, 10);
+        // Oversized dimensions refused before allocation.
+        g.feed(&kitty("a=T,f=24,s=4096,v=4096,i=40", &[0; 12]));
+        assert!(replies(&mut g).contains("i=40;ENOMEM"));
+        g.feed(&kitty("a=T,f=24,s=99999,v=1,i=41", &[0; 12]));
+        assert!(replies(&mut g).contains("ENOMEM"));
+        // Payload size mismatch / bad base64 / missing dims.
+        g.feed(&kitty("a=T,f=24,s=4,v=4,i=42", &[0; 12]));
+        assert!(replies(&mut g).contains("EINVAL"));
+        g.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=43;!!!not-base64!!!\x1b\\");
+        assert!(replies(&mut g).contains("EINVAL"));
+        g.feed(&kitty("a=T,f=24,i=44", &[0; 3]));
+        assert!(replies(&mut g).contains("EINVAL"));
+        // Display box cap.
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=45,c=99999,r=1", &[0; 3]));
+        assert!(replies(&mut g).contains("ENOMEM"));
+        assert_eq!(g.image_count(), 0);
+        // PNG header claiming huge dimensions: refused from
+        // the IHDR, before the decoder allocates.
+        let mut fake_png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&4000u32.to_be_bytes());
+        fake_png.extend_from_slice(&4000u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        g.feed(&kitty("a=T,f=100,i=46", &fake_png));
+        assert!(replies(&mut g).contains("ENOMEM"));
+        // One APC string over the payload cap: consumed to ST,
+        // answered ENOMEM, following text prints.
+        let mut big = b"\x1b_Ga=T,f=24,s=1,v=1,i=47;".to_vec();
+        big.resize(big.len() + MAX_APC_PAYLOAD + 16, b'A');
+        big.extend_from_slice(b"\x1b\\after");
+        g.feed(&big);
+        assert!(replies(&mut g).contains("i=47;ENOMEM"));
+        assert!(g.screen_text().join(" ").contains("after"));
+        assert_eq!(g.image_count(), 0);
+        // Stored-image retention: oldest evicted past the cap.
+        let mut g2 = TermGrid::new(40, 10);
+        for i in 1..=(MAX_KITTY_IMAGES as u32 + 4) {
+            g2.feed(&kitty(&format!("a=t,f=24,s=1,v=1,i={i}"), &[1, 2, 3]));
+        }
+        g2.feed(b"\x1b_Ga=p,i=1\x1b\\");
+        assert!(replies(&mut g2).contains("ENOENT"), "oldest evicted");
+        g2.feed(format!("\x1b_Ga=p,i={}\x1b\\", MAX_KITTY_IMAGES + 4).as_bytes());
+        assert!(replies(&mut g2).contains("OK"));
+    }
+
+    #[test]
+    fn kitty_zlib_compression() {
+        // o=z: stored-block zlib of a 1x1 RGB pixel.
+        let raw = [10u8, 20, 30];
+        let mut zlib = vec![0x78, 0x01, 0x01, 3, 0, 0xfc, 0xff];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&[0, 0, 0, 0]); // adler (not verified by inflate)
+        let mut g = TermGrid::new(40, 10);
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=50,o=z", &zlib));
+        assert_eq!(
+            g.visible_images(0)[0].image.pixel(0, 0),
+            Some(Color::rgb(10, 20, 30))
+        );
+        // A zlib bomb expanding past the declared size fails.
+        let big_raw = vec![0u8; 100_000];
+        let mut bomb = vec![0x78, 0x01];
+        for chunk in big_raw.chunks(65535) {
+            bomb.push(0);
+            bomb.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            bomb.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+            bomb.extend_from_slice(chunk);
+        }
+        bomb[2] = 0;
+        let last = bomb.len();
+        let _ = last;
+        bomb.extend_from_slice(&[0, 0, 0, 0]);
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=51,o=z", &bomb));
+        assert!(replies(&mut g).contains("EINVAL"));
+    }
+
+    #[test]
+    fn kitty_scrollback_alt_screen_and_erase() {
+        let mut g = TermGrid::new(20, 4);
+        g.feed(&kitty("a=T,f=24,s=1,v=1,i=60,c=4,r=1", &[255, 0, 0]));
+        for i in 0..6 {
+            g.feed(format!("line{i}\r\n").as_bytes());
+        }
+        assert!(g.visible_images(0).is_empty(), "scrolled off live screen");
+        assert_eq!(g.visible_images(g.scrollback_len()).len(), 1);
+        // Delete-all only reaches visible placements.
+        g.feed(b"\x1b_Ga=d,d=a\x1b\\");
+        assert_eq!(g.image_count(), 1, "scrollback placement kept");
+        g.feed(b"\x1b[3J");
+        assert_eq!(g.image_count(), 0, "ED 3 clears scrollback images");
+        // Alt screen: main placements saved/restored, alt has
+        // its own; stored images survive the switch.
+        let mut g2 = TermGrid::new(20, 6);
+        g2.feed(&kitty("a=T,f=24,s=1,v=1,i=61,c=4,r=2,C=1", &[0, 255, 0]));
+        g2.feed(b"\x1b[?1049h");
+        assert_eq!(g2.image_count(), 0);
+        g2.feed(b"\x1b_Ga=p,i=61,c=2,r=1,C=1\x1b\\");
+        assert_eq!(g2.image_count(), 1, "place stored image in alt screen");
+        g2.feed(b"\x1b[?1049l");
+        assert_eq!(g2.image_count(), 1, "main placement restored");
+        // ED 2 clears live placements.
+        g2.feed(b"\x1b[2J");
+        assert_eq!(g2.image_count(), 0);
+    }
+
+    #[test]
+    fn device_attributes_and_status_replies() {
+        let mut g = TermGrid::new(20, 4);
+        g.feed(b"\x1b[c");
+        assert_eq!(replies(&mut g), "\x1b[?62;4;22c");
+        g.feed(b"\x1b[>c");
+        assert_eq!(replies(&mut g), "\x1b[>1;0;0c");
+        g.feed(b"\x1b[5n");
+        assert_eq!(replies(&mut g), "\x1b[0n");
+        g.feed(b"\x1b[3;7H\x1b[6n");
+        assert_eq!(replies(&mut g), "\x1b[3;7R");
     }
 
     #[test]
