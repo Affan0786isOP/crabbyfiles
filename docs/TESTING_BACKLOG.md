@@ -99,17 +99,19 @@ app, the testing still owed before the app can be called done.
 ### Backup (chief)
 
 - [ ] Standard end gate for the completed app
-- [ ] Whole-app run (release/backup-wholeapp): editor backend
-      CRUD + delete token, i18n catalog completeness/fallback/
-      plurals, progress/cancel (no snapshot, no partial,
-      history failure), agent can_manage_jobs gates, CLI
-      list/enable/disable/delete-plan/delete/verify, GUI
-      editor create/edit/toggle/delete + async backup —
-      temp-dir tests only, destructive paths confirmation-gated
-- [ ] Editor/progress screenshots Light/Dark/Glass
-      (editor-new/editor-edit/editor-error/backup-progress +
-      recaptured main trio), visually inspected, gallery
-      index refs == disk
+- [x] Whole-app run (release/backup-wholeapp) end gate
+      2026-12-17: `cargo test -p crabby-backup` 107 lib + 14
+      bin passed (editor CRUD/delete token, i18n catalog,
+      progress/cancel, agent can_manage_jobs, GUI editor +
+      async), `cargo check -p crabby-agent` passed, CLI
+      smoke in temp dir (add/list/run/verify/disable/
+      delete-plan). Destructive paths confirmation-gated,
+      temp dirs only.
+- [x] Editor/progress screenshots Light/Dark/Glass
+      (editor-new/editor-edit/editor-error/progress + main
+      trio recaptured), visually inspected (fixed history
+      overflow, footer overlap, EN retention label), gallery
+      1675 to 1687, Backup 42 to 54, refs == disk
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff

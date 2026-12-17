@@ -20,7 +20,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   `--delete-job-plan`/`--delete-job`/`--verify-job`.
   Honest limits: no folder picker, end-of-field caret only,
   cancel between files, RTL not mirrored, no compression/
-  network/signed manifests. Testing/screenshots at end gate.
+  network/signed manifests. End gate: 107 lib + 14 bin tests
+  passed, crabby-agent check passed, editor/progress
+  Light/Dark/Glass trios added (gallery 1675 to 1687).
 
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator
