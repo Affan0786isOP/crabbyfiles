@@ -43,6 +43,13 @@
 //!   rollout wave would defer it (channel and signature gates
 //!   still apply; nothing installs without the user). Absent
 //!   line = no floor, byte-identical canonical bytes.
+//! - Expiry: a signed `expires-at:` line bounds how long a
+//!   manifest may be trusted at all. Past it the freshness gate
+//!   refuses the manifest outright (not merely "stale"), so a
+//!   replayed old-but-validly-signed manifest cannot keep
+//!   offering its versions forever; the publisher must re-sign
+//!   a fresh one. Absent line = no expiry, byte-identical
+//!   canonical bytes (every pre-expiry manifest).
 //! - Revocation: signed per-app `revoked:` lines yank specific
 //!   versions (a bad/compromised build, including the offered
 //!   version itself) with a publisher reason. A revoked offered
@@ -1188,6 +1195,15 @@ impl ManifestEntry {
 pub struct Manifest {
     pub channel: String,
     pub generated_at: String,
+    /// Publisher expiry (`YYYY-MM-DDTHH:MM:SSZ`), after which
+    /// the freshness gate refuses this manifest entirely.
+    /// `None` (line absent) = no expiry. Inside the signed
+    /// canonical bytes when present, so a server cannot extend
+    /// a manifest's life without the signing key. Validated to
+    /// be after `generated_at` and at most
+    /// [`MAX_MANIFEST_VALIDITY_SECS`] past it, so an expiry
+    /// cannot be set so far out that it never bites.
+    pub expires_at: Option<String>,
     /// Publisher staged-rollout wave, 0..=100: only devices
     /// whose local bucket (see [`channels::rollout_bucket`]) is
     /// below this percent are offered the update yet. `None`
@@ -1266,19 +1282,41 @@ impl Manifest {
         // Fixed-width UTC so lexical comparison is chronological;
         // the agent facade uses it for anti-rollback (a replayed
         // older signed manifest must not downgrade anyone).
-        let g = self.generated_at.as_bytes();
-        let generated_ok = g.len() == 20
-            && g[4] == b'-'
-            && g[7] == b'-'
-            && g[10] == b'T'
-            && g[13] == b':'
-            && g[16] == b':'
-            && g[19] == b'Z'
-            && g.iter()
-                .enumerate()
-                .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit());
-        if !generated_ok {
+        let stamp_ok = |stamp: &str| {
+            let g = stamp.as_bytes();
+            g.len() == 20
+                && g[4] == b'-'
+                && g[7] == b'-'
+                && g[10] == b'T'
+                && g[13] == b':'
+                && g[16] == b':'
+                && g[19] == b'Z'
+                && g.iter()
+                    .enumerate()
+                    .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit())
+        };
+        if !stamp_ok(&self.generated_at) {
             return invalid("generated-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
+        }
+        if let Some(expires_at) = &self.expires_at {
+            if !stamp_ok(expires_at) {
+                return invalid("expires-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
+            }
+            let (Some(generated), Some(expires)) = (
+                generated_at_epoch(&self.generated_at),
+                generated_at_epoch(expires_at),
+            ) else {
+                return invalid("expires-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
+            };
+            if expires <= generated {
+                return invalid("expires-at must be after generated-at");
+            }
+            if expires - generated > MAX_MANIFEST_VALIDITY_SECS {
+                return invalid(format!(
+                    "expires-at is more than {} day(s) after generated-at; re-sign sooner instead",
+                    MAX_MANIFEST_VALIDITY_SECS / 86_400
+                ));
+            }
         }
         if self.rollout_percent.is_some_and(|p| p > 100) {
             return invalid("rollout-percent must be 0..=100");
@@ -1418,6 +1456,12 @@ impl Manifest {
         out.push('\n');
         out.push_str(&format!("channel: {}\n", self.channel));
         out.push_str(&format!("generated-at: {}\n", self.generated_at));
+        // Emitted only when set, so pre-expiry manifests keep
+        // byte-identical canonical bytes; stripping or pushing
+        // out the line after signing breaks the signature.
+        if let Some(expires_at) = &self.expires_at {
+            out.push_str(&format!("expires-at: {expires_at}\n"));
+        }
         // Emitted only when set, so manifests signed before the
         // field existed keep byte-identical canonical bytes and
         // their signatures still verify.
@@ -1547,6 +1591,7 @@ impl SignedManifest {
         }
         let mut channel = None;
         let mut generated_at = None;
+        let mut expires_at: Option<String> = None;
         let mut rollout_percent: Option<u8> = None;
         let mut entries: Vec<ManifestEntry> = Vec::new();
         let mut pending_deltas: Vec<(String, DeltaEntry)> = Vec::new();
@@ -1561,6 +1606,11 @@ impl SignedManifest {
                 channel = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("generated-at: ") {
                 generated_at = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("expires-at: ") {
+                if expires_at.is_some() {
+                    return invalid("duplicate expires-at");
+                }
+                expires_at = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("rollout-percent: ") {
                 if rollout_percent.is_some() {
                     return invalid("duplicate rollout-percent");
@@ -1687,6 +1737,7 @@ impl SignedManifest {
             channel: channel.ok_or_else(|| ManifestError::Invalid("missing channel".into()))?,
             generated_at: generated_at
                 .ok_or_else(|| ManifestError::Invalid("missing generated-at".into()))?,
+            expires_at,
             rollout_percent,
             entries,
         };
@@ -2000,11 +2051,18 @@ pub enum ManifestFreshness {
     Rollback {
         last_seen_generated_at_epoch: i64,
     },
+    /// Past the publisher-signed `expires-at`: refused
+    /// outright, however fresh it looks by age. This is what
+    /// stops a replayed signed manifest living forever.
+    Expired {
+        expired_ago_secs: i64,
+    },
 }
 
 impl ManifestFreshness {
     /// Fresh and stale manifests may be used (stale must be
-    /// labeled); future-dated and rollback manifests may not.
+    /// labeled); future-dated, rollback, and expired manifests
+    /// may not.
     pub fn acceptable(self) -> bool {
         matches!(
             self,
@@ -2023,6 +2081,10 @@ impl ManifestFreshness {
             ManifestFreshness::Rollback { .. } => {
                 "older than the last manifest accepted on this device (rollback refused)".into()
             }
+            ManifestFreshness::Expired { expired_ago_secs } => format!(
+                "expired {} day(s) ago (publisher expiry passed; refusing)",
+                expired_ago_secs.max(0) / 86_400
+            ),
         }
     }
 }
@@ -2033,6 +2095,11 @@ impl ManifestFreshness {
 pub const MAX_MANIFEST_CLOCK_SKEW_SECS: i64 = 3600;
 /// Default staleness horizon for the cached catalog.
 pub const DEFAULT_MANIFEST_MAX_AGE_SECS: i64 = 30 * 86_400;
+/// Longest publisher validity window `validate` accepts
+/// (`expires-at` minus `generated-at`): a year, so expiry
+/// always bites within a bounded time and the signing
+/// ceremony repeats at least that often.
+pub const MAX_MANIFEST_VALIDITY_SECS: i64 = 366 * 86_400;
 
 pub fn assess_manifest_freshness(
     manifest: &Manifest,
@@ -2057,8 +2124,30 @@ pub fn assess_manifest_freshness(
     }
     let age = now_epoch - generated;
     if age < -MAX_MANIFEST_CLOCK_SKEW_SECS {
-        ManifestFreshness::FromFuture { ahead_secs: -age }
-    } else if age > max_age_secs {
+        return ManifestFreshness::FromFuture { ahead_secs: -age };
+    }
+    if let Some(expires_at) = &manifest.expires_at {
+        match generated_at_epoch(expires_at) {
+            // At the expiry instant the manifest is already
+            // dead; no clock-skew grace, the publisher chose
+            // the bound knowing device clocks drift.
+            Some(expires) if now_epoch >= expires => {
+                return ManifestFreshness::Expired {
+                    expired_ago_secs: now_epoch - expires,
+                };
+            }
+            Some(_) => {}
+            // validate() rejects malformed stamps before this
+            // is reachable with a verified manifest; refuse
+            // rather than guess, as with generated-at above.
+            None => {
+                return ManifestFreshness::Rollback {
+                    last_seen_generated_at_epoch: last_seen_generated_at_epoch.unwrap_or(0),
+                };
+            }
+        }
+    }
+    if age > max_age_secs {
         ManifestFreshness::Stale { age_secs: age }
     } else {
         ManifestFreshness::Fresh {
@@ -2460,6 +2549,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![
                 ManifestEntry {
@@ -2996,5 +3086,83 @@ mod tests {
         assert_eq!(fp.len(), 64 + 15);
         assert_eq!(fp, key_fingerprint(&[1u8; 32]));
         assert_ne!(fp, key_fingerprint(&[2u8; 32]));
+    }
+
+    #[test]
+    fn signed_manifest_expiry_gates_freshness() {
+        let mut m = demo_manifest(); // generated 2026-12-15
+        m.expires_at = Some("2027-01-15T00:00:00Z".into());
+        let gen = generated_at_epoch(&m.generated_at).unwrap();
+        let expires = generated_at_epoch("2027-01-15T00:00:00Z").unwrap();
+        // Before expiry: fresh even though older than a tight
+        // max-age would call stale is still stale, not expired.
+        assert!(matches!(
+            assess_manifest_freshness(&m, expires - 1, None, i64::MAX / 2),
+            ManifestFreshness::Fresh { .. }
+        ));
+        // At and after the expiry instant: refused outright,
+        // even with an unbounded max-age (the agent gate).
+        for now in [expires, expires + 86_400] {
+            let verdict = assess_manifest_freshness(&m, now, None, i64::MAX / 2);
+            assert!(
+                matches!(verdict, ManifestFreshness::Expired { .. }) && !verdict.acceptable(),
+                "{verdict:?}"
+            );
+            assert!(verdict.label().contains("expired"));
+        }
+        // No expiry line: same age is merely stale/acceptable.
+        let mut no_expiry = m.clone();
+        no_expiry.expires_at = None;
+        assert!(assess_manifest_freshness(&no_expiry, expires + 86_400, None, 86_400).acceptable());
+        // Canonical bytes carry the line only when set, and
+        // stripping/extending it after signing breaks verify.
+        let signed = SignedManifest::sign(m.clone(), &TEST_SEED).unwrap();
+        let text = signed.to_text();
+        assert!(
+            text.contains("expires-at: 2027-01-15T00:00:00Z\n"),
+            "{text}"
+        );
+        let parsed = SignedManifest::parse(&text).unwrap();
+        assert_eq!(
+            parsed.manifest.expires_at.as_deref(),
+            Some("2027-01-15T00:00:00Z")
+        );
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        parsed.verify(&pubkey).unwrap();
+        for tampered in [
+            text.replace("expires-at: 2027-01-15T00:00:00Z\n", ""),
+            text.replace("2027-01-15", "2027-06-15"),
+        ] {
+            let parsed = SignedManifest::parse(&tampered).unwrap();
+            assert!(
+                parsed.verify(&pubkey).is_err(),
+                "tampered expiry must not verify"
+            );
+        }
+        // Absent line = byte-identical to pre-expiry canonical.
+        assert!(!String::from_utf8(no_expiry.canonical_bytes())
+            .unwrap()
+            .contains("expires-at"));
+        // Validation: expiry must be well-formed, after
+        // generated-at, and within the validity cap.
+        for bad in [
+            "2026-12-15T00:00:00Z", // equal to generated-at
+            "2026-12-14T00:00:00Z", // before
+            "2028-12-15T00:00:00Z", // beyond the 366-day cap
+            "2027/01/15T00:00:00Z", // wrong separators
+            "soon",
+        ] {
+            let mut bad_m = m.clone();
+            bad_m.expires_at = Some(bad.into());
+            assert!(bad_m.validate().is_err(), "{bad}");
+            assert!(SignedManifest::sign(bad_m, &TEST_SEED).is_err(), "{bad}");
+        }
+        // Duplicate expires-at line is refused on parse.
+        let dup = text.replace(
+            "expires-at: 2027-01-15T00:00:00Z\n",
+            "expires-at: 2027-01-15T00:00:00Z\nexpires-at: 2027-01-15T00:00:00Z\n",
+        );
+        assert!(SignedManifest::parse(&dup).is_err());
+        let _ = gen;
     }
 }

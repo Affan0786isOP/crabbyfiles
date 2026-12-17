@@ -673,14 +673,23 @@ fn apply_coder(
     let out = match coder.id.as_slice() {
         [0x00] => input.to_vec(), // Copy
         [0x03, 0x01, 0x01] => {
-            // LZMA; properties are lc/lp/pb byte + dictionary size.
+            // LZMA; properties are exactly the lc/lp/pb byte plus
+            // the little-endian dictionary size.
+            if coder.props.len() != 5 {
+                return Err(ArchiveError::Invalid("7z lzma coder properties"));
+            }
             let props = LzmaProps::parse(&coder.props)?;
             decode_lzma(&props, input, Some(expected_size))?
         }
         [0x21] => {
-            // LZMA2; the single property byte is the dictionary size.
-            let dict_prop = coder.props.first().copied();
-            let (out, consumed) = decode_lzma2(input, dict_prop, Some(expected_size))?;
+            // LZMA2; the single property byte is the dictionary
+            // size (see `lzma2_dict_size`). Missing or extra
+            // property bytes are malformed, not a licence to assume
+            // an unbounded dictionary.
+            if coder.props.len() != 1 {
+                return Err(ArchiveError::Invalid("7z lzma2 coder properties"));
+            }
+            let (out, consumed) = decode_lzma2(input, Some(coder.props[0]), Some(expected_size))?;
             if consumed != input.len() {
                 return Err(ArchiveError::Invalid("7z lzma2 trailing packed data"));
             }
@@ -1788,6 +1797,39 @@ mod tests {
         );
         assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), b"");
         assert!(entries[2].is_dir);
+    }
+
+    #[test]
+    fn lzma_coder_properties_length_validated() {
+        // LZMA2 coder properties are exactly one dictionary-size
+        // byte; missing/extra bytes must not silently widen the
+        // dictionary window, and reserved values are invalid.
+        let stream: &[u8] = &[0x01, 0x00, 0x02, b'a', b'b', b'c', 0x00];
+        let coder = |id: &[u8], props: &[u8]| Coder {
+            id: id.to_vec(),
+            num_in: 1,
+            num_out: 1,
+            props: props.to_vec(),
+        };
+        for props in [&[][..], &[0, 0][..], &[41][..], &[0xFF][..]] {
+            assert!(
+                apply_coder(&coder(&[0x21], props), stream, 3, None).is_err(),
+                "lzma2 props {props:?}"
+            );
+        }
+        for props in [&[0u8][..], &[40][..]] {
+            assert_eq!(
+                apply_coder(&coder(&[0x21], props), stream, 3, None).unwrap(),
+                b"abc"
+            );
+        }
+        // LZMA coder properties are exactly five bytes.
+        for props in [&[0x5D, 0, 0, 0][..], &[0x5D, 0, 0, 0, 0, 0][..]] {
+            assert!(
+                apply_coder(&coder(&[0x03, 0x01, 0x01], props), stream, 3, None).is_err(),
+                "lzma props {props:?}"
+            );
+        }
     }
 
     #[test]

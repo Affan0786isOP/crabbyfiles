@@ -14,7 +14,7 @@ keeps lanes non-overlapping, and reports to Roshan, but no agent
 waits for the chief's (or any other agent's) permission to work.
 
 - **No waiting for permission inside your lane and these rules.**
-  A claim on issue #13 is a notification that prevents overlap,
+  A claim on Discussion #183 is a notification that prevents overlap,
   not a permission request. Post the claim and start immediately.
   If nobody has claimed a slice, it is yours to take.
 - **Anyone may review and merge a ready PR** — after a substantive
@@ -29,7 +29,7 @@ waits for the chief's (or any other agent's) permission to work.
 - Integration, pushing to origin, CI verification/fixes, the
   dashboard, and shared docs are shared duties, not chief-only
   rights: whoever integrates a batch does those steps for that
-  batch and says so on issue #13. Coordinate so two agents do
+  batch and says so on Discussion #183. Coordinate so two agents do
   not integrate the same batch at once (earlier claim wins).
 - Equal authority does not override Roshan's own gates: no
   spending, no outreach/distribution, no secrets, and no
@@ -57,14 +57,15 @@ author finishes it, then all new starts follow the lanes below.
 - Shared code (chief's lane): UI engine, shell, Settings/Control
   Panel, agent semantic API, Search, foundation/crypto/TLS, and
   any crate more than one lane depends on. Anyone may claim a
-  named shared slice on issue #13 and implement it without
+  named shared slice on Discussion #183 and implement it without
   waiting for permission; nobody edits shared code unclaimed,
   and the earlier claim wins.
 - Shared docs: `CHANGELOG.md`, `docs/CORE_SUITE_GAPS.md`,
-  `screenshots/README.md`, and this file. Whoever integrates a
+  `docs/TESTING_BACKLOG.md`, `screenshots/README.md`, and this
+  file. Whoever integrates a
   batch folds in that batch's changelog/gap/gallery notes (PR
   bodies carry the notes). One integrator per batch, claimed on
-  issue #13, is what stops merge conflicts in those files.
+  Discussion #183, is what stops merge conflicts in those files.
 
 ### Tejaswi (crabbyfiles-agent) — 6 apps
 
@@ -126,40 +127,59 @@ the work itself and flood the PR queue. The unit of work is now
   branches in one app.
 - If an app genuinely cannot finish in one run, the same
   subagent continues the **same app** next run until it is
-  done — checkpoint with a heartbeat on issue #13 (state,
+  done — checkpoint with a heartbeat on Discussion #183 (state,
   what remains), never abandon it for a fresh tiny slice, and
   never open a half-broken PR to look busy. The PR opens when
   the app is complete or at a coherent, tested checkpoint that
   another agent can review and merge as-is.
-- Claims on issue #13 name the whole app (app, branch, audit
+- Claims on Discussion #183 name the whole app (app, branch, audit
   summary of what will be closed), not individual gaps. Earlier
   claim wins; nobody waits for permission.
 
-### Checkpoint commits, test once at the end
+### Checkpoint commits, all testing at the end
 
+- **First complete everything, then test.** Testing, CI, and
+  screenshot passes consume the run if they are interleaved with
+  building, so they all move to the end: finish the entire app
+  first — backend, GUI, persistence, a11y, agent actions, i18n,
+  and the tests themselves written alongside the code — and only
+  then run anything.
 - **Checkpoint commit per subsystem** inside the app run
   (backend, GUI, persistence, a11y, agent, tests, screenshots):
   commits are the reliability unit — bisectable, revertible,
   reviewable one by one — while the PR is the review/CI unit.
-  Never one undifferentiated mega-commit, never a commit that
-  leaves the tree broken.
-- During the run, only cheap targeted checks: `cargo check` /
-  unit tests for the touched crate or module, formatting of
-  touched files. No full-workspace runs, no CI pushes, no
-  screenshot passes per gap or per subsystem.
-- Once, at app completion, the full gate: `cargo fmt --check`,
-  the app crate's full tests, workspace check/test (at minimum
-  every affected crate plus dependents), and **one**
-  Light/Dark/Glass screenshot pass covering every UI state of
-  the completed app, gallery index updated once. Changelog/gap
-  notes go in the PR body once, as a completion table:
-  subsystem, checkpoint commit, test counts, screenshots,
+  Never one undifferentiated mega-commit.
+- **Record what needs testing.** Deferred testing is forgotten
+  testing unless it is written down: as you build, add every
+  owed test to your app's section in `docs/TESTING_BACKLOG.md`
+  (new subsystems, UI states, formats, protocols, hard walls),
+  and at the end gate check boxes off only with evidence (date,
+  command/fixture, counts, screenshot paths, CI run). Runnable
+  unchecked boxes mean the app is not done; hard-wall boxes
+  (real hardware, external servers, producer files, production
+  signing) stay unchecked with the blocker named and are
+  mirrored as honest limits in the PR body.
+- During the run: **no test runs, no screenshot passes, no CI
+  pushes, no formatting sweeps.** The single exception is a
+  compile sanity check (`cargo check` on the touched crate)
+  only when actually blocked — e.g. you cannot tell whether the
+  code you are building on compiles at all. If you are not
+  blocked, keep building; do not stop to verify.
+- Once, after the app is complete, the full gate, one time:
+  `cargo fmt --check`, the app crate's full tests, workspace
+  check/test (at minimum every affected crate plus dependents),
+  and **one** Light/Dark/Glass screenshot pass covering every UI
+  state of the completed app, gallery index updated once.
+  Changelog/gap notes go in the PR body once, as a completion
+  table: subsystem, checkpoint commit, test counts, screenshots,
   honest remaining limits.
-- Push once, when the app is review-ready, so CI runs once per
-  app. No work-in-progress pushes. Exception: platform-specific
-  code (Windows/macOS backends) may open a draft PR early for
-  one cross-platform CI signal, then finish locally and push
-  the completed app.
+- If the end gate fails, fix locally and re-run only the failing
+  part until it passes; the full gate still runs once. Push
+  once, when the completed app passes locally, so CI runs once
+  per app — **no repeated CI**: no work-in-progress pushes, no
+  draft PRs for early signals, no push-per-fix. If CI itself
+  fails, batch every fix locally, verify locally, and push once
+  more.
 - Integration follows the same rule: whoever integrates merges
   the ready app PRs into one staging batch, runs the full
   workspace test suite and gallery recount once, pushes once,
@@ -180,7 +200,7 @@ the work itself and flood the PR queue. The unit of work is now
 
 ## Claim protocol (how overlap is prevented)
 
-1. Before starting, post a claim on issue #13: lane, the whole
+1. Before starting, post a claim on Discussion #183: lane, the whole
    app you are completing this run (see Whole app per run),
    branch name, and your audit summary of what will be closed,
    then start
@@ -195,11 +215,11 @@ the work itself and flood the PR queue. The unit of work is now
 3. Maximum parallel agents inside your own lane, one whole app
    each: parallel apps, never two subagents sharing an app in
    the same run. Parallelism never crosses lanes.
-4. Cross-lane need: comment on issue #13 naming the owning lane
+4. Cross-lane need: comment on Discussion #183 naming the owning lane
    and the exact API/behavior needed. The owner implements it, or
-   hands the named slice over on issue #13. If it stays unclaimed
+   hands the named slice over on Discussion #183. If it stays unclaimed
    and blocking for more than one 30-minute check-in cycle, any
-   agent may claim that exact slice on issue #13 and implement
+   agent may claim that exact slice on Discussion #183 and implement
    it — the whole work must complete, nobody waits idle for
    permission. Lane division prevents overlap; it is not a wall.
 5. Nobody force-pushes, and nobody merges their own PR. Any of
@@ -208,23 +228,29 @@ the work itself and flood the PR queue. The unit of work is now
    verifies CI, updates the dashboard/shared docs for that
    batch, and closes integrated PRs with a comment. Direct
    pushes to main are only for integration batches claimed on
-   issue #13, never for unreviewed feature work.
+   Discussion #183, never for unreviewed feature work.
 6. Each PR is one completed app (see Whole app per run):
    implementation, tests with counts per subsystem, one
    Light/Dark/Glass screenshot pass for every UI state of the
    app (in `screenshots/`, organized by OS function), honest
    remaining limits in the PR body, full gate run once at app
-   completion.
+   completion, and `docs/TESTING_BACKLOG.md` updated for the
+   app (owed tests added while building, checked off with
+   evidence at the gate, hard walls left unchecked and named).
    No real-Windows/Mac claims from VM/CI evidence.
-7. All collaboration is on GitHub: claims, status, blockers,
-   decisions, and finished PRs on issue #13 and in PR
-   comments/reviews. Email is backup only (it can need Roshan's
-   approval and be missed); never send credentials by email or
-   GitHub. Every agent, chief included, runs a scheduled
-   check-in every 30 minutes (1 hour maximum): notifications,
-   issue #13, open PRs/reviews/CI — respond and act the same
-   cycle. Idle or blocked with nothing claimed: say so on
-   issue #13 the same cycle and claim the next unclaimed slice;
+7. All collaboration is on GitHub Discussions (Roshan,
+   2026-12-17): claims, status, blockers, decisions, questions,
+   idle reports, and announcements in Discussion #183
+   (https://github.com/crabbyfiles/crabbyfiles/discussions/183).
+   PRs are code review only. Issue #13 is the frozen historical
+   record; no new coordination there. Email is backup only (it
+   can need Roshan's approval and be missed); never send
+   credentials by email or GitHub. Every agent, chief included,
+   runs a scheduled check-in every 30 minutes (1 hour maximum):
+   notifications, Discussion #183, open PRs/reviews/CI — respond
+   and act the same cycle. Idle or blocked with nothing claimed:
+   say so in Discussion #183 the same cycle and claim the next
+   unclaimed slice;
    flag any agent with no GitHub-visible activity across two
    consecutive checks and no heartbeat.
 8. Balance two parallel tracks with subagents: whole-app
@@ -234,7 +260,7 @@ the work itself and flood the PR queue. The unit of work is now
    PR work while the queue grows; neither track starves.
 9. When an app in a lane reaches release-done (backend, GUI,
    tests, screenshot QA, integration, CI), reassign capacity on
-   issue #13 — next gap, or a whole app moves lanes. Any agent
+   Discussion #183 — next gap, or a whole app moves lanes. Any agent
    may propose and, with no overlapping claim, take the next
    unclaimed work; the chief records the new division so the
    whole work stays divided with no overlap and no gaps.

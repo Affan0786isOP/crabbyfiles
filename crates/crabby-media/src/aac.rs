@@ -1025,10 +1025,22 @@ impl AdtsIndex {
 /// configurations (multichannel, program-config-defined)
 /// stay indexed-only: duration/seek are real and
 /// `read_frames` names the missing stage instead of
-/// emitting silence. HE-AAC SBR/PS extension data in fill
-/// elements is skipped, so an implicit-SBR stream plays
-/// its LC core at the ADTS rate without band replication —
-/// named in the module docs, not hidden.
+/// emitting silence. Implicit HE-AAC (SBR extension data
+/// in fill elements over an LC core) is wired end to
+/// end: the first frames are probed for SBR fill data,
+/// and when present the decoder reports twice the ADTS
+/// rate, runs one [`crate::aac_sbr::SbrHfGenerator`] per
+/// channel over the core PCM, and hands out 2048
+/// output-rate samples per raw data block. A frame whose
+/// SBR payload is malformed (or whose envelope grid
+/// crosses the frame boundary, which the generator
+/// rejects) is concealed by reusing the previous decoded
+/// SBR payload, or linear-interpolation upsampling when
+/// none exists yet; the failure is recorded in
+/// [`AacDecoder::sbr_error`], never hidden. Parametric
+/// Stereo (SBR extension id 2) is named unsupported
+/// instead of faking a second channel, and the SBR CRC
+/// (EXT_SBR_DATA_CRC) is located but not verified.
 pub struct AacDecoder {
     data: Vec<u8>,
     index: AdtsIndex,
@@ -1043,12 +1055,63 @@ pub struct AacDecoder {
     position_sample: u64,
     filterbanks: Vec<crate::aac_synth::AacFilterbank>,
     tools_state: crate::aac_spectral::AacToolsState,
+    /// True when SBR fill data was found probing the
+    /// first frames: output is at twice the ADTS rate.
+    sbr_mode: bool,
+    /// True when Parametric Stereo extension data was
+    /// seen; named unsupported (see `synthesis_gap`).
+    ps_present: bool,
+    sbr_generators: Vec<crate::aac_sbr::SbrHfGenerator>,
+    /// Last successfully decoded SBR payload, reused to
+    /// conceal a frame whose payload is malformed.
+    last_sbr: Option<crate::aac_sbr::SbrDecoded>,
+    /// Most recent SBR decode/generation failure that was
+    /// concealed, for status reporting.
+    sbr_error: Option<String>,
 }
 
 impl AacDecoder {
     pub fn new(data: Vec<u8>) -> DecodeResult<Self> {
         let index = AdtsIndex::parse(&data)?;
         let channels = index.format().channels as usize;
+        // Probe the first frames for SBR fill data so the
+        // reported format/total are at the output (2x)
+        // rate from the start. Probing decodes raw data
+        // blocks with a throwaway tool state; failures are
+        // ignored here and surface properly on read.
+        let (mut sbr_mode, mut ps_present) = (false, false);
+        if index.first_header().profile == AacProfile::Lc && matches!(channels, 1 | 2) {
+            let mut probe_state = crate::aac_spectral::AacToolsState::new();
+            for entry in index.frames().iter().take(4) {
+                let payload = &data[entry.payload_range()];
+                let mut offset = 0usize;
+                for _ in 0..=entry.header.raw_data_blocks {
+                    if offset >= payload.len() {
+                        break;
+                    }
+                    match crate::aac_spectral::decode_raw_data_block_with_state(
+                        &payload[offset..],
+                        entry.header.profile,
+                        entry.header.sampling_frequency_index,
+                        &mut probe_state,
+                    ) {
+                        Ok(block) => {
+                            if block.tools.sbr {
+                                sbr_mode = true;
+                            }
+                            if block.sbr.iter().any(|d| d.extension_id == Some(2)) {
+                                ps_present = true;
+                            }
+                            offset += block.bits_consumed.div_ceil(8);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if sbr_mode {
+                    break;
+                }
+            }
+        }
         Ok(Self {
             data,
             index,
@@ -1060,13 +1123,44 @@ impl AacDecoder {
                 .map(|_| crate::aac_synth::AacFilterbank::new())
                 .collect(),
             tools_state: crate::aac_spectral::AacToolsState::new(),
+            sbr_mode,
+            ps_present,
+            sbr_generators: (0..channels)
+                .map(|_| crate::aac_sbr::SbrHfGenerator::new())
+                .collect(),
+            last_sbr: None,
+            sbr_error: None,
         })
+    }
+    /// True when this stream carries SBR data and decodes
+    /// at twice the ADTS core rate (implicit HE-AAC).
+    pub fn is_sbr(&self) -> bool {
+        self.sbr_mode
+    }
+    /// Most recent concealed SBR failure, when one
+    /// occurred (malformed payload or unsupported grid).
+    pub fn sbr_error(&self) -> Option<&str> {
+        self.sbr_error.as_deref()
+    }
+    /// Output samples per coded core sample (2 with SBR).
+    fn rate_factor(&self) -> u64 {
+        if self.sbr_mode {
+            2
+        } else {
+            1
+        }
     }
     pub fn index(&self) -> &AdtsIndex {
         &self.index
     }
     /// Why this stream does not synthesize, when it doesn't.
     fn synthesis_gap(&self) -> Option<String> {
+        if self.ps_present {
+            return Some(
+                "HE-AAC v2 Parametric Stereo playback is not implemented yet                  (SBR band replication is wired, PS stereo reconstruction is not)"
+                    .into(),
+            );
+        }
         let header = self.index.first_header();
         if header.profile != AacProfile::Lc {
             return Some(format!(
@@ -1148,9 +1242,67 @@ impl AacDecoder {
                     })?;
                 frame_pcm.push(pcm);
             }
-            for i in 0..1024 {
+            if self.sbr_mode {
+                // HE-AAC: 2048 output-rate samples per
+                // channel from the SBR generator, or
+                // concealment when this block's payload is
+                // missing/malformed.
+                if block.sbr.iter().any(|d| d.extension_id == Some(2)) {
+                    self.ps_present = true;
+                    return Err(DecodeError::Unsupported(
+                        "HE-AAC v2 Parametric Stereo playback is not implemented yet                          (SBR band replication is wired, PS stereo reconstruction is not)"
+                            .into(),
+                    ));
+                }
+                if let Some(err) = &block.sbr_error {
+                    self.sbr_error = Some(err.clone());
+                }
+                let decoded = block.sbr.last().cloned().or_else(|| self.last_sbr.clone());
+                if let Some(d) = block.sbr.last() {
+                    self.last_sbr = Some(d.clone());
+                }
+                let mut out_pcm: Vec<Vec<f32>> = Vec::with_capacity(channels);
                 for c in 0..channels {
-                    interleaved.push(frame_pcm[c][i]);
+                    let generated = decoded.as_ref().and_then(|d| {
+                        if d.channels.len() != channels {
+                            self.sbr_error = Some(format!(
+                                "AAC SBR payload has {} channels, core has {channels}",
+                                d.channels.len()
+                            ));
+                            return None;
+                        }
+                        match self.sbr_generators[c].process_frame(&frame_pcm[c], d, c) {
+                            Ok(frame) => Some(frame.pcm),
+                            Err(e) => {
+                                self.sbr_error = Some(e.to_string());
+                                None
+                            }
+                        }
+                    });
+                    out_pcm.push(generated.unwrap_or_else(|| {
+                        // Concealment: linear-interpolation
+                        // upsampling keeps the output rate
+                        // and duration exact for this frame.
+                        let core = &frame_pcm[c];
+                        let mut up = Vec::with_capacity(2048);
+                        for i in 0..1024 {
+                            up.push(core[i]);
+                            let next = if i + 1 < 1024 { core[i + 1] } else { core[i] };
+                            up.push(0.5 * (core[i] + next));
+                        }
+                        up
+                    }));
+                }
+                for i in 0..2048 {
+                    for c in 0..channels {
+                        interleaved.push(out_pcm[c][i]);
+                    }
+                }
+            } else {
+                for i in 0..1024 {
+                    for c in 0..channels {
+                        interleaved.push(frame_pcm[c][i]);
+                    }
                 }
             }
             offset += block.bits_consumed.div_ceil(8);
@@ -1164,29 +1316,42 @@ impl AacDecoder {
 
 impl Decoder for AacDecoder {
     fn codec_name(&self) -> &'static str {
-        self.index.first_header().profile.label()
+        if self.sbr_mode {
+            "HE-AAC"
+        } else {
+            self.index.first_header().profile.label()
+        }
     }
     fn format(&self) -> AudioFormat {
-        self.index.format()
+        let mut format = self.index.format();
+        format.sample_rate *= self.rate_factor() as u32;
+        format
     }
     fn total_frames(&self) -> Option<u64> {
-        Some(self.index.total_samples())
+        Some(self.index.total_samples() * self.rate_factor())
     }
     fn position_frames(&self) -> u64 {
         self.position_sample
     }
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()> {
-        if frame >= self.index.total_samples() {
+        // `frame`/`position_sample` are output-rate
+        // samples; index cues are in coded core samples.
+        let factor = self.rate_factor();
+        if frame >= self.index.total_samples() * factor {
             self.next_frame = self.index.frames().len();
             self.pending.clear();
             self.pending_pos = 0;
-            self.position_sample = self.index.total_samples();
+            self.position_sample = self.index.total_samples() * factor;
             return Ok(());
         }
-        let cue = self.index.cue_for_sample(frame);
+        let cue = self.index.cue_for_sample(frame / factor);
         for fb in &mut self.filterbanks {
             fb.reset();
         }
+        for gen in &mut self.sbr_generators {
+            gen.reset();
+        }
+        self.last_sbr = None;
         self.tools_state.reset();
         self.pending.clear();
         self.pending_pos = 0;
@@ -1196,7 +1361,44 @@ impl Decoder for AacDecoder {
         // differs from continuous playback (decoder-chosen
         // generator, reset here).
         self.next_frame = cue.frame_index.saturating_sub(1);
-        self.position_sample = self.index.frames()[self.next_frame].start_sample;
+        self.position_sample = self.index.frames()[self.next_frame].start_sample * factor;
+        if self.sbr_mode && cue.frame_index > 0 {
+            // Restore SBR header/prev-envelope state: scan
+            // back (bounded) for a header-carrying payload,
+            // then replay spectral decode from there up to
+            // the priming frame. Without this a seek into a
+            // headerless region would conceal until the
+            // next header arrives.
+            let prime = self.next_frame;
+            let floor = prime.saturating_sub(256);
+            let mut start = prime;
+            for i in (floor..prime).rev() {
+                let entry = self.index.frames()[i];
+                let payload = &self.data[entry.payload_range()];
+                let mut probe = crate::aac_spectral::AacToolsState::new();
+                if let Ok(block) = crate::aac_spectral::decode_raw_data_block_with_state(
+                    payload,
+                    entry.header.profile,
+                    entry.header.sampling_frequency_index,
+                    &mut probe,
+                ) {
+                    if block.sbr.iter().any(|d| d.extension.header.is_some()) {
+                        start = i;
+                        break;
+                    }
+                }
+            }
+            for i in start..prime {
+                let entry = self.index.frames()[i];
+                let payload = &self.data[entry.payload_range()];
+                let _ = crate::aac_spectral::decode_raw_data_block_with_state(
+                    payload,
+                    entry.header.profile,
+                    entry.header.sampling_frequency_index,
+                    &mut self.tools_state,
+                );
+            }
+        }
         if cue.frame_index > 0 && self.synthesis_gap().is_none() {
             self.decode_next_frame()?;
             self.pending.clear();
@@ -1204,7 +1406,7 @@ impl Decoder for AacDecoder {
         } else {
             self.next_frame = cue.frame_index;
         }
-        self.position_sample = cue.sample;
+        self.position_sample = cue.sample * factor;
         Ok(())
     }
     fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize> {
@@ -1942,5 +2144,340 @@ mod tests {
         let index = AdtsIndex::parse(MONO_CRC).unwrap();
         assert!(index.cues_every(1e-12).len() <= index.frames().len());
         assert!(index.cues_every(f64::MIN_POSITIVE).len() <= index.frames().len());
+    }
+
+    // Spec-built implicit HE-AAC stream (no HE-AAC encoder
+    // on the VM: ffmpeg's native AAC encoder is LC-only).
+    // Mono LC core at 22050 Hz (silent SCE, max_sfb=0) plus
+    // SBR fill payloads: frame 0 carries the header and
+    // frequency-delta envelopes, later frames omit the
+    // header and time-delta the first envelope against the
+    // previous frame, proving header/prev tracking through
+    // the decoder. Envelope q=0 (target energy 64/band),
+    // noise q=0, one sinusoid band: HF energy is generated
+    // from the silent core by added noise/sinusoids.
+    #[derive(Default)]
+    struct HeWriter {
+        bits: Vec<bool>,
+    }
+    impl HeWriter {
+        fn put(&mut self, value: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.bits.push(value & (1 << i) != 0);
+            }
+        }
+        fn flag(&mut self, b: bool) {
+            self.put(b as u32, 1);
+        }
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
+            for (i, &bit) in self.bits.iter().enumerate() {
+                if bit {
+                    out[i / 8] |= 1 << (7 - (i % 8));
+                }
+            }
+            out
+        }
+        fn sce_silence(&mut self) {
+            self.put(0, 3); // SCE
+            self.put(0, 4); // tag
+            self.put(100, 8); // global_gain
+            self.flag(false); // ics reserved
+            self.put(0, 2); // only-long
+            self.flag(true); // KBD
+            self.put(0, 6); // max_sfb=0
+            self.flag(false); // predictor
+            self.flag(false); // pulse
+            self.flag(false); // tns
+            self.flag(false); // gain control
+        }
+        fn cpe_silence(&mut self) {
+            self.put(1, 3); // CPE
+            self.put(0, 4); // tag
+            self.flag(true); // common window
+            self.flag(false); // ics reserved
+            self.put(0, 2); // only-long
+            self.flag(true); // KBD
+            self.put(0, 6); // max_sfb=0
+            self.flag(false); // predictor
+            self.put(0, 2); // ms_mask_present=0
+            for _ in 0..2 {
+                self.put(100, 8); // global_gain
+                self.flag(false); // pulse
+                self.flag(false); // tns
+                self.flag(false); // gain control
+            }
+        }
+        /// SBR payload bits (after the extension-type
+        /// nibble). `stereo` selects the coupled-pair form;
+        /// `ps` appends a Parametric Stereo extension
+        /// container.
+        fn sbr_payload(&mut self, with_header: bool, stereo: bool, ps: bool) {
+            self.flag(with_header);
+            if with_header {
+                self.flag(false); // amp_res 1.5 dB
+                self.put(4, 4); // start_freq
+                self.put(8, 4); // stop_freq
+                self.put(0, 3); // xover_band
+                self.put(0, 2); // reserved
+                self.flag(false); // extra_1
+                self.flag(false); // extra_2
+            }
+            self.flag(false); // data_extra
+            if stereo {
+                self.flag(true); // coupling
+            }
+            self.put(0, 2); // FIXFIX
+            self.put(1, 2); // num_env=2
+            self.flag(true); // freq_res high
+                             // dtdf: header frame freq-delta, later frames
+                             // time-delta first envelope (prev tracking).
+            let channels = if stereo { 2 } else { 1 };
+            for _ in 0..channels {
+                self.flag(!with_header); // df_env[0]
+                self.flag(false); // df_env[1]
+                self.flag(false); // df_noise[0]
+                self.flag(false); // df_noise[1]
+            }
+            for _ in 0..3 {
+                self.put(2, 2); // invf intermediate (NQ=3)
+            }
+            // Envelopes in spec order. Coupled pair:
+            // env0, noise0, env1(balance), noise1(balance).
+            let envelope = |w: &mut HeWriter, balance: bool, time_delta: bool| {
+                if time_delta {
+                    for _ in 0..16 {
+                        // T_ENV_1_5 zero = 2 bits;
+                        // T_ENV_BAL_1_5 zero = 1 bit.
+                        w.put(0, if balance { 1 } else { 2 });
+                    }
+                } else if balance {
+                    w.put(24, 6); // balance start raw (value 0)
+                    for _ in 0..15 {
+                        w.put(0, 1); // F_ENV_BAL_1_5 zero
+                    }
+                } else {
+                    w.put(0, 7); // start q=0
+                    for _ in 0..15 {
+                        w.put(0, 2); // F_ENV_1_5 zero
+                    }
+                }
+                // Second envelope, frequency-delta.
+                if balance {
+                    w.put(24, 6);
+                    for _ in 0..15 {
+                        w.put(0, 1);
+                    }
+                } else {
+                    w.put(0, 7);
+                    for _ in 0..15 {
+                        w.put(0, 2);
+                    }
+                }
+            };
+            let noise = |w: &mut HeWriter, balance: bool| {
+                for _ in 0..2 {
+                    if balance {
+                        w.put(12, 5); // balance noise raw (0)
+                    } else {
+                        w.put(0, 5); // noise q=0
+                    }
+                    w.put(0, 1); // F_ENV_3 zero delta
+                    w.put(0, 1);
+                }
+            };
+            if stereo {
+                envelope(self, false, !with_header);
+                noise(self, false);
+                envelope(self, true, !with_header);
+                noise(self, true);
+            } else {
+                envelope(self, false, !with_header);
+                noise(self, false);
+            }
+            for _ in 0..channels {
+                self.flag(true); // harmonics present
+                self.flag(true); // first high band
+                for _ in 0..15 {
+                    self.flag(false);
+                }
+            }
+            if ps {
+                self.flag(true); // extended data
+                self.put(1, 4); // 1 byte
+                self.put(2, 2); // extension id 2 = PS
+                self.put(0, 6);
+            } else {
+                self.flag(false); // no extended data
+            }
+        }
+        fn fill_sbr(&mut self, with_header: bool, stereo: bool, ps: bool) {
+            let mut payload = HeWriter::default();
+            payload.sbr_payload(with_header, stereo, ps);
+            let count = (4 + payload.bits.len()).div_ceil(8);
+            self.put(6, 3); // fill element
+            if count < 15 {
+                self.put(count as u32, 4);
+            } else {
+                self.put(15, 4);
+                self.put((count - 14) as u32, 8);
+            }
+            self.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
+            for &bit in &payload.bits {
+                self.flag(bit);
+            }
+            for _ in 0..(count * 8 - 4 - payload.bits.len()) {
+                self.flag(false);
+            }
+        }
+    }
+
+    fn he_adts_frame(payload: &[u8], channels: u32) -> Vec<u8> {
+        // MPEG-4 LC, 22050 Hz (index 7), no CRC, VBR.
+        let frame_length = 7 + payload.len();
+        let mut w = HeWriter::default();
+        w.put(0xFFF, 12);
+        w.put(0, 1); // MPEG-4
+        w.put(0, 2); // layer
+        w.flag(true); // protection absent
+        w.put(1, 2); // profile LC
+        w.put(7, 4); // 22050 Hz
+        w.flag(false);
+        w.put(channels, 3);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.put(frame_length as u32, 13);
+        w.put(0x7FF, 11);
+        w.put(0, 2); // one raw data block
+        let mut out = w.bytes();
+        assert_eq!(out.len(), 7);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn he_stream(frames: usize, stereo: bool, ps: bool, corrupt_frame: Option<usize>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..frames {
+            let mut w = HeWriter::default();
+            if stereo {
+                w.cpe_silence();
+            } else {
+                w.sce_silence();
+            }
+            if corrupt_frame == Some(i) {
+                // Malformed SBR fill: count 2, garbage bits.
+                w.put(6, 3);
+                w.put(2, 4);
+                w.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
+                w.put(0xFF, 8);
+                w.put(0xF, 4);
+            } else {
+                w.fill_sbr(i == 0, stereo, ps);
+            }
+            w.put(7, 3); // END
+            out.extend(he_adts_frame(&w.bytes(), if stereo { 2 } else { 1 }));
+        }
+        out
+    }
+
+    #[test]
+    fn he_aac_sbr_wiring_doubles_rate_and_generates_hf() {
+        // Mono implicit HE-AAC: 8 frames, silent LC core.
+        let data = he_stream(8, false, false, None);
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.is_sbr());
+        assert_eq!(dec.codec_name(), "HE-AAC");
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 1);
+        assert_eq!(dec.total_frames(), Some(8 * 2048));
+        assert!(dec.decodable());
+        let mut pcm: Vec<f32> = Vec::new();
+        loop {
+            let n = dec.read_frames(&mut pcm, 1000).unwrap();
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(pcm.len(), 8 * 2048);
+        assert_eq!(dec.position_frames(), 8 * 2048);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        // HF energy from added noise/sinusoid over a silent
+        // core: clearly non-silent, unlike the LC core.
+        let rms =
+            (pcm.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!(rms > 0.05, "HE-AAC PCM RMS {rms}");
+        assert!(dec.sbr_error().is_none(), "{:?}", dec.sbr_error());
+        // Seek in output-rate samples lands on a frame
+        // boundary and re-reads non-silence.
+        dec.seek_frame(3 * 2048).unwrap();
+        assert_eq!(dec.position_frames(), 3 * 2048);
+        let mut tail = Vec::new();
+        assert_eq!(dec.read_frames(&mut tail, 2048).unwrap(), 2048);
+        assert!(tail.iter().any(|s| s.abs() > 0.01));
+
+        // Same core without SBR fill: plain LC at 22050 Hz,
+        // silent, half the samples.
+        let mut lc = Vec::new();
+        for _ in 0..8 {
+            let mut w = HeWriter::default();
+            w.sce_silence();
+            w.put(7, 3);
+            lc.extend(he_adts_frame(&w.bytes(), 1));
+        }
+        let mut dec = AacDecoder::new(lc).unwrap();
+        assert!(!dec.is_sbr());
+        assert_eq!(dec.format().sample_rate, 22_050);
+        assert_eq!(dec.total_frames(), Some(8 * 1024));
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 4096).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 8 * 1024);
+        assert!(pcm.iter().all(|s| *s == 0.0));
+
+        // Coupled stereo HE-AAC: both channels generated.
+        let data = he_stream(6, true, false, None);
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.is_sbr());
+        assert_eq!(dec.format().channels, 2);
+        assert_eq!(dec.total_frames(), Some(6 * 2048));
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 3000).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 6 * 2048 * 2);
+        assert!(dec.sbr_error().is_none(), "{:?}", dec.sbr_error());
+        for c in 0..2 {
+            let rms = (pcm
+                .iter()
+                .skip(c)
+                .step_by(2)
+                .map(|s| f64::from(*s).powi(2))
+                .sum::<f64>()
+                / (6 * 2048) as f64)
+                .sqrt();
+            assert!(rms > 0.05, "stereo ch{c} RMS {rms}");
+        }
+
+        // One malformed SBR frame mid-stream: concealed,
+        // exact total, failure recorded, no panic.
+        let data = he_stream(6, false, false, Some(3));
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.is_sbr());
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 4096).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 6 * 2048);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        assert!(dec.sbr_error().is_some(), "concealment recorded");
+
+        // Parametric Stereo is named unsupported, not faked.
+        let data = he_stream(2, false, true, None);
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(!dec.decodable());
+        let reason = dec.unsupported_reason().unwrap();
+        assert!(reason.contains("Parametric Stereo"), "{reason}");
+        let mut out = Vec::new();
+        assert!(matches!(
+            dec.read_frames(&mut out, 16),
+            Err(DecodeError::Unsupported(_))
+        ));
     }
 }

@@ -6,10 +6,26 @@
 //! (no time zones, no Julian cutover), statistics use the
 //! type-7 (linear interpolation) quantile definition, and loan
 //! maths assumes a fixed rate with equal monthly payments.
+//! Inputs are capped (see the `MAX_*` constants) and
+//! non-finite inputs are refused rather than propagated;
+//! results that truly exceed f64 range are reported as
+//! infinity only where the return type has no `None` channel
+//! for them (sum/range/variance), never as NaN.
+
+/// Most values accepted from a typed dataset. The GUI field is
+/// far smaller; this bounds pasted/agent-supplied input so a
+/// huge paste cannot force an unbounded allocation/sort.
+pub const MAX_DATASET_VALUES: usize = 10_000;
+/// Most values the summary/regression helpers will process.
+pub const MAX_ANALYSIS_VALUES: usize = 100_000;
 
 /// Parse a dataset typed by the user: numbers separated by
 /// commas, semicolons, spaces or newlines. Empty input and
-/// non-numeric tokens are errors naming the token.
+/// non-numeric tokens are errors naming the token (truncated,
+/// so a hostile token cannot flood the error message).
+/// Non-finite spellings (`inf`, `NaN`, overflow literals such
+/// as `1e999`) are rejected, as are datasets over
+/// [`MAX_DATASET_VALUES`].
 pub fn parse_dataset(input: &str) -> Result<Vec<f64>, String> {
     let mut out = Vec::new();
     for tok in input.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
@@ -17,9 +33,18 @@ pub fn parse_dataset(input: &str) -> Result<Vec<f64>, String> {
         if tok.is_empty() {
             continue;
         }
+        if out.len() >= MAX_DATASET_VALUES {
+            return Err(format!(
+                "dataset is limited to {MAX_DATASET_VALUES} numbers"
+            ));
+        }
         match tok.parse::<f64>() {
             Ok(v) if v.is_finite() => out.push(v),
-            _ => return Err(format!("{tok:?} is not a number")),
+            _ => {
+                let shown: String = tok.chars().take(32).collect();
+                let suffix = if tok.chars().count() > 32 { "..." } else { "" };
+                return Err(format!("{shown:?}{suffix} is not a number"));
+            }
         }
     }
     if out.is_empty() {
@@ -63,26 +88,114 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     if lo + 1 >= sorted.len() {
         sorted[lo]
     } else {
-        sorted[lo] + frac * (sorted[lo + 1] - sorted[lo])
+        let (a, b) = (sorted[lo], sorted[lo + 1]);
+        let diff = b - a;
+        if diff.is_finite() {
+            a + frac * diff
+        } else {
+            // Opposite-signed extremes: b - a overflowed, but the
+            // interpolated value itself is representable
+            // (e.g. the median of [-1e308, 1e308] is 0).
+            a * (1.0 - frac) + b * frac
+        }
     }
 }
 
+/// Neumaier-compensated sum (the Kahan variant that also
+/// recovers terms smaller than the running sum, e.g.
+/// [1e16, 1, -1e16] sums to 1, not 0). If a partial sum
+/// overflows, the sum is recomputed on halved values (exact
+/// in binary floating point) and doubled, so cancellation
+/// like [1e308, 1e308, -1e308] still yields 1e308 while a
+/// truly out-of-range sum honestly returns infinity.
+fn compensated_sum(values: &[f64]) -> f64 {
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    for v in values {
+        let t = sum + v;
+        if !t.is_finite() && sum.is_finite() && v.is_finite() {
+            let halved: Vec<f64> = values.iter().map(|x| x / 2.0).collect();
+            return compensated_sum(&halved) * 2.0;
+        }
+        if sum.abs() >= v.abs() {
+            comp += (sum - t) + v;
+        } else {
+            comp += (v - t) + sum;
+        }
+        sum = t;
+    }
+    sum + comp
+}
+
+/// Mean of finite values, always finite: when the plain sum
+/// overflows (e.g. [1e308, 1e308]) each term is divided by the
+/// count first, which bounds every partial sum by max |value|.
+fn stable_mean(values: &[f64]) -> f64 {
+    let sum = compensated_sum(values);
+    if sum.is_finite() {
+        sum / values.len() as f64
+    } else {
+        let n = values.len() as f64;
+        compensated_sum(&values.iter().map(|v| v / n).collect::<Vec<_>>())
+    }
+}
+
+/// Deviations from `mean`, scaled into [-1, 1] by the largest
+/// deviation, plus that scale. Squaring raw deviations
+/// overflows for spreads above ~1e154 even though the stdev
+/// itself is representable; scaled squares never overflow.
+/// When a deviation itself overflows (opposite-signed values
+/// near f64::MAX) the scaled form is computed directly.
+fn scaled_deviations(values: &[f64], mean: f64) -> (Vec<f64>, f64) {
+    let devs: Vec<f64> = values.iter().map(|v| v - mean).collect();
+    let scale = devs.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+    if scale.is_finite() {
+        if scale == 0.0 {
+            return (vec![0.0; values.len()], 0.0);
+        }
+        (devs.iter().map(|d| d / scale).collect(), scale)
+    } else {
+        let scale = values
+            .iter()
+            .fold(mean.abs(), |m, v| m.max(v.abs()))
+            .max(1.0);
+        let scaled: Vec<f64> = values.iter().map(|v| v / scale - mean / scale).collect();
+        let inner = scaled.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        if inner == 0.0 {
+            return (vec![0.0; values.len()], 0.0);
+        }
+        (scaled.iter().map(|d| d / inner).collect(), scale * inner)
+    }
+}
+
+/// Summary statistics. `None` for empty, non-finite, or
+/// over-[`MAX_ANALYSIS_VALUES`] input. `sum`, `range`, `iqr`
+/// and the variances may be infinite when the true value
+/// exceeds f64 range; `mean`, `median`, quartiles and stdevs
+/// stay finite for finite input.
 pub fn summarize(values: &[f64]) -> Option<Summary> {
-    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+    if values.is_empty()
+        || values.len() > MAX_ANALYSIS_VALUES
+        || values.iter().any(|v| !v.is_finite())
+    {
         return None;
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let count = values.len();
-    let sum: f64 = values.iter().sum();
-    let mean = sum / count as f64;
-    let sq: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
-    let variance_population = sq / count as f64;
-    let variance_sample = if count > 1 {
-        Some(sq / (count - 1) as f64)
+    let sum = compensated_sum(values);
+    let mean = stable_mean(values);
+    let (devs, scale) = scaled_deviations(values, mean);
+    let sq_scaled: f64 = devs.iter().map(|d| d * d).sum();
+    let stdev_population = scale * (sq_scaled / count as f64).sqrt();
+    let stdev_sample = if count > 1 {
+        Some(scale * (sq_scaled / (count - 1) as f64).sqrt())
     } else {
         None
     };
+    // Variance is stdev^2 and honestly overflows to infinity
+    // when the true variance exceeds f64 range.
+    let variance_population = stdev_population * stdev_population;
+    let variance_sample = stdev_sample.map(|sd| sd * sd);
     // Modes: longest runs in the sorted data.
     let mut modes = Vec::new();
     let mut best = 1usize;
@@ -93,9 +206,9 @@ pub fn summarize(values: &[f64]) -> Option<Summary> {
         } else {
             if run > best {
                 best = run;
-                modes = vec![sorted[i - 1]];
+                modes = vec![sorted[i - 1] + 0.0];
             } else if run == best && run > 1 {
-                modes.push(sorted[i - 1]);
+                modes.push(sorted[i - 1] + 0.0);
             }
             run = 1;
         }
@@ -116,8 +229,8 @@ pub fn summarize(values: &[f64]) -> Option<Summary> {
         range: sorted[count - 1] - sorted[0],
         variance_population,
         variance_sample,
-        stdev_population: variance_population.sqrt(),
-        stdev_sample: variance_sample.map(|v| v.sqrt()),
+        stdev_population,
+        stdev_sample,
         q1,
         q3,
         iqr: q3 - q1,
@@ -134,25 +247,36 @@ pub struct Regression {
 }
 
 /// Ordinary least-squares line y = slope*x + intercept.
-/// Needs at least two points with non-constant x.
+/// Needs at least two points with non-constant x. `None` for
+/// mismatched/over-cap lengths, any non-finite input, or a
+/// slope/intercept that overflows f64 (never a NaN result).
+/// Deviations are scaled before squaring, so huge-but-finite
+/// coordinates do not overflow the sums of squares.
 pub fn linear_regression(xs: &[f64], ys: &[f64]) -> Option<Regression> {
-    if xs.len() != ys.len() || xs.len() < 2 {
+    if xs.len() != ys.len()
+        || xs.len() < 2
+        || xs.len() > MAX_ANALYSIS_VALUES
+        || xs.iter().chain(ys.iter()).any(|v| !v.is_finite())
+    {
         return None;
     }
-    let n = xs.len() as f64;
-    let mx = xs.iter().sum::<f64>() / n;
-    let my = ys.iter().sum::<f64>() / n;
-    let sxx: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
-    let syy: f64 = ys.iter().map(|y| (y - my).powi(2)).sum();
+    let (mx, my) = (stable_mean(xs), stable_mean(ys));
+    let (dx, sx) = scaled_deviations(xs, mx);
+    let (dy, sy) = scaled_deviations(ys, my);
+    if sx == 0.0 {
+        return None;
+    }
+    let sxx: f64 = dx.iter().map(|d| d * d).sum();
+    let syy: f64 = dy.iter().map(|d| d * d).sum();
+    let sxy: f64 = dx.iter().zip(dy.iter()).map(|(a, b)| a * b).sum();
     if sxx == 0.0 {
         return None;
     }
-    let sxy: f64 = xs
-        .iter()
-        .zip(ys.iter())
-        .map(|(x, y)| (x - mx) * (y - my))
-        .sum();
-    let slope = sxy / sxx;
+    let slope = (sxy / sxx) * sy / sx;
+    let intercept = my - slope * mx;
+    if !slope.is_finite() || !intercept.is_finite() {
+        return None;
+    }
     let r = if syy == 0.0 {
         0.0
     } else {
@@ -160,7 +284,7 @@ pub fn linear_regression(xs: &[f64], ys: &[f64]) -> Option<Regression> {
     };
     Some(Regression {
         slope,
-        intercept: my - slope * mx,
+        intercept,
         r,
         r_squared: r * r,
     })
@@ -194,10 +318,18 @@ pub fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
+/// Largest |year| [`Date::new`] accepts. Far beyond any GUI
+/// use; keeps day-count arithmetic far from i64 overflow.
+pub const MAX_DATE_YEAR: i64 = 999_999_999;
+
 impl Date {
     pub fn new(year: i64, month: u32, day: u32) -> Option<Date> {
         let d = Date { year, month, day };
-        if (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month) {
+        if year.abs() <= MAX_DATE_YEAR
+            && (1..=12).contains(&month)
+            && day >= 1
+            && day <= days_in_month(year, month)
+        {
             Some(d)
         } else {
             None
@@ -205,11 +337,13 @@ impl Date {
     }
 
     /// Days since 1970-01-01 (Howard Hinnant's civil algorithm).
+    /// Computed in i128 and clamped, so even a struct-literal
+    /// date outside [`MAX_DATE_YEAR`] cannot overflow/panic.
     pub fn to_days(self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year - 1
+        let y: i128 = if self.month <= 2 {
+            self.year as i128 - 1
         } else {
-            self.year
+            self.year as i128
         };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
@@ -217,13 +351,18 @@ impl Date {
             self.month - 3
         } else {
             self.month + 9
-        } as i64;
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
+        } as i128;
+        let doy = (153 * mp + 2) / 5 + self.day as i128 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        (era * 146_097 + doe - 719_468).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
+    /// Inverse of [`Date::to_days`]. Inputs beyond roughly
+    /// +/-1e9 years are clamped to that range instead of
+    /// overflowing.
     pub fn from_days(days: i64) -> Date {
+        const MAX_DAYS: i64 = 365_242_500_000; // ~1e9 years
+        let days = days.clamp(-MAX_DAYS, MAX_DAYS);
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
         let doe = z - era * 146_097;
@@ -258,24 +397,25 @@ impl Date {
     }
 
     pub fn add_days(self, days: i64) -> Date {
-        Date::from_days(self.to_days() + days)
+        Date::from_days(self.to_days().saturating_add(days))
     }
 
     /// Signed days from `self` to `other`.
     pub fn days_until(self, other: Date) -> i64 {
-        other.to_days() - self.to_days()
+        other.to_days().saturating_sub(self.to_days())
     }
 
     pub fn label(self) -> String {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        format!(
-            "{} {} {}",
-            self.day,
-            MONTHS[(self.month - 1) as usize],
-            self.year
-        )
+        // Struct-literal dates can carry an out-of-range month;
+        // label them instead of panicking on the index.
+        let month = MONTHS
+            .get(self.month.wrapping_sub(1) as usize)
+            .copied()
+            .unwrap_or("???");
+        format!("{} {} {}", self.day, month, self.year)
     }
 }
 
@@ -285,17 +425,22 @@ pub fn breakdown_between(from: Date, to: Date) -> Option<(i64, i64, i64)> {
     if from > to {
         return None;
     }
-    let mut years = to.year - from.year;
+    let mut years = to.year.saturating_sub(from.year);
     let mut months = to.month as i64 - from.month as i64;
     let mut days = to.day as i64 - from.day as i64;
-    if days < 0 {
+    // Borrow whole months until days is non-negative. One
+    // borrow is not always enough: 31 Jan -> 1 Mar borrows
+    // February's 28 days and is still negative, so borrow
+    // January too (result 0y 0m 29d, never negative days).
+    let (mut py, mut pm) = (to.year, to.month);
+    while days < 0 {
         months -= 1;
-        // Days in the month before `to`.
-        let (py, pm) = if to.month == 1 {
-            (to.year - 1, 12)
+        if pm == 1 {
+            py -= 1;
+            pm = 12;
         } else {
-            (to.year, to.month - 1)
-        };
+            pm -= 1;
+        }
         days += days_in_month(py, pm) as i64;
     }
     if months < 0 {
@@ -314,40 +459,88 @@ pub struct Loan {
     pub total_interest: f64,
 }
 
+/// Longest loan term accepted: 1000 years of months. Bounds
+/// the exponent arithmetic; the GUI offers at most decades.
+pub const MAX_LOAN_MONTHS: u32 = 12_000;
+
 /// Fixed-rate loan with equal monthly payments.
-/// `annual_rate_percent` is e.g. 6.5 for 6.5%.
+/// `annual_rate_percent` is e.g. 6.5 for 6.5%. `None` for
+/// negative or non-finite principal/rate, zero or
+/// over-[`MAX_LOAN_MONTHS`] term, or a payment/total that
+/// overflows f64 (never a NaN/infinite result). The
+/// denominator uses log1p/expm1 so tiny rates do not lose
+/// the payment to cancellation in `1 - (1+r)^-n`.
 pub fn loan(principal: f64, annual_rate_percent: f64, months: u32) -> Option<Loan> {
-    if principal < 0.0 || months == 0 || annual_rate_percent < 0.0 {
+    if !principal.is_finite()
+        || !annual_rate_percent.is_finite()
+        || principal < 0.0
+        || months == 0
+        || months > MAX_LOAN_MONTHS
+        || annual_rate_percent < 0.0
+    {
         return None;
     }
     let r = annual_rate_percent / 100.0 / 12.0;
     let payment = if r == 0.0 {
         principal / months as f64
     } else {
-        principal * r / (1.0 - (1.0 + r).powi(-(months as i32)))
+        let denom = -(-(months as f64) * r.ln_1p()).exp_m1();
+        principal * r / denom
     };
     let total = payment * months as f64;
+    if !payment.is_finite() || !total.is_finite() {
+        return None;
+    }
     Some(Loan {
         monthly_payment: payment,
         total_paid: total,
-        total_interest: total - principal,
+        // Mathematically >= 0; clamp rounding dust at tiny rates.
+        total_interest: (total - principal).max(0.0),
     })
 }
 
 /// Future value with monthly compounding of a lump sum plus a
-/// fixed monthly contribution.
+/// fixed monthly contribution. Closed form (log1p/expm1), so
+/// any `months` is O(1) instead of a per-month loop a huge
+/// term could stall. Non-finite inputs propagate; overflow
+/// of the true balance yields infinity. A monthly rate of
+/// exactly -100% leaves just the last contribution, matching
+/// the month-by-month recurrence.
 pub fn compound_growth(
     principal: f64,
     monthly_contribution: f64,
     annual_rate_percent: f64,
     months: u32,
 ) -> f64 {
-    let r = annual_rate_percent / 100.0 / 12.0;
-    let mut balance = principal;
-    for _ in 0..months {
-        balance = balance * (1.0 + r) + monthly_contribution;
+    if months == 0 {
+        return principal;
     }
-    balance
+    let r = annual_rate_percent / 100.0 / 12.0;
+    if r == 0.0 {
+        return principal + monthly_contribution * months as f64;
+    }
+    let n = months as f64;
+    // Growth factor (1+r)^n; powf handles r <= -1 where log1p
+    // is undefined, matching the recurrence's sign flips.
+    let factor = if r > -1.0 {
+        (n * r.ln_1p()).exp()
+    } else {
+        (1.0 + r).powf(n)
+    };
+    let grown = if principal == 0.0 {
+        0.0
+    } else {
+        principal * factor
+    };
+    let contributed = if monthly_contribution == 0.0 {
+        0.0
+    } else if r > -1.0 {
+        // c * ((1+r)^n - 1) / r, expm1-accurate for tiny r.
+        monthly_contribution * (n * r.ln_1p()).exp_m1() / r
+    } else {
+        monthly_contribution * (factor - 1.0) / r
+    };
+    grown + contributed
 }
 
 // ---------- deeper statistics ----------
@@ -368,18 +561,34 @@ pub fn shape(values: &[f64]) -> Option<Shape> {
     if s.stdev_population == 0.0 {
         return None;
     }
+    // Moments of the z-scores, not raw deviations: skewness
+    // and kurtosis are scale-invariant, and raw cubes/fourth
+    // powers overflow for spreads above ~1e77 even though the
+    // shape itself is a small finite number. Z-scores are
+    // formed in scaled space so the subtraction cannot
+    // overflow either.
+    let (devs, scale) = scaled_deviations(values, s.mean);
+    let sd_scaled = s.stdev_population / scale;
     let n = values.len() as f64;
-    let m3: f64 = values.iter().map(|v| (v - s.mean).powi(3)).sum::<f64>() / n;
-    let m4: f64 = values.iter().map(|v| (v - s.mean).powi(4)).sum::<f64>() / n;
-    let sd = s.stdev_population;
-    Some(Shape {
-        skewness: m3 / sd.powi(3),
-        excess_kurtosis: m4 / sd.powi(4) - 3.0,
-        coefficient_of_variation: if s.mean != 0.0 {
-            Some(sd / s.mean.abs())
+    let m3: f64 = devs.iter().map(|d| (d / sd_scaled).powi(3)).sum::<f64>() / n;
+    let m4: f64 = devs.iter().map(|d| (d / sd_scaled).powi(4)).sum::<f64>() / n;
+    if !m3.is_finite() || !m4.is_finite() {
+        return None;
+    }
+    let cv = if s.mean != 0.0 {
+        let v = s.stdev_population / s.mean.abs();
+        if v.is_finite() {
+            Some(v)
         } else {
             None
-        },
+        }
+    } else {
+        None
+    };
+    Some(Shape {
+        skewness: m3,
+        excess_kurtosis: m4 - 3.0,
+        coefficient_of_variation: cv,
     })
 }
 
@@ -396,7 +605,14 @@ pub fn outliers(values: &[f64]) -> Vec<f64> {
     if s.iqr == 0.0 {
         return Vec::new();
     }
+    // An infinite IQR (opposite-signed extremes) makes the
+    // fences infinite, i.e. no outliers; NaN fences (only
+    // from a NaN quartile, impossible for finite input) also
+    // yield none rather than filtering on NaN comparisons.
     let (lo, hi) = (s.q1 - 1.5 * s.iqr, s.q3 + 1.5 * s.iqr);
+    if lo.is_nan() || hi.is_nan() {
+        return Vec::new();
+    }
     values
         .iter()
         .copied()
@@ -426,14 +642,50 @@ pub fn histogram(values: &[f64]) -> Vec<Bin> {
             count: s.count,
         }];
     }
+    if !s.range.is_finite() {
+        // Opposite-signed extremes near f64::MAX: bin in
+        // scaled space, then map the edges back (clamped to
+        // the data range, endpoints exact).
+        let scale = s.min.abs().max(s.max.abs());
+        let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
+        let mut bins = histogram(&scaled);
+        let last = bins.len().saturating_sub(1);
+        for (i, b) in bins.iter_mut().enumerate() {
+            b.lo = (b.lo * scale).clamp(s.min, s.max);
+            b.hi = (b.hi * scale).clamp(s.min, s.max);
+            if i == 0 {
+                b.lo = s.min;
+            }
+            if i == last {
+                b.hi = s.max;
+            }
+        }
+        return bins;
+    }
     let n = values.len() as f64;
-    let width = if s.iqr > 0.0 {
-        2.0 * s.iqr / n.cbrt()
+    let fd_width = 2.0 * s.iqr / n.cbrt();
+    let width = if s.iqr > 0.0 && fd_width.is_finite() && fd_width > 0.0 {
+        fd_width
     } else {
         s.range / (n.log2().ceil() + 1.0).max(1.0)
     };
+    if !(width > 0.0) || !width.is_finite() {
+        // Subnormal-scale range: bin width underflowed.
+        return vec![Bin {
+            lo: s.min,
+            hi: s.max,
+            count: s.count,
+        }];
+    }
     let bins = ((s.range / width).ceil() as usize).clamp(1, 50);
     let width = s.range / bins as f64;
+    if !(width > 0.0) {
+        return vec![Bin {
+            lo: s.min,
+            hi: s.max,
+            count: s.count,
+        }];
+    }
     let mut out: Vec<Bin> = (0..bins)
         .map(|i| Bin {
             lo: s.min + width * i as f64,
@@ -451,7 +703,11 @@ pub fn histogram(values: &[f64]) -> Vec<Bin> {
 /// Percentile rank of `value` within `values`: percentage of
 /// data below it, ties counting half. 0..=100.
 pub fn percentile_rank(values: &[f64], value: f64) -> Option<f64> {
-    if values.is_empty() || !value.is_finite() {
+    if values.is_empty()
+        || values.len() > MAX_ANALYSIS_VALUES
+        || !value.is_finite()
+        || values.iter().any(|v| !v.is_finite())
+    {
         return None;
     }
     let below = values.iter().filter(|v| **v < value).count() as f64;
@@ -461,33 +717,56 @@ pub fn percentile_rank(values: &[f64], value: f64) -> Option<f64> {
 
 /// Z-score of `value` against a dataset (population stdev).
 pub fn z_score(values: &[f64], value: f64) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
     let s = summarize(values)?;
     if s.stdev_population == 0.0 {
         return None;
     }
-    Some((value - s.mean) / s.stdev_population)
+    // Divide before subtracting so value - mean cannot
+    // overflow when they are opposite-signed extremes (the
+    // z-score itself is then a small finite number).
+    let scale = value.abs().max(s.mean.abs()).max(s.stdev_population);
+    let z = (value / scale - s.mean / scale) / (s.stdev_population / scale);
+    if z.is_finite() {
+        Some(z)
+    } else {
+        None
+    }
 }
 
 /// Covariance (population and sample) of paired data.
+/// `None` for mismatched/empty/over-cap lengths, any
+/// non-finite input, or a covariance that overflows f64.
+/// Deviations are scaled before multiplying, so the product
+/// sum cannot overflow ahead of the true result.
 pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<(f64, Option<f64>)> {
-    if xs.len() != ys.len() || xs.is_empty() {
+    if xs.len() != ys.len()
+        || xs.is_empty()
+        || xs.len() > MAX_ANALYSIS_VALUES
+        || xs.iter().chain(ys.iter()).any(|v| !v.is_finite())
+    {
         return None;
     }
     let n = xs.len() as f64;
-    let (mx, my) = (xs.iter().sum::<f64>() / n, ys.iter().sum::<f64>() / n);
-    let cov: f64 = xs
-        .iter()
-        .zip(ys.iter())
-        .map(|(x, y)| (x - mx) * (y - my))
-        .sum();
-    Some((
-        cov / n,
-        if xs.len() > 1 {
-            Some(cov / (n - 1.0))
-        } else {
-            None
-        },
-    ))
+    let (dx, sx) = scaled_deviations(xs, stable_mean(xs));
+    let (dy, sy) = scaled_deviations(ys, stable_mean(ys));
+    let scaled: f64 = dx.iter().zip(dy.iter()).map(|(a, b)| a * b).sum();
+    let pop = (scaled / n) * sx * sy;
+    if !pop.is_finite() {
+        return None;
+    }
+    let sample = if xs.len() > 1 {
+        let v = (scaled / (n - 1.0)) * sx * sy;
+        if !v.is_finite() {
+            return None;
+        }
+        Some(v)
+    } else {
+        None
+    };
+    Some((pop, sample))
 }
 
 /// Standard normal CDF via the Abramowitz-Stegun erf
@@ -495,7 +774,9 @@ pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<(f64, Option<f64>)> {
 /// wherever shown; good for z-table work, not for tails
 /// beyond about 6 sigma where it saturates to 0/1.
 pub fn normal_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))
+    // Clamp approximation dust to a true probability; NaN in
+    // stays NaN, +/-infinity saturate to 1/0.
+    (0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))).clamp(0.0, 1.0)
 }
 
 fn erf(x: f64) -> f64 {
@@ -510,11 +791,19 @@ fn erf(x: f64) -> f64 {
     sign * y
 }
 
+/// Largest trial count the binomial helpers accept. The PMF
+/// sums O(min(k, n-k)) log terms and the CDF walks O(n)
+/// recurrence steps; without a cap a hostile `n` (up to
+/// u32::MAX) would stall for minutes.
+pub const MAX_BINOMIAL_N: u32 = 100_000;
+
 /// Binomial probability of exactly `k` successes in `n` trials
 /// with success probability `p`. Log-space coefficient, so
-/// large n does not overflow; `None` for invalid inputs.
+/// large n does not overflow; `None` for invalid inputs or
+/// `n` over [`MAX_BINOMIAL_N`]. Probabilities too small for
+/// f64 underflow to 0.
 pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
-    if k > n || !(0.0..=1.0).contains(&p) {
+    if k > n || n > MAX_BINOMIAL_N || !(0.0..=1.0).contains(&p) {
         return None;
     }
     if p == 0.0 {
@@ -527,38 +816,200 @@ pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
     let ln_coeff: f64 = (1..=small)
         .map(|i| ((n - small + i) as f64).ln() - (i as f64).ln())
         .sum();
-    Some((ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln()).exp())
+    Some(
+        (ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln())
+            .exp()
+            .clamp(0.0, 1.0),
+    )
 }
 
 /// Binomial CDF: probability of at most `k` successes.
+/// Walks the PMF recurrence away from the mode (downward
+/// when `k` is below it, upper-tail subtraction above it),
+/// so it is O(n) with every ratio <= 1: no overflow, and an
+/// underflowed starting term correctly means 0 or 1.
 pub fn binomial_cdf(n: u32, k: u32, p: f64) -> Option<f64> {
-    if !(0.0..=1.0).contains(&p) {
+    if n > MAX_BINOMIAL_N || !(0.0..=1.0).contains(&p) {
         return None;
     }
     if k >= n {
         return Some(1.0);
     }
-    let mut total = 0.0;
-    for i in 0..=k {
-        total += binomial_pmf(n, i, p)?;
+    if p == 0.0 {
+        return Some(1.0);
     }
-    Some(total.min(1.0))
+    if p == 1.0 {
+        return Some(0.0);
+    }
+    let mode = ((n as f64 + 1.0) * p).floor() as u32;
+    if k < mode {
+        let mut term = binomial_pmf(n, k, p)?;
+        let mut total = term;
+        let ratio = (1.0 - p) / p;
+        for i in (1..=k).rev() {
+            term *= i as f64 / (n - i + 1) as f64 * ratio;
+            total += term;
+        }
+        Some(total.clamp(0.0, 1.0))
+    } else {
+        let mut term = binomial_pmf(n, k + 1, p)?;
+        let mut tail = term;
+        let ratio = p / (1.0 - p);
+        for i in (k + 1)..n {
+            term *= (n - i) as f64 / (i + 1) as f64 * ratio;
+            tail += term;
+        }
+        Some((1.0 - tail).clamp(0.0, 1.0))
+    }
+}
+
+fn sorted_finite(values: &[f64]) -> Option<Vec<f64>> {
+    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(sorted)
+}
+
+/// Percentile value (type-7, same definition as quartiles):
+/// `percentile(values, 90.0)` is the 90th percentile. `None`
+/// for empty/non-finite data or p outside 0..=100.
+pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
+    if !(0.0..=100.0).contains(&p) {
+        return None;
+    }
+    let sorted = sorted_finite(values)?;
+    Some(quantile_sorted(&sorted, p / 100.0))
+}
+
+/// Trimmed mean: mean after dropping `proportion` of values
+/// from each tail (0.1 drops the lowest and highest 10%,
+/// floor per tail). `None` unless 0 <= proportion < 0.5 and
+/// at least one value remains.
+pub fn trimmed_mean(values: &[f64], proportion: f64) -> Option<f64> {
+    if !(0.0..0.5).contains(&proportion) {
+        return None;
+    }
+    let sorted = sorted_finite(values)?;
+    let trim = (sorted.len() as f64 * proportion).floor() as usize;
+    let kept = &sorted[trim..sorted.len() - trim];
+    if kept.is_empty() {
+        return None;
+    }
+    Some(kept.iter().sum::<f64>() / kept.len() as f64)
+}
+
+/// Median absolute deviation (raw MAD, not scaled by 1.4826):
+/// median of |value - median|. Robust spread companion to IQR.
+pub fn median_absolute_deviation(values: &[f64]) -> Option<f64> {
+    let sorted = sorted_finite(values)?;
+    let median = quantile_sorted(&sorted, 0.5);
+    let deviations: Vec<f64> = values.iter().map(|v| (v - median).abs()).collect();
+    let deviations = sorted_finite(&deviations)?;
+    Some(quantile_sorted(&deviations, 0.5))
+}
+
+/// Standard error of the mean: sample stdev / sqrt(count).
+/// `None` for fewer than two values.
+pub fn standard_error_mean(values: &[f64]) -> Option<f64> {
+    let s = summarize(values)?;
+    s.stdev_sample.map(|sd| sd / (s.count as f64).sqrt())
+}
+
+/// Weighted mean with non-negative weights and positive total
+/// weight. Lengths must match; all inputs finite.
+pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
+    if values.is_empty()
+        || values.len() != weights.len()
+        || values.iter().any(|v| !v.is_finite())
+        || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+    {
+        return None;
+    }
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    Some(
+        values
+            .iter()
+            .zip(weights.iter())
+            .map(|(v, w)| v * w)
+            .sum::<f64>()
+            / total,
+    )
+}
+
+fn average_ranks(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| {
+        values[a]
+            .partial_cmp(&values[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut ranks = vec![0.0; values.len()];
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && values[order[j]] == values[order[i]] {
+            j += 1;
+        }
+        // Average of the 1-based ranks i+1..=j for the tie group.
+        let rank = (i + 1 + j) as f64 / 2.0;
+        for &idx in &order[i..j] {
+            ranks[idx] = rank;
+        }
+        i = j;
+    }
+    ranks
+}
+
+/// Spearman rank correlation (-1..=1), average ranks for ties.
+/// `None` for mismatched/short/non-finite data or when either
+/// side is constant (ranks have zero variance).
+pub fn spearman_correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    if xs.len() != ys.len() || xs.len() < 2 || xs.iter().chain(ys.iter()).any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (rx, ry) = (average_ranks(xs), average_ranks(ys));
+    let reg = linear_regression(&rx, &ry)?;
+    // linear_regression reports r = 0 for constant y; Spearman
+    // is undefined there, so refuse instead.
+    if ry.iter().all(|v| *v == ry[0]) {
+        return None;
+    }
+    Some(reg.r)
 }
 
 /// Geometric mean; `None` unless every value is positive.
 pub fn geometric_mean(values: &[f64]) -> Option<f64> {
-    if values.is_empty() || values.iter().any(|v| *v <= 0.0 || !v.is_finite()) {
+    if values.is_empty()
+        || values.len() > MAX_ANALYSIS_VALUES
+        || values.iter().any(|v| *v <= 0.0 || !v.is_finite())
+    {
         return None;
     }
-    Some((values.iter().map(|v| v.ln()).sum::<f64>() / values.len() as f64).exp())
+    // Log-space mean: the product itself would overflow long
+    // before the mean does. Result lies within [min, max].
+    let mean_ln =
+        compensated_sum(&values.iter().map(|v| v.ln()).collect::<Vec<_>>()) / values.len() as f64;
+    Some(mean_ln.exp())
 }
 
 /// Harmonic mean; `None` unless every value is positive.
 pub fn harmonic_mean(values: &[f64]) -> Option<f64> {
-    if values.is_empty() || values.iter().any(|v| *v <= 0.0 || !v.is_finite()) {
+    if values.is_empty()
+        || values.len() > MAX_ANALYSIS_VALUES
+        || values.iter().any(|v| *v <= 0.0 || !v.is_finite())
+    {
         return None;
     }
-    Some(values.len() as f64 / values.iter().map(|v| 1.0 / v).sum::<f64>())
+    // Scale by the minimum: 1/v overflows for subnormal v
+    // (giving a false 0 mean), while min/v stays in (0, 1].
+    let min = values.iter().fold(f64::INFINITY, |m, v| m.min(*v));
+    let scaled: f64 = values.iter().map(|v| min / v).sum();
+    Some(min * (values.len() as f64 / scaled))
 }
 
 #[cfg(test)]
@@ -712,7 +1163,248 @@ mod tests {
         let total: f64 = (0..=100).map(|k| binomial_pmf(100, k, 0.3).unwrap()).sum();
         assert!((total - 1.0).abs() < 1e-9, "{total}");
         close(geometric_mean(&[2.0, 8.0]).unwrap(), 4.0);
+        assert!(harmonic_mean(&[0.0, 1.0]).is_none());
         close(harmonic_mean(&[2.0, 2.0]).unwrap(), 2.0);
         assert!(geometric_mean(&[1.0, -1.0]).is_none());
+    }
+
+    #[test]
+    fn percentiles_trimmed_mad_sem_weighted_spearman() {
+        let one_to_ten: Vec<f64> = (1..=10).map(|v| v as f64).collect();
+        // Type-7: p90 position 8.1 -> 9.1, p10 -> 1.9.
+        close(percentile(&one_to_ten, 90.0).unwrap(), 9.1);
+        close(percentile(&one_to_ten, 10.0).unwrap(), 1.9);
+        close(percentile(&one_to_ten, 50.0).unwrap(), 5.5);
+        close(percentile(&one_to_ten, 0.0).unwrap(), 1.0);
+        close(percentile(&one_to_ten, 100.0).unwrap(), 10.0);
+        assert!(percentile(&one_to_ten, 100.1).is_none());
+        assert!(percentile(&[], 50.0).is_none());
+        assert!(percentile(&[1.0, f64::NAN], 50.0).is_none());
+
+        // 10% trim of 11 values drops 1 and 100, mean of 2..=10.
+        let mut with_outlier = one_to_ten.clone();
+        with_outlier.push(100.0);
+        close(trimmed_mean(&with_outlier, 0.1).unwrap(), 6.0);
+        close(trimmed_mean(&with_outlier, 0.0).unwrap(), 155.0 / 11.0);
+        assert!(trimmed_mean(&with_outlier, 0.5).is_none());
+        assert!(trimmed_mean(&with_outlier, -0.1).is_none());
+
+        // Textbook set: median 4.5, median |deviation| 0.5.
+        close(
+            median_absolute_deviation(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap(),
+            0.5,
+        );
+        close(median_absolute_deviation(&[7.0]).unwrap(), 0.0);
+        assert!(median_absolute_deviation(&[]).is_none());
+
+        // Sample stdev sqrt(32/7) over sqrt(8) = sqrt(4/7).
+        close(
+            standard_error_mean(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap(),
+            (4.0f64 / 7.0).sqrt(),
+        );
+        assert!(standard_error_mean(&[3.0]).is_none());
+
+        close(weighted_mean(&[10.0, 20.0], &[3.0, 1.0]).unwrap(), 12.5);
+        close(weighted_mean(&[10.0, 20.0], &[0.0, 2.0]).unwrap(), 20.0);
+        assert!(weighted_mean(&[10.0], &[0.0]).is_none());
+        assert!(weighted_mean(&[10.0, 20.0], &[1.0, -1.0]).is_none());
+        assert!(weighted_mean(&[10.0], &[1.0, 1.0]).is_none());
+
+        // Monotonic but nonlinear: Spearman 1 where Pearson < 1.
+        close(
+            spearman_correlation(&[1.0, 2.0, 3.0, 4.0], &[1.0, 4.0, 9.0, 16.0]).unwrap(),
+            1.0,
+        );
+        close(
+            spearman_correlation(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]).unwrap(),
+            -1.0,
+        );
+        // Ties get average ranks: r = 4.5 / sqrt(4.5 * 5).
+        close(
+            spearman_correlation(&[1.0, 2.0, 2.0, 3.0], &[1.0, 2.0, 3.0, 4.0]).unwrap(),
+            4.5 / 22.5f64.sqrt(),
+        );
+        assert!(spearman_correlation(&[1.0, 1.0], &[1.0, 2.0]).is_none());
+        assert!(spearman_correlation(&[1.0, 2.0], &[2.0, 2.0]).is_none());
+        assert!(spearman_correlation(&[1.0], &[1.0]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn dataset_caps_and_non_finite_tokens() {
+        assert!(parse_dataset("1, inf, 3").is_err());
+        assert!(parse_dataset("1, NaN").is_err());
+        assert!(parse_dataset("1e999").is_err());
+        let big = vec!["1"; MAX_DATASET_VALUES + 1].join(",");
+        assert!(parse_dataset(&big).unwrap_err().contains("limited"));
+        let long_token = "x".repeat(500);
+        let err = parse_dataset(&long_token).unwrap_err();
+        assert!(err.len() < 80, "{err}");
+        assert!(err.contains("..."));
+    }
+
+    #[test]
+    fn summary_extreme_magnitudes_stay_finite_where_representable() {
+        // Sum overflows honestly, mean/median/stdev do not.
+        let s = summarize(&[1e308, 1e308]).unwrap();
+        assert!(s.sum.is_infinite());
+        assert_eq!(s.mean, 1e308);
+        assert_eq!(s.median, 1e308);
+        assert_eq!(s.stdev_population, 0.0);
+        // Opposite extremes: median 0, stdev 1e308, variance
+        // and range truly exceed f64 and say so.
+        let s = summarize(&[-1e308, 1e308]).unwrap();
+        assert_eq!(s.mean, 0.0);
+        assert_eq!(s.median, 0.0);
+        assert!((s.stdev_population - 1e308).abs() / 1e308 < 1e-12);
+        assert!(s.variance_population.is_infinite());
+        assert!(s.range.is_infinite());
+        assert_eq!(s.q1, -5e307);
+        assert_eq!(s.q3, 5e307);
+        // Large spread: squaring raw deviations would overflow.
+        let s = summarize(&[0.0, 1e200]).unwrap();
+        assert!((s.stdev_population - 5e199).abs() / 5e199 < 1e-12);
+        // Cancellation: Kahan keeps the small term.
+        let s = summarize(&[1e16, 1.0, -1e16]).unwrap();
+        assert_eq!(s.sum, 1.0);
+        assert_eq!(summarize(&[1e308, 1e308, -1e308]).unwrap().sum, 1e308);
+        // Over-cap and non-finite refused.
+        assert!(summarize(&vec![1.0; MAX_ANALYSIS_VALUES + 1]).is_none());
+        assert!(summarize(&[f64::INFINITY]).is_none());
+    }
+
+    #[test]
+    fn regression_and_covariance_refuse_non_finite_and_scale() {
+        assert!(linear_regression(&[1.0, f64::NAN], &[1.0, 2.0]).is_none());
+        assert!(linear_regression(&[1.0, 2.0], &[1.0, f64::INFINITY]).is_none());
+        assert!(covariance(&[1.0, f64::NAN], &[1.0, 2.0]).is_none());
+        // Huge coordinates: raw squared deviations overflow.
+        let r = linear_regression(&[0.0, 1e200, 2e200], &[0.0, 2e200, 4e200]).unwrap();
+        assert!((r.slope - 2.0).abs() < 1e-12);
+        assert!((r.r - 1.0).abs() < 1e-12);
+        let (pop, _) = covariance(&[0.0, 1e150], &[0.0, 1e150]).unwrap();
+        assert!((pop - 2.5e299).abs() / 2.5e299 < 1e-12);
+        // Covariance beyond f64 range is None, not infinity.
+        assert!(covariance(&[0.0, 1e200], &[0.0, 1e200]).is_none());
+    }
+
+    #[test]
+    fn shape_histogram_z_at_extremes() {
+        // Scale-invariant shape at magnitudes where raw fourth
+        // powers overflow.
+        let sh = shape(&[1e100, 1e100, 1e100, 2e100, 3e100, 1e101]).unwrap();
+        assert!(sh.skewness > 1.0 && sh.skewness.is_finite());
+        assert!(sh.excess_kurtosis.is_finite());
+        let bins = histogram(&[-1e308, 0.0, 1e308]);
+        assert_eq!(bins.iter().map(|b| b.count).sum::<usize>(), 3);
+        assert_eq!(bins.first().unwrap().lo, -1e308);
+        assert_eq!(bins.last().unwrap().hi, 1e308);
+        assert!(bins.iter().all(|b| b.lo.is_finite() && b.hi.is_finite()));
+        // Subnormal range does not divide by a zero width.
+        let bins = histogram(&[0.0, 5e-324]);
+        assert_eq!(bins.iter().map(|b| b.count).sum::<usize>(), 2);
+        assert!(z_score(&[1.0, 2.0], f64::NAN).is_none());
+        let z = z_score(&[-1e308, 1e308], 1e308).unwrap();
+        assert!((z - 1.0).abs() < 1e-12);
+        assert!(percentile_rank(&[1.0, f64::NAN], 1.0).is_none());
+        assert!(outliers(&[-1e308, -1e308, 1e308, 1e308]).is_empty());
+    }
+
+    #[test]
+    fn date_extremes_do_not_panic() {
+        assert!(Date::new(MAX_DATE_YEAR + 1, 1, 1).is_none());
+        assert!(Date::new(2026, 13, 1).is_none());
+        let far = Date::from_days(i64::MAX);
+        assert!(far.year <= MAX_DATE_YEAR + 2_000);
+        let near = Date::from_days(i64::MIN);
+        assert!(near.year >= -MAX_DATE_YEAR - 2_000);
+        let d = Date::new(2026, 1, 31).unwrap();
+        assert_eq!(d.add_days(i64::MAX).year, far.year);
+        // Repeated-borrow breakdown never yields negative days.
+        assert_eq!(
+            breakdown_between(d, Date::new(2026, 3, 1).unwrap()),
+            Some((0, 0, 29))
+        );
+        assert_eq!(
+            breakdown_between(d, Date::new(2026, 2, 28).unwrap()),
+            Some((0, 0, 28))
+        );
+        // Struct-literal invalid month labels instead of panicking.
+        assert!(Date {
+            year: 2026,
+            month: 13,
+            day: 1
+        }
+        .label()
+        .contains("???"));
+        assert!(
+            Date {
+                year: i64::MAX,
+                month: 1,
+                day: 1
+            }
+            .to_days()
+                > 0
+        );
+    }
+
+    #[test]
+    fn finance_refuses_non_finite_and_tiny_rates() {
+        assert!(loan(f64::NAN, 5.0, 12).is_none());
+        assert!(loan(1000.0, f64::INFINITY, 12).is_none());
+        assert!(loan(1000.0, 5.0, MAX_LOAN_MONTHS + 1).is_none());
+        assert!(loan(1e308, 1e6, 12).is_none());
+        // Tiny rate: payment is principal/months plus a hair,
+        // not cancellation garbage.
+        let l = loan(1200.0, 1e-9, 12).unwrap();
+        assert!((l.monthly_payment - 100.0).abs() < 1e-6);
+        assert!(l.total_interest >= 0.0);
+        // Closed-form growth matches the recurrence and is O(1)
+        // for absurd terms.
+        let mut bal = 1000.0;
+        for _ in 0..36 {
+            bal = bal * (1.0 + 0.12 / 12.0) + 50.0;
+        }
+        assert!((compound_growth(1000.0, 50.0, 12.0, 36) - bal).abs() < 1e-6);
+        assert_eq!(compound_growth(0.0, 0.0, 12.0, u32::MAX), 0.0);
+        assert!(compound_growth(1000.0, 0.0, 12.0, u32::MAX).is_infinite());
+        // -100%/month leaves the last contribution.
+        assert_eq!(compound_growth(1000.0, 50.0, -1200.0, 12), 50.0);
+    }
+
+    #[test]
+    fn binomial_caps_and_cdf_recurrence() {
+        assert!(binomial_pmf(MAX_BINOMIAL_N + 1, 0, 0.5).is_none());
+        assert!(binomial_cdf(MAX_BINOMIAL_N + 1, 0, 0.5).is_none());
+        assert!(binomial_pmf(10, 5, f64::NAN).is_none());
+        // CDF recurrence agrees with summing the PMF.
+        for (n, p) in [(20u32, 0.3f64), (50, 0.7), (100, 0.05)] {
+            for k in 0..n {
+                let summed: f64 = (0..=k).map(|i| binomial_pmf(n, i, p).unwrap()).sum();
+                let cdf = binomial_cdf(n, k, p).unwrap();
+                assert!((cdf - summed.min(1.0)).abs() < 1e-9, "n={n} k={k}");
+            }
+        }
+        // Far-tail CDFs saturate honestly instead of NaN.
+        assert_eq!(binomial_cdf(100_000, 0, 0.5), Some(0.0));
+        assert_eq!(binomial_cdf(100_000, 99_999, 0.5), Some(1.0));
+        assert!((normal_cdf(f64::INFINITY) - 1.0).abs() < 1e-12);
+        assert!(normal_cdf(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn means_at_extremes() {
+        // Subnormal harmonic mean is not flushed to zero.
+        assert_eq!(harmonic_mean(&[5e-324, 5e-324]), Some(5e-324));
+        let hm = harmonic_mean(&[1e308, 1e308]).unwrap();
+        assert!((hm - 1e308).abs() / 1e308 < 1e-12);
+        let gm = geometric_mean(&[1e308, 1e308]).unwrap();
+        assert!((gm - 1e308).abs() / 1e308 < 1e-12);
+        let gm = geometric_mean(&[5e-324, 5e-324]).unwrap();
+        assert!(gm > 0.0 && gm < 1e-320);
     }
 }
