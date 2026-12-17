@@ -12,12 +12,14 @@
 //! Honest limits: operations run synchronously on the UI thread (a slow
 //! server will pause the window; core timeouts bound this), HTTP(S)
 //! listings are read-only autoindex parsing, and uploads/downloads
-//! are whole-file in memory. Folder paste-upload, Ctrl+D folder
-//! download, and recursive folder delete are FTP-only (recursive
-//! MKD/STOR, LIST/RETR, and LIST/DELE/RMD walks in core, each
-//! with per-item errors); other protocols still refuse folder
-//! transfer honestly, and their folder delete stays the single
-//! server operation (WebDAV DELETE is recursive server-side). SMB signing (incl. 3.1.1 preauth
+//! are whole-file in memory. Folder paste-upload and Ctrl+D folder
+//! download recurse on every protocol (FTP via the core
+//! MKD/STOR and LIST/RETR walks; WebDAV/SFTP/SMB/HTTP-download via
+//! the protocol-neutral tree walker below, each with per-item
+//! errors, merge-into-existing folders, symlink/unsafe-name skips,
+//! and depth/entry caps). Recursive folder delete likewise walks
+//! bottom-up on FTP/SFTP/SMB; WebDAV DELETE stays the single
+//! recursive server operation. SMB signing (incl. 3.1.1 preauth
 //! integrity) and SMB 3.x encryption are implemented in core and
 //! used whenever the server enables/requires them; Settings →
 //! System can additionally require them for every share.
@@ -111,6 +113,11 @@ impl SavedConnection {
 pub(crate) struct RemoteEntry {
     pub name: String,
     pub is_dir: bool,
+    /// Symlink / reparse point where the protocol reports it
+    /// (FTP LIST, SFTP mode bits, SMB reparse attribute).
+    /// Recursive walks never follow these below the selected
+    /// folder, so link cycles cannot loop the walk.
+    pub is_symlink: bool,
     pub size: u64,
     /// Unix seconds; 0 when the protocol/server doesn't provide it.
     pub modified_unix: i64,
@@ -262,6 +269,7 @@ pub(crate) fn dav_to_remote(entries: &[DavEntry], dir: &str) -> Vec<RemoteEntry>
         .map(|(_, e)| RemoteEntry {
             name: e.display_name.clone(),
             is_dir: e.is_collection,
+            is_symlink: false, // WebDAV has no link type in PROPFIND
             size: e.content_length.unwrap_or(0),
             modified_unix: e.last_modified.as_deref().map(parse_http_date).unwrap_or(0),
         })
@@ -275,6 +283,7 @@ pub(crate) fn ftp_to_remote(entries: &[FtpEntry]) -> Vec<RemoteEntry> {
         .map(|e| RemoteEntry {
             name: e.name.clone(),
             is_dir: e.is_dir,
+            is_symlink: e.is_symlink,
             size: e.size,
             modified_unix: 0, // FTP LIST dates are locale-ish text; skip
         })
@@ -288,6 +297,8 @@ pub(crate) fn smb_to_remote(entries: &[SmbDirEntry]) -> Vec<RemoteEntry> {
         .map(|e| RemoteEntry {
             name: e.name.clone(),
             is_dir: e.is_dir,
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            is_symlink: e.file_attributes & 0x400 != 0,
             size: e.size,
             modified_unix: e.modified_unix().max(0),
         })
@@ -301,6 +312,7 @@ pub(crate) fn sftp_to_remote(entries: &[SftpEntry]) -> Vec<RemoteEntry> {
         .map(|e| RemoteEntry {
             name: e.name.clone(),
             is_dir: e.is_dir(),
+            is_symlink: e.attrs.is_symlink(),
             size: e.size(),
             modified_unix: e.modified_unix().max(0),
         })
@@ -364,6 +376,7 @@ pub(crate) fn parse_http_listing(html: &str) -> Vec<RemoteEntry> {
         out.push(RemoteEntry {
             name,
             is_dir,
+            is_symlink: false,
             size: 0,
             modified_unix: 0,
         });
@@ -421,6 +434,444 @@ pub(crate) fn sort_remote(entries: &mut [RemoteEntry]) {
             .cmp(&a.is_dir)
             .then_with(|| crabby_core::entry::natural_cmp(&a.name, &b.name))
     });
+}
+
+// ---- recursive folder transfer/delete (protocol-neutral) -----------------
+//
+// FTP recurses in core (`FtpClient::upload_dir` and friends, with
+// FTP-specific session handling). Every other protocol recurses
+// here, over the same single-item primitives the listing already
+// uses, with the same contract: parents before children on
+// upload/download, children before parents on delete, entries in
+// name order, existing folders merged into, per-item failures in
+// the report's `errors` while siblings proceed, symlinks below
+// the selected folder never followed, unsafe server-supplied
+// names skipped instead of escaping the local folder or being
+// sent back as paths, and depth/entry caps so a hostile or
+// looping listing cannot keep the client busy forever. Only
+// upfront validation returns `Err`.
+
+/// Outcome of a recursive folder upload (any protocol).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteUploadReport {
+    pub files_uploaded: usize,
+    pub dirs_created: usize,
+    /// Remote directories that already existed and were merged into.
+    pub dirs_existing: usize,
+    pub bytes_uploaded: u64,
+    pub errors: Vec<String>,
+}
+
+impl From<FtpUploadReport> for RemoteUploadReport {
+    fn from(r: FtpUploadReport) -> Self {
+        Self {
+            files_uploaded: r.files_uploaded,
+            dirs_created: r.dirs_created,
+            dirs_existing: r.dirs_existing,
+            bytes_uploaded: r.bytes_uploaded,
+            errors: r.errors,
+        }
+    }
+}
+
+/// Outcome of a recursive folder download (any protocol).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteDownloadReport {
+    pub files_downloaded: usize,
+    pub dirs_created: usize,
+    /// Local directories that already existed and were merged into.
+    pub dirs_existing: usize,
+    pub bytes_downloaded: u64,
+    pub errors: Vec<String>,
+}
+
+impl From<FtpDownloadReport> for RemoteDownloadReport {
+    fn from(r: FtpDownloadReport) -> Self {
+        Self {
+            files_downloaded: r.files_downloaded,
+            dirs_created: r.dirs_created,
+            dirs_existing: r.dirs_existing,
+            bytes_downloaded: r.bytes_downloaded,
+            errors: r.errors,
+        }
+    }
+}
+
+/// Outcome of a recursive folder delete; a non-empty `errors`
+/// means the folder (or part of it) is still on the server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteDeleteReport {
+    pub files_deleted: usize,
+    pub dirs_deleted: usize,
+    pub errors: Vec<String>,
+}
+
+const REMOTE_WALK_MAX_DEPTH: usize = 64;
+const REMOTE_WALK_MAX_ENTRIES: usize = 100_000;
+
+/// The single-item operations the tree walker needs, addressed by
+/// path relative to the connection root (`""` = root), matching
+/// `RemoteSession`'s own addressing. Implemented by the live
+/// session and by an in-memory fake in tests.
+trait RemoteTreeOps {
+    fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String>;
+    fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String>;
+    fn tree_upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String>;
+    fn tree_mkdir(&mut self, rel: &str) -> Result<(), String>;
+    /// Delete one file/link, or one (already emptied) directory
+    /// when `is_dir`. Never recursive itself.
+    fn tree_delete(&mut self, rel: &str, is_dir: bool) -> Result<(), String>;
+}
+
+/// A server-supplied child name is safe to join onto a local or
+/// remote path only when it is a single plain component.
+fn remote_child_name_ok(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', '\r', '\n'])
+}
+
+#[derive(Default)]
+struct RemoteWalkBudget {
+    taken: usize,
+}
+
+impl RemoteWalkBudget {
+    fn take(&mut self) -> bool {
+        self.taken += 1;
+        self.taken <= REMOTE_WALK_MAX_ENTRIES
+    }
+}
+
+fn upload_tree(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    local: &Path,
+    reject_backslash: bool,
+) -> Result<RemoteUploadReport, String> {
+    if rel.is_empty() || rel.contains(['\0', '\r', '\n']) {
+        return Err(format!("bad remote upload path: {rel:?}"));
+    }
+    let metadata = std::fs::metadata(local).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() {
+        return Err(format!("not a directory: {}", local.display()));
+    }
+    let mut report = RemoteUploadReport::default();
+    let mut budget = RemoteWalkBudget::default();
+    upload_tree_inner(
+        ops,
+        rel,
+        local,
+        0,
+        reject_backslash,
+        &mut budget,
+        &mut report,
+    );
+    Ok(report)
+}
+
+fn upload_tree_inner(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    local: &Path,
+    depth: usize,
+    reject_backslash: bool,
+    budget: &mut RemoteWalkBudget,
+    report: &mut RemoteUploadReport,
+) {
+    if depth > REMOTE_WALK_MAX_DEPTH {
+        report.errors.push(format!(
+            "{rel}: skipped, deeper than {REMOTE_WALK_MAX_DEPTH} levels"
+        ));
+        return;
+    }
+    // Create the remote folder, or merge into it when it is
+    // already there. A refused mkdir is only "already exists"
+    // when listing the folder proves it is a usable directory,
+    // so a permission refusal (or a file in the way) is never
+    // mistaken for a merge.
+    match ops.tree_mkdir(rel) {
+        Ok(()) => report.dirs_created += 1,
+        Err(mkdir_err) => match ops.tree_list(rel) {
+            Ok(_) => report.dirs_existing += 1,
+            Err(_) => {
+                report.errors.push(format!("{rel}: {mkdir_err}"));
+                return;
+            }
+        },
+    }
+    let entries = match std::fs::read_dir(local) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.errors.push(format!("{}: {e}", local.display()));
+            return;
+        }
+    };
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_key(|e| e.as_ref().map(|e| e.file_name()).unwrap_or_default());
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                report.errors.push(format!("{}: {e}", local.display()));
+                continue;
+            }
+        };
+        if !budget.take() {
+            report.errors.push(format!(
+                "{rel}: stopped, more than {REMOTE_WALK_MAX_ENTRIES} entries"
+            ));
+            return;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            report.errors.push(format!(
+                "{}: skipped, name is not valid UTF-8",
+                entry.path().display()
+            ));
+            continue;
+        };
+        if name.contains(['\0', '\r', '\n']) || (reject_backslash && name.contains('\\')) {
+            report.errors.push(format!(
+                "{}: skipped, name is not usable on this protocol",
+                entry.path().display()
+            ));
+            continue;
+        }
+        let child_rel = join_remote(rel, name);
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                report.errors.push(format!("{child_rel}: {e}"));
+                continue;
+            }
+        };
+        if file_type.is_symlink() {
+            report
+                .errors
+                .push(format!("{child_rel}: skipped, symlink not followed"));
+        } else if file_type.is_dir() {
+            upload_tree_inner(
+                ops,
+                &child_rel,
+                &entry.path(),
+                depth + 1,
+                reject_backslash,
+                budget,
+                report,
+            );
+        } else if file_type.is_file() {
+            match std::fs::read(entry.path()) {
+                Ok(data) => match ops.tree_upload(&child_rel, &data) {
+                    Ok(()) => {
+                        report.files_uploaded += 1;
+                        report.bytes_uploaded += data.len() as u64;
+                    }
+                    Err(e) => report.errors.push(format!("{child_rel}: {e}")),
+                },
+                Err(e) => report.errors.push(format!("{child_rel}: {e}")),
+            }
+        } else {
+            report
+                .errors
+                .push(format!("{child_rel}: skipped, not a regular file"));
+        }
+    }
+}
+
+fn download_tree(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    local: &Path,
+) -> Result<RemoteDownloadReport, String> {
+    if rel.is_empty() || rel.contains(['\0', '\r', '\n']) {
+        return Err(format!("bad remote download path: {rel:?}"));
+    }
+    if let Ok(metadata) = std::fs::metadata(local) {
+        if !metadata.is_dir() {
+            return Err(format!("not a directory: {}", local.display()));
+        }
+    }
+    let mut report = RemoteDownloadReport::default();
+    let mut budget = RemoteWalkBudget::default();
+    download_tree_inner(ops, rel, local, 0, &mut budget, &mut report);
+    Ok(report)
+}
+
+fn download_tree_inner(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    local: &Path,
+    depth: usize,
+    budget: &mut RemoteWalkBudget,
+    report: &mut RemoteDownloadReport,
+) {
+    if depth > REMOTE_WALK_MAX_DEPTH {
+        report.errors.push(format!(
+            "{rel}: skipped, deeper than {REMOTE_WALK_MAX_DEPTH} levels"
+        ));
+        return;
+    }
+    let existed = local.is_dir();
+    if let Err(e) = std::fs::create_dir_all(local) {
+        report.errors.push(format!("{}: {e}", local.display()));
+        return;
+    }
+    if existed {
+        report.dirs_existing += 1;
+    } else {
+        report.dirs_created += 1;
+    }
+    let mut entries = match ops.tree_list(rel) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.errors.push(format!("{rel}: {e}"));
+            return;
+        }
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        if !budget.take() {
+            report.errors.push(format!(
+                "{rel}: stopped, more than {REMOTE_WALK_MAX_ENTRIES} entries"
+            ));
+            return;
+        }
+        if !remote_child_name_ok(&entry.name) {
+            report.errors.push(format!(
+                "{rel}: skipped entry with unsafe name {:?}",
+                entry.name
+            ));
+            continue;
+        }
+        if seen.contains(&entry.name) {
+            report.errors.push(format!(
+                "{rel}/{}: skipped, duplicate name in listing",
+                entry.name
+            ));
+            continue;
+        }
+        seen.push(entry.name.clone());
+        let child_rel = join_remote(rel, &entry.name);
+        let child_local = local.join(&entry.name);
+        if entry.is_symlink {
+            report
+                .errors
+                .push(format!("{child_rel}: skipped, symlink not followed"));
+        } else if entry.is_dir {
+            download_tree_inner(ops, &child_rel, &child_local, depth + 1, budget, report);
+        } else if child_local.exists() {
+            // Never overwrite a local file with a download.
+            report.errors.push(format!(
+                "{}: skipped, local file already exists",
+                child_local.display()
+            ));
+        } else {
+            match ops.tree_download(&child_rel) {
+                Ok(data) => match std::fs::write(&child_local, &data) {
+                    Ok(()) => {
+                        report.files_downloaded += 1;
+                        report.bytes_downloaded += data.len() as u64;
+                    }
+                    Err(e) => {
+                        // Never leave a partial file claiming to
+                        // be the download.
+                        let _ = std::fs::remove_file(&child_local);
+                        report
+                            .errors
+                            .push(format!("{}: {e}", child_local.display()));
+                    }
+                },
+                Err(e) => report.errors.push(format!("{child_rel}: {e}")),
+            }
+        }
+    }
+}
+
+fn delete_tree(ops: &mut dyn RemoteTreeOps, rel: &str) -> Result<RemoteDeleteReport, String> {
+    let trimmed = rel.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || rel.contains(['\0', '\r', '\n']) {
+        return Err(format!("bad remote delete path: {rel:?}"));
+    }
+    let mut report = RemoteDeleteReport::default();
+    let mut budget = RemoteWalkBudget::default();
+    delete_tree_inner(ops, trimmed, 0, &mut budget, &mut report);
+    Ok(report)
+}
+
+fn delete_tree_inner(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    depth: usize,
+    budget: &mut RemoteWalkBudget,
+    report: &mut RemoteDeleteReport,
+) {
+    if depth > REMOTE_WALK_MAX_DEPTH {
+        report.errors.push(format!(
+            "{rel}: skipped, deeper than {REMOTE_WALK_MAX_DEPTH} levels"
+        ));
+        return;
+    }
+    let errors_before = report.errors.len();
+    let mut entries = match ops.tree_list(rel) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.errors.push(format!("{rel}: {e}"));
+            return;
+        }
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        if !budget.take() {
+            report.errors.push(format!(
+                "{rel}: stopped, more than {REMOTE_WALK_MAX_ENTRIES} entries"
+            ));
+            return;
+        }
+        if !remote_child_name_ok(&entry.name) {
+            report.errors.push(format!(
+                "{rel}: skipped entry with unsafe name {:?}",
+                entry.name
+            ));
+            continue;
+        }
+        if seen.contains(&entry.name) {
+            report.errors.push(format!(
+                "{rel}/{}: skipped, duplicate name in listing",
+                entry.name
+            ));
+            continue;
+        }
+        seen.push(entry.name.clone());
+        let child = join_remote(rel, &entry.name);
+        if entry.is_dir && !entry.is_symlink {
+            delete_tree_inner(ops, &child, depth + 1, budget, report);
+        } else {
+            // Files and links: the link itself is removed, never
+            // followed. A directory reparse point still needs the
+            // directory form on SMB, hence `entry.is_dir`.
+            match ops.tree_delete(&child, entry.is_dir) {
+                Ok(()) => report.files_deleted += 1,
+                Err(e) => report.errors.push(format!("{child}: {e}")),
+            }
+        }
+    }
+    if report.errors.len() > errors_before {
+        report
+            .errors
+            .push(format!("{rel}: not removed, contents remain"));
+        return;
+    }
+    match ops.tree_delete(rel, true) {
+        Ok(()) => report.dirs_deleted += 1,
+        Err(e) => report.errors.push(format!("{rel}: {e}")),
+    }
 }
 
 // ---- saved connections persistence (no passwords, ever) ------------------
@@ -674,45 +1125,79 @@ impl RemoteSession {
         }
     }
 
-    /// Recursively upload a local folder tree. FTP only (MKD +
-    /// STOR in core); other protocols still report folder upload
-    /// as unsupported rather than pretending. The report carries
+    /// Recursively upload a local folder tree: FTP via the core
+    /// MKD + STOR walk, WebDAV/SFTP/SMB via the protocol-neutral
+    /// tree walker. HTTP is read-only. The report carries
     /// per-file errors for partial uploads.
-    fn upload_dir(&mut self, rel: &str, local: &Path) -> Result<FtpUploadReport, String> {
-        let full = self.full(rel);
-        match &mut self.client {
-            Client::Ftp(ftp) => ftp
-                .upload_dir(local, &format!("/{}", full))
-                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
-            _ => Err(i18n::tf(
-                "net.folder_upload_unsupported",
-                &[("name", &local.display().to_string())],
-            )),
+    fn upload_dir(&mut self, rel: &str, local: &Path) -> Result<RemoteUploadReport, String> {
+        if self.protocol == Protocol::Http {
+            return Err(i18n::t("net.http_read_only"));
         }
+        if self.protocol == Protocol::Ftp {
+            let full = self.full(rel);
+            return match &mut self.client {
+                Client::Ftp(ftp) => ftp
+                    .upload_dir(local, &format!("/{}", full))
+                    .map(RemoteUploadReport::from)
+                    .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+                _ => unreachable!("protocol/client mismatch"),
+            };
+        }
+        // Backslash is a path separator on SMB, so a local name
+        // containing one cannot be represented there.
+        let reject_backslash = self.protocol == Protocol::Smb;
+        upload_tree(self, rel, local, reject_backslash)
     }
 
-    /// Recursively download a remote folder tree into `local`.
-    /// FTP only (LIST + RETR in core); other protocols still
-    /// report folder download as unsupported rather than
-    /// pretending. The report carries per-file errors for
-    /// partial downloads.
-    fn download_dir(&mut self, rel: &str, local: &Path) -> Result<FtpDownloadReport, String> {
-        let full = self.full(rel);
-        match &mut self.client {
-            Client::Ftp(ftp) => ftp
-                .download_dir(&format!("/{}", full), local)
-                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
-            _ => Err(i18n::tf(
-                "net.folder_download_unsupported",
-                &[("name", rel.rsplit('/').next().unwrap_or(rel))],
-            )),
+    /// Recursively download a remote folder tree into `local`:
+    /// FTP via the core LIST + RETR walk, every other protocol
+    /// (HTTP autoindex included) via the tree walker. The report
+    /// carries per-file errors for partial downloads.
+    fn download_dir(&mut self, rel: &str, local: &Path) -> Result<RemoteDownloadReport, String> {
+        if self.protocol == Protocol::Ftp {
+            let full = self.full(rel);
+            return match &mut self.client {
+                Client::Ftp(ftp) => ftp
+                    .download_dir(&format!("/{}", full), local)
+                    .map(RemoteDownloadReport::from)
+                    .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
+                _ => unreachable!("protocol/client mismatch"),
+            };
         }
+        download_tree(self, rel, local)
     }
 
     /// Delete `rel`. Ok carries a status detail when the delete
-    /// was partial (recursive FTP folder delete that left items
-    /// behind); an empty detail means fully deleted.
-    fn delete(&mut self, rel: &str, is_dir: bool) -> Result<String, String> {
+    /// was partial (recursive folder delete that left items
+    /// behind); an empty detail means fully deleted. Folder
+    /// delete recurses bottom-up on FTP (core walk) and SFTP/SMB
+    /// (tree walker; their single operations only remove empty
+    /// folders); WebDAV DELETE is recursive server-side. A
+    /// symlink/reparse folder is deleted as a link, never walked.
+    fn delete(&mut self, rel: &str, is_dir: bool, is_symlink: bool) -> Result<String, String> {
+        if is_dir && !is_symlink && matches!(self.protocol, Protocol::Sftp | Protocol::Smb) {
+            let report = delete_tree(self, rel)
+                .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e)]))?;
+            return if report.errors.is_empty() {
+                Ok(String::new())
+            } else if report.files_deleted + report.dirs_deleted == 0 {
+                Err(i18n::tf(
+                    "net.delete_failed",
+                    &[("error", &report.errors.join("; "))],
+                ))
+            } else {
+                Ok(i18n::tf(
+                    "net.deleted_partial",
+                    &[
+                        (
+                            "count",
+                            &i18n::fmt_int((report.files_deleted + report.dirs_deleted) as i64),
+                        ),
+                        ("errors", &report.errors.join("; ")),
+                    ],
+                ))
+            };
+        }
         let full = self.full(rel);
         match &mut self.client {
             Client::Dav(dav) => dav
@@ -819,6 +1304,47 @@ impl RemoteSession {
             Client::Ftp(ftp) => ftp
                 .rename(&format!("/{}", full_from), &format!("/{}", full_to))
                 .map_err(|e| i18n::tf("net.rename_failed", &[("error", &e.to_string())])),
+            Client::Http { .. } => Err(i18n::t("net.http_read_only")),
+        }
+    }
+}
+
+impl RemoteTreeOps for RemoteSession {
+    fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String> {
+        self.list(rel)
+    }
+    fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
+        self.download(rel)
+    }
+    fn tree_upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String> {
+        self.upload(rel, data)
+    }
+    fn tree_mkdir(&mut self, rel: &str) -> Result<(), String> {
+        self.mkdir(rel)
+    }
+    fn tree_delete(&mut self, rel: &str, is_dir: bool) -> Result<(), String> {
+        // Single-item delete only; recursion lives in the walker
+        // (and, for FTP, in core — the walker never drives FTP).
+        let full = self.full(rel);
+        match &mut self.client {
+            Client::Dav(dav) => dav
+                .delete(rel)
+                .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
+            Client::Ftp(ftp) => if is_dir {
+                ftp.remove_dir(&format!("/{}", full))
+            } else {
+                ftp.delete(&format!("/{}", full))
+            }
+            .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
+            Client::Smb(smb) => smb
+                .delete_path(&full.replace('/', "\\"), is_dir)
+                .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
+            Client::Sftp(sftp) => if is_dir {
+                sftp.rmdir(&full)
+            } else {
+                sftp.remove(&full)
+            }
+            .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
@@ -1557,8 +2083,7 @@ impl App {
 
     /// Ctrl+D: download the selected entry into ~/Downloads
     /// (never overwriting: a taken name gets a " (2)" suffix).
-    /// Files work on every protocol; folders download
-    /// recursively on FTP and are refused honestly elsewhere.
+    /// Files and folders (recursively) work on every protocol.
     fn network_download_selected(&mut self) {
         let Some(session) = &mut self.network.session else {
             return;
@@ -1717,7 +2242,7 @@ impl App {
                 .and_then(|i| session.entries.get(i).cloned())
             {
                 let rel = join_remote(&session.dir, &entry.name);
-                match session.delete(&rel, entry.is_dir) {
+                match session.delete(&rel, entry.is_dir, entry.is_symlink) {
                     Ok(detail) => {
                         session.refresh();
                         session.status = if detail.is_empty() {
@@ -1832,23 +2357,16 @@ impl App {
                 continue;
             };
             if src.is_dir() {
-                if session.protocol == Protocol::Ftp {
-                    // Recursive MKD + STOR upload; partial failures
-                    // come back as per-file errors, never as success.
-                    let rel = join_remote(&session.dir, &name);
-                    match session.upload_dir(&rel, &src) {
-                        Ok(report) => {
-                            done +=
-                                report.files_uploaded + report.dirs_created + report.dirs_existing;
-                            errors.extend(report.errors);
-                        }
-                        Err(e) => errors.push(e),
+                // Recursive folder upload on every writable
+                // protocol; partial failures come back as
+                // per-file errors, never as success.
+                let rel = join_remote(&session.dir, &name);
+                match session.upload_dir(&rel, &src) {
+                    Ok(report) => {
+                        done += report.files_uploaded + report.dirs_created + report.dirs_existing;
+                        errors.extend(report.errors);
                     }
-                } else {
-                    errors.push(i18n::tf(
-                        "net.folder_upload_unsupported",
-                        &[("name", &name)],
-                    ));
+                    Err(e) => errors.push(e),
                 }
                 continue;
             }
@@ -2971,6 +3489,288 @@ mod tests {
         assert_eq!(names, ["docs", "my file.txt", "single.pdf"]);
         assert!(entries[0].is_dir);
         assert!(!entries[1].is_dir);
+    }
+
+    // ---- recursive tree walker (in-memory fake server) ----
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FakeNode {
+        Dir,
+        File(Vec<u8>),
+        /// Symlink/reparse point; `is_dir` mirrors a directory link.
+        Link {
+            is_dir: bool,
+        },
+    }
+
+    #[derive(Default)]
+    struct FakeTree {
+        nodes: std::collections::BTreeMap<String, FakeNode>,
+        fail_upload: HashSet<String>,
+        fail_delete: HashSet<String>,
+        /// Extra listing rows a hostile/buggy server might send.
+        extra_listing: HashMap<String, Vec<RemoteEntry>>,
+    }
+
+    impl FakeTree {
+        fn dir(&mut self, path: &str) {
+            self.nodes.insert(path.to_string(), FakeNode::Dir);
+        }
+        fn file(&mut self, path: &str, data: &[u8]) {
+            self.nodes
+                .insert(path.to_string(), FakeNode::File(data.to_vec()));
+        }
+    }
+
+    impl RemoteTreeOps for FakeTree {
+        fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String> {
+            if self.nodes.get(rel) != Some(&FakeNode::Dir) {
+                return Err(format!("not a directory: {rel}"));
+            }
+            let prefix = format!("{rel}/");
+            let mut out: Vec<RemoteEntry> = self
+                .nodes
+                .iter()
+                .filter_map(|(path, node)| {
+                    let name = path.strip_prefix(&prefix)?;
+                    if name.contains('/') {
+                        return None;
+                    }
+                    Some(RemoteEntry {
+                        name: name.to_string(),
+                        is_dir: matches!(node, FakeNode::Dir | FakeNode::Link { is_dir: true }),
+                        is_symlink: matches!(node, FakeNode::Link { .. }),
+                        size: match node {
+                            FakeNode::File(data) => data.len() as u64,
+                            _ => 0,
+                        },
+                        modified_unix: 0,
+                    })
+                })
+                .collect();
+            if let Some(extra) = self.extra_listing.get(rel) {
+                out.extend(extra.iter().cloned());
+            }
+            Ok(out)
+        }
+        fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
+            match self.nodes.get(rel) {
+                Some(FakeNode::File(data)) => Ok(data.clone()),
+                _ => Err(format!("no such file: {rel}")),
+            }
+        }
+        fn tree_upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String> {
+            if self.fail_upload.contains(rel) {
+                return Err("permission denied".to_string());
+            }
+            let parent = parent_remote(rel).unwrap_or_default();
+            if !parent.is_empty() && self.nodes.get(&parent) != Some(&FakeNode::Dir) {
+                return Err(format!("parent missing: {parent}"));
+            }
+            self.file(rel, data);
+            Ok(())
+        }
+        fn tree_mkdir(&mut self, rel: &str) -> Result<(), String> {
+            if self.nodes.contains_key(rel) {
+                return Err("already exists".to_string());
+            }
+            self.dir(rel);
+            Ok(())
+        }
+        fn tree_delete(&mut self, rel: &str, is_dir: bool) -> Result<(), String> {
+            if self.fail_delete.contains(rel) {
+                return Err("permission denied".to_string());
+            }
+            match self.nodes.get(rel) {
+                None => Err(format!("no such entry: {rel}")),
+                Some(FakeNode::Dir) => {
+                    if !is_dir {
+                        return Err("is a directory".to_string());
+                    }
+                    let prefix = format!("{rel}/");
+                    if self.nodes.keys().any(|p| p.starts_with(&prefix)) {
+                        return Err("directory not empty".to_string());
+                    }
+                    self.nodes.remove(rel);
+                    Ok(())
+                }
+                Some(_) => {
+                    self.nodes.remove(rel);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn tree_tempdir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-remote-tree-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn upload_tree_merges_existing_and_reports_partial() {
+        let local = tree_tempdir("upload");
+        std::fs::write(local.join("a.txt"), b"alpha").unwrap();
+        std::fs::create_dir(local.join("sub")).unwrap();
+        std::fs::write(local.join("sub/b.txt"), b"beta").unwrap();
+        std::fs::create_dir(local.join("empty")).unwrap();
+        std::fs::write(local.join("back\\slash.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(local.join("a.txt"), local.join("link.txt")).unwrap();
+
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/keep.txt", b"keep");
+        fake.fail_upload.insert("Photos/sub/b.txt".to_string());
+
+        // reject_backslash = the SMB form.
+        let report = upload_tree(&mut fake, "Photos", &local, true).unwrap();
+        assert_eq!(report.files_uploaded, 1);
+        assert_eq!(report.bytes_uploaded, 5);
+        assert_eq!(report.dirs_existing, 1, "Photos merged, not recreated");
+        assert_eq!(report.dirs_created, 2, "sub + empty");
+        assert_eq!(
+            fake.nodes.get("Photos/a.txt"),
+            Some(&FakeNode::File(b"alpha".to_vec()))
+        );
+        assert_eq!(
+            fake.nodes.get("Photos/keep.txt"),
+            Some(&FakeNode::File(b"keep".to_vec())),
+            "merge never deletes remote-only files"
+        );
+        assert!(fake.nodes.contains_key("Photos/empty"));
+        let errors = report.errors.join("\n");
+        assert!(errors.contains("Photos/sub/b.txt"), "{errors}");
+        assert!(errors.contains("back\\slash.txt"), "{errors}");
+        #[cfg(unix)]
+        assert!(errors.contains("link.txt"), "{errors}");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn download_tree_skips_unsafe_symlink_duplicate_and_existing() {
+        let local = tree_tempdir("download");
+        std::fs::write(local.join("a.txt"), b"mine").unwrap();
+
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.txt", b"theirs");
+        fake.dir("Photos/sub");
+        fake.file("Photos/sub/c.txt", b"gamma");
+        fake.nodes
+            .insert("Photos/link".to_string(), FakeNode::Link { is_dir: true });
+        let row = |name: &str| RemoteEntry {
+            name: name.to_string(),
+            is_dir: false,
+            is_symlink: false,
+            size: 1,
+            modified_unix: 0,
+        };
+        fake.extra_listing.insert(
+            "Photos".to_string(),
+            vec![row("../evil.txt"), row("x/y.txt"), row("a.txt")],
+        );
+
+        let report = download_tree(&mut fake, "Photos", &local).unwrap();
+        assert_eq!(report.files_downloaded, 1);
+        assert_eq!(report.dirs_existing, 1);
+        assert_eq!(report.dirs_created, 1, "sub");
+        assert_eq!(std::fs::read(local.join("sub/c.txt")).unwrap(), b"gamma");
+        assert_eq!(
+            std::fs::read(local.join("a.txt")).unwrap(),
+            b"mine",
+            "existing local file never overwritten"
+        );
+        assert!(!local.join("evil.txt").exists());
+        assert!(!local.parent().unwrap().join("evil.txt").exists());
+        let errors = report.errors.join("\n");
+        for needle in [
+            "unsafe name",
+            "duplicate name",
+            "symlink not followed",
+            "already exists",
+        ] {
+            assert!(errors.contains(needle), "missing {needle:?} in {errors}");
+        }
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn delete_tree_bottom_up_and_partial_stays_honest() {
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.txt", b"a");
+        fake.dir("Photos/sub");
+        fake.file("Photos/sub/b.txt", b"b");
+        fake.dir("Photos/sub2");
+        fake.file("Photos/sub2/c.txt", b"c");
+        fake.nodes.insert(
+            "Photos/linkdir".to_string(),
+            FakeNode::Link { is_dir: true },
+        );
+        fake.fail_delete.insert("Photos/sub/b.txt".to_string());
+
+        let report = delete_tree(&mut fake, "Photos").unwrap();
+        assert_eq!(report.files_deleted, 3, "a.txt, c.txt, linkdir");
+        assert_eq!(report.dirs_deleted, 1, "sub2 only");
+        assert!(!fake.nodes.contains_key("Photos/a.txt"));
+        assert!(!fake.nodes.contains_key("Photos/linkdir"));
+        assert!(!fake.nodes.contains_key("Photos/sub2"));
+        assert!(
+            fake.nodes.contains_key("Photos/sub/b.txt"),
+            "refused file stays"
+        );
+        assert!(fake.nodes.contains_key("Photos/sub"));
+        assert!(fake.nodes.contains_key("Photos"));
+        let errors = report.errors.join("\n");
+        assert!(errors.contains("Photos/sub/b.txt"), "{errors}");
+        assert!(errors.contains("Photos/sub: not removed"), "{errors}");
+        assert!(errors.contains("Photos: not removed"), "{errors}");
+
+        // The connection root is never a recursive-delete target.
+        assert!(delete_tree(&mut fake, "").is_err());
+        assert!(delete_tree(&mut fake, "/").is_err());
+        assert!(delete_tree(&mut fake, "..").is_err());
+    }
+
+    #[test]
+    fn tree_walk_validation_and_symlink_mapping() {
+        let local = tree_tempdir("validate");
+        let file = local.join("plain.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut fake = FakeTree::default();
+        assert!(upload_tree(&mut fake, "Photos", &file, false).is_err());
+        assert!(download_tree(&mut fake, "Photos", &file).is_err());
+        assert!(upload_tree(&mut fake, "", &local, false).is_err());
+        let _ = std::fs::remove_dir_all(&local);
+
+        // Symlink flags reach the walker from every protocol that
+        // reports them.
+        let sftp = vec![SftpEntry {
+            name: "link".into(),
+            attrs: crabby_core::sftp::SftpAttrs {
+                permissions: Some(0o120777),
+                ..Default::default()
+            },
+        }];
+        assert!(sftp_to_remote(&sftp)[0].is_symlink);
+        let smb = vec![SmbDirEntry {
+            name: "junction".into(),
+            is_dir: true,
+            size: 0,
+            allocation_size: 0,
+            file_attributes: 0x10 | 0x400,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_index: 0,
+            file_id: None,
+        }];
+        assert!(smb_to_remote(&smb)[0].is_symlink);
     }
 
     #[test]
