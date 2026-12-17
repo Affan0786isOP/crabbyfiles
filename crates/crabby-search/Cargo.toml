@@ -17,3 +17,4 @@ crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
 crabby-core = { path = "../core" }
+crabby-clipboard = { path = "../crabby-clipboard" }

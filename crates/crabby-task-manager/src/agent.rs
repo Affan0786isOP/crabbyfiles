@@ -410,8 +410,9 @@ impl AgentApi {
             .ok_or_else(|| format!("no process with pid {pid} in the latest snapshot"))
     }
 
-    /// List startup apps (Linux XDG autostart; other platforms
-    /// report one `supported: false` row explaining why).
+    /// List startup apps (Linux XDG autostart, macOS
+    /// LaunchAgents; other platforms report one
+    /// `supported: false` row explaining why).
     /// Read-only under `can_read`; `Exec=` lines need
     /// `can_read_cmdline` and are audited when included. There
     /// is deliberately no enable/disable verb here.
@@ -1219,8 +1220,9 @@ mod tests {
 
     #[test]
     fn startup_apps_withhold_exec_without_cmdline_grant() {
-        use crate::startup::{StartupEntry, StartupSource, StartupStatus};
+        use crate::startup::{StartupEntry, StartupKind, StartupSource, StartupStatus};
         let scan = StartupScan {
+            kind: StartupKind::XdgDesktop,
             entries: vec![StartupEntry {
                 id: "sync.desktop".into(),
                 name: "Sync Thing".into(),
@@ -1229,6 +1231,7 @@ mod tests {
                 icon: "sync-thing".into(),
                 path: "/etc/xdg/autostart/sync.desktop".into(),
                 source: StartupSource::System,
+                kind: StartupKind::XdgDesktop,
                 status: StartupStatus::Enabled,
                 overrides_system: false,
                 only_show_in: Vec::new(),

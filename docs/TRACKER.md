@@ -47,6 +47,16 @@ Updated: 2026-12-15
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-17: **Search clipboard wiring (issue #13, Remy).**
+  `--clipboard-store PATH` loads real Crabby Clipboard history
+  into Search (read-only, sensitive entries excluded); no
+  canonical default store path yet, opt-in only.
+- 2026-12-17: **Terminal selection re-anchors on scrollback
+  trim** (issue #13, Remy slice 5): `shift_for_trim` model +
+  dropped-lines counter in the shared grid; highlight/copy
+  stay on the selected text, partial trim clamps, fully
+  trimmed clears. Branch `agent/terminal-selection-trim`,
+  chief review/merge pending.
 - 2026-12-15: **Glass interior fast paths + creator Batch 1.**
   CPU glass panel: deep-interior pixels skip refraction sqrt/direction
   math (bend is exactly 0 past 12px), rim blend skipped beyond 1.6px

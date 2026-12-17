@@ -1,0 +1,77 @@
+<!doctype html>
+<html><head><title>CSS calc() math functions</title><style>
+:root {
+  --sidebar: 180px;
+  --bg: #f7f3ec; --ink: #223; --card: #e7f4ec; --edge: #b9dcc6;
+  --accent: #2e9e5b; --track: #e3ded2; --muted: #556;
+}
+body { background: var(--bg); color: var(--ink); margin: 0; font-size: 15px; }
+.wrap { max-width: 1020px; margin: 0 auto; padding: 18px 24px; }
+h1 { font-size: calc(1.5rem + 3px); margin: 0 0 4px 0; }
+.lede { color: var(--muted); margin: 0 0 14px 0; }
+.row { background: var(--card); border: 1px solid var(--edge);
+       border-left: 6px solid var(--accent);
+       padding: calc(0.35rem + 4px) 14px; margin: 0 0 calc(2 * 4px) 0;
+       color: #1d4d33; }
+.row .q { font-family: monospace; font-size: 13px; }
+.track { background: var(--track); margin-top: 6px; }
+.bar { background: var(--accent); color: #ffffff; font-size: 12px;
+       padding: 2px 8px; }
+#b-fluid { width: calc(100% - 160px); }
+#b-half { width: calc(50% + 40px); }
+#b-var { width: calc(100% - var(--sidebar)); }
+#b-clamp { width: clamp(220px, 34vw, 520px); }
+#b-min { width: min(300px, calc(180px + 60px)); }
+.chip { position: relative; left: calc(50% - 90px); width: 180px;
+        background: var(--accent); color: #ffffff; text-align: center;
+        padding: 3px 0; border-radius: calc(6px + 6px); }
+.flexrow { display: flex; gap: calc(8px + 4px); margin-top: 8px; }
+.cell { flex-basis: calc(33% - 8px); background: var(--accent);
+        color: #ffffff; font-size: 12px; padding: 4px 8px; }
+.gridrow { display: grid; grid-template-columns: calc(120px + 40px) 1fr;
+           gap: 12px; margin-top: 8px; }
+.gcell { background: var(--accent); color: #ffffff; font-size: 12px;
+         padding: 4px 8px; }
+#status { background: #eef2f8; border: 1px solid #c3d2e6;
+          padding: 12px 16px; color: #24344d; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101826; --ink: #dbe4f0; --card: #17301f;
+          --edge: #2c5c3c; --track: #26314a; --muted: #9fb0c4; }
+  .row { color: #b9e2c6; }
+  #status { background: #16233a; border-color: #2c4468; color: #c9d9f2; }
+}
+</style></head><body><div class="wrap">
+<h1>CSS calc() math functions</h1>
+<p class="lede">Declaration-level calc(), min() and clamp() evaluated by
+the own engine: mixed percentage and length sums resolve against the
+containing block at layout, and var() values substitute into the sum.
+Each bar is sized only by the expression under it.</p>
+<div class="row"><b>Fluid width</b> —
+  <span class="q">width: calc(100% - 160px)</span>
+  <div class="track"><div class="bar" id="b-fluid">100% - 160px</div></div></div>
+<div class="row"><b>Half plus offset</b> —
+  <span class="q">width: calc(50% + 40px)</span>
+  <div class="track"><div class="bar" id="b-half">50% + 40px</div></div></div>
+<div class="row"><b>Variable in the sum</b> —
+  <span class="q">--sidebar: 180px; width: calc(100% - var(--sidebar))</span>
+  <div class="track"><div class="bar" id="b-var">100% - 180px</div></div></div>
+<div class="row"><b>Clamp and minimum</b> —
+  <span class="q">width: clamp(220px, 34vw, 520px)</span> /
+  <span class="q">min(300px, calc(180px + 60px))</span>
+  <div class="track"><div class="bar" id="b-clamp">clamp()</div></div>
+  <div class="track"><div class="bar" id="b-min">min() = 240px</div></div></div>
+<div class="row"><b>Centered by offset</b> —
+  <span class="q">left: calc(50% - 90px); border-radius: calc(6px + 6px)</span>
+  <div class="track"><div class="chip">centered chip</div></div></div>
+<div class="row"><b>Flex basis thirds</b> —
+  <span class="q">flex-basis: calc(33% - 8px); gap: calc(8px + 4px)</span>
+  <div class="flexrow"><div class="cell">one</div><div class="cell">two</div><div class="cell">three</div></div></div>
+<div class="row"><b>Grid track sum</b> —
+  <span class="q">grid-template-columns: calc(120px + 40px) 1fr</span>
+  <div class="gridrow"><div class="gcell">160px track</div><div class="gcell">1fr track</div></div></div>
+<p id="status">Mixed min()/clamp() bounds such as min(50%, 200px) do not
+reduce without a percentage basis and are dropped, not approximated;
+calc() in margin and padding resolves lengths only, because those
+boxes store px in this engine, and height percentages are recorded
+but not yet resolved against the containing block.</p>
+</div></body></html>

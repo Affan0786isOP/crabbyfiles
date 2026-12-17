@@ -65,7 +65,13 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Ctrl+= / Ctrl+- / Ctrl+0 zoom the terminal font (9–28pt,
   clamped); grid, panes and selection follow. The size is
   persisted in the session file (saved on zoom and on close)
-  and restored on start.
+  and restored on start. The **Settings** button in the tab
+  bar (or Ctrl+,) opens a settings panel with the current
+  size and −/+/Reset controls (Esc closes; +/−/0 work while
+  it is open) — the same clamp/persist/geometry path as the
+  keyboard zoom, with accessible names/roles. Font size is
+  the panel's only setting; it says so and shows the
+  persistence state honestly.
 - **Link detection** (`src/links.rs`): URLs (incl. bare `www.`,
   bracketed IPv6 hosts, bare `host:port/path` dev servers,
   Markdown-embedded links and scp-like git remotes), e-mail
@@ -147,9 +153,20 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   reply, never silence): file/temp-file/shared-memory
   transmission (`t=f/t/s` — terminal output must not name
   local files to read), Unicode placeholders (`U=1`),
-  relative placements, animation (`a=f/a/c`). No XTWINOPS
-  pixel-size replies yet, so clients that size images from
-  the window pixel size may fall back.
+  relative placements, animation (`a=f/a/c`).
+- **XTWINOPS reports** (`CSI Ps t`, shared grid): 11 window
+  state (not iconified), 14 text-area size in pixels, 16
+  cell size in pixels, 18 text-area size in cells, 20/21
+  icon label / window title (OSC title, controls stripped).
+  Cell pixels are renderer-reported and follow font zoom in
+  the standalone terminal (fixed metrics in the embedded
+  pane); the PTY winsize pixel fields carry the same
+  geometry on Unix (ConPTY has no pixel fields, XTWINOPS
+  still answers). Window *manipulation* from program output
+  (iconify/move/resize/raise/maximize, title stack) is not
+  honoured, and position/whole-screen queries (13/15/19)
+  stay silent rather than inventing numbers the grid does
+  not know.
 - **iTerm2 inline images** (OSC 1337, same shared grid):
   `File=<args>:<base64>` (BEL or ST terminated) and the
   multipart `MultipartFile=` / `FilePart=` / `FileEnd` form
@@ -188,13 +205,16 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: settings UI (font zoom is keyboard-only, though
-  now persisted), packaging/installer entry. Block selection
+- Not yet: packaging/installer entry; settings beyond font
+  size (the panel deliberately has no inert controls). Block selection
   is standalone-terminal only; the embedded CrabbyFiles pane
   still selects linearly. Selection uses absolute line
-  coordinates: if scrollback trims at its cap while a selection
-  is held, the highlight can shift — typing or switching tabs
-  clears it.
+  coordinates and re-anchors when scrollback trims at its
+  2,000-line cap: the highlight stays on the same text, a
+  partial trim clamps it to the first retained line (copy then
+  returns the retained suffix; a block keeps its column span),
+  and it clears only when the whole selection was trimmed
+  away. Typing, pasting, or switching tabs still clears it.
 
 ## Agent API
 

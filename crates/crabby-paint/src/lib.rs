@@ -57,7 +57,8 @@ pub use canvas::{
     rgb_to_hsv, Canvas, History, SelectionTransform,
 };
 pub use document::{
-    blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection, TextObject,
+    blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection,
+    SelectionHandle, TextObject,
 };
 pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
 pub use paint_ops::{
