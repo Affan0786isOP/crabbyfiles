@@ -196,6 +196,40 @@ nothing here claims real-Windows/Mac proof.
   merge; the agent undo call site was not updated), which was
   failing `cargo check -p crabby-agent` before this round.
 
+- Archive: GUI password prompt end to end (masked modal,
+  wrong-password retry with attempt count, cancel with honest
+  per-action status) wired into header-encrypted 7z open,
+  encrypted-entry preview/extract, and integrity test; password
+  used once, scrubbed, never retained/logged/persisted, so the
+  next encrypted operation prompts again. One password per
+  operation; headless Light/Dark/Glass shots in
+  `screenshots/apps/archive/archive-password*.png`.
+- Calendar: VALARM `REPEAT`/`DURATION` modelled (RFC 5545):
+  initial + repeat firings for relative, absolute, and
+  recurring alarms, ICS round-trip incl. `REPEAT:0`, invalid
+  combos warn and fire once, caps 1000 repeats / 10 leap-year
+  interval, persistence lossless, Upcoming Reminders lists
+  each firing. GUI edit form preserves but cannot create a
+  repeat schedule yet.
+- Browser: border-radius clip shaping: shorthand/longhands
+  incl. logical, slash elliptical radii, percentages, spec
+  corner-overlap scaling, rounded background/border ring, and
+  rounded overflow clips (hidden/auto/scroll/clip, one-axis,
+  nested, inline-block, root-propagated hidden, replaced/
+  control content) with 1px AA in the render painter. Limits:
+  GPU recording mode degrades rounded clip to rect scissor,
+  max 4 rounded clip shapes, plain inline backgrounds still
+  unpainted (pre-existing).
+- Media: MP4/M4A ISOBMFF probe demux (brands, mvhd/trak/
+  stsd codec entries incl. esds-resolved AAC type/rate/
+  channels, avc1/hvc1, alac/fLaC/dOps, text tracks, ilst
+  metadata + cover, chpl chapters, faststart/fragmented
+  detection, seek-walk path probe for moov-at-end, corrupt
+  boxes refused by name, fuzz-tested no-panic). Wired into
+  library/track/video probing; AAC/ALAC/video decoding stays
+  an honest named stub, MP4 subtitle cues not extracted.
+  Cross-checked against ffmpeg/ffprobe files on the VM.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
@@ -205,8 +239,7 @@ nothing here claims real-Windows/Mac proof.
    so 7z output can use the format's native coder, third-party
    7z interop verification (including a real 7-Zip/py7zr-written
    AES-encrypted archive and header-encrypted archive, and a
-   third-party reader opening Crabby-written 7z), a GUI password
-   prompt for the model password APIs, and create-model
+   third-party reader opening Crabby-written 7z), and create-model
    timestamps. RAR writing stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
    (object-stream/xref-stream support landed and its fixture
@@ -214,8 +247,7 @@ nothing here claims real-Windows/Mac proof.
    producer-generated compressed/encrypted/linearized files
    and third-party-reader checks of Crabby-written updates
    are still owed).
-4. Browser: border-radius clip shaping, zlib preset
-   dictionaries.
+4. Browser: zlib preset dictionaries.
 5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing.
 6. Task Manager: Windows suspend/resume and set-priority
@@ -224,8 +256,8 @@ nothing here claims real-Windows/Mac proof.
 7. Paint: IME composition.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 19, Paint 18,
-   Explorer properties 10 after this round; gallery 946 PNGs,
+   coverage as those apps deepen. (Archive 25, Paint 18,
+   Explorer properties 10 after this round; gallery 961 PNGs,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
