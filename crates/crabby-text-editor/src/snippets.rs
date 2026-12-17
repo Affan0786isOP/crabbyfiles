@@ -809,6 +809,43 @@ impl TabStopSession {
     }
 }
 
+/// Prefix every non-empty line after the first with `indent`,
+/// shifting tabstop offsets by the inserted amounts.
+fn reindent_expanded(mut expanded: Expanded, indent: &str) -> Expanded {
+    if indent.is_empty() || !expanded.text.contains('\n') {
+        return expanded;
+    }
+    let mut insert_points: Vec<usize> = Vec::new();
+    let bytes = expanded.text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+            insert_points.push(i + 1);
+        }
+    }
+    if insert_points.is_empty() {
+        return expanded;
+    }
+    let shift = |offset: usize| -> usize {
+        offset + indent.len() * insert_points.iter().filter(|&&p| p <= offset).count()
+    };
+    for stop in &mut expanded.tabstops {
+        stop.start = shift(stop.start);
+        stop.end = shift(stop.end);
+    }
+    let mut text = String::with_capacity(
+        expanded.text.len() + indent.len() * insert_points.len(),
+    );
+    let mut last = 0;
+    for &point in &insert_points {
+        text.push_str(&expanded.text[last..point]);
+        text.push_str(indent);
+        last = point;
+    }
+    text.push_str(&expanded.text[last..]);
+    expanded.text = text;
+    expanded
+}
+
 impl Document {
     /// Expand `snippet` at the cursor (replacing any selection),
     /// select the first tabstop, and return the session for Tab
@@ -817,6 +854,18 @@ impl Document {
         let ctx = SnippetContext::for_doc(self);
         let expanded = expand(snippet.body, &ctx);
         let (insert_at, _) = self.selection();
+        // Multi-line bodies re-indent to the caret line: every
+        // non-empty line after the first gains the caret line's
+        // indent, tabstops shifted to match (VS Code behaviour;
+        // previously bodies inserted exactly as authored, so a
+        // snippet expanded inside a block landed at column 0).
+        let (line, _) = self.line_col(insert_at);
+        let indent: String = self
+            .line_text(line)
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let expanded = reindent_expanded(expanded, &indent);
         self.insert(&expanded.text);
         let session = TabStopSession::new(&expanded, insert_at);
         if session.is_empty() {
@@ -1374,5 +1423,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn expansion_reindents_to_caret_line() {
+        let mut doc = Document::from_path(
+            PathBuf::from("a.rs"),
+            "fn outer() {\n        \n}\n".into(),
+        );
+        doc.cursor = doc.offset_of(1, 8);
+        doc.anchor = doc.cursor;
+        let snippet = Snippet {
+            name: "If",
+            prefix: "if",
+            body: "if $1 {\n    $0\n}",
+            description: "if block",
+        };
+        let session = doc.expand_snippet(&snippet);
+        assert_eq!(
+            doc.text,
+            "fn outer() {\n        if  {\n            \n        }\n}\n"
+        );
+        assert!(!session.is_empty());
+        // First tabstop selected at the re-indented position.
+        assert_eq!(doc.selection().0, doc.offset_of(1, 11));
     }
 }

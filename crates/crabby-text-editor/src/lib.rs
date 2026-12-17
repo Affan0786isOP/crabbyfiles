@@ -22,6 +22,7 @@
 pub mod agent;
 pub mod encoding;
 pub mod folding;
+pub mod grapheme;
 pub mod lsp;
 pub mod multicursor;
 pub mod outline;
@@ -964,7 +965,7 @@ impl Document {
             return;
         }
         self.snapshot(EditKind::Other);
-        let prev = prev_boundary(&self.text, self.cursor);
+        let prev = grapheme::prev_grapheme(&self.text, self.cursor);
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.anchor = prev;
@@ -981,7 +982,7 @@ impl Document {
             return;
         }
         self.snapshot(EditKind::Other);
-        let next = next_boundary(&self.text, self.cursor);
+        let next = grapheme::next_grapheme(&self.text, self.cursor);
         self.text.replace_range(self.cursor..next, "");
         self.dirty = true;
         self.goal_col = None;
@@ -1019,7 +1020,7 @@ impl Document {
             self.move_to(a, false);
             return;
         }
-        self.move_to(prev_boundary(&self.text, self.cursor), extend);
+        self.move_to(grapheme::prev_grapheme(&self.text, self.cursor), extend);
     }
 
     pub fn move_right(&mut self, extend: bool) {
@@ -1028,7 +1029,7 @@ impl Document {
             self.move_to(b, false);
             return;
         }
-        self.move_to(next_boundary(&self.text, self.cursor), extend);
+        self.move_to(grapheme::next_grapheme(&self.text, self.cursor), extend);
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
@@ -2136,17 +2137,6 @@ fn prev_boundary(text: &str, offset: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn next_boundary(text: &str, offset: usize) -> usize {
-    if offset >= text.len() {
-        return text.len();
-    }
-    offset
-        + text[offset..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(0)
-}
 
 fn word_left(text: &str, offset: usize) -> usize {
     let mut i = clamp_boundary(text, offset);
@@ -2841,5 +2831,22 @@ mod tests {
             detect_indent("\ta\n\tb\n    c\n    d\n"),
             IndentStyle::Mixed
         );
+    }
+
+    #[test]
+    fn caret_and_delete_step_graphemes() {
+        let mut d = doc("e\u{301}\u{1f1fa}\u{1f1f8}x");
+        d.cursor = d.text.len();
+        d.anchor = d.cursor;
+        d.move_left(false);
+        assert_eq!(d.cursor, d.text.len() - 1);
+        d.move_left(false);
+        assert_eq!(&d.text[d.cursor..], "\u{1f1fa}\u{1f1f8}x", "flag is one step");
+        d.backspace();
+        assert_eq!(d.text, "\u{1f1fa}\u{1f1f8}x", "backspace took e + accent");
+        d.cursor = 0;
+        d.anchor = 0;
+        d.delete_forward();
+        assert_eq!(d.text, "x", "delete took the whole flag");
     }
 }
