@@ -42,7 +42,13 @@ its absolute end, so it keeps counting across a restart; one
 that expired while the app was closed restores as Finished
 (timer) or completes exactly that one phase and arms the
 next, labelled (focus). A paused focus phase keeps its
-remaining time.
+remaining time. The store parser is strict about corruption:
+duplicate alarm/timer ids or singleton records, timer/focus
+state-remaining-end inconsistencies, out-of-range durations
+or totals, and oversized files are refused with the line
+named rather than silently clamped or repaired; model
+arithmetic saturates instead of wrapping at extreme
+timestamps/durations.
 
 ## Window
 
