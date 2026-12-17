@@ -35,7 +35,7 @@ pub mod wrap;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    SearchMatch as AgentSearchMatch, TabSummary,
+    Health as AgentHealth, SearchMatch as AgentSearchMatch, TabSummary,
 };
 pub use encoding::{Decoded, Encoding, LineEnding};
 pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
