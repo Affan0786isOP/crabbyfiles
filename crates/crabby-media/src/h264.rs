@@ -3530,7 +3530,10 @@ mod tests {
         include_bytes!("../tests/fixtures/tone-h264-high-cavlc-8x8.mp4");
     // tone-h264-high-cavlc-8x8-intra.mp4: same encoder
     // settings on gradients 128x96, 10 fps, 3 frames
-    // (I P P), -qp 24, duration 0.3. The smooth source
+    // (I P P), -qp 24, duration 0.3, seed=0 (both 8x8
+    // fixtures regenerated at integration from these
+    // recipes; they were missing from PR #131). The
+    // smooth source
     // makes x264 choose Intra_8x8 for 11 of 48 I-slice
     // macroblocks, exercising Intra_8x8 mode prediction
     // across neighbours. ffprobe: High, I P P.
@@ -4227,9 +4230,9 @@ mod tests {
         let (sps, pps, samples) = fixture_params(HIGH_CAVLC_8X8_INTRA_MP4);
         assert_eq!(pps.transform_8x8_mode, Some(true));
         let expected = [
-            (SliceType::I, 0u32, 169u32, 1672usize, 11usize),
-            (SliceType::P, 44, 2, 104, 0),
-            (SliceType::P, 40, 4, 187, 0),
+            (SliceType::I, 0u32, 309u32, 3121usize, 11usize),
+            (SliceType::P, 26, 9, 290, 0),
+            (SliceType::P, 20, 7, 411, 0),
         ];
         assert_eq!(samples.len(), expected.len());
         for (sample, &(slice_type, skipped, coeffs, end_bit, intra8_count)) in
