@@ -53,13 +53,16 @@ so there is no build that silently prefers hand-rolled crypto:
   --deny warnings` in the same job — replacing the old
   zero-dependency check in the same commit, per ADR 0002.
 - No C/native build deps: no crate in the tree has a `links`
-  attribute; build scripts present are Rust cfg probes
-  (`cpufeatures`, `curve25519-dalek` via `rustc_version`/`semver`,
-  proc-macro support). `libc` appears in `Cargo.lock` only as a
+  attribute; the six build scripts present (`cpufeatures`,
+  `curve25519-dalek`, `libc`, `num-traits`, `proc-macro2`,
+  `quote`) are Rust cfg probes, none invoking `cc` or linking a
+  native library. `libc` appears in `Cargo.lock` only as a
   target-specific transitive dep of `cpufeatures` (aarch64/
   loongarch64 CPU-feature detection) — pure-Rust FFI declarations,
   no C compiled. Licenses are MIT/Apache-2.0/BSD-3-Clause class
-  (plus Unicode-3.0 for `unicode-ident`).
+  (plus BSD-1-Clause as a `fiat-crypto` option and Unicode-3.0
+  for `unicode-ident`). Full verified inventory: see
+  "Verified inventory (2026-12-16, issue #11)" below.
 - Deliberately **not** migrated yet: P-256 ECDSA verify and RSA
   verify (still ours, public-key-only operations; `rsa` adoption
   or the step-2 rustls switch removes them), the CMAC/CCM
@@ -119,6 +122,149 @@ Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
   which now carries corrected AES-GCM suite limits); caller
   integration behind the `connect`/`connect_over` seam, binary
   size, and a real-server sweep not done; rustls 0.24 still dev.
+
+## Verified inventory (2026-12-16, issue #11)
+
+Full re-audit of the shipped workspace at `main` 2f157b9 against
+`Cargo.lock`, every workspace manifest, the CI allowlist, and the
+downloaded crate sources. Method: lockfile/manifest parsing,
+`cargo tree --locked --target all --edges normal,build`,
+`cargo tree --locked --duplicates` (nothing to print), and a
+per-crate check of license, `links`, build scripts, and native
+source files in the registry copies. `cargo-audit` is not
+installed on the audit VM, so advisory status rests on the CI
+`cargo audit --deny warnings` job, not a local run; no pinned
+version is yanked in the local registry index cache.
+
+Findings:
+
+- **62 external crates** in `Cargo.lock` (112 packages total, 50
+  workspace crates), all from crates.io with checksums, all named
+  at exact versions in the CI allowlist — verified set-equal, no
+  stale or missing entries. **60 are built** on at least one
+  target; `password-hash`/`phc` are lockfile-only
+  optional-feature metadata of `argon2`, never built (confirmed
+  in the `--target all` tree).
+- **12 direct dependencies**, all exact-pinned (`=x.y.z`) with
+  `default-features = false`: 11 in `crates/foundation`
+  (sha2, sha1, hmac, hkdf, aes-gcm, chacha20poly1305,
+  x25519-dalek, ed25519-dalek, curve25519-dalek, aes, p256) and
+  `argon2` in `crates/crabby-security`. No other workspace crate
+  — and no dev- or build-dependency anywhere in the shipped
+  workspace — depends on an external crate. The other 50 are
+  transitive RustCrypto/dalek trait/backend crates, proc-macro
+  support (syn/quote/proc-macro2/unicode-ident via
+  curve25519-dalek-derive), and cfg probes.
+- **No duplicates**: no crate name appears at two versions in
+  the shipped lockfile. (The quarantined tls-rustls lockfile
+  does carry two `getrandom` and two `syn` versions; it is not
+  shipped, see Step 2 status.)
+- **No C linkage**: no crate declares `links`, and no crate
+  ships `.c`/`.h`/`.cpp`/assembly/object files. Six crates have
+  build scripts — cpufeatures, curve25519-dalek, libc,
+  num-traits, proc-macro2, quote — all Rust cfg/feature probes;
+  none invokes `cc` or emits `rustc-link-lib`. `libc` is built
+  only where cpufeatures needs it for CPU-feature detection
+  (aarch64/loongarch64 class targets); it is pure-Rust FFI
+  declarations and compiles no C. `fiat-crypto` is generated
+  Rust field arithmetic, not native code. This fits the ADR
+  0002 audited pure-Rust rule as documented per direct dep
+  above; transitive crates inherit that justification through
+  their parent, which is the honest limit of this audit — they
+  were checked for license/linkage/native code, not individually
+  code-reviewed.
+- **Licenses**: 56 crates MIT/Apache-2.0 (either order or
+  slash form), 4 BSD-3-Clause (curve25519-dalek, ed25519-dalek,
+  x25519-dalek, subtle), `fiat-crypto`
+  MIT/Apache-2.0/BSD-1-Clause, and `unicode-ident`
+  (MIT/Apache-2.0) AND Unicode-3.0. All permissive; no copyleft.
+- **Supply chain beyond Cargo**: `flake.lock` pins nixpkgs by
+  revision + narHash (channel ref is nixos-unstable). Android
+  declares no third-party dependencies. Python tooling is
+  stdlib-only except Pillow (`PIL`) in screenshot/icon tools —
+  dev-only, unpinned, never shipped. **Gap, honestly**: GitHub
+  Actions are pinned by major-version tag only
+  (actions/checkout@v5, actions/upload-artifact@v4,
+  cachix/install-nix-action@v27, taiki-e/install-action@v2
+  installing an unpinned cargo-audit) and the Rust toolchain
+  floats on `dtolnay/rust-toolchain@stable`. That is weaker
+  than the exact-pin standard applied to crates; pinning
+  actions to full commit SHAs and the toolchain to a named
+  version is recommended follow-up (not done here: correct
+  SHAs could not be verified from the audit VM, and inventing
+  them would be worse than the tags).
+
+| Crate | Version | License | Kind | Via (lockfile parents) |
+|---|---|---|---|---|
+| `aead` | 0.6.1 | MIT/Apache-2.0 | transitive, built | aes-gcm, chacha20poly1305 |
+| `aes` | 0.9.4 | MIT/Apache-2.0 | direct, built | aes-gcm, foundation |
+| `aes-gcm` | 0.11.1 | Apache-2.0/MIT | direct, built | foundation |
+| `argon2` | 0.6.0 | MIT/Apache-2.0 | direct, built | crabby-security |
+| `autocfg` | 1.5.2 | Apache-2.0/MIT | transitive, built | num-traits |
+| `base16ct` | 1.0.0 | Apache-2.0/MIT | transitive, built | elliptic-curve, sec1 |
+| `base64ct` | 1.8.3 | Apache-2.0/MIT | transitive, built | argon2, phc |
+| `blake2` | 0.11.0 | MIT/Apache-2.0 | transitive, built | argon2 |
+| `block-buffer` | 0.12.2 | MIT/Apache-2.0 | transitive, built | cipher, digest |
+| `cfg-if` | 1.0.5 | MIT/Apache-2.0 | transitive, built | chacha20, curve25519-dalek, sha1, sha2 |
+| `chacha20` | 0.10.2 | MIT/Apache-2.0 | transitive, built | chacha20poly1305 |
+| `chacha20poly1305` | 0.11.0 | Apache-2.0/MIT | direct, built | foundation |
+| `cipher` | 0.5.2 | MIT/Apache-2.0 | transitive, built | aes, aes-gcm, chacha20, chacha20poly1305, ctr |
+| `cmov` | 0.5.4 | Apache-2.0/MIT | transitive, built | ctutils |
+| `const-oid` | 0.10.3 | Apache-2.0/MIT | transitive, built | der |
+| `cpubits` | 0.1.1 | MIT/Apache-2.0 | transitive, built | aes, crypto-bigint, polyval |
+| `cpufeatures` | 0.3.2 | MIT/Apache-2.0 | transitive, built | aes, argon2, chacha20, curve25519-dalek, poly1305, polyval, sha1, sha2 |
+| `crypto-bigint` | 0.7.12 | Apache-2.0/MIT | transitive, built | elliptic-curve, primefield |
+| `crypto-common` | 0.2.2 | MIT/Apache-2.0 | transitive, built | aead, cipher, digest, elliptic-curve, primefield, universal-hash |
+| `ctr` | 0.10.1 | MIT/Apache-2.0 | transitive, built | aes-gcm |
+| `ctutils` | 0.4.9 | Apache-2.0/MIT | transitive, built | aes-gcm, crypto-bigint, digest, phc, sec1, universal-hash |
+| `curve25519-dalek` | 5.1.0 | BSD-3-Clause | direct, built | ed25519-dalek, foundation, x25519-dalek |
+| `curve25519-dalek-derive` | 0.1.1 | MIT/Apache-2.0 | transitive, built | curve25519-dalek |
+| `der` | 0.8.3 | Apache-2.0/MIT | transitive, built | sec1 |
+| `digest` | 0.11.3 | MIT/Apache-2.0 | transitive, built | blake2, curve25519-dalek, elliptic-curve, hmac, sha1, sha2 |
+| `ed25519` | 3.0.0 | Apache-2.0/MIT | transitive, built | ed25519-dalek |
+| `ed25519-dalek` | 3.0.0 | BSD-3-Clause | direct, built | foundation |
+| `elliptic-curve` | 0.14.3 | Apache-2.0/MIT | transitive, built | p256, primeorder |
+| `ff` | 0.14.0 | MIT/Apache-2.0 | transitive, built | elliptic-curve, group, primefield, wnaf |
+| `fiat-crypto` | 0.3.0 | MIT/Apache-2.0/BSD-1-Clause | transitive, built | curve25519-dalek |
+| `ghash` | 0.6.0 | Apache-2.0/MIT | transitive, built | aes-gcm |
+| `group` | 0.14.0 | MIT/Apache-2.0 | transitive, built | elliptic-curve, wnaf |
+| `hkdf` | 0.13.0 | MIT/Apache-2.0 | direct, built | elliptic-curve, foundation |
+| `hmac` | 0.13.0 | MIT/Apache-2.0 | direct, built | foundation, hkdf |
+| `hybrid-array` | 0.4.16 | MIT/Apache-2.0 | transitive, built | block-buffer, crypto-bigint, crypto-common, elliptic-curve, inout, sec1, wnaf |
+| `inout` | 0.2.6 | MIT/Apache-2.0 | transitive, built | aead, cipher |
+| `libc` | 0.2.191 | MIT/Apache-2.0 | transitive, built | cpufeatures |
+| `num-traits` | 0.2.19 | MIT/Apache-2.0 | transitive, built | crypto-bigint |
+| `p256` | 0.14.0 | Apache-2.0/MIT | direct, built | foundation |
+| `password-hash` | 0.6.1 | MIT/Apache-2.0 | transitive, lockfile-only | argon2 |
+| `phc` | 0.6.1 | Apache-2.0/MIT | transitive, lockfile-only | password-hash |
+| `poly1305` | 0.9.1 | Apache-2.0/MIT | transitive, built | chacha20poly1305 |
+| `polyval` | 0.7.3 | Apache-2.0/MIT | transitive, built | ghash |
+| `primefield` | 0.14.0 | Apache-2.0/MIT | transitive, built | p256, primeorder, wnaf |
+| `primeorder` | 0.14.0 | Apache-2.0/MIT | transitive, built | p256 |
+| `proc-macro2` | 1.0.107 | MIT/Apache-2.0 | transitive, built | curve25519-dalek-derive, quote, syn |
+| `quote` | 1.0.47 | MIT/Apache-2.0 | transitive, built | curve25519-dalek-derive, syn |
+| `rand_core` | 0.10.1 | MIT/Apache-2.0 | transitive, built | crypto-bigint, crypto-common, elliptic-curve, ff, group, primefield, x25519-dalek |
+| `rustc_version` | 0.4.1 | MIT/Apache-2.0 | transitive, built | curve25519-dalek |
+| `sec1` | 0.8.1 | Apache-2.0/MIT | transitive, built | elliptic-curve |
+| `semver` | 1.0.28 | MIT/Apache-2.0 | transitive, built | rustc_version |
+| `sha1` | 0.11.0 | MIT/Apache-2.0 | direct, built | foundation |
+| `sha2` | 0.11.3 | MIT/Apache-2.0 | direct, built | ed25519-dalek, foundation |
+| `signature` | 3.0.0 | Apache-2.0/MIT | transitive, built | ed25519 |
+| `subtle` | 2.6.1 | BSD-3-Clause | transitive, built | crypto-bigint, ctutils, curve25519-dalek, ed25519-dalek, elliptic-curve, ff, group, hybrid-array, primefield, sec1 |
+| `syn` | 2.0.119 | MIT/Apache-2.0 | transitive, built | curve25519-dalek-derive |
+| `typenum` | 1.20.1 | MIT/Apache-2.0 | transitive, built | hybrid-array |
+| `unicode-ident` | 1.0.27 | MIT/Apache-2.0+Unicode-3.0 | transitive, built | proc-macro2, syn |
+| `universal-hash` | 0.6.1 | MIT/Apache-2.0 | transitive, built | poly1305, polyval |
+| `wnaf` | 0.14.1 | Apache-2.0/MIT | transitive, built | primeorder |
+| `x25519-dalek` | 3.0.0 | BSD-3-Clause | direct, built | foundation |
+| `zeroize` | 1.9.2 | Apache-2.0/MIT | transitive, built | argon2, crypto-bigint, curve25519-dalek, der, ed25519-dalek, elliptic-curve, hybrid-array, primefield, sec1, x25519-dalek |
+
+"Via" lists lockfile parents, which include optional-feature
+edges that may not be built (e.g. `digest` under
+curve25519-dalek, `hkdf` under elliptic-curve); the built set
+above is from the `--target all` tree. `libc` counts as built
+because some targets build it; Linux/Windows/macOS x86_64
+builds do not.
 
 Criteria per ADR 0002: pure Rust (no C/C++ FFI, no native build
 scripts), audited or widely deployed where trust matters, small
