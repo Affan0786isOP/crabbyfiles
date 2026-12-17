@@ -9,6 +9,7 @@
 //! never executes an installer. An unverified manifest entry is a
 //! blocker, never silently trusted.
 
+use crate::preflight::{assess_space, SpaceRequirement, SpaceVerdict};
 use crate::{format_bytes, AppEntry, Availability, InstallState, ManifestEntry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,10 @@ pub struct InstallPlan {
     pub simulated_only: bool,
     /// Exact bytes to download when known; `None` is never invented.
     pub download_bytes: Option<u64>,
+    /// Disk-space verdict at peak (staged + installed copies)
+    /// when a verified size is known; `None` when no download is
+    /// planned or no verified size exists to check against.
+    pub space: Option<SpaceVerdict>,
     pub steps: Vec<PlanStep>,
     pub blockers: Vec<String>,
 }
@@ -65,12 +70,31 @@ fn step(title: &str, detail: String, status: PlanStepStatus) -> PlanStep {
 /// Build the plan for `entry` in `state`. `manifest` is the signed
 /// manifest's entry for this app when one was fetched/loaded;
 /// `manifest_verified` must be true only after Ed25519 verification
-/// against a pinned key actually passed.
+/// against a pinned key actually passed. Free space is reported
+/// unchecked; prefer [`build_install_plan_with_space`] with a real
+/// probe of the destination volume.
 pub fn build_install_plan(
     entry: &AppEntry,
     state: &InstallState,
     manifest: Option<&ManifestEntry>,
     manifest_verified: bool,
+) -> InstallPlan {
+    build_install_plan_with_space(entry, state, manifest, manifest_verified, None)
+}
+
+/// [`build_install_plan`] plus the destination volume's real free
+/// space (`crate::preflight::available_space_bytes` of the stage
+/// root; `None` = unprobeable, labeled unchecked). A known
+/// shortfall at peak (staged + installed copies) is a blocker:
+/// `can_proceed_real` is false and the download step is Blocked,
+/// matching the refusal `remote::download_and_stage` will make
+/// before fetching anything.
+pub fn build_install_plan_with_space(
+    entry: &AppEntry,
+    state: &InstallState,
+    manifest: Option<&ManifestEntry>,
+    manifest_verified: bool,
+    available_bytes: Option<u64>,
 ) -> InstallPlan {
     let mut steps = Vec::new();
     let mut blockers = Vec::new();
@@ -87,6 +111,7 @@ pub fn build_install_plan(
             can_proceed_real: false,
             simulated_only: false,
             download_bytes: None,
+            space: None,
             steps,
             blockers,
         };
@@ -127,6 +152,7 @@ pub fn build_install_plan(
                 can_proceed_real: false,
                 simulated_only: false,
                 download_bytes: None,
+                space: None,
                 steps,
                 blockers,
             };
@@ -161,8 +187,42 @@ pub fn build_install_plan(
         },
     ));
 
+    // Disk-space preflight: only a verified size can be checked.
+    // Without one the step says so instead of inventing a size;
+    // with one, a known shortfall blocks before any download.
+    let space = verified_entry.map(|m| {
+        assess_space(
+            SpaceRequirement::for_entry(m, None).peak_bytes,
+            available_bytes,
+        )
+    });
+    if let Some(verdict @ SpaceVerdict::Insufficient { .. }) = space {
+        blockers.push(format!("Not enough disk space: {}", verdict.detail()));
+    }
+    steps.push(step(
+        "Check disk space",
+        match space {
+            Some(verdict) => verdict.detail(),
+            None if manifest.is_some() => {
+                "Cannot check: the manifest entry is unverified, so its size is not trusted.".into()
+            }
+            None => {
+                "Cannot check yet: no verified artifact size exists in a simulated preview.".into()
+            }
+        },
+        match space {
+            Some(SpaceVerdict::Enough { .. }) => PlanStepStatus::Done,
+            Some(SpaceVerdict::Insufficient { .. }) => PlanStepStatus::Blocked,
+            // Unchecked is not "enough": Pending, never Done.
+            Some(SpaceVerdict::Unknown { .. }) => PlanStepStatus::Pending,
+            None if manifest.is_some() => PlanStepStatus::Blocked,
+            None => PlanStepStatus::Simulated,
+        },
+    ));
+
     let download_bytes = verified_entry.map(|m| m.size_bytes);
     let busy = state.is_busy();
+    let space_blocked = space.is_some_and(|v| v.blocks());
     steps.push(step(
         if is_update {
             "Download update"
@@ -181,6 +241,8 @@ pub fn build_install_plan(
         },
         if busy {
             PlanStepStatus::InProgress
+        } else if space_blocked {
+            PlanStepStatus::Blocked
         } else if verified_entry.is_some() {
             PlanStepStatus::Ready
         } else if manifest.is_some() {
@@ -208,7 +270,7 @@ pub fn build_install_plan(
     ));
     steps.push(step(
         "Stage install",
-        "Staged files are placed without executing any installer; the previous version stays usable until staging succeeds.".into(),
+        "Staged without executing any installer; previous version stays usable.".into(),
         if verified_entry.is_some() {
             PlanStepStatus::Pending
         } else if manifest.is_some() {
@@ -236,7 +298,7 @@ pub fn build_install_plan(
     InstallPlan {
         headline: if is_update {
             format!(
-                "Update {} {} → {}",
+                "Update {} {} -> {}",
                 entry.name,
                 installed.map(|v| format!("v{v}")).unwrap_or_default(),
                 target.map(|v| format!("v{v}")).unwrap_or_default()
@@ -249,6 +311,7 @@ pub fn build_install_plan(
         can_proceed_real: verified_entry.is_some() && blockers.is_empty(),
         simulated_only,
         download_bytes,
+        space,
         steps,
         blockers,
     }
@@ -303,6 +366,70 @@ mod tests {
         assert!(plan.can_proceed_real);
         assert_eq!(plan.download_bytes, Some(8_388_608));
         assert!(plan.steps.iter().any(|s| s.detail.contains("8.0 MB")));
+    }
+
+    #[test]
+    fn disk_space_shortfall_blocks_before_download() {
+        let m = manifest_entry(); // 8 MiB artifact, ~17 MiB peak
+        let peak = SpaceRequirement::for_entry(&m, None).peak_bytes;
+        let plan = build_install_plan_with_space(
+            &entry(),
+            &InstallState::NotInstalled,
+            Some(&m),
+            true,
+            Some(peak - 1),
+        );
+        assert!(!plan.can_proceed_real);
+        assert!(plan.space.is_some_and(|v| v.blocks()));
+        assert!(plan.blockers.iter().any(|b| b.contains("disk space")));
+        let disk = plan
+            .steps
+            .iter()
+            .find(|s| s.title == "Check disk space")
+            .unwrap();
+        assert_eq!(disk.status, PlanStepStatus::Blocked);
+        let download = plan.steps.iter().find(|s| s.title == "Download").unwrap();
+        assert_eq!(download.status, PlanStepStatus::Blocked);
+
+        // Exactly enough at peak proceeds; unchecked is Pending,
+        // never Done, and does not claim space is fine.
+        let plan = build_install_plan_with_space(
+            &entry(),
+            &InstallState::NotInstalled,
+            Some(&m),
+            true,
+            Some(peak),
+        );
+        assert!(plan.can_proceed_real);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .find(|s| s.title == "Check disk space")
+                .unwrap()
+                .status,
+            PlanStepStatus::Done
+        );
+        let plan = build_install_plan(&entry(), &InstallState::NotInstalled, Some(&m), true);
+        let disk = plan
+            .steps
+            .iter()
+            .find(|s| s.title == "Check disk space")
+            .unwrap();
+        assert_eq!(disk.status, PlanStepStatus::Pending);
+        assert!(disk.detail.contains("unchecked"));
+    }
+
+    #[test]
+    fn simulated_plan_cannot_check_space_and_invents_no_size() {
+        let plan = build_install_plan(&entry(), &InstallState::NotInstalled, None, false);
+        assert_eq!(plan.space, None);
+        let disk = plan
+            .steps
+            .iter()
+            .find(|s| s.title == "Check disk space")
+            .unwrap();
+        assert_eq!(disk.status, PlanStepStatus::Simulated);
+        assert!(disk.detail.contains("no verified artifact size"));
     }
 
     #[test]

@@ -19,6 +19,11 @@
 //!   before install. No production signing key exists yet, so the
 //!   shipped app pins no key and says so; the test/demo key in the CLI
 //!   is labeled test-only wherever it appears.
+//! - Disk-space preflight ([`preflight`]): peak space (staged +
+//!   installed copies) is checked against the real free space of
+//!   the destination volume before any download, staging, or
+//!   install copy; a known shortfall refuses with exact numbers,
+//!   an unprobeable platform is labeled unchecked, never "enough".
 //! - Download progress modeling ([`DownloadProgress`]: percent,
 //!   throughput, ETA), update checking against a local manifest
 //!   file ([`check_updates`], [`load_signed_manifest_file`]), and
@@ -39,7 +44,14 @@ use std::path::Path;
 
 pub mod agent;
 pub mod plan;
-pub use plan::{build_install_plan, InstallPlan, PlanStep, PlanStepStatus};
+pub mod preflight;
+pub use plan::{
+    build_install_plan, build_install_plan_with_space, InstallPlan, PlanStep, PlanStepStatus,
+};
+pub use preflight::{
+    assess_space, available_space_bytes, check_space_for, SpaceRequirement, SpaceVerdict,
+    SPACE_MARGIN_BYTES,
+};
 pub mod channels;
 pub mod delta;
 pub mod remote;
