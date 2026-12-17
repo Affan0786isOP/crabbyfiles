@@ -554,7 +554,14 @@ fn decode_entities(text: &str, strict: bool) -> Result<String, String> {
         // A valid body is at most 10 chars, so the ';' must
         // sit within the first 12 bytes. Searching the whole
         // tail per '&' is quadratic on "&aaaa...;aaaa...".
-        let window = &tail[..tail.len().min(12)];
+        // Floor the window end to a char boundary: byte 12
+        // can split a multibyte char after '&' (e.g. six
+        // 'é'), and slicing there would panic.
+        let mut end = tail.len().min(12);
+        while !tail.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &tail[..end];
         let Some(semi) = window.find(';') else {
             out.push('&');
             rest = &tail[1..];
@@ -1679,6 +1686,9 @@ mod tests {
             "&".repeat(10_000),
             format!("&{};", "a".repeat(10_000)),
             "&#x110000; &#0; &unknown; &amp;lt;".into(),
+            // '&' + multibyte: byte 12 splits the sixth 'é'
+            // in the entity scan window (cross-review #228).
+            "&\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}; &amp; \u{1f600}\u{1f600}\u{1f600};".into(),
             "[".repeat(500),
             "{\"a\":".repeat(200),
             "%".into(),
