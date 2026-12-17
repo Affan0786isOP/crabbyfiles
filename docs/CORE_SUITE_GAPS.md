@@ -974,13 +974,12 @@ nothing here claims real-Windows/Mac proof.
    counter source (still honestly unsupported).
 6. Screenshot coverage: Notes 36 (incl. issue #11 display-
    scale set), Clock 27, Clipboard 24, Terminal 27, Task
-   Manager 21, Paint 21, Text Editor 28 (find/replace,
-   snippet tab-stops and open-path states, PR #27); gallery
-   1099 PNGs, index counts verified against disk, all PNGs
-   referenced in the index; sha256 audit finds only the
-   round-5 media-aac-huffman trio byte-identical to
-   media-aac-synth. Scale refresh of other surfaces still
-   owed.
+   Manager 21, Paint 30 (gradient/shapes/text-selected,
+   PR #28), Text Editor 28; gallery 1108 PNGs, index counts
+   verified against disk, all PNGs referenced in the index;
+   sha256 audit finds only the round-5 media-aac-huffman
+   trio byte-identical to media-aac-synth. Scale refresh of
+   other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.
