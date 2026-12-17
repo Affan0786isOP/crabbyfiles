@@ -8,29 +8,46 @@ use std::path::Path;
 /// file in the same directory (never follows a planted
 /// symlink), synced, then renamed over the destination, so a
 /// crash or write failure leaves the previous file intact.
-/// Existing permissions are carried over. A destination that
-/// is itself a symlink is written through directly, preserving
-/// the link the user set up (rename would replace it with a
-/// regular file).
+/// Existing permissions are carried over, and the temp is
+/// created owner-only (0600 on Unix) when overwriting, so new
+/// contents of a restricted file are never briefly readable
+/// at default mode; a brand-new file keeps the usual
+/// umask-default mode. A destination that is itself a
+/// symlink is resolved and the target written atomically,
+/// preserving the link the user set up (rename would replace
+/// it with a regular file); a dangling symlink is an error,
+/// never a reason to create whatever it points at.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return std::fs::write(path, bytes);
+        let target = std::fs::canonicalize(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot save through symlink {}: {e}", path.display()),
+            )
+        })?;
+        return write_atomic(&target, bytes);
     }
-    // Rename would replace even a read-only file when the
-    // directory is writable; a direct write would have been
-    // refused, so keep that guard.
-    if std::fs::metadata(path)
-        .map(|m| m.permissions().readonly())
-        .unwrap_or(false)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "file is read-only",
-        ));
+    let existing = std::fs::metadata(path).ok();
+    if let Some(meta) = &existing {
+        if meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is a directory",
+            ));
+        }
+        // Rename would replace even a read-only file when the
+        // directory is writable; a direct write would have
+        // been refused, so keep that guard.
+        if meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file is read-only",
+            ));
+        }
     }
     let parent = path
         .parent()
@@ -45,11 +62,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     for _ in 0..16 {
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = parent.join(format!(".{name}.crabby-tmp-{}-{n}", std::process::id()));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if existing.is_some() {
+            // Overwriting: owner-only from creation, so the
+            // contents are never exposed at default mode
+            // before the preserved permissions are applied.
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&tmp) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(e);
@@ -59,10 +82,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         };
         let result = (|| {
             file.write_all(bytes)?;
-            file.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(path) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            if let Some(meta) = &existing {
+                // On the handle, before sync, errors
+                // propagated: silently landing with the
+                // temp's mode would widen (or narrow) access
+                // without anyone noticing.
+                file.set_permissions(meta.permissions())?;
             }
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&tmp, path)
         })();
@@ -141,6 +168,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn atomic_write_restricted_file_stays_restricted_and_dangling_link_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("restricted");
+        // 0600 source: contents must land 0600 (the temp is
+        // created 0600 too, so there is no default-mode
+        // exposure window; that part is structural).
+        let f = d.join("secret.txt");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&f, b"new secret").unwrap();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&f).unwrap(), b"new secret");
+        // Symlink to a restricted target: target updated
+        // atomically, its mode preserved, link intact.
+        let link = d.join("link.txt");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        write_atomic(&link, b"via link").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"via link");
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Dangling symlink: refused, and the pointed-at file
+        // is not created.
+        let missing_target = d.join("missing.txt");
+        let dangling = d.join("dangling.txt");
+        std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+        assert!(write_atomic(&dangling, b"nope").is_err());
+        assert!(!missing_target.exists());
+        // Read-only target behind a symlink is refused too
+        // (the old write-through path had no such guard).
+        let ro = d.join("ro.txt");
+        std::fs::write(&ro, b"keep").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_link = d.join("ro-link.txt");
+        std::os::unix::fs::symlink(&ro, &ro_link).unwrap();
+        assert!(write_atomic(&ro_link, b"clobber").is_err());
+        assert_eq!(std::fs::read(&ro).unwrap(), b"keep");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn atomic_write_refuses_readonly_and_missing_parent() {
         use std::os::unix::fs::PermissionsExt;
         let d = dir("refuse");
@@ -153,6 +223,8 @@ mod tests {
         let missing = d.join("nope").join("a.txt");
         assert!(write_atomic(&missing, b"x").is_err());
         assert!(!missing.exists());
+        // A directory destination is refused by name.
+        assert!(write_atomic(&d, b"x").is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

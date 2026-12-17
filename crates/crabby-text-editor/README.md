@@ -169,8 +169,11 @@ cargo run -p crabby-text-editor -- [FILE...]
 - **Save safety** (`src/save.rs`): GUI save, save-as and the
   agent facade share one atomic write (create_new temp in the
   same directory, synced, renamed over the destination;
-  permissions preserved, symlinks written through, read-only
-  files refused) so a crash or write failure leaves the
+  permissions preserved with the temp created owner-only when
+  overwriting so restricted contents are never briefly
+  default-readable, symlinks resolved and their target
+  written atomically, dangling symlinks and read-only files
+  refused) so a crash or write failure leaves the
   previous file intact. Save-as onto an existing file that is
   not the tab's own path needs a second Enter to confirm the
   overwrite (dangling symlinks count as existing). Save-all
