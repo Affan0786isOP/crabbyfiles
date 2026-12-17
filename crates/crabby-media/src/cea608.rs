@@ -32,8 +32,8 @@
 //! and text mode (TR/RTD content is not rendered as
 //! captions) are counted and skipped, never merged into
 //! the primary channel's cues. CEA-708 (`c708`/`ccdp`
-//! Caption Distribution Packets) is a different decoder
-//! and is not implemented here.
+//! Caption Distribution Packets) is a different decoder;
+//! see [`crate::cea708`].
 
 /// Rows/columns of the CEA-608 caption grid.
 const ROWS: usize = 15;

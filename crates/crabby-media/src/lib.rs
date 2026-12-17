@@ -12,7 +12,8 @@
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT/ASS cue parsing,
-//!   embedded Matroska and MP4/M4A text-subtitle cue extraction,
+//!   embedded Matroska and MP4/M4A text-subtitle and
+//!   CEA-608/708 caption cue extraction,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
 //!   [`opus`] / [`aac`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
@@ -67,6 +68,7 @@ pub mod aac;
 pub mod agent;
 pub mod analysis;
 pub(crate) mod cea608;
+pub(crate) mod cea708;
 pub mod celt;
 pub mod celt_synth;
 pub mod decoder;

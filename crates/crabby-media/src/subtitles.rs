@@ -11,10 +11,12 @@
 //! MP4/M4A text/subtitle tracks are listed from the
 //! [`crate::mp4`] probe with language flags, and
 //! `tx3g`/`text`/`wvtt`/`stpp` plus CEA-608 (`c608`/`clcp`)
-//! cues are extracted from the sample tables and from
-//! fragmented-MP4 `moof` samples by [`load_embedded_cues`];
-//! other entries (`c708` CEA-708, generic `sbtl`/`subt`,
-//! ...) are labeled as not extracted and yield no sheet.
+//! and CEA-708 (`c708`) caption cues are extracted from the
+//! sample tables and from fragmented-MP4 `moof` samples by
+//! [`load_embedded_cues`]; other entries (generic
+//! `sbtl`/`subt`, ...) are labeled as not extracted and
+//! yield no sheet. Matroska defines no CEA-708 subtitle
+//! CodecID, so CEA-708 carriage is MP4/MOV-only here.
 
 use std::path::{Path, PathBuf};
 
@@ -225,7 +227,8 @@ pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<Subti
 /// Embedded subtitle tracks declared by an MP4/M4A
 /// container probe, in track order. Tracks whose sample
 /// entry extracts (`tx3g`/`text`/`wvtt`/`stpp` text and
-/// `c608`/`clcp` CEA-608 captions, from the sample tables
+/// `c608`/`clcp` CEA-608 / `c708` CEA-708 captions, from
+/// the sample tables
 /// or `moof` fragments) yield a cue sheet from
 /// [`load_embedded_cues`]; the rest say so in their label.
 pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
@@ -808,10 +811,47 @@ mod tests {
     }
 
     #[test]
-    fn embedded_mp4_unsupported_entry_is_labeled_not_extracted() {
-        use crate::mp4::test_fixtures::{subtitle_mp4, tx3g_sample};
-        // c708 CEA-708 captions: listed, honestly not extracted.
-        let data = subtitle_mp4(b"c708", b"clcp", 1000, &[(2000, tx3g_sample("CC"))]);
+    fn embedded_mp4_c708_cues_load_and_generic_entry_does_not() {
+        use crate::cea708::test_fixtures::define_window0;
+        use crate::mp4::test_fixtures::{c708_sample, subtitle_mp4, tx3g_sample};
+        // c708 CEA-708 captions: listed as extractable and
+        // loaded into the same cue sheet as every other
+        // embedded track.
+        let mut load = define_window0(1, 32);
+        load.extend_from_slice(b"Hello 708");
+        load.extend([0x89, 0x01]); // DSW at t=0
+        let data = subtitle_mp4(
+            b"c708",
+            b"clcp",
+            1000,
+            &[
+                (3000, c708_sample(0, &load)),
+                (1000, c708_sample(1, &[0x8A, 0x01])), // HDW at t=3
+            ],
+        );
+        let info = crate::mp4::parse_mp4(&data).unwrap();
+        let tracks = embedded_from_mp4(&info);
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            !tracks[0].label.contains("cues not extracted"),
+            "{}",
+            tracks[0].label
+        );
+        assert!(tracks[0].label.contains("CEA-708"), "{}", tracks[0].label);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-c708-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("captions.mp4");
+        std::fs::write(&movie, &data).unwrap();
+        let sheet = load_embedded_cues(&movie, &tracks[0]).unwrap();
+        assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(1.0).unwrap().text, "Hello 708");
+        assert!(sheet.cue_at(3.5).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A generic sbtl entry is still honestly not
+        // extracted: its payload format is not identified.
+        let data = subtitle_mp4(b"sbtl", b"sbtl", 1000, &[(2000, tx3g_sample("CC"))]);
         let info = crate::mp4::parse_mp4(&data).unwrap();
         let tracks = embedded_from_mp4(&info);
         assert_eq!(tracks.len(), 1);
@@ -820,13 +860,6 @@ mod tests {
             "{}",
             tracks[0].label
         );
-        let dir =
-            std::env::temp_dir().join(format!("crabby-media-c708-subs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let movie = dir.join("captions.mp4");
-        std::fs::write(&movie, &data).unwrap();
-        assert!(load_embedded_cues(&movie, &tracks[0]).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
