@@ -11,7 +11,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 28 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 18 shots. Crabby Backup
-- [apps/browser](#appsbrowser) — 71 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/browser](#appsbrowser) — 74 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 15 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 36 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 33 shots. Crabby Clipboard history
@@ -26,10 +26,10 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 28 shots. Crabby Mail inbox, compose and account setup
-- [apps/media](#appsmedia) — 37 shots. Crabby Media player
-- [apps/notes](#appsnotes) — 33 shots. Crabby Notes
+- [apps/media](#appsmedia) — 40 shots. Crabby Media player
+- [apps/notes](#appsnotes) — 36 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 6 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 42 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 45 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 30 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 27 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 3 shots. Crabby Quick Settings
