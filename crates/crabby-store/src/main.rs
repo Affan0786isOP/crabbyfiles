@@ -163,6 +163,10 @@ struct App {
     /// `None` is the shipped state: no store server/key yet.
     remote_config: Option<RemoteConfig>,
     /// Last signature-verified remote manifest, if a check ran.
+    /// Invariant: only ever set from the gated check path
+    /// (signature + channel + freshness/anti-rollback) or the
+    /// labeled test-signed demo fixture, so rollback planning may
+    /// treat its presence as `manifest_verified`.
     remote_manifest: Option<Manifest>,
     remote_rx: Option<mpsc::Receiver<RemoteMsg>>,
     real_downloading: HashSet<String>,
@@ -171,6 +175,15 @@ struct App {
     /// Update channel policy (engine channels module).
     channel: Channel,
     channel_dialog: bool,
+    /// Rollback consent collected in the channel dialog, bound to
+    /// one exact (app, from, to) candidate. Both flags start
+    /// false, reset on close/cancel/channel switch, and are
+    /// required before a rollback can execute.
+    rollback_consent: Option<RollbackConsent>,
+    /// Explicit `--view rollback` demo fixture: an in-memory,
+    /// test-signed scenario so the dialog can be screenshot/QA'd.
+    /// Execution is refused in this mode and nothing persists.
+    rollback_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -181,10 +194,45 @@ struct App {
     home: PathBuf,
 }
 
+/// Why a verified download is running, so completion records the
+/// right history (install vs rollback) and honest status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DownloadKind {
+    Install,
+    Rollback { from: Version },
+}
+
 enum RemoteMsg {
     Checked(Result<(Manifest, Vec<UpdateOffer>, ManifestFreshness), String>),
     Progress(String, u64, u64),
-    Downloaded(String, Result<String, String>),
+    Downloaded(String, DownloadKind, Result<String, String>),
+}
+
+/// Consent for one exact rollback candidate. A candidate change
+/// (different app/from/to) never inherits earlier consent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RollbackConsent {
+    app_id: String,
+    from: Version,
+    to: Version,
+    confirmed: bool,
+    data_ack: bool,
+}
+
+/// Channel-dialog rollback state: offered only when the planner
+/// says the rollback is eligible modulo the two acknowledgements
+/// (i.e. `plan_rollback(.., false, false)` refuses solely with
+/// `NotConfirmed`); every other outcome is an honest refusal.
+#[derive(Clone, Debug, PartialEq)]
+enum RollbackOffer {
+    Eligible {
+        app_id: String,
+        from: Version,
+        to: Version,
+        entry: ManifestEntry,
+        warnings: Vec<String>,
+    },
+    Refused(String),
 }
 
 /// Stage/install roots. `CRABBY_STORE_HOME` overrides; the default
@@ -290,6 +338,8 @@ impl App {
             checking: false,
             channel,
             channel_dialog: false,
+            rollback_consent: None,
+            rollback_demo: false,
             state,
             persisted,
             state_blocked,
@@ -300,19 +350,31 @@ impl App {
     /// Save real state. Simulated/preview transitions never call
     /// this; only verified installs, real uninstalls, accepted
     /// manifests and channel changes do.
-    fn persist(&mut self) {
+    /// Returns true only when the state file was actually saved,
+    /// so callers never claim a persisted install/rollback that
+    /// failed to record.
+    fn persist(&mut self) -> bool {
         if self.state_blocked {
             self.status = "Store state file is malformed; refusing to overwrite it.".into();
-            return;
+            return false;
         }
         self.state.channel = self.channel.clone();
         match save_state(&self.home.clone(), &self.state) {
-            Ok(_) => self.persisted = true,
-            Err(e) => self.status = format!("Could not save store state: {e}"),
+            Ok(_) => {
+                self.persisted = true;
+                true
+            }
+            Err(e) => {
+                self.status = format!("Could not save store state: {e}");
+                false
+            }
         }
     }
 
     fn set_channel(&mut self, channel: Channel) {
+        // A channel switch can invalidate the rollback candidate;
+        // consent never carries across it.
+        self.rollback_consent = None;
         self.channel = channel;
         self.status = format!("Update channel policy: {}", self.channel.name());
         if self.persisted {
@@ -370,101 +432,12 @@ impl App {
                     .filter(|e| e.version == target)
                     .cloned()
                 {
-                    let _ = self.store.apply(
-                        app_id,
-                        StoreEvent::RequestInstall {
-                            target: target.clone(),
-                            total_bytes: manifest_entry.size_bytes,
-                        },
-                    );
-                    let _ = self.store.apply(app_id, StoreEvent::DownloadStarted);
-                    self.download_secs.insert(app_id.to_string(), 0.0);
-                    self.real_downloading.insert(app_id.to_string());
-                    self.cancel_download.store(false, Ordering::SeqCst);
-                    let (tx, rx) = mpsc::channel();
-                    self.remote_rx = Some(rx);
-                    let cancel = self.cancel_download.clone();
-                    let id = app_id.to_string();
-                    let installed_version = state.installed_version().cloned();
-                    std::thread::spawn(move || {
-                        let client = crabby_core::net::HttpClient::default();
-                        let home = store_home();
-                        let tx_progress = tx.clone();
-                        let progress_id = id.clone();
-                        // Delta path when the installed artifact is
-                        // on disk and the signed manifest carries a
-                        // delta from exactly its version+hash;
-                        // otherwise the full verified download.
-                        let base_bytes = installed_version.as_ref().and_then(|v| {
-                            std::fs::read(
-                                home.join("install")
-                                    .join(&id)
-                                    .join(&v.raw)
-                                    .join("artifact.bin"),
-                            )
-                            .ok()
-                        });
-                        let base_sha = base_bytes
-                            .as_ref()
-                            .map(|b| hex_encode(&foundation::crypto::sha256(b)));
-                        let plan = plan_download(
-                            &manifest_entry,
-                            installed_version.as_ref(),
-                            base_sha.as_deref(),
+                    if self.start_verified_download(manifest_entry, DownloadKind::Install) {
+                        self.status = format!(
+                            "Downloading {} v{target} (HTTPS, signature + SHA-256 verified)",
+                            entry.name
                         );
-                        let mut progress = |p: DownloadProgress| {
-                            let _ = tx_progress.send(RemoteMsg::Progress(
-                                progress_id.clone(),
-                                p.downloaded,
-                                p.total,
-                            ));
-                            !cancel.load(Ordering::SeqCst)
-                        };
-                        let result = match (&plan, &base_bytes) {
-                            (DownloadPlan::Delta(d), Some(base)) => download_delta_and_stage(
-                                &client,
-                                &manifest_entry,
-                                d,
-                                base,
-                                &home.join("stage"),
-                                None,
-                                &mut progress,
-                            )
-                            .or_else(|_| {
-                                // Delta failed verification: one
-                                // full-download fallback, still
-                                // fully verified, never partial.
-                                download_and_stage(
-                                    &client,
-                                    &manifest_entry,
-                                    &home.join("stage"),
-                                    None,
-                                    &mut progress,
-                                )
-                            }),
-                            _ => download_and_stage(
-                                &client,
-                                &manifest_entry,
-                                &home.join("stage"),
-                                None,
-                                &mut progress,
-                            ),
-                        }
-                        .and_then(|_staged| {
-                            install_staged(
-                                &home.join("stage"),
-                                &home.join("install"),
-                                &manifest_entry,
-                            )
-                            .map(|i| i.installed_path.display().to_string())
-                        })
-                        .map_err(|e| e.to_string());
-                        let _ = tx.send(RemoteMsg::Downloaded(id, result));
-                    });
-                    self.status = format!(
-                        "Downloading {} v{target} (HTTPS, signature + SHA-256 verified)",
-                        entry.name
-                    );
+                    }
                     return;
                 }
                 let _ = self.store.apply(
@@ -495,6 +468,411 @@ impl App {
                 self.view = View::Detail;
             }
         }
+    }
+
+    /// Shared verified install path for installs, updates and
+    /// rollbacks: download the exact signed-manifest entry,
+    /// SHA-256-verify, stage, install (never executes anything).
+    /// Rollbacks always fetch the full artifact (no delta) and
+    /// enter the state machine through `RequestRollback`, the
+    /// only downgrade transition. Returns false (with an honest
+    /// status) when the state machine refuses to start.
+    fn start_verified_download(
+        &mut self,
+        manifest_entry: ManifestEntry,
+        kind: DownloadKind,
+    ) -> bool {
+        let app_id = manifest_entry.app_id.clone();
+        let target = manifest_entry.version.clone();
+        let installed_version = self.store.state(&app_id).installed_version().cloned();
+        let request = match &kind {
+            DownloadKind::Install => StoreEvent::RequestInstall {
+                target: target.clone(),
+                total_bytes: manifest_entry.size_bytes,
+            },
+            DownloadKind::Rollback { .. } => StoreEvent::RequestRollback {
+                target: target.clone(),
+                total_bytes: manifest_entry.size_bytes,
+            },
+        };
+        if let Err(e) = self.store.apply(&app_id, request) {
+            self.status = format!("Refusing to start download for {app_id} v{target}: {e}");
+            return false;
+        }
+        let _ = self.store.apply(&app_id, StoreEvent::DownloadStarted);
+        self.download_secs.insert(app_id.clone(), 0.0);
+        self.real_downloading.insert(app_id.clone());
+        self.cancel_download.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        self.remote_rx = Some(rx);
+        let cancel = self.cancel_download.clone();
+        let home = self.home.clone();
+        let allow_delta = matches!(kind, DownloadKind::Install);
+        std::thread::spawn(move || {
+            let client = crabby_core::net::HttpClient::default();
+            let tx_progress = tx.clone();
+            let progress_id = app_id.clone();
+            // Delta path (installs/updates only) when the installed
+            // artifact is on disk and the signed manifest carries a
+            // delta from exactly its version+hash; otherwise the
+            // full verified download.
+            let base_bytes = if allow_delta {
+                installed_version.as_ref().and_then(|v| {
+                    std::fs::read(
+                        home.join("install")
+                            .join(&app_id)
+                            .join(&v.raw)
+                            .join("artifact.bin"),
+                    )
+                    .ok()
+                })
+            } else {
+                None
+            };
+            let base_sha = base_bytes
+                .as_ref()
+                .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+            let plan = plan_download(
+                &manifest_entry,
+                installed_version.as_ref(),
+                base_sha.as_deref(),
+            );
+            let mut progress = |p: DownloadProgress| {
+                let _ = tx_progress.send(RemoteMsg::Progress(
+                    progress_id.clone(),
+                    p.downloaded,
+                    p.total,
+                ));
+                !cancel.load(Ordering::SeqCst)
+            };
+            let result = match (&plan, &base_bytes) {
+                (DownloadPlan::Delta(d), Some(base)) => download_delta_and_stage(
+                    &client,
+                    &manifest_entry,
+                    d,
+                    base,
+                    &home.join("stage"),
+                    None,
+                    &mut progress,
+                )
+                .or_else(|_| {
+                    // Delta failed verification: one full-download
+                    // fallback, still fully verified, never partial.
+                    download_and_stage(
+                        &client,
+                        &manifest_entry,
+                        &home.join("stage"),
+                        None,
+                        &mut progress,
+                    )
+                }),
+                _ => download_and_stage(
+                    &client,
+                    &manifest_entry,
+                    &home.join("stage"),
+                    None,
+                    &mut progress,
+                ),
+            }
+            .and_then(|_staged| {
+                install_staged(&home.join("stage"), &home.join("install"), &manifest_entry)
+                    .map(|i| i.installed_path.display().to_string())
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(RemoteMsg::Downloaded(app_id, kind, result));
+        });
+        true
+    }
+
+    /// Rollback candidate for the channel dialog, from real
+    /// persisted history only (preview seed state has no history
+    /// and never offers a rollback). Offered only when the
+    /// planner refuses solely for missing confirmation, i.e. the
+    /// signature-verified manifest lists the exact known-good
+    /// target on an accepted channel and it is strictly older.
+    fn rollback_offer(&self) -> Option<RollbackOffer> {
+        let candidates: Vec<(String, Version, Version)> = self
+            .state
+            .installed
+            .iter()
+            .filter_map(|(id, from)| {
+                self.state
+                    .rollback_target(id)
+                    .map(|to| (id.clone(), from.clone(), to))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        if self.state_blocked {
+            return Some(RollbackOffer::Refused(
+                "Rollback: store state file is malformed; refusing to change installs until it is fixed."
+                    .into(),
+            ));
+        }
+        if !self.persisted && !self.rollback_demo {
+            return Some(RollbackOffer::Refused(
+                "Rollback: preview state only; no real install history to roll back.".into(),
+            ));
+        }
+        let Some(manifest) = &self.remote_manifest else {
+            let (_, _, to) = &candidates[0];
+            return Some(RollbackOffer::Refused(format!(
+                "Rollback: v{to} is known-good, but no signature-verified manifest lists it yet; refusing unsigned rollback."
+            )));
+        };
+        let mut first_refusal: Option<String> = None;
+        for (app_id, from, to) in candidates {
+            if self.checking
+                || self.real_downloading.contains(&app_id)
+                || self.store.state(&app_id).is_busy()
+            {
+                first_refusal.get_or_insert_with(|| {
+                    "Rollback: another store operation is in progress; wait for it to finish."
+                        .into()
+                });
+                continue;
+            }
+            // `remote_manifest` is only set after signature +
+            // channel + freshness/anti-rollback gates pass (or the
+            // labeled test-signed demo), hence verified=true. The
+            // two acknowledgements are deliberately false here:
+            // NotConfirmed is the only refusal that means
+            // "eligible modulo consent".
+            match plan_rollback(
+                &app_id,
+                &from,
+                &to,
+                manifest,
+                true,
+                &self.channel,
+                false,
+                false,
+            ) {
+                Err(RollbackRefusal::NotConfirmed) => {
+                    let entry = manifest
+                        .entry(&app_id)
+                        .filter(|e| e.version == to)
+                        .cloned()
+                        .expect("planner verified the exact target entry");
+                    // Planner warnings for display only; planning
+                    // is pure and grants nothing — execution
+                    // re-plans with the user's real consent.
+                    let warnings = plan_rollback(
+                        &app_id,
+                        &from,
+                        &to,
+                        manifest,
+                        true,
+                        &self.channel,
+                        true,
+                        true,
+                    )
+                    .map(|plan| plan.warnings)
+                    .unwrap_or_default();
+                    return Some(RollbackOffer::Eligible {
+                        app_id,
+                        from,
+                        to,
+                        entry,
+                        warnings,
+                    });
+                }
+                Err(refusal) => {
+                    first_refusal.get_or_insert_with(|| format!("Rollback: {}", refusal.label()));
+                }
+                Ok(_) => {
+                    first_refusal.get_or_insert_with(|| {
+                        "Rollback: planner unexpectedly approved without consent; refusing.".into()
+                    });
+                }
+            }
+        }
+        first_refusal.map(RollbackOffer::Refused)
+    }
+
+    fn rollback_consent_flags(&self, app_id: &str, from: &Version, to: &Version) -> (bool, bool) {
+        match &self.rollback_consent {
+            Some(c) if c.app_id == app_id && &c.from == from && &c.to == to => {
+                (c.confirmed, c.data_ack)
+            }
+            _ => (false, false),
+        }
+    }
+
+    /// Toggle one consent checkbox for the currently offered
+    /// candidate. Consent for any other candidate is discarded.
+    fn toggle_rollback_consent(&mut self, data_ack: bool) {
+        let Some(RollbackOffer::Eligible {
+            app_id, from, to, ..
+        }) = self.rollback_offer()
+        else {
+            return;
+        };
+        let (confirmed, ack) = self.rollback_consent_flags(&app_id, &from, &to);
+        self.rollback_consent = Some(RollbackConsent {
+            app_id,
+            from,
+            to,
+            confirmed: if data_ack { confirmed } else { !confirmed },
+            data_ack: if data_ack { !ack } else { ack },
+        });
+    }
+
+    /// Close the channel dialog. Cancelling is always safe: no
+    /// download starts and collected consent is discarded.
+    fn close_channel_dialog(&mut self) {
+        if self.rollback_consent.is_some() {
+            self.status = "Rollback cancelled; nothing was downloaded or changed.".into();
+        }
+        self.rollback_consent = None;
+        self.channel_dialog = false;
+    }
+
+    fn open_channel_dialog(&mut self) {
+        self.rollback_consent = None;
+        self.channel_dialog = true;
+        self.status = "Update channel: switch assessment and rollback policy. Esc closes.".into();
+    }
+
+    /// Execute the offered rollback after both acknowledgements.
+    /// Re-plans with consent at execution time (never trusting a
+    /// stale offer) and installs the exact signed-manifest entry
+    /// through the shared verified download path.
+    fn execute_rollback(&mut self) {
+        let (app_id, from, to, entry) = match self.rollback_offer() {
+            Some(RollbackOffer::Eligible {
+                app_id,
+                from,
+                to,
+                entry,
+                ..
+            }) => (app_id, from, to, entry),
+            Some(RollbackOffer::Refused(reason)) => {
+                self.status = reason;
+                return;
+            }
+            None => {
+                self.status =
+                    "Rollback: no known-good earlier version recorded in real install history."
+                        .into();
+                return;
+            }
+        };
+        if self.rollback_demo || !self.persisted {
+            self.rollback_consent = None;
+            self.status =
+                "Rollback preview only: nothing was downloaded, installed, or persisted.".into();
+            return;
+        }
+        let (confirmed, data_ack) = self.rollback_consent_flags(&app_id, &from, &to);
+        if !confirmed || !data_ack {
+            self.status = match (confirmed, data_ack) {
+                (false, false) => {
+                    "Rollback needs both explicit confirmation and the data-risk acknowledgement."
+                        .into()
+                }
+                (false, true) => "Rollback needs explicit confirmation.".into(),
+                (true, false) => {
+                    "Rollback needs the data-risk acknowledgement (back up app data first).".into()
+                }
+                (true, true) => unreachable!(),
+            };
+            return;
+        }
+        let Some(manifest) = self.remote_manifest.clone() else {
+            self.status =
+                "Rollback: no signature-verified manifest; refusing unsigned rollback.".into();
+            return;
+        };
+        let plan = match plan_rollback(
+            &app_id,
+            &from,
+            &to,
+            &manifest,
+            true,
+            &self.channel,
+            true,
+            true,
+        ) {
+            Ok(plan) => plan,
+            Err(refusal) => {
+                self.rollback_consent = None;
+                self.status = format!("Rollback refused: {}", refusal.label());
+                return;
+            }
+        };
+        // The entry being installed must be exactly the planner's
+        // signed-manifest artifact for the target version.
+        if entry.app_id != plan.app_id
+            || entry.version != plan.to
+            || entry.size_bytes != plan.size_bytes
+            || entry.sha256_hex != plan.sha256_hex
+            || entry.url != plan.url
+        {
+            self.rollback_consent = None;
+            self.status =
+                "Rollback refused: manifest entry no longer matches the rollback plan.".into();
+            return;
+        }
+        self.rollback_consent = None;
+        self.channel_dialog = false;
+        if self.start_verified_download(entry, DownloadKind::Rollback { from: from.clone() }) {
+            self.status = format!(
+                "Rolling back {app_id} v{from} -> v{to}: downloading the signature-verified v{to} artifact (SHA-256 checked before install)"
+            );
+        }
+    }
+
+    /// Explicit demo fixture (`--view rollback`, for screenshot
+    /// QA): in-memory known-good history plus a test-signed,
+    /// verified manifest listing the older version, with both
+    /// consent boxes checked so the enabled state is visible.
+    /// `rollback_demo` makes execution refuse and nothing here
+    /// is ever persisted.
+    fn seed_rollback_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 200);
+        self.state = state;
+        self.persisted = false;
+        self.state_blocked = false;
+        self.rollback_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.4"));
+        let artifact = b"crabbyfiles-0.1.3-demo-artifact";
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: v("0.1.3"),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(artifact)),
+                url: "https://example.invalid/crabbyfiles-0.1.3-demo.zip".into(),
+                release_notes: "Demo rollback entry from the test manifest".into(),
+                deltas: Vec::new(),
+            }],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        signed
+            .verify(&pubkey)
+            .expect("demo manifest verifies against the test key");
+        self.remote_manifest = Some(signed.manifest);
+        self.view = View::Updates;
+        self.channel_dialog = true;
+        self.rollback_consent = Some(RollbackConsent {
+            app_id: "com.crabbyfiles.files".into(),
+            from: v("0.1.4"),
+            to: v("0.1.3"),
+            confirmed: true,
+            data_ack: true,
+        });
+        self.status =
+            "Demo rollback preview (test-signed manifest, in-memory only): execution is disabled in preview and persists nothing"
+                .into();
     }
 
     fn uninstall(&mut self, app_id: &str) {
@@ -543,7 +921,7 @@ impl App {
     /// With no config this is an honest no-op status, never a
     /// pretend check.
     /// Channel dialog lines: switch assessment, offer policy
-    /// evaluation and rollback refusal, all engine-computed.
+    /// evaluation and rollback offer/refusal, all engine-computed.
     /// Honest state: with no verified remote manifest, offers
     /// and rollback cannot be promised.
     fn channel_lines(&self) -> Vec<String> {
@@ -603,51 +981,36 @@ impl App {
             None => lines
                 .push("No verified remote manifest yet: offer policy cannot be evaluated.".into()),
         }
-        // Rollback: only a known-good older version from real
-        // history, only when a signature-verified manifest lists
-        // that exact version, and only after explicit confirmation
-        // + data-risk acknowledgement (neither is collected here,
-        // so the planner's refusal is shown verbatim).
-        let rollback_app = installed
-            .iter()
-            .find(|(id, _)| self.state.rollback_target(id).is_some())
-            .or_else(|| installed.first());
-        match rollback_app {
-            Some((id, version)) => match self.state.rollback_target(id) {
-                Some(target) => match &self.remote_manifest {
-                    Some(manifest) => {
-                        match plan_rollback(
-                            id,
-                            version,
-                            &target,
-                            manifest,
-                            true,
-                            &self.channel,
-                            false,
-                            false,
-                        ) {
-                            Ok(plan) => lines.push(format!(
-                                "Rollback {} v{} -> v{}: {}",
-                                id,
-                                plan.from,
-                                plan.to,
-                                plan.steps.first().cloned().unwrap_or_default()
-                            )),
-                            Err(refusal) => {
-                                lines.push(format!("Rollback: {}", refusal.label()))
-                            }
-                        }
-                    }
-                    None => lines.push(format!(
-                        "Rollback: v{target} is known-good, but no signature-verified manifest lists it yet; refusing unsigned rollback."
-                    )),
-                },
-                None => lines.push(
-                    "Rollback: no known-good earlier version recorded in real install history."
-                        .into(),
-                ),
-            },
-            None => lines.push("Rollback: nothing installed.".into()),
+        // Rollback: offered only when the planner says it is
+        // eligible modulo explicit confirmation + data-risk
+        // acknowledgement, both collected by the checkboxes
+        // below; otherwise the honest refusal is shown and no
+        // rollback controls appear.
+        match self.rollback_offer() {
+            Some(RollbackOffer::Eligible {
+                app_id,
+                from,
+                to,
+                warnings,
+                ..
+            }) => {
+                lines.push(format!(
+                    "Rollback available: {app_id} v{from} -> v{to} (signature-verified manifest lists v{to})."
+                ));
+                for warning in warnings {
+                    lines.push(format!("Rollback warning: {warning}"));
+                }
+                if self.rollback_demo {
+                    lines.push(
+                        "Preview/demo: rollback execution is disabled here; nothing will be downloaded or persisted."
+                            .into(),
+                    );
+                }
+            }
+            Some(RollbackOffer::Refused(reason)) => lines.push(reason),
+            None => lines.push(
+                "Rollback: no known-good earlier version recorded in real install history.".into(),
+            ),
         }
         lines.push("Click channel buttons below to switch policy channel.".into());
         lines
@@ -744,14 +1107,15 @@ impl App {
                         .store
                         .apply(&id, StoreEvent::DownloadProgressed { downloaded });
                 }
-                RemoteMsg::Downloaded(id, result) => {
+                RemoteMsg::Downloaded(id, kind, result) => {
                     self.real_downloading.remove(&id);
                     match result {
                         Ok(path) => {
                             // Bytes were SHA-256 verified before
                             // staging and re-verified on install;
                             // walk the state machine to match and
-                            // persist the real install + history.
+                            // persist the real install/rollback +
+                            // history.
                             let target = match self.store.state(&id) {
                                 InstallState::Downloading { target, .. }
                                 | InstallState::Installing { target, .. } => Some(target),
@@ -764,15 +1128,38 @@ impl App {
                             let _ = self.store.apply(&id, StoreEvent::DownloadFinished);
                             let _ = self.store.apply(&id, StoreEvent::VerificationPassed);
                             let _ = self.store.apply(&id, StoreEvent::InstallFinished);
-                            if let Some(version) = target {
-                                let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs() as i64)
-                                    .unwrap_or(0);
-                                self.state.record_install(&id, version, now);
-                                self.persist();
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            match (&kind, target) {
+                                (DownloadKind::Rollback { from }, Some(version)) => {
+                                    self.state.record_rollback(&id, version.clone(), now);
+                                    if self.persist() {
+                                        self.status = format!(
+                                            "Rolled back {id} v{from} -> v{version}: verified artifact at {path}; recorded in version history"
+                                        );
+                                    } else {
+                                        self.status = format!(
+                                            "Rolled back {id} v{from} -> v{version} at {path}, but saving store state failed; history may not survive restart"
+                                        );
+                                    }
+                                }
+                                (_, Some(version)) => {
+                                    self.state.record_install(&id, version, now);
+                                    if self.persist() {
+                                        self.status =
+                                            format!("Installed verified artifact at {path}");
+                                    } else {
+                                        self.status = format!(
+                                            "Installed verified artifact at {path}, but saving store state failed; it may not survive restart"
+                                        );
+                                    }
+                                }
+                                (_, None) => {
+                                    self.status = format!("Installed verified artifact at {path}");
+                                }
                             }
-                            self.status = format!("Installed verified artifact at {path}");
                         }
                         Err(e) => {
                             let stage = if e.contains("hash mismatch") || e.contains("signature") {
@@ -788,7 +1175,14 @@ impl App {
                                     retryable: true,
                                 },
                             );
-                            self.status = format!("Download failed: {e}");
+                            // Nothing was recorded: the version
+                            // that was installed stays installed.
+                            self.status = match &kind {
+                                DownloadKind::Rollback { from } => format!(
+                                    "Rollback failed: {e}; v{from} remains installed and history is unchanged"
+                                ),
+                                DownloadKind::Install => format!("Download failed: {e}"),
+                            };
                         }
                     }
                 }
@@ -1216,7 +1610,14 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.channel_lines();
     let dw = (w - 160.0).min(680.0);
-    let dh = (138.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    // Extra room for the two consent checkboxes + rollback button
+    // when a rollback is actually offered.
+    let rollback_extra = if matches!(app.rollback_offer(), Some(RollbackOffer::Eligible { .. })) {
+        118.0
+    } else {
+        0.0
+    };
+    let dh = (138.0 + lines.len() as f32 * 25.0 + rollback_extra).min(h - 60.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -1237,6 +1638,64 @@ fn channel_buttons(app: &App, w: f32, h: f32) -> Vec<(Channel, Rect)> {
             )
         })
         .collect()
+}
+
+/// (confirm row, data-risk row, execute button) when a rollback
+/// is offered; `None` means no rollback controls are shown.
+fn rollback_controls(app: &App, w: f32, h: f32) -> Option<(Rect, Rect, Rect)> {
+    if !matches!(app.rollback_offer(), Some(RollbackOffer::Eligible { .. })) {
+        return None;
+    }
+    let d = channel_dialog_rect(app, w, h);
+    let row_w = d.width() - 48.0;
+    Some((
+        Rect::new(d.x() + 24.0, d.bottom() - 172.0, row_w, 28.0),
+        Rect::new(d.x() + 24.0, d.bottom() - 140.0, row_w, 28.0),
+        Rect::new(d.right() - 214.0, d.bottom() - 104.0, 190.0, 36.0),
+    ))
+}
+
+fn draw_checkbox(
+    p: &mut Painter,
+    text: &Text,
+    theme: &Theme,
+    row: Rect,
+    checked: bool,
+    label: &str,
+    hover: Point,
+) {
+    if row.contains(hover) {
+        p.rounded_rect(row, 6.0, theme.surface_hover);
+    }
+    let box_rect = Rect::new(row.x() + 2.0, row.y() + 5.0, 18.0, 18.0);
+    p.rounded_rect(
+        box_rect,
+        4.0,
+        if checked { theme.accent } else { theme.content },
+    );
+    p.border(box_rect, 4.0, 1.0, theme.border);
+    if checked {
+        p.line(
+            Point::new(box_rect.x() + 4.0, box_rect.y() + 9.0),
+            Point::new(box_rect.x() + 8.0, box_rect.y() + 13.0),
+            2.0,
+            Color::WHITE,
+        );
+        p.line(
+            Point::new(box_rect.x() + 8.0, box_rect.y() + 13.0),
+            Point::new(box_rect.x() + 14.0, box_rect.y() + 4.0),
+            2.0,
+            Color::WHITE,
+        );
+    }
+    text.draw(
+        p,
+        &text.wrap(label, 12.5, row.width() - 34.0, 1).join(""),
+        row.x() + 30.0,
+        row.y() + 19.0,
+        12.5,
+        theme.text,
+    );
 }
 
 fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -1269,9 +1728,15 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         12.0,
         theme.text_muted,
     );
+    let controls = rollback_controls(app, w, h);
+    let lines_bottom = if controls.is_some() {
+        d.bottom() - 190.0
+    } else {
+        d.bottom() - 76.0
+    };
     let mut ly = d.y() + 78.0;
     for line in app.channel_lines() {
-        if ly > d.bottom() - 76.0 {
+        if ly > lines_bottom {
             break;
         }
         text.draw(
@@ -1283,6 +1748,46 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             theme.text,
         );
         ly += 25.0;
+    }
+    if let (
+        Some((confirm_row, data_row, execute_btn)),
+        Some(RollbackOffer::Eligible {
+            app_id, from, to, ..
+        }),
+    ) = (controls, app.rollback_offer())
+    {
+        let (confirmed, data_ack) = app.rollback_consent_flags(&app_id, &from, &to);
+        draw_checkbox(
+            p,
+            text,
+            theme,
+            confirm_row,
+            confirmed,
+            &format!("I confirm rolling back {app_id} from v{from} to v{to}."),
+            app.hover,
+        );
+        draw_checkbox(
+            p,
+            text,
+            theme,
+            data_row,
+            data_ack,
+            &format!(
+                "I understand v{to} may not read data written by v{from}; I have backed up app data."
+            ),
+            app.hover,
+        );
+        // Filled only when both acknowledgements are collected;
+        // clicking earlier explains what is missing.
+        draw_button(
+            p,
+            text,
+            theme,
+            execute_btn,
+            &format!("Roll back to v{to}"),
+            confirmed && data_ack,
+            app.hover,
+        );
     }
     for (ch, r) in channel_buttons(app, w, h) {
         draw_button(p, text, theme, r, ch.name(), ch == app.channel, app.hover);
@@ -1734,6 +2239,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     if app.channel_dialog {
         let d = channel_dialog_rect(app, w, h);
+        if let Some((confirm_row, data_row, execute_btn)) = rollback_controls(app, w, h) {
+            if confirm_row.contains(pt) {
+                app.toggle_rollback_consent(false);
+                return;
+            }
+            if data_row.contains(pt) {
+                app.toggle_rollback_consent(true);
+                return;
+            }
+            if execute_btn.contains(pt) {
+                app.execute_rollback();
+                return;
+            }
+        }
         for (ch, r) in channel_buttons(app, w, h) {
             if r.contains(pt) {
                 app.set_channel(ch);
@@ -1743,7 +2262,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
             || !d.contains(pt)
         {
-            app.channel_dialog = false;
+            // Cancel is safe: consent is discarded, nothing runs.
+            app.close_channel_dialog();
         }
         return;
     }
@@ -1784,9 +2304,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if let Some(btn) = lay.channel_btn {
         if btn.contains(pt) {
-            app.channel_dialog = true;
-            app.status =
-                "Update channel: switch assessment and rollback policy. Esc closes.".into();
+            app.open_channel_dialog();
             return;
         }
     }
@@ -1811,7 +2329,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
@@ -2408,6 +2926,7 @@ fn main() {
                     Some("library") => View::Library,
                     Some("detail") => View::Detail,
                     Some("channel") => View::Updates,
+                    Some("rollback") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -2504,6 +3023,11 @@ fn main() {
     if args.iter().any(|a| a == "channel") {
         app.channel_dialog = true;
     }
+    if args.iter().any(|a| a == "rollback") {
+        // Labeled demo fixture only; execution refuses and
+        // nothing persists (see `seed_rollback_demo`).
+        app.seed_rollback_demo();
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -2555,7 +3079,7 @@ fn main() {
             }) => match key {
                 Key::Escape => {
                     if app.channel_dialog {
-                        app.channel_dialog = false;
+                        app.close_channel_dialog();
                     } else if app.view == View::Detail {
                         app.view = View::Home;
                     } else {
@@ -2640,6 +3164,303 @@ mod gui_wiring_tests {
         // Uninstall removes the persisted record.
         app.uninstall("com.crabbyfiles.files");
         assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rollback_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-rollback-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Persisted app at v0.1.4 with known-good v0.1.3 history and
+    /// a (pretend signature-verified, as the gated check would
+    /// deliver) manifest listing `entry_version`.
+    fn rollback_app(
+        dir: &PathBuf,
+        entry_version: &str,
+        manifest_channel: &str,
+        url: String,
+        artifact: &[u8],
+    ) -> App {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 200);
+        save_state(dir, &state).unwrap();
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(app.persisted);
+        app.remote_manifest = Some(Manifest {
+            channel: manifest_channel.into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: v(entry_version),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(artifact)),
+                url,
+                release_notes: "fixture".into(),
+                deltas: Vec::new(),
+            }],
+        });
+        app
+    }
+
+    fn serve_once(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}/artifact.bin")
+    }
+
+    fn wait_for_status(app: &mut App, needle: &str) {
+        for _ in 0..500 {
+            app.poll_remote();
+            if app.status.contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("status never contained {needle:?}; last: {:?}", app.status);
+    }
+
+    #[test]
+    fn rollback_offer_only_when_planner_eligible_modulo_consent() {
+        let dir = rollback_test_dir("gating");
+        let artifact = b"crabbyfiles-0.1.3-fixture";
+        // No verified manifest: refusal, no controls.
+        let mut app = rollback_app(
+            &dir,
+            "0.1.3",
+            "stable",
+            "https://example.invalid/a.bin".into(),
+            artifact,
+        );
+        app.remote_manifest = None;
+        assert!(matches!(
+            app.rollback_offer(),
+            Some(RollbackOffer::Refused(ref r)) if r.contains("no signature-verified manifest")
+        ));
+        assert!(rollback_controls(&app, 1180.0, 760.0).is_none());
+        // Manifest lists a different version than the known-good
+        // target: refused, never fetched from unsigned sources.
+        let app = rollback_app(
+            &dir,
+            "0.1.2",
+            "stable",
+            "https://example.invalid/a.bin".into(),
+            artifact,
+        );
+        assert!(matches!(
+            app.rollback_offer(),
+            Some(RollbackOffer::Refused(ref r)) if r.contains("not listed in the signed manifest")
+        ));
+        // Wrong-channel manifest: refused.
+        let app = rollback_app(
+            &dir,
+            "0.1.3",
+            "beta",
+            "https://example.invalid/a.bin".into(),
+            artifact,
+        );
+        assert!(matches!(
+            app.rollback_offer(),
+            Some(RollbackOffer::Refused(ref r)) if r.contains("beta channel")
+        ));
+        // Exact target on the accepted channel: offered, with
+        // consent controls.
+        let app = rollback_app(
+            &dir,
+            "0.1.3",
+            "stable",
+            "https://example.invalid/a.bin".into(),
+            artifact,
+        );
+        match app.rollback_offer() {
+            Some(RollbackOffer::Eligible { from, to, .. }) => {
+                assert_eq!(from.raw, "0.1.4");
+                assert_eq!(to.raw, "0.1.3");
+            }
+            other => panic!("expected eligible rollback, got {other:?}"),
+        }
+        assert!(rollback_controls(&app, 1180.0, 760.0).is_some());
+        assert!(app
+            .channel_lines()
+            .iter()
+            .any(|l| l.contains("Rollback available")));
+        // Preview (not persisted, not the labeled demo): refused.
+        let mut preview = rollback_app(
+            &dir,
+            "0.1.3",
+            "stable",
+            "https://example.invalid/a.bin".into(),
+            artifact,
+        );
+        preview.persisted = false;
+        assert!(matches!(
+            preview.rollback_offer(),
+            Some(RollbackOffer::Refused(ref r)) if r.contains("preview state only")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_demo_offers_but_never_executes_or_persists() {
+        let dir = rollback_test_dir("demo");
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_rollback_demo();
+        assert!(matches!(
+            app.rollback_offer(),
+            Some(RollbackOffer::Eligible { .. })
+        ));
+        // Both boxes are checked in the demo, yet execution is a
+        // labeled refusal and writes nothing.
+        app.execute_rollback();
+        assert!(app.status.contains("preview only"), "{}", app.status);
+        assert!(app.real_downloading.is_empty());
+        assert!(!state_path(&dir).exists());
+        assert!(!dir.join("install").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_requires_both_acknowledgements_and_cancel_is_safe() {
+        let dir = rollback_test_dir("consent");
+        let artifact = b"crabbyfiles-0.1.3-fixture";
+        let mut app = rollback_app(
+            &dir,
+            "0.1.3",
+            "stable",
+            "https://example.invalid/a.bin".into(),
+            artifact,
+        );
+        app.open_channel_dialog();
+        // Neither acknowledgement: refused, nothing starts.
+        app.execute_rollback();
+        assert!(app.status.contains("both"), "{}", app.status);
+        assert!(app.real_downloading.is_empty());
+        // Confirmation only: still refused for the data risk.
+        app.toggle_rollback_consent(false);
+        app.execute_rollback();
+        assert!(app.status.contains("data-risk"), "{}", app.status);
+        assert!(app.real_downloading.is_empty());
+        // Cancel discards consent; reopening starts unchecked.
+        app.close_channel_dialog();
+        assert!(app.rollback_consent.is_none());
+        assert!(app.status.contains("cancelled"), "{}", app.status);
+        app.open_channel_dialog();
+        assert_eq!(
+            app.rollback_consent_flags(
+                "com.crabbyfiles.files",
+                &Version::parse("0.1.4").unwrap(),
+                &Version::parse("0.1.3").unwrap(),
+            ),
+            (false, false)
+        );
+        // Data-risk only: refused for missing confirmation.
+        app.toggle_rollback_consent(true);
+        app.execute_rollback();
+        assert!(
+            app.status.contains("explicit confirmation"),
+            "{}",
+            app.status
+        );
+        assert!(app.real_downloading.is_empty());
+        // Channel switch also discards collected consent.
+        app.toggle_rollback_consent(false);
+        app.set_channel(Channel::Beta);
+        assert!(app.rollback_consent.is_none());
+        // Persisted install never moved.
+        let saved = load_state(&dir).unwrap().unwrap();
+        assert_eq!(saved.installed["com.crabbyfiles.files"].raw, "0.1.4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_executes_verified_artifact_and_records_history() {
+        let dir = rollback_test_dir("exec");
+        let artifact = b"crabbyfiles-0.1.3-fixture-artifact".to_vec();
+        let url = serve_once(artifact.clone());
+        let mut app = rollback_app(&dir, "0.1.3", "stable", url, &artifact);
+        app.open_channel_dialog();
+        app.toggle_rollback_consent(false);
+        app.toggle_rollback_consent(true);
+        app.execute_rollback();
+        assert!(app.status.contains("Rolling back"), "{}", app.status);
+        assert!(!app.channel_dialog);
+        wait_for_status(&mut app, "Rolled back");
+        // Verified artifact installed at the exact target version.
+        let installed = dir
+            .join("install")
+            .join("com.crabbyfiles.files")
+            .join("0.1.3")
+            .join("artifact.bin");
+        assert_eq!(std::fs::read(&installed).unwrap(), artifact);
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|v| v.raw.as_str()),
+            Some("0.1.3")
+        );
+        // History persisted: target known-good, leaver not.
+        let saved = load_state(&dir).unwrap().unwrap();
+        assert_eq!(saved.installed["com.crabbyfiles.files"].raw, "0.1.3");
+        let history = &saved.history["com.crabbyfiles.files"];
+        assert!(history
+            .entries
+            .iter()
+            .filter(|r| r.version.raw == "0.1.4")
+            .all(|r| !r.known_good));
+        assert!(history
+            .entries
+            .iter()
+            .filter(|r| r.version.raw == "0.1.3")
+            .all(|r| r.known_good));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_hash_failure_keeps_current_version_and_history() {
+        let dir = rollback_test_dir("hashfail");
+        let artifact = b"crabbyfiles-0.1.3-fixture-artifact".to_vec();
+        // Same length, wrong bytes: SHA-256 gate must refuse.
+        let wrong = vec![b'x'; artifact.len()];
+        let url = serve_once(wrong);
+        let mut app = rollback_app(&dir, "0.1.3", "stable", url, &artifact);
+        app.open_channel_dialog();
+        app.toggle_rollback_consent(false);
+        app.toggle_rollback_consent(true);
+        app.execute_rollback();
+        wait_for_status(&mut app, "Rollback failed");
+        assert!(app.status.contains("remains installed"), "{}", app.status);
+        assert!(!dir
+            .join("install")
+            .join("com.crabbyfiles.files")
+            .join("0.1.3")
+            .join("artifact.bin")
+            .exists());
+        let saved = load_state(&dir).unwrap().unwrap();
+        assert_eq!(saved.installed["com.crabbyfiles.files"].raw, "0.1.4");
+        assert_eq!(
+            saved.rollback_target("com.crabbyfiles.files").unwrap().raw,
+            "0.1.3"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
