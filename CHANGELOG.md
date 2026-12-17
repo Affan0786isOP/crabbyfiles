@@ -7,6 +7,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Media Leap-1 finalization (2026-12-17)
+- **Media**: PCE channel_configuration 0 wired into ADTS +
+  MP4/M4A format reporting and mono/stereo synthesis
+  (`scan_program_config`, layout label); En/Fr/De/Es chrome
+  i18n (`--locale`) + locale-fr trio; manifest codec list /
+  long description / honest limits finalized; README truth
+  for AAC/H.264. CCE and SILK remain named gaps.
+
 ### Archive Leap 1 bundle (2026-12-17)
 - **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
   `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model

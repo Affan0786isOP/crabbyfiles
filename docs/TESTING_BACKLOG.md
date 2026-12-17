@@ -269,11 +269,13 @@ app, the testing still owed before the app can be called done.
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
 - [ ] AAC coupling channel elements (dependent/independent)
-      against a real encoder fixture; PCE-defined layout
-      (channel_configuration 0) wired into ADTS/MP4 format
-      reporting (PCE syntax itself now parses)
-- [ ] Media i18n (no suite string system yet; UI English-only)
-      and screen-reader semantics proof
+      against a real encoder fixture
+- [x] PCE-defined layout (channel_configuration 0) wired into
+      ADTS/MP4 format reporting + mono/stereo synthesis
+      (Leap-1 bundle; synthetic PCE fixture, real-encoder
+      PCE file still owed)
+- [ ] Media i18n beyond chrome (status/probe prose English,
+      native-speaker review) and screen-reader proof
 
 ### PDF (Tejaswi)
 
