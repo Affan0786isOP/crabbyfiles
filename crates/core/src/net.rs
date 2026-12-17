@@ -6,7 +6,9 @@
 //! classic PASV fallback, incl. recursive folder
 //! upload/download/delete; FEAT discovery with RFC 3659 MLSD
 //! machine-readable listings preferred over locale-shaped LIST
-//! when the server advertises MLST, LIST as the fallback).
+//! when the server advertises MLST, LIST as the fallback; RFC 3659
+//! MDTM/MFMT timestamps, with modification times preserved across
+//! recursive upload/download instead of resetting to "now").
 //!
 //! `https://` URLs run over our own TLS 1.3 client
 //! ([`foundation::tls_client`]: ChaCha20-Poly1305 + X25519, chain
@@ -1243,6 +1245,10 @@ pub struct FtpClient {
     /// PASV for the rest of the session instead of re-trying EPSV
     /// before every transfer.
     epsv_refused: bool,
+    /// True once MFMT was refused as unimplemented (500/502/504)
+    /// despite FEAT advertising it; uploads then stop trying to
+    /// preserve timestamps for the rest of the session.
+    mfmt_refused: bool,
 }
 
 impl FtpClient {
@@ -1261,6 +1267,7 @@ impl FtpClient {
             mlsd_refused: false,
             mlsd_facts_selected: false,
             epsv_refused: false,
+            mfmt_refused: false,
         };
         let (code, message) = client.read_reply()?;
         if code != 220 {
@@ -1590,6 +1597,51 @@ impl FtpClient {
         Ok(())
     }
 
+    /// Whether FEAT advertised `name` (case-insensitive first word
+    /// of a feature line, e.g. `MFMT` in `MFMT` or `MLST` in
+    /// `MLST type*;size*;`). Probes FEAT once, like
+    /// [`FtpClient::features`].
+    fn advertises(&mut self, name: &str) -> Result<bool> {
+        Ok(self.features()?.iter().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case(name))
+        }))
+    }
+
+    /// Modification time of `path` as Unix seconds, via RFC 3659
+    /// MDTM (`213 YYYYMMDDHHMMSS[.fraction]`, UTC). A 213 reply
+    /// whose timestamp does not parse is an error, never a guessed
+    /// instant; a server without MDTM surfaces its refusal code.
+    pub fn mdtm(&mut self, path: &str) -> Result<i64> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        let (_, message) = self.expect(&format!("MDTM {path}"), &[213])?;
+        let stamp = message.split_whitespace().next().unwrap_or("");
+        parse_mlsd_time(stamp)
+            .map(|(unix, _)| unix)
+            .ok_or_else(|| NetError::Invalid(format!("bad MDTM reply: {message:?}")))
+    }
+
+    /// Set the modification time of `path` via RFC 3659 MFMT.
+    /// `unix` must fall in years 0000-9999 (the wire format's
+    /// range); anything outside is refused before sending. The
+    /// RFC reply is 213; 200/250 are accepted too because some
+    /// servers answer MFMT with a plain success code. Callers who
+    /// only want this when supported should check FEAT first, as
+    /// [`FtpClient::upload_dir`] does.
+    pub fn set_modified(&mut self, path: &str, unix: i64) -> Result<()> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        let Some(stamp) = format_mlsd_time(unix) else {
+            return invalid(format!("modification time out of range: {unix}"));
+        };
+        self.expect(&format!("MFMT {stamp} {path}"), &[213, 200, 250])?;
+        Ok(())
+    }
+
     /// Recursively upload a local directory tree to `remote`
     /// (created with MKD, files sent with STOR, parents before
     /// children, entries in name order). A remote directory that
@@ -1607,7 +1659,12 @@ impl FtpClient {
     /// the session can no longer be trusted. Only upfront
     /// validation (missing/non-directory local path, empty or
     /// CR/LF remote path) returns `Err`. Files are read whole
-    /// into memory, like [`FtpClient::stor`].
+    /// into memory, like [`FtpClient::stor`]. When FEAT
+    /// advertises MFMT, each uploaded file's local modification
+    /// time is restored on the server (counted in
+    /// [`FtpUploadReport::mtimes_preserved`]); without the
+    /// advertisement no MFMT is sent and the server stamps the
+    /// upload moment, as before.
     pub fn upload_dir(&mut self, local: &Path, remote: &str) -> Result<FtpUploadReport> {
         if remote.is_empty() || remote.contains(['\r', '\n']) {
             return invalid(format!("bad remote upload path: {remote:?}"));
@@ -1693,6 +1750,9 @@ impl FtpClient {
                         Ok(()) => {
                             report.files_uploaded += 1;
                             report.bytes_uploaded += data.len() as u64;
+                            if !self.preserve_upload_mtime(&entry.path(), &child_remote, report) {
+                                return false;
+                            }
                         }
                         Err(e @ NetError::Ftp { .. }) => {
                             // Server refused this file; the session
@@ -1710,6 +1770,69 @@ impl FtpClient {
                 report
                     .errors
                     .push(format!("{child_remote}: skipped, not a regular file"));
+            }
+        }
+        true
+    }
+
+    /// After a successful STOR, restore the local file's
+    /// modification time on the server with MFMT — but only when
+    /// FEAT advertises MFMT, so servers without it are never sent
+    /// a command they would refuse per file. A refusal despite
+    /// the advertisement (500/502/504) is remembered for the
+    /// session; any MFMT failure lands in the report's errors
+    /// (the file itself uploaded fine) and siblings continue.
+    /// Returns false only on a transport failure, when the
+    /// session can no longer be trusted.
+    fn preserve_upload_mtime(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        report: &mut FtpUploadReport,
+    ) -> bool {
+        if self.mfmt_refused {
+            return true;
+        }
+        match self.advertises("MFMT") {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{remote}: uploaded, timestamp not preserved: {e}"));
+                return false;
+            }
+        }
+        let unix = std::fs::metadata(local)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(system_time_unix);
+        let Some(unix) = unix else {
+            report.errors.push(format!(
+                "{remote}: uploaded, local modification time unreadable"
+            ));
+            return true;
+        };
+        match self.set_modified(remote, unix) {
+            Ok(()) => report.mtimes_preserved += 1,
+            Err(NetError::Ftp { code, message }) => {
+                if matches!(code, 500 | 502 | 504) {
+                    self.mfmt_refused = true;
+                }
+                report.errors.push(format!(
+                    "{remote}: uploaded, timestamp not preserved: ftp {code} {message}"
+                ));
+            }
+            Err(e @ NetError::Invalid(_)) => {
+                report
+                    .errors
+                    .push(format!("{remote}: uploaded, timestamp not preserved: {e}"));
+            }
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{remote}: uploaded, timestamp not preserved: {e}"));
+                return false;
             }
         }
         true
@@ -1782,7 +1905,11 @@ impl FtpClient {
     /// and the walk at 100,000 entries. Only upfront validation
     /// (empty or CR/LF remote path, local path is an existing file)
     /// returns `Err`. Files are held whole in memory, like
-    /// [`FtpClient::retr`].
+    /// [`FtpClient::retr`]. A file whose MLSD listing carried a
+    /// `modify` timestamp gets that instant restored locally
+    /// (counted in [`FtpDownloadReport::mtimes_preserved`]);
+    /// LIST-only entries keep the download moment, since their
+    /// dates carry no trustworthy instant.
     pub fn download_dir(&mut self, remote: &str, local: &Path) -> Result<FtpDownloadReport> {
         if remote.is_empty() || remote.contains(['\r', '\n']) {
             return invalid(format!("bad remote download path: {remote:?}"));
@@ -1885,6 +2012,20 @@ impl FtpClient {
                         Ok(()) => {
                             report.files_downloaded += 1;
                             report.bytes_downloaded += data.len() as u64;
+                            // Keep the server's modification time
+                            // (MLSD `modify`) instead of stamping
+                            // the download moment. LIST entries
+                            // carry no trustworthy instant, so
+                            // their files keep the write time.
+                            if let Some(unix) = entry.modified_unix {
+                                match set_local_mtime(&child_local, unix) {
+                                    Ok(()) => report.mtimes_preserved += 1,
+                                    Err(e) => report.errors.push(format!(
+                                        "{}: downloaded, timestamp not preserved: {e}",
+                                        child_local.display()
+                                    )),
+                                }
+                            }
                         }
                         Err(e) => {
                             // Never leave a partial file claiming
@@ -2044,6 +2185,9 @@ pub struct FtpUploadReport {
     /// Remote directories that already existed and were merged into.
     pub dirs_existing: usize,
     pub bytes_uploaded: u64,
+    /// Files whose local modification time was restored on the
+    /// server with MFMT (only attempted when FEAT advertises it).
+    pub mtimes_preserved: usize,
     pub errors: Vec<String>,
 }
 
@@ -2058,6 +2202,9 @@ pub struct FtpDownloadReport {
     /// Local directories that already existed and were merged into.
     pub dirs_existing: usize,
     pub bytes_downloaded: u64,
+    /// Files whose server modification time (MLSD `modify`) was
+    /// restored on the local copy.
+    pub mtimes_preserved: usize,
     pub errors: Vec<String>,
 }
 
@@ -2358,6 +2505,66 @@ pub fn parse_mlsd_time(value: &str) -> Option<(i64, String)> {
         unix,
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"),
     ))
+}
+
+/// Format Unix seconds as an RFC 3659 timestamp
+/// `YYYYMMDDHHMMSS` (UTC), the inverse of [`parse_mlsd_time`]
+/// and the argument form MFMT/MDTM use. Instants outside years
+/// 0000-9999 yield `None` rather than a truncated year.
+pub fn format_mlsd_time(unix: i64) -> Option<String> {
+    let days = unix.div_euclid(86400);
+    let secs = unix.rem_euclid(86400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's
+    // algorithm, inverse of the one in parse_mlsd_time).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    Some(format!(
+        "{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}"
+    ))
+}
+
+/// Unix seconds for a filesystem timestamp, including pre-1970
+/// instants (negative). Sub-second precision is dropped: the
+/// FTP wire format is second-granular without a fraction here.
+fn system_time_unix(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => {
+            let d = e.duration();
+            // duration_since rounds the sub-second part up in
+            // magnitude; step to the containing second.
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            Some(if d.subsec_nanos() == 0 {
+                -secs
+            } else {
+                -secs - 1
+            })
+        }
+    }
+}
+
+/// Stamp `path` with modification time `unix` (seconds).
+fn set_local_mtime(path: &Path, unix: i64) -> io::Result<()> {
+    let time = if unix >= 0 {
+        std::time::UNIX_EPOCH + Duration::from_secs(unix as u64)
+    } else {
+        std::time::UNIX_EPOCH - Duration::from_secs(unix.unsigned_abs())
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(time)
 }
 
 /// Synthesize a Unix `ls`-style permission string (`drwxr-sr-t`)
@@ -3793,5 +4000,237 @@ mod tests {
         assert_eq!(shallow.len(), 2);
         // Entry cap.
         assert_eq!(dav.list_recursive("", 4, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mlsd_time_format_roundtrip() {
+        for (unix, stamp) in [
+            (0, "19700101000000"),
+            (1797163200, "20261213120000"),
+            (951782400, "20000229000000"), // leap day, year divisible by 400
+            (-1, "19691231235959"),
+            (-62167219200, "00000101000000"),
+            (253402300799, "99991231235959"),
+        ] {
+            assert_eq!(format_mlsd_time(unix).as_deref(), Some(stamp), "{unix}");
+            assert_eq!(parse_mlsd_time(stamp).unwrap().0, unix, "{stamp}");
+        }
+        // Outside years 0000-9999: no truncated year is invented.
+        assert_eq!(format_mlsd_time(-62167219201), None);
+        assert_eq!(format_mlsd_time(253402300800), None);
+        // Dense sweep: format then parse is the identity.
+        let mut unix = -2_000_000_000i64;
+        while unix < 4_000_000_000 {
+            let stamp = format_mlsd_time(unix).unwrap();
+            assert_eq!(parse_mlsd_time(&stamp).unwrap().0, unix, "{stamp}");
+            unix += 9_876_543;
+        }
+    }
+
+    /// Mock FTP server advertising MLST + MFMT in FEAT. MLSD of
+    /// `/pub/Docs` carries `modify` stamps; MFMT answers 213 (or
+    /// 502 when `mfmt_works` is false, despite the advertisement);
+    /// MDTM answers a fixed stamp, garbage for paths containing
+    /// "bad", 550 otherwise unknown.
+    fn mock_ftp_mfmt(mfmt_works: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "FEAT" {
+                    reply(concat!(
+                        "211-Features:\r\n",
+                        " MLST type*;size*;modify*;\r\n",
+                        " MFMT\r\n",
+                        " MDTM\r\n",
+                        "211 End\r\n",
+                    ));
+                } else if line.starts_with("OPTS MLST") || line == "TYPE I" {
+                    reply("200 ok\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if line.starts_with("MLSD") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(
+                        concat!(
+                            "type=file;size=5;modify=20261213120000; a.txt\r\n",
+                            "type=file;size=1;modify=20000229010203; b.txt\r\n",
+                        )
+                        .as_bytes(),
+                    );
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("RETR ") {
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(if line.ends_with("a.txt") {
+                        b"alpha".as_slice()
+                    } else {
+                        b"z".as_slice()
+                    });
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("MKD ") {
+                    reply("257 created\r\n");
+                } else if line.starts_with("STOR ") {
+                    reply("150 receiving\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let mut buf = Vec::new();
+                    let _ = data.read_to_end(&mut buf);
+                    reply("226 done\r\n");
+                } else if line.starts_with("MFMT ") {
+                    if mfmt_works {
+                        // RFC 3659: 213 echoes the new stamp.
+                        let stamp = line.split_whitespace().nth(1).unwrap_or("");
+                        reply(&format!("213 Modify={stamp}; ok\r\n"));
+                    } else {
+                        reply("502 MFMT not implemented\r\n");
+                    }
+                } else if line.starts_with("MDTM ") {
+                    if line.contains("bad") {
+                        reply("213 not-a-timestamp\r\n");
+                    } else if line.ends_with("a.txt") {
+                        reply("213 20261213120000\r\n");
+                    } else {
+                        reply("550 no such file\r\n");
+                    }
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn ftp_download_preserves_mlsd_mtime_and_mdtm() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-mtime-download");
+        let target = local.mkdir("Docs");
+        let (port, _commands) = mock_ftp_mfmt(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.download_dir("/pub/Docs", &target).unwrap();
+        assert_eq!(report.files_downloaded, 2, "{report:?}");
+        assert_eq!(report.mtimes_preserved, 2, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        let mtime = |name: &str| {
+            system_time_unix(
+                std::fs::metadata(target.join(name))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(mtime("a.txt"), Some(1797163200));
+        assert_eq!(
+            mtime("b.txt"),
+            Some(parse_mlsd_time("20000229010203").unwrap().0)
+        );
+        // MDTM agrees with the listing; garbage and missing files
+        // surface as errors, never guessed instants.
+        assert_eq!(ftp.mdtm("/pub/Docs/a.txt").unwrap(), 1797163200);
+        assert!(ftp.mdtm("/pub/Docs/bad.txt").is_err());
+        assert!(matches!(
+            ftp.mdtm("/pub/Docs/missing.txt"),
+            Err(NetError::Ftp { code: 550, .. })
+        ));
+        assert!(ftp.mdtm("/pub/x\r\nDELE y").is_err());
+        ftp.quit();
+    }
+
+    #[test]
+    fn ftp_upload_preserves_mtime_via_mfmt() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-mtime-upload");
+        let root = local.mkdir("Docs");
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("b.txt"), b"z").unwrap();
+        set_local_mtime(&root.join("a.txt"), 1797163200).unwrap();
+        set_local_mtime(&root.join("b.txt"), 951786123).unwrap();
+        let (port, commands) = mock_ftp_mfmt(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.upload_dir(&root, "/pub/Docs").unwrap();
+        ftp.quit();
+        assert_eq!(report.files_uploaded, 2, "{report:?}");
+        assert_eq!(report.mtimes_preserved, 2, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        let commands = commands.lock().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "MFMT 20261213120000 /pub/Docs/a.txt"),
+            "{commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "MFMT 20000229010203 /pub/Docs/b.txt"),
+            "{commands:?}"
+        );
+        // FEAT probed once for the whole walk.
+        assert_eq!(commands.iter().filter(|c| *c == "FEAT").count(), 1);
+    }
+
+    #[test]
+    fn ftp_upload_mfmt_refused_is_remembered() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-mtime-refused");
+        let root = local.mkdir("Docs");
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("b.txt"), b"z").unwrap();
+        let (port, commands) = mock_ftp_mfmt(false);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.upload_dir(&root, "/pub/Docs").unwrap();
+        ftp.quit();
+        // Both files uploaded; only the first MFMT was attempted,
+        // its refusal reported once instead of per file.
+        assert_eq!(report.files_uploaded, 2, "{report:?}");
+        assert_eq!(report.mtimes_preserved, 0, "{report:?}");
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(
+            report.errors[0].contains("timestamp not preserved")
+                && report.errors[0].contains("502"),
+            "{report:?}"
+        );
+        let commands = commands.lock().unwrap();
+        assert_eq!(
+            commands.iter().filter(|c| c.starts_with("MFMT ")).count(),
+            1,
+            "{commands:?}"
+        );
     }
 }

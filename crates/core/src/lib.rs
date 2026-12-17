@@ -202,10 +202,11 @@ pub use trash::{Trash, TrashItem};
 pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
 
 pub use net::{
-    base64_encode, build_http_request, decode_chunked, parse_epsv_response, parse_feat_reply,
-    parse_list_line, parse_mlsd_line, parse_mlsd_time, parse_multistatus, parse_pasv_response,
-    percent_decode, percent_encode, xml_escape, DavCapabilities, DavClient, DavEntry, DavHead,
-    DavLock, DavRange, FtpClient, FtpEntry, HttpClient, HttpResponse, NetError, Url,
+    base64_encode, build_http_request, decode_chunked, format_mlsd_time, parse_epsv_response,
+    parse_feat_reply, parse_list_line, parse_mlsd_line, parse_mlsd_time, parse_multistatus,
+    parse_pasv_response, percent_decode, percent_encode, xml_escape, DavCapabilities, DavClient,
+    DavEntry, DavHead, DavLock, DavRange, FtpClient, FtpEntry, HttpClient, HttpResponse, NetError,
+    Url,
 };
 
 pub use library::{
