@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Accessibility (Paint keyboard + AT-SPI, issue #9)
+- **Paint**: adopted `SuiteA11y` — every control registers
+  semantically (tools/palette/brush size as radio groups,
+  layers/font families as list items, toggles with checked
+  state, path/hex/font-search as text fields, sliders named
+  with values, canvas as a named image), Tab/Shift+Tab +
+  roving arrows + Alt access keys + Enter/Space work, arrows
+  move a canvas cursor and Enter applies the current tool,
+  the font picker is modal for keyboard/AT, and the audited
+  tree is published to the Unix AT-SPI bridge with
+  Action/Focus/EditableText/Selection/Value commands routed
+  through the same activation paths. Layer eye toggles are
+  now actually hit-testable (row/eye push order fixed).
+  Light/Dark/Glass focus shots added (gallery 1093). Honest
+  limit: no real Orca/AT-SPI desktop verification; canvas
+  pixels and text-object contents are not exposed beyond the
+  named canvas.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
