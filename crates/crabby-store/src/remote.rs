@@ -1066,6 +1066,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                rollout_percent: None,
                 entries,
             },
             &SEED,
@@ -1596,6 +1597,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                rollout_percent: None,
                 entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
             },
             &SEED,
@@ -1635,6 +1637,7 @@ mod tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
         };
         let gen = generated_at_epoch(&manifest.generated_at).unwrap();

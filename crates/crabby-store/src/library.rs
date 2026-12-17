@@ -804,6 +804,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            rollout_percent: None,
             entries,
         }
     }

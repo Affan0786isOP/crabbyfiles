@@ -213,6 +213,11 @@ struct App {
     /// held-offer decisions can be screenshot/QA'd. Policy
     /// buttons refuse in this mode and nothing persists.
     policy_demo: bool,
+    /// Explicit `--view rollout` demo fixture: in-memory device
+    /// id plus a test-signed manifest at a partial rollout wave,
+    /// so one offer is deferred and one is offered. Policy
+    /// buttons refuse in this mode and nothing persists.
+    rollout_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -388,6 +393,7 @@ impl App {
             reclaim_armed: false,
             audit_demo: false,
             policy_demo: false,
+            rollout_demo: false,
             state,
             persisted,
             state_blocked,
@@ -448,7 +454,7 @@ impl App {
     }
 
     fn policy_guard(&mut self) -> bool {
-        if self.policy_demo {
+        if self.policy_demo || self.rollout_demo {
             self.status =
                 "Demo policy preview (in-memory only): policy changes are disabled here and nothing was persisted"
                     .into();
@@ -560,15 +566,27 @@ impl App {
         }
     }
 
-    /// Split verified offers into (offered, held-by-policy)
-    /// under the persisted pin/skip/hold policy at `now`.
+    /// Split verified offers into (offered, held) under the
+    /// persisted pin/skip/hold policy and the manifest's
+    /// staged-rollout wave at `now`. A partial wave needs a
+    /// stable bucket: the device id is generated on first use
+    /// and, for a real state file, persisted immediately so the
+    /// bucket cannot change between checks. Preview/demo ids
+    /// stay in memory and create no state file. The id is only
+    /// ever used locally; it is never sent anywhere.
     fn policy_filtered_offers(
-        &self,
+        &mut self,
         manifest: &Manifest,
         offers: &[UpdateOffer],
         now: i64,
     ) -> (Vec<UpdateOffer>, Vec<(UpdateOffer, OfferDecision)>) {
-        let mut policy = self.state.update_policy();
+        if manifest.effective_rollout_percent() < 100 && self.state.device_id.is_none() {
+            self.state.ensure_device_id();
+            if self.persisted {
+                self.persist();
+            }
+        }
+        let mut policy = self.state.update_policy_for_manifest(manifest);
         policy.channel = self.channel.clone();
         let evaluated = evaluate_offers(offers, &Channel::parse(&manifest.channel), &policy, now);
         let mut offered = Vec::new();
@@ -1714,6 +1732,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
                 version: v("0.1.3"),
@@ -1769,6 +1788,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
                 version: v("0.1.4"),
@@ -1828,6 +1848,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4"),
                 entry("com.crabbyfiles.task-manager", "0.1.3"),
@@ -1844,6 +1865,63 @@ impl App {
         self.channel_dialog = true;
         self.status =
             "Demo update-policy preview (test-signed manifest, in-memory only): policy changes are disabled in preview and persist nothing"
+                .into();
+    }
+
+    /// Explicit demo fixture (`--view rollout`, for screenshot
+    /// QA): a fixed in-memory device id and a test-signed
+    /// manifest at a 65% staged-rollout wave. The selected app
+    /// (Files, bucket 69) is deferred by the wave while Task
+    /// Manager (bucket 61) is offered, so the channel dialog
+    /// shows both decisions. `rollout_demo` makes the policy
+    /// buttons refuse; nothing persists and the demo device id
+    /// is never written to a state file.
+    fn seed_rollout_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.task-manager", v("0.1.2"), 100);
+        state.device_id = Some("demo-device-0001".into());
+        self.state = state;
+        self.persisted = false;
+        self.state_blocked = false;
+        self.rollout_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.3"));
+        self.store
+            .set_installed("com.crabbyfiles.task-manager", v("0.1.2"));
+        let entry = |app_id: &str, version: &str| {
+            let artifact = format!("{app_id}-{version}-demo-artifact");
+            ManifestEntry {
+                app_id: app_id.into(),
+                version: v(version),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(artifact.as_bytes())),
+                url: format!("https://example.invalid/{app_id}-{version}-demo.zip"),
+                release_notes: "Demo entry from the test manifest".into(),
+                deltas: Vec::new(),
+            }
+        };
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: Some(65),
+            entries: vec![
+                entry("com.crabbyfiles.files", "0.1.4"),
+                entry("com.crabbyfiles.task-manager", "0.1.3"),
+            ],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        signed
+            .verify(&pubkey)
+            .expect("demo manifest verifies against the test key");
+        self.remote_manifest = Some(signed.manifest);
+        self.selected = "com.crabbyfiles.files".to_string();
+        self.view = View::Updates;
+        self.channel_dialog = true;
+        self.status =
+            "Demo staged-rollout preview (test-signed manifest, in-memory only): policy changes are disabled in preview and persist nothing"
                 .into();
     }
 
@@ -2107,7 +2185,7 @@ impl App {
                 if days == 1 { "" } else { "s" }
             ));
         }
-        if self.policy_demo {
+        if self.policy_demo || self.rollout_demo {
             lines.push(
                 "Preview/demo: policy changes are disabled here; nothing will be persisted.".into(),
             );
@@ -2119,7 +2197,33 @@ impl App {
                     .map(|(id, v)| ((*id).clone(), (*v).clone()))
                     .collect();
                 let offers = check_updates(&installed_vec, manifest);
-                let mut policy = self.state.update_policy();
+                // Staged rollout, stated plainly: the wave comes
+                // from the signed manifest, the bucket is computed
+                // on-device from the local device id (never sent).
+                let wave = manifest.effective_rollout_percent();
+                if wave >= 100 {
+                    lines.push(
+                        "Staged rollout: none (verified manifest offers to all devices).".into(),
+                    );
+                } else if let Some(device_id) = &self.state.device_id {
+                    lines.push(format!(
+                        "Staged rollout: wave {wave}% of devices; this device bucket {} for {} (id stays on-device).",
+                        rollout_bucket(&self.selected, device_id),
+                        self.selected
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Staged rollout: wave {wave}% of devices; this device's bucket is assigned on the next update check."
+                    ));
+                }
+                let mut policy = self.state.update_policy_for_manifest(manifest);
+                if wave < 100 && self.state.device_id.is_none() {
+                    // No bucket yet: show pin/skip/hold decisions
+                    // only, rather than guessing offer/deferred
+                    // from an empty id. The wave line above says
+                    // the bucket is still pending.
+                    policy.rollout_percent = 100;
+                }
                 policy.channel = self.channel.clone();
                 let evaluated =
                     evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, now);
@@ -2260,7 +2364,7 @@ impl App {
                         )
                     } else {
                         format!(
-                            "{} update(s) available, {} held by update policy (manifest signature verified, {})",
+                            "{} update(s) available, {} held by policy/rollout (manifest signature verified, {})",
                             offers.len(),
                             held.len(),
                             freshness.label()
@@ -3600,7 +3704,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --audit-library [--home <dir>] [--reclaim]
@@ -3655,6 +3759,7 @@ fn demo_manifest() -> Manifest {
     Manifest {
         channel: "stable".into(),
         generated_at: "2026-12-15T00:00:00Z".into(),
+        rollout_percent: None,
         entries: vec![ManifestEntry {
             app_id: "com.crabbyfiles.files".into(),
             version: Version::parse("0.1.4").unwrap(),
@@ -3846,18 +3951,43 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 now,
             )
             .map_err(|e| e.to_string())?;
+            if manifest.effective_rollout_percent() < 100 {
+                // Stable bucket for the wave; persisted with the
+                // accepted-manifest clock below, never transmitted.
+                state.ensure_device_id();
+            }
             if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
                 state.note_accepted_manifest(epoch);
                 save_state(&home, &state)?;
             }
             println!(
-                "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified, {})",
+                "manifest OK: channel={} generated-at={} entries={} rollout={}% (Ed25519 verified, {})",
                 manifest.channel,
                 manifest.generated_at,
                 manifest.entries.len(),
+                manifest.effective_rollout_percent(),
                 freshness.label()
             );
-            print_offers(&offers);
+            // Same pin/skip/hold + staged-rollout evaluation as
+            // the GUI: held offers are named, not hidden.
+            let policy = state.update_policy_for_manifest(&manifest);
+            let evaluated =
+                evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, now);
+            let offered: Vec<UpdateOffer> = evaluated
+                .iter()
+                .filter(|(_, d)| d.is_offer())
+                .map(|(o, _)| o.clone())
+                .collect();
+            print_offers(&offered);
+            for (offer, decision) in evaluated.iter().filter(|(_, d)| !d.is_offer()) {
+                println!(
+                    "held: {} v{} -> v{} ({})",
+                    offer.app_id,
+                    offer.installed,
+                    offer.available,
+                    decision.label()
+                );
+            }
             return Ok(());
         }
         if has("--check-remote") {
@@ -3868,10 +3998,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 fetch_remote_signed_manifest(&client, url, &key).map_err(|e| e.to_string())?;
             let manifest = &signed.manifest;
             println!(
-                "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified)",
+                "manifest OK: channel={} generated-at={} entries={} rollout={}% (Ed25519 verified; device bucket not evaluated by --check-remote)",
                 manifest.channel,
                 manifest.generated_at,
-                manifest.entries.len()
+                manifest.entries.len(),
+                manifest.effective_rollout_percent()
             );
             if let Some(cache_dir) = arg_value(args, "--cache-dir") {
                 let cache_dir = std::path::Path::new(cache_dir);
@@ -4262,6 +4393,7 @@ fn main() {
                     Some("plan") => View::Detail,
                     Some("audit") => View::Library,
                     Some("policy") => View::Updates,
+                    Some("rollout") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -4312,10 +4444,11 @@ fn main() {
                 match load_signed_manifest_file(std::path::Path::new(&path), &pubkey) {
                     Ok(manifest) => {
                         println!(
-                            "manifest OK: channel={} generated-at={} entries={}",
+                            "manifest OK: channel={} generated-at={} entries={} rollout={}% (device bucket not evaluated by --check-manifest)",
                             manifest.channel,
                             manifest.generated_at,
-                            manifest.entries.len()
+                            manifest.entries.len(),
+                            manifest.effective_rollout_percent()
                         );
                         let installed = installed_set(&args).unwrap_or_default();
                         let offers = check_updates(&installed, &manifest);
@@ -4372,6 +4505,11 @@ fn main() {
         // Labeled demo fixture only; policy buttons refuse and
         // nothing persists (see `seed_policy_demo`).
         app.seed_policy_demo();
+    }
+    if args.iter().any(|a| a == "rollout") {
+        // Labeled demo fixture only; policy buttons refuse and
+        // nothing persists (see `seed_rollout_demo`).
+        app.seed_rollout_demo();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -4581,6 +4719,7 @@ mod gui_wiring_tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: Vec::new(),
         };
         let offer = |id: &str, from: &str, to: &str| UpdateOffer {
@@ -4651,6 +4790,113 @@ mod gui_wiring_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn rollout_demo_defers_outside_wave_and_refuses_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-rollout-demo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_rollout_demo();
+        // Fixed demo id: Files bucket 69 is outside the 65%
+        // wave, Task Manager bucket 61 is inside it.
+        assert_eq!(
+            rollout_bucket("com.crabbyfiles.files", "demo-device-0001"),
+            69
+        );
+        assert_eq!(
+            rollout_bucket("com.crabbyfiles.task-manager", "demo-device-0001"),
+            61
+        );
+        let lines = app.channel_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Staged rollout: wave 65%") && l.contains("bucket 69")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("com.crabbyfiles.files v0.1.4")
+                    && l.contains("Staged rollout (65% of devices so far)")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("com.crabbyfiles.task-manager v0.1.3")
+                    && l.contains("Update available")),
+            "{lines:?}"
+        );
+        let manifest = app.remote_manifest.clone().unwrap();
+        let offers = check_updates(
+            &[
+                (
+                    "com.crabbyfiles.files".into(),
+                    Version::parse("0.1.3").unwrap(),
+                ),
+                (
+                    "com.crabbyfiles.task-manager".into(),
+                    Version::parse("0.1.2").unwrap(),
+                ),
+            ],
+            &manifest,
+        );
+        let (offered, held) = app.policy_filtered_offers(&manifest, &offers, now_unix());
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].app_id, "com.crabbyfiles.task-manager");
+        assert_eq!(held.len(), 1);
+        assert!(matches!(
+            held[0].1,
+            OfferDecision::DeferredRollout {
+                bucket: 69,
+                percent: 65
+            }
+        ));
+        app.clear_policy();
+        assert!(app.status.contains("disabled"), "{}", app.status);
+        assert!(
+            !state_path(&dir).exists(),
+            "rollout demo must never persist (incl. its device id)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollout_wave_generates_and_persists_device_id_once() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-rollout-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        save_state(&dir, &state).unwrap();
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert_eq!(app.state.device_id, None);
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: Some(65),
+            entries: Vec::new(),
+        };
+        let offers = vec![UpdateOffer {
+            app_id: "com.crabbyfiles.files".into(),
+            installed: v("0.1.3"),
+            available: v("0.1.4"),
+            size_bytes: 1,
+            release_notes: String::new(),
+            delta_size_bytes: None,
+        }];
+        let _ = app.policy_filtered_offers(&manifest, &offers, 1_000);
+        let first = load_state(&dir).unwrap().unwrap().device_id.unwrap();
+        assert!(valid_device_id(&first), "{first}");
+        // Same bucket identity on the next launch/check.
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        let _ = app.policy_filtered_offers(&manifest, &offers, 1_000);
+        assert_eq!(load_state(&dir).unwrap().unwrap().device_id, Some(first));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn rollback_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crabby-store-rollback-{name}-{}",
@@ -4680,6 +4926,7 @@ mod gui_wiring_tests {
         app.remote_manifest = Some(Manifest {
             channel: manifest_channel.into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
                 version: v(entry_version),

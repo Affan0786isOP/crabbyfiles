@@ -33,8 +33,10 @@
 //!   and a global hold are persisted in the state file and gate
 //!   which signature-verified offers become installable; held
 //!   offers stay visible with their decision label instead of
-//!   silently disappearing. Staged-rollout bucketing stays
-//!   publisher-side.
+//!   silently disappearing. Staged rollout is publisher-set in
+//!   the signed manifest (`rollout-percent:`) and evaluated
+//!   locally against a persisted device id that is never sent
+//!   anywhere; deferred offers stay visible with their wave.
 //! - Download progress modeling ([`DownloadProgress`]: percent,
 //!   throughput, ETA), update checking against a local manifest
 //!   file ([`check_updates`], [`load_signed_manifest_file`]), and
@@ -76,7 +78,9 @@ pub use library::{
     audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
     LibraryFinding, ReclaimReport,
 };
-pub use state::{load_state, save_state, state_path, StoreState, STATE_FILE};
+pub use state::{
+    generate_device_id, load_state, save_state, state_path, valid_device_id, StoreState, STATE_FILE,
+};
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
@@ -1051,6 +1055,7 @@ impl Store {
 //   crabby-store-manifest v1
 //   channel: stable
 //   generated-at: 2026-12-15T00:00:00Z
+//   rollout-percent: 25            (optional; absent = 100)
 //   app: <id>|<version>|<size_bytes>|<sha256_hex>|<url>|<notes>
 //   ...
 //   signature: <128 hex chars, Ed25519 over all bytes above this line>
@@ -1112,7 +1117,22 @@ impl ManifestEntry {
 pub struct Manifest {
     pub channel: String,
     pub generated_at: String,
+    /// Publisher staged-rollout wave, 0..=100: only devices
+    /// whose local bucket (see [`channels::rollout_bucket`]) is
+    /// below this percent are offered the update yet. `None`
+    /// (line absent, every manifest signed before this field
+    /// existed) means no staging: everyone. The line is inside
+    /// the signed canonical bytes when present, so a server
+    /// cannot widen or narrow the wave without the signing key.
+    pub rollout_percent: Option<u8>,
     pub entries: Vec<ManifestEntry>,
+}
+
+impl Manifest {
+    /// Wave percent with the absent-line default applied.
+    pub fn effective_rollout_percent(&self) -> u8 {
+        self.rollout_percent.unwrap_or(100)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1188,6 +1208,9 @@ impl Manifest {
                 .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit());
         if !generated_ok {
             return invalid("generated-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
+        }
+        if self.rollout_percent.is_some_and(|p| p > 100) {
+            return invalid("rollout-percent must be 0..=100");
         }
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.entries {
@@ -1282,6 +1305,12 @@ impl Manifest {
         out.push('\n');
         out.push_str(&format!("channel: {}\n", self.channel));
         out.push_str(&format!("generated-at: {}\n", self.generated_at));
+        // Emitted only when set, so manifests signed before the
+        // field existed keep byte-identical canonical bytes and
+        // their signatures still verify.
+        if let Some(percent) = self.rollout_percent {
+            out.push_str(&format!("rollout-percent: {percent}\n"));
+        }
         for e in entries {
             out.push_str(&format!(
                 "app: {}|{}|{}|{}|{}|{}\n",
@@ -1386,6 +1415,7 @@ impl SignedManifest {
         }
         let mut channel = None;
         let mut generated_at = None;
+        let mut rollout_percent: Option<u8> = None;
         let mut entries: Vec<ManifestEntry> = Vec::new();
         let mut pending_deltas: Vec<(String, DeltaEntry)> = Vec::new();
         let mut signature = None;
@@ -1397,6 +1427,20 @@ impl SignedManifest {
                 channel = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("generated-at: ") {
                 generated_at = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("rollout-percent: ") {
+                if rollout_percent.is_some() {
+                    return invalid("duplicate rollout-percent");
+                }
+                // Canonical form only: bare decimal, no sign or
+                // leading zeros, so the signed bytes the parser
+                // recomputes are the bytes the signer wrote.
+                let percent: u8 = v
+                    .parse()
+                    .map_err(|_| ManifestError::Invalid(format!("bad rollout-percent {v:?}")))?;
+                if percent > 100 || v != percent.to_string() {
+                    return invalid(format!("rollout-percent must be 0..=100: {v:?}"));
+                }
+                rollout_percent = Some(percent);
             } else if let Some(v) = line.strip_prefix("app: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
@@ -1458,6 +1502,7 @@ impl SignedManifest {
             channel: channel.ok_or_else(|| ManifestError::Invalid("missing channel".into()))?,
             generated_at: generated_at
                 .ok_or_else(|| ManifestError::Invalid("missing generated-at".into()))?,
+            rollout_percent,
             entries,
         };
         manifest.validate()?;
@@ -2163,6 +2208,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![
                 ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
@@ -2194,6 +2240,59 @@ mod tests {
         let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
         assert_eq!(parsed, signed);
         parsed.verify(&pubkey).unwrap();
+    }
+
+    #[test]
+    fn rollout_percent_is_signed_and_absent_means_everyone() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        // Absent (every manifest signed before the field): no
+        // canonical line, so old signatures still verify, and
+        // the wave defaults to everyone.
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        assert!(!signed.to_text().contains("rollout-percent"));
+        let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
+        assert_eq!(parsed.manifest.rollout_percent, None);
+        assert_eq!(parsed.manifest.effective_rollout_percent(), 100);
+        parsed.verify(&pubkey).unwrap();
+
+        // Present: inside the signed bytes, round-trips, and a
+        // server widening the wave after signing breaks it.
+        let mut staged = demo_manifest();
+        staged.rollout_percent = Some(25);
+        let signed = SignedManifest::sign(staged, &TEST_SEED).unwrap();
+        assert!(signed.to_text().contains("rollout-percent: 25\n"));
+        let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
+        assert_eq!(parsed.manifest.rollout_percent, Some(25));
+        parsed.verify(&pubkey).unwrap();
+        let widened = signed
+            .to_text()
+            .replace("rollout-percent: 25", "rollout-percent: 100");
+        let parsed = SignedManifest::parse(&widened).unwrap();
+        assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        // Removing the line after signing also breaks it.
+        let stripped = signed.to_text().replace("rollout-percent: 25\n", "");
+        let parsed = SignedManifest::parse(&stripped).unwrap();
+        assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+
+        // Strict parse/validate: out of range, duplicate, and
+        // non-canonical forms fail closed.
+        for bad_line in [
+            "rollout-percent: 101",
+            "rollout-percent: 025",
+            "rollout-percent: -1",
+            "rollout-percent: soon",
+        ] {
+            let text = signed.to_text().replace("rollout-percent: 25", bad_line);
+            assert!(SignedManifest::parse(&text).is_err(), "{bad_line}");
+        }
+        let dup = signed.to_text().replace(
+            "rollout-percent: 25\n",
+            "rollout-percent: 25\nrollout-percent: 50\n",
+        );
+        assert!(SignedManifest::parse(&dup).is_err());
+        let mut invalid = demo_manifest();
+        invalid.rollout_percent = Some(101);
+        assert!(SignedManifest::sign(invalid, &TEST_SEED).is_err());
     }
 
     #[test]
