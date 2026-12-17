@@ -1245,6 +1245,45 @@ impl SemanticApp for ClipboardApp {
                 true,
                 schema(&[]),
             ),
+            // Leap-1 wiring of facade verbs that existed but
+            // were unreachable from the bus. Pin is reversible
+            // (undo pins back) so no confirmation; the facade
+            // audits it. clear_sensitive destroys pinned
+            // secrets too and retains nothing for undo, so it
+            // requires confirmation. stats includes the
+            // sensitive-entry count, so it is sensitive-class;
+            // health is counts/posture with no sensitive count
+            // and no content, so it is a plain read.
+            desc(
+                "clipboard",
+                "pin",
+                "Pin or unpin an entry by id",
+                true,
+                false,
+                schema(&[("id", "integer", true), ("pinned", "boolean", true)]),
+            ),
+            desc(
+                "clipboard",
+                "clear_sensitive",
+                "Remove every sensitive entry, pinned included",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "clipboard",
+                "stats",
+                "History counts and byte totals (no content)",
+                schema(&[]),
+            ),
+            desc(
+                "clipboard",
+                "health",
+                "Counts, caps and masking posture (no content, no sensitive count)",
+                false,
+                false,
+                schema(&[]),
+            ),
         ]
     }
     fn call(
@@ -1328,14 +1367,17 @@ impl ClipboardApp {
             "delete" => {
                 let id = arg_u64(args, "id")?;
                 // Capture for undo — but never retain sensitive
-                // text in an undo token.
+                // text in an undo token. Effective sensitivity
+                // (flag OR re-detection), never the stored flag
+                // alone: a hand-edited store could clear the
+                // flag on secret-looking text.
                 let captured = self
                     .api
                     .history
                     .get(id)
-                    .filter(|e| !e.sensitive)
+                    .filter(|e| !e.is_sensitive())
                     .map(|e| e.text.clone());
-                let sensitive = self.api.history.get(id).is_some_and(|e| e.sensitive);
+                let sensitive = self.api.history.get(id).is_some_and(|e| e.is_sensitive());
                 self.api.delete(id, confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("deleted", Json::Num(id as f64))]),
@@ -1355,7 +1397,7 @@ impl ClipboardApp {
                     .history
                     .entries
                     .iter()
-                    .filter(|e| !e.pinned && !e.sensitive)
+                    .filter(|e| !e.pinned && !e.is_sensitive())
                     .map(|e| Json::s(&e.text))
                     .collect();
                 let skipped_sensitive = self
@@ -1363,7 +1405,7 @@ impl ClipboardApp {
                     .history
                     .entries
                     .iter()
-                    .any(|e| !e.pinned && e.sensitive);
+                    .any(|e| !e.pinned && e.is_sensitive());
                 let removed = self.api.clear_unpinned(confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("removed", Json::Num(removed as f64))]),
@@ -1381,6 +1423,75 @@ impl ClipboardApp {
                         .then(|| "sensitive entries were not retained for undo".to_string()),
                 ))
             }
+            "pin" => {
+                let id = arg_u64(args, "id")?;
+                if args.get("pinned").is_none() {
+                    return Err(classify("pinned (boolean) is required".to_string()));
+                }
+                let pinned = opt_bool(args, "pinned", false);
+                let previous = self.api.history.get(id).map(|e| e.pinned);
+                let now_pinned = self.api.pin(id, pinned, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("pinned", Json::Bool(now_pinned)),
+                    ]),
+                    previous.map(|prev| UndoToken {
+                        description: format!(
+                            "{} clipboard entry {id}",
+                            if prev { "Re-pin" } else { "Unpin" }
+                        ),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("pin")),
+                            ("id", Json::Num(id as f64)),
+                            ("pinned", Json::Bool(prev)),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "clear_sensitive" => {
+                let removed = self.api.clear_sensitive(confirmed, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                    // Nothing is retained for undo: the removed
+                    // entries are sensitive by definition.
+                    None,
+                    Some("sensitive entries removed; not retained for undo".to_string()),
+                ))
+            }
+            "stats" => {
+                let st = self.api.stats().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("total", Json::Num(st.total as f64)),
+                    ("pinned", Json::Num(st.pinned as f64)),
+                    ("sensitive", Json::Num(st.sensitive as f64)),
+                    ("total_bytes", Json::Num(st.total_bytes as f64)),
+                    ("unpinned_bytes", Json::Num(st.unpinned_bytes as f64)),
+                    ("byte_budget", Json::Num(st.byte_budget as f64)),
+                    ("total_copies", Json::Num(st.total_copies as f64)),
+                ])))
+            }
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("total", Json::Num(h.total as f64)),
+                    ("pinned", Json::Num(h.pinned as f64)),
+                    ("total_bytes", Json::Num(h.total_bytes as f64)),
+                    ("unpinned_bytes", Json::Num(h.unpinned_bytes as f64)),
+                    ("byte_budget", Json::Num(h.byte_budget as f64)),
+                    ("entry_cap", Json::Num(h.entry_cap as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                    (
+                        "sensitive_masked_in_list",
+                        Json::Bool(h.sensitive_masked_in_list),
+                    ),
+                    (
+                        "sensitive_never_stored",
+                        Json::Bool(h.sensitive_never_stored),
+                    ),
+                ])))
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("clipboard.{other}"),
             }),
@@ -1392,6 +1503,15 @@ impl ClipboardApp {
                 let id = arg_u64(&token.payload, "id")?;
                 self.api.delete(id, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+            }
+            Some("pin") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let pinned = opt_bool(&token.payload, "pinned", false);
+                let now_pinned = self.api.pin(id, pinned, now).map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("pinned", Json::Bool(now_pinned)),
+                ]))
             }
             Some("restore") => {
                 let mut ids = Vec::new();

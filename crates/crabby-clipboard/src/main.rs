@@ -110,7 +110,10 @@ fn display_safe(text: &str) -> String {
     text.chars()
         .map(|c| {
             if (c.is_control() && c != '\n')
-                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}')
+                // Bidi controls/marks, plus zero-width and
+                // word-joiner characters that can hide text
+                // splits in previews (ZWSP/ZWNJ/ZWJ/WJ/MVS).
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{180e}' | '\u{feff}')
             {
                 ' '
             } else {
@@ -3449,5 +3452,17 @@ mod gui_wiring_tests {
         assert!(app.revealed_at.is_none(), "frozen render frame");
         // Display sanitisation strips escapes/bidi, keeps lines.
         assert_eq!(display_safe("a\u{1b}[31m\u{202e}b\nc"), "a [31m b\nc");
+    }
+
+    #[test]
+    fn display_safe_neutralises_zero_width_and_bidi() {
+        let hostile = "pay\u{200b}load\u{200c}x\u{200d}y\u{2060}z\u{180e}w\u{202e}rev\u{2066}iso";
+        let safe = display_safe(hostile);
+        for c in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{180e}', '\u{202e}', '\u{2066}'] {
+            assert!(!safe.contains(c), "{safe:?} still contains {c:?}");
+        }
+        assert!(safe.starts_with("pay load"));
+        // Ordinary text and newlines pass through untouched.
+        assert_eq!(display_safe("a b\nc"), "a b\nc");
     }
 }

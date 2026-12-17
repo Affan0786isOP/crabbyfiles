@@ -31,6 +31,10 @@ use crate::model::{
 /// tell it is incomplete instead of silently losing the
 /// head of the trail.
 pub const MAX_AUDIT_ENTRIES: usize = 1024;
+/// Cap on caller-supplied list/search query bytes; real
+/// queries are tiny, hostile ones are refused before any
+/// parsing/matching work.
+pub const MAX_QUERY_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -83,6 +87,24 @@ pub struct EntryView {
     pub sensitive: bool,
     pub created_unix: i64,
     pub text: String,
+}
+
+/// Counts/posture only; see `AgentApi::health`. Deliberately
+/// has no sensitive-entry count (that stays behind the
+/// sensitive classification of `stats`) and no content/path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub total: usize,
+    pub pinned: usize,
+    pub total_bytes: usize,
+    pub unpinned_bytes: usize,
+    pub byte_budget: usize,
+    pub entry_cap: usize,
+    pub audit_dropped: usize,
+    /// Sensitive entries are always masked in list/search.
+    pub sensitive_masked_in_list: bool,
+    /// Sensitive entries are excluded from the on-disk store.
+    pub sensitive_never_stored: bool,
 }
 
 pub struct AgentApi {
@@ -153,6 +175,12 @@ impl AgentApi {
     /// cleared still cannot be probed by content terms --
     /// only kind/source/pin filters match it.
     pub fn list(&self, query: &str) -> Result<Vec<EntryView>, String> {
+        if query.len() > MAX_QUERY_BYTES {
+            return Err(format!(
+                "query is {} bytes; the limit is {MAX_QUERY_BYTES}",
+                query.len()
+            ));
+        }
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
@@ -286,6 +314,13 @@ impl AgentApi {
                 allowed: self.permissions.can_control,
                 requires_confirmation: self.permissions.require_confirmation,
                 reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "health",
+                description: "Counts, caps and masking posture (no content, no sensitive count)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
             },
             ActionInfo {
                 name: "stats",
@@ -531,6 +566,29 @@ impl AgentApi {
             "entries cannot be restored",
         );
         Ok(removed)
+    }
+
+    /// Read-only health/posture summary: counts, caps and
+    /// masking posture only — never content, never the
+    /// sensitive count, never paths. Read permission
+    /// required; discloses nothing sensitive, so (like
+    /// `list`) it is not audited.
+    pub fn health(&self) -> Result<Health, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let stats = self.history.stats();
+        Ok(Health {
+            total: stats.total,
+            pinned: stats.pinned,
+            total_bytes: stats.total_bytes,
+            unpinned_bytes: stats.unpinned_bytes,
+            byte_budget: stats.byte_budget,
+            entry_cap: self.history.cap,
+            audit_dropped: self.audit_dropped,
+            sensitive_masked_in_list: true,
+            sensitive_never_stored: true,
+        })
     }
 
     /// Counts/byte totals only; sensitive entries contribute
@@ -869,5 +927,38 @@ mod tests {
         let err = api.add("ordinary looking note", 100).unwrap_err();
         assert!(err.contains("sensitive-looking"), "{err}");
         assert_eq!(api.history.entries.len(), 1);
+    }
+
+    #[test]
+    fn health_is_counts_and_posture_only() {
+        let api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
+        let h = api.health().unwrap();
+        assert_eq!(h.total, 9);
+        assert_eq!(h.pinned, 2);
+        assert!(h.sensitive_masked_in_list);
+        assert!(h.sensitive_never_stored);
+        assert!(h.entry_cap >= h.total);
+        // Read-denied callers get nothing.
+        let denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.health().is_err());
+        let action = api.actions().into_iter().find(|a| a.name == "health").unwrap();
+        assert!(action.allowed);
+        assert!(!action.requires_confirmation);
+    }
+
+    #[test]
+    fn oversized_query_refused_before_search() {
+        let api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
+        let q = "x".repeat(MAX_QUERY_BYTES + 1);
+        let err = api.list(&q).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+        let q = "x".repeat(MAX_QUERY_BYTES);
+        assert!(api.list(&q).is_ok());
     }
 }
