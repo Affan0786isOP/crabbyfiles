@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 362 to 364).
+  Destructive actions remain disabled and never execute.
+### Notifications bundle (2026-12-17)
+- **Notifications**: posting API for suite apps (`Poster`,
+  `post_to_store`, CLI `--post` with 60s coalescing), GUI /
+  `--serve-dbus` / `--post` merged onto one shared store,
+  agent `post`/`health` verbs, `--summary`/`--dump-a11y`,
+  En/Fr/De/Es chrome i18n, locale-fr screenshot trio.
+
+
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
   (Content-Disposition/filename*, `download` attribute,
@@ -119,6 +134,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+### Recovery bundle (2026-12-17, Tejaswi lane)
+- **Recovery**: En/Fr/De/Es UI i18n, persisted theme/section/
+  locale prefs, SuiteA11y semantic hits with Tab/Enter and
+  focus ring, agent `health`/`export` (CSV inventory) and
+  plan-only `plan_retention` verbs, `--locale`/`--export-csv`
+  CLI, crate README. Destructive paths remain disabled.
+
+### Device Manager whole vertical bundle (2026-12-17)
+- Bluetooth adapter enumeration and driver module-version
+  properties; problems-only filter (Ctrl+P, `--problems`);
+  CSV/text inventory export (Ctrl+E, `--export`);
+  en/fr/de/es chrome i18n (`--locale`, labels only);
+  preferences persistence (theme/locale/category/filter);
+  agent verbs health/categories/diagnose/export/
+  accessibility_tree. Enable/disable/uninstall privilege
+  limits unchanged and honest (sysfs errors surfaced).
+
 ### Services whole vertical bundle (2026-12-17)
 - **Services**: offline systemd unit-file enumeration (precedence,
   masked/enablement links, dependency parsing) with honest Unknown
