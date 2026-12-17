@@ -248,13 +248,16 @@ app, the testing still owed before the app can be called done.
 
 ### Clipboard (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run:
+      fmt clean, 65 lib + 14 bin tests, insights Light/Dark/
+      Glass recaptured and visually verified, gallery exact
+      1675; affected crabby-search 28 tests)
 - [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
       images, files) copy in Crabby, paste in other apps and
       vice versa
 - [ ] Sensitive-entry handling: never bulk-revealed, excluded
       from Search provider; backup-store recovery after corruption
-- [ ] Whole-app run owed tests: sensitivity false negatives
+- [x] Whole-app run owed tests: sensitivity false negatives
       (DB_PASSWORD / oauth_client_secret / X-Api-Key / long
       pure-alpha bearer) with false-positive guards; hostile
       transform corpus (no panic, output caps enforced during

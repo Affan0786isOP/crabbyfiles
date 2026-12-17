@@ -1613,7 +1613,8 @@ fn draw_list(
     pal: &Pal,
     glass: bool,
 ) {
-    let visible = app.visible_refs();
+    // Cloned: rows register hits on `app` while iterating.
+    let visible = app.visible();
     if visible.is_empty() {
         let panel = Rect::new(x, y, w, h);
         chrome::card(p, panel, pal, glass);
@@ -2268,14 +2269,7 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
             stats.byte_budget / 1024
         ),
     };
-    text.draw(
-        p,
-        &text.fit(&storage, 12.0, inner),
-        x,
-        y,
-        12.0,
-        pal.muted,
-    );
+    text.draw(p, &text.fit(&storage, 12.0, inner), x, y, 12.0, pal.muted);
     y += 30.0;
     chrome::heading(text, p, "By kind", x, y, pal);
     y += 14.0;
@@ -2312,9 +2306,9 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
             pal.ink,
             true,
         );
-        y += 26.0;
+        y += 24.0;
     }
-    y += 12.0;
+    y += 10.0;
     chrome::heading(text, p, "Most copied", x, y, pal);
     y += 14.0;
     let most: Vec<Entry> = app.history.most_copied(4).into_iter().cloned().collect();
@@ -2388,14 +2382,14 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
                 .selected(app.selected == Some(entry.id))
                 .group("Most copied"),
             );
-            y += 54.0;
+            y += 50.0;
         }
     }
-    y += 10.0;
+    y += 8.0;
     chrome::heading(text, p, "Retention", x, y, pal);
     y += 14.0;
     for line in text.wrap(
-        "Ordinary entries expire after 30 days, sensitive after 1 hour; pinned entries are kept. Sensitive entries are never written to disk.",
+        "Ordinary entries expire after 30 days, sensitive after 1 hour; pinned kept. Sensitive entries are never stored.",
         12.5,
         inner,
         3,

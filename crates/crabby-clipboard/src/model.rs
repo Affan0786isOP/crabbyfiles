@@ -622,8 +622,7 @@ pub fn looks_sensitive(text: &str) -> bool {
 /// component.
 fn has_secret_assignment(lower: &str, name: &str) -> bool {
     for (pos, _) in lower.match_indices(name) {
-        let before_ok =
-            pos == 0 || !matches!(lower.as_bytes()[pos - 1], b'a'..=b'z' | b'0'..=b'9');
+        let before_ok = pos == 0 || !matches!(lower.as_bytes()[pos - 1], b'a'..=b'z' | b'0'..=b'9');
         if !before_ok {
             continue;
         }
@@ -2009,7 +2008,10 @@ mod tests {
             sensitive: false,
             copy_count: copies,
         };
-        assert_eq!(loaded.load_entries(vec![entry(false, 1), entry(true, 9)]), 1);
+        assert_eq!(
+            loaded.load_entries(vec![entry(false, 1), entry(true, 9)]),
+            1
+        );
         assert_eq!(loaded.entries.len(), 1);
         assert!(loaded.entries[0].pinned);
         assert_eq!(loaded.entries[0].copy_count, 9);

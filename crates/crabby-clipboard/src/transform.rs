@@ -1686,7 +1686,9 @@ mod tests {
             "\u{202e}evil\u{2066}text\u{1b}[31mred".into(),
             "a".repeat(100_000),
             "Word".repeat(25_000),
-            (0..5_000).map(|i| format!("https://example{i}.com/x ")).collect(),
+            (0..5_000)
+                .map(|i| format!("https://example{i}.com/x "))
+                .collect(),
             "1,000.5 -2.5e-3 1e .5 -.5 999999999999999999999".into(),
             "\u{1f600} emoji and combining e\u{301} marks".into(),
             "\u{0}\u{7}\u{1b} controls".into(),

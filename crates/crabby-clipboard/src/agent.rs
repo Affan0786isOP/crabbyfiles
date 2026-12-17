@@ -483,7 +483,13 @@ impl AgentApi {
     /// Unpinning re-enforces the cap/budget in the model.
     pub fn pin(&mut self, id: u64, pinned: bool, now: i64) -> Result<bool, String> {
         if !self.permissions.can_control {
-            self.log(now, "pin", "refused: read-only".into(), false, "no state changed");
+            self.log(
+                now,
+                "pin",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent has read-only access".into());
         }
         match self.history.set_pin(id, pinned) {
@@ -498,7 +504,13 @@ impl AgentApi {
                 Ok(state)
             }
             None => {
-                self.log(now, "pin", format!("no entry {id}"), false, "no state changed");
+                self.log(
+                    now,
+                    "pin",
+                    format!("no entry {id}"),
+                    false,
+                    "no state changed",
+                );
                 Err(format!("no entry with id {id}"))
             }
         }
@@ -814,7 +826,12 @@ mod tests {
         history.add("#f06423", Source::Captured, 20);
         let secret = ["ghp", "_1234567890abcdef"].concat();
         history.add(&secret, Source::Captured, 30);
-        let note_id = history.entries.iter().find(|e| e.text.contains("checklist")).unwrap().id;
+        let note_id = history
+            .entries
+            .iter()
+            .find(|e| e.text.contains("checklist"))
+            .unwrap()
+            .id;
         // Read-only: pin/clear refused, stats allowed.
         let mut api = AgentApi::new(history.clone(), AgentPermissions::default());
         assert!(api.pin(note_id, true, 100).is_err());
