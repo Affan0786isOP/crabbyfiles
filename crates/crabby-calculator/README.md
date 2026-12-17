@@ -36,6 +36,26 @@ right; click an entry to reuse its result.
   `3(1+2)`, `10 mod 3`, `50%`), Enter evaluates, Backspace
   deletes a token, Esc clears, Ctrl+C copies the result,
   Ctrl+V pastes an expression.
+- Keyboard focus / assistive tech: Tab and Shift+Tab move
+  through every control (theme switcher, tab strip, the
+  active tab's controls, history tape) with a visible focus
+  ring; arrows move within roving groups (keypad, memory,
+  unit lists, programmer bases/word sizes/bit grid, graph
+  legend, history) and arrowing onto a tab selects it;
+  Enter/Space activates the keyboard-focused control, Alt+C
+  jumps to Copy. Typing or clicking restores Enter=evaluate,
+  so the type-and-Enter flow is unchanged. Every control
+  registers an accessible name/role/state (`push_semantic`:
+  spoken key names like "Divide", radio groups for
+  base/word/unit choices, toggle bits and graph visibility,
+  disabled memory/hex digits), and the semantics tree is
+  published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out): AT can invoke actions
+  and set the text of the expression, graph, unit-value and
+  dataset fields through the same paths as keyboard input.
+  High-contrast / reduced-transparency preferences come from
+  the shared Crabby settings file. Not yet verified with a
+  real screen reader.
 - Function keys wrap the current expression after an operand
   (`2+3` then `sqrt` gives `sqrt(2+3)`), or insert an open
   call at an operand start. Equals auto-closes parentheses.
@@ -75,6 +95,11 @@ right; click an entry to reuse its result.
 - The agent API is a library facade with permissions,
   confirmation and audit; it is not a network endpoint until
   a suite agent bus with caller authentication exists.
+- Accessibility is wired and audit-tested (every tab
+  publishes named controls with no semantics errors) but has
+  not been verified with a real screen reader; the display
+  result is announced as part of the expression field's
+  name, not as a live region.
 
 ## Core (`src/lib.rs`)
 
