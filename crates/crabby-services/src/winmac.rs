@@ -254,6 +254,7 @@ pub(crate) fn launchd_detail(id: &str) -> Result<ServiceDetail, String> {
                     memory_current: None,
                     tasks_current: None,
                     active_since: String::new(),
+                    ..Default::default()
                 });
             }
             Err(e) => last_err = e,
@@ -767,6 +768,7 @@ pub(crate) fn scm_detail(id: &str) -> Result<ServiceDetail, String> {
         memory_current: None,
         tasks_current: None,
         active_since: String::new(),
+        ..Default::default()
     })
 }
 

@@ -3696,6 +3696,9 @@ impl SemanticApp for ServicesApp {
             desc("services", "list", "List discovered services", false, false, schema(&[("query", "string", false)])),
             desc("services", "get", "Get one service by id or name", false, false, schema(&[("id", "string", true)])),
             desc("services", "actions_for", "Per-action availability, command preview and undo note for a service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "health", "Service health summary: counts, unknown/masked, verdict", false, false, schema(&[])),
+            desc("services", "dependencies", "Requires/Wants/After/Before/Conflicts for one service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "export", "Export discovered services as CSV", false, false, schema(&[])),
             desc("services", "request_action", "Start/stop/restart/enable/disable a service (system services usually need privilege; the facade reports it)", true, true, schema(&[("id", "string", true), ("action", "string", true)])),
         ]
     }
@@ -3768,6 +3771,36 @@ impl SemanticApp for ServicesApp {
                     ),
                 )]))
             }
+            "health" => {
+                let h = self.api.health().map_err(err)?;
+                read(Json::obj(vec![
+                    ("total", Json::Num(h.counts.total as f64)),
+                    ("running", Json::Num(h.counts.running as f64)),
+                    ("stopped", Json::Num(h.counts.stopped as f64)),
+                    ("failed", Json::Num(h.counts.failed as f64)),
+                    ("unknown", Json::Num(h.unknown as f64)),
+                    ("masked", Json::Num(h.masked as f64)),
+                    ("verdict", Json::s(h.verdict)),
+                ]))
+            }
+            "dependencies" => {
+                let id = arg_str(args, "id")?;
+                let svc = self.api.get(id).map_err(err)?;
+                let det = crabby_services::service_detail(svc.backend, &svc.id).map_err(err)?;
+                let arr = |v: &[String]| Json::Arr(v.iter().map(|x| Json::s(x)).collect());
+                read(Json::obj(vec![
+                    ("id", Json::s(det.id)),
+                    ("requires", arr(&det.requires)),
+                    ("wants", arr(&det.wants)),
+                    ("after", arr(&det.after)),
+                    ("before", arr(&det.before)),
+                    ("conflicts", arr(&det.conflicts)),
+                ]))
+            }
+            "export" => read(Json::obj(vec![(
+                "csv",
+                Json::s(self.api.export_csv().map_err(err)?),
+            )])),
             "request_action" => {
                 let verb = arg_str(args, "action")?;
                 let act = crabby_services::Action::ALL
