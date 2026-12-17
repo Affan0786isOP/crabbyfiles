@@ -545,12 +545,23 @@ pub enum AddOutcome {
 
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 pub const DEFAULT_CAP: usize = 200;
+/// Default ceiling on the total text bytes held by
+/// *unpinned* entries. The count cap alone allows
+/// 200 x 256 KiB (~50 MiB) of unpinned text; this budget
+/// keeps memory and the on-disk store bounded well inside
+/// the persistence load limit. Pinned entries are exempt,
+/// exactly as they are from the count cap.
+pub const DEFAULT_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct History {
     /// Newest first.
     pub entries: Vec<Entry>,
     pub cap: usize,
+    /// Ceiling on unpinned text bytes (see
+    /// [`DEFAULT_BYTE_BUDGET`]); enforced whenever entries
+    /// are added or loaded, oldest unpinned first.
+    pub byte_budget: usize,
     next_id: u64,
 }
 
@@ -565,8 +576,31 @@ impl History {
         Self {
             entries: Vec::new(),
             cap: cap.max(1),
+            byte_budget: DEFAULT_BYTE_BUDGET,
             next_id: 1,
         }
+    }
+
+    /// Set the unpinned byte budget and enforce it now.
+    /// Clamped to at least one maximum-size entry, so the
+    /// newest entry can always be held. Returns how many
+    /// entries were dropped to fit.
+    pub fn set_byte_budget(&mut self, byte_budget: usize) -> usize {
+        self.byte_budget = byte_budget.max(MAX_ENTRY_BYTES);
+        let before = self.entries.len();
+        self.enforce_cap();
+        before - self.entries.len()
+    }
+
+    /// Text bytes held by unpinned entries (the quantity
+    /// `byte_budget` bounds). Sensitive entries count: they
+    /// occupy memory even though they are never persisted.
+    pub fn unpinned_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| !e.pinned)
+            .map(|e| e.text.len())
+            .sum()
     }
 
     pub fn add(&mut self, text: &str, source: Source, now_unix: i64) -> AddOutcome {
@@ -699,15 +733,12 @@ impl History {
     }
 
     fn enforce_cap(&mut self) {
-        // Pinned entries are exempt; drop oldest unpinned
-        // first. Entries are newest-first, so the excess
-        // unpinned entries are the last ones; one linear
-        // pass (bulk load can arrive thousands over cap).
+        // Pinned entries are exempt from both bounds; drop
+        // oldest unpinned first. Entries are newest-first,
+        // so excess unpinned entries are the last ones; one
+        // linear pass (bulk load can arrive thousands over).
         let unpinned = self.entries.iter().filter(|e| !e.pinned).count();
         let mut excess = unpinned.saturating_sub(self.cap);
-        if excess == 0 {
-            return;
-        }
         let mut drop = vec![false; self.entries.len()];
         for (index, entry) in self.entries.iter().enumerate().rev() {
             if excess == 0 {
@@ -718,12 +749,35 @@ impl History {
                 excess -= 1;
             }
         }
-        let mut index = 0;
-        self.entries.retain(|_| {
-            let keep = !drop[index];
-            index += 1;
-            keep
-        });
+        // Byte budget: same oldest-unpinned-first order for
+        // whatever the count cap left behind.
+        let budget = self.byte_budget.max(MAX_ENTRY_BYTES);
+        let mut bytes: usize = self
+            .entries
+            .iter()
+            .zip(&drop)
+            .filter(|(e, dropped)| !e.pinned && !**dropped)
+            .map(|(e, _)| e.text.len())
+            .sum();
+        if bytes > budget {
+            for (index, entry) in self.entries.iter().enumerate().rev() {
+                if bytes <= budget {
+                    break;
+                }
+                if !entry.pinned && !drop[index] {
+                    drop[index] = true;
+                    bytes -= entry.text.len();
+                }
+            }
+        }
+        if drop.iter().any(|d| *d) {
+            let mut index = 0;
+            self.entries.retain(|_| {
+                let keep = !drop[index];
+                index += 1;
+                keep
+            });
+        }
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -774,7 +828,7 @@ impl History {
 
     pub fn record_copy(&mut self, id: u64) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-            e.copy_count += 1;
+            e.copy_count = e.copy_count.saturating_add(1);
         }
     }
 
@@ -848,6 +902,9 @@ pub struct HistoryStats {
     pub pinned: usize,
     pub sensitive: usize,
     pub total_bytes: usize,
+    /// Unpinned text bytes, against `byte_budget`.
+    pub unpinned_bytes: usize,
+    pub byte_budget: usize,
     pub total_copies: u32,
 }
 
@@ -867,7 +924,7 @@ impl History {
                 policy.max_age_secs
             };
             match limit {
-                Some(max_age) => now_unix - e.created_unix <= max_age,
+                Some(max_age) => now_unix.saturating_sub(e.created_unix) <= max_age,
                 None => true,
             }
         });
@@ -907,7 +964,12 @@ impl History {
             pinned: self.pinned_count(),
             sensitive: self.entries.iter().filter(|e| e.sensitive).count(),
             total_bytes: self.entries.iter().map(|e| e.text.len()).sum(),
-            total_copies: self.entries.iter().map(|e| e.copy_count).sum(),
+            unpinned_bytes: self.unpinned_bytes(),
+            byte_budget: self.byte_budget.max(MAX_ENTRY_BYTES),
+            total_copies: self
+                .entries
+                .iter()
+                .fold(0u32, |acc, e| acc.saturating_add(e.copy_count)),
         }
     }
 
@@ -1470,5 +1532,54 @@ mod tests {
             assert_eq!(Source::from_token(source.token()), Some(source));
         }
         assert_eq!(Source::from_token("nowhere"), None);
+    }
+    #[test]
+    fn byte_budget_drops_oldest_unpinned_and_exempts_pinned() {
+        // Budget clamps to one max entry; use entries just
+        // over half that so two unpinned cannot coexist.
+        let big = "x".repeat(MAX_ENTRY_BYTES / 2 + 1);
+        let mut h = History::new(50);
+        assert_eq!(h.set_byte_budget(1), 0);
+        assert_eq!(h.byte_budget, MAX_ENTRY_BYTES);
+        h.add(&format!("a{big}"), Source::Manual, 10);
+        let pinned_id = h.entries[0].id;
+        h.set_pin(pinned_id, true);
+        h.add(&format!("b{big}"), Source::Manual, 20);
+        // Pinned bytes do not count: b fits beside the pin.
+        assert_eq!(h.entries.len(), 2);
+        assert!(h.unpinned_bytes() <= h.byte_budget);
+        // A second unpinned big entry pushes the older
+        // unpinned one out; the pin and the newest survive.
+        h.add(&format!("c{big}"), Source::Manual, 30);
+        assert_eq!(h.entries.len(), 2);
+        assert!(h.get(pinned_id).is_some());
+        assert!(h.entries.iter().any(|e| e.text.starts_with('c')));
+        assert!(!h.entries.iter().any(|e| e.text.starts_with('b')));
+        // Sensitive entries count toward the budget too.
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        h.add(&secret, Source::Captured, 40);
+        assert!(h.unpinned_bytes() <= h.byte_budget);
+        // Stats report the budget alongside the usage.
+        let stats = h.stats();
+        assert_eq!(stats.byte_budget, MAX_ENTRY_BYTES);
+        assert_eq!(stats.unpinned_bytes, h.unpinned_bytes());
+        // Tightening the budget enforces immediately.
+        let mut h2 = History::new(50);
+        h2.add(&format!("a{big}"), Source::Manual, 10);
+        h2.add(&format!("b{big}"), Source::Manual, 20);
+        assert_eq!(h2.entries.len(), 2, "default budget holds both");
+        assert_eq!(h2.set_byte_budget(MAX_ENTRY_BYTES), 1);
+        assert!(h2.entries[0].text.starts_with('b'), "newest kept");
+    }
+
+    #[test]
+    fn prune_expired_survives_extreme_timestamps() {
+        let mut h = History::new(50);
+        h.add("ancient", Source::Manual, i64::MIN);
+        h.add("future", Source::Manual, i64::MAX);
+        // Saturating age math: no overflow panic, ancient
+        // expires, future-dated (clock skew) is kept.
+        assert_eq!(h.prune_expired(1_000_000, RetentionPolicy::default()), 1);
+        assert_eq!(h.entries[0].text, "future");
     }
 }

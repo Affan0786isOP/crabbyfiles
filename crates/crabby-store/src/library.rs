@@ -784,6 +784,8 @@ mod tests {
             url: "artifacts/x.bin".into(),
             release_notes: String::new(),
             deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
         }
     }
 
@@ -804,6 +806,8 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
             entries,
         }
     }

@@ -41,6 +41,31 @@ pub struct CellView {
     pub bold: bool,
 }
 
+/// This machine's hostname, best-effort and cached, for
+/// deciding whether a shell-reported cwd (OSC 7 names its
+/// host) is local or belongs to an SSH remote. `None` when it
+/// cannot be determined; the caller then cannot prove a report
+/// remote and adopts it as before.
+fn local_hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            for var in ["HOSTNAME", "COMPUTERNAME"] {
+                if let Ok(value) = std::env::var(var) {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
 pub struct TabSession {
     pub kind: ProfileKind,
     pub(crate) grid: TermGrid,
@@ -121,6 +146,37 @@ impl TabSession {
         }
     }
 
+    /// Renderer-reported cell size in pixels (zoom-aware):
+    /// stored in the grid for XTWINOPS 14/16 answers and
+    /// pushed to the PTY winsize pixel fields, so a zoom
+    /// change is visible to graphics clients even when the
+    /// cell count happens not to change.
+    pub fn set_cell_pixel_size(&mut self, w: usize, h: usize) {
+        if self.grid.cell_pixel_size() == (w.clamp(1, 512), h.clamp(1, 512)) {
+            return;
+        }
+        self.grid.set_cell_pixel_size(w, h);
+        if let Some(pty) = &self.pty {
+            let (cw, ch) = self.grid.cell_pixel_size();
+            pty.resize(
+                self.grid.cols,
+                self.grid.rows,
+                self.grid.cols * cw,
+                self.grid.rows * ch,
+            );
+        }
+    }
+    pub fn cell_pixel_size(&self) -> (usize, usize) {
+        self.grid.cell_pixel_size()
+    }
+    /// Feed query bytes (DA/DSR/XTWINOPS) through the grid and
+    /// return the replies instead of writing them to the PTY.
+    /// Screenshot QA uses this to show real replies; the live
+    /// path is `feed_output`, which writes them back.
+    pub fn probe_responses(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.grid.feed(bytes);
+        self.grid.take_responses()
+    }
     pub fn cols(&self) -> usize {
         self.grid.cols
     }
@@ -136,6 +192,12 @@ impl TabSession {
     }
     pub fn scrollback_len(&self) -> usize {
         self.grid.scrollback_len()
+    }
+    /// Total scrollback lines the grid has dropped (cap
+    /// eviction + ED 3 clear). Diff around `poll` to learn how
+    /// far absolute line indices (selection, find) shifted.
+    pub fn dropped_scrollback_lines(&self) -> usize {
+        self.grid.dropped_scrollback_lines()
     }
     /// Visible row as owned cell views (the grid type itself is
     /// `pub(crate)` in the included module).
@@ -189,7 +251,8 @@ impl TabSession {
             self.last_size = (cols, rows);
             self.grid.resize(cols, rows);
             if let Some(pty) = &self.pty {
-                pty.resize(cols, rows);
+                let (cw, ch) = self.grid.cell_pixel_size();
+                pty.resize(cols, rows, cols * cw, rows * ch);
             }
             dirty = true;
         }
@@ -287,20 +350,27 @@ impl TabSession {
             self.osc_carry = buf[from..].to_vec();
         }
         self.grid.feed(bytes);
-        // Kitty graphics replies / DA / DSR answers go back to
-        // the program that asked.
+        // Kitty graphics replies / DA / DSR / XTWINOPS answers
+        // go back to the program that asked.
         let responses = self.grid.take_responses();
         if !responses.is_empty() {
             if let Some(pty) = &self.pty {
                 pty.write(&responses);
             }
         }
-        if let Some(cwd) = &self.shell.cwd {
-            let cwd = PathBuf::from(cwd);
-            if cwd != self.cwd {
-                self.cwd = cwd;
-                if !self.exited {
-                    self.status = format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+        // Adopt the shell-reported cwd only when it was reported
+        // for this machine: an SSH session's OSC 7 names the
+        // remote host, and adopting its path locally would send
+        // session restore / new tabs to a wrong directory.
+        if self.shell.cwd_is_local(local_hostname()) {
+            if let Some(cwd) = &self.shell.cwd {
+                let cwd = PathBuf::from(cwd);
+                if cwd != self.cwd {
+                    self.cwd = cwd;
+                    if !self.exited {
+                        self.status =
+                            format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+                    }
                 }
             }
         }
@@ -540,8 +610,10 @@ mod pty {
             let winsize = Winsize {
                 ws_row: rows.clamp(1, u16::MAX as usize) as u16,
                 ws_col: cols.clamp(1, u16::MAX as usize) as u16,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
+                // Default 13pt cell (8x17) until the renderer's
+                // zoom-aware size syncs via resize.
+                ws_xpixel: (cols * 8).min(u16::MAX as usize) as u16,
+                ws_ypixel: (rows * 17).min(u16::MAX as usize) as u16,
             };
             let mut master: i32 = -1;
             // SAFETY: forkpty with valid out-pointer and winsize.
@@ -603,12 +675,12 @@ mod pty {
                 off += n as usize;
             }
         }
-        pub fn resize(&self, cols: usize, rows: usize) {
+        pub fn resize(&self, cols: usize, rows: usize, xpixel: usize, ypixel: usize) {
             let winsize = Winsize {
                 ws_row: rows.clamp(1, u16::MAX as usize) as u16,
                 ws_col: cols.clamp(1, u16::MAX as usize) as u16,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
+                ws_xpixel: xpixel.min(u16::MAX as usize) as u16,
+                ws_ypixel: ypixel.min(u16::MAX as usize) as u16,
             };
             // SAFETY: TIOCSWINSZ with a valid winsize pointer.
             unsafe { ioctl(self.master, TIOCSWINSZ, &winsize as *const Winsize) };
@@ -997,7 +1069,9 @@ mod pty {
                 off += written as usize;
             }
         }
-        pub fn resize(&self, cols: usize, rows: usize) {
+        pub fn resize(&self, cols: usize, rows: usize, _xpixel: usize, _ypixel: usize) {
+            // ConPTY COORD carries cells only; pixel size is
+            // still reported via XTWINOPS 14/16.
             let coord = Coord {
                 x: cols.clamp(1, i16::MAX as usize) as i16,
                 y: rows.clamp(1, i16::MAX as usize) as i16,
@@ -1053,7 +1127,7 @@ mod pty {
             ))
         }
         pub fn write(&self, _bytes: &[u8]) {}
-        pub fn resize(&self, _cols: usize, _rows: usize) {}
+        pub fn resize(&self, _cols: usize, _rows: usize, _xpixel: usize, _ypixel: usize) {}
         pub fn poll_exited(&mut self) -> bool {
             true
         }

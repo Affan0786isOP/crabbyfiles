@@ -9,6 +9,8 @@
 //!                        [--dialog details|clear]
 //!   crabby-notifications --render out.png  (headless screenshot)
 //! Env equivalents: CRABBY_NOTIFICATIONS_THEME / _RENDER / _STORE.
+//! Env CRABBY_NOTIFICATIONS_RENDER_STATE=history|apps|dnd renders
+//! those demo states for screenshots (see apply_render_state).
 //!
 //! Honest limits, labelled in the window (Platform tab): no OS
 //! notification system is wired yet — Linux D-Bus, Windows
@@ -1828,6 +1830,51 @@ fn confirm_dialog(
     }
 }
 
+/// Drive the frozen demo app into a named screenshot state.
+/// Unknown names (and None) leave the demo untouched. Each
+/// state goes through the same fields/actions the window
+/// uses, so the render cannot show a state the app cannot
+/// reach. The canonical suite shot already covers the demo
+/// Inbox with its banner toast; these cover the surfaces it
+/// does not: History, per-app permissions, and Do Not
+/// Disturb holding a new arrival silently.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
+        Some("history") => {
+            // Demo seed closes items by expiry, dismissal and
+            // action, so the reason chips differ per row.
+            app.tab = 1;
+            app.toast = None;
+            app.scroll = 0.0;
+            app.status = "History: closed notifications keep the reason they closed.".into();
+        }
+        Some("apps") => {
+            app.tab = 2;
+            app.toast = None;
+            app.scroll = 0.0;
+            // Tighten two rows through the real toggle path so
+            // the shot shows more than the all-allowed default:
+            // Store blocked outright, Backup bannerless. The
+            // Calendar row keeps its seeded allow-in-Focus.
+            app.activate("app-toggle:crabby-store:allowed");
+            app.activate("app-toggle:crabby-backup:banners");
+            app.status = "Per-app permissions: Store blocked, Backup banners off.".into();
+        }
+        Some("dnd") => {
+            app.tab = 0;
+            app.scroll = 0.0;
+            // Real activation paths: Do Not Disturb on, quiet
+            // hours on, then a test arrival, which the model
+            // holds silently instead of bannering (critical
+            // items still would). Status is send_test's own.
+            app.activate("focus:dnd");
+            app.activate("quiet-toggle");
+            app.send_test();
+        }
+        _ => {}
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -1929,7 +1976,9 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
   --tab <name>     Start on inbox, history, apps or platform
   --dialog <name>  Open the details or clear-all dialog (QA)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (demo state; env CRABBY_NOTIFICATIONS_RENDER)
+                   (demo state; env CRABBY_NOTIFICATIONS_RENDER;
+                   env CRABBY_NOTIFICATIONS_RENDER_STATE=
+                   history|apps|dnd picks a screenshot state)
   --serve-dbus     Serve org.freedesktop.Notifications on the
                    session bus (headless; Ctrl-C stops). Owns
                    the name politely: if another daemon has it,
@@ -2100,6 +2149,14 @@ fn main() {
         };
         app.toast = None;
     }
+    if render.is_some() {
+        apply_render_state(
+            &mut app,
+            std::env::var("CRABBY_NOTIFICATIONS_RENDER_STATE")
+                .ok()
+                .as_deref(),
+        );
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -2208,4 +2265,71 @@ fn main() {
         }
     }
     app.persist();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo() -> App {
+        App::new(ThemeKind::Light, true, None, None)
+    }
+
+    #[test]
+    fn render_states_drive_real_demo_fields() {
+        // History: seeded closed items with distinct reasons.
+        let mut app = demo();
+        apply_render_state(&mut app, Some("history"));
+        assert_eq!(app.tab, 1);
+        assert!(app.toast.is_none());
+        let reasons: std::collections::HashSet<String> = app
+            .center
+            .history()
+            .iter()
+            .map(|e| e.reason.label())
+            .collect();
+        assert!(
+            app.center.history().len() >= 3 && reasons.len() >= 3,
+            "history {:?}",
+            app.center.history()
+        );
+
+        // Apps: Store blocked, Backup bannerless, Calendar
+        // keeps its seeded allow-in-Focus.
+        let mut app = demo();
+        apply_render_state(&mut app, Some("apps"));
+        assert_eq!(app.tab, 2);
+        assert!(app.toast.is_none());
+        assert!(!app.center.permission("crabby-store").unwrap().allowed);
+        let backup = app.center.permission("crabby-backup").unwrap();
+        assert!(backup.allowed && !backup.banners);
+        assert!(
+            app.center
+                .permission("crabby-calendar")
+                .unwrap()
+                .allow_in_focus
+        );
+
+        // DND: focus + quiet hours on, and the test arrival is
+        // held silently in the inbox instead of bannering.
+        let mut app = demo();
+        let before = app.center.items().len();
+        apply_render_state(&mut app, Some("dnd"));
+        assert_eq!(app.tab, 0);
+        assert_eq!(app.center.focus, FocusMode::DoNotDisturb);
+        assert!(app.center.quiet_hours.enabled);
+        assert!(app.toast.is_none());
+        assert_eq!(app.center.items().len(), before + 1);
+        assert!(app.status.contains("Held silently"), "{}", app.status);
+
+        // Unknown names and None are inert.
+        let mut app = demo();
+        let (tab, toast, items) = (app.tab, app.toast, app.center.items().len());
+        apply_render_state(&mut app, Some("no-such-state"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.tab, tab);
+        assert_eq!(app.toast, toast);
+        assert_eq!(app.center.items().len(), items);
+        assert_eq!(app.center.focus, FocusMode::Off);
+    }
 }

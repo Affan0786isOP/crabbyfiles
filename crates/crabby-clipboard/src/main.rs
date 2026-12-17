@@ -40,7 +40,8 @@ use crabby_clipboard::model::{
 };
 use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
-    encode_png_argb, load_history_with_report, masked_preview, relative_time, save_history,
+    encode_png_argb, load_history_for_session, masked_preview, relative_time, save_history,
+    SessionLoad,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -128,8 +129,8 @@ impl App {
             app.status =
                 "Demo data: seeded entries, including a fake token to show masking.".into();
         } else if let Some(path) = app.store_path.clone() {
-            match load_history_with_report(&path) {
-                Ok(report) => {
+            match load_history_for_session(&path) {
+                SessionLoad::Loaded(report) => {
                     let dropped = report.dropped_anything();
                     let recovered_from_backup = report.recovered_from_backup;
                     let mut history = report.history;
@@ -174,20 +175,21 @@ impl App {
                         )
                     };
                 }
-                Err(e) if path.exists() => {
-                    // An existing store neither the primary
-                    // nor its backup could read (bad header,
-                    // oversized) must not be silently
-                    // overwritten by the next capture: leave
-                    // the files untouched and disable saving
-                    // for this session.
+                SessionLoad::Unreadable(e) => {
+                    // Something exists at the primary or
+                    // backup path but neither could be read
+                    // (bad header, oversized, corrupt backup
+                    // with the primary gone): it must not be
+                    // silently overwritten by the next
+                    // capture, so leave the files untouched
+                    // and disable saving for this session.
                     app.store_path = None;
                     app.status = format!(
                         "History store {} could not be read ({e}); it was left untouched and saving is off this session.",
                         path.display()
                     );
                 }
-                Err(_) => {
+                SessionLoad::Fresh => {
                     app.status = "No history store yet. Capture the clipboard to start.".into();
                 }
             }
@@ -2194,15 +2196,16 @@ Delete removes. The detail pane previews the selected
 transform before Apply; Insights shows kind breakdown,
 most-copied entries and retention. Env
 CRABBY_CLIPBOARD_RENDER_STATE=insights|transform-preview|
-search|sensitive|pinned|watch|revealed|a11y-focus renders
-those states.
+search|sensitive|pinned|watch|revealed|a11y-focus|empty|
+code-filter|url-detail renders those states.
 made while the app is closed are not recorded. Ctrl+F
 search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform before
 Apply; Insights shows kind breakdown, most-copied entries
 and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
 transform-preview|search|sensitive|no-matches|
-manual-entry|color-detail renders those states.
+manual-entry|color-detail|empty|code-filter|url-detail
+renders those states.
 ";
 
 /// Headless screenshot states (issue #11). Each drives the
@@ -2264,6 +2267,31 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 app.selected = Some(e.id);
             }
             app.status = "Colour entry detail: swatch and RGB facts.".into();
+        }
+        Some("empty") => {
+            // Real model clear, as after deleting every entry:
+            // the list shows the empty-history guidance, which
+            // is distinct from the no-matches message.
+            app.history.clear_all();
+            app.selected = None;
+            app.revealed = None;
+            app.status = "History cleared. Capture now or turn on Watch to record copies.".into();
+        }
+        Some("code-filter") => {
+            app.filter = Filter::Kind(EntryKind::Code);
+            app.selected = app.visible().first().map(|e| e.id);
+            app.status = "Code filter: only code entries are listed.".into();
+        }
+        Some("url-detail") => {
+            if let Some(e) = app
+                .history
+                .entries
+                .iter()
+                .find(|e| e.kind == EntryKind::Url && !e.sensitive)
+            {
+                app.selected = Some(e.id);
+            }
+            app.status = "URL entry detail: host and scheme facts.".into();
         }
         _ => {}
     }
@@ -2875,6 +2903,30 @@ mod gui_wiring_tests {
             .expect("colour entry selected");
         assert_eq!(selected.kind, EntryKind::Color);
         assert!(selected.detail_facts().iter().any(|(k, _)| *k == "RGB"));
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("empty"));
+        assert!(app.history.entries.is_empty());
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+        assert_eq!(app.revealed, None);
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("code-filter"));
+        assert!(app.filter == Filter::Kind(EntryKind::Code));
+        assert!(!app.visible().is_empty());
+        assert!(app.visible().iter().all(|e| e.kind == EntryKind::Code));
+        assert_eq!(app.selected, app.visible().first().map(|e| e.id));
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("url-detail"));
+        let selected = app
+            .selected
+            .and_then(|id| app.history.get(id))
+            .expect("URL entry selected");
+        assert_eq!(selected.kind, EntryKind::Url);
+        assert!(!selected.sensitive);
+        assert!(selected.detail_facts().iter().any(|(k, _)| *k == "Host"));
 
         let mut app = App::new(ThemeKind::Light, true, None);
         let status = app.status.clone();

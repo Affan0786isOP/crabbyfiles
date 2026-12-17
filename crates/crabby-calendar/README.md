@@ -57,17 +57,23 @@ sets the first day of week (also a sidebar toggle, persisted).
   advance only on full success, exponential backoff, persisted.
 - `model` — calendars with colours/visibility, events, reminders,
   recurrence (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL, COUNT, UNTIL,
-  BYDAY incl. ordinal `2TU`/`-1FR`, BYMONTHDAY incl. `-1`, BYMONTH,
+  WKST week-start anchoring, BYDAY incl. ordinal `2TU`/`-1FR`,
+  BYMONTHDAY incl. `-1`, BYMONTH, BYYEARDAY and BYWEEKNO yearly
+  rules — week 1 is the first WKST-aligned week with at least
+  four days in the year, `-1` is the last week, week 53 occurs
+  only in 53-week years — BYSETPOS selection within each period,
   EXDATE/RDATE), search, reminder scheduling, conflict detection.
+  BYHOUR/BYMINUTE/BYSECOND and sub-daily frequencies are not
+  modelled: import warns and keeps the event without recurrence.
 - `views` — month (6x7 grid, chip overflow), week/day timelines
   with overlap columns, agenda grouping.
 - `ics` — RFC 5545 import/export basics: unfolding, escaping,
   DATE/floating/UTC/TZID times, VTIMEZONE definitions (import
   resolves custom TZIDs; export re-emits definitions for
   definition-carrying zones), DURATION, RRULE, EXDATE/RDATE,
-  VALARM relative triggers, 75-octet folding. Unsupported RRULE
-  parts (BYSETPOS, BYYEARDAY, ...) import the event without
-  recurrence plus a warning instead of failing.
+  VALARM relative/absolute triggers with REPEAT/DURATION,
+  75-octet folding. Unsupported RRULE parts (BYHOUR, ...) import
+  the event without recurrence plus a warning instead of failing.
 - `agent` — semantic facade: occurrence/summary reads, audited
   details reads, create/update/delete behind permissions +
   confirmation.

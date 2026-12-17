@@ -1,0 +1,74 @@
+<!doctype html>
+<html><head><title>CSS custom properties</title><style>
+:root {
+  --bg: #f7f3ec; --ink: #223; --card: #e7f4ec; --edge: #b9dcc6;
+  --accent: #2e9e5b; --bad-card: #fbe9e4; --bad-edge: #e3b7a8;
+  --bad-accent: #c0392b; --pad: 10px 14px; --gap: 10px;
+  --Brand: #122238;
+}
+body { background: var(--bg); color: var(--ink); margin: 0; font-size: 15px; }
+.wrap { max-width: 1020px; margin: 0 auto; padding: 18px 24px; }
+h1 { font-size: 27px; color: var(--Brand); margin: 0 0 4px 0; }
+.lede { color: #556; margin: 0 0 14px 0; }
+.row { background: var(--bad-card); border: 1px solid var(--bad-edge);
+       border-left: 6px solid var(--bad-accent);
+       padding: var(--pad); margin: 0 0 var(--gap) 0; color: #6b2418; }
+.row .q { font-family: monospace; font-size: 13px; }
+/* Each row below turns green only when its var() really
+   resolves; the last two rows must stay red. */
+#r-basic { background: var(--card); border-color: var(--edge);
+           border-left-color: var(--accent); color: #1d4d33; }
+#r-fallback { background: var(--missing, var(--card));
+              border-color: var(--missing, var(--edge));
+              border-left-color: var(--missing, var(--accent));
+              color: #1d4d33; }
+.theme { --card: #e2f2f0; --accent: #0e7c86; }
+#r-scoped { background: var(--card); border-left-color: var(--accent);
+            color: #1d4d33; }
+#r-late { color: var(--late-ink); background: var(--late-card);
+          border-left-color: var(--accent); }
+#r-late { --late-ink: #1d4d33; --late-card: #e7f4ec; }
+#r-cycle { --a: var(--b); --b: var(--a);
+           background: var(--a, var(--card));
+           border-left-color: var(--b, var(--accent));
+           color: var(--a, #1d4d33); }
+#r-case { background: var(--brand, var(--bad-card)); }
+#r-unset { background: var(--never-defined); }
+#status { background: #eef2f8; border: 1px solid #c3d2e6;
+          padding: 12px 16px; color: #24344d; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101826; --ink: #dbe4f0; --Brand: #f2f6fc;
+          --card: #17301f; --edge: #2c5c3c;
+          --bad-card: #2a1c18; --bad-edge: #5c3a30; }
+  .lede { color: #9fb0c4; }
+  .row { color: #f0c4b4; }
+  #r-basic, #r-fallback, #r-scoped, #r-cycle { color: #b9e2c6; }
+  #r-late { --late-ink: #b9e2c6; --late-card: #17301f; }
+  .theme { --card: #12302e; --accent: #2aa5b1; }
+  #status { background: #16233a; border-color: #2c4468; color: #c9d9f2; }
+}
+</style></head><body><div class="wrap">
+<h1>CSS custom properties</h1>
+<p class="lede">Variables defined on :root, inherited, overridden per
+subtree, with fallbacks and cycle detection, substituted by the own
+engine at computed-value time. Green rows resolve; the final two rows
+must stay red.</p>
+<div class="row" id="r-basic"><b>Root variables</b> —
+  <span class="q">background: var(--card)</span></div>
+<div class="row" id="r-fallback"><b>Nested fallback</b> —
+  <span class="q">var(--missing, var(--card))</span></div>
+<div class="theme"><div class="row" id="r-scoped"><b>Scoped override</b> —
+  <span class="q">.theme { --card: ... }</span> applies to the subtree</div></div>
+<div class="row" id="r-late"><b>Defined after use</b> —
+  <span class="q">color: var(--late-ink)</span> in an earlier rule</div>
+<div class="row" id="r-cycle"><b>Cycle rescued by fallback</b> —
+  <span class="q">--a: var(--b); --b: var(--a); var(--a, var(--card))</span></div>
+<div class="row" id="r-case"><b>Case-sensitive (expected no match)</b> —
+  <span class="q">var(--brand)</span> is not <span class="q">--Brand</span>,
+  so the fallback keeps this row red.</div>
+<div class="row" id="r-unset"><b>Undefined, no fallback (expected unset)</b> —
+  <span class="q">background: var(--never-defined)</span> unsets instead
+  of reviving the earlier red, so this row has no card background.</div>
+<p id="status">Custom properties are substituted by the engine;
+no script needed.</p>
+</div></body></html>

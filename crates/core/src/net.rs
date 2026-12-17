@@ -2,10 +2,13 @@
 //! chunked transfer decoding, Basic auth), a WebDAV client built on it
 //! (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/conditional
 //! PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and bounded recursive listing),
-//! and an FTP client (passive mode, incl. recursive folder
+//! and an FTP client (extended passive mode per RFC 2428 with
+//! classic PASV fallback, incl. recursive folder
 //! upload/download/delete; FEAT discovery with RFC 3659 MLSD
 //! machine-readable listings preferred over locale-shaped LIST
-//! when the server advertises MLST, LIST as the fallback).
+//! when the server advertises MLST, LIST as the fallback; RFC 3659
+//! MDTM/MFMT timestamps, with modification times preserved across
+//! recursive upload/download instead of resetting to "now").
 //!
 //! `https://` URLs run over our own TLS 1.3 client
 //! ([`foundation::tls_client`]: ChaCha20-Poly1305 + X25519, chain
@@ -1237,6 +1240,15 @@ pub struct FtpClient {
     mlsd_refused: bool,
     /// True once `OPTS MLST ...` fact selection was attempted.
     mlsd_facts_selected: bool,
+    /// True once EPSV was refused as unimplemented/unsupported
+    /// (500/501/502/504/522); data connections then use classic
+    /// PASV for the rest of the session instead of re-trying EPSV
+    /// before every transfer.
+    epsv_refused: bool,
+    /// True once MFMT was refused as unimplemented (500/502/504)
+    /// despite FEAT advertising it; uploads then stop trying to
+    /// preserve timestamps for the rest of the session.
+    mfmt_refused: bool,
 }
 
 impl FtpClient {
@@ -1254,6 +1266,8 @@ impl FtpClient {
             features: None,
             mlsd_refused: false,
             mlsd_facts_selected: false,
+            epsv_refused: false,
+            mfmt_refused: false,
         };
         let (code, message) = client.read_reply()?;
         if code != 220 {
@@ -1369,7 +1383,32 @@ impl FtpClient {
         Ok(())
     }
 
+    /// Open a passive data connection. EPSV (RFC 2428) is tried
+    /// first: its reply carries only a port, so the data
+    /// connection goes to the control connection's peer address —
+    /// the only form that works over IPv6, and immune to the
+    /// bogus/private IPv4 address a NATted server often puts in a
+    /// PASV tuple. A server that refuses EPSV as unimplemented or
+    /// unsupported (500/501/502/504, or 522 network protocol not
+    /// supported) is remembered and classic PASV serves this and
+    /// every later transfer on the session; any other EPSV error
+    /// (421 closing, a malformed 229, a refused data connect) is
+    /// surfaced, not masked by a PASV retry.
     fn passive_connect(&mut self) -> Result<TcpStream> {
+        if !self.epsv_refused {
+            let (code, message) = self.command("EPSV")?;
+            match code {
+                229 => {
+                    let port = parse_epsv_response(&message)?;
+                    let peer = self.writer.peer_addr()?;
+                    return connect(&peer.ip().to_string(), port, self.timeout);
+                }
+                500 | 501 | 502 | 504 | 522 => {
+                    self.epsv_refused = true;
+                }
+                _ => return Err(NetError::Ftp { code, message }),
+            }
+        }
         let (_, message) = self.expect("PASV", &[227])?;
         let (host, port) = parse_pasv_response(&message)?;
         connect(&host, port, self.timeout)
@@ -1510,8 +1549,49 @@ impl FtpClient {
     }
 
     pub fn retr(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.retr_from(path, 0)
+    }
+
+    /// Download `path` starting at byte `offset` (RFC 959 `REST`,
+    /// the resume mechanism): `TYPE I`, then `REST offset` must be
+    /// accepted with 350 before the `RETR`. A server that refuses
+    /// `REST` (502/504/550...) surfaces that refusal as an error —
+    /// the transfer is never silently restarted from zero, which
+    /// would corrupt a caller appending to a partial file.
+    /// `offset == 0` is a plain [`FtpClient::retr`] and sends no
+    /// `REST`. The returned bytes are only the tail from `offset`;
+    /// verifying the total against [`FtpClient::size`] (or the
+    /// listing size) is the caller's job, as in
+    /// [`FtpClient::download_dir`].
+    pub fn retr_from(&mut self, path: &str, offset: u64) -> Result<Vec<u8>> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
         self.expect("TYPE I", &[200])?;
+        if offset > 0 {
+            self.expect(&format!("REST {offset}"), &[350])?;
+        }
         self.transfer(&format!("RETR {path}"))
+    }
+
+    /// Size of `path` in bytes via RFC 3659 `SIZE` (`213 <bytes>`),
+    /// measured in binary mode (`TYPE I` first, since the RFC makes
+    /// the answer type-dependent) so it matches what
+    /// [`FtpClient::retr`] would transfer. A 213 reply whose size
+    /// does not parse as a non-negative integer is an error, never
+    /// a guessed size; a server without `SIZE` surfaces its
+    /// refusal code.
+    pub fn size(&mut self, path: &str) -> Result<u64> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        self.expect("TYPE I", &[200])?;
+        let (_, message) = self.expect(&format!("SIZE {path}"), &[213])?;
+        message
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or_else(|| NetError::Invalid(format!("bad SIZE reply: {message:?}")))
     }
 
     pub fn stor(&mut self, path: &str, data: &[u8]) -> Result<()> {
@@ -1558,6 +1638,51 @@ impl FtpClient {
         Ok(())
     }
 
+    /// Whether FEAT advertised `name` (case-insensitive first word
+    /// of a feature line, e.g. `MFMT` in `MFMT` or `MLST` in
+    /// `MLST type*;size*;`). Probes FEAT once, like
+    /// [`FtpClient::features`].
+    fn advertises(&mut self, name: &str) -> Result<bool> {
+        Ok(self.features()?.iter().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case(name))
+        }))
+    }
+
+    /// Modification time of `path` as Unix seconds, via RFC 3659
+    /// MDTM (`213 YYYYMMDDHHMMSS[.fraction]`, UTC). A 213 reply
+    /// whose timestamp does not parse is an error, never a guessed
+    /// instant; a server without MDTM surfaces its refusal code.
+    pub fn mdtm(&mut self, path: &str) -> Result<i64> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        let (_, message) = self.expect(&format!("MDTM {path}"), &[213])?;
+        let stamp = message.split_whitespace().next().unwrap_or("");
+        parse_mlsd_time(stamp)
+            .map(|(unix, _)| unix)
+            .ok_or_else(|| NetError::Invalid(format!("bad MDTM reply: {message:?}")))
+    }
+
+    /// Set the modification time of `path` via RFC 3659 MFMT.
+    /// `unix` must fall in years 0000-9999 (the wire format's
+    /// range); anything outside is refused before sending. The
+    /// RFC reply is 213; 200/250 are accepted too because some
+    /// servers answer MFMT with a plain success code. Callers who
+    /// only want this when supported should check FEAT first, as
+    /// [`FtpClient::upload_dir`] does.
+    pub fn set_modified(&mut self, path: &str, unix: i64) -> Result<()> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
+        let Some(stamp) = format_mlsd_time(unix) else {
+            return invalid(format!("modification time out of range: {unix}"));
+        };
+        self.expect(&format!("MFMT {stamp} {path}"), &[213, 200, 250])?;
+        Ok(())
+    }
+
     /// Recursively upload a local directory tree to `remote`
     /// (created with MKD, files sent with STOR, parents before
     /// children, entries in name order). A remote directory that
@@ -1575,7 +1700,12 @@ impl FtpClient {
     /// the session can no longer be trusted. Only upfront
     /// validation (missing/non-directory local path, empty or
     /// CR/LF remote path) returns `Err`. Files are read whole
-    /// into memory, like [`FtpClient::stor`].
+    /// into memory, like [`FtpClient::stor`]. When FEAT
+    /// advertises MFMT, each uploaded file's local modification
+    /// time is restored on the server (counted in
+    /// [`FtpUploadReport::mtimes_preserved`]); without the
+    /// advertisement no MFMT is sent and the server stamps the
+    /// upload moment, as before.
     pub fn upload_dir(&mut self, local: &Path, remote: &str) -> Result<FtpUploadReport> {
         if remote.is_empty() || remote.contains(['\r', '\n']) {
             return invalid(format!("bad remote upload path: {remote:?}"));
@@ -1661,6 +1791,9 @@ impl FtpClient {
                         Ok(()) => {
                             report.files_uploaded += 1;
                             report.bytes_uploaded += data.len() as u64;
+                            if !self.preserve_upload_mtime(&entry.path(), &child_remote, report) {
+                                return false;
+                            }
                         }
                         Err(e @ NetError::Ftp { .. }) => {
                             // Server refused this file; the session
@@ -1678,6 +1811,69 @@ impl FtpClient {
                 report
                     .errors
                     .push(format!("{child_remote}: skipped, not a regular file"));
+            }
+        }
+        true
+    }
+
+    /// After a successful STOR, restore the local file's
+    /// modification time on the server with MFMT — but only when
+    /// FEAT advertises MFMT, so servers without it are never sent
+    /// a command they would refuse per file. A refusal despite
+    /// the advertisement (500/502/504) is remembered for the
+    /// session; any MFMT failure lands in the report's errors
+    /// (the file itself uploaded fine) and siblings continue.
+    /// Returns false only on a transport failure, when the
+    /// session can no longer be trusted.
+    fn preserve_upload_mtime(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        report: &mut FtpUploadReport,
+    ) -> bool {
+        if self.mfmt_refused {
+            return true;
+        }
+        match self.advertises("MFMT") {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{remote}: uploaded, timestamp not preserved: {e}"));
+                return false;
+            }
+        }
+        let unix = std::fs::metadata(local)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(system_time_unix);
+        let Some(unix) = unix else {
+            report.errors.push(format!(
+                "{remote}: uploaded, local modification time unreadable"
+            ));
+            return true;
+        };
+        match self.set_modified(remote, unix) {
+            Ok(()) => report.mtimes_preserved += 1,
+            Err(NetError::Ftp { code, message }) => {
+                if matches!(code, 500 | 502 | 504) {
+                    self.mfmt_refused = true;
+                }
+                report.errors.push(format!(
+                    "{remote}: uploaded, timestamp not preserved: ftp {code} {message}"
+                ));
+            }
+            Err(e @ NetError::Invalid(_)) => {
+                report
+                    .errors
+                    .push(format!("{remote}: uploaded, timestamp not preserved: {e}"));
+            }
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{remote}: uploaded, timestamp not preserved: {e}"));
+                return false;
             }
         }
         true
@@ -1750,7 +1946,11 @@ impl FtpClient {
     /// and the walk at 100,000 entries. Only upfront validation
     /// (empty or CR/LF remote path, local path is an existing file)
     /// returns `Err`. Files are held whole in memory, like
-    /// [`FtpClient::retr`].
+    /// [`FtpClient::retr`]. A file whose MLSD listing carried a
+    /// `modify` timestamp gets that instant restored locally
+    /// (counted in [`FtpDownloadReport::mtimes_preserved`]);
+    /// LIST-only entries keep the download moment, since their
+    /// dates carry no trustworthy instant.
     pub fn download_dir(&mut self, remote: &str, local: &Path) -> Result<FtpDownloadReport> {
         if remote.is_empty() || remote.contains(['\r', '\n']) {
             return invalid(format!("bad remote download path: {remote:?}"));
@@ -1843,16 +2043,52 @@ impl FtpClient {
                     return false;
                 }
             } else if child_local.exists() {
-                report.errors.push(format!(
-                    "{}: skipped, local file already exists",
-                    child_local.display()
-                ));
+                // Resume, never overwrite: a local regular file
+                // strictly smaller than the listed remote size is
+                // treated as a partial download of this file (the
+                // standard FTP resume assumption — the prefix cannot
+                // be verified without a hash the protocol does not
+                // offer) and completed with REST + append. Anything
+                // else (same size, larger, not a regular file, or a
+                // listing with no usable size) is left untouched and
+                // reported, exactly as before.
+                let local_len = std::fs::metadata(&child_local)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                match local_len {
+                    Some(len) if len > 0 && len < entry.size => {
+                        if !self.resume_download(&child_remote, &child_local, len, &entry, report) {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        report.errors.push(format!(
+                            "{}: skipped, local file already exists",
+                            child_local.display()
+                        ));
+                    }
+                }
             } else {
                 match self.retr(&child_remote) {
                     Ok(data) => match std::fs::write(&child_local, &data) {
                         Ok(()) => {
                             report.files_downloaded += 1;
                             report.bytes_downloaded += data.len() as u64;
+                            // Keep the server's modification time
+                            // (MLSD `modify`) instead of stamping
+                            // the download moment. LIST entries
+                            // carry no trustworthy instant, so
+                            // their files keep the write time.
+                            if let Some(unix) = entry.modified_unix {
+                                match set_local_mtime(&child_local, unix) {
+                                    Ok(()) => report.mtimes_preserved += 1,
+                                    Err(e) => report.errors.push(format!(
+                                        "{}: downloaded, timestamp not preserved: {e}",
+                                        child_local.display()
+                                    )),
+                                }
+                            }
                         }
                         Err(e) => {
                             // Never leave a partial file claiming
@@ -1871,6 +2107,72 @@ impl FtpClient {
                         return false;
                     }
                 }
+            }
+        }
+        true
+    }
+
+    /// Complete a partial local file (`local_len` bytes already on
+    /// disk) from `remote` with `REST` + append. Returns false only
+    /// on a transport failure, where the session can no longer be
+    /// trusted and the walk must stop. The completed length is
+    /// verified against the listed remote size: a short or overlong
+    /// tail is a per-item error and the file is left as-is (still
+    /// resumable), never counted as downloaded. A refused `REST`
+    /// likewise leaves the partial file untouched.
+    fn resume_download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        local_len: u64,
+        entry: &FtpEntry,
+        report: &mut FtpDownloadReport,
+    ) -> bool {
+        use std::io::Write as _;
+        let tail = match self.retr_from(remote, local_len) {
+            Ok(tail) => tail,
+            Err(e @ NetError::Ftp { .. }) => {
+                report
+                    .errors
+                    .push(format!("{remote}: resume refused, partial file kept: {e}"));
+                return true;
+            }
+            Err(e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return false;
+            }
+        };
+        if local_len + tail.len() as u64 != entry.size {
+            report.errors.push(format!(
+                "{remote}: resume sent {} bytes for a {}-byte file with {local_len} already present; partial file kept",
+                tail.len(),
+                entry.size
+            ));
+            return true;
+        }
+        let appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(local)
+            .and_then(|mut f| f.write_all(&tail));
+        match appended {
+            Ok(()) => {
+                report.files_downloaded += 1;
+                report.files_resumed += 1;
+                report.bytes_downloaded += tail.len() as u64;
+                if let Some(unix) = entry.modified_unix {
+                    match set_local_mtime(local, unix) {
+                        Ok(()) => report.mtimes_preserved += 1,
+                        Err(e) => report.errors.push(format!(
+                            "{}: downloaded, timestamp not preserved: {e}",
+                            local.display()
+                        )),
+                    }
+                }
+            }
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{}: resume append failed: {e}", local.display()));
             }
         }
         true
@@ -2012,6 +2314,9 @@ pub struct FtpUploadReport {
     /// Remote directories that already existed and were merged into.
     pub dirs_existing: usize,
     pub bytes_uploaded: u64,
+    /// Files whose local modification time was restored on the
+    /// server with MFMT (only attempted when FEAT advertises it).
+    pub mtimes_preserved: usize,
     pub errors: Vec<String>,
 }
 
@@ -2022,10 +2327,17 @@ pub struct FtpUploadReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FtpDownloadReport {
     pub files_downloaded: usize,
+    /// Subset of `files_downloaded` completed by resuming a
+    /// partial local file with `REST` instead of downloading
+    /// from byte zero.
+    pub files_resumed: usize,
     pub dirs_created: usize,
     /// Local directories that already existed and were merged into.
     pub dirs_existing: usize,
     pub bytes_downloaded: u64,
+    /// Files whose server modification time (MLSD `modify`) was
+    /// restored on the local copy.
+    pub mtimes_preserved: usize,
     pub errors: Vec<String>,
 }
 
@@ -2099,6 +2411,42 @@ pub fn parse_pasv_response(message: &str) -> Result<(String, u16)> {
         format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]),
         parts[4] * 256 + parts[5],
     ))
+}
+
+/// Parse `229 Entering Extended Passive Mode (|||6446|).`
+/// (RFC 2428 §3): inside the parentheses the first character is
+/// the delimiter, the next two fields (network protocol and
+/// address) must be empty, and the last field is the TCP port.
+/// Anything else — a non-empty protocol/address field, a missing
+/// or mismatched delimiter, port 0 or above 65535 — is refused
+/// rather than guessed at.
+pub fn parse_epsv_response(message: &str) -> Result<u16> {
+    let bad = || NetError::Invalid(format!("bad epsv reply: {message}"));
+    let start = message.find('(').ok_or_else(bad)?;
+    let end = message[start..]
+        .find(')')
+        .map(|i| start + i)
+        .ok_or_else(bad)?;
+    let inner = &message[start + 1..end];
+    let mut chars = inner.chars();
+    let delim = chars.next().ok_or_else(bad)?;
+    if delim.is_ascii_digit() || !delim.is_ascii_graphic() {
+        return Err(bad());
+    }
+    // Exactly: delim delim delim <digits> delim, nothing else.
+    let rest = chars.as_str();
+    let port_text = rest
+        .strip_prefix(delim)
+        .and_then(|r| r.strip_prefix(delim))
+        .and_then(|r| r.strip_suffix(delim))
+        .ok_or_else(bad)?;
+    if port_text.is_empty() || !port_text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    match port_text.parse::<u32>() {
+        Ok(port) if (1..=65535).contains(&port) => Ok(port as u16),
+        _ => Err(bad()),
+    }
 }
 
 /// Parse one `LIST` line, Unix (`-rw-r--r-- 1 user group 123 Jan 1 2020
@@ -2290,6 +2638,66 @@ pub fn parse_mlsd_time(value: &str) -> Option<(i64, String)> {
         unix,
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"),
     ))
+}
+
+/// Format Unix seconds as an RFC 3659 timestamp
+/// `YYYYMMDDHHMMSS` (UTC), the inverse of [`parse_mlsd_time`]
+/// and the argument form MFMT/MDTM use. Instants outside years
+/// 0000-9999 yield `None` rather than a truncated year.
+pub fn format_mlsd_time(unix: i64) -> Option<String> {
+    let days = unix.div_euclid(86400);
+    let secs = unix.rem_euclid(86400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's
+    // algorithm, inverse of the one in parse_mlsd_time).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    Some(format!(
+        "{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}"
+    ))
+}
+
+/// Unix seconds for a filesystem timestamp, including pre-1970
+/// instants (negative). Sub-second precision is dropped: the
+/// FTP wire format is second-granular without a fraction here.
+fn system_time_unix(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => {
+            let d = e.duration();
+            // duration_since rounds the sub-second part up in
+            // magnitude; step to the containing second.
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            Some(if d.subsec_nanos() == 0 {
+                -secs
+            } else {
+                -secs - 1
+            })
+        }
+    }
+}
+
+/// Stamp `path` with modification time `unix` (seconds).
+fn set_local_mtime(path: &Path, unix: i64) -> io::Result<()> {
+    let time = if unix >= 0 {
+        std::time::UNIX_EPOCH + Duration::from_secs(unix as u64)
+    } else {
+        std::time::UNIX_EPOCH - Duration::from_secs(unix.unsigned_abs())
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(time)
 }
 
 /// Synthesize a Unix `ls`-style permission string (`drwxr-sr-t`)
@@ -2651,6 +3059,28 @@ mod tests {
         assert_eq!(port, 195 * 256 + 80);
         assert!(parse_pasv_response("no tuple").is_err());
 
+        // EPSV (RFC 2428): port-only reply, delimiter is the first
+        // character inside the parentheses.
+        assert_eq!(
+            parse_epsv_response("Entering Extended Passive Mode (|||6446|).").unwrap(),
+            6446
+        );
+        assert_eq!(parse_epsv_response("(!!!21!)").unwrap(), 21);
+        for bad in [
+            "no tuple",
+            "(|||0|)",     // port 0
+            "(|||65536|)", // port too large
+            "(||6446|)",   // missing a field
+            "(|2||6446|)", // protocol field must be empty
+            "(|||6446)",   // missing closing delimiter
+            "(|||64x6|)",  // non-digit port
+            "(|||6446|extra)",
+            "(1|||6446|)", // digit delimiter
+            "()",
+        ] {
+            assert!(parse_epsv_response(bad).is_err(), "{bad}");
+        }
+
         let file =
             parse_list_line("-rw-r--r--    1 roshan   staff        1234 Dec 13  2026 my file.txt")
                 .unwrap();
@@ -2840,6 +3270,13 @@ mod tests {
         let commands = commands.lock().unwrap();
         assert!(commands.iter().any(|c| c == "USER roshan"));
         assert!(commands.iter().any(|c| c == "PASV"));
+        // This mock refuses EPSV (502): it is tried once, before
+        // the first PASV, then remembered for the whole session
+        // (list + retr + stor above all used PASV after that).
+        assert_eq!(commands.iter().filter(|c| *c == "EPSV").count(), 1);
+        let epsv = commands.iter().position(|c| c == "EPSV").unwrap();
+        let pasv = commands.iter().position(|c| c == "PASV").unwrap();
+        assert!(epsv < pasv);
         assert!(commands.iter().any(|c| c == "STOR upload.bin"));
         assert!(commands.iter().any(|c| c == "RMD Photos"));
         // Rename success: RNTO immediately follows its RNFR.
@@ -2856,6 +3293,108 @@ mod tests {
             .expect("refused RNFR sent");
         assert_eq!(commands[refused + 1], "RMD Empty");
         assert!(!commands.iter().any(|c| c == "RNTO whatever.txt"));
+    }
+
+    /// Mock FTP server whose data connections are EPSV-only:
+    /// PASV is refused 502, so a client that falls back to it
+    /// fails visibly. `epsv_code` other than 229 makes EPSV
+    /// itself answer that code (e.g. 421 closing). Binds IPv6
+    /// loopback when available — the case PASV cannot serve at
+    /// all — and returns the host to connect to.
+    fn mock_ftp_epsv(epsv_code: u16) -> (String, u16, Arc<Mutex<Vec<String>>>) {
+        let (listener, host) = match TcpListener::bind("[::1]:0") {
+            Ok(l) => (l, "::1"),
+            Err(_) => (TcpListener::bind("127.0.0.1:0").unwrap(), "127.0.0.1"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let bind_host = stream.local_addr().unwrap().ip();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "EPSV" {
+                    if epsv_code == 229 {
+                        let dl = TcpListener::bind((bind_host, 0)).unwrap();
+                        let p = dl.local_addr().unwrap().port();
+                        reply(&format!(
+                            "229 Entering Extended Passive Mode (|||{p}|).\r\n"
+                        ));
+                        data_listener = Some(dl);
+                    } else {
+                        reply(&format!("{epsv_code} closing\r\n"));
+                    }
+                } else if line.starts_with("LIST") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(b"-rw-r--r-- 1 a b 5 Dec 13 2026 hello.txt\r\n");
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("RETR ") {
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(b"hello");
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    // PASV included: EPSV-only server.
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (host.to_string(), port, commands)
+    }
+
+    #[test]
+    fn ftp_epsv_preferred_and_pasv_never_sent() {
+        let (host, port, commands) = mock_ftp_epsv(229);
+        let mut ftp = FtpClient::connect(&host, port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let entries = ftp.list(None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        // One EPSV per transfer, no PASV at all.
+        assert_eq!(commands.iter().filter(|c| *c == "EPSV").count(), 2);
+        assert!(!commands.iter().any(|c| c == "PASV"));
+    }
+
+    #[test]
+    fn ftp_epsv_fatal_error_not_masked_by_pasv() {
+        // 421 (service closing) is not an unimplemented-EPSV
+        // refusal: it surfaces as-is and PASV is never attempted.
+        let (host, port, commands) = mock_ftp_epsv(421);
+        let mut ftp = FtpClient::connect(&host, port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let err = ftp.list(None).unwrap_err();
+        assert!(err.to_string().contains("421"), "{err}");
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        assert!(!commands.iter().any(|c| c == "PASV"));
     }
 
     /// Mock FTP server advertising MLST in FEAT. With
@@ -3594,5 +4133,403 @@ mod tests {
         assert_eq!(shallow.len(), 2);
         // Entry cap.
         assert_eq!(dav.list_recursive("", 4, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mlsd_time_format_roundtrip() {
+        for (unix, stamp) in [
+            (0, "19700101000000"),
+            (1797163200, "20261213120000"),
+            (951782400, "20000229000000"), // leap day, year divisible by 400
+            (-1, "19691231235959"),
+            (-62167219200, "00000101000000"),
+            (253402300799, "99991231235959"),
+        ] {
+            assert_eq!(format_mlsd_time(unix).as_deref(), Some(stamp), "{unix}");
+            assert_eq!(parse_mlsd_time(stamp).unwrap().0, unix, "{stamp}");
+        }
+        // Outside years 0000-9999: no truncated year is invented.
+        assert_eq!(format_mlsd_time(-62167219201), None);
+        assert_eq!(format_mlsd_time(253402300800), None);
+        // Dense sweep: format then parse is the identity.
+        let mut unix = -2_000_000_000i64;
+        while unix < 4_000_000_000 {
+            let stamp = format_mlsd_time(unix).unwrap();
+            assert_eq!(parse_mlsd_time(&stamp).unwrap().0, unix, "{stamp}");
+            unix += 9_876_543;
+        }
+    }
+
+    /// Mock FTP server advertising MLST + MFMT in FEAT. MLSD of
+    /// `/pub/Docs` carries `modify` stamps; MFMT answers 213 (or
+    /// 502 when `mfmt_works` is false, despite the advertisement);
+    /// MDTM answers a fixed stamp, garbage for paths containing
+    /// "bad", 550 otherwise unknown.
+    fn mock_ftp_mfmt(mfmt_works: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "FEAT" {
+                    reply(concat!(
+                        "211-Features:\r\n",
+                        " MLST type*;size*;modify*;\r\n",
+                        " MFMT\r\n",
+                        " MDTM\r\n",
+                        "211 End\r\n",
+                    ));
+                } else if line.starts_with("OPTS MLST") || line == "TYPE I" {
+                    reply("200 ok\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if line.starts_with("MLSD") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(
+                        concat!(
+                            "type=file;size=5;modify=20261213120000; a.txt\r\n",
+                            "type=file;size=1;modify=20000229010203; b.txt\r\n",
+                        )
+                        .as_bytes(),
+                    );
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("RETR ") {
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(if line.ends_with("a.txt") {
+                        b"alpha".as_slice()
+                    } else {
+                        b"z".as_slice()
+                    });
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("MKD ") {
+                    reply("257 created\r\n");
+                } else if line.starts_with("STOR ") {
+                    reply("150 receiving\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let mut buf = Vec::new();
+                    let _ = data.read_to_end(&mut buf);
+                    reply("226 done\r\n");
+                } else if line.starts_with("MFMT ") {
+                    if mfmt_works {
+                        // RFC 3659: 213 echoes the new stamp.
+                        let stamp = line.split_whitespace().nth(1).unwrap_or("");
+                        reply(&format!("213 Modify={stamp}; ok\r\n"));
+                    } else {
+                        reply("502 MFMT not implemented\r\n");
+                    }
+                } else if line.starts_with("MDTM ") {
+                    if line.contains("bad") {
+                        reply("213 not-a-timestamp\r\n");
+                    } else if line.ends_with("a.txt") {
+                        reply("213 20261213120000\r\n");
+                    } else {
+                        reply("550 no such file\r\n");
+                    }
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn ftp_download_preserves_mlsd_mtime_and_mdtm() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-mtime-download");
+        let target = local.mkdir("Docs");
+        let (port, _commands) = mock_ftp_mfmt(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.download_dir("/pub/Docs", &target).unwrap();
+        assert_eq!(report.files_downloaded, 2, "{report:?}");
+        assert_eq!(report.mtimes_preserved, 2, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        let mtime = |name: &str| {
+            system_time_unix(
+                std::fs::metadata(target.join(name))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(mtime("a.txt"), Some(1797163200));
+        assert_eq!(
+            mtime("b.txt"),
+            Some(parse_mlsd_time("20000229010203").unwrap().0)
+        );
+        // MDTM agrees with the listing; garbage and missing files
+        // surface as errors, never guessed instants.
+        assert_eq!(ftp.mdtm("/pub/Docs/a.txt").unwrap(), 1797163200);
+        assert!(ftp.mdtm("/pub/Docs/bad.txt").is_err());
+        assert!(matches!(
+            ftp.mdtm("/pub/Docs/missing.txt"),
+            Err(NetError::Ftp { code: 550, .. })
+        ));
+        assert!(ftp.mdtm("/pub/x\r\nDELE y").is_err());
+        ftp.quit();
+    }
+
+    /// Mock FTP server for SIZE/REST resume: `/pub/Docs` lists
+    /// a.txt (5) and b.txt (4); RETR honours a preceding REST
+    /// offset when `rest_ok`, else REST is refused with 502.
+    /// SIZE answers 213 for a.txt, garbage for bad.txt, 550 else.
+    fn mock_ftp_resume(rest_ok: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            let mut rest_offset: usize = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if let Some(arg) = line.strip_prefix("REST ") {
+                    if rest_ok {
+                        rest_offset = arg.parse().unwrap_or(0);
+                        reply("350 restart position accepted\r\n");
+                    } else {
+                        reply("502 REST not implemented\r\n");
+                    }
+                } else if line == "SIZE /pub/Docs/a.txt" {
+                    reply("213 5\r\n");
+                } else if line == "SIZE /pub/Docs/bad.txt" {
+                    reply("213 plenty\r\n");
+                } else if line.starts_with("SIZE ") {
+                    reply("550 no such file\r\n");
+                } else if line.starts_with("LIST ") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(
+                        concat!(
+                            "-rw-r--r-- 1 a b 5 Dec 13 2026 a.txt\r\n",
+                            "-rw-r--r-- 1 a b 4 Dec 13 2026 b.txt\r\n",
+                        )
+                        .as_bytes(),
+                    );
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if let Some(path) = line.strip_prefix("RETR ") {
+                    let content: &[u8] = match path {
+                        "/pub/Docs/a.txt" => b"alpha",
+                        "/pub/Docs/b.txt" => b"beta",
+                        _ => b"",
+                    };
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(&content[rest_offset.min(content.len())..]);
+                    drop(data);
+                    rest_offset = 0;
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn ftp_size_and_resume_download() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-resume");
+        let target = local.mkdir("Docs");
+        // Partial download of a.txt; b.txt already present at the
+        // full listed size (different bytes) must stay untouched.
+        std::fs::write(target.join("a.txt"), b"al").unwrap();
+        std::fs::write(target.join("b.txt"), b"keep").unwrap();
+        let (port, commands) = mock_ftp_resume(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        assert_eq!(ftp.size("/pub/Docs/a.txt").unwrap(), 5);
+        assert!(ftp.size("/pub/Docs/bad.txt").is_err());
+        assert!(matches!(
+            ftp.size("/pub/Docs/missing.txt"),
+            Err(NetError::Ftp { code: 550, .. })
+        ));
+        assert!(ftp.size("/pub/x\r\nDELE y").is_err());
+        assert_eq!(ftp.retr_from("/pub/Docs/a.txt", 2).unwrap(), b"pha");
+        let report = ftp.download_dir("/pub/Docs", &target).unwrap();
+        ftp.quit();
+        assert_eq!(report.files_downloaded, 1, "{report:?}");
+        assert_eq!(report.files_resumed, 1, "{report:?}");
+        assert_eq!(report.bytes_downloaded, 3, "{report:?}");
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(report.errors[0].contains("b.txt"), "{report:?}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"keep");
+        let commands = commands.lock().unwrap();
+        assert_eq!(
+            commands.iter().filter(|c| *c == "REST 2").count(),
+            2,
+            "direct retr_from + download resume: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn ftp_resume_refused_keeps_partial_file() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-resume-refused");
+        let target = local.mkdir("Docs");
+        std::fs::write(target.join("a.txt"), b"al").unwrap();
+        let (port, commands) = mock_ftp_resume(false);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Direct retr_from surfaces the refusal; no RETR follows it.
+        assert!(matches!(
+            ftp.retr_from("/pub/Docs/a.txt", 2),
+            Err(NetError::Ftp { code: 502, .. })
+        ));
+        let report = ftp.download_dir("/pub/Docs", &target).unwrap();
+        ftp.quit();
+        // b.txt downloads fresh; a.txt's partial file is kept and
+        // reported, never restarted from zero or appended to.
+        assert_eq!(report.files_downloaded, 1, "{report:?}");
+        assert_eq!(report.files_resumed, 0, "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("a.txt") && e.contains("resume refused")),
+            "{report:?}"
+        );
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"al");
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"beta");
+        let commands = commands.lock().unwrap();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| *c == "RETR /pub/Docs/a.txt")
+                .count(),
+            0,
+            "refused REST must not fall through to RETR: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn ftp_upload_preserves_mtime_via_mfmt() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-mtime-upload");
+        let root = local.mkdir("Docs");
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("b.txt"), b"z").unwrap();
+        set_local_mtime(&root.join("a.txt"), 1797163200).unwrap();
+        set_local_mtime(&root.join("b.txt"), 951786123).unwrap();
+        let (port, commands) = mock_ftp_mfmt(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.upload_dir(&root, "/pub/Docs").unwrap();
+        ftp.quit();
+        assert_eq!(report.files_uploaded, 2, "{report:?}");
+        assert_eq!(report.mtimes_preserved, 2, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        let commands = commands.lock().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "MFMT 20261213120000 /pub/Docs/a.txt"),
+            "{commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "MFMT 20000229010203 /pub/Docs/b.txt"),
+            "{commands:?}"
+        );
+        // FEAT probed once for the whole walk.
+        assert_eq!(commands.iter().filter(|c| *c == "FEAT").count(), 1);
+    }
+
+    #[test]
+    fn ftp_upload_mfmt_refused_is_remembered() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-mtime-refused");
+        let root = local.mkdir("Docs");
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("b.txt"), b"z").unwrap();
+        let (port, commands) = mock_ftp_mfmt(false);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.upload_dir(&root, "/pub/Docs").unwrap();
+        ftp.quit();
+        // Both files uploaded; only the first MFMT was attempted,
+        // its refusal reported once instead of per file.
+        assert_eq!(report.files_uploaded, 2, "{report:?}");
+        assert_eq!(report.mtimes_preserved, 0, "{report:?}");
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(
+            report.errors[0].contains("timestamp not preserved")
+                && report.errors[0].contains("502"),
+            "{report:?}"
+        );
+        let commands = commands.lock().unwrap();
+        assert_eq!(
+            commands.iter().filter(|c| c.starts_with("MFMT ")).count(),
+            1,
+            "{commands:?}"
+        );
     }
 }

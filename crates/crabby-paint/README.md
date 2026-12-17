@@ -5,9 +5,13 @@ pencil, soft/hard brush, spray, eraser (transparency on upper
 layers), flood fill, gradient, line/rectangle/rounded/
 ellipse/triangle/star shapes, rectangular selection with
 copy/cut/paste/crop and content transforms (Select tool:
-flip H/V, rotate 90 CW/CCW, scale 50%/200% about the
-centre with premultiplied-alpha bilinear resampling,
-arrow-key nudge 1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
+flip H/V, rotate 90 CW/CCW, free-angle rotate in 15-degree
+steps, scale 50%/200% about the centre, eight-handle drag
+scaling — corners and edge midpoints, anchored opposite
+edge, Shift keeps aspect on corners, preview outline with
+a single commit on release, Esc cancels — all with
+premultiplied-alpha bilinear resampling, arrow-key nudge
+1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
 modes/merge, colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
@@ -29,7 +33,18 @@ cargo run -p crabby-paint -- --open photo.jpg
 cargo run -p crabby-paint -- --open art.crabbypaint
 cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 cargo run -p crabby-paint -- --view selection --render out.png
+cargo run -p crabby-paint -- --view rotate --render out.png
+cargo run -p crabby-paint -- --view zoom --render out.png
 ```
+
+Headless screenshot states (`--view`, also `CRABBY_PAINT_VIEW`):
+dynamics, text, text-edit, text-selected, text-ime, font,
+gradient, shapes, layers, selection, picker, adjustment,
+a11y-focus, blank (new blank canvas), rotate (free-angle
+selection rotation), rotate-doc (document rotated 90
+degrees), mask-paint (mask Hide painting
+mode), and zoom (300% canvas clipped to the viewport), each
+driven through the same activation paths as the window.
 
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
 and `.crabbypaint` projects (detected by magic) with layers,
@@ -47,9 +62,20 @@ caret with the converting clause highlighted and a
 candidate popup where the backend supplies one; the IME
 commit inserts, Esc cancels the composition only, and
 unconverted preedit is never saved into a text object.
+Pasted text is normalised (CRLF/CR/Unicode line separators
+become one line break, tabs become four spaces, bidi/format
+controls are dropped), and Backspace deletes a whole
+grapheme cluster (combining marks, flags, ZWJ emoji,
+keycaps, Indic conjuncts) rather than half of one.
 The font button opens a picker
 over the system family catalog (search, arrow keys, live
 preview rasterized in the chosen face, Use font to apply).
+Zooming past fit clips the canvas, checkerboard, selection
+outline/handles and text overlays to the canvas viewport
+(the card area above the zoom controls); pointer mapping
+uses the same viewport, so clicks on the tools/palette/
+toolbar never land on the canvas underneath. There is no
+pan/scroll yet — the zoomed view stays centred.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
@@ -58,7 +84,8 @@ tool shortcuts.
 
 - Text objects are editable (content/position/family/
   size/bold/colour retained per layer, persisted in
-  `.crabbypaint` v2 with their glyph raster so projects
+  `.crabbypaint` (v3; v1/v2 files still open) with their
+  glyph raster so projects
   display identically without the font; re-editing on a
   machine without the family falls back and says so).
   Bold is synthetic, IME composition sits at the entry
@@ -72,7 +99,14 @@ tool shortcuts.
   and apply-mask bake text into pixels, as does PNG/BMP
   export flattening. Document flip/rotate reposition text
   objects but keep glyphs upright. The chosen family for
-  new text persists for the session only. Adjustments
+  new text persists across sessions (per-OS config dir,
+  `crabby-paint/settings.txt`; `CRABBY_PAINT_SETTINGS=<path>`
+  relocates it, `=off` disables, demo/render never touch
+  it). Only the family name is stored: it is restored at
+  startup and resolved lazily on first text entry, so
+  launch never waits on the catalog scan; a family that is
+  no longer installed falls back and the status line says
+  so. Adjustments
   apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
@@ -85,15 +119,36 @@ tool shortcuts.
   clamped again on re-edit). Text only partly inside the
   selection stays put rather than being split. The
   transformed bounding box replaces what was under it
-  (flips/rotations/moves are pixel-exact), and a
+  (flips/90-degree rotations/moves are pixel-exact), and a
   transform whose result would leave the canvas is
   refused outright, mutating nothing, rather than
-  clipped. There is no free-angle rotate, skew, or
-  drag-handle scaling yet.
+  clipped. Free-angle rotation (15-degree panel steps;
+  the model takes any angle, multiples of 90 canonicalise
+  to the exact paths) resamples bilinearly in
+  premultiplied alpha and composites over its bounding
+  box, so anti-aliased edges blend and uncovered corners
+  keep the pixels and mask that were there; enclosed text
+  orbits the centre with glyphs upright. Drag-handle
+  scaling previews the outline only (no live pixel
+  preview) and commits once on release; handles clamp
+  inside the canvas at a minimum 1x1 and never flip past
+  their anchor, edge handles ignore Shift, and text glyphs
+  distort under a non-uniform drag (em size follows the
+  vertical factor) until re-edit re-renders them. There is
+  no skew yet, and no angle entry field or
+  drag-to-rotate handle.
 - PNG/BMP export flattens layers (text included); use
-  Save Project (`.crabbypaint`, uncompressed v2 with
-  checksum; v1 files still open) to keep layers/masks/
-  blend/editable text across save/reopen.
+  Save Project (`.crabbypaint`, uncompressed v3 with
+  checksum; v1/v2 files still open) to keep layers/masks/
+  blend/editable text/adjustment layers across
+  save/reopen. Save is checked and atomic (synced temp
+  file + rename): a document the format cannot store —
+  e.g. over 512 text objects on one layer — is refused
+  with the reason instead of writing a project that would
+  not reopen, and a failed save leaves the previous file
+  untouched. A project from a newer format version is
+  reported as such. Long layer names/families truncate at
+  256 bytes on a character boundary.
 - PNG export uses the shared crabby-suite-ui encoder
   (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
@@ -118,7 +173,10 @@ tool shortcuts.
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
   spacing/stabilizer) and multi-stop gradient fills.
 - `project` — layered `.crabbypaint` format (defensive decode:
-  caps, bounds checks, checksum; corrupt files are rejected).
+  caps, bounds checks, checksum, strict field values; corrupt
+  or newer-version files are rejected with the reason;
+  checked, atomic save that cannot write an unopenable
+  project or truncate the previous one).
 - `agent` — semantic facade: info/pick reads, export/clear/
   filter control behind permissions + confirmation, audit.
 - `png` — dependency-free PNG writer (screenshot QA + export).

@@ -19,9 +19,27 @@
 //!   crabby-image-viewer --list folder        (print gallery, exit)
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
-//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom
+//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|empty|error|slideshow
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
+//!   CRABBY_UI_SCALE=125|150 --demo --render out.ppm
+//! Display scale: the logical size stays fixed (1280x800 by
+//! default) while the framebuffer and painter scale follow
+//! `CRABBY_UI_SCALE`, so 125% renders 1600x1000 and 150%
+//! renders 1920x1200 of real scaled painting, not an upscale.
+//!
+//! Accessibility (issue #9, same pattern as Archive/Backup):
+//! every painted control is registered each frame in one
+//! `Hits` registry that drives pointer focus, Tab/Shift+Tab
+//! traversal (registration order; filmstrip/grid/albums/edit
+//! sliders are roving groups), Alt+letter mnemonics,
+//! Enter/Space activation and the published semantics tree
+//! served over AT-SPI. `CRABBY_IMAGE_VIEW=a11y-focus` renders
+//! the keyboard-focus state for screenshot QA. Honest limit:
+//! no real Orca/AT-SPI, Narrator or VoiceOver session has
+//! verified this app yet; the shared `ui::Role` has no Slider
+//! variant, so edit sliders publish as buttons whose labels
+//! carry the value and the arrow-key adjustment.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -36,14 +54,15 @@ use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Fil
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
-    apply_orientation, blit_fit, blit_transformed, decode_still, fit_scale, format_name,
-    human_bytes, parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, tiff_info,
-    Rotation, ViewTransform,
+    apply_orientation, blit_fit, blit_transformed, decode_still, decode_still_page,
+    decode_tiff_page, fit_scale, format_name, human_bytes, parse_exif_fields, parse_orientation,
+    scan_gallery, synthetic_photo, tiff_info, tiff_page_info, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -59,6 +78,46 @@ fn status_h() -> f32 {
 }
 const INFO_W: f32 = 308.0;
 const EDIT_W: f32 = 330.0;
+
+/// Display/UI scale (1.0 = 100%) from the shared density
+/// settings (`CRABBY_UI_SCALE` in screenshot QA). Headless
+/// renders paint at this scale into a proportionally larger
+/// framebuffer with the logical size fixed, matching the live
+/// window's `scale_factor` path.
+fn ui_scale() -> f32 {
+    crabby_suite_ui::current_density().ui()
+}
+
+/// Sub-linear growth for fixed layout geometry at display
+/// scale: text grows with the full scale, so panels, toolbar
+/// buttons and the filmstrip must grow too or labels truncate
+/// (at 150% "Gallery"/"Albums"/"Rotate"/"Theme" ellipsised in
+/// fixed-width buttons), but growing them at the full rate
+/// would crowd out the photo. `rate` is the fraction of the
+/// scale excess applied.
+fn grown(base: f32, scale: f32, rate: f32) -> f32 {
+    base * (1.0 + (scale - 1.0).max(0.0) * rate)
+}
+
+fn info_w() -> f32 {
+    grown(INFO_W, ui_scale(), 0.55)
+}
+fn edit_w() -> f32 {
+    grown(EDIT_W, ui_scale(), 0.5)
+}
+fn film_h() -> f32 {
+    grown(FILM_H, ui_scale(), 0.35)
+}
+
+/// Physical framebuffer size for a logical size at display
+/// scale (1280x800 -> 1600x1000 at 125%, 1920x1200 at 150%).
+fn render_physical_size(logical: (u32, u32), scale: f32) -> (u32, u32) {
+    let scale = scale.max(0.1);
+    (
+        ((logical.0 as f32 * scale).round() as u32).max(1),
+        ((logical.1 as f32 * scale).round() as u32).max(1),
+    )
+}
 
 // ---------- text (same pattern as crabby-shell) ----------
 struct Text {
@@ -169,6 +228,12 @@ struct App {
     items: Vec<Item>,
     index: usize,
     image: Option<Image>,
+    /// Multi-page TIFF state for the current item: zero-based
+    /// page shown and total pages (0/1 = not a multi-page TIFF).
+    /// `[` / `]` change page; moving to another item resets to
+    /// page 0.
+    tiff_page: usize,
+    tiff_pages: usize,
     anim: Option<Player>,
     anim_last_tick: Instant,
     fields: Vec<(String, String)>,
@@ -226,15 +291,31 @@ struct App {
     // Info-panel curation: tag entry field.
     tag_text: String,
     tag_focus: bool,
+    // Accessibility (issue #9): shared settings/focus/semantics,
+    // the per-frame control registry, the AT bridge rendezvous
+    // and a focus target to apply after the next sync (surface
+    // switches move focus to the control that opened them).
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    hits: Hits,
+    pending_focus: Option<String>,
+    last_size: (f32, f32),
 }
 
 impl App {
     fn new(theme: Theme) -> Self {
+        // Shared accessibility settings (high contrast, reduced
+        // transparency/motion, text scale) resolve the theme so
+        // every surface honours Explorer/Shell Settings choices.
+        let a11y = SuiteA11y::load();
+        let theme = a11y.theme(theme.kind);
         Self {
             theme,
             items: Vec::new(),
             index: 0,
             image: None,
+            tiff_page: 0,
+            tiff_pages: 0,
             anim: None,
             anim_last_tick: Instant::now(),
             fields: Vec::new(),
@@ -280,6 +361,11 @@ impl App {
             sort: PhotoSort::NewestFirst,
             tag_text: String::new(),
             tag_focus: false,
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            hits: Hits::default(),
+            pending_focus: None,
+            last_size: (1280.0, 800.0),
         }
     }
 
@@ -353,7 +439,17 @@ impl App {
     }
 
     fn load_current(&mut self) {
+        self.tiff_page = 0;
+        self.load_current_page();
+    }
+
+    /// Load the current item at `self.tiff_page` (page 0 for
+    /// everything except multi-page TIFF). Page changes reuse
+    /// this so geometry, Info rows and the canvas chip always
+    /// describe the page actually shown.
+    fn load_current_page(&mut self) {
         self.image = None;
+        self.tiff_pages = 0;
         self.anim = None;
         self.fields.clear();
         self.error = None;
@@ -386,12 +482,16 @@ impl App {
         let Some(path) = &item.path else { return };
         // Non-destructive edits persist in a sidecar next to the
         // original; loading never modifies the photo itself.
+        // Edit sidecars describe page 0; applying them to a
+        // later TIFF page would silently edit the wrong image.
         let sidecar = format!("{}.crabbyedit", path.display());
-        if let Ok(text) = std::fs::read_to_string(&sidecar) {
-            if let Some(stack) = EditStack::from_sidecar(&text) {
-                if !stack.is_identity() {
-                    self.history = EditHistory::new(stack);
-                    self.status = "Edits loaded from sidecar".into();
+        if self.tiff_page == 0 {
+            if let Ok(text) = std::fs::read_to_string(&sidecar) {
+                if let Some(stack) = EditStack::from_sidecar(&text) {
+                    if !stack.is_identity() {
+                        self.history = EditHistory::new(stack);
+                        self.status = "Edits loaded from sidecar".into();
+                    }
                 }
             }
         }
@@ -408,12 +508,13 @@ impl App {
             ("Format".to_string(), format_name(&data).to_string()),
             ("File size".to_string(), human_bytes(data.len() as u64)),
         ];
-        if let Ok(info) = tiff_info(&data) {
+        if let Ok(info) = tiff_page_info(&data, self.tiff_page) {
+            self.tiff_pages = info.pages;
             head.push(("TIFF".to_string(), info.summary()));
             if info.pages > 1 {
                 head.push((
                     "Pages".to_string(),
-                    format!("1 of {} (first page shown)", info.pages),
+                    format!("{} of {} \u{b7} [ ] change page", info.page + 1, info.pages),
                 ));
             }
         }
@@ -428,21 +529,25 @@ impl App {
         // its authored delay and loop count (P pauses/replays).
         // Still or undecodable files fall through to decode_still,
         // which surfaces the real error.
-        if let Some(anim) = decode_animation(&data) {
-            self.status = anim.summary();
-            self.image = Some(anim.frames[0].image.clone());
-            self.anim = Some(Player::new(anim));
-            self.anim_last_tick = Instant::now();
-            return;
+        if self.tiff_page == 0 {
+            if let Some(anim) = decode_animation(&data) {
+                self.status = anim.summary();
+                self.image = Some(anim.frames[0].image.clone());
+                self.anim = Some(Player::new(anim));
+                self.anim_last_tick = Instant::now();
+                return;
+            }
         }
-        match decode_still(&data) {
+        match decode_still_page(&data, self.tiff_page) {
             Ok(img) => {
                 // Honour EXIF orientation: cameras store the
                 // sensor frame + a tag, so without this most
                 // portrait phone photos display sideways. The
                 // file is never rewritten.
+                // EXIF orientation lives in IFD0, so it is only
+                // honoured on page 0; later pages show as stored.
                 let img = match parse_orientation(&data) {
-                    Some(o) if o != 1 => apply_orientation(img, o),
+                    Some(o) if o != 1 && self.tiff_page == 0 => apply_orientation(img, o),
                     _ => img,
                 };
                 self.image = Some(img);
@@ -470,6 +575,34 @@ impl App {
         let next = (self.index as i32 + delta).rem_euclid(n) as usize;
         self.goto(next);
         self.slide_deadline = Instant::now() + Duration::from_secs(3);
+    }
+
+    /// Move within a multi-page TIFF. Clamps at both ends (a
+    /// document does not wrap) and says so in the status.
+    fn set_tiff_page(&mut self, delta: i32) {
+        if self.tiff_pages < 2 {
+            return;
+        }
+        let last = (self.tiff_pages - 1) as i32;
+        let next = (self.tiff_page as i32 + delta).clamp(0, last) as usize;
+        if next == self.tiff_page {
+            self.status = if delta < 0 {
+                format!("TIFF page 1 of {} (first page)", self.tiff_pages)
+            } else {
+                format!(
+                    "TIFF page {} of {} (last page)",
+                    self.tiff_pages, self.tiff_pages
+                )
+            };
+            return;
+        }
+        self.tiff_page = next;
+        self.load_current_page();
+        self.status = format!(
+            "TIFF page {} of {} \u{b7} [ and ] change page",
+            self.tiff_page + 1,
+            self.tiff_pages
+        );
     }
 
     fn thumb(&mut self, i: usize) -> Option<&Image> {
@@ -578,11 +711,12 @@ impl App {
                 };
             }
             Action::Theme => {
-                self.theme = match self.theme.kind {
-                    ThemeKind::Glass => suite::theme_for(ThemeKind::Dark),
-                    ThemeKind::Dark => suite::theme_for(ThemeKind::Light),
-                    ThemeKind::Light => suite::theme_for(ThemeKind::Glass),
+                let next = match self.theme.kind {
+                    ThemeKind::Glass => ThemeKind::Dark,
+                    ThemeKind::Dark => ThemeKind::Light,
+                    ThemeKind::Light => ThemeKind::Glass,
                 };
+                self.theme = self.a11y.theme(next);
             }
         }
     }
@@ -987,9 +1121,9 @@ impl App {
 
 fn right_w(app: &App) -> f32 {
     if app.edit_open {
-        EDIT_W
+        edit_w()
     } else if app.info {
-        INFO_W
+        info_w()
     } else {
         0.0
     }
@@ -1026,7 +1160,7 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
         return Rect::new(0.0, 0.0, (w - right_w(app)).max(50.0), h);
     }
     let film = if app.items.len() > 1 && !app.albums_open {
-        FILM_H
+        film_h()
     } else {
         0.0
     };
@@ -1069,12 +1203,19 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
         ),
         (Action::Theme, "Theme".into(), 62.0),
     ];
-    let total: f32 = defs.iter().map(|d| d.2 + 6.0).sum();
+    // Buttons grow sub-linearly with display scale so their
+    // (fully scaled) labels keep fitting; the row stays inside
+    // the density-scaled title band instead of a fixed 34px.
+    let factor = grown(1.0, ui_scale(), 0.6);
+    let gap = 6.0 * factor;
+    let total: f32 = defs.iter().map(|d| d.2 * factor + gap).sum();
+    let bh = (top_h() * 0.63).clamp(34.0, 54.0);
+    let by = (top_h() - bh) / 2.0;
     let mut x = w - total - 8.0;
     defs.into_iter()
         .map(|(action, label, bw)| {
-            let r = Rect::new(x, 10.0, bw, 34.0);
-            x += bw + 6.0;
+            let r = Rect::new(x, by, bw * factor, bh);
+            x += bw * factor + gap;
             (r, action, label)
         })
         .collect()
@@ -1084,19 +1225,24 @@ fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
     if app.items.len() < 2 || app.grid || app.albums_open || !app.chrome {
         return Vec::new();
     }
-    let cell_w = 104.0;
+    let cell_w = grown(104.0, ui_scale(), 0.35);
     let visible = ((w - 24.0) / cell_w).floor().max(1.0) as usize;
     let start = app
         .index
         .saturating_sub(visible / 2)
         .min(app.items.len().saturating_sub(visible));
-    let y = h - status_h() - FILM_H + 8.0;
+    let y = h - status_h() - film_h() + 8.0;
     (start..(start + visible).min(app.items.len()))
         .enumerate()
         .map(|(slot, i)| {
             (
                 i,
-                Rect::new(12.0 + slot as f32 * cell_w, y, cell_w - 8.0, FILM_H - 16.0),
+                Rect::new(
+                    12.0 + slot as f32 * cell_w,
+                    y,
+                    cell_w - 8.0,
+                    film_h() - 16.0,
+                ),
             )
         })
         .collect()
@@ -1122,10 +1268,642 @@ fn grid_cell(app: &App, w: f32, i: usize) -> Rect {
     )
 }
 
+// ---------- accessibility (issue #9) ----------
+//
+// One registry for pointer, keyboard and AT: `build_hits`
+// registers every painted control from the same geometry the
+// draw code uses, in Tab order (toolbar, current surface,
+// side panel, status). Filmstrip/grid photos, album cards and
+// edit sliders are roving groups (one Tab stop, arrows move
+// inside). `draw` syncs the registry, paints the focus ring
+// and publishes the audited semantics tree; `key_mod` and
+// `activate_id` route keyboard/AT activation through the same
+// helpers pointer clicks use.
+
+fn action_id(action: Action) -> &'static str {
+    match action {
+        Action::Gallery => "action:gallery",
+        Action::Albums => "action:albums",
+        Action::Edit => "action:edit",
+        Action::Prev => "action:prev",
+        Action::Next => "action:next",
+        Action::ZoomOut => "action:zoom-out",
+        Action::ZoomLabel => "action:zoom-label",
+        Action::ZoomIn => "action:zoom-in",
+        Action::Fit => "action:fit",
+        Action::Actual => "action:actual",
+        Action::Rotate => "action:rotate",
+        Action::Info => "action:info",
+        Action::Slideshow => "action:slideshow",
+        Action::Theme => "action:theme",
+    }
+}
+
+fn photo_label(app: &App, i: usize) -> String {
+    let name = app
+        .items
+        .get(i)
+        .map(|item| item.name.clone())
+        .unwrap_or_default();
+    let mut label = format!("{name}, photo {} of {}", i + 1, app.items.len());
+    if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id)) {
+        if entry.favorite {
+            label.push_str(", favorite");
+        }
+        if entry.rating > 0 {
+            label.push_str(&format!(", {} stars", entry.rating));
+        }
+    }
+    label
+}
+
+fn build_hits(app: &mut App, w: f32, h: f32) {
+    app.hits.clear();
+    let vp = viewport(app, w, h);
+    // Toolbar, left to right as painted. Symbol-only buttons
+    // get full accessible names; toggles carry checked state.
+    if app.chrome {
+        for (r, action, label) in toolbar(app, w) {
+            let meta = match action {
+                Action::Gallery => HitMeta::button("Gallery")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.grid)
+                    .access_key('g')
+                    .shortcut("G"),
+                Action::Albums => HitMeta::button("Albums")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.albums_open)
+                    .access_key('a')
+                    .shortcut("A"),
+                Action::Edit => HitMeta::button("Edit")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.edit_open)
+                    .access_key('e')
+                    .shortcut("E"),
+                Action::Prev => HitMeta::button("Previous photo")
+                    .disabled(app.items.len() < 2)
+                    .shortcut("Left"),
+                Action::Next => HitMeta::button("Next photo")
+                    .disabled(app.items.len() < 2)
+                    .shortcut("Right"),
+                Action::ZoomOut => HitMeta::button("Zoom out")
+                    .disabled(app.image.is_none())
+                    .shortcut("-"),
+                Action::ZoomLabel => HitMeta::button(format!("Zoom {label}, fit to window"))
+                    .disabled(app.image.is_none()),
+                Action::ZoomIn => HitMeta::button("Zoom in")
+                    .disabled(app.image.is_none())
+                    .shortcut("+"),
+                Action::Fit => HitMeta::button("Fit to window")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.fit_mode)
+                    .disabled(app.image.is_none())
+                    .shortcut("0"),
+                Action::Actual => HitMeta::button("Actual size, 1 to 1")
+                    .disabled(app.image.is_none())
+                    .shortcut("1"),
+                Action::Rotate => HitMeta::button("Rotate")
+                    .disabled(app.image.is_none())
+                    .access_key('r')
+                    .shortcut("R"),
+                Action::Info => HitMeta::button("Info")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.info)
+                    .access_key('i')
+                    .shortcut("I"),
+                Action::Slideshow => HitMeta::button(if app.slideshow {
+                    "Pause slideshow"
+                } else {
+                    "Play slideshow"
+                })
+                .role(ui::Role::ToggleButton)
+                .checked(app.slideshow)
+                .disabled(app.items.len() < 2)
+                .shortcut("Space"),
+                Action::Theme => {
+                    HitMeta::button(format!("Theme: {}", suite::theme_name(app.theme.kind)))
+                        .access_key('t')
+                        .shortcut("T")
+                }
+            };
+            app.hits.push_semantic(r, action_id(action), meta);
+        }
+    }
+    // Current surface.
+    if app.items.is_empty() {
+        app.hits.push_semantic(
+            demo_button(vp),
+            "demo",
+            HitMeta::button("Open demo gallery"),
+        );
+    } else if app.albums_open {
+        let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+        for (r, ctl, label, _active) in album_controls(app, area) {
+            let (id, meta) = match ctl {
+                AlbumCtl::Search => (
+                    "album-search",
+                    HitMeta::button(if app.search_text.is_empty() {
+                        "Search photos by name, folder or tag".to_string()
+                    } else {
+                        format!("Search photos: {}", app.search_text)
+                    })
+                    .role(ui::Role::TextField)
+                    .access_key('s'),
+                ),
+                AlbumCtl::Favorites => (
+                    "album-favorites",
+                    HitMeta::button("Favorites only")
+                        .role(ui::Role::ToggleButton)
+                        .checked(app.fav_only),
+                ),
+                AlbumCtl::Rating => (
+                    "album-rating",
+                    HitMeta::button(format!("Minimum rating: {label}")),
+                ),
+                AlbumCtl::Tag => ("album-tag", HitMeta::button(format!("Tag filter: {label}"))),
+                AlbumCtl::Sort => ("album-sort", HitMeta::button(label)),
+                AlbumCtl::Results => (
+                    "album-results",
+                    HitMeta::button(format!(
+                        "Show {} search results in gallery",
+                        app.search_results().len()
+                    )),
+                ),
+                AlbumCtl::NewAlbum => ("album-new", HitMeta::button("New album")),
+                AlbumCtl::Clear => (
+                    "album-clear",
+                    HitMeta::button("Clear search and filters")
+                        .disabled(!app.query_active() && app.search_text.is_empty()),
+                ),
+            };
+            app.hits.push_semantic(r, id, meta);
+        }
+        for (i, album) in app.library.albums().iter().enumerate() {
+            let r = album_card_rect(area, i);
+            if r.y() > area.bottom() || r.bottom() < area.y() {
+                continue;
+            }
+            app.hits.push_semantic(
+                r,
+                format!("album:{i}"),
+                HitMeta::button(format!("{}, {}", album.name, album.count_label()))
+                    .role(ui::Role::ListItem)
+                    .group("Albums")
+                    .selected(app.album_title == album.name),
+            );
+        }
+    } else if app.grid {
+        let area_w = w - right_w(app);
+        let area = Rect::new(0.0, top_h(), area_w, h - top_h() - status_h());
+        for (pos, i) in app.display_indices().into_iter().enumerate() {
+            let r = grid_cell(app, area_w, pos);
+            if r.bottom() < area.y() || r.y() > area.bottom() {
+                continue;
+            }
+            app.hits.push_semantic(
+                r,
+                format!("photo:{i}"),
+                HitMeta::button(photo_label(app, i))
+                    .role(ui::Role::ListItem)
+                    .group("Photos")
+                    .selected(i == app.index),
+            );
+        }
+    } else {
+        // Canvas: the photo itself is one Tab stop (Enter
+        // toggles fit/actual size, or restores chrome when the
+        // immersive view hid it), then the filmstrip group.
+        let name = app
+            .current()
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        let label = if app.chrome {
+            format!(
+                "Photo: {name}, {} of {}. Enter toggles fit and actual size",
+                app.index + 1,
+                app.items.len()
+            )
+        } else {
+            format!(
+                "Photo: {name}, {} of {}. Controls hidden; activate or press Escape to show them",
+                app.index + 1,
+                app.items.len()
+            )
+        };
+        app.hits.push_semantic(
+            vp,
+            "photo-canvas",
+            HitMeta::button(label).role(ui::Role::Image),
+        );
+        for (i, r) in filmstrip_rects(app, w - right_w(app), h) {
+            app.hits.push_semantic(
+                r,
+                format!("photo:{i}"),
+                HitMeta::button(photo_label(app, i))
+                    .role(ui::Role::ListItem)
+                    .group("Filmstrip")
+                    .selected(i == app.index),
+            );
+        }
+    }
+    // Side panel: Edit sliders + buttons, or Info curation.
+    if app.edit_open {
+        let layout = edit_layout(w, h);
+        let stack = app.history.current();
+        let sliders = stack.adj.sliders();
+        for i in 0..10 {
+            let value = if i < 9 {
+                sliders[i].1
+            } else {
+                stack.straighten_deg
+            };
+            let r = Rect::new(
+                layout.panel.x() + 16.0,
+                layout.sliders_top + i as f32 * layout.slider_row_h,
+                layout.panel.width() - 32.0,
+                layout.slider_row_h - 2.0,
+            );
+            // No Slider variant in the shared Role enum: publish
+            // as a button whose label carries name, value and
+            // the arrow-key adjustment (honest limit, see docs).
+            app.hits.push_semantic(
+                r,
+                format!("edit-slider:{i}"),
+                HitMeta::button(format!(
+                    "{} slider, {value:.2}. Left and Right arrows adjust",
+                    edit_slider_label(i)
+                ))
+                .group("Edit sliders")
+                .selected(app.edit_focus == i),
+            );
+        }
+        for (n, (r, btn, label)) in edit_buttons(app, &layout).into_iter().enumerate() {
+            let meta = match btn {
+                EditBtn::Undo => HitMeta::button("Undo edit")
+                    .disabled(!app.history.can_undo())
+                    .shortcut("Ctrl+Z"),
+                EditBtn::Redo => HitMeta::button("Redo edit")
+                    .disabled(!app.history.can_redo())
+                    .shortcut("Ctrl+Y"),
+                EditBtn::Auto => HitMeta::button("Auto enhance"),
+                EditBtn::Reset => HitMeta::button("Reset edits and filter"),
+                EditBtn::FlipH => HitMeta::button("Flip horizontal")
+                    .role(ui::Role::ToggleButton)
+                    .checked(stack.flip_h),
+                EditBtn::FlipV => HitMeta::button("Flip vertical")
+                    .role(ui::Role::ToggleButton)
+                    .checked(stack.flip_v),
+                EditBtn::Compare => HitMeta::button("Compare before edit")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.compare_before),
+                EditBtn::Export => HitMeta::button(label),
+                EditBtn::Aspect(i) => {
+                    HitMeta::button(format!("Crop aspect: {}", AspectPreset::ALL[i].label()))
+                        .role(ui::Role::RadioButton)
+                        .group("Crop aspect")
+                }
+                EditBtn::Filter(i) => HitMeta::button(format!("Filter: {}", FILTERS[i].1))
+                    .role(ui::Role::RadioButton)
+                    .group("Filters")
+                    .checked(app.filter == FILTERS[i].0)
+                    .selected(app.filter == FILTERS[i].0),
+                EditBtn::Format => HitMeta::button(format!("Export format: {label}")),
+                EditBtn::JpegQuality => {
+                    HitMeta::button(format!("JPEG export quality: {}", app.export_jpeg_quality))
+                }
+                EditBtn::MaxDim => HitMeta::button(format!("Export size cap: {label}")),
+                EditBtn::ResampleKind => HitMeta::button(format!("Export resampler: {label}")),
+            };
+            app.hits.push_semantic(r, format!("edit-btn:{n}"), meta);
+        }
+    } else if app.info {
+        let top = if app.chrome { top_h() } else { 0.0 };
+        let bottom = if app.chrome { h - status_h() } else { h };
+        let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
+        let layout = curation_layout(panel, bottom);
+        let entry = app.current_entry();
+        let favorite = entry.map(|e| e.favorite).unwrap_or(false);
+        let rating = entry.map(|e| e.rating).unwrap_or(0);
+        let no_photo = app.items.is_empty();
+        app.hits.push_semantic(
+            layout.favorite,
+            "curation-favorite",
+            HitMeta::button("Favorite")
+                .role(ui::Role::ToggleButton)
+                .checked(favorite)
+                .disabled(no_photo)
+                .access_key('v')
+                .shortcut("V"),
+        );
+        for (i, r) in layout.stars.iter().enumerate() {
+            app.hits.push_semantic(
+                *r,
+                format!("curation-star:{}", i + 1),
+                HitMeta::button(format!(
+                    "Rate {} star{}",
+                    i + 1,
+                    if i == 0 { "" } else { "s" }
+                ))
+                .role(ui::Role::RadioButton)
+                .group("Star rating")
+                .checked(rating == i as u8 + 1)
+                .selected(rating == i as u8 + 1)
+                .disabled(no_photo),
+            );
+        }
+        app.hits.push_semantic(
+            layout.tag_field,
+            "tag-field",
+            HitMeta::button(if app.tag_text.is_empty() {
+                "Add a tag".to_string()
+            } else {
+                format!("Add a tag: {}", app.tag_text)
+            })
+            .role(ui::Role::TextField)
+            .disabled(no_photo),
+        );
+        app.hits.push_semantic(
+            layout.tag_add,
+            "tag-add",
+            HitMeta::button("Add tag").disabled(no_photo),
+        );
+        app.hits.push_semantic(
+            layout.album,
+            "curation-album",
+            HitMeta::button(if app.library.user_albums().is_empty() {
+                "Add to album, creates Keepers".to_string()
+            } else {
+                "Add to album".to_string()
+            })
+            .disabled(no_photo),
+        );
+    }
+    // Status bar: announced, never a Tab stop.
+    if app.chrome {
+        let status = if app.status.is_empty() {
+            match app.current() {
+                Some(item) => format!("{}, {} of {}", item.name, app.index + 1, app.items.len()),
+                None => "No photos open".to_string(),
+            }
+        } else {
+            app.status.clone()
+        };
+        app.hits.push_semantic(
+            Rect::new(0.0, h - status_h(), w, status_h()),
+            "status",
+            HitMeta::button(status)
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+}
+
+/// Rebuild + sync the registry and apply any pending focus
+/// move (surface switches, AT commands, edge stepping).
+fn sync_a11y(app: &mut App, w: f32, h: f32) {
+    app.last_size = (w, h);
+    build_hits(app, w, h);
+    app.a11y.sync_hits(&app.hits);
+    if let Some(id) = app.pending_focus.take() {
+        if app.a11y.focus(&id) {
+            apply_focus_id(app, &id);
+        }
+    }
+}
+
+/// Keep the app's own focus flags in step with a11y focus:
+/// text fields capture typing only while focused, and the
+/// Edit slider row follows slider focus.
+fn apply_focus_id(app: &mut App, id: &str) {
+    app.search_focus = id == "album-search";
+    app.tag_focus = id == "tag-field";
+    if let Some(n) = id.strip_prefix("edit-slider:") {
+        if let Ok(i) = n.parse::<usize>() {
+            app.edit_focus = i.min(9);
+        }
+    }
+}
+
+/// Open an album card into the grid (pointer, keyboard and AT
+/// share this path).
+fn open_album(app: &mut App, i: usize) {
+    let albums = app.library.albums();
+    let Some(album) = albums.get(i) else { return };
+    let index_of = app.lib_index_of.clone();
+    let indices: Vec<usize> = album
+        .photo_ids
+        .iter()
+        .filter_map(|id| index_of.get((id - 1) as usize).copied())
+        .collect();
+    if let Some(first) = indices.first() {
+        app.goto(*first);
+    }
+    app.album_title = album.name.clone();
+    app.album_filter = Some(indices);
+    app.albums_open = false;
+    app.grid = true;
+    app.grid_scroll = 0.0;
+    app.pending_focus = Some(format!("photo:{}", app.index));
+}
+
+/// Activate a registered control by id through the same
+/// helpers pointer clicks use. Disabled/unknown ids refuse.
+fn activate_id(app: &mut App, id: &str, vp: Rect) {
+    let (w, h) = app.last_size;
+    let disabled = app
+        .hits
+        .entries()
+        .find(|(_, hid, _)| *hid == id)
+        .map(|(_, _, meta)| meta.disabled)
+        .unwrap_or(true);
+    if disabled {
+        return;
+    }
+    match id {
+        "demo" => app.open_demo(),
+        "photo-canvas" => {
+            if !app.chrome {
+                app.chrome = true;
+                app.pending_focus = Some("action:gallery".into());
+            } else if app.fit_mode {
+                if let Some(img) = &app.image {
+                    let (iw, ih) = (img.width, img.height);
+                    app.transform.set_scale_at(vp, iw, ih, vp.center(), 1.0);
+                    app.fit_mode = false;
+                }
+            } else {
+                app.fit_mode = true;
+                app.fit_pending = true;
+            }
+        }
+        "album-search" => apply_focus_id(app, id),
+        "album-favorites" => album_control_click(app, AlbumCtl::Favorites),
+        "album-rating" => album_control_click(app, AlbumCtl::Rating),
+        "album-tag" => album_control_click(app, AlbumCtl::Tag),
+        "album-sort" => album_control_click(app, AlbumCtl::Sort),
+        "album-results" => {
+            album_control_click(app, AlbumCtl::Results);
+            app.pending_focus = Some(format!("photo:{}", app.index));
+        }
+        "album-new" => album_control_click(app, AlbumCtl::NewAlbum),
+        "album-clear" => album_control_click(app, AlbumCtl::Clear),
+        "curation-favorite" => app.toggle_favorite(),
+        "tag-field" => apply_focus_id(app, id),
+        "tag-add" => app.add_current_tag(),
+        "curation-album" => app.add_current_to_album(),
+        _ => {
+            if let Some(action) = [
+                Action::Gallery,
+                Action::Albums,
+                Action::Edit,
+                Action::Prev,
+                Action::Next,
+                Action::ZoomOut,
+                Action::ZoomLabel,
+                Action::ZoomIn,
+                Action::Fit,
+                Action::Actual,
+                Action::Rotate,
+                Action::Info,
+                Action::Slideshow,
+                Action::Theme,
+            ]
+            .into_iter()
+            .find(|a| action_id(*a) == id)
+            {
+                app.do_action(action, vp);
+            } else if let Some(n) = id.strip_prefix("photo:") {
+                if let Ok(i) = n.parse::<usize>() {
+                    app.goto(i);
+                    if app.grid {
+                        // Enter on a grid photo opens it.
+                        app.grid = false;
+                        app.pending_focus = Some("photo-canvas".into());
+                    }
+                }
+            } else if let Some(n) = id.strip_prefix("album:") {
+                if let Ok(i) = n.parse::<usize>() {
+                    open_album(app, i);
+                }
+            } else if let Some(n) = id.strip_prefix("edit-slider:") {
+                if let Ok(i) = n.parse::<usize>() {
+                    app.edit_focus = i.min(9);
+                    app.status = format!(
+                        "{} slider (Left/Right arrows adjust)",
+                        edit_slider_label(app.edit_focus)
+                    );
+                }
+            } else if let Some(n) = id.strip_prefix("edit-btn:") {
+                if let Ok(n) = n.parse::<usize>() {
+                    let layout = edit_layout(w, h);
+                    if let Some((r, _, _)) = edit_buttons(app, &layout).into_iter().nth(n) {
+                        edit_panel_click(app, r.center(), w, h);
+                    }
+                }
+            } else if let Some(n) = id.strip_prefix("curation-star:") {
+                if let Ok(rating) = n.parse::<u8>() {
+                    app.set_current_rating(rating);
+                }
+            }
+        }
+    }
+}
+
+/// Drain AT commands (AT-SPI Action/EditableText/Selection/
+/// Value) into the same activation paths. Returns true when
+/// anything was queued so the caller redraws.
+fn poll_a11y_commands(app: &mut App) -> bool {
+    let commands = app.a11y_shared.drain_commands();
+    if commands.is_empty() {
+        return false;
+    }
+    let (w, h) = app.last_size;
+    sync_a11y(app, w, h);
+    let vp = viewport(app, w, h);
+    for command in commands {
+        match command {
+            ui::A11yCommand::Activate { action_id } => {
+                let disabled = app
+                    .hits
+                    .entries()
+                    .find(|(_, id, _)| *id == action_id)
+                    .map(|(_, _, meta)| meta.disabled)
+                    .unwrap_or(true);
+                if !disabled {
+                    app.a11y.pointer_focus(&action_id);
+                    apply_focus_id(app, &action_id);
+                    activate_id(app, &action_id, vp);
+                }
+            }
+            ui::A11yCommand::Focus { action_id } => {
+                if app.a11y.focus(&action_id) {
+                    apply_focus_id(app, &action_id);
+                }
+            }
+            ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                "album-search" => {
+                    app.search_text = text.chars().take(80).collect();
+                    app.a11y.focus("album-search");
+                    apply_focus_id(app, "album-search");
+                }
+                "tag-field" => {
+                    app.tag_text = text.chars().take(80).collect();
+                    app.a11y.focus("tag-field");
+                    apply_focus_id(app, "tag-field");
+                }
+                _ => {}
+            },
+            ui::A11yCommand::SetValue { action_id, value } => {
+                // Slider range value as a 0..1 fraction of the
+                // slider's range (the label carries the value).
+                if let Some(n) = action_id.strip_prefix("edit-slider:") {
+                    if let Ok(i) = n.parse::<usize>() {
+                        let start = app.history.current();
+                        edit_slider_value(app, i.min(9), value as f32);
+                        app.history.commit_from(edit_slider_label(i.min(9)), start);
+                    }
+                }
+            }
+            ui::A11yCommand::SelectChild {
+                action_id, index, ..
+            } => {
+                // Selection containers are the semantic groups
+                // (Filmstrip, Photos, Albums, ...): resolve the
+                // child index through the published tree.
+                let tree = app
+                    .a11y
+                    .semantic_tree("Crabby Image Viewer", Rect::new(0.0, 0.0, w, h));
+                let mut stack = vec![&tree];
+                let mut target = None;
+                while let Some(node) = stack.pop() {
+                    if node.action_id.as_deref() == Some(action_id.as_str()) {
+                        target = node.children.get(index).and_then(|c| c.action_id.clone());
+                        break;
+                    }
+                    stack.extend(node.children.iter());
+                }
+                if let Some(id) = target {
+                    app.a11y.pointer_focus(&id);
+                    apply_focus_id(app, &id);
+                    activate_id(app, &id, vp);
+                }
+            }
+            // No caret/selection model in the text fields:
+            // honestly unhandled.
+            ui::A11yCommand::SetTextSelection { .. }
+            | ui::A11yCommand::SelectAll { .. }
+            | ui::A11yCommand::ClearSelection { .. } => {}
+        }
+        sync_a11y(app, w, h);
+    }
+    true
+}
+
 // ---------- drawing ----------
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let vp = viewport(app, w, h);
     app.last_vp = vp;
+    app.last_size = (w, h);
     if app.fit_pending || (app.fit_mode && !app.grid) {
         // Fit is recomputed on resize too: cheap and always correct.
         if app.fit_pending {
@@ -1174,13 +1952,30 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.chrome {
         draw_filmstrip(app, text, fb, w, h, scale);
     }
+    // One registry for pointer, keyboard and AT: sync this
+    // frame's controls, apply pending focus, paint the ring on
+    // top, publish the audited snapshot for the AT-SPI bridge
+    // (issue #9). Publishing never blocks drawing.
+    sync_a11y(app, w, h);
+    {
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        let pal = app.a11y.palette(app.theme.kind);
+        app.a11y.draw_focus_ring(&mut p, &pal);
+    }
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Image Viewer", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let theme = app.theme;
     // Navy OS chrome band in every theme (suite identity), accent
     // hairline under it; toolbar click rects unchanged.
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     let bar = Rect::new(0.0, 0.0, w, top_h());
     let (top, bottom) = if theme.is_glass() {
         (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
@@ -1194,7 +1989,8 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         suite::CRAB.with_alpha(210),
     );
     // Gradient crab app tile (drawn mark, never a letter/emoji).
-    let tile = Rect::new(12.0, top_h() / 2.0 - 16.0, 32.0, 32.0);
+    let tile_s = grown(32.0, ui_scale(), 0.6);
+    let tile = Rect::new(12.0, top_h() / 2.0 - tile_s / 2.0, tile_s, tile_s);
     p.rounded_rect_gradient(tile, 9.0, pal.accent_top, pal.accent);
     p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
     suite::crab_mark(
@@ -1204,13 +2000,25 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         Color::WHITE,
     );
     let buttons = toolbar(app, w);
-    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - 60.0;
+    let title_x = tile.right() + 10.0;
+    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 12.0;
     let title = app
         .current()
         .map(|i| i.name.clone())
         .unwrap_or_else(|| "Crabby Image Viewer".into());
-    let title = text.fit(&title, 16.0, title_max.max(40.0));
-    text.draw(p, &title, 54.0, top_h() / 2.0 + 6.0, 16.0, pal.on_chrome);
+    // Title type grows sub-linearly at display scale: at the
+    // full rate the filename ellipsised beside the wider
+    // toolbar even though the band had room for it.
+    let title_size = 16.0 / grown(1.0, ui_scale(), 0.65);
+    let title = text.fit(&title, title_size, title_max.max(40.0));
+    text.draw(
+        p,
+        &title,
+        title_x,
+        top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
+        title_size,
+        pal.on_chrome,
+    );
     for (r, action, label) in buttons {
         let active = match action {
             Action::Gallery => app.grid,
@@ -1231,7 +2039,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             p,
             r,
             style,
-            &suite::palette(theme.kind),
+            &app.a11y.palette(theme.kind),
             suite::BtnState {
                 hover: hov,
                 ..Default::default()
@@ -1398,6 +2206,25 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             12.0,
             Color::WHITE.with_alpha(225),
         );
+    } else if app.tiff_pages > 1 {
+        // Multi-page TIFF chip, same slot/style as animation.
+        let label = format!(
+            "TIFF \u{b7} page {} of {} \u{b7} [ ]",
+            app.tiff_page + 1,
+            app.tiff_pages
+        );
+        let cw = text.width(&label, 12.0) + 28.0;
+        let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
+        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(165));
+        p.circle(Point::new(chip.x() + 15.0, chip.center().y), 4.0, ACCENT);
+        text.draw(
+            p,
+            &label,
+            chip.x() + 26.0,
+            chip.center().y + 4.5,
+            12.0,
+            Color::WHITE.with_alpha(225),
+        );
     }
 }
 
@@ -1453,9 +2280,9 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         return;
     }
     let theme = app.theme;
-    let strip = Rect::new(0.0, h - status_h() - FILM_H, w, FILM_H);
+    let strip = Rect::new(0.0, h - status_h() - film_h(), w, film_h());
     // Navy filmstrip tray matching the toolbar/status chrome.
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     let (top, bottom) = if theme.is_glass() {
         (Color::rgb(0x16, 0x30, 0x4f), Color::rgb(0x0b, 0x1c, 0x30))
     } else {
@@ -1865,7 +2692,7 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     &mut p,
                     r,
                     style,
-                    &suite::palette(theme.kind),
+                    &app.a11y.palette(theme.kind),
                     suite::BtnState {
                         hover: r.contains(app.hover),
                         ..Default::default()
@@ -1966,8 +2793,8 @@ struct EditLayout {
 fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
-        panel: Rect::new(w - EDIT_W, top, EDIT_W, h - status_h() - top),
-        sliders_top: top + 136.0,
+        panel: Rect::new(w - edit_w(), top, edit_w(), h - status_h() - top),
+        sliders_top: top + grown(136.0, ui_scale(), 0.5),
         // Density-token row height, clamped so filters + export
         // options still fit the panel at large densities.
         slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(24.0, 27.0),
@@ -2320,7 +3147,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             p,
             r,
             style,
-            &suite::palette(theme.kind),
+            &app.a11y.palette(theme.kind),
             suite::BtnState {
                 hover: r.contains(app.hover) && enabled,
                 ..Default::default()
@@ -2359,23 +3186,36 @@ struct CurationLayout {
 }
 
 fn curation_layout(panel: Rect, bottom: f32) -> CurationLayout {
+    // Card geometry grows sub-linearly with display scale so
+    // the scaled labels ("Favorited", album button) keep
+    // fitting their controls at 125%/150%.
+    let f = grown(1.0, ui_scale(), 0.45);
+    let card_h = 178.0 * f;
     let card = Rect::new(
         panel.x() + 14.0,
-        bottom - 192.0,
+        bottom - card_h - 14.0,
         panel.width() - 28.0,
-        178.0,
+        card_h,
     );
     let x = card.x() + 14.0;
     let inner = card.width() - 28.0;
+    let fav_w = grown(118.0, ui_scale(), 0.6);
+    let star_w = grown(26.0, ui_scale(), 0.45);
+    let add_w = grown(58.0, ui_scale(), 0.6);
     CurationLayout {
         card,
-        favorite: Rect::new(x, card.y() + 36.0, 118.0, 34.0),
+        favorite: Rect::new(x, card.y() + 36.0 * f, fav_w, 34.0 * f),
         stars: std::array::from_fn(|i| {
-            Rect::new(x + 128.0 + i as f32 * 26.0, card.y() + 36.0, 24.0, 34.0)
+            Rect::new(
+                x + fav_w + 10.0 + i as f32 * star_w,
+                card.y() + 36.0 * f,
+                star_w - 2.0,
+                34.0 * f,
+            )
         }),
-        tag_field: Rect::new(x, card.y() + 94.0, inner - 66.0, 34.0),
-        tag_add: Rect::new(x + inner - 58.0, card.y() + 94.0, 58.0, 34.0),
-        album: Rect::new(x, card.y() + 136.0, inner, 34.0),
+        tag_field: Rect::new(x, card.y() + 94.0 * f, inner - add_w - 8.0, 34.0 * f),
+        tag_add: Rect::new(x + inner - add_w, card.y() + 94.0 * f, add_w, 34.0 * f),
+        album: Rect::new(x, card.y() + 136.0 * f, inner, 34.0 * f),
     }
 }
 
@@ -2393,11 +3233,12 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         },
     );
     p.border(card, 12.0, 1.0, theme.border);
+    let f = grown(1.0, ui_scale(), 0.45);
     text.draw(
         p,
         "Library",
         card.x() + 14.0,
-        card.y() + 24.0,
+        card.y() + 24.0 * f,
         14.0,
         theme.text,
     );
@@ -2415,7 +3256,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         layout.favorite,
         style,
-        &suite::palette(theme.kind),
+        &app.a11y.palette(theme.kind),
         suite::BtnState {
             hover: layout.favorite.contains(app.hover),
             ..Default::default()
@@ -2434,7 +3275,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         draw_star(
             p,
             r.center(),
-            10.0,
+            grown(10.0, ui_scale(), 0.45),
             if filled {
                 ACCENT
             } else {
@@ -2455,7 +3296,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         &tag_line,
         card.x() + 14.0,
-        card.y() + 86.0,
+        card.y() + 86.0 * f,
         12.0,
         theme.text_muted,
     );
@@ -2499,7 +3340,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         layout.tag_add,
         suite::Btn::Normal,
-        &suite::palette(theme.kind),
+        &app.a11y.palette(theme.kind),
         suite::BtnState {
             hover: layout.tag_add.contains(app.hover),
             ..Default::default()
@@ -2511,7 +3352,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         layout.album,
         suite::Btn::Normal,
-        &suite::palette(theme.kind),
+        &app.a11y.palette(theme.kind),
         suite::BtnState {
             hover: layout.album.contains(app.hover),
             ..Default::default()
@@ -2536,7 +3377,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
 fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
     let layout = curation_layout(panel, bottom);
     if layout.favorite.contains(pt) {
         app.toggle_favorite();
@@ -2559,7 +3400,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
     if theme.is_glass() {
         p.glass_panel(
             panel,
@@ -2576,14 +3417,22 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         1.0,
         theme.border,
     );
-    text.draw(p, "Info", panel.x() + 18.0, top + 34.0, 19.0, theme.text);
+    let f = grown(1.0, ui_scale(), 0.5);
+    text.draw(
+        p,
+        "Info",
+        panel.x() + 18.0,
+        top + 34.0 * f,
+        19.0,
+        theme.text,
+    );
     let name = app.current().map(|i| i.name.clone()).unwrap_or_default();
-    let name = text.fit(&name, 13.0, INFO_W - 36.0);
+    let name = text.fit(&name, 13.0, panel.width() - 36.0);
     text.draw(
         p,
         &name,
         panel.x() + 18.0,
-        top + 58.0,
+        top + 58.0 * f,
         13.0,
         theme.text_muted,
     );
@@ -2622,24 +3471,28 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             "No EXIF metadata in this image.",
             panel.x() + 18.0,
-            top + 96.0,
+            top + 96.0 * f,
             13.0,
             theme.text_muted,
         );
     }
-    let mut y = top + 88.0;
+    let mut y = top + 88.0 * f;
     for (label, value) in rows {
-        if y > bottom - 212.0 {
+        if y > bottom - grown(178.0, ui_scale(), 0.45) - 30.0 {
             break;
         }
         text.draw(p, &label, panel.x() + 18.0, y, 12.5, theme.text_faint);
-        let value = text.fit(&value, 13.5, INFO_W - 140.0);
+        // Value gets whatever the (scaled) label leaves, so
+        // long values stop ellipsising at 125%/150% just
+        // because the reserve was a fixed 140px.
+        let label_w = text.width(&label, 12.5);
+        let value = text.fit(&value, 13.5, (panel.width() - 48.0 - label_w).max(40.0));
         let vw = text.width(&value, 13.5);
         text.draw(p, &value, panel.right() - 18.0 - vw, y, 13.5, theme.text);
-        y += 27.0;
+        y += 27.0 * grown(1.0, ui_scale(), 0.25);
         p.line(
-            Point::new(panel.x() + 18.0, y - 18.0),
-            Point::new(panel.right() - 18.0, y - 18.0),
+            Point::new(panel.x() + 18.0, y - 18.0 * f),
+            Point::new(panel.right() - 18.0, y - 18.0 * f),
             1.0,
             theme.border.with_alpha(90),
         );
@@ -2650,7 +3503,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
     // Navy status band matching the toolbar (suite chrome pair).
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     let bar = Rect::new(0.0, h - status_h(), w, status_h());
     let (top, bottom) = if theme.is_glass() {
         (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
@@ -2689,15 +3542,6 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         "Scroll zoom · drag pan · double-click fit/100% · arrows navigate · I info · V favorite · G gallery"
             .into()
     };
-    let hint = text.fit(&hint, 12.5, w * 0.44);
-    text.draw(
-        p,
-        &hint,
-        w / 2.0 - text.width(&hint, 12.5) / 2.0,
-        bar.center().y + 4.5,
-        12.5,
-        pal.on_chrome_muted,
-    );
     let right = if app.image.is_none() {
         String::new()
     } else {
@@ -2720,12 +3564,39 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.5,
         pal.on_chrome,
     );
+    // Hint gets the space actually left between the left and
+    // right segments (a fixed 44% of width ellipsised it at
+    // 125%/150% even when the bar had room), centred in it.
+    let left_end = 14.0 + text.width(&left, 12.5);
+    let right_start = w - text.width(&right, 12.5) - 14.0;
+    let avail = (right_start - left_end - 32.0).max(0.0);
+    if avail > 60.0 {
+        let hint = text.fit(&hint, 12.5, avail);
+        let hint_w = text.width(&hint, 12.5);
+        text.draw(
+            p,
+            &hint,
+            left_end + (right_start - left_end - hint_w) / 2.0,
+            bar.center().y + 4.5,
+            12.5,
+            pal.on_chrome_muted,
+        );
+    }
 }
 
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let vp = viewport(app, w, h);
+    // Focus follows the pointer so a following Tab continues
+    // from the clicked control (ring suppressed for pointer
+    // modality unless always-visible is set).
+    sync_a11y(app, w, h);
+    if let Some(id) = app.hits.hit(pt).map(str::to_string) {
+        if app.a11y.pointer_focus(&id) {
+            apply_focus_id(app, &id);
+        }
+    }
     if app.chrome && y < top_h() {
         for (r, action, _) in toolbar(app, w) {
             if r.contains(pt) {
@@ -2750,33 +3621,19 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         app.search_focus = false;
-        let albums = app.library.albums();
-        let index_of = app.lib_index_of.clone();
-        for (i, album) in albums.iter().enumerate() {
+        for i in 0..app.library.albums().len() {
             if album_card_rect(area, i).contains(pt) {
-                let indices: Vec<usize> = album
-                    .photo_ids
-                    .iter()
-                    .filter_map(|id| index_of.get((id - 1) as usize).copied())
-                    .collect();
-                if let Some(first) = indices.first() {
-                    app.goto(*first);
-                }
-                app.album_title = album.name.clone();
-                app.album_filter = Some(indices);
-                app.albums_open = false;
-                app.grid = true;
-                app.grid_scroll = 0.0;
+                open_album(app, i);
                 return;
             }
         }
         return;
     }
-    if app.edit_open && x >= w - EDIT_W {
+    if app.edit_open && x >= w - edit_w() {
         edit_panel_click(app, pt, w, h);
         return;
     }
-    if app.info && x >= w - INFO_W {
+    if app.info && x >= w - info_w() {
         if !curation_click(app, pt, w, h) {
             app.tag_focus = false;
         }
@@ -3023,11 +3880,65 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     }
 }
 
+#[cfg(test)]
 fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
-    // Returns true to quit.
-    // Text fields (Albums search, Info tag entry) capture typing
-    // before any single-letter shortcut can fire.
-    if !ctrl && (app.search_focus || app.tag_focus) {
+    key_mod(
+        app,
+        key,
+        Modifiers {
+            ctrl,
+            ..Modifiers::NONE
+        },
+        vp,
+    )
+}
+
+/// Keyboard routing (issue #9): Tab/Shift+Tab traverse the
+/// registered controls in paint order (roving groups share one
+/// stop), Alt+letter mnemonics jump, arrows move inside a
+/// focused group (photo selection follows focus), Enter/Space
+/// activate the focused control. Legacy behaviour is preserved
+/// when nothing is focused: arrows step photos (or nudge the
+/// Edit slider), Space plays/pauses the slideshow, Enter opens
+/// the grid photo, single-letter shortcuts still work, and
+/// text fields capture typing. Returns true to quit (never).
+fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
+    let (w, h) = app.last_size;
+    sync_a11y(app, w, h);
+    // Alt+letter mnemonics, even from a text field.
+    if modifiers.alt && !modifiers.ctrl {
+        if let Key::Char(c) = key {
+            if let A11yKeyOutcome::Focused(id) = app
+                .a11y
+                .handle_key(A11yKey::AccessKey(c.to_ascii_lowercase()))
+            {
+                apply_focus_id(app, &id);
+            }
+            return false;
+        }
+    }
+    // Tab traversal always belongs to the registry; leaving a
+    // text field by Tab ends its typing capture.
+    if key == Key::Tab {
+        let outcome = app.a11y.handle_key(if modifiers.shift {
+            A11yKey::ShiftTab
+        } else {
+            A11yKey::Tab
+        });
+        match outcome {
+            A11yKeyOutcome::Focused(id) => apply_focus_id(app, &id),
+            _ if app.edit_open => {
+                // No registry stop moved (shouldn't happen with
+                // the panel open): keep the legacy slider cycle.
+                app.edit_focus = (app.edit_focus + 1) % 10;
+            }
+            _ => {}
+        }
+        return false;
+    }
+    // Text fields (Albums search, Info tag entry) capture
+    // typing before any single-letter shortcut can fire.
+    if !modifiers.ctrl && (app.search_focus || app.tag_focus) {
         let field = if app.search_focus {
             &mut app.search_text
         } else {
@@ -3053,36 +3964,129 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             Key::Enter => {
                 if app.search_focus {
                     app.open_search_results();
+                    app.pending_focus = Some(format!("photo:{}", app.index));
                 } else {
                     app.add_current_tag();
                 }
                 return false;
             }
             Key::Escape => {
+                let back = if app.search_focus {
+                    "action:albums"
+                } else {
+                    "action:info"
+                };
                 app.search_focus = false;
                 app.tag_focus = false;
+                app.pending_focus = Some(back.into());
                 return false;
             }
             _ => return false,
+        }
+    }
+    let focused = app.a11y.focused_id().map(str::to_string);
+    // Enter/Space activate the focused control; with no focus
+    // they keep their legacy meanings below.
+    if matches!(key, Key::Enter | Key::Space) && focused.is_some() {
+        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(if key == Key::Enter {
+            A11yKey::Enter
+        } else {
+            A11yKey::Space
+        }) {
+            activate_id(app, &id, vp);
+            sync_a11y(app, w, h);
+        }
+        return false;
+    }
+    // Arrows/Home/End/Page keys: a focused slider nudges with
+    // Left/Right; a focused group member moves focus inside
+    // the group (photo selection follows); anything else keeps
+    // the legacy photo stepping.
+    let nav = match key {
+        Key::Left => Some(A11yKey::Left),
+        Key::Right => Some(A11yKey::Right),
+        Key::Up => Some(A11yKey::Up),
+        Key::Down => Some(A11yKey::Down),
+        Key::Home => Some(A11yKey::Home),
+        Key::End => Some(A11yKey::End),
+        Key::PageUp => Some(A11yKey::PageUp),
+        Key::PageDown => Some(A11yKey::PageDown),
+        _ => None,
+    };
+    if let Some(nav_key) = nav {
+        let in_group = focused.as_deref().is_some_and(|id| {
+            id.starts_with("photo:")
+                || id.starts_with("album:")
+                || id.starts_with("edit-slider:")
+                || id.starts_with("curation-star:")
+                || id.starts_with("edit-btn:")
+        });
+        if app.edit_open
+            && matches!(key, Key::Left | Key::Right)
+            && (focused.is_none()
+                || focused
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("edit-slider:")))
+        {
+            edit_slider_nudge(app, if key == Key::Left { -1.0 } else { 1.0 });
+            return false;
+        }
+        if in_group {
+            match app.a11y.handle_key(nav_key) {
+                A11yKeyOutcome::Focused(id) => {
+                    apply_focus_id(app, &id);
+                    if let Some(n) = id.strip_prefix("photo:") {
+                        if let Ok(i) = n.parse::<usize>() {
+                            app.goto(i);
+                        }
+                    }
+                    return false;
+                }
+                A11yKeyOutcome::Trapped => {
+                    // At the filmstrip/grid edge, Left/Right keep
+                    // stepping photos; focus follows the new
+                    // current photo once it registers.
+                    if focused
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("photo:"))
+                        && matches!(key, Key::Left | Key::Right)
+                    {
+                        app.step(if key == Key::Left { -1 } else { 1 });
+                        app.pending_focus = Some(format!("photo:{}", app.index));
+                        sync_a11y(app, w, h);
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        } else if focused.is_some() && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down) {
+            // Spatial arrow movement between loose controls
+            // (toolbar, album controls, curation).
+            if let A11yKeyOutcome::Focused(id) = app.a11y.handle_key(nav_key) {
+                apply_focus_id(app, &id);
+                return false;
+            }
         }
     }
     match key {
         Key::Escape => {
             if app.edit_open {
                 app.edit_open = false;
+                app.pending_focus = Some("action:edit".into());
             } else if app.albums_open {
                 app.albums_open = false;
+                app.pending_focus = Some("action:albums".into());
             } else if app.grid {
                 app.grid = false;
+                app.pending_focus = Some("action:gallery".into());
             } else if !app.chrome {
                 app.chrome = true;
+                app.pending_focus = Some("action:gallery".into());
             } else if app.info {
                 app.info = false;
+                app.pending_focus = Some("action:info".into());
             }
         }
-        Key::Tab if app.edit_open => app.edit_focus = (app.edit_focus + 1) % 10,
-        Key::Left if app.edit_open => edit_slider_nudge(app, -1.0),
-        Key::Right if app.edit_open => edit_slider_nudge(app, 1.0),
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -3103,7 +4107,7 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             let cols = grid_cols(vp.width()) as i32;
             app.step(cols);
         }
-        Key::Char(c) if !ctrl => match c.to_ascii_lowercase() {
+        Key::Char(c) if !modifiers.ctrl && !modifiers.alt => match c.to_ascii_lowercase() {
             'g' => app.do_action(Action::Gallery, vp),
             'a' => app.do_action(Action::Albums, vp),
             'e' => app.do_action(Action::Edit, vp),
@@ -3117,6 +4121,8 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
                     app.status = player.chip_label();
                 }
             }
+            '[' => app.set_tiff_page(-1),
+            ']' => app.set_tiff_page(1),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
             'f' if app.edit_open => {
@@ -3191,7 +4197,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -3199,6 +4205,263 @@ fn parse_args() -> Args {
         }
     }
     args
+}
+
+/// Synthetic 3-page RGB TIFF (labelled demo pages) so the
+/// `tiff-pages` screenshot state and the GUI-wiring test run
+/// the real multi-page decoder, not a mock. Page 2 is portrait,
+/// like a scanned document page between two landscape photos.
+fn demo_multipage_tiff() -> Vec<u8> {
+    let pages: Vec<Image> = vec![
+        synthetic_photo(0, 1200, 800),
+        synthetic_photo(2, 1000, 1400),
+        synthetic_photo(3, 1200, 800),
+    ];
+    let strips: Vec<Vec<u8>> = pages
+        .iter()
+        .map(|img| {
+            let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
+            for px in &img.pixels {
+                rgb.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+            }
+            rgb
+        })
+        .collect();
+    // Per page: 9-entry IFD (114 B) + external BitsPerSample
+    // (6 B) + strip. All offsets absolute, computed up front.
+    const IFD_LEN: usize = 2 + 9 * 12 + 4;
+    let mut ifd_at = Vec::new();
+    let mut strip_at = Vec::new();
+    let mut cursor = 8usize;
+    for strip in &strips {
+        ifd_at.push(cursor);
+        cursor += IFD_LEN + 6;
+        strip_at.push(cursor);
+        cursor += strip.len() + (strip.len() % 2);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend(b"II");
+    out.extend(42u16.to_le_bytes());
+    out.extend(8u32.to_le_bytes());
+    for (i, img) in pages.iter().enumerate() {
+        assert_eq!(out.len(), ifd_at[i]);
+        let bits_at = (ifd_at[i] + IFD_LEN) as u32;
+        // (tag, type, count, 4-byte field)
+        let short = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let mut tags: Vec<(u16, u16, u32, [u8; 4])> = vec![
+            (256, 4, 1, img.width.to_le_bytes()),
+            (257, 4, 1, img.height.to_le_bytes()),
+            (258, 3, 3, bits_at.to_le_bytes()),
+            (259, 3, 1, short(1)),
+            (262, 3, 1, short(2)),
+            (273, 4, 1, (strip_at[i] as u32).to_le_bytes()),
+            (277, 3, 1, short(3)),
+            (278, 4, 1, img.height.to_le_bytes()),
+            (279, 4, 1, (strips[i].len() as u32).to_le_bytes()),
+        ];
+        tags.sort_by_key(|t| t.0);
+        out.extend((tags.len() as u16).to_le_bytes());
+        for (tag, typ, count, field) in tags {
+            out.extend(tag.to_le_bytes());
+            out.extend(typ.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(field);
+        }
+        let next = ifd_at.get(i + 1).copied().unwrap_or(0) as u32;
+        out.extend(next.to_le_bytes());
+        for _ in 0..3 {
+            out.extend(8u16.to_le_bytes());
+        }
+        assert_eq!(out.len(), strip_at[i]);
+        out.extend(&strips[i]);
+        if strips[i].len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Headless screenshot render-state selection (issue #11),
+/// same pattern as Clock/Notes/Terminal: a named state drives
+/// the real app model into the surface being captured, and
+/// unknown names are inert. States: viewer (default), gallery,
+/// albums, library, edit, anim, apng, exif/info, zoom, empty,
+/// error, slideshow, tiff-pages.
+fn apply_render_state(app: &mut App, state: &str) {
+    match state {
+        "gallery" | "grid" => app.grid = true,
+        "albums" => app.albums_open = true,
+        "library" => {
+            // Albums search/filter surface with a live query:
+            // demo "coast" tag, 4+ stars, sorted by rating.
+            app.albums_open = true;
+            app.search_text = "coast".into();
+            app.min_rating = 4;
+            app.sort = PhotoSort::Rating;
+            app.status = "Library search: coast, 4+ stars, sorted by rating".into();
+        }
+        "edit" => {
+            app.edit_open = true;
+            // A representative edit so screenshots show the real
+            // pipeline (crop + adjustments + vignette + straighten).
+            let mut stack = EditStack::default();
+            if let Some(img) = &app.image {
+                stack.crop = CropRect::centered_aspect(img.width, img.height, Some(1.5));
+            }
+            stack.adj.exposure_ev = 0.35;
+            stack.adj.contrast = 0.18;
+            stack.adj.saturation = 0.22;
+            stack.adj.temperature = 0.15;
+            stack.adj.vignette = 0.35;
+            stack.straighten_deg = -1.5;
+            app.history.apply("Crop 3:2", stack);
+            app.filter = Filter::Sharpen {
+                amount: 1.2,
+                sigma: 1.0,
+            };
+            app.export_format = ExportFormat::Jpeg;
+            app.export_jpeg_quality = DEFAULT_JPEG_QUALITY;
+            app.export_max_dim = 2048;
+            app.status =
+                "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
+                    .into();
+        }
+        "anim" | "apng" => {
+            // Synthetic 3-frame animation (labelled demo frames)
+            // so screenshot QA shows the real chip + info rows;
+            // real GIF/WebP/APNG files take the decode_animation
+            // path. The "apng" view shows the APNG chip/info rows.
+            let frames: Vec<AnimFrame> = (0..3)
+                .map(|i| AnimFrame {
+                    image: synthetic_photo(i, 1600, 1067),
+                    delay_ms: 400,
+                })
+                .collect();
+            let anim = Animation {
+                kind: if state == "apng" {
+                    AnimKind::Apng
+                } else {
+                    AnimKind::WebP
+                },
+                width: 1600,
+                height: 1067,
+                frames,
+                loop_count: None,
+            };
+            app.image = Some(anim.frames[1].image.clone());
+            let mut player = Player::new(anim);
+            player.frame = 1;
+            app.status = "Demo animation (synthetic frames) \u{b7} P pauses".into();
+            app.anim = Some(player);
+            app.info = true;
+        }
+        "tiff-pages" if app.tiff_pages > 1 => {
+            // A real multi-page TIFF was opened: show its page 2.
+            app.set_tiff_page(1);
+            app.info = true;
+        }
+        "tiff-pages" => {
+            // Real multi-page decode of labelled synthetic pages;
+            // shows page 2 (portrait) with chip + Info rows.
+            let data = demo_multipage_tiff();
+            if let (Ok(info), Ok(img)) = (tiff_page_info(&data, 1), decode_tiff_page(&data, 1)) {
+                if let Some(item) = app.items.get_mut(app.index) {
+                    item.name = "scan-pages.tiff".into();
+                }
+                app.tiff_page = 1;
+                app.tiff_pages = info.pages;
+                app.fields = vec![
+                    ("Format".into(), "TIFF".into()),
+                    ("File size".into(), human_bytes(data.len() as u64)),
+                    ("TIFF".into(), info.summary()),
+                    (
+                        "Pages".into(),
+                        format!("2 of {} \u{b7} [ ] change page", info.pages),
+                    ),
+                ];
+                app.image = Some(img);
+                app.status =
+                    "Demo multi-page TIFF (synthetic pages) \u{b7} page 2 of 3 \u{b7} [ and ] change page"
+                        .into();
+                app.info = true;
+            }
+        }
+        "exif" | "info" => app.info = true,
+        "a11y-focus" => {
+            app.status =
+                "Keyboard focus on the filmstrip. Tab moves, arrows choose a photo, Enter opens."
+                    .into();
+        }
+        "zoom" => {
+            app.fit_mode = false;
+            app.fit_pending = false;
+            // Applied after first layout below via a marker status.
+            app.status = "__zoom__".into();
+        }
+        "empty" => {
+            // Launch state with nothing open: the real
+            // draw_empty surface (drop/paste hint + demo
+            // button), status reads "No image open".
+            app.items.clear();
+            app.index = 0;
+            app.image = None;
+            app.anim = None;
+            app.fields.clear();
+            app.error = None;
+            app.thumbs.clear();
+            app.grid = false;
+            app.albums_open = false;
+            app.edit_open = false;
+            app.info = false;
+            app.slideshow = false;
+            app.album_filter = None;
+            app.album_title.clear();
+            app.status.clear();
+            app.rebuild_library();
+        }
+        "error" => {
+            // Corrupt/unsupported file inside a gallery: run
+            // the real decoder over corrupt bytes so the card
+            // carries the same wording load_current produces,
+            // with neighbours still in the filmstrip.
+            let detail = decode_still(b"not an image")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unrecognized format".into());
+            if let Some(item) = app.items.get_mut(app.index) {
+                item.name = "corrupt-photo.jpg".into();
+                item.path = Some(PathBuf::from("/demo/corrupt-photo.jpg"));
+                item.demo = None;
+            }
+            app.image = None;
+            app.anim = None;
+            app.fields.clear();
+            app.error = Some(format!(
+                "Could not decode corrupt-photo.jpg ({detail}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM."
+            ));
+            app.grid = false;
+            app.albums_open = false;
+            app.edit_open = false;
+            app.info = false;
+            app.slideshow = false;
+            app.status.clear();
+            app.rebuild_library();
+        }
+        "slideshow" => {
+            // Playing slideshow through the real toolbar
+            // action: Pause button active, status + deadline
+            // exactly as Space/Play sets them.
+            if !app.slideshow {
+                let vp = app.last_vp;
+                app.do_action(Action::Slideshow, vp);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn main() {
@@ -3215,9 +4478,24 @@ fn main() {
                     human_bytes(data.len() as u64)
                 );
                 if let Ok(info) = tiff_info(&data) {
-                    println!("TIFF: {}", info.summary());
                     if info.pages > 1 {
-                        println!("Pages: {} (first page shown)", info.pages);
+                        for page in 0..info.pages {
+                            match tiff_page_info(&data, page) {
+                                Ok(p) => println!(
+                                    "TIFF page {}/{}: {} \u{b7} {} x {} px",
+                                    page + 1,
+                                    info.pages,
+                                    p.summary(),
+                                    p.width,
+                                    p.height
+                                ),
+                                Err(e) => {
+                                    println!("TIFF page {}/{}: {e}", page + 1, info.pages)
+                                }
+                            }
+                        }
+                    } else {
+                        println!("TIFF: {}", info.summary());
                     }
                 }
                 match decode_still(&data) {
@@ -3284,88 +4562,35 @@ fn main() {
             app.rebuild_library();
         }
     }
-    match args.view.as_str() {
-        "gallery" | "grid" => app.grid = true,
-        "albums" => app.albums_open = true,
-        "library" => {
-            // Albums search/filter surface with a live query:
-            // demo "coast" tag, 4+ stars, sorted by rating.
-            app.albums_open = true;
-            app.search_text = "coast".into();
-            app.min_rating = 4;
-            app.sort = PhotoSort::Rating;
-            app.status = "Library search: coast, 4+ stars, sorted by rating".into();
-        }
-        "edit" => {
-            app.edit_open = true;
-            // A representative edit so screenshots show the real
-            // pipeline (crop + adjustments + vignette + straighten).
-            let mut stack = EditStack::default();
-            if let Some(img) = &app.image {
-                stack.crop = CropRect::centered_aspect(img.width, img.height, Some(1.5));
-            }
-            stack.adj.exposure_ev = 0.35;
-            stack.adj.contrast = 0.18;
-            stack.adj.saturation = 0.22;
-            stack.adj.temperature = 0.15;
-            stack.adj.vignette = 0.35;
-            stack.straighten_deg = -1.5;
-            app.history.apply("Crop 3:2", stack);
-            app.filter = Filter::Sharpen {
-                amount: 1.2,
-                sigma: 1.0,
-            };
-            app.export_format = ExportFormat::Jpeg;
-            app.export_jpeg_quality = DEFAULT_JPEG_QUALITY;
-            app.export_max_dim = 2048;
-            app.status =
-                "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
-                    .into();
-        }
-        "anim" | "apng" => {
-            // Synthetic 3-frame animation (labelled demo frames)
-            // so screenshot QA shows the real chip + info rows;
-            // real GIF/WebP/APNG files take the decode_animation
-            // path. The "apng" view shows the APNG chip/info rows.
-            let frames: Vec<AnimFrame> = (0..3)
-                .map(|i| AnimFrame {
-                    image: synthetic_photo(i, 1600, 1067),
-                    delay_ms: 400,
-                })
-                .collect();
-            let anim = Animation {
-                kind: if args.view == "apng" {
-                    AnimKind::Apng
-                } else {
-                    AnimKind::WebP
-                },
-                width: 1600,
-                height: 1067,
-                frames,
-                loop_count: None,
-            };
-            app.image = Some(anim.frames[1].image.clone());
-            let mut player = Player::new(anim);
-            player.frame = 1;
-            app.status = "Demo animation (synthetic frames) \u{b7} P pauses".into();
-            app.anim = Some(player);
-            app.info = true;
-        }
-        "exif" | "info" => app.info = true,
-        "zoom" => {
-            app.fit_mode = false;
-            app.fit_pending = false;
-            // Applied after first layout below via a marker status.
-            app.status = "__zoom__".into();
-        }
-        _ => {}
-    }
-
+    apply_render_state(&mut app, &args.view);
     let text = Text::load();
     if let Some(path) = &args.render {
+        // Display scale: logical size fixed, framebuffer and
+        // painter scale follow CRABBY_UI_SCALE (125% ->
+        // 1600x1000, 150% -> 1920x1200 at the default size),
+        // the same painting path as the live window's
+        // scale_factor. Not an image upscale.
         let (w, h) = args.size;
-        let mut fb = Framebuffer::new(w, h);
-        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let scale = ui_scale();
+        let (pw, ph) = render_physical_size((w, h), scale);
+        let mut fb = Framebuffer::new(pw, ph);
+        if args.view == "a11y-focus" {
+            // Warm draw registers the controls; Tab to the
+            // filmstrip so the focus ring is visible in the shot.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            let vp = viewport(&app, w as f32, h as f32);
+            for _ in 0..40 {
+                if app
+                    .a11y
+                    .focused_id()
+                    .is_some_and(|id| id.starts_with("photo:"))
+                {
+                    break;
+                }
+                key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+            }
+        }
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         if app.status == "__zoom__" {
             app.status.clear();
             let vp = viewport(&app, w as f32, h as f32);
@@ -3376,9 +4601,9 @@ fn main() {
                 3.0,
             );
             app.info = true;
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         }
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        let mut ppm = format!("P6\n{pw} {ph}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
                 ((px >> 16) & 0xff) as u8,
@@ -3408,6 +4633,22 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9): serves the published tree and
+    // queues Action/EditableText/Selection/Value commands back
+    // to the app. Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Archive/Backup.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Image Viewer"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
+    // Register controls before the first event so an early
+    // click/keyboard/AT command already has a registry.
+    sync_a11y(&mut app, w as f32, h as f32);
     let mut last_title = String::new();
     loop {
         let timeout = if app.anim.is_some() || app.slideshow {
@@ -3415,7 +4656,7 @@ fn main() {
         } else {
             Duration::from_millis(500)
         };
-        let mut dirty = app.tick();
+        let mut dirty = app.tick() | poll_a11y_commands(&mut app);
         match window.next_event(timeout) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -3453,7 +4694,7 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                if app.edit_open && (x as f32) >= w as f32 - EDIT_W {
+                if app.edit_open && (x as f32) >= w as f32 - edit_w() {
                     let layout = edit_layout(w as f32, h as f32);
                     for i in 0..10 {
                         let track = edit_slider_track(&layout, i);
@@ -3464,6 +4705,8 @@ fn main() {
                             26.0,
                         );
                         if hit.contains(Point::new(x as f32, y as f32)) {
+                            app.edit_focus = i;
+                            app.a11y.pointer_focus(&format!("edit-slider:{i}"));
                             app.edit_drag = Some((i, app.history.current()));
                             let frac = (x as f32 - track.x()) / track.width();
                             edit_slider_value(&mut app, i, frac);
@@ -3563,7 +4806,7 @@ fn main() {
                     }
                 } else {
                     let vp = viewport(&app, w as f32, h as f32);
-                    key(&mut app, k, false, vp);
+                    key_mod(&mut app, k, modifiers, vp);
                 }
                 dirty = true;
             }
@@ -3634,6 +4877,36 @@ mod gui_wiring_tests {
     use super::*;
 
     #[test]
+    fn display_scale_framebuffer_dimensions_and_sublinear_layout() {
+        // Logical size fixed; physical framebuffer scales.
+        assert_eq!(render_physical_size((1280, 800), 1.0), (1280, 800));
+        assert_eq!(render_physical_size((1280, 800), 1.25), (1600, 1000));
+        assert_eq!(render_physical_size((1280, 800), 1.5), (1920, 1200));
+        // Panels grow at display scale but sub-linearly, so the
+        // photo keeps the majority of the logical width.
+        let info125 = grown(INFO_W, 1.25, 0.55);
+        let info150 = grown(INFO_W, 1.5, 0.55);
+        assert!(INFO_W < info125 && info125 < info150);
+        assert!(info150 < INFO_W * 1.5);
+        assert!(1280.0 - info150 > 800.0);
+        // Toolbar buttons grow enough for scaled labels while
+        // leaving room for the title at 150%.
+        let widths = [
+            68.0, 66.0, 48.0, 36.0, 36.0, 36.0, 62.0, 36.0, 44.0, 44.0, 64.0, 52.0, 56.0, 62.0,
+        ];
+        let factor150 = grown(1.0, 1.5, 0.6);
+        let total150: f32 = widths
+            .iter()
+            .map(|bw| bw * factor150 + 6.0 * factor150)
+            .sum();
+        assert!(total150 > widths.iter().sum::<f32>());
+        assert!(1280.0 - total150 - 8.0 > 180.0, "title room {total150}");
+        // 100% is untouched.
+        assert_eq!(grown(INFO_W, 1.0, 0.55), INFO_W);
+        assert_eq!(grown(1.0, 1.0, 0.6), 1.0);
+    }
+
+    #[test]
     fn filter_and_export_options_drive_pipeline() {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         app.open_demo();
@@ -3673,6 +4946,43 @@ mod gui_wiring_tests {
             Rect::new(0.0, 0.0, 900.0, 700.0),
         );
         assert!(app.history.current().adj.exposure_ev > before);
+    }
+
+    #[test]
+    fn tiff_page_keys_drive_real_multipage_file() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-tiff-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan-pages.tiff");
+        std::fs::write(&path, demo_multipage_tiff()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_paths(vec![path], 0);
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        assert_eq!((app.tiff_page, app.tiff_pages), (0, 3));
+        assert_eq!(
+            app.image.as_ref().map(|i| (i.width, i.height)),
+            Some((1200, 800))
+        );
+        key(&mut app, Key::Char(']'), false, area);
+        assert_eq!(app.tiff_page, 1);
+        assert_eq!(
+            app.image.as_ref().map(|i| (i.width, i.height)),
+            Some((1000, 1400)),
+            "page 2 is the portrait page"
+        );
+        assert!(app
+            .fields
+            .iter()
+            .any(|(k, v)| k == "Pages" && v.starts_with("2 of 3")));
+        assert!(app.status.contains("page 2 of 3"));
+        // Clamp at the last page instead of wrapping.
+        key(&mut app, Key::Char(']'), false, area);
+        key(&mut app, Key::Char(']'), false, area);
+        assert_eq!(app.tiff_page, 2);
+        assert!(app.status.contains("last page"));
+        key(&mut app, Key::Char('['), false, area);
+        assert_eq!(app.tiff_page, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3730,5 +5040,302 @@ mod gui_wiring_tests {
         // Sidecar carries the curation for real galleries.
         let sidecar = app.library.to_sidecar();
         assert!(sidecar.contains("keeper"));
+    }
+    #[test]
+    fn render_states_drive_empty_error_slideshow_and_unknown_is_inert() {
+        // Empty: launch surface, nothing open.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        apply_render_state(&mut app, "empty");
+        assert!(app.items.is_empty());
+        assert!(app.image.is_none() && app.error.is_none());
+        assert!(!app.grid && !app.albums_open && !app.info && !app.slideshow);
+
+        // Error: corrupt file card inside the gallery, with
+        // the real decoder's wording and neighbours retained.
+        let mut app = App::new(suite::theme_for(ThemeKind::Dark));
+        app.open_demo();
+        let neighbours = app.items.len();
+        apply_render_state(&mut app, "error");
+        assert_eq!(app.items.len(), neighbours);
+        assert!(app.image.is_none());
+        let err = app.error.clone().expect("error card state");
+        assert!(err.contains("Could not decode corrupt-photo.jpg"), "{err}");
+        assert!(err.contains("Supported: PNG, JPEG"), "{err}");
+        assert_eq!(app.current().unwrap().name, "corrupt-photo.jpg");
+
+        // Slideshow: playing via the real toolbar action.
+        let mut app = App::new(suite::theme_for(ThemeKind::Glass));
+        app.open_demo();
+        apply_render_state(&mut app, "slideshow");
+        assert!(app.slideshow);
+        assert_eq!(app.status, "Slideshow playing (Space to pause)");
+        assert!(app.image.is_some());
+
+        // Unknown names are inert.
+        let index = app.index;
+        let status = app.status.clone();
+        apply_render_state(&mut app, "no-such-state");
+        assert_eq!(app.index, index);
+        assert_eq!(app.status, status);
+        assert!(app.slideshow);
+
+        // Pre-existing states still select their surfaces.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        apply_render_state(&mut app, "library");
+        assert!(app.albums_open);
+        assert_eq!(app.search_text, "coast");
+        apply_render_state(&mut app, "exif");
+        assert!(app.info);
+    }
+
+    fn demo_app() -> App {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        sync_a11y(&mut app, 1280.0, 800.0);
+        app
+    }
+
+    fn meta<'a>(app: &'a App, id: &str) -> &'a HitMeta {
+        app.hits
+            .entries()
+            .find(|(_, hid, _)| *hid == id)
+            .map(|(_, _, m)| m)
+            .unwrap_or_else(|| panic!("no hit {id}"))
+    }
+
+    #[test]
+    fn a11y_registry_labels_roles_and_states() {
+        let mut app = demo_app();
+        // Toolbar: full names for symbol buttons, toggle state.
+        assert_eq!(meta(&app, "action:prev").label, "Previous photo");
+        assert_eq!(meta(&app, "action:next").label, "Next photo");
+        assert_eq!(meta(&app, "action:gallery").role, ui::Role::ToggleButton);
+        assert!(!meta(&app, "action:gallery").checked);
+        assert!(meta(&app, "action:fit").checked);
+        assert!(meta(&app, "action:zoom-label").label.contains("Zoom"));
+        // Canvas + filmstrip: image role, selected current photo.
+        assert_eq!(meta(&app, "photo-canvas").role, ui::Role::Image);
+        assert!(meta(&app, "photo-canvas").label.contains("crab-sunset.jpg"));
+        let current = format!("photo:{}", app.index);
+        assert!(meta(&app, &current).selected);
+        assert_eq!(meta(&app, &current).role, ui::Role::ListItem);
+        assert_eq!(meta(&app, &current).group.as_deref(), Some("Filmstrip"));
+        assert!(meta(&app, &current).label.contains("photo 3 of 6"));
+        // Status is published but never a Tab stop.
+        assert_eq!(meta(&app, "status").role, ui::Role::StatusBar);
+        assert!(meta(&app, "status").disabled);
+        // Published tree audits clean (no error-severity issues).
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Image Viewer", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(node.is_some());
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "semantic errors: {issues:?}"
+        );
+        // Albums surface: search field, toggle, album cards.
+        app.albums_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert_eq!(meta(&app, "album-search").role, ui::Role::TextField);
+        assert_eq!(meta(&app, "album-favorites").role, ui::Role::ToggleButton);
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, m)| id.starts_with("album:") && m.group.as_deref() == Some("Albums")));
+        // Edit panel: sliders carry name+value, undo disabled
+        // with empty history, filter radio checked state.
+        app.albums_open = false;
+        app.edit_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(meta(&app, "edit-slider:0")
+            .label
+            .starts_with("Exposure slider"));
+        assert_eq!(
+            meta(&app, "edit-slider:0").group.as_deref(),
+            Some("Edit sliders")
+        );
+        let undo = app
+            .hits
+            .entries()
+            .find(|(_, _, m)| m.label == "Undo edit")
+            .map(|(_, _, m)| m.disabled);
+        assert_eq!(undo, Some(true));
+        // Info curation: favorite toggle, star radios, tag field.
+        app.edit_open = false;
+        app.info = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert_eq!(meta(&app, "curation-favorite").role, ui::Role::ToggleButton);
+        assert_eq!(meta(&app, "curation-star:3").role, ui::Role::RadioButton);
+        assert_eq!(meta(&app, "tag-field").role, ui::Role::TextField);
+    }
+
+    #[test]
+    fn a11y_tab_traversal_and_activation() {
+        let mut app = demo_app();
+        let vp = viewport(&app, 1280.0, 800.0);
+        // Tab order starts at the toolbar, in paint order.
+        key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+        assert_eq!(app.a11y.focused_id(), Some("action:gallery"));
+        key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+        assert_eq!(app.a11y.focused_id(), Some("action:albums"));
+        // Shift+Tab goes back; wrapping reaches the last stop.
+        key_mod(
+            &mut app,
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            vp,
+        );
+        assert_eq!(app.a11y.focused_id(), Some("action:gallery"));
+        key_mod(
+            &mut app,
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            vp,
+        );
+        assert!(
+            app.a11y
+                .focused_id()
+                .is_some_and(|id| id.starts_with("photo:")),
+            "wrap lands on filmstrip group, got {:?}",
+            app.a11y.focused_id()
+        );
+        // Arrows inside the filmstrip move focus and selection.
+        let before = app.index;
+        key_mod(&mut app, Key::Right, Modifiers::NONE, vp);
+        assert_eq!(app.index, (before + 1) % app.items.len());
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some(format!("photo:{}", app.index).as_str())
+        );
+        // Alt+letter mnemonic jumps to Info; Enter activates it.
+        key_mod(
+            &mut app,
+            Key::Char('i'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            vp,
+        );
+        assert_eq!(app.a11y.focused_id(), Some("action:info"));
+        key_mod(&mut app, Key::Enter, Modifiers::NONE, vp);
+        assert!(app.info);
+        // Space on the focused Slideshow toggle plays/pauses
+        // instead of the legacy global toggle path.
+        app.a11y.focus("action:slideshow");
+        sync_a11y(&mut app, 1280.0, 800.0);
+        key_mod(&mut app, Key::Space, Modifiers::NONE, vp);
+        assert!(app.slideshow);
+        // Grid: Enter on a focused photo opens it.
+        app.slideshow = false;
+        app.info = false;
+        app.grid = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.a11y.focus(&format!("photo:{}", app.index)));
+        key_mod(&mut app, Key::Enter, Modifiers::NONE, vp);
+        assert!(!app.grid);
+    }
+
+    #[test]
+    fn a11y_text_field_and_slider_focus_sync() {
+        let mut app = demo_app();
+        let vp = viewport(&app, 1280.0, 800.0);
+        // Focusing search by traversal captures typing; Tab
+        // leaves and ends capture.
+        app.albums_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.a11y.focus("album-search"));
+        apply_focus_id(&mut app, "album-search");
+        for c in "coast".chars() {
+            key_mod(&mut app, Key::Char(c), Modifiers::NONE, vp);
+        }
+        assert_eq!(app.search_text, "coast");
+        key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+        assert!(!app.search_focus);
+        assert_eq!(app.a11y.focused_id(), Some("album-favorites"));
+        // Escape from the field returns focus to Albums.
+        assert!(app.a11y.focus("album-search"));
+        apply_focus_id(&mut app, "album-search");
+        key_mod(&mut app, Key::Escape, Modifiers::NONE, vp);
+        assert!(!app.search_focus);
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("action:albums"));
+        // Slider focus syncs edit_focus; Left/Right nudge the
+        // focused slider instead of stepping photos.
+        app.albums_open = false;
+        app.edit_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.a11y.focus("edit-slider:2"));
+        apply_focus_id(&mut app, "edit-slider:2");
+        assert_eq!(app.edit_focus, 2);
+        let index = app.index;
+        let before = app.history.current().adj.contrast;
+        key_mod(&mut app, Key::Right, Modifiers::NONE, vp);
+        assert!(app.history.current().adj.contrast > before);
+        assert_eq!(app.index, index);
+        // Down moves to the next slider in the roving group.
+        key_mod(&mut app, Key::Down, Modifiers::NONE, vp);
+        assert_eq!(app.a11y.focused_id(), Some("edit-slider:3"));
+        assert_eq!(app.edit_focus, 3);
+    }
+
+    #[test]
+    fn a11y_at_commands_activate_focus_and_set_text() {
+        let mut app = demo_app();
+        // Activate via AT: Gallery toggles the grid.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "action:gallery".into(),
+        });
+        assert!(poll_a11y_commands(&mut app));
+        assert!(app.grid);
+        app.grid = false;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        // Disabled controls refuse AT activation.
+        app.slideshow = false;
+        app.items.truncate(1);
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(meta(&app, "action:slideshow").disabled);
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "action:slideshow".into(),
+        });
+        poll_a11y_commands(&mut app);
+        assert!(!app.slideshow);
+        // SetText fills the search field and focuses it.
+        let mut app = demo_app();
+        app.albums_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "album-search".into(),
+            text: "alps".into(),
+        });
+        poll_a11y_commands(&mut app);
+        assert_eq!(app.search_text, "alps");
+        assert!(app.search_focus);
+        // SelectChild on the Albums group opens that album.
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Albums".into(),
+            index: 0,
+            mode: ui::SelectMode::Replace,
+        });
+        poll_a11y_commands(&mut app);
+        assert!(app.grid && !app.albums_open);
+        // SetValue sets a slider by range fraction.
+        let mut app = demo_app();
+        app.edit_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        app.a11y_shared.push_command(ui::A11yCommand::SetValue {
+            action_id: "edit-slider:0".into(),
+            value: 0.75,
+        });
+        poll_a11y_commands(&mut app);
+        assert!(app.history.current().adj.exposure_ev > 0.0);
     }
 }

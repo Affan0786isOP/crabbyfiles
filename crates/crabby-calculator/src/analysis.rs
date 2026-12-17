@@ -545,6 +545,125 @@ pub fn binomial_cdf(n: u32, k: u32, p: f64) -> Option<f64> {
     Some(total.min(1.0))
 }
 
+fn sorted_finite(values: &[f64]) -> Option<Vec<f64>> {
+    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(sorted)
+}
+
+/// Percentile value (type-7, same definition as quartiles):
+/// `percentile(values, 90.0)` is the 90th percentile. `None`
+/// for empty/non-finite data or p outside 0..=100.
+pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
+    if !(0.0..=100.0).contains(&p) {
+        return None;
+    }
+    let sorted = sorted_finite(values)?;
+    Some(quantile_sorted(&sorted, p / 100.0))
+}
+
+/// Trimmed mean: mean after dropping `proportion` of values
+/// from each tail (0.1 drops the lowest and highest 10%,
+/// floor per tail). `None` unless 0 <= proportion < 0.5 and
+/// at least one value remains.
+pub fn trimmed_mean(values: &[f64], proportion: f64) -> Option<f64> {
+    if !(0.0..0.5).contains(&proportion) {
+        return None;
+    }
+    let sorted = sorted_finite(values)?;
+    let trim = (sorted.len() as f64 * proportion).floor() as usize;
+    let kept = &sorted[trim..sorted.len() - trim];
+    if kept.is_empty() {
+        return None;
+    }
+    Some(kept.iter().sum::<f64>() / kept.len() as f64)
+}
+
+/// Median absolute deviation (raw MAD, not scaled by 1.4826):
+/// median of |value - median|. Robust spread companion to IQR.
+pub fn median_absolute_deviation(values: &[f64]) -> Option<f64> {
+    let sorted = sorted_finite(values)?;
+    let median = quantile_sorted(&sorted, 0.5);
+    let deviations: Vec<f64> = values.iter().map(|v| (v - median).abs()).collect();
+    let deviations = sorted_finite(&deviations)?;
+    Some(quantile_sorted(&deviations, 0.5))
+}
+
+/// Standard error of the mean: sample stdev / sqrt(count).
+/// `None` for fewer than two values.
+pub fn standard_error_mean(values: &[f64]) -> Option<f64> {
+    let s = summarize(values)?;
+    s.stdev_sample.map(|sd| sd / (s.count as f64).sqrt())
+}
+
+/// Weighted mean with non-negative weights and positive total
+/// weight. Lengths must match; all inputs finite.
+pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
+    if values.is_empty()
+        || values.len() != weights.len()
+        || values.iter().any(|v| !v.is_finite())
+        || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
+    {
+        return None;
+    }
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    Some(
+        values
+            .iter()
+            .zip(weights.iter())
+            .map(|(v, w)| v * w)
+            .sum::<f64>()
+            / total,
+    )
+}
+
+fn average_ranks(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| {
+        values[a]
+            .partial_cmp(&values[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut ranks = vec![0.0; values.len()];
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && values[order[j]] == values[order[i]] {
+            j += 1;
+        }
+        // Average of the 1-based ranks i+1..=j for the tie group.
+        let rank = (i + 1 + j) as f64 / 2.0;
+        for &idx in &order[i..j] {
+            ranks[idx] = rank;
+        }
+        i = j;
+    }
+    ranks
+}
+
+/// Spearman rank correlation (-1..=1), average ranks for ties.
+/// `None` for mismatched/short/non-finite data or when either
+/// side is constant (ranks have zero variance).
+pub fn spearman_correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    if xs.len() != ys.len() || xs.len() < 2 || xs.iter().chain(ys.iter()).any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (rx, ry) = (average_ranks(xs), average_ranks(ys));
+    let reg = linear_regression(&rx, &ry)?;
+    // linear_regression reports r = 0 for constant y; Spearman
+    // is undefined there, so refuse instead.
+    if ry.iter().all(|v| *v == ry[0]) {
+        return None;
+    }
+    Some(reg.r)
+}
+
 /// Geometric mean; `None` unless every value is positive.
 pub fn geometric_mean(values: &[f64]) -> Option<f64> {
     if values.is_empty() || values.iter().any(|v| *v <= 0.0 || !v.is_finite()) {
@@ -712,7 +831,69 @@ mod tests {
         let total: f64 = (0..=100).map(|k| binomial_pmf(100, k, 0.3).unwrap()).sum();
         assert!((total - 1.0).abs() < 1e-9, "{total}");
         close(geometric_mean(&[2.0, 8.0]).unwrap(), 4.0);
+        assert!(harmonic_mean(&[0.0, 1.0]).is_none());
         close(harmonic_mean(&[2.0, 2.0]).unwrap(), 2.0);
         assert!(geometric_mean(&[1.0, -1.0]).is_none());
+    }
+
+    #[test]
+    fn percentiles_trimmed_mad_sem_weighted_spearman() {
+        let one_to_ten: Vec<f64> = (1..=10).map(|v| v as f64).collect();
+        // Type-7: p90 position 8.1 -> 9.1, p10 -> 1.9.
+        close(percentile(&one_to_ten, 90.0).unwrap(), 9.1);
+        close(percentile(&one_to_ten, 10.0).unwrap(), 1.9);
+        close(percentile(&one_to_ten, 50.0).unwrap(), 5.5);
+        close(percentile(&one_to_ten, 0.0).unwrap(), 1.0);
+        close(percentile(&one_to_ten, 100.0).unwrap(), 10.0);
+        assert!(percentile(&one_to_ten, 100.1).is_none());
+        assert!(percentile(&[], 50.0).is_none());
+        assert!(percentile(&[1.0, f64::NAN], 50.0).is_none());
+
+        // 10% trim of 11 values drops 1 and 100, mean of 2..=10.
+        let mut with_outlier = one_to_ten.clone();
+        with_outlier.push(100.0);
+        close(trimmed_mean(&with_outlier, 0.1).unwrap(), 6.0);
+        close(trimmed_mean(&with_outlier, 0.0).unwrap(), 155.0 / 11.0);
+        assert!(trimmed_mean(&with_outlier, 0.5).is_none());
+        assert!(trimmed_mean(&with_outlier, -0.1).is_none());
+
+        // Textbook set: median 4.5, median |deviation| 0.5.
+        close(
+            median_absolute_deviation(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap(),
+            0.5,
+        );
+        close(median_absolute_deviation(&[7.0]).unwrap(), 0.0);
+        assert!(median_absolute_deviation(&[]).is_none());
+
+        // Sample stdev sqrt(32/7) over sqrt(8) = sqrt(4/7).
+        close(
+            standard_error_mean(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap(),
+            (4.0f64 / 7.0).sqrt(),
+        );
+        assert!(standard_error_mean(&[3.0]).is_none());
+
+        close(weighted_mean(&[10.0, 20.0], &[3.0, 1.0]).unwrap(), 12.5);
+        close(weighted_mean(&[10.0, 20.0], &[0.0, 2.0]).unwrap(), 20.0);
+        assert!(weighted_mean(&[10.0], &[0.0]).is_none());
+        assert!(weighted_mean(&[10.0, 20.0], &[1.0, -1.0]).is_none());
+        assert!(weighted_mean(&[10.0], &[1.0, 1.0]).is_none());
+
+        // Monotonic but nonlinear: Spearman 1 where Pearson < 1.
+        close(
+            spearman_correlation(&[1.0, 2.0, 3.0, 4.0], &[1.0, 4.0, 9.0, 16.0]).unwrap(),
+            1.0,
+        );
+        close(
+            spearman_correlation(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]).unwrap(),
+            -1.0,
+        );
+        // Ties get average ranks: r = 4.5 / sqrt(4.5 * 5).
+        close(
+            spearman_correlation(&[1.0, 2.0, 2.0, 3.0], &[1.0, 2.0, 3.0, 4.0]).unwrap(),
+            4.5 / 22.5f64.sqrt(),
+        );
+        assert!(spearman_correlation(&[1.0, 1.0], &[1.0, 2.0]).is_none());
+        assert!(spearman_correlation(&[1.0, 2.0], &[2.0, 2.0]).is_none());
+        assert!(spearman_correlation(&[1.0], &[1.0]).is_none());
     }
 }
