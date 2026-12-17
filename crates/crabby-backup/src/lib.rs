@@ -2668,7 +2668,9 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_BACKUP_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (env CRABBY_BACKUP_RENDER works too)
+                   (env CRABBY_BACKUP_RENDER works too;
+                   CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+                   restore-empty|verified picks the state)
   --once           Print the demo job list to stdout and exit
   --daemon-once <jobs-file>
                    Run every due job from the jobs file once and
