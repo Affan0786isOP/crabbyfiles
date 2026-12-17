@@ -15,20 +15,16 @@
 //! stored entries, including split-volume sets: opening any
 //! `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole set
 //! from beside it (a missing volume is reported by name), and
-//! split stored entries reassemble across volumes;
-//! compressed/encrypted RAR entries report an honest unsupported
-//! error (the RAR algorithm is unpublished). Extraction restores
-//! stored modification times (files as written, explicit
-//! directories deepest-first after children; entries with no
-//! stored time untouched); stamps the platform/filesystem cannot
-//! store exactly are named in the status line, never silently
-//! claimed as restored.
+//! split stored entries reassemble across volumes; compressed
+//! RAR entries report an honest unsupported error (the RAR
+//! algorithm is unpublished), and encrypted RAR entries need
+//! the Crabby Archive password prompt (this browser has none).
 
 use crate::*;
 use crabby_core::archive::{
-    create_contained_dir, detect_format, extract_archive_with_report, list_archive, prepare_dest,
+    create_contained_dir, detect_format, extract_archive, list_archive, prepare_dest,
     read_archive_entry, write_contained_file, ArchiveEntry, ArchiveFormat, ExtractionBudget,
-    ExtractionReport, MtimeRestorer, ZipWriter,
+    ZipWriter,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 use crabby_core::tar::{gzip, TarWriter};
@@ -391,8 +387,7 @@ impl CompressFormat {
 
 /// Extract the selected rows (files and/or folder subtrees, given by
 /// normalized full path) from virtual directory `dir` into `dest`,
-/// preserving names below `dir`. Returns the extraction report
-/// (files written plus modification-time accounting); symlink and
+/// preserving names below `dir`. Returns files written; symlink and
 /// unsafe entries are skipped. Existing files are overwritten.
 pub(crate) fn extract_selected(
     read: &dyn Fn(usize) -> Result<Vec<u8>, String>,
@@ -400,7 +395,7 @@ pub(crate) fn extract_selected(
     dir: &str,
     selected: &HashSet<String>,
     dest: &Path,
-) -> Result<ExtractionReport, String> {
+) -> Result<Vec<PathBuf>, String> {
     let dest = prepare_dest(dest).map_err(|e| e.to_string())?;
     let prefix = if dir.is_empty() {
         String::new()
@@ -433,11 +428,9 @@ pub(crate) fn extract_selected(
         chosen.push((index, entry, rest.to_string()));
     }
     let mut written = Vec::new();
-    let mut mtimes = MtimeRestorer::new();
     for (index, entry, rest) in chosen {
         if entry.is_dir {
-            let path = create_contained_dir(&dest, &rest).map_err(|e| e.to_string())?;
-            mtimes.dir(&path, entry.modified_unix);
+            create_contained_dir(&dest, &rest).map_err(|e| e.to_string())?;
         } else {
             // Non-regular entries (tar devices/fifos) error here and
             // are skipped rather than aborting the whole extract.
@@ -449,17 +442,10 @@ pub(crate) fn extract_selected(
                 // declared size, so refuse rather than write more.
                 return Err(format!("archive entry size mismatch: {}", entry.name));
             }
-            let path = write_contained_file(&dest, &rest, &bytes).map_err(|e| e.to_string())?;
-            mtimes.file(&path, entry.modified_unix);
-            written.push(path);
+            written.push(write_contained_file(&dest, &rest, &bytes).map_err(|e| e.to_string())?);
         }
     }
-    let (mtimes_restored, mtime_warnings) = mtimes.finish();
-    Ok(ExtractionReport {
-        written,
-        mtimes_restored,
-        mtime_warnings,
-    })
+    Ok(written)
 }
 
 /// Extract everything under `dest` via the core extractor (which
@@ -470,12 +456,12 @@ pub(crate) fn extract_all(
     entries: &[ArchiveEntry],
     dest: &Path,
     rar_set: Option<&crabby_core::rar::RarVolumeSet>,
-) -> Result<ExtractionReport, String> {
+) -> Result<Vec<PathBuf>, String> {
     // A complete RAR volume set extracts through core's set
     // extractor (split stored entries reassemble across volumes,
     // with zip-slip/budget/CRC pre-checks before writing).
     if let Some(set) = rar_set {
-        return set.extract_with_report(dest).map_err(|e| e.to_string());
+        return set.extract(dest).map_err(|e| e.to_string());
     }
     if entries.len() == 1 && !entries[0].is_dir {
         let name = normalize_entry_name(&entries[0].name)
@@ -485,17 +471,11 @@ pub(crate) fn extract_all(
             .map_err(|e| e.to_string())?;
         let dest = prepare_dest(dest).map_err(|e| e.to_string())?;
         let bytes = read_archive_entry(data, 0).map_err(|e| e.to_string())?;
-        let path = write_contained_file(&dest, &name, &bytes).map_err(|e| e.to_string())?;
-        let mut mtimes = MtimeRestorer::new();
-        mtimes.file(&path, entries[0].modified_unix);
-        let (mtimes_restored, mtime_warnings) = mtimes.finish();
-        return Ok(ExtractionReport {
-            written: vec![path],
-            mtimes_restored,
-            mtime_warnings,
-        });
+        return Ok(vec![
+            write_contained_file(&dest, &name, &bytes).map_err(|e| e.to_string())?
+        ]);
     }
-    extract_archive_with_report(data, dest).map_err(|e| e.to_string())
+    extract_archive(data, dest).map_err(|e| e.to_string())
 }
 
 // ---- session -------------------------------------------------------------
@@ -879,19 +859,14 @@ impl App {
             )
         };
         match result {
-            Ok(report) => {
-                let warning = report.mtime_warning_summary();
-                let written = report.written;
-                let mut msg = crate::i18n::tf(
+            Ok(written) => {
+                let msg = crate::i18n::tf(
                     "archive.extracted_to",
                     &[
                         ("count", &crate::i18n::fmt_int(written.len() as i64)),
                         ("path", &dest.display().to_string()),
                     ],
                 );
-                if let Some(warning) = warning {
-                    msg = format!("{msg} — {warning}");
-                }
                 if let Some(s) = &mut self.archive.session {
                     s.status = msg.clone();
                 }
@@ -974,21 +949,17 @@ impl App {
             base
         };
         match extract_all(&data, &entries, &dest, rar_set.as_ref()) {
-            Ok(report) => {
+            Ok(written) => {
                 self.reload();
-                self.tab().selected = report.written.iter().cloned().collect();
-                let mut status = crate::i18n::tf(
+                self.tab().selected = written.iter().cloned().collect();
+                self.tab().status = crate::i18n::tf(
                     "archive.extracted_from",
                     &[
-                        ("count", &crate::i18n::fmt_int(report.written.len() as i64)),
+                        ("count", &crate::i18n::fmt_int(written.len() as i64)),
                         ("name", &name),
                         ("path", &dest.display().to_string()),
                     ],
                 );
-                if let Some(warning) = report.mtime_warning_summary() {
-                    status = format!("{status} — {warning}");
-                }
-                self.tab().status = status;
             }
             Err(e) => {
                 self.tab().status =
@@ -1581,19 +1552,7 @@ mod tests {
                 &out,
             )
             .unwrap();
-            assert_eq!(written.written.len(), 2);
-            assert!(written.mtime_warnings.is_empty(), "{tag}");
-            // Stored mtime restored to disk, odd second included.
-            let disk_mtime = |path: &Path| {
-                std::fs::metadata(path)
-                    .unwrap()
-                    .modified()
-                    .unwrap()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-            };
-            assert_eq!(disk_mtime(&out.join("proj/a.txt")), 1_709_251_199, "{tag}");
+            assert_eq!(written.len(), 2);
             assert_eq!(
                 std::fs::read(out.join("proj/sub/b.txt")).unwrap(),
                 b"nested"
@@ -1611,7 +1570,7 @@ mod tests {
                 &out2,
             )
             .unwrap();
-            assert_eq!(written.written.len(), 1);
+            assert_eq!(written.len(), 1);
             assert_eq!(
                 std::fs::read(out2.join("a.txt")).unwrap(),
                 b"hello hello hello"
@@ -1620,10 +1579,8 @@ mod tests {
             // Extract all.
             let out3 = dir.join(format!("all-{tag}"));
             let written = extract_all(&data, &entries, &out3, None).unwrap();
-            assert_eq!(written.written.len(), 3);
-            assert!(written.mtime_warnings.is_empty(), "{tag}");
-            assert_eq!(disk_mtime(&out3.join("proj/a.txt")), 1_709_251_199, "{tag}");
-            assert_eq!(disk_mtime(&out3.join("loose.md")), 1_700_000_000, "{tag}");
+            assert_eq!(written.len(), 3);
+            assert!(out3.join("loose.md").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
