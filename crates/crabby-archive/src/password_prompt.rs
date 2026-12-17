@@ -38,7 +38,7 @@ pub fn scrub_password(bytes: &mut [u8]) {
 
 /// Whether `err` is the model asking for a password (encrypted
 /// entry/header, none supplied). The GUI prompts on exactly
-/// this; undecryptable formats (ZIP strong, compressed RAR)
+/// this; undecryptable formats (ZIP strong, solid RAR)
 /// refuse with a
 /// different message and must NOT prompt for a password that
 /// cannot help.
