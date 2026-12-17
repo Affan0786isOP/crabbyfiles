@@ -142,7 +142,12 @@ right; click an entry to reuse its result.
   graph functions (additive v1 records, atomic save).
 - `agent` — semantic facade: `evaluate` / `convert` /
   `history` / `memory` reads, `clear_history` / `set_memory`
-  control behind permissions + confirmation, audit trail.
+  control behind permissions + confirmation, bounded audit
+  trail (1024 entries, dropped count, caller text sanitised
+  and capped). Agent expressions are capped at 4 KiB and a
+  recursion depth of 64 counting parenthesis nesting plus
+  unary/power/bare-function chains; conversions and the
+  memory register refuse non-finite values/results.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests
