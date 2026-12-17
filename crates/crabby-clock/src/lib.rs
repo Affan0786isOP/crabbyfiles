@@ -25,13 +25,13 @@ pub use dst::{
     next_transition, resolve_local, rule_for_city, DstRule, LocalResolution,
 };
 pub use model::{
-    day_part, missed_alarms, parse_duration, relative_day_label, search_cities, Alarm,
-    CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch, TimerState, WorldCity,
-    TIMER_PRESETS, WORLD_CITIES,
+    day_part, missed_alarms, parse_duration, pinned_first, relative_day_label, search_cities,
+    Alarm, CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch, TimerState,
+    WorldCity, TIMER_PRESETS, WORLD_CITIES,
 };
 pub use persist::{
     deserialize_alarms, deserialize_store, load_alarms, load_store, save_alarms, save_store,
-    serialize_alarms, serialize_store, Store,
+    save_store_full, serialize_alarms, serialize_store, serialize_store_full, ClockPrefs, Store,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{
