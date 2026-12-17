@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notes Leap-1 finalization (2026-12-17)
+- **Notes**: folder sync transport wired (manifest +
+  hash-verified content-addressed blobs, three-way merge,
+  conflict copies, tombstone deletes, sync-state sidecar;
+  GUI Library panel + `--sync-folder`), import picker
+  (any folder path in Library panel, `--import-dir`;
+  empty keeps `crabby-notes-import/` default), En/Fr/De/Es
+  chrome i18n (`--locale`), `apps/notes/app.toml` finalized
+  (long description, keywords, honest limits), new
+  sync/locale-fr screenshot trios, stale exact-duplicate
+  depth/overnight4 trios removed, import/library/scale
+  trios recaptured. Limits: no network sync protocol, sync
+  folder not encrypted by the app, screen-reader proof owed.
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
