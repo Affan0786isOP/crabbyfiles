@@ -581,7 +581,8 @@ fn facade_audit_reports_surface_gaps() {
             "calendar.send_invitation",
             "backup.plan_restore",
             "shell.request_screenshot",
-            "eventviewer.load"
+            "eventviewer.load",
+            "eventviewer.apply_view"
         ]
     );
     assert!(
