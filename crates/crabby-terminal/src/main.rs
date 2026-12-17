@@ -10,6 +10,7 @@
 //! Keys: Ctrl+Shift+T new tab · Ctrl+Shift+W close tab ·
 //!       Ctrl+Tab / Ctrl+Shift+Tab cycle · Alt+1..9 jump ·
 //!       Ctrl+Shift+F find in scrollback (Enter/Shift+Enter step,
+//!       Alt+C cycles smart/match/ignore case, Alt+W whole word,
 //!       Esc closes) · Ctrl+Shift+L cycle Light/Dark/Glass theme ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
@@ -55,7 +56,7 @@
 //! font with a status notice (screenshot QA);
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
-//! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|
+//! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|find-options|
 //! shell-exited|truecolor|block-selection|settings|xtwinops seeds
 //! chrome focus / those
 //! screenshot-QA states (issue #11);
@@ -84,7 +85,9 @@ use crabby_terminal::persistence::{
     MIN_FONT_SIZE,
 };
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
-use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
+use crabby_terminal::search::{
+    find_matches_with, first_at_or_after, step, CaseMode, SearchMatch, SearchOptions,
+};
 use crabby_terminal::selection::{
     paste_submits, word_range, CellPos, PaneId, Selection, SelectionMode,
 };
@@ -222,6 +225,8 @@ struct App {
     find_query: String,
     find_matches: Vec<SearchMatch>,
     find_current: Option<usize>,
+    find_case: CaseMode,
+    find_whole_word: bool,
     find_tab: usize,
     /// Drag/word text selection in one pane (selection.rs).
     selection: Option<Selection>,
@@ -269,6 +274,8 @@ impl App {
             find_query: String::new(),
             find_matches: Vec::new(),
             find_current: None,
+            find_case: CaseMode::Smart,
+            find_whole_word: false,
             find_tab: 0,
             selection: None,
             font_size: FONT_SIZE,
@@ -306,7 +313,14 @@ impl App {
             return;
         };
         let top = tab.top_line();
-        self.find_matches = find_matches(&tab.search_lines(), &self.find_query);
+        self.find_matches = find_matches_with(
+            &tab.search_lines(),
+            &self.find_query,
+            SearchOptions {
+                case: self.find_case,
+                whole_word: self.find_whole_word,
+            },
+        );
         if jump {
             self.find_current = first_at_or_after(&self.find_matches, top);
             if let Some(m) = self
@@ -353,6 +367,20 @@ impl App {
                 }
                 self.find_open = true;
                 self.find_query = "atlantis".into();
+                self.refresh_find(true);
+                self.blink_on = true;
+                true
+            }
+            "find-options" => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ cargo test -p crabby-terminal\r\nerror: mismatched types\r\nError: unused variable\r\nerrors: 2, error_code E0308\r\nerror: aborting due to previous error\r\n$ ",
+                    );
+                }
+                self.find_open = true;
+                self.find_query = "error".into();
+                self.find_case = CaseMode::Sensitive;
+                self.find_whole_word = true;
                 self.refresh_find(true);
                 self.blink_on = true;
                 true
@@ -535,6 +563,14 @@ impl App {
             "pane-close" => {
                 self.close_split();
                 self.selection = None;
+            }
+            "find-case" => {
+                self.find_case = self.find_case.cycle();
+                self.refresh_find(true);
+            }
+            "find-word" => {
+                self.find_whole_word = !self.find_whole_word;
+                self.refresh_find(true);
             }
             "find-prev" => self.step_find(false),
             "find-next" => self.step_find(true),
@@ -912,19 +948,19 @@ fn pane_bg(theme: &Theme) -> Color {
     }
 }
 
-/// Find card geometry: (card, prev, next, close).
-fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect) {
-    let cw = 430.0f32.min(w - 24.0);
+/// Find card geometry: (card, case, word, prev, next, close).
+fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+    let cw = 506.0f32.min(w - 24.0);
     let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 48.0);
     let btn = |i: f32| {
         Rect::new(
-            card.right() - 12.0 - (3.0 - i) * 38.0,
+            card.right() - 12.0 - (5.0 - i) * 38.0,
             card.y() + 8.0,
             32.0,
             32.0,
         )
     };
-    (card, btn(0.0), btn(1.0), btn(2.0))
+    (card, btn(0.0), btn(1.0), btn(2.0), btn(3.0), btn(4.0))
 }
 
 fn split_rect(i: usize, w: f32) -> Rect {
@@ -1370,7 +1406,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         // Find card (Windows Terminal style, top-right).
         if app.find_open {
-            let (card, prev, next, close) = find_layout(w);
+            let (card, case_btn, word_btn, prev, next, close) = find_layout(w);
             p.shadow(
                 card,
                 10.0,
@@ -1383,7 +1419,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let field = Rect::new(
                 card.x() + 10.0,
                 card.y() + 8.0,
-                prev.x() - card.x() - 18.0,
+                case_btn.x() - card.x() - 18.0,
                 32.0,
             );
             p.rounded_rect(field, 6.0, t.content);
@@ -1452,6 +1488,53 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 (close, "find-close", "Close find"),
             ] {
                 app.hits.push_semantic(r, id, HitMeta::button(name));
+            }
+            app.hits.push_semantic(
+                case_btn,
+                "find-case",
+                HitMeta::button(format!(
+                    "Find case: {} (Alt+C cycles smart, match, ignore)",
+                    app.find_case.label()
+                ))
+                .role(Role::ToggleButton)
+                .checked(app.find_case == CaseMode::Sensitive)
+                .shortcut("Alt+C"),
+            );
+            app.hits.push_semantic(
+                word_btn,
+                "find-word",
+                HitMeta::button("Match whole word (Alt+W)")
+                    .role(Role::ToggleButton)
+                    .checked(app.find_whole_word)
+                    .shortcut("Alt+W"),
+            );
+            // Toggle buttons: accent fill when active (sensitive
+            // case / whole word); smart case shows muted Aa.
+            for (r, label, active) in [
+                (case_btn, "Aa", app.find_case == CaseMode::Sensitive),
+                (word_btn, "W", app.find_whole_word),
+            ] {
+                if active {
+                    p.rounded_rect(r, 6.0, ACCENT);
+                } else if r.contains(app.hover) {
+                    p.rounded_rect(r, 6.0, t.surface_hover);
+                }
+                let size = if label == "Aa" { 12.0 } else { 13.0 };
+                let tw = text.width(label, size);
+                text.draw(
+                    &mut p,
+                    label,
+                    r.center().x - tw / 2.0,
+                    r.center().y + 4.5,
+                    size,
+                    if active {
+                        Color::WHITE
+                    } else if label == "Aa" && app.find_case == CaseMode::Insensitive {
+                        t.text_faint
+                    } else {
+                        t.text
+                    },
+                );
             }
             for (r, label) in [(prev, "\u{2039}"), (next, "\u{203a}"), (close, "\u{d7}")] {
                 if r.contains(app.hover) {
@@ -2156,7 +2239,17 @@ fn click(
         return true;
     }
     if app.find_open {
-        let (card, prev, next, close) = find_layout(w);
+        let (card, case_btn, word_btn, prev, next, close) = find_layout(w);
+        if case_btn.contains(pt) {
+            app.a11y.pointer_focus("find-case");
+            app.activate("find-case", cols, rows);
+            return true;
+        }
+        if word_btn.contains(pt) {
+            app.a11y.pointer_focus("find-word");
+            app.activate("find-word", cols, rows);
+            return true;
+        }
         if prev.contains(pt) {
             app.a11y.pointer_focus("find-prev");
             app.step_find(false);
@@ -3252,6 +3345,16 @@ fn main() {
                             app.step_find(!modifiers.shift);
                             handled = true;
                         }
+                        Key::Char(c) if modifiers.alt && c.eq_ignore_ascii_case(&'c') => {
+                            app.find_case = app.find_case.cycle();
+                            app.refresh_find(true);
+                            handled = true;
+                        }
+                        Key::Char(c) if modifiers.alt && c.eq_ignore_ascii_case(&'w') => {
+                            app.find_whole_word = !app.find_whole_word;
+                            app.refresh_find(true);
+                            handled = true;
+                        }
                         _ => {}
                     }
                 }
@@ -3403,6 +3506,8 @@ mod a11y_wiring_tests {
             "profile:bash",
             "pane:primary",
             "find-query",
+            "find-case",
+            "find-word",
             "find-prev",
             "find-next",
             "find-close",
@@ -3515,6 +3620,8 @@ mod tests {
             find_query: String::new(),
             find_matches: Vec::new(),
             find_current: None,
+            find_case: CaseMode::Smart,
+            find_whole_word: false,
             find_tab: 0,
             selection: None,
             font_size: FONT_SIZE,
@@ -3539,6 +3646,16 @@ mod tests {
         assert_eq!(app.find_query, "atlantis");
         assert!(app.find_matches.is_empty());
         assert_eq!(app.find_current, None);
+
+        let mut app = test_app();
+        assert!(app.apply_render_state("find-options"));
+        assert!(app.find_open);
+        assert_eq!(app.find_case, CaseMode::Sensitive);
+        assert!(app.find_whole_word);
+        // Whole-word + sensitive: the two bare "error" lines,
+        // not Error/errors/error_code.
+        assert_eq!(app.find_matches.len(), 3, "{:?}", app.find_matches);
+        assert!(app.find_current.is_some());
 
         let mut app = test_app();
         assert!(app.apply_render_state("shell-exited"));
