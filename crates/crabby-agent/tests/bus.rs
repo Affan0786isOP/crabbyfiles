@@ -295,7 +295,7 @@ fn suite_actions_and_registry_listing() {
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
     // 346-action catalog stays host-side (registry.descriptors;
-    // 346 + 4 Text Editor whole-app verbs replace_all_regex/
+    // 319 + 4 Text Editor whole-app verbs replace_all_regex/
     // sort_lines/trim_trailing_whitespace/document_stats,
     // +2 PDF list_attachments/extract_attachment, +1 Archive
     // health, +1 Image Viewer read_color_profile, +8 Mail

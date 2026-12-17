@@ -4126,56 +4126,6 @@ impl BackupApp {
     }
 }
 
-fn backup_job_json(job: &crabby_backup::BackupJob) -> Json {
-    Json::obj(vec![
-        ("id", Json::s(&job.id)),
-        ("name", Json::s(&job.name)),
-        ("sources", paths_json(&job.sources)),
-        ("destination", Json::s(job.destination.to_string_lossy())),
-        ("enabled", Json::Bool(job.enabled)),
-    ])
-}
-
-fn backup_draft(args: &Json) -> Result<crabby_backup::JobDraft, BusError> {
-    let hour = opt_u64(args, "hour").unwrap_or(2) as u8;
-    let minute = opt_u64(args, "minute").unwrap_or(0) as u8;
-    let schedule = match opt_str(args, "schedule").unwrap_or("daily") {
-        "manual" => crabby_backup::Schedule::Manual,
-        "hourly" => crabby_backup::Schedule::Hourly,
-        "daily" => crabby_backup::Schedule::Daily { hour, minute },
-        "weekly" => crabby_backup::Schedule::Weekly {
-            weekday: opt_u64(args, "weekday").unwrap_or(0) as u8,
-            hour,
-            minute,
-        },
-        other => {
-            return Err(BusError::InvalidInput {
-                reason: format!("schedule must be manual|hourly|daily|weekly, got {other:?}"),
-            })
-        }
-    };
-    let mut draft = crabby_backup::JobDraft {
-        editing_id: None,
-        name: arg_str(args, "name")?.to_string(),
-        sources: str_arr(args, "sources")?
-            .into_iter()
-            .map(PathBuf::from)
-            .collect(),
-        destination: PathBuf::from(arg_str(args, "destination")?),
-        schedule,
-        retention: crabby_backup::Retention {
-            keep_last: opt_u64(args, "keep_last").unwrap_or(7) as usize,
-            keep_days: opt_u64(args, "keep_days").or(Some(30)),
-        },
-        enabled: opt_bool(args, "enabled", true),
-        excludes: Vec::new(),
-    };
-    if args.get("excludes").is_some() {
-        draft.excludes = str_arr(args, "excludes")?;
-    }
-    Ok(draft)
-}
-
 impl SemanticApp for BackupApp {
     fn app_id(&self) -> &'static str {
         "backup"
@@ -4204,44 +4154,28 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
-                verb(
+                // Job management verbs: catalogued by the
+                // facade, gated there by can_manage_jobs
+                // (false on this bus until a host opts in).
+                destructive(
                     "create_job",
-                    true,
                     &[
                         ("name", "string", true),
-                        ("sources", "array", true),
                         ("destination", "string", true),
-                        ("schedule", "string", false),
-                        ("hour", "integer", false),
-                        ("minute", "integer", false),
-                        ("weekday", "integer", false),
-                        ("keep_last", "integer", false),
-                        ("keep_days", "integer", false),
-                        ("enabled", "boolean", false),
-                        ("excludes", "array", false),
+                        ("source", "string", false),
                     ],
                 ),
-                verb(
+                destructive(
                     "update_job",
-                    true,
                     &[
                         ("job_id", "string", true),
                         ("name", "string", true),
-                        ("sources", "array", true),
                         ("destination", "string", true),
-                        ("schedule", "string", false),
-                        ("hour", "integer", false),
-                        ("minute", "integer", false),
-                        ("weekday", "integer", false),
-                        ("keep_last", "integer", false),
-                        ("keep_days", "integer", false),
-                        ("enabled", "boolean", false),
-                        ("excludes", "array", false),
+                        ("source", "string", false),
                     ],
                 ),
-                verb(
+                destructive(
                     "set_job_enabled",
-                    true,
                     &[("job_id", "string", true), ("enabled", "boolean", true)],
                 ),
                 destructive("delete_job", &[("job_id", "string", true)]),
@@ -4487,26 +4421,27 @@ impl SemanticApp for BackupApp {
                     "restored files are not undoable via the bus",
                 )
             }
-            "create_job" => {
-                let draft = backup_draft(args)?;
-                let job = self
-                    .api
-                    .create_job(&draft, confirmed, now)
-                    .map_err(classify)?;
+            "create_job" | "update_job" => {
+                // Facade gates on can_manage_jobs (deny by
+                // default on this bus) before validating.
+                let draft = crabby_backup::JobDraft {
+                    name: arg_str(args, "name")?.to_string(),
+                    sources: opt_str(args, "source")
+                        .map(|src| vec![PathBuf::from(src)])
+                        .unwrap_or_default(),
+                    destination: PathBuf::from(arg_str(args, "destination")?),
+                    ..Default::default()
+                };
+                let job = if action == "create_job" {
+                    self.api.create_job(&draft, confirmed, now)
+                } else {
+                    self.api
+                        .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
+                }
+                .map_err(classify)?;
                 ok_mutated(
-                    Json::obj(vec![("job", backup_job_json(&job))]),
-                    "delete_job removes the job; no snapshot data exists yet",
-                )
-            }
-            "update_job" => {
-                let draft = backup_draft(args)?;
-                let job = self
-                    .api
-                    .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("job", backup_job_json(&job))]),
-                    "edit again to revert; snapshot data was not moved",
+                    Json::obj(vec![("id", Json::s(&job.id)), ("name", Json::s(&job.name))]),
+                    "job list change; snapshot data untouched",
                 )
             }
             "set_job_enabled" => {
@@ -4520,7 +4455,10 @@ impl SemanticApp for BackupApp {
                     )
                     .map_err(classify)?;
                 ok_mutated(
-                    Json::obj(vec![("job", backup_job_json(&job))]),
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("enabled", Json::Bool(job.enabled)),
+                    ]),
                     "toggle back to revert",
                 )
             }
@@ -4530,8 +4468,8 @@ impl SemanticApp for BackupApp {
                     .delete_job(arg_str(args, "job_id")?, confirmed, now)
                     .map_err(classify)?;
                 ok_mutated(
-                    Json::obj(vec![("job", backup_job_json(&job))]),
-                    "re-create the job to reattach its snapshots; snapshot data stays on disk",
+                    Json::obj(vec![("id", Json::s(&job.id))]),
+                    "snapshots under the destination stay on disk",
                 )
             }
             "apply_retention" => {

@@ -584,6 +584,8 @@ impl TaskManagerApp {
                 can_read_cmdline: caps.task_read_cmdline,
                 can_control: true,
                 can_kill: caps.task_kill,
+                can_suspend: false,
+                can_priority: false,
                 require_confirmation: true,
             }),
         }
@@ -638,6 +640,15 @@ impl SemanticApp for TaskManagerApp {
                 ("pid", "integer", true),
                 ("expected_name", "string", true),
             ]))),
+            "resume_process" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+            ]))),
+            "step_priority" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+                ("raise", "boolean", true),
+            ]))),
             "set_priority" => Some(destructive(schema(&[
                 ("pid", "integer", true),
                 ("expected_name", "string", true),
@@ -661,6 +672,17 @@ impl SemanticApp for TaskManagerApp {
                 "Suspend pid {} ({:?}) (SIGSTOP on Unix, NtSuspendProcess on Windows); exact pid+name rechecked, undo resumes it",
                 arg_u64(args, "pid")?,
                 arg_str(args, "expected_name")?
+            ),
+            "resume_process" => format!(
+                "Resume pid {} ({:?}); exact pid+name rechecked before signalling",
+                arg_u64(args, "pid")?,
+                arg_str(args, "expected_name")?
+            ),
+            "step_priority" => format!(
+                "Step pid {} ({:?}) priority {}; exact pid+name rechecked",
+                arg_u64(args, "pid")?,
+                arg_str(args, "expected_name")?,
+                if opt_bool(args, "raise", true) { "up" } else { "down" }
             ),
             "set_priority" => format!(
                 "Set pid {} ({:?}) nice to {} (Windows: mapped to a priority class); exact pid+name rechecked, undo restores the previous nice where readable",
@@ -854,6 +876,52 @@ impl SemanticApp for TaskManagerApp {
                         Some("previous nice value unreadable; no undo token".into()),
                     )),
                 }
+            }
+            "resume_process" => {
+                let pid = arg_u64(args, "pid")? as u32;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let msg = self
+                    .api
+                    .resume_process(pid, &name, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("pid", Json::Num(pid as f64)),
+                        ("message", Json::s(msg)),
+                    ]),
+                    None,
+                    None,
+                ))
+            }
+            "step_priority" => {
+                let pid = arg_u64(args, "pid")? as u32;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let raise = opt_bool(args, "raise", true);
+                let step = self
+                    .api
+                    .step_priority(pid, &name, raise, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("pid", Json::Num(pid as f64)),
+                        ("raise", Json::Bool(raise)),
+                        (
+                            "previous_nice",
+                            step.previous_nice
+                                .map(|n| Json::Num(n as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "new_nice",
+                            step.new_nice
+                                .map(|n| Json::Num(n as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("message", Json::s(&step.message)),
+                    ]),
+                    None,
+                    None,
+                ))
             }
             other => Err(BusError::UnknownAction {
                 id: format!("task_manager.{other}"),
