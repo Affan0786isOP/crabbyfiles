@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Explorer Windows OLE drag-out, 2026-12-16)
+- **Explorer (Windows)**: drag-out to other applications via OLE
+  `DoDragDrop` (previously Windows had drag-in only and reported
+  drag-out unsupported). New `platform::windows_drag` model + COM
+  objects: `IDropSource` (Escape cancels, button release drops,
+  default cursors), `IDataObject` offering `CF_HDROP`,
+  `FileGroupDescriptorW` + `FileContents` (real files and
+  virtual-file entries; contents capped at 256 MiB), and
+  `Preferred DropEffect`; `Performed DropEffect` `SetData` is
+  recorded, advise sinks honestly refused. Copy only, matching
+  X11/Wayland/macOS. The model/COM layer compiles on every OS
+  and is unit-tested on Linux (10 new tests); only `HGLOBAL`
+  allocation and the modal `DoDragDrop` driver are
+  `cfg(windows)`, type-checked for `x86_64-pc-windows-gnu`
+  (platform + app). No real-Windows drop has been tested yet;
+  that smoke test is still owed. No UI change, no new
+  dependencies.
+
 ### Added / Fixed (core-suite integration round 2, 2026-12-16)
 - Merged 15 core-suite branches into main: Backup empty-dir
   records + job-list paging; Browser regex named groups /
