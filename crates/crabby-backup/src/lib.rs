@@ -2122,12 +2122,68 @@ pub struct RunReport {
     pub skipped_excluded: usize,
 }
 
+/// Phase of a running backup, reported through
+/// [`run_backup_with_progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupPhase {
+    Scanning,
+    Ingesting,
+    WritingManifest,
+    Done,
+}
+
+/// Progress snapshot for a running backup. `files_done` /
+/// `bytes_done` count files fully ingested (or reused);
+/// `current` is the manifest-relative path being ingested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupProgress {
+    pub phase: BackupPhase,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: String,
+}
+
+impl BackupProgress {
+    /// 0.0..=1.0 by bytes (by files when total bytes is 0).
+    pub fn fraction(&self) -> f64 {
+        if self.phase == BackupPhase::Done {
+            return 1.0;
+        }
+        if self.bytes_total > 0 {
+            (self.bytes_done as f64 / self.bytes_total as f64).clamp(0.0, 1.0)
+        } else if self.files_total > 0 {
+            (self.files_done as f64 / self.files_total as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Run one backup now. Creates a new snapshot even if nothing
 /// changed (the manifest is the record that the sources were checked
 /// and matched). Content goes to the job's chunk store ([`dedup`]);
 /// unchanged files reuse the previous snapshot's chunk references
 /// when those chunks are still present.
 pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
+    run_backup_with_progress(job, now_unix, &mut |_| true)
+}
+
+/// [`run_backup`] with progress reporting and cooperative
+/// cancellation: the callback runs after the scan, before each
+/// file ingest, and before the manifest lands; returning
+/// `false` cancels. A cancelled backup keeps no snapshot: the
+/// `.partial-` folder is removed, the failure is recorded in
+/// history, and chunks already written stay unreferenced for
+/// plan-first GC (never an implicit delete). Cancellation is
+/// checked between files, so one huge file ingests to
+/// completion before a cancel takes effect.
+pub fn run_backup_with_progress(
+    job: &BackupJob,
+    now_unix: u64,
+    progress: &mut dyn FnMut(&BackupProgress) -> bool,
+) -> Result<RunReport> {
     job.validate()?;
     if !job.enabled {
         return invalid(format!("job {:?} is disabled", job.name));
@@ -2137,7 +2193,19 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     // with the owner named instead of racing the chunk store.
     // Released on every return path by drop.
     let _job_lock = JobLock::acquire_for_job(job, "backup")?;
+    if !progress(&BackupProgress {
+        phase: BackupPhase::Scanning,
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        current: String::new(),
+    }) {
+        return invalid(format!("backup of {:?} cancelled", job.name));
+    }
     let scan = scan_sources(job)?;
+    let files_total = scan.files.len();
+    let bytes_total: u64 = scan.files.iter().map(|(f, _)| f.size).sum();
     let previous = list_snapshots(job).into_iter().last();
     let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
     let diff = diff_against_with_dirs(
@@ -2178,8 +2246,11 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
                  symlinks: &mut Vec<SymlinkEntry>,
                  stats: &mut dedup::IngestStats,
                  copied_files: &mut usize,
-                 fully_deduped_files: &mut usize|
+                 fully_deduped_files: &mut usize,
+                 progress: &mut dyn FnMut(&BackupProgress) -> bool|
      -> Result<()> {
+        let mut files_done = 0usize;
+        let mut bytes_done = 0u64;
         for dir in &scan.empty_dirs {
             fs::create_dir_all(files_root.join(dir))?;
         }
@@ -2197,6 +2268,18 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
             link.stored = made.is_ok();
         }
         for ((_, src), entry) in scan.files.iter().zip(current.iter_mut()) {
+            if !progress(&BackupProgress {
+                phase: BackupPhase::Ingesting,
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+                current: entry.rel_path.clone(),
+            }) {
+                return invalid(format!("backup of {:?} cancelled", job.name));
+            }
+            files_done += 1;
+            bytes_done += entry.size;
             // Unchanged file whose previous references are still
             // in the store: reuse them without re-reading the
             // source. A missing chunk falls through to ingest,
@@ -2245,6 +2328,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         &mut stats,
         &mut copied_files,
         &mut fully_deduped_files,
+        progress,
     ) {
         // Best-effort cleanup of the partial we just created.
         // Chunks already written stay in the store unreferenced;
@@ -2265,6 +2349,29 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         return Err(e);
     }
 
+    if !progress(&BackupProgress {
+        phase: BackupPhase::WritingManifest,
+        files_done: files_total,
+        files_total,
+        bytes_done: bytes_total,
+        bytes_total,
+        current: String::new(),
+    }) {
+        let _ = fs::remove_dir_all(&partial);
+        let _ = append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::BackupFailed,
+                snapshot_id: snapshot_id.clone(),
+                files: 0,
+                bytes: 0,
+                message: format!("backup of {:?} cancelled", job.name),
+            },
+        );
+        return invalid(format!("backup of {:?} cancelled", job.name));
+    }
     let manifest = SnapshotManifest {
         version: MANIFEST_VERSION,
         snapshot_id: snapshot_id.clone(),
@@ -2305,6 +2412,14 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         .iter()
         .filter(|f| f.hardlink_of.is_some())
         .count();
+    let _ = progress(&BackupProgress {
+        phase: BackupPhase::Done,
+        files_done: files_total,
+        files_total,
+        bytes_done: bytes_total,
+        bytes_total,
+        current: String::new(),
+    });
     Ok(RunReport {
         snapshot_id,
         snapshot_dir,
@@ -5034,6 +5149,55 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_reports_phases_and_cancel_keeps_no_snapshot() {
+        let dir = TempDir::new("progress");
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..3 {
+            fs::write(src.join(format!("f{i}.txt")), format!("content {i}")).unwrap();
+        }
+        let job = BackupJob::new("Docs", vec![src], dir.path().join("dest"));
+        // Full run: phases in order, monotonic files_done, Done last.
+        let mut seen: Vec<BackupProgress> = Vec::new();
+        let report = run_backup_with_progress(&job, 1_700_000_000, &mut |p| {
+            seen.push(p.clone());
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.first().unwrap().phase, BackupPhase::Scanning);
+        assert_eq!(seen.last().unwrap().phase, BackupPhase::Done);
+        assert_eq!(seen.last().unwrap().fraction(), 1.0);
+        assert!(seen
+            .iter()
+            .any(|p| p.phase == BackupPhase::Ingesting && p.files_total == 3));
+        assert_eq!(list_snapshots(&job).len(), 1);
+        assert_eq!(report.snapshot_id, list_snapshots(&job)[0].id);
+        // Cancel at first ingest: error, no new snapshot, no
+        // partial left, failure in history.
+        let err = run_backup_with_progress(&job, 1_700_003_600, &mut |p| {
+            p.phase != BackupPhase::Ingesting
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(list_snapshots(&job).len(), 1);
+        let leftovers: Vec<String> = fs::read_dir(job.snapshots_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".partial-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(load_history(&job.job_dir())
+            .iter()
+            .any(|e| e.event == HistoryEvent::BackupFailed
+                && e.message.contains("cancelled")));
+        // Cancel before scan: also no snapshot.
+        assert!(run_backup_with_progress(&job, 1_700_007_200, &mut |_| false).is_err());
+        assert_eq!(list_snapshots(&job).len(), 1);
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
