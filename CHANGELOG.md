@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Tasks Leap-1 finalization (2026-12-17)
+- **Task Manager i18n depth**: actions, confirmations, column
+  headers, search prompts, startup enable/disable and short
+  status labels now translated En/Fr/De/Es (was tabs/labels
+  only); locale-fr trio recaptured. Longer status sentences,
+  OS errors and the shared suite header remain English.
+- **Manifest**: `apps/tasks/app.toml` finalized — accent
+  confirmed, long copy hand-written in the crate README,
+  honest Windows/macOS/i18n limits recorded.
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
