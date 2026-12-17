@@ -2083,34 +2083,97 @@ pub fn tree_prefs_path_from_env(
     Some(config.join("crabby").join("task-manager.conf"))
 }
 
+/// Largest preferences file read or overwritten. Real files
+/// are a few KiB; anything larger is corrupt or hostile.
+pub const MAX_TREE_PREFS_BYTES: u64 = 256 * 1024;
+
 /// Load preferences; a missing or unreadable file is simply
-/// the defaults (first run), never an error dialog.
+/// the defaults (first run), never an error dialog. An
+/// oversized or non-UTF-8 file also loads as defaults, but
+/// [`save_tree_prefs`] then refuses to overwrite it, so the
+/// original is never silently destroyed.
 pub fn load_tree_prefs(path: &std::path::Path) -> TreePrefs {
-    // Bounded read: a corrupt or hostile prefs file cannot
-    // make the app materialise an unbounded string.
+    // Bounded read of a regular file only (opening a FIFO
+    // could block): a corrupt or hostile prefs file cannot
+    // make the app materialise an unbounded string, and an
+    // oversized file is not silently truncated-and-parsed.
     use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return TreePrefs::default();
+    };
+    if !meta.is_file() || meta.len() > MAX_TREE_PREFS_BYTES {
+        return TreePrefs::default();
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return TreePrefs::default();
     };
-    let mut text = String::new();
-    if file.take(256 * 1024).read_to_string(&mut text).is_err() {
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_TREE_PREFS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_TREE_PREFS_BYTES
+    {
         return TreePrefs::default();
     }
-    parse_tree_prefs(&text)
+    match String::from_utf8(bytes) {
+        Ok(text) => parse_tree_prefs(&text),
+        Err(_) => TreePrefs::default(),
+    }
 }
 
 /// Save preferences, creating the config directory. Errors
 /// are returned for the status line; saving is best-effort
 /// and must never block the toggle that triggered it.
+///
+/// The write is atomic (unique `create_new` temp, fsync,
+/// rename — see `startup::write_atomic`), so a planted temp
+/// symlink is never followed and a crash cannot tear the
+/// file. An existing oversized, non-UTF-8 or unreadable
+/// preferences file is *not* overwritten: load fell back to
+/// defaults for it, and saving those defaults would destroy
+/// the original. The error tells the user to move it aside.
 pub fn save_tree_prefs(path: &std::path::Path, prefs: &TreePrefs) -> Result<(), String> {
+    use std::io::Read;
+    if let Ok(meta) = path.symlink_metadata() {
+        if meta.file_type().is_file() {
+            // Regular file: only overwrite what load could
+            // actually have read back.
+            let readable = meta.len() <= MAX_TREE_PREFS_BYTES
+                && std::fs::File::open(path)
+                    .and_then(|f| {
+                        let mut bytes = Vec::new();
+                        f.take(MAX_TREE_PREFS_BYTES + 1).read_to_end(&mut bytes)?;
+                        Ok(bytes)
+                    })
+                    .map(|bytes| {
+                        bytes.len() as u64 <= MAX_TREE_PREFS_BYTES
+                            && std::str::from_utf8(&bytes).is_ok()
+                    })
+                    .unwrap_or(false);
+            if !readable {
+                return Err(format!(
+                    "not overwriting {}: it is oversized, unreadable or not UTF-8, \
+                     so preferences loaded as defaults; move it aside to save new ones",
+                    path.display()
+                ));
+            }
+        } else if !meta.file_type().is_symlink() {
+            return Err(format!(
+                "not overwriting {}: it is not a regular file",
+                path.display()
+            ));
+        }
+        // A symlink at the prefs path is replaced by the
+        // atomic rename itself; its target is never written.
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
         }
     }
-    std::fs::write(path, serialize_tree_prefs(prefs))
-        .map_err(|e| format!("could not write {}: {e}", path.display()))
+    crate::startup::write_atomic(path, &serialize_tree_prefs(prefs))
 }
 
 // ---------- snapshot export (CSV / JSON) ----------
@@ -3415,6 +3478,69 @@ mod tests {
             load_tree_prefs(std::path::Path::new("/nonexistent-dir-xyz/tm.conf")),
             TreePrefs::default()
         );
+    }
+
+    #[test]
+    fn tree_prefs_save_atomic_and_corrupt_no_clobber() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-tm-prefs-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("task-manager.conf");
+        let prefs = TreePrefs {
+            tree_mode: true,
+            ..Default::default()
+        };
+        // New file: written atomically, owner-only on Unix.
+        save_tree_prefs(&path, &prefs).unwrap();
+        assert_eq!(load_tree_prefs(&path), prefs);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // Existing regular file's mode is preserved.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            save_tree_prefs(&path, &TreePrefs::default()).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+        // Corrupt (non-UTF-8): load is defaults, save refuses
+        // and the original bytes survive.
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        assert_eq!(load_tree_prefs(&path), TreePrefs::default());
+        let err = save_tree_prefs(&path, &prefs).unwrap_err();
+        assert!(err.contains("not overwriting"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00, 0x01]);
+        // Oversized: same refusal, byte-identical.
+        let big = vec![b'x'; (MAX_TREE_PREFS_BYTES + 1) as usize];
+        std::fs::write(&path, &big).unwrap();
+        assert_eq!(load_tree_prefs(&path), TreePrefs::default());
+        assert!(save_tree_prefs(&path, &prefs).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), big);
+        #[cfg(unix)]
+        {
+            // Planted predictable-temp symlink is never followed.
+            std::fs::remove_file(&path).unwrap();
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep me\n").unwrap();
+            let planted = dir.join(format!(
+                ".task-manager.conf.crabby-tmp-{}",
+                std::process::id()
+            ));
+            std::os::unix::fs::symlink(&victim, &planted).unwrap();
+            save_tree_prefs(&path, &prefs).unwrap();
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+            assert_eq!(load_tree_prefs(&path), prefs);
+            // Symlink at the prefs path itself: replaced, target
+            // untouched.
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&victim, &path).unwrap();
+            save_tree_prefs(&path, &TreePrefs::default()).unwrap();
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+            assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
