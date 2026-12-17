@@ -11,8 +11,20 @@
 //! World-clock DST uses current rule families (US/EU/AU/NZ),
 //! not a full timezone database. Honest limit, labelled in the
 //! window: alarms ring only while Crabby Clock is running.
+//!
+//! Keyboard / assistive tech: Tab and Shift+Tab move through
+//! every control (theme switcher, tab strip, then the active
+//! tab's controls) with a visible focus ring; arrow keys move
+//! within the tab strip and between controls; Enter or Space
+//! activates the focused control. Controls register accessible
+//! names/roles/states via `push_semantic`, so the same registry
+//! serves pointer, keyboard and the semantics tree, which is
+//! published to the AT-SPI bridge on Unix (issue #9: Orca
+//! screen-reader pass) so AT can browse roles and invoke
+//! actions. Not yet verified with a real screen reader.
 
 use crabby_suite_ui::chrome;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -32,7 +44,7 @@ use crabby_clock::{
     save_store, DayPart,
 };
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -78,6 +90,12 @@ struct App {
     tab: usize,
     hover: Point,
     hits: Hits,
+    /// Keyboard focus / semantics / high-contrast wiring over
+    /// the shared hit registry (see `crabby_suite_ui::a11y`).
+    a11y: SuiteA11y,
+    /// Bridge rendezvous: published tree snapshot + AT command
+    /// queue (AT-SPI on Unix; see issue #9).
+    a11y_shared: ui::A11yShared,
     status: String,
     demo: bool,
     time: TimeSource,
@@ -132,6 +150,8 @@ impl App {
             tab: 0,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
             status: String::new(),
             demo,
             time,
@@ -358,7 +378,187 @@ impl App {
             self.focus_label = false;
             return;
         };
+        // Focus follows the pointer so a following Tab continues
+        // from the clicked control (ring stays suppressed for
+        // pointer modality unless always-visible is set).
+        self.a11y.pointer_focus(&id);
         self.activate(&id);
+    }
+
+    /// Keyboard routing: Tab/Shift+Tab/arrows/Home/End move
+    /// focus through the registered controls, Enter/Space
+    /// activates the focused one. Text fields keep their
+    /// editing keys, and the legacy shortcuts (Space start/
+    /// pause, L lap) still work when nothing is focused.
+    /// Returns true when the key was consumed.
+    fn handle_key(&mut self, key: PKey, modifiers: Modifiers) -> bool {
+        let editing = self.city_search_focus || self.focus_label;
+        match key {
+            PKey::Backspace if self.city_search_focus => {
+                self.city_query.pop();
+                true
+            }
+            PKey::Enter if self.city_search_focus => {
+                if let Some((i, _)) = self.visible_cities().first().copied() {
+                    self.activate(&format!("city:{i}"));
+                }
+                self.city_search_focus = false;
+                true
+            }
+            PKey::Backspace if self.focus_label => {
+                self.edit_label.pop();
+                true
+            }
+            PKey::Enter if self.focus_label => {
+                self.focus_label = false;
+                self.save_edited_alarm();
+                true
+            }
+            PKey::Escape => {
+                self.focus_label = false;
+                self.city_search_focus = false;
+                true
+            }
+            PKey::Tab => {
+                // Tabbing onto the tab strip must not switch
+                // tabs; only arrowing inside it activates.
+                let _ = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                true
+            }
+            PKey::Left | PKey::Right | PKey::Up | PKey::Down | PKey::Home | PKey::End
+                if !editing =>
+            {
+                let nav = match key {
+                    PKey::Left => A11yKey::Left,
+                    PKey::Right => A11yKey::Right,
+                    PKey::Up => A11yKey::Up,
+                    PKey::Down => A11yKey::Down,
+                    PKey::Home => A11yKey::Home,
+                    _ => A11yKey::End,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            PKey::Enter | PKey::Space if !editing => {
+                let outcome = self.a11y.handle_key(if key == PKey::Enter {
+                    A11yKey::Enter
+                } else {
+                    A11yKey::Space
+                });
+                match outcome {
+                    A11yKeyOutcome::Activate(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    // Nothing focused: keep the legacy Space
+                    // start/pause shortcut on stopwatch/focus.
+                    _ if key == PKey::Space => match self.tab {
+                        1 => {
+                            self.activate("sw-toggle");
+                            true
+                        }
+                        4 => {
+                            self.activate("focus-toggle");
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            PKey::Char(c) if !editing => match (self.tab, c) {
+                (1, 'l') | (1, 'L') => {
+                    self.activate("sw-lap");
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Automatic activation for the tab strip: arrowing onto a
+    /// tab selects it, matching the platform tab pattern.
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            if id.starts_with("tab:") {
+                self.activate(&id);
+            }
+        }
+    }
+
+    /// Drain AT commands queued by the bridge (AT-SPI Action /
+    /// EditableText / Selection, issue #9) and route them
+    /// through the same activation paths as keyboard input, so
+    /// Orca operation cannot diverge from keyboard behaviour.
+    /// Returns true when anything changed.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) && action_id.starts_with("tab:") {
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "city-search" => {
+                        self.city_query = text.chars().take(32).collect();
+                        self.tab = 0;
+                    }
+                    "edit-label" => {
+                        self.edit_label = text.chars().take(48).collect();
+                        self.tab = 3;
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    // Selection containers are the semantic
+                    // groups (Tabs, Theme, World clock cities,
+                    // Repeat days): resolve child index to its
+                    // control id through the published tree.
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Clock", Rect::new(0.0, 0.0, 1180.0, 780.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                // No range values, multi-selection or caret
+                // control in Clock: honestly unhandled rather
+                // than faked (the bridge only advertises the
+                // interfaces the tree supports).
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
     }
 
     fn activate(&mut self, id: &str) {
@@ -682,7 +882,9 @@ impl App {
 // ---------- drawing ----------
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    // Accessibility settings (high contrast, reduced
+    // transparency) resolve through the shared surface.
+    let pal = app.a11y.palette(app.kind);
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
@@ -752,6 +954,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
     );
+    // One registry for pointer, keyboard and AT: sync this
+    // frame's controls, then paint the focus ring on top.
+    app.a11y.sync_hits(&app.hits);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    // Publish the audited snapshot for the AT-SPI bridge
+    // (issue #9). Audit issues are a test concern; publishing
+    // never blocks drawing.
+    if let (Some(node), _issues) = app.a11y.publish("Crabby Clock", Rect::new(0.0, 0.0, w, h)) {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
@@ -852,7 +1064,8 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             br.contains(app.hover),
             13.5,
         );
-        app.hits.push(br, id);
+        app.hits
+            .push_semantic(br, id, HitMeta::button(label.to_string()));
         bx -= 10.0;
     }
 }
@@ -1105,7 +1318,17 @@ fn draw_clock_tab(
         toggle.contains(app.hover),
         13.5,
     );
-    app.hits.push(toggle, "hour12");
+    app.hits.push_semantic(
+        toggle,
+        "hour12",
+        HitMeta::button(if app.hour12 {
+            "12-hour clock"
+        } else {
+            "24-hour clock"
+        })
+        .role(ui::Role::ToggleButton)
+        .checked(app.hour12),
+    );
 
     // World clock: two columns of city cards.
     let wx = x + left_w + 16.0;
@@ -1142,7 +1365,17 @@ fn draw_clock_tab(
         sort_r.contains(app.hover),
         12.0,
     );
-    app.hits.push(sort_r, "sort-offset");
+    app.hits.push_semantic(
+        sort_r,
+        "sort-offset",
+        HitMeta::button(if app.sort_by_offset {
+            "Curated city order"
+        } else {
+            "Sort cities west to east"
+        })
+        .role(ui::Role::ToggleButton)
+        .checked(app.sort_by_offset),
+    );
     // City search field (filters by name or country).
     let search_r = Rect::new(
         wx,
@@ -1182,7 +1415,11 @@ fn draw_clock_tab(
             pal.ink
         },
     );
-    app.hits.push(search_r, "city-search");
+    app.hits.push_semantic(
+        search_r,
+        "city-search",
+        HitMeta::button("Search cities or countries").role(ui::Role::TextField),
+    );
     if !app.city_query.is_empty() {
         let clear_r = Rect::new(search_r.right() + 8.0, y + 28.0, 76.0, 36.0);
         chrome::button(
@@ -1195,7 +1432,11 @@ fn draw_clock_tab(
             clear_r.contains(app.hover),
             13.0,
         );
-        app.hits.push(clear_r, "city-search-clear");
+        app.hits.push_semantic(
+            clear_r,
+            "city-search-clear",
+            HitMeta::button("Clear city search"),
+        );
     }
     let ordered = app.visible_cities();
     if ordered.is_empty() {
@@ -1243,7 +1484,14 @@ fn draw_clock_tab(
         if i == app.selected_city {
             p.border(r, 12.0, 1.8, CRAB);
         }
-        app.hits.push(r, format!("city:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("city:{i}"),
+            HitMeta::button(format!("{}, {}", city.name, city.country))
+                .role(ui::Role::ListItem)
+                .selected(i == app.selected_city)
+                .group("World clock cities"),
+        );
         let (offset_min, is_dst) = effective_offset(city, now);
         let civil = civil_from_unix(now, offset_min);
         day_part_icon(
@@ -1360,7 +1608,18 @@ fn draw_stopwatch_tab(
         start_r.contains(app.hover),
         16.0,
     );
-    app.hits.push(start_r, "sw-toggle");
+    app.hits.push_semantic(
+        start_r,
+        "sw-toggle",
+        HitMeta::button(if app.stopwatch.is_running() {
+            "Pause stopwatch"
+        } else if elapsed > 0 {
+            "Resume stopwatch"
+        } else {
+            "Start stopwatch"
+        })
+        .shortcut("Space"),
+    );
     let lap_r = Rect::new(x + left_w / 2.0 + 12.0, by, bw, 46.0);
     chrome::button(
         text,
@@ -1377,7 +1636,8 @@ fn draw_stopwatch_tab(
         16.0,
     );
     if elapsed > 0 {
-        app.hits.push(lap_r, "sw-lap");
+        app.hits
+            .push_semantic(lap_r, "sw-lap", HitMeta::button("Record lap").shortcut("L"));
     }
     let reset_r = Rect::new(x + left_w / 2.0 - 56.0, by + 58.0, 112.0, 36.0);
     chrome::button(
@@ -1390,7 +1650,8 @@ fn draw_stopwatch_tab(
         reset_r.contains(app.hover),
         14.0,
     );
-    app.hits.push(reset_r, "sw-reset");
+    app.hits
+        .push_semantic(reset_r, "sw-reset", HitMeta::button("Reset stopwatch"));
     if let (Some(fast), Some(slow), Some(avg)) = (
         app.stopwatch.fastest_lap(),
         app.stopwatch.slowest_lap(),
@@ -1562,14 +1823,18 @@ fn draw_timer_tab(
             r.contains(app.hover),
             13.5,
         );
-        app.hits.push(r, format!("preset:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("preset:{i}"),
+            HitMeta::button(format!("Start {label} timer")),
+        );
         cx += bw + 10.0;
     }
     // Custom timer row.
     let cy = y + 82.0;
     text.draw(p, "Custom:", x, cy + 24.0, 14.0, pal.muted);
     let mut cx = x + 76.0;
-    for (label, step) in [("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10)] {
+    for (label, step) in [("-10", -10i64), ("-1", -1), ("+1", 1), ("+10", 10)] {
         let r = Rect::new(cx, cy, 60.0, 36.0);
         chrome::button(
             text,
@@ -1581,7 +1846,15 @@ fn draw_timer_tab(
             r.contains(app.hover),
             13.5,
         );
-        app.hits.push(r, format!("custom-step:{step}"));
+        app.hits.push_semantic(
+            r,
+            format!("custom-step:{step}"),
+            HitMeta::button(format!(
+                "{} custom timer by {} minutes",
+                if step < 0 { "Decrease" } else { "Increase" },
+                step.abs()
+            )),
+        );
         cx += 68.0;
     }
     let value = format!("{} min", app.custom_minutes);
@@ -1598,7 +1871,11 @@ fn draw_timer_tab(
         add_r.contains(app.hover),
         13.5,
     );
-    app.hits.push(add_r, "custom-add");
+    app.hits.push_semantic(
+        add_r,
+        "custom-add",
+        HitMeta::button(format!("Add {} minute timer", app.custom_minutes)),
+    );
 
     // Timer cards grid.
     let gy = cy + 56.0;
@@ -1710,7 +1987,11 @@ fn draw_timer_tab(
                 br.contains(app.hover),
                 13.0,
             );
-            app.hits.push(br, format!("timer-{action}:{}", timer.id));
+            app.hits.push_semantic(
+                br,
+                format!("timer-{action}:{}", timer.id),
+                HitMeta::button(format!("{label} timer {}", timer.label)),
+            );
         }
     }
 }
@@ -1819,7 +2100,15 @@ fn draw_focus_tab(
     ] {
         let r = Rect::new(bx, by, bw, 42.0);
         chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 14.5);
-        app.hits.push(r, id);
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(match id {
+                "focus-toggle" => format!("{label} focus session"),
+                "focus-skip" => "Skip focus phase".to_string(),
+                _ => "Reset focus set".to_string(),
+            }),
+        );
         bx += bw + 12.0;
     }
 
@@ -1873,7 +2162,14 @@ fn draw_focus_tab(
             );
             p.border(r, 8.0, 1.0, pal.border);
             text.draw_center(p, sign, bx + 20.0, cy + 21.0, 15.0, pal.ink, true);
-            app.hits.push(r, format!("focus-step:{key}:{delta}"));
+            app.hits.push_semantic(
+                r,
+                format!("focus-step:{key}:{delta}"),
+                HitMeta::button(format!(
+                    "{} {label} (currently {value})",
+                    if delta < 0 { "Decrease" } else { "Increase" }
+                )),
+            );
             bx += 46.0;
         }
         cy += 48.0;
@@ -2017,7 +2313,13 @@ fn draw_alarms_tab(
             sw.x() + 15.0
         };
         p.circle(Point::new(knob_x, sw.y() + 15.0), 11.0, Color::WHITE);
-        app.hits.push(sw, format!("alarm-toggle:{}", alarm.id));
+        app.hits.push_semantic(
+            sw,
+            format!("alarm-toggle:{}", alarm.id),
+            HitMeta::button(format!("Alarm {} {}", alarm.time_label(), alarm.label))
+                .role(ui::Role::ToggleButton)
+                .checked(alarm.enabled),
+        );
         let edit_r = Rect::new(r.x() + list_w - 172.0, r.y() + 24.0, 72.0, 34.0);
         chrome::button(
             text,
@@ -2029,7 +2331,11 @@ fn draw_alarms_tab(
             edit_r.contains(app.hover),
             13.0,
         );
-        app.hits.push(edit_r, format!("alarm-edit:{}", alarm.id));
+        app.hits.push_semantic(
+            edit_r,
+            format!("alarm-edit:{}", alarm.id),
+            HitMeta::button(format!("Edit alarm {} {}", alarm.time_label(), alarm.label)),
+        );
         let del_r = Rect::new(r.x() + list_w - 92.0, r.y() + 24.0, 84.0, 34.0);
         chrome::button(
             text,
@@ -2041,7 +2347,15 @@ fn draw_alarms_tab(
             del_r.contains(app.hover),
             13.0,
         );
-        app.hits.push(del_r, format!("alarm-delete:{}", alarm.id));
+        app.hits.push_semantic(
+            del_r,
+            format!("alarm-delete:{}", alarm.id),
+            HitMeta::button(format!(
+                "Delete alarm {} {}",
+                alarm.time_label(),
+                alarm.label
+            )),
+        );
         cy += 96.0;
     }
 
@@ -2090,7 +2404,16 @@ fn draw_alarms_tab(
             r.contains(app.hover),
             13.0,
         );
-        app.hits.push(r, id);
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(match id {
+                "edit-hour-up" => "Increase alarm hour",
+                "edit-hour-down" => "Decrease alarm hour",
+                "edit-min-up" => "Increase alarm minutes by 5",
+                _ => "Decrease alarm minutes by 5",
+            }),
+        );
     }
     // Label field.
     text.draw(p, "Label", ex + 18.0, y + 168.0, 13.0, pal.muted);
@@ -2120,7 +2443,11 @@ fn draw_alarms_tab(
             pal.ink
         },
     );
-    app.hits.push(field, "edit-label");
+    app.hits.push_semantic(
+        field,
+        "edit-label",
+        HitMeta::button("Alarm label").role(ui::Role::TextField),
+    );
     // Day toggles (Sunday first to match the model).
     text.draw(p, "Repeat", ex + 18.0, y + 250.0, 13.0, pal.muted);
     let day_labels = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
@@ -2150,7 +2477,25 @@ fn draw_alarms_tab(
             if on { Color::WHITE } else { pal.ink },
             on,
         );
-        app.hits.push(r, format!("edit-day:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("edit-day:{i}"),
+            HitMeta::button(format!(
+                "Repeat on {}",
+                [
+                    "Sunday",
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday",
+                    "Saturday"
+                ][i]
+            ))
+            .role(ui::Role::ToggleButton)
+            .checked(on)
+            .group("Repeat days"),
+        );
     }
     let repeat_note = if app.edit_days.iter().all(|d| !d) {
         "One-shot: rings at the next occurrence, then turns off."
@@ -2217,7 +2562,15 @@ fn draw_alarms_tab(
         save_r.contains(app.hover),
         15.0,
     );
-    app.hits.push(save_r, "edit-save");
+    app.hits.push_semantic(
+        save_r,
+        "edit-save",
+        HitMeta::button(if app.edit_id.is_some() {
+            "Save alarm"
+        } else {
+            "Add alarm"
+        }),
+    );
     let new_r = Rect::new(ex + 18.0, y + h - 50.0, editor_w - 36.0, 36.0);
     chrome::button(
         text,
@@ -2229,7 +2582,8 @@ fn draw_alarms_tab(
         new_r.contains(app.hover),
         13.5,
     );
-    app.hits.push(new_r, "edit-new");
+    app.hits
+        .push_semantic(new_r, "edit-new", HitMeta::button("New alarm"));
 }
 
 // ---------- args + main ----------
@@ -2337,7 +2691,9 @@ full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
-ringing renders those states for screenshots.
+ringing|a11y-focus renders those states for screenshots.
+Keyboard: Tab/Shift+Tab move focus, arrows move within the
+tab strip and between controls, Enter/Space activates.
 ";
 
 fn main() {
@@ -2403,6 +2759,12 @@ fn main() {
                 app.status =
                     "City search: name or country substring, Enter selects first match.".into();
             }
+            Ok("a11y-focus") => {
+                app.tab = 1;
+                app.status =
+                    "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
+                        .into();
+            }
             Ok("ringing") => {
                 app.tab = 3;
                 app.ringing = app
@@ -2418,6 +2780,17 @@ fn main() {
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);
+        if std::env::var("CRABBY_CLOCK_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            // Warm draw registers the controls; Tab through to
+            // the stopwatch Start button so the ring is visible.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("sw-toggle") {
+                    break;
+                }
+                app.handle_key(PKey::Tab, Modifiers::NONE);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
@@ -2443,6 +2816,19 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9): serves the published tree and
+    // queues Action/EditableText/Selection commands back to
+    // the app. Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Explorer.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Clock"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut dirty = true;
     loop {
         // Tick fast enough for centiseconds/second hand, slower idle.
@@ -2490,48 +2876,17 @@ fn main() {
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => {
-                match key {
-                    PKey::Backspace if app.city_search_focus => {
-                        app.city_query.pop();
-                    }
-                    PKey::Enter if app.city_search_focus => {
-                        if let Some((i, _)) = app.visible_cities().first().copied() {
-                            app.activate(&format!("city:{i}"));
-                        }
-                        app.city_search_focus = false;
-                    }
-                    PKey::Backspace if app.focus_label => {
-                        app.edit_label.pop();
-                    }
-                    PKey::Enter if app.focus_label => {
-                        app.focus_label = false;
-                        app.save_edited_alarm();
-                    }
-                    PKey::Escape => {
-                        app.focus_label = false;
-                        app.city_search_focus = false;
-                    }
-                    PKey::Space if !app.focus_label && !app.city_search_focus => match app.tab {
-                        1 => app.activate("sw-toggle"),
-                        4 => app.activate("focus-toggle"),
-                        _ => {}
-                    },
-                    PKey::Char(c) if !app.focus_label && !app.city_search_focus => {
-                        match (app.tab, c) {
-                            (1, 'l') | (1, 'L') => app.activate("sw-lap"),
-                            _ => {}
-                        }
-                    }
-                    PKey::Tab => {
-                        app.tab = (app.tab + 1) % TABS.len();
-                    }
-                    _ => {}
-                }
+                app.handle_key(key, modifiers);
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         app.tick();
         // Clock/stopwatch/timer displays change with time.
@@ -2631,5 +2986,179 @@ mod gui_wiring_tests {
         assert_eq!(deltas.len(), 3);
         assert_eq!(*deltas.iter().min().unwrap(), 0);
         assert!(app.stopwatch.projected_total_ms(10).unwrap() > 0);
+    }
+
+    fn drawn_app(tab: usize) -> App {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.tab = tab;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        app
+    }
+
+    #[test]
+    fn keyboard_tab_arrows_and_activation_parity() {
+        // Stopwatch tab: Tab reaches the controls, Enter/Space
+        // activates the focused one (issue #9 keyboard pass).
+        let mut app = drawn_app(1);
+        let text = Text::load();
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            app.handle_key(PKey::Tab, Modifiers::NONE);
+            // Redraw between keys, as the event loop does: tab
+            // traversal must not switch the active tab.
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert_eq!(app.tab, 1);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+            if app.a11y.focused_id() == Some("sw-toggle") {
+                break;
+            }
+        }
+        assert_eq!(app.a11y.focused_id(), Some("sw-toggle"), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("theme:")), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("tab:")), "{seen:?}");
+        let was_running = app.stopwatch.is_running();
+        assert!(app.handle_key(PKey::Enter, Modifiers::NONE));
+        assert_ne!(app.stopwatch.is_running(), was_running);
+        // Shift+Tab moves backwards.
+        let before = app.a11y.focused_id().unwrap().to_string();
+        app.handle_key(
+            PKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_ne!(app.a11y.focused_id(), Some(before.as_str()));
+        // Legacy Space shortcut still works with nothing focused.
+        let mut fresh = drawn_app(1);
+        let was = fresh.stopwatch.is_running();
+        assert!(fresh.handle_key(PKey::Space, Modifiers::NONE));
+        assert_ne!(fresh.stopwatch.is_running(), was);
+    }
+
+    #[test]
+    fn tab_strip_arrows_select_tab() {
+        let mut app = drawn_app(0);
+        // Tab to the tab strip (theme group is the first stop).
+        for _ in 0..8 {
+            if app.a11y.focused_id() == Some("tab:0") {
+                break;
+            }
+            app.handle_key(PKey::Tab, Modifiers::NONE);
+        }
+        assert_eq!(app.a11y.focused_id(), Some("tab:0"));
+        app.handle_key(PKey::Right, Modifiers::NONE);
+        assert_eq!(app.a11y.focused_id(), Some("tab:1"));
+        assert_eq!(app.tab, 1, "arrowing onto a tab selects it");
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_and_audit() {
+        // Issue #9: the published tree must carry AT-SPI roles
+        // and names Orca can announce, with no audit errors.
+        let app = drawn_app(0);
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Clock", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("published tree");
+        let role_name = |id: &str| {
+            let n = node
+                .find_by_action_id(id)
+                .unwrap_or_else(|| panic!("missing node {id}"));
+            (
+                ui::atspi::AtspiRole::from_role(n.role).name(),
+                n.name.clone(),
+                n.state.selected,
+                n.state.checked,
+            )
+        };
+        assert_eq!(role_name("tab:0").0, "page tab");
+        assert!(role_name("tab:0").2, "active tab selected");
+        assert_eq!(role_name("theme:light").0, "radio button");
+        assert!(role_name("theme:light").3, "active theme checked");
+        assert_eq!(role_name("city-search").0, "entry");
+        assert_eq!(role_name("hour12").0, "toggle button");
+        let city = role_name("city:6");
+        assert_eq!(city.0, "list item");
+        assert!(city.1.contains("New York"), "{}", city.1);
+        // The bridge snapshot is the same tree.
+        let (snapshot, _gen) = app.a11y_shared.snapshot();
+        assert!(snapshot
+            .expect("bridge snapshot")
+            .find_by_action_id("sw-toggle")
+            .is_none());
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        // AT-SPI Action / EditableText / Selection commands
+        // (issue #9) land on the same paths as keyboard input.
+        let mut app = drawn_app(1);
+        let was_running = app.stopwatch.is_running();
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "sw-toggle".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_ne!(app.stopwatch.is_running(), was_running);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "city-search".into(),
+            text: "aus".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.city_query, "aus");
+        assert_eq!(app.tab, 0);
+        // Selection on the Tabs group selects that tab.
+        let mut app = drawn_app(0);
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Tabs".into(),
+            index: 3,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 3);
+        // Focus command on a tab also selects it.
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "tab:2".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 2);
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn every_tab_publishes_named_controls() {
+        // No plain-push controls left in Clock: every registered
+        // hit carries a human accessible name, and every tab's
+        // tree passes the semantics audit without errors.
+        for tab in 0..TABS.len() {
+            let app = drawn_app(tab);
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "tab {tab}: unnamed control {id}");
+                assert!(!meta.label.trim().is_empty(), "tab {tab}: {id}");
+            }
+            let (_node, issues) = app
+                .a11y
+                .publish("Crabby Clock", Rect::new(0.0, 0.0, 1280.0, 820.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "tab {tab}: {issues:?}"
+            );
+        }
     }
 }
