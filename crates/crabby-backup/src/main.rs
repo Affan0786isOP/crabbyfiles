@@ -2190,11 +2190,16 @@ fn main() {
         } else {
             Vec::new()
         };
-        let job = BackupJob::new(
+        let mut job = BackupJob::new(
             name.clone(),
             args.sources.iter().map(PathBuf::from).collect(),
             PathBuf::from(args.destination.as_ref().unwrap()),
         );
+        if !args.excludes.is_empty() {
+            // --exclude replaces the defaults; job.validate()
+            // below rejects a malformed pattern by name.
+            job.excludes = args.excludes.clone();
+        }
         if jobs.iter().any(|j| j.id == job.id) {
             eprintln!("crabby-backup: a job with id {:?} already exists", job.id);
             std::process::exit(2);
