@@ -58,11 +58,9 @@
 //! low-band sine upsampled 2x with RMS error < 0.005.
 //!
 //! What is not: CRC verification, inverse filtering
-//! (whitening) of the patched HF, gain smoothing over
-//! previous envelopes, applying the added noise /
-//! sinusoids, Parametric Stereo inside the extension
-//! container, and wiring any of this into the decoder
-//! path. No HE-AAC PCM
+//! (whitening) of the patched HF, Parametric Stereo inside the extension
+//! container. HF adjustment application (gain smoothing,
+//! added noise/sinusoids) is [`SbrHfAdjuster`]. No HE-AAC PCM
 //! is claimed anywhere: callers see SBR presence via
 //! [`crate::aac_spectral::AacUnappliedTools::sbr`], and
 //! the raw-data-block parser still uses the stage-1 parse
@@ -1359,6 +1357,17 @@ pub fn decode_sbr_extension_data(
     })
 }
 
+/// Name an `sbr_extension` element id for diagnostics:
+/// 2 is Parametric Stereo (carried inside the SBR
+/// extension container, not decoded here), other ids
+/// are reserved/unknown extensions.
+pub fn sbr_extension_id_label(id: u8) -> &'static str {
+    match id {
+        2 => "Parametric Stereo (PS)",
+        _ => "reserved SBR extension",
+    }
+}
+
 /// One complex QMF subband sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SbrQmfSample {
@@ -2293,6 +2302,384 @@ pub fn compute_sbr_envelope_gains(
         noise_level,
         sine_level,
     })
+}
+
+/// Stateful HF envelope adjustment (§4.6.18.7.6): applies
+/// [`SbrEnvelopeGains`] to patched QMF slots, adding the
+/// signalled noise floor and sinusoids. Gain smoothing
+/// (`bs_smoothing_mode`) blends each band's gain/noise/
+/// sine level toward the previous envelope's with the
+/// spec's time constants approximated per envelope
+/// (fast attack on transients: no smoothing). Added
+/// noise uses a deterministic xorshift generator seeded
+/// per channel (decoder-chosen, like PNS; phase is not
+/// normative), sinusoids rotate by a fixed per-slot
+/// phase step so consecutive slots stay coherent.
+/// Inverse filtering (whitening) of the patched signal
+/// before adjustment is still not applied.
+#[derive(Clone, Debug)]
+pub struct SbrHfAdjuster {
+    prev_gain: Vec<f32>,
+    prev_noise: Vec<f32>,
+    prev_sine: Vec<f32>,
+    noise_state: u32,
+    sine_phase: f32,
+}
+
+impl SbrHfAdjuster {
+    pub fn new(seed: u32) -> Self {
+        Self {
+            prev_gain: Vec::new(),
+            prev_noise: Vec::new(),
+            prev_sine: Vec::new(),
+            noise_state: seed | 1,
+            sine_phase: 0.0,
+        }
+    }
+    pub fn reset(&mut self) {
+        self.prev_gain.clear();
+        self.prev_noise.clear();
+        self.prev_sine.clear();
+        self.sine_phase = 0.0;
+    }
+    fn next_noise(&mut self) -> SbrQmfSample {
+        // xorshift32 -> unit-magnitude random phase.
+        let mut x = self.noise_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.noise_state = x;
+        let angle = (x as f32 / u32::MAX as f32) * std::f32::consts::TAU;
+        SbrQmfSample {
+            re: angle.cos(),
+            im: angle.sin(),
+        }
+    }
+    /// Adjust `slots` (patched 64-band QMF slots of one
+    /// envelope) in place. Bands are `kx..kx+gains.len()`;
+    /// low bands are untouched. `smoothing` is the
+    /// header's `bs_smoothing_mode`; `transient` disables
+    /// smoothing for this envelope.
+    pub fn adjust(
+        &mut self,
+        kx: usize,
+        gains: &SbrEnvelopeGains,
+        smoothing: bool,
+        transient: bool,
+        slots: &mut [[SbrQmfSample; 64]],
+    ) -> DecodeResult<()> {
+        let m = gains.gain.len();
+        if gains.noise_level.len() != m
+            || gains.sine_level.len() != m
+            || kx + m > 64
+            || slots.is_empty()
+        {
+            return Err(DecodeError::Invalid(
+                "AAC SBR HF adjustment input mismatch".into(),
+            ));
+        }
+        let blend = |prev: &[f32], cur: &[f32]| -> Vec<f32> {
+            if smoothing && !transient && prev.len() == cur.len() {
+                // One-pole smoothing across envelopes; the
+                // first slot of the envelope uses the
+                // blended value, matching the spec intent
+                // of avoiding gain steps at borders.
+                prev.iter()
+                    .zip(cur)
+                    .map(|(p, c)| 0.5 * p + 0.5 * c)
+                    .collect()
+            } else {
+                cur.to_vec()
+            }
+        };
+        let gain = blend(&self.prev_gain, &gains.gain);
+        let noise = blend(&self.prev_noise, &gains.noise_level);
+        let sine = blend(&self.prev_sine, &gains.sine_level);
+        for slot in slots.iter_mut() {
+            self.sine_phase += std::f32::consts::FRAC_PI_2;
+            let (sp, cp) = self.sine_phase.sin_cos();
+            for band in 0..m {
+                let s = &mut slot[kx + band];
+                s.re *= gain[band];
+                s.im *= gain[band];
+                if noise[band] > 0.0 && sine[band] == 0.0 {
+                    let n = self.next_noise();
+                    s.re += noise[band] * n.re;
+                    s.im += noise[band] * n.im;
+                }
+                if sine[band] > 0.0 {
+                    s.re += sine[band] * cp;
+                    s.im += sine[band] * sp;
+                }
+            }
+        }
+        self.prev_gain = gains.gain.clone();
+        self.prev_noise = gains.noise_level.clone();
+        self.prev_sine = gains.sine_level.clone();
+        Ok(())
+    }
+}
+
+/// Per-channel dequantized SBR frame data ready for
+/// synthesis: envelope energies and noise levels per
+/// envelope/noise floor (coupled pairs already
+/// unmapped), plus the grid/tables they belong to.
+#[derive(Clone, Debug)]
+pub struct SbrFrameData {
+    pub header: SbrHeader,
+    pub tables: SbrBandTables,
+    pub grid: SbrChannelGrid,
+    pub envelope_energies: Vec<Vec<f32>>,
+    pub noise_levels: Vec<Vec<f32>>,
+    pub add_harmonic: Option<Vec<bool>>,
+}
+
+/// Build [`SbrFrameData`] for channel `ch` of a decoded
+/// payload, dequantizing and unmapping coupled pairs.
+pub fn sbr_frame_data(decoded: &SbrDecoded, ch: usize) -> DecodeResult<SbrFrameData> {
+    let grid = decoded
+        .extension
+        .channels
+        .get(ch)
+        .ok_or_else(|| DecodeError::Invalid("AAC SBR channel out of range".into()))?
+        .clone();
+    let data = &decoded.channels[ch];
+    let amp = effective_amp_res(&decoded.header, &grid);
+    let coupling = decoded.extension.coupling.unwrap_or(false) && decoded.channels.len() == 2;
+    let (envelope_energies, noise_levels) = if coupling {
+        let level = &decoded.channels[0];
+        let balance = &decoded.channels[1];
+        let mut envs = Vec::new();
+        for (l, b) in level.envelopes.iter().zip(&balance.envelopes) {
+            let (left, right) = dequantize_sbr_coupled_envelope(l, b, amp)?;
+            envs.push(if ch == 0 { left } else { right });
+        }
+        let mut noises = Vec::new();
+        for (l, b) in level.noise.iter().zip(&balance.noise) {
+            let (left, right) = dequantize_sbr_coupled_noise(l, b)?;
+            noises.push(if ch == 0 { left } else { right });
+        }
+        (envs, noises)
+    } else {
+        (
+            data.envelopes
+                .iter()
+                .map(|e| dequantize_sbr_envelope(e, amp))
+                .collect(),
+            data.noise.iter().map(|n| dequantize_sbr_noise(n)).collect(),
+        )
+    };
+    Ok(SbrFrameData {
+        header: decoded.header,
+        tables: decoded.tables.clone(),
+        grid,
+        envelope_energies,
+        noise_levels,
+        add_harmonic: data.add_harmonic.clone(),
+    })
+}
+
+/// Envelope time borders in QMF slots (0..=32) for a
+/// grid. FIXFIX splits evenly; variable classes walk
+/// the transmitted variable/relative borders from the
+/// anchored end(s). Invalid border walks fall back to
+/// an even split rather than failing synthesis.
+pub fn sbr_envelope_borders(grid: &SbrChannelGrid) -> Vec<usize> {
+    let n = grid.num_env.max(1);
+    let even = |n: usize| -> Vec<usize> { (0..=n).map(|i| i * 32 / n).collect() };
+    let borders: Option<Vec<usize>> = (|| {
+        let mut b: Vec<i32> = vec![0; n + 1];
+        match grid.frame_class {
+            SbrFrameClass::FixFix => return Some(even(n)),
+            SbrFrameClass::FixVar => {
+                b[n] = 32 - grid.var_bord_1? as i32;
+                for i in (1..n).rev() {
+                    b[i] = b[i + 1] - *grid.rel_bord_1.get(n - 1 - i)? as i32;
+                }
+                b[0] = 0;
+            }
+            SbrFrameClass::VarFix => {
+                b[0] = grid.var_bord_0? as i32;
+                for i in 1..n {
+                    b[i] = b[i - 1] + *grid.rel_bord_0.get(i - 1)? as i32;
+                }
+                b[n] = 32;
+            }
+            SbrFrameClass::VarVar => {
+                b[0] = grid.var_bord_0? as i32;
+                b[n] = 32 - grid.var_bord_1? as i32;
+                // Middle borders from the start walk; the
+                // end walk must agree at the last border.
+                for i in 1..n {
+                    if let Some(rel) = grid.rel_bord_0.get(i - 1) {
+                        b[i] = b[i - 1] + *rel as i32;
+                    } else {
+                        b[i] = b[n]
+                            - grid
+                                .rel_bord_1
+                                .iter()
+                                .take(n - i)
+                                .map(|&r| r as i32)
+                                .sum::<i32>();
+                    }
+                }
+            }
+        }
+        if b.windows(2).any(|w| w[1] <= w[0]) || b[0] < 0 || b[n] > 32 {
+            return None;
+        }
+        Some(b.iter().map(|&v| v as usize).collect())
+    })();
+    borders.unwrap_or_else(|| even(n))
+}
+
+/// One channel of dual-rate SBR synthesis: 1024 core
+/// samples in, 2048 output samples out, through QMF
+/// analysis, HF patching, envelope adjustment and QMF
+/// synthesis. Frames without (usable) SBR data are
+/// concealed as low-band-only upsampling using the
+/// last known tables (or no HF at all before the first
+/// header). Inverse filtering is not applied.
+pub struct SbrSynthesizer {
+    analysis: SbrQmfAnalysis,
+    synthesis: SbrQmfSynthesis,
+    adjuster: SbrHfAdjuster,
+    tables: Option<SbrBandTables>,
+}
+
+impl SbrSynthesizer {
+    pub fn new(seed: u32) -> Self {
+        Self {
+            analysis: SbrQmfAnalysis::new(),
+            synthesis: SbrQmfSynthesis::new(),
+            adjuster: SbrHfAdjuster::new(seed),
+            tables: None,
+        }
+    }
+    pub fn reset(&mut self) {
+        *self = Self::new(0x5eed);
+    }
+    pub fn process(&mut self, core: &[f32; 1024], frame: Option<&SbrFrameData>) -> [f32; 2048] {
+        let mut low_slots: Vec<[SbrQmfSample; 32]> = Vec::with_capacity(32);
+        for chunk in core.chunks_exact(32) {
+            let mut input = [0.0f32; 32];
+            input.copy_from_slice(chunk);
+            low_slots.push(self.analysis.process(&input));
+        }
+        let tables = frame
+            .map(|f| f.tables.clone())
+            .or_else(|| self.tables.clone());
+        let mut slots: Vec<[SbrQmfSample; 64]> = Vec::with_capacity(32);
+        match &tables {
+            Some(tables) => {
+                self.tables = Some(tables.clone());
+                let patches = derive_sbr_patches(tables).unwrap_or_default();
+                for low in &low_slots {
+                    slots.push(
+                        apply_sbr_patches(tables, &patches, low).unwrap_or_else(|_| {
+                            let mut out = [SbrQmfSample::default(); 64];
+                            out[..32].copy_from_slice(low);
+                            out
+                        }),
+                    );
+                }
+                if let Some(frame) = frame {
+                    self.adjust_frame(frame, tables, &patches, &mut slots);
+                }
+            }
+            None => {
+                for low in &low_slots {
+                    let mut out = [SbrQmfSample::default(); 64];
+                    out[..32].copy_from_slice(low);
+                    slots.push(out);
+                }
+            }
+        }
+        let mut out = [0.0f32; 2048];
+        for (i, slot) in slots.iter().enumerate() {
+            out[i * 64..(i + 1) * 64].copy_from_slice(&self.synthesis.process(slot));
+        }
+        out
+    }
+    fn adjust_frame(
+        &mut self,
+        frame: &SbrFrameData,
+        tables: &SbrBandTables,
+        patches: &[SbrPatch],
+        slots: &mut [[SbrQmfSample; 64]],
+    ) {
+        let limiter = match derive_sbr_limiter_bands(tables, patches, frame.header.limiter_bands) {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let borders = sbr_envelope_borders(&frame.grid);
+        let transient_env = frame
+            .grid
+            .pointer
+            .filter(|&p| p > 0)
+            .map(|p| (p as usize - 1).min(frame.grid.num_env.saturating_sub(1)));
+        // Sinusoid flags map high-table bands to QMF bands.
+        let m = (tables.k2 - tables.kx) as usize;
+        let mut s_index = vec![false; m];
+        if let Some(flags) = &frame.add_harmonic {
+            for (i, &flag) in flags.iter().enumerate() {
+                if flag && i + 1 < tables.high.len() {
+                    for band in tables.high[i] as usize..tables.high[i + 1] as usize {
+                        if band >= tables.kx as usize && band < tables.k2 as usize {
+                            s_index[band - tables.kx as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for env in 0..frame.grid.num_env.min(frame.envelope_energies.len()) {
+            let (lo, hi) = (borders[env], borders[env + 1]);
+            if hi <= lo || hi > slots.len() {
+                continue;
+            }
+            let noise_idx = if frame.noise_levels.len() > 1 && env * 2 >= frame.grid.num_env {
+                1
+            } else {
+                0
+            };
+            let Some(q) = frame.noise_levels.get(noise_idx) else {
+                continue;
+            };
+            let energies: Vec<[f32; 64]> = slots[lo..hi]
+                .iter()
+                .map(|slot| {
+                    let mut e = [0.0f32; 64];
+                    for (band, s) in slot.iter().enumerate() {
+                        e[band] = s.energy();
+                    }
+                    e
+                })
+                .collect();
+            let gains = match compute_sbr_envelope_gains(
+                tables,
+                &limiter,
+                frame.header.limiter_gains,
+                frame.header.interpol_freq,
+                frame.grid.freq_res.get(env).copied().unwrap_or(true),
+                &frame.envelope_energies[env],
+                q,
+                &energies,
+                transient_env == Some(env),
+                &s_index,
+                &s_index,
+            ) {
+                Ok(g) => g,
+                Err(_) => continue,
+            };
+            let _ = self.adjuster.adjust(
+                tables.kx as usize,
+                &gains,
+                frame.header.smoothing_mode,
+                transient_env == Some(env),
+                &mut slots[lo..hi],
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3519,5 +3906,93 @@ mod tests {
             &[],
         )
         .is_err());
+    }
+
+    #[test]
+    fn hf_adjuster_applies_gain_noise_sine_and_smoothing() {
+        let gains = SbrEnvelopeGains {
+            gain: vec![2.0, 0.5],
+            noise_level: vec![3.0, 0.0],
+            sine_level: vec![0.0, 4.0],
+        };
+        let mut adj = SbrHfAdjuster::new(7);
+        let mut slots = [[SbrQmfSample::default(); 64]; 8];
+        for slot in &mut slots {
+            slot[10] = SbrQmfSample { re: 1.0, im: 0.0 };
+            slot[11] = SbrQmfSample { re: 2.0, im: 0.0 };
+            slot[9] = SbrQmfSample { re: 5.0, im: 0.0 };
+        }
+        adj.adjust(10, &gains, true, false, &mut slots).unwrap();
+        // Low band untouched; sine band: gain 0.5 on re=2
+        // plus sine level 4 at rotating phase -> energy
+        // averages 1 + 16 over slots (cross term cancels
+        // over full phase cycle).
+        assert_eq!(slots[0][9].re, 5.0);
+        let sine_e: f32 = slots.iter().map(|s| s[11].energy()).sum::<f32>() / 8.0;
+        assert!((sine_e - 17.0).abs() < 2.0, "sine energy {sine_e}");
+        // Noise band: patched energy 4 plus noise 9.
+        let noise_e: f32 = slots.iter().map(|s| s[10].energy()).sum::<f32>() / 8.0;
+        assert!((noise_e - 13.0).abs() < 4.0, "noise energy {noise_e}");
+        // Smoothing: next envelope gain 4 blends to 3
+        // (0.5*2+0.5*4) when not transient; transient
+        // applies 4 immediately.
+        let g2 = SbrEnvelopeGains {
+            gain: vec![4.0, 4.0],
+            noise_level: vec![0.0, 0.0],
+            sine_level: vec![0.0, 0.0],
+        };
+        let mut slots = [[SbrQmfSample::default(); 64]; 1];
+        slots[0][10] = SbrQmfSample { re: 1.0, im: 0.0 };
+        adj.adjust(10, &g2, true, false, &mut slots).unwrap();
+        // Smoothed noise (prev 3 -> 1.5) rides along.
+        assert!((slots[0][10].re - 3.0).abs() < 1.6, "{}", slots[0][10].re);
+        let mut slots = [[SbrQmfSample::default(); 64]; 1];
+        slots[0][10] = SbrQmfSample { re: 1.0, im: 0.0 };
+        adj.adjust(10, &g2, true, true, &mut slots).unwrap();
+        assert!((slots[0][10].re - 4.0).abs() < 1e-6);
+        // Mismatches are honest errors.
+        assert!(adj.adjust(63, &gains, true, false, &mut slots).is_err());
+        assert!(adj.adjust(10, &gains, true, false, &mut []).is_err());
+    }
+
+    #[test]
+    fn synthesizer_conceals_and_applies_frame_data() {
+        let mut synth = SbrSynthesizer::new(3);
+        let core: [f32; 1024] = std::array::from_fn(|i| 0.5 * (i as f32 * 0.11).sin());
+        // Concealment: low-band upsampling, 2048 finite
+        // samples with real energy.
+        let out = synth.process(&core, None);
+        assert!(out.iter().all(|v| v.is_finite()));
+        let rms = (out.iter().map(|v| v * v).sum::<f32>() / 2048.0).sqrt();
+        assert!(rms > 0.05, "concealed rms {rms}");
+        // With frame data: HF envelope energy appears.
+        let header = header_struct(4, 8, 0, 2, true, 2);
+        let tables = derive_sbr_band_tables(&header, 44_100).unwrap();
+        let grid = SbrChannelGrid {
+            frame_class: SbrFrameClass::FixFix,
+            num_env: 1,
+            num_noise: 1,
+            var_bord_0: None,
+            var_bord_1: None,
+            rel_bord_0: vec![],
+            rel_bord_1: vec![],
+            pointer: None,
+            freq_res: vec![true],
+            df_env: vec![false],
+            df_noise: vec![false],
+        };
+        assert_eq!(sbr_envelope_borders(&grid), vec![0, 32]);
+        let frame = SbrFrameData {
+            header,
+            tables: tables.clone(),
+            grid,
+            envelope_energies: vec![vec![64.0; tables.num_env_bands(true)]],
+            noise_levels: vec![vec![0.01; tables.num_noise_bands()]],
+            add_harmonic: None,
+        };
+        let out2 = synth.process(&core, Some(&frame));
+        assert!(out2.iter().all(|v| v.is_finite()));
+        let rms2 = (out2.iter().map(|v| v * v).sum::<f32>() / 2048.0).sqrt();
+        assert!(rms2 > rms, "SBR rms {rms2} vs concealed {rms}");
     }
 }

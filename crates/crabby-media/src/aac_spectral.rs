@@ -269,6 +269,11 @@ pub struct AacRawDataBlock {
     /// Stage-1 parsed SBR extension payloads from fill
     /// elements, in stream order (usually zero or one).
     pub sbr: Vec<crate::aac_sbr::SbrExtension>,
+    /// Bit spans of those SBR payloads in the raw block,
+    /// parallel to `sbr`, so a decoder with sample-rate
+    /// and previous-frame state can run stage-2 decoding
+    /// ([`crate::aac_sbr::decode_sbr_extension_data`]).
+    pub sbr_payloads: Vec<SbrPayloadSpan>,
     /// Bits consumed by elements (excluding final padding).
     pub bits_consumed: usize,
     /// Element spans in stream order (see [`AacElementSpan`]).
@@ -278,6 +283,18 @@ pub struct AacRawDataBlock {
     /// ADTS per-block CRC, when present, starts there).
     /// False when parsing stopped by running out of bits.
     pub terminated: bool,
+}
+
+/// Location of one SBR extension payload inside a raw
+/// data block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SbrPayloadSpan {
+    pub start_bit: usize,
+    pub bit_len: usize,
+    /// Channel element the payload belongs to (0 = SCE,
+    /// 1 = CPE), as `id_aac` for the SBR parser.
+    pub id_aac: u8,
+    pub crc: bool,
 }
 
 // ------------------------------------------------------------------
@@ -867,6 +884,7 @@ pub fn decode_raw_data_block_with_state(
     let mut tns_applied = false;
     let mut tools = AacTools::default();
     let mut sbr = Vec::new();
+    let mut sbr_payloads = Vec::new();
     let mut last_channel_element: Option<u8> = None;
     let mut elements: Vec<AacElementSpan> = Vec::new();
     let mut terminated = false;
@@ -1028,6 +1046,12 @@ pub fn decode_raw_data_block_with_state(
                     )?;
                     tools.sbr = true;
                     sbr.push(parsed);
+                    sbr_payloads.push(SbrPayloadSpan {
+                        start_bit: bits.pos,
+                        bit_len: payload_bits,
+                        id_aac,
+                        crc: extension_type == crate::aac_sbr::EXT_SBR_DATA_CRC,
+                    });
                 }
                 bits.get(payload_bits)?;
                 elements.push(AacElementSpan {
@@ -1066,6 +1090,7 @@ pub fn decode_raw_data_block_with_state(
         tns_applied,
         tools,
         sbr,
+        sbr_payloads,
         bits_consumed: bits.pos,
         elements,
         terminated,
