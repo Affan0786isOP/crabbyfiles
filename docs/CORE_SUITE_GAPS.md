@@ -426,16 +426,14 @@ nothing here claims real-Windows/Mac proof.
 4. Explorer: drag-out on unsupported platforms; real-Windows
    proof of the NTFS ACL read/apply path (model + UI landed,
    compile-checked for windows-gnu, never run on Windows).
-5. Task Manager: Windows suspend/resume and set-priority
-   machinery, network/disk I/O counters on unsupported
-   platforms.
-6. Paint: IME composition.
-7. Screenshot thin spots (2026-12-16 counts): Notes 12,
-   Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 13 after this round; gallery 967 PNGs,
-   index recounted.)
-8. Real-hardware verification debt across all apps: Windows
+5. Task Manager: Windows process sampler (suspend/resume +
+   priority machinery landed, compile-checked windows-gnu,
+   no rows to act on yet), network/disk I/O counters display
+   on unsupported platforms.
+6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
+   Task Manager 18, Paint 21 after this round; gallery
+   1015 PNGs, index recounted.
+7. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
     CI (Linux/Windows/macOS/Nix) is the current ceiling.

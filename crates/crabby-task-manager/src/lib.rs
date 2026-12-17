@@ -1716,9 +1716,24 @@ mod tests {
         assert!(msg.contains("SIGSTOP"), "{msg}");
         #[cfg(target_os = "linux")]
         {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next();
-            assert_eq!(state, Some("T"));
+            // SIGSTOP delivery is asynchronous; poll briefly for
+            // the stopped state instead of racing the scheduler.
+            let mut state = None;
+            for _ in 0..200 {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                state = stat
+                    .rsplit_once(')')
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned);
+                if state.as_deref() == Some("T") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(state.as_deref(), Some("T"));
         }
         let msg = kill_process(pid, KillSignal::Cont).expect("resume sleep");
         assert!(msg.contains("SIGCONT"), "{msg}");
