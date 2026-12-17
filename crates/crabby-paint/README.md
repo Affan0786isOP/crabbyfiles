@@ -53,8 +53,12 @@ candidate popup where the backend supplies one; the IME
 commit inserts, Esc cancels the composition only, and
 unconverted preedit is never saved into a text object.
 The font button opens a picker
-over the system family catalog (search, arrow keys, live
-preview rasterized in the chosen face, Use font to apply).
+over the system family catalog (search with a live match
+count, arrow keys, preview rasterized in the chosen face,
+Use font to apply; a search with no matches says so, Enter
+refuses and keeps the picker open instead of applying a
+hidden family, and families omitted from the catalog are
+counted in the status line).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
