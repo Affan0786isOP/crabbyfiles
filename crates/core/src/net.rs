@@ -2,7 +2,8 @@
 //! chunked transfer decoding, Basic auth), a WebDAV client built on it
 //! (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/conditional
 //! PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and bounded recursive listing),
-//! and an FTP client (passive mode, incl. recursive folder
+//! and an FTP client (extended passive mode per RFC 2428 with
+//! classic PASV fallback, incl. recursive folder
 //! upload/download/delete; FEAT discovery with RFC 3659 MLSD
 //! machine-readable listings preferred over locale-shaped LIST
 //! when the server advertises MLST, LIST as the fallback).
@@ -1237,6 +1238,11 @@ pub struct FtpClient {
     mlsd_refused: bool,
     /// True once `OPTS MLST ...` fact selection was attempted.
     mlsd_facts_selected: bool,
+    /// True once EPSV was refused as unimplemented/unsupported
+    /// (500/501/502/504/522); data connections then use classic
+    /// PASV for the rest of the session instead of re-trying EPSV
+    /// before every transfer.
+    epsv_refused: bool,
 }
 
 impl FtpClient {
@@ -1254,6 +1260,7 @@ impl FtpClient {
             features: None,
             mlsd_refused: false,
             mlsd_facts_selected: false,
+            epsv_refused: false,
         };
         let (code, message) = client.read_reply()?;
         if code != 220 {
@@ -1369,7 +1376,32 @@ impl FtpClient {
         Ok(())
     }
 
+    /// Open a passive data connection. EPSV (RFC 2428) is tried
+    /// first: its reply carries only a port, so the data
+    /// connection goes to the control connection's peer address —
+    /// the only form that works over IPv6, and immune to the
+    /// bogus/private IPv4 address a NATted server often puts in a
+    /// PASV tuple. A server that refuses EPSV as unimplemented or
+    /// unsupported (500/501/502/504, or 522 network protocol not
+    /// supported) is remembered and classic PASV serves this and
+    /// every later transfer on the session; any other EPSV error
+    /// (421 closing, a malformed 229, a refused data connect) is
+    /// surfaced, not masked by a PASV retry.
     fn passive_connect(&mut self) -> Result<TcpStream> {
+        if !self.epsv_refused {
+            let (code, message) = self.command("EPSV")?;
+            match code {
+                229 => {
+                    let port = parse_epsv_response(&message)?;
+                    let peer = self.writer.peer_addr()?;
+                    return connect(&peer.ip().to_string(), port, self.timeout);
+                }
+                500 | 501 | 502 | 504 | 522 => {
+                    self.epsv_refused = true;
+                }
+                _ => return Err(NetError::Ftp { code, message }),
+            }
+        }
         let (_, message) = self.expect("PASV", &[227])?;
         let (host, port) = parse_pasv_response(&message)?;
         connect(&host, port, self.timeout)
@@ -2101,6 +2133,42 @@ pub fn parse_pasv_response(message: &str) -> Result<(String, u16)> {
     ))
 }
 
+/// Parse `229 Entering Extended Passive Mode (|||6446|).`
+/// (RFC 2428 §3): inside the parentheses the first character is
+/// the delimiter, the next two fields (network protocol and
+/// address) must be empty, and the last field is the TCP port.
+/// Anything else — a non-empty protocol/address field, a missing
+/// or mismatched delimiter, port 0 or above 65535 — is refused
+/// rather than guessed at.
+pub fn parse_epsv_response(message: &str) -> Result<u16> {
+    let bad = || NetError::Invalid(format!("bad epsv reply: {message}"));
+    let start = message.find('(').ok_or_else(bad)?;
+    let end = message[start..]
+        .find(')')
+        .map(|i| start + i)
+        .ok_or_else(bad)?;
+    let inner = &message[start + 1..end];
+    let mut chars = inner.chars();
+    let delim = chars.next().ok_or_else(bad)?;
+    if delim.is_ascii_digit() || !delim.is_ascii_graphic() {
+        return Err(bad());
+    }
+    // Exactly: delim delim delim <digits> delim, nothing else.
+    let rest = chars.as_str();
+    let port_text = rest
+        .strip_prefix(delim)
+        .and_then(|r| r.strip_prefix(delim))
+        .and_then(|r| r.strip_suffix(delim))
+        .ok_or_else(bad)?;
+    if port_text.is_empty() || !port_text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    match port_text.parse::<u32>() {
+        Ok(port) if (1..=65535).contains(&port) => Ok(port as u16),
+        _ => Err(bad()),
+    }
+}
+
 /// Parse one `LIST` line, Unix (`-rw-r--r-- 1 user group 123 Jan 1 2020
 /// name`) or DOS (`01-01-20  10:00AM <DIR> name`) style.
 pub fn parse_list_line(line: &str) -> Option<FtpEntry> {
@@ -2651,6 +2719,28 @@ mod tests {
         assert_eq!(port, 195 * 256 + 80);
         assert!(parse_pasv_response("no tuple").is_err());
 
+        // EPSV (RFC 2428): port-only reply, delimiter is the first
+        // character inside the parentheses.
+        assert_eq!(
+            parse_epsv_response("Entering Extended Passive Mode (|||6446|).").unwrap(),
+            6446
+        );
+        assert_eq!(parse_epsv_response("(!!!21!)").unwrap(), 21);
+        for bad in [
+            "no tuple",
+            "(|||0|)",     // port 0
+            "(|||65536|)", // port too large
+            "(||6446|)",   // missing a field
+            "(|2||6446|)", // protocol field must be empty
+            "(|||6446)",   // missing closing delimiter
+            "(|||64x6|)",  // non-digit port
+            "(|||6446|extra)",
+            "(1|||6446|)", // digit delimiter
+            "()",
+        ] {
+            assert!(parse_epsv_response(bad).is_err(), "{bad}");
+        }
+
         let file =
             parse_list_line("-rw-r--r--    1 roshan   staff        1234 Dec 13  2026 my file.txt")
                 .unwrap();
@@ -2840,6 +2930,13 @@ mod tests {
         let commands = commands.lock().unwrap();
         assert!(commands.iter().any(|c| c == "USER roshan"));
         assert!(commands.iter().any(|c| c == "PASV"));
+        // This mock refuses EPSV (502): it is tried once, before
+        // the first PASV, then remembered for the whole session
+        // (list + retr + stor above all used PASV after that).
+        assert_eq!(commands.iter().filter(|c| *c == "EPSV").count(), 1);
+        let epsv = commands.iter().position(|c| c == "EPSV").unwrap();
+        let pasv = commands.iter().position(|c| c == "PASV").unwrap();
+        assert!(epsv < pasv);
         assert!(commands.iter().any(|c| c == "STOR upload.bin"));
         assert!(commands.iter().any(|c| c == "RMD Photos"));
         // Rename success: RNTO immediately follows its RNFR.
@@ -2856,6 +2953,108 @@ mod tests {
             .expect("refused RNFR sent");
         assert_eq!(commands[refused + 1], "RMD Empty");
         assert!(!commands.iter().any(|c| c == "RNTO whatever.txt"));
+    }
+
+    /// Mock FTP server whose data connections are EPSV-only:
+    /// PASV is refused 502, so a client that falls back to it
+    /// fails visibly. `epsv_code` other than 229 makes EPSV
+    /// itself answer that code (e.g. 421 closing). Binds IPv6
+    /// loopback when available — the case PASV cannot serve at
+    /// all — and returns the host to connect to.
+    fn mock_ftp_epsv(epsv_code: u16) -> (String, u16, Arc<Mutex<Vec<String>>>) {
+        let (listener, host) = match TcpListener::bind("[::1]:0") {
+            Ok(l) => (l, "::1"),
+            Err(_) => (TcpListener::bind("127.0.0.1:0").unwrap(), "127.0.0.1"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let bind_host = stream.local_addr().unwrap().ip();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "EPSV" {
+                    if epsv_code == 229 {
+                        let dl = TcpListener::bind((bind_host, 0)).unwrap();
+                        let p = dl.local_addr().unwrap().port();
+                        reply(&format!(
+                            "229 Entering Extended Passive Mode (|||{p}|).\r\n"
+                        ));
+                        data_listener = Some(dl);
+                    } else {
+                        reply(&format!("{epsv_code} closing\r\n"));
+                    }
+                } else if line.starts_with("LIST") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(b"-rw-r--r-- 1 a b 5 Dec 13 2026 hello.txt\r\n");
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("RETR ") {
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(b"hello");
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    // PASV included: EPSV-only server.
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (host.to_string(), port, commands)
+    }
+
+    #[test]
+    fn ftp_epsv_preferred_and_pasv_never_sent() {
+        let (host, port, commands) = mock_ftp_epsv(229);
+        let mut ftp = FtpClient::connect(&host, port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let entries = ftp.list(None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        // One EPSV per transfer, no PASV at all.
+        assert_eq!(commands.iter().filter(|c| *c == "EPSV").count(), 2);
+        assert!(!commands.iter().any(|c| c == "PASV"));
+    }
+
+    #[test]
+    fn ftp_epsv_fatal_error_not_masked_by_pasv() {
+        // 421 (service closing) is not an unimplemented-EPSV
+        // refusal: it surfaces as-is and PASV is never attempted.
+        let (host, port, commands) = mock_ftp_epsv(421);
+        let mut ftp = FtpClient::connect(&host, port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let err = ftp.list(None).unwrap_err();
+        assert!(err.to_string().contains("421"), "{err}");
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        assert!(!commands.iter().any(|c| c == "PASV"));
     }
 
     /// Mock FTP server advertising MLST in FEAT. With
