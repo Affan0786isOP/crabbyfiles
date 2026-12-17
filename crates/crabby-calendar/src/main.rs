@@ -149,8 +149,169 @@ struct NewEventForm {
     duration_minutes: i64,
     calendar_idx: usize,
     reminder_minutes: Option<i64>,
+    /// VALARM `REPEAT` count as typed: blank = no repeat
+    /// schedule (clears an imported one), `0` keeps an imported
+    /// `REPEAT:0` round-tripping. Validated against
+    /// `MAX_REMINDER_REPEATS` on save (and live in the hint line).
+    repeat_count: String,
+    /// VALARM `DURATION` interval amount as typed, in
+    /// `repeat_interval_unit`. Only used when `repeat_count` is
+    /// non-blank; validated positive and within
+    /// `MAX_REMINDER_REPEAT_INTERVAL_SECONDS`.
+    repeat_interval_amount: String,
+    repeat_interval_unit: RepeatUnit,
+    /// Keyboard focus: 0 = title, 1 = repeat count,
+    /// 2 = repeat interval amount. Click a row (or Tab) to move.
+    field: usize,
     /// `Some(id)` when editing an existing series/event.
     editing_id: Option<String>,
+}
+
+/// Unit for the repeat-interval amount in the event form. The
+/// core model stores plain seconds; the form decomposes an
+/// imported interval into the largest unit that divides it
+/// evenly, so editing never silently changes the schedule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RepeatUnit {
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+    Weeks,
+}
+
+impl RepeatUnit {
+    fn seconds(self) -> i64 {
+        match self {
+            RepeatUnit::Seconds => 1,
+            RepeatUnit::Minutes => 60,
+            RepeatUnit::Hours => 3_600,
+            RepeatUnit::Days => 86_400,
+            RepeatUnit::Weeks => 604_800,
+        }
+    }
+    fn label(self, amount: i64) -> &'static str {
+        match (self, amount == 1) {
+            (RepeatUnit::Seconds, true) => "second",
+            (RepeatUnit::Seconds, false) => "seconds",
+            (RepeatUnit::Minutes, true) => "minute",
+            (RepeatUnit::Minutes, false) => "minutes",
+            (RepeatUnit::Hours, true) => "hour",
+            (RepeatUnit::Hours, false) => "hours",
+            (RepeatUnit::Days, true) => "day",
+            (RepeatUnit::Days, false) => "days",
+            (RepeatUnit::Weeks, true) => "week",
+            (RepeatUnit::Weeks, false) => "weeks",
+        }
+    }
+    fn next(self) -> RepeatUnit {
+        match self {
+            RepeatUnit::Minutes => RepeatUnit::Hours,
+            RepeatUnit::Hours => RepeatUnit::Days,
+            RepeatUnit::Days => RepeatUnit::Weeks,
+            RepeatUnit::Weeks => RepeatUnit::Seconds,
+            RepeatUnit::Seconds => RepeatUnit::Minutes,
+        }
+    }
+}
+
+/// Form buffers for an existing repeat schedule (blank count,
+/// 5 minutes when there is none, ready to create one).
+fn repeat_form_fields(repeat: Option<ReminderRepeat>) -> (String, String, RepeatUnit) {
+    let Some(repeat) = repeat else {
+        return (String::new(), "5".into(), RepeatUnit::Minutes);
+    };
+    let interval = repeat.interval_seconds.max(1);
+    let unit = [
+        RepeatUnit::Weeks,
+        RepeatUnit::Days,
+        RepeatUnit::Hours,
+        RepeatUnit::Minutes,
+    ]
+    .into_iter()
+    .find(|u| interval % u.seconds() == 0)
+    .unwrap_or(RepeatUnit::Seconds);
+    (
+        repeat.count.to_string(),
+        (interval / unit.seconds()).to_string(),
+        unit,
+    )
+}
+
+/// Build the form's relative reminder (with its VALARM
+/// `REPEAT`/`DURATION` schedule) from the typed buffers.
+/// Blank count = single firing / cleared schedule; a count
+/// needs a reminder and a positive interval within the core
+/// caps, otherwise the error is shown in the dialog and the
+/// save is refused rather than guessing a schedule.
+fn form_reminder(
+    reminder_minutes: Option<i64>,
+    repeat_count: &str,
+    repeat_interval_amount: &str,
+    repeat_interval_unit: RepeatUnit,
+) -> Result<Option<Reminder>, String> {
+    let count_text = repeat_count.trim();
+    if count_text.is_empty() {
+        return Ok(reminder_minutes.map(Reminder::display));
+    }
+    let Some(minutes) = reminder_minutes else {
+        return Err("Set a reminder before adding repeat firings.".into());
+    };
+    let count: u32 = count_text
+        .parse()
+        .map_err(|_| "Repeat count must be a whole number.".to_string())?;
+    if count > MAX_REMINDER_REPEATS {
+        return Err(format!(
+            "Repeat count is at most {MAX_REMINDER_REPEATS} more times."
+        ));
+    }
+    let amount: i64 = repeat_interval_amount
+        .trim()
+        .parse()
+        .map_err(|_| "Repeat interval must be a whole number.".to_string())?;
+    if amount <= 0 {
+        return Err("Repeat interval must be at least 1.".into());
+    }
+    let interval_seconds = amount
+        .checked_mul(repeat_interval_unit.seconds())
+        .filter(|secs| *secs <= MAX_REMINDER_REPEAT_INTERVAL_SECONDS)
+        .ok_or_else(|| "Repeat interval is at most 10 years.".to_string())?;
+    let repeat = ReminderRepeat::new(count, interval_seconds)
+        .ok_or_else(|| "That repeat schedule is out of range.".to_string())?;
+    let mut reminder = Reminder::display(minutes);
+    reminder.repeat = Some(repeat);
+    Ok(Some(reminder))
+}
+
+/// One-line summary / validation message under the form rows.
+fn repeat_hint(form: &NewEventForm) -> (String, bool) {
+    match form_reminder(
+        form.reminder_minutes,
+        &form.repeat_count,
+        &form.repeat_interval_amount,
+        form.repeat_interval_unit,
+    ) {
+        Err(e) => (e, true),
+        Ok(Some(reminder)) => match reminder.repeat {
+            Some(r) if r.count > 0 => (
+                format!(
+                    "Reminder fires {} times in total, {} apart.",
+                    r.count + 1,
+                    format_interval_seconds(r.interval_seconds)
+                ),
+                false,
+            ),
+            Some(_) => (
+                "Repeat count 0: reminder fires once (kept for ICS round-trip).".into(),
+                false,
+            ),
+            None => (
+                "Leave the repeat count blank for a single reminder.".into(),
+                false,
+            ),
+        },
+        Ok(None) => ("No reminder set for this event.".into(), false),
+    }
 }
 
 struct CalDavForm {
@@ -301,6 +462,10 @@ impl App {
             duration_minutes: 60,
             calendar_idx: 0,
             reminder_minutes: Some(15),
+            repeat_count: String::new(),
+            repeat_interval_amount: "5".into(),
+            repeat_interval_unit: RepeatUnit::Minutes,
+            field: 0,
             editing_id: None,
         }));
     }
@@ -315,6 +480,13 @@ impl App {
             .iter()
             .position(|c| c.id == event.calendar_id)
             .unwrap_or(0);
+        let (repeat_count, repeat_interval_amount, repeat_interval_unit) = repeat_form_fields(
+            event
+                .reminders
+                .iter()
+                .find(|r| !r.is_absolute())
+                .and_then(|r| r.repeat),
+        );
         self.dialog = Some(Dialog::New(NewEventForm {
             title: event.title.clone(),
             date: event.start.date,
@@ -322,10 +494,15 @@ impl App {
             start_minute: event.start.time.minute,
             duration_minutes: (event.duration_seconds() / 60).max(15),
             calendar_idx,
-            // The form edits one relative reminder; absolute
+            // The form edits one relative reminder (including
+            // its VALARM REPEAT/DURATION schedule); absolute
             // (single-instant) reminders are shown in the detail
             // view and preserved untouched on save.
             reminder_minutes: event.reminders.iter().find_map(|r| r.minutes_before()),
+            repeat_count,
+            repeat_interval_amount,
+            repeat_interval_unit,
+            field: 0,
             editing_id: Some(event.id.clone()),
         }));
     }
@@ -629,7 +806,21 @@ impl App {
         let start = DateTime::at(form.date, form.start_hour, form.start_minute);
         let date = form.date;
         let editing_id = form.editing_id.clone();
-        let reminder = form.reminder_minutes;
+        // Validate the repeat schedule before touching the
+        // store; an invalid one keeps the dialog open with the
+        // reason in its hint line instead of saving a guess.
+        let reminder = match form_reminder(
+            form.reminder_minutes,
+            &form.repeat_count,
+            &form.repeat_interval_amount,
+            form.repeat_interval_unit,
+        ) {
+            Ok(reminder) => reminder,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
         let duration = form.duration_minutes;
         let calendar_id = cal.id.clone();
 
@@ -654,28 +845,19 @@ impl App {
             event.calendar_id = calendar_id;
             event.start = start;
             event.end = start.add_minutes(duration);
-            // Replace the relative reminder from the form, but
-            // keep absolute reminders: the form cannot represent
-            // them and silently dropping an imported one-shot
-            // alarm on any edit would lose it. Likewise the
-            // edited reminder's REPEAT/DURATION schedule (which
-            // the form also cannot represent) is carried over
-            // when a reminder remains, instead of being silently
-            // dropped by an unrelated edit.
-            let preserved_repeat = event
-                .reminders
-                .iter()
-                .find(|r| !r.is_absolute())
-                .and_then(|r| r.repeat);
+            // Replace the relative reminder (and its repeat
+            // schedule) from the form — blanking the repeat
+            // count clears the schedule — but keep absolute
+            // reminders: the form cannot represent them and
+            // silently dropping an imported one-shot alarm on
+            // any edit would lose it.
             let mut reminders: Vec<Reminder> = event
                 .reminders
                 .iter()
                 .filter(|r| r.is_absolute())
                 .cloned()
                 .collect();
-            if let Some(m) = reminder {
-                let mut edited = Reminder::display(m);
-                edited.repeat = preserved_repeat;
+            if let Some(edited) = reminder {
                 reminders.push(edited);
             }
             event.reminders = reminders;
@@ -690,8 +872,8 @@ impl App {
                 start.add_minutes(duration),
             );
             event.timezone = TimeZone::fixed(-300);
-            if let Some(m) = reminder {
-                event.reminders = vec![Reminder::display(m)];
+            if let Some(reminder) = reminder {
+                event.reminders = vec![reminder];
             }
             self.store.add_event(event)
         };
@@ -871,7 +1053,7 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
-        Some(Dialog::New(_)) => (460.0, 428.0),
+        Some(Dialog::New(_)) => (500.0, 544.0),
         Some(Dialog::CalDav(_)) => (560.0, 540.0),
         _ => (500.0, 440.0),
     };
@@ -2220,8 +2402,8 @@ fn draw_search_results(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 // ---------- dialogs (opaque overlays, including in Glass) ----------
 fn dialog_field_rects(r: Rect) -> Vec<Rect> {
-    // Title input + 5 option rows.
-    (0..6)
+    // Title input + 7 option rows (incl. repeat count/interval).
+    (0..8)
         .map(|i| {
             Rect::new(
                 r.x() + 24.0,
@@ -2277,7 +2459,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 if form.editing_id.is_some() {
                     "Editing the series; recurrence and attendees are kept."
                 } else {
-                    "Click a row to change it. Type to edit the title."
+                    "Click a row to change it. Type the title, repeat count, or interval."
                 },
                 r.x() + 24.0,
                 r.y() + 62.0,
@@ -2321,10 +2503,39 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         .map(|m| Reminder::display(m).label())
                         .unwrap_or_else(|| "None".into()),
                 ),
+                (
+                    "Repeat".into(),
+                    if form.repeat_count.trim().is_empty() {
+                        "Off".into()
+                    } else {
+                        match form.repeat_count.trim().parse::<u32>() {
+                            Ok(1) => "1 more time".into(),
+                            Ok(n) => format!("{n} more times"),
+                            Err(_) => form.repeat_count.clone(),
+                        }
+                    },
+                ),
+                ("Repeat every".into(), {
+                    let amount = form.repeat_interval_amount.trim();
+                    if amount.is_empty() {
+                        format!("— {}", form.repeat_interval_unit.label(2))
+                    } else {
+                        let n: i64 = amount.parse().unwrap_or(2);
+                        format!("{amount} {}", form.repeat_interval_unit.label(n))
+                    }
+                }),
             ];
+            // Keyboard focus: title row 0, repeat count row 6,
+            // repeat interval row 7.
+            let focused_row = [0usize, 6, 7][form.field.min(2)];
             for (i, ((label, value), fr)) in rows.iter().zip(&fields).enumerate() {
                 p.rounded_rect(*fr, 9.0, t.dialog_card());
-                p.border(*fr, 9.0, 1.0, if i == 0 { BRAND } else { t.border });
+                p.border(
+                    *fr,
+                    9.0,
+                    if i == focused_row { 1.6 } else { 1.0 },
+                    if i == focused_row { BRAND } else { t.border },
+                );
                 text.draw(
                     p,
                     label,
@@ -2333,8 +2544,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     12.5,
                     t.text_muted,
                 );
-                let vx = fr.x() + 104.0;
-                let vcol = if i == 0 && form.title.is_empty() {
+                let vx = fr.x() + 118.0;
+                // Repeat rows dim when they cannot take effect
+                // (no reminder, or repeat off for the interval);
+                // they stay editable and the hint line explains.
+                let dimmed = (i == 6 && form.reminder_minutes.is_none())
+                    || (i == 7
+                        && (form.reminder_minutes.is_none()
+                            || form.repeat_count.trim().is_empty()));
+                let vcol = if (i == 0 && form.title.is_empty())
+                    || (i == 6 && form.repeat_count.trim().is_empty())
+                    || dimmed
+                {
                     t.text_faint
                 } else {
                     t.text
@@ -2347,13 +2568,29 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     14.0,
                     vcol,
                 );
-                if i == 1 {
+                if i == 1 || i == 6 {
+                    // Date / repeat count: step down / up.
                     chevron(p, fr.right() - 42.0, fr.center().y, -1.0, t.text_faint);
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 } else if i > 0 {
+                    // Others cycle; on Repeat every the chevron
+                    // cycles the unit (minutes/hours/days/...).
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
             }
+            let (hint, hint_is_error) = repeat_hint(form);
+            text.draw(
+                p,
+                &text.fit(&hint, 12.5, r.width() - 48.0),
+                r.x() + 24.0,
+                r.y() + 476.0,
+                12.5,
+                if hint_is_error {
+                    t.danger
+                } else {
+                    t.text_muted
+                },
+            );
             button(app, text, p, cancel, "Cancel", false);
             button(
                 app,
@@ -2921,7 +3158,9 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                     continue;
                 }
                 match i {
+                    0 => form.field = 0,
                     1 => {
+                        form.field = 0;
                         // Date: left chevron = previous day, else next.
                         if pt.x > fr.right() - 54.0 && pt.x < fr.right() - 30.0 {
                             form.date = form.date.add_days(-1);
@@ -2930,12 +3169,14 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                         }
                     }
                     2 => {
+                        form.field = 0;
                         // Cycle start in 15-minute steps.
                         let total = (form.start_hour * 60 + form.start_minute + 15) % (24 * 60);
                         form.start_hour = total / 60;
                         form.start_minute = total % 60;
                     }
                     3 => {
+                        form.field = 0;
                         form.duration_minutes = match form.duration_minutes {
                             30 => 60,
                             60 => 120,
@@ -2943,10 +3184,12 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                         }
                     }
                     4 => {
+                        form.field = 0;
                         let n = app.store.calendars.len().max(1);
                         form.calendar_idx = (form.calendar_idx + 1) % n;
                     }
                     5 => {
+                        form.field = 0;
                         form.reminder_minutes = match form.reminder_minutes {
                             None => Some(10),
                             Some(10) => Some(15),
@@ -2954,6 +3197,31 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                             Some(30) => Some(60),
                             Some(60) => Some(1440),
                             _ => None,
+                        }
+                    }
+                    6 => {
+                        // Repeat count: chevrons step (blank =
+                        // Off, stepping down past 0 clears),
+                        // clicking the value focuses typing.
+                        form.field = 1;
+                        let current: Option<u32> = form.repeat_count.trim().parse().ok();
+                        if pt.x > fr.right() - 30.0 {
+                            let next = current.unwrap_or(0).saturating_add(1);
+                            form.repeat_count = next.min(MAX_REMINDER_REPEATS).to_string();
+                        } else if pt.x > fr.right() - 54.0 {
+                            form.repeat_count = match current {
+                                None | Some(0) => String::new(),
+                                Some(n) => (n - 1).to_string(),
+                            };
+                        }
+                    }
+                    7 => {
+                        // Repeat interval: chevron cycles the
+                        // unit, clicking the value focuses the
+                        // amount for typing.
+                        form.field = 2;
+                        if pt.x > fr.right() - 30.0 {
+                            form.repeat_interval_unit = form.repeat_interval_unit.next();
                         }
                     }
                     _ => {}
@@ -3367,6 +3635,29 @@ fn build_app(args: &Args) -> Result<App, String> {
                 app.due_reminders = vec![due];
             }
         }
+        Some("repeat") => {
+            // Screenshot QA: edit form with a populated VALARM
+            // REPEAT/DURATION schedule (2 more times, 5 minutes
+            // apart) on the first timed event of the focus day.
+            let from = DateTime::midnight(app.focus);
+            if let Some(occ) = app
+                .store
+                .occurrences_between(from, from.add_days(1))
+                .into_iter()
+                .find(|o| !o.all_day)
+            {
+                app.open_edit_event(&occ.event_id);
+                if let Some(Dialog::New(form)) = &mut app.dialog {
+                    if form.repeat_count.trim().is_empty() {
+                        form.reminder_minutes = Some(15);
+                        form.repeat_count = "2".into();
+                        form.repeat_interval_amount = "5".into();
+                        form.repeat_interval_unit = RepeatUnit::Minutes;
+                    }
+                    form.field = 1;
+                }
+            }
+        }
         Some("detail") | Some("edit") => {
             let from = DateTime::midnight(app.focus);
             if let Some(occ) = app
@@ -3387,7 +3678,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|caldav|reminder)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|caldav|reminder)"
             ))
         }
         None => {}
@@ -3548,7 +3839,27 @@ fn main() {
                 }
             }
             Some(WindowEvent::Text(s)) => match &mut app.dialog {
-                Some(Dialog::New(form)) => form.title.push_str(&s),
+                Some(Dialog::New(form)) => match form.field {
+                    // Repeat count / interval amount: digits
+                    // only, length-capped; range validation is
+                    // live in the dialog hint and enforced on
+                    // save against the core caps.
+                    1 => {
+                        for c in s.chars().filter(|c| c.is_ascii_digit()) {
+                            if form.repeat_count.len() < 4 {
+                                form.repeat_count.push(c);
+                            }
+                        }
+                    }
+                    2 => {
+                        for c in s.chars().filter(|c| c.is_ascii_digit()) {
+                            if form.repeat_interval_amount.len() < 7 {
+                                form.repeat_interval_amount.push(c);
+                            }
+                        }
+                    }
+                    _ => form.title.push_str(&s),
+                },
                 Some(Dialog::Detail { .. }) => {}
                 Some(Dialog::CalDav(form)) => {
                     let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
@@ -3573,9 +3884,17 @@ fn main() {
                     }
                 }
                 Key::Backspace => match &mut app.dialog {
-                    Some(Dialog::New(form)) => {
-                        form.title.pop();
-                    }
+                    Some(Dialog::New(form)) => match form.field {
+                        1 => {
+                            form.repeat_count.pop();
+                        }
+                        2 => {
+                            form.repeat_interval_amount.pop();
+                        }
+                        _ => {
+                            form.title.pop();
+                        }
+                    },
                     Some(Dialog::Detail { .. }) => {}
                     Some(Dialog::CalDav(form)) => match form.field {
                         0 => {
@@ -3593,6 +3912,9 @@ fn main() {
                     }
                 },
                 Key::Tab => match &mut app.dialog {
+                    Some(Dialog::New(form)) => {
+                        form.field = (form.field + 1) % 3;
+                    }
                     Some(Dialog::CalDav(form)) => {
                         form.field = (form.field + 1) % 3;
                     }
@@ -3635,5 +3957,144 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_form_tests {
+    use super::*;
+
+    #[test]
+    fn blank_count_is_single_reminder_and_clears_schedule() {
+        let r = form_reminder(Some(15), "", "5", RepeatUnit::Minutes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.repeat, None);
+        assert_eq!(r.minutes_before(), Some(15));
+        // No reminder + blank count stays no reminder.
+        assert_eq!(
+            form_reminder(None, "  ", "5", RepeatUnit::Minutes).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn creates_repeat_schedule_in_each_unit() {
+        for (amount, unit, secs) in [
+            ("90", RepeatUnit::Seconds, 90),
+            ("5", RepeatUnit::Minutes, 300),
+            ("2", RepeatUnit::Hours, 7_200),
+            ("1", RepeatUnit::Days, 86_400),
+            ("2", RepeatUnit::Weeks, 1_209_600),
+        ] {
+            let r = form_reminder(Some(15), "2", amount, unit).unwrap().unwrap();
+            assert_eq!(
+                r.repeat,
+                Some(ReminderRepeat {
+                    count: 2,
+                    interval_seconds: secs
+                })
+            );
+            assert_eq!(r.repeat_count(), 2);
+        }
+        // REPEAT:0 stays representable (ICS round-trip).
+        let r = form_reminder(Some(15), "0", "5", RepeatUnit::Minutes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.repeat.map(|x| x.count), Some(0));
+    }
+
+    #[test]
+    fn validation_matches_core_caps() {
+        // Count cap: 1000 ok, 1001 refused.
+        assert!(form_reminder(Some(15), "1000", "5", RepeatUnit::Minutes).is_ok());
+        assert!(form_reminder(Some(15), "1001", "5", RepeatUnit::Minutes).is_err());
+        // Interval cap: exactly 10 leap-years ok, beyond refused
+        // (including via a unit multiplier, without overflow).
+        let cap = MAX_REMINDER_REPEAT_INTERVAL_SECONDS.to_string();
+        assert!(form_reminder(Some(15), "1", &cap, RepeatUnit::Seconds).is_ok());
+        let over = (MAX_REMINDER_REPEAT_INTERVAL_SECONDS + 1).to_string();
+        assert!(form_reminder(Some(15), "1", &over, RepeatUnit::Seconds).is_err());
+        assert!(form_reminder(Some(15), "1", "9999999", RepeatUnit::Weeks).is_err());
+        // Zero / blank / non-numeric interval and count refused.
+        assert!(form_reminder(Some(15), "1", "0", RepeatUnit::Minutes).is_err());
+        assert!(form_reminder(Some(15), "1", "", RepeatUnit::Minutes).is_err());
+        assert!(form_reminder(Some(15), "x", "5", RepeatUnit::Minutes).is_err());
+        // A repeat schedule needs a reminder to repeat.
+        assert!(form_reminder(None, "2", "5", RepeatUnit::Minutes).is_err());
+    }
+
+    #[test]
+    fn imported_schedule_decomposes_without_changing_it() {
+        for (count, secs) in [
+            (2, 300),
+            (1, 90),
+            (3, 7_200),
+            (1, 172_800),
+            (1, 1_209_600),
+            (0, 300),
+            (5, 5_400), // 90 minutes: no larger unit divides it
+        ] {
+            let (count_text, amount, unit) = repeat_form_fields(ReminderRepeat::new(count, secs));
+            let back = form_reminder(Some(15), &count_text, &amount, unit)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                back.repeat,
+                Some(ReminderRepeat {
+                    count,
+                    interval_seconds: secs
+                }),
+                "{count} every {secs}s via {amount} {unit:?}",
+                unit = unit.label(2)
+            );
+        }
+        // No schedule: blank count, ready-to-create defaults.
+        let (count_text, amount, unit) = repeat_form_fields(None);
+        assert_eq!(count_text, "");
+        assert_eq!((amount.as_str(), unit), ("5", RepeatUnit::Minutes));
+    }
+
+    #[test]
+    fn gui_created_schedule_round_trips_persistence_and_ics() {
+        let reminder = form_reminder(Some(15), "2", "5", RepeatUnit::Minutes)
+            .unwrap()
+            .unwrap();
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let start = DateTime::at(Date::new(2026, 12, 16).unwrap(), 10, 0);
+        let mut event = Event::new(
+            "gui-repeat@test",
+            "work",
+            "Design review",
+            start,
+            start.add_minutes(60),
+        );
+        event.timezone = TimeZone::fixed(-300);
+        event.reminders = vec![reminder];
+        store.add_event(event);
+
+        // Persistence round-trip.
+        let restored = deserialize_store(&serialize_store(&store)).unwrap();
+        assert_eq!(
+            restored.event("gui-repeat@test").unwrap().reminders[0].repeat,
+            Some(ReminderRepeat {
+                count: 2,
+                interval_seconds: 300
+            })
+        );
+
+        // ICS export carries REPEAT/DURATION and re-imports equal.
+        let ics = write_ics(&store.calendars[0], &store.events, start);
+        assert!(ics.contains("REPEAT:2"), "{ics}");
+        assert!(ics.contains("DURATION:PT5M"), "{ics}");
+        let imported = parse_ics(&ics, "work", "Work", "#2563EB").unwrap();
+        assert_eq!(
+            imported.events[0].reminders[0].repeat,
+            Some(ReminderRepeat {
+                count: 2,
+                interval_seconds: 300
+            })
+        );
     }
 }
