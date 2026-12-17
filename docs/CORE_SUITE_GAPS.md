@@ -209,8 +209,17 @@ nothing here claims real-Windows/Mac proof.
   recurring alarms, ICS round-trip incl. `REPEAT:0`, invalid
   combos warn and fire once, caps 1000 repeats / 10 leap-year
   interval, persistence lossless, Upcoming Reminders lists
-  each firing. GUI edit form preserves but cannot create a
-  repeat schedule yet.
+  each firing. GUI new/edit form now creates, edits, and
+  clears the schedule (Repeat count row: typed or stepped,
+  blank = off/clear, `0` kept for ICS round-trip; Repeat
+  every row: typed amount + seconds/minutes/hours/days/weeks
+  unit, imported intervals decomposed losslessly), with live
+  hint/validation against the same caps (1000 repeats,
+  10 leap-year interval) and save refused on an invalid
+  schedule; persistence + ICS export round-trip tested.
+  Limits: only the form's one relative reminder is editable
+  this way — an absolute reminder's repeat schedule is still
+  preserved untouched, not GUI-editable.
 - Browser: border-radius clip shaping: shorthand/longhands
   incl. logical, slash elliptical radii, percentages, spec
   corner-overlap scaling, rounded background/border ring, and
