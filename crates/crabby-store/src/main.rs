@@ -19,6 +19,17 @@
 //!   crabby-store --download <app-id> --manifest-url <url> --pubkey <hex> --stage-dir <dir>
 //!   crabby-store --generate-signing-key <seed-file>   (offline release tooling)
 //!   crabby-store --sign-manifest <unsigned.txt> --seed-file <f> --out <signed.txt>
+//!
+//! Keyboard / assistive tech (issue #9): every control registers
+//! a name/role/state via `push_semantic`, so one registry serves
+//! pointer, keyboard and AT. Tab/Shift+Tab traverse with a
+//! visible focus ring, arrows move within the nav / app-list /
+//! channel roving groups (selection follows focus; Enter opens
+//! the focused app), Alt+F/B/C/U are mnemonics, Ctrl+F focuses
+//! search, Enter/Space activates, and the audited tree is
+//! published to the AT-SPI bridge on Unix. The channel dialog
+//! is modal in the registry. Not yet verified with a real
+//! screen reader.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,9 +40,10 @@ use std::time::{Duration, Instant};
 
 use crabby_store::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -204,6 +216,13 @@ struct App {
     /// State file present but malformed: refuse to overwrite it.
     state_blocked: bool,
     home: PathBuf,
+    /// Semantic hit registry rebuilt each frame (Tab order).
+    hits: suite::Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    /// Focus to apply after the next registry sync (dialog
+    /// open/close, detail open/back, uninstall).
+    pending_focus: Option<String>,
 }
 
 /// Why a verified download is running, so completion records the
@@ -360,6 +379,10 @@ impl App {
             persisted,
             state_blocked,
             home,
+            hits: suite::Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
+            pending_focus: None,
         }
     }
 
@@ -419,6 +442,660 @@ impl App {
                 .filter(|a| self.store.state(&a.id).installed_version().is_some())
                 .collect(),
         }
+    }
+
+    fn view_id(view: View) -> &'static str {
+        match view {
+            View::Home => "nav:home",
+            View::Updates => "nav:updates",
+            View::Library => "nav:library",
+            View::Detail => "nav:home",
+        }
+    }
+
+    /// Accessible name for a card/row: name, category, version,
+    /// availability, install state and tagline.
+    fn card_label(&self, entry: &AppEntry) -> String {
+        format!(
+            "{}, {}, {}, {}, {}. {}",
+            entry.name,
+            entry.category.label(),
+            entry.version_label(),
+            entry.availability.label(),
+            self.store.state(&entry.id).chip_label(),
+            entry.tagline
+        )
+    }
+
+    /// Accessible name for the primary action button, naming the
+    /// app it acts on (the painted label alone is ambiguous).
+    fn action_semantic_label(&self, entry: &AppEntry) -> String {
+        let (label, _) = action_label(&self.store.state(&entry.id), entry);
+        match label {
+            "Get" | "Update" | "Retry" => format!("{label} {}", entry.name),
+            "Cancel" => format!("Cancel download of {}", entry.name),
+            "Dismiss" => format!("Dismiss failure for {}", entry.name),
+            "Installed" => format!("{} installed, view details", entry.name),
+            "Planned" => format!("{} planned, view details", entry.name),
+            _ => format!("{} working, view details", entry.name),
+        }
+    }
+
+    /// Register every control with name/role/state in Tab order.
+    /// The channel dialog is modal: only its own controls
+    /// register, over a disabled Dialog node for the surface.
+    fn register_hits(&mut self, w: f32, h: f32) {
+        self.hits.clear();
+        if self.channel_dialog {
+            let d = channel_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "channel-dialog",
+                HitMeta::button("Update channel dialog")
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            let controls = rollback_controls(self, w, h);
+            let lines_bottom = if controls.is_some() {
+                d.bottom() - 190.0
+            } else {
+                d.bottom() - 76.0
+            };
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (lines_bottom - (d.y() + 56.0)).max(24.0),
+                ),
+                "channel-summary",
+                HitMeta::button(format!(
+                    "Update channel: {}",
+                    self.channel_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            if let (
+                Some((confirm_row, data_row, execute_btn)),
+                Some(RollbackOffer::Eligible {
+                    app_id, from, to, ..
+                }),
+            ) = (controls, self.rollback_offer())
+            {
+                let (confirmed, data_ack) = self.rollback_consent_flags(&app_id, &from, &to);
+                self.hits.push_semantic(
+                    confirm_row,
+                    "rollback-confirm",
+                    HitMeta::button(format!(
+                        "I confirm rolling back {app_id} from v{from} to v{to}"
+                    ))
+                    .role(ui::Role::CheckBox)
+                    .checked(confirmed),
+                );
+                self.hits.push_semantic(
+                    data_row,
+                    "rollback-data",
+                    HitMeta::button(format!(
+                        "I understand v{to} may not read data written by v{from}; I have backed up app data"
+                    ))
+                    .role(ui::Role::CheckBox)
+                    .checked(data_ack),
+                );
+                // Stays enabled before both acknowledgements so
+                // activating it explains what is missing, exactly
+                // as the pointer path always has.
+                self.hits.push_semantic(
+                    execute_btn,
+                    "rollback-execute",
+                    HitMeta::button(if self.rollback_demo {
+                        format!("Roll back to v{to} (preview only)")
+                    } else {
+                        format!("Roll back to v{to}")
+                    }),
+                );
+            }
+            for (ch, r) in channel_buttons(self, w, h) {
+                self.hits.push_semantic(
+                    r,
+                    format!("channel:{}", ch.name()),
+                    HitMeta::button(format!("{} update channel", ch.name()))
+                        .role(ui::Role::RadioButton)
+                        .group("Update channel")
+                        .selected(ch == self.channel)
+                        .checked(ch == self.channel),
+                );
+            }
+            self.hits.push_semantic(
+                Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+                "channel-close",
+                HitMeta::button("Close update channel").shortcut("Esc"),
+            );
+            return;
+        }
+        let lay = layout(self, w, h);
+        let search_label = if self.query.is_empty() {
+            "Search suite apps".to_string()
+        } else {
+            format!("Search suite apps, {}", self.query)
+        };
+        self.hits.push_semantic(
+            lay.search,
+            "search",
+            HitMeta::button(search_label)
+                .role(ui::Role::TextField)
+                .access_key('f')
+                .shortcut("Ctrl+F"),
+        );
+        for (view, rect) in &lay.nav_items {
+            let label = match view {
+                View::Home => "Home".to_string(),
+                View::Updates => {
+                    let n = self.store.updates_pending();
+                    if n > 0 {
+                        format!("Updates, {n} pending")
+                    } else {
+                        "Updates".to_string()
+                    }
+                }
+                View::Library => "Library".to_string(),
+                View::Detail => "Home".to_string(),
+            };
+            let active = self.view == *view || (self.view == View::Detail && *view == View::Home);
+            self.hits.push_semantic(
+                *rect,
+                Self::view_id(*view),
+                HitMeta::button(label)
+                    .role(ui::Role::ListItem)
+                    .group("Store views")
+                    .selected(active),
+            );
+        }
+        let cx = NAV_W + 20.0;
+        let cw = w - cx - 20.0;
+        match self.view {
+            View::Detail => {
+                if let Some(back) = lay.back {
+                    self.hits.push_semantic(
+                        back,
+                        "detail-back",
+                        HitMeta::button("Back to suite apps")
+                            .access_key('b')
+                            .shortcut("Esc"),
+                    );
+                }
+                if let Some(entry) = self.catalog.get(&self.selected).cloned() {
+                    let state = self.store.state(&entry.id);
+                    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
+                    self.hits.push_semantic(
+                        header,
+                        "detail-summary",
+                        HitMeta::button(format!(
+                            "{}, {}, {}, {}, {}, {}",
+                            entry.name,
+                            entry.publisher,
+                            entry.category.label(),
+                            entry.version_label(),
+                            entry.availability.label(),
+                            state.chip_label()
+                        ))
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                    );
+                    if let Some(btn) = lay.detail_action {
+                        self.hits.push_semantic(
+                            btn,
+                            "detail-action",
+                            HitMeta::button(self.action_semantic_label(&entry)),
+                        );
+                    }
+                    // Only registered while painted: the legacy
+                    // invisible uninstall click target is gone.
+                    if state.installed_version().is_some() && !state.is_busy() {
+                        if let Some(btn) = lay.detail_uninstall {
+                            self.hits.push_semantic(
+                                btn,
+                                "detail-uninstall",
+                                HitMeta::button(format!("Uninstall {}", entry.name)),
+                            );
+                        }
+                    }
+                    self.hits.push_semantic(
+                        Rect::new(cx, header.bottom() + 16.0, (cw - 280.0).max(80.0), 220.0),
+                        "detail-about",
+                        HitMeta::button(format!("About {}: {}", entry.name, entry.description))
+                            .role(ui::Role::Label)
+                            .disabled(true),
+                    );
+                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 240.0);
+                    if facts.bottom() < h - status_h() {
+                        self.hits.push_semantic(
+                            facts,
+                            "detail-facts",
+                            HitMeta::button(format!(
+                                "Version {}, download size {}, license {}, platforms {}, app ID {}",
+                                entry.version_label(),
+                                entry.size_label(),
+                                entry.license,
+                                entry.platforms.join(", "),
+                                entry.id
+                            ))
+                            .role(ui::Role::Label)
+                            .disabled(true),
+                        );
+                    }
+                }
+            }
+            View::Home | View::Updates | View::Library => {
+                if let Some(btn) = lay.channel_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "channel-open",
+                        HitMeta::button(format!(
+                            "Update channel, currently {}",
+                            self.channel.name()
+                        ))
+                        .access_key('u'),
+                    );
+                }
+                if let Some(btn) = lay.check_updates {
+                    self.hits.push_semantic(
+                        btn,
+                        "check-updates",
+                        HitMeta::button(if self.checking {
+                            "Checking for updates"
+                        } else {
+                            "Check for updates"
+                        })
+                        .access_key('c')
+                        .disabled(self.checking),
+                    );
+                }
+                // Library integrity audit (round 6-10 main):
+                // verify/reclaim go through the same registry +
+                // activate path as every other control, so
+                // pointer, keyboard and AT all reach them and
+                // the two-step reclaim arm state is announced.
+                if let Some(btn) = lay.verify_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "verify-library",
+                        HitMeta::button("Verify library"),
+                    );
+                }
+                if let Some(btn) = lay.reclaim_btn {
+                    let label = if self.reclaim_armed {
+                        "Confirm reclaim".to_string()
+                    } else {
+                        match &self.library_audit {
+                            Some(a) if a.reclaimable_bytes > 0 => {
+                                format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+                            }
+                            _ => "Reclaim space".to_string(),
+                        }
+                    };
+                    self.hits
+                        .push_semantic(btn, "reclaim-library", HitMeta::button(label));
+                }
+                if self.view == View::Library {
+                    if let Some(audit) = &self.library_audit {
+                        self.hits.push_semantic(
+                            Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(self) - 14.0),
+                            "library-audit",
+                            HitMeta::button(format!(
+                                "Library integrity audit: {}",
+                                audit.summary()
+                            ))
+                            .role(ui::Role::Label)
+                            .disabled(true),
+                        );
+                    }
+                }
+                if lay.cards.is_empty() {
+                    let empty = match self.view {
+                        View::Home => "No suite apps match your search.".to_string(),
+                        View::Updates => {
+                            if self.remote_config.is_some() {
+                                "Everything is up to date. Use Check for updates to fetch the signed remote manifest.".into()
+                            } else {
+                                "No remote store configured yet (no server or pinned signing key). Local catalog only.".into()
+                            }
+                        }
+                        _ => "Nothing installed yet.".to_string(),
+                    };
+                    self.hits.push_semantic(
+                        Rect::new(cx, top_h() + 58.0, cw, 40.0),
+                        "empty-state",
+                        HitMeta::button(empty).role(ui::Role::Label).disabled(true),
+                    );
+                }
+                let group = match self.view {
+                    View::Home => "Suite apps",
+                    View::Updates => "Available updates",
+                    _ => "Installed apps",
+                };
+                // Cards first (one roving Tab stop), then their
+                // action buttons, so buttons win pointer hits
+                // inside cards and Tab order stays predictable.
+                for (id, card, _) in &lay.cards {
+                    let Some(entry) = self.catalog.get(id) else {
+                        continue;
+                    };
+                    self.hits.push_semantic(
+                        *card,
+                        format!("app:{id}"),
+                        HitMeta::button(self.card_label(entry))
+                            .role(ui::Role::ListItem)
+                            .group(group)
+                            .selected(self.selected == *id),
+                    );
+                }
+                for (id, _, btn) in &lay.cards {
+                    let Some(entry) = self.catalog.get(id) else {
+                        continue;
+                    };
+                    self.hits.push_semantic(
+                        *btn,
+                        format!("app-action:{id}"),
+                        HitMeta::button(self.action_semantic_label(entry)),
+                    );
+                }
+            }
+        }
+        self.hits.push_semantic(
+            Rect::new(
+                8.0,
+                h - status_h() + 2.0,
+                (w - 420.0).max(80.0),
+                status_h() - 4.0,
+            ),
+            "status",
+            HitMeta::button(format!("Status: {}", self.status))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+
+    fn sync_a11y(&mut self, w: f32, h: f32) {
+        self.register_hits(w, h);
+        self.a11y.sync_hits(&self.hits);
+        if let Some(id) = self.pending_focus.take() {
+            self.a11y.focus(&id);
+        }
+    }
+
+    fn hit_disabled(&self, id: &str) -> bool {
+        self.hits
+            .entries()
+            .find(|(_, hit_id, _)| *hit_id == id)
+            .map(|(_, _, meta)| meta.disabled)
+            .unwrap_or(true)
+    }
+
+    /// Registered-and-disabled (unknown ids are not refused here:
+    /// a dialog opened since the last draw has no hits yet, and
+    /// Escape must still close it).
+    fn hit_registered_disabled(&self, id: &str) -> bool {
+        self.hits
+            .entries()
+            .any(|(_, hit_id, meta)| hit_id == id && meta.disabled)
+    }
+
+    /// Single activation path for pointer, keyboard and AT.
+    fn activate(&mut self, id: &str) {
+        if self.hit_registered_disabled(id) {
+            return;
+        }
+        match id {
+            "search" => {
+                // Typing filters the Home grid; bring it forward
+                // so the field the user focused is the live one.
+                self.view = View::Home;
+            }
+            "nav:home" => self.view = View::Home,
+            "nav:updates" => self.view = View::Updates,
+            "nav:library" => self.view = View::Library,
+            "detail-back" => {
+                self.view = View::Home;
+                self.pending_focus = Some(format!("app:{}", self.selected));
+            }
+            "detail-action" => {
+                let id = self.selected.clone();
+                self.primary_action(&id);
+            }
+            "detail-uninstall" => {
+                let id = self.selected.clone();
+                self.uninstall(&id);
+                self.pending_focus = Some("detail-action".into());
+            }
+            "check-updates" => self.start_check(),
+            "verify-library" => self.verify_library(),
+            "reclaim-library" => self.reclaim_library_gui(),
+            "channel-open" => {
+                self.open_channel_dialog();
+                self.pending_focus = Some(
+                    if matches!(self.rollback_offer(), Some(RollbackOffer::Eligible { .. })) {
+                        "rollback-confirm".into()
+                    } else {
+                        format!("channel:{}", self.channel.name())
+                    },
+                );
+            }
+            "channel-close" => {
+                self.close_channel_dialog();
+                self.pending_focus = Some("channel-open".into());
+            }
+            "rollback-confirm" => self.toggle_rollback_consent(false),
+            "rollback-data" => self.toggle_rollback_consent(true),
+            "rollback-execute" => {
+                self.execute_rollback();
+                if !self.channel_dialog {
+                    self.pending_focus = Some("channel-open".into());
+                }
+            }
+            _ => {
+                if let Some(app_id) = id.strip_prefix("app-action:") {
+                    let app_id = app_id.to_string();
+                    self.primary_action(&app_id);
+                    if self.view == View::Detail {
+                        self.pending_focus = Some("detail-back".into());
+                    }
+                } else if let Some(app_id) = id.strip_prefix("app:") {
+                    self.selected = app_id.to_string();
+                    self.view = View::Detail;
+                    self.pending_focus = Some("detail-back".into());
+                } else if let Some(name) = id.strip_prefix("channel:") {
+                    let channel = match name {
+                        "stable" => Some(Channel::Stable),
+                        "beta" => Some(Channel::Beta),
+                        "nightly" => Some(Channel::Nightly),
+                        _ => None,
+                    };
+                    if let Some(channel) = channel {
+                        self.set_channel(channel);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Arrow/Home/End landing on a roving-group member selects
+    /// it: nav and channel switch immediately, an app card only
+    /// becomes the selection (Enter opens its detail).
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            if id.starts_with("nav:") || id.starts_with("channel:") {
+                self.activate(&id);
+            } else if let Some(app_id) = id.strip_prefix("app:") {
+                self.selected = app_id.to_string();
+            }
+        }
+    }
+
+    /// Keyboard routing. Returns true when consumed. Legacy
+    /// behaviour is preserved: Escape closes the dialog, leaves
+    /// Detail, or clears the search (it never quit), Backspace
+    /// edits the search, and typing arrives via `Event::Text`.
+    fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        let search_focused = self.a11y.focused_id() == Some("search");
+        match key {
+            Key::Escape => {
+                if self.channel_dialog {
+                    self.activate("channel-close");
+                } else if self.view == View::Detail {
+                    self.activate("detail-back");
+                } else {
+                    self.query.clear();
+                }
+                true
+            }
+            Key::Backspace => {
+                self.query.pop();
+                true
+            }
+            Key::Tab => {
+                let _ = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                true
+            }
+            Key::Char(c) if modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                match self
+                    .a11y
+                    .handle_key(A11yKey::AccessKey(c.to_ascii_lowercase()))
+                {
+                    A11yKeyOutcome::Focused(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Key::Char(c)
+                if (modifiers.ctrl || modifiers.meta)
+                    && c.eq_ignore_ascii_case(&'f')
+                    && !self.channel_dialog =>
+            {
+                if self.a11y.focus("search") {
+                    self.view = View::Home;
+                    true
+                } else {
+                    false
+                }
+            }
+            // Caret keys stay with the search field (no caret
+            // model: typing appends, Backspace pops); Up/Down
+            // still leave it for the lists.
+            Key::Left | Key::Right | Key::Home | Key::End if search_focused => false,
+            Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown => {
+                let nav = match key {
+                    Key::Left => A11yKey::Left,
+                    Key::Right => A11yKey::Right,
+                    Key::Up => A11yKey::Up,
+                    Key::Down => A11yKey::Down,
+                    Key::Home => A11yKey::Home,
+                    Key::End => A11yKey::End,
+                    Key::PageUp => A11yKey::PageUp,
+                    _ => A11yKey::PageDown,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Enter if search_focused => {
+                // Enter in search moves to the first match.
+                if let Some(entry) = self.visible().first() {
+                    let id = entry.id.clone();
+                    self.selected = id.clone();
+                    self.a11y.focus(&format!("app:{id}"));
+                }
+                true
+            }
+            // Space in search is text (delivered via Event::Text).
+            Key::Space if search_focused => false,
+            Key::Enter | Key::Space => match self.a11y.handle_key(if key == Key::Enter {
+                A11yKey::Enter
+            } else {
+                A11yKey::Space
+            }) {
+                A11yKeyOutcome::Activate(id) => {
+                    self.activate(&id);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Drain AT commands (AT-SPI Action/Focus/Selection/
+    /// EditableText) through the same activation path as
+    /// keyboard/pointer. No caret, range value or multi-
+    /// selection exists in Store, so those commands are
+    /// honestly unhandled.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    if !self.hit_disabled(&action_id) {
+                        self.a11y.pointer_focus(&action_id);
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) {
+                        self.after_focus_move(A11yKeyOutcome::Focused(action_id));
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => {
+                    if action_id == "search" && !self.channel_dialog {
+                        self.query = text.chars().filter(|c| !c.is_control()).collect();
+                        self.view = View::Home;
+                        self.a11y.focus("search");
+                    }
+                }
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Store", Rect::new(0.0, 0.0, 1180.0, 760.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        if !self.hit_disabled(&id) {
+                            self.a11y.pointer_focus(&id);
+                            self.after_focus_move(A11yKeyOutcome::Focused(id));
+                        }
+                    }
+                }
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
     }
 
     /// Primary card/detail action for the app's current state.
@@ -1660,17 +2337,11 @@ fn action_label(state: &InstallState, entry: &AppEntry) -> (&'static str, bool) 
     }
 }
 
-fn draw_button(
-    p: &mut Painter,
-    text: &Text,
-    theme: &Theme,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    hover: Point,
-) {
-    let hovered = rect.contains(hover);
-    let pal = suite::palette(theme.kind);
+fn draw_button(p: &mut Painter, text: &Text, app: &App, rect: Rect, label: &str, primary: bool) {
+    let hovered = rect.contains(app.hover);
+    // Suite palette through SuiteA11y: high contrast / reduced
+    // transparency apply to buttons.
+    let pal = app.a11y.palette(app.theme.kind);
     let style = if primary {
         suite::Btn::Accent
     } else {
@@ -1734,7 +2405,7 @@ fn draw_progress(p: &mut Painter, theme: &Theme, rect: Rect, fraction: f64) {
     );
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let theme = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -1801,7 +2472,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         suite::list_row(
             &mut p,
             *rect,
-            &suite::palette(theme.kind),
+            &app.a11y.palette(theme.kind),
             rect.contains(app.hover),
             active,
         );
@@ -1860,6 +2531,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
     if app.channel_dialog {
         draw_channel_dialog(app, text, &mut p, w, h);
+    }
+    // One registry for pointer/keyboard/AT: sync, ring, publish.
+    app.sync_a11y(w, h);
+    let suite_pal = app.a11y.palette(app.theme.kind);
+    app.a11y.draw_focus_ring(&mut p, &suite_pal);
+    if let (Some(node), _issues) = app.a11y.publish("Crabby Store", Rect::new(0.0, 0.0, w, h)) {
+        app.a11y_shared.set(node);
     }
 }
 
@@ -1956,7 +2634,7 @@ fn draw_checkbox(
 
 fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = channel_dialog_rect(app, w, h);
     p.shadow(
@@ -2038,24 +2716,22 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         draw_button(
             p,
             text,
-            theme,
+            app,
             execute_btn,
             &format!("Roll back to v{to}"),
             confirmed && data_ack,
-            app.hover,
         );
     }
     for (ch, r) in channel_buttons(app, w, h) {
-        draw_button(p, text, theme, r, ch.name(), ch == app.channel, app.hover);
+        draw_button(p, text, app, r, ch.name(), ch == app.channel);
     }
     draw_button(
         p,
         text,
-        theme,
+        app,
         Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
         "Close",
         false,
-        app.hover,
     );
 }
 
@@ -2172,7 +2848,7 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             );
         }
         let (label, primary) = action_label(&state, entry);
-        draw_button(p, text, theme, *btn, label, primary, app.hover);
+        draw_button(p, text, app, *btn, label, primary);
     }
     if lay.cards.is_empty() {
         text.draw(
@@ -2204,7 +2880,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         draw_button(
             p,
             text,
-            theme,
+            app,
             btn,
             if app.checking {
                 "Checking…"
@@ -2212,22 +2888,20 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 "Check for updates"
             },
             true,
-            app.hover,
         );
     }
     if let Some(btn) = lay.channel_btn {
         draw_button(
             p,
             text,
-            theme,
+            app,
             btn,
             &format!("Channel: {}...", app.channel.name()),
             false,
-            app.hover,
         );
     }
     if let Some(btn) = lay.verify_btn {
-        draw_button(p, text, theme, btn, "Verify library", true, app.hover);
+        draw_button(p, text, app, btn, "Verify library", true);
     }
     if let Some(btn) = lay.reclaim_btn {
         let label = if app.reclaim_armed {
@@ -2240,7 +2914,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 _ => "Reclaim space".to_string(),
             }
         };
-        draw_button(p, text, theme, btn, &label, app.reclaim_armed, app.hover);
+        draw_button(p, text, app, btn, &label, app.reclaim_armed);
     }
     if app.view == View::Library {
         if let Some(audit) = &app.library_audit {
@@ -2360,7 +3034,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         );
         let _ = cw;
         let (label, primary) = action_label(&state, entry);
-        draw_button(p, text, theme, *btn, label, primary, app.hover);
+        draw_button(p, text, app, *btn, label, primary);
     }
 }
 
@@ -2371,7 +3045,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     };
     let state = app.store.state(&entry.id);
     if let Some(back) = lay.back {
-        draw_button(p, text, theme, back, "< Back", false, app.hover);
+        draw_button(p, text, app, back, "< Back", false);
     }
     // header card (opaque even in Glass)
     let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
@@ -2414,11 +3088,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     );
     if let Some(btn) = lay.detail_action {
         let (label, primary) = action_label(&state, entry);
-        draw_button(p, text, theme, btn, label, primary, app.hover);
+        draw_button(p, text, app, btn, label, primary);
     }
     if state.installed_version().is_some() && !state.is_busy() {
         if let Some(btn) = lay.detail_uninstall {
-            draw_button(p, text, theme, btn, "Uninstall", false, app.hover);
+            draw_button(p, text, app, btn, "Uninstall", false);
         }
     }
     if let InstallState::Downloading { progress, .. } = &state {
@@ -2590,100 +3264,24 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
 }
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
-    let lay = layout(app, w, h);
+    // Registry is rebuilt so clicks work even before first draw
+    // (tests) and always match what is painted.
+    app.sync_a11y(w, h);
     let pt = Point::new(x, y);
-    if app.channel_dialog {
-        let d = channel_dialog_rect(app, w, h);
-        if let Some((confirm_row, data_row, execute_btn)) = rollback_controls(app, w, h) {
-            if confirm_row.contains(pt) {
-                app.toggle_rollback_consent(false);
+    match app.hits.hit(pt).map(str::to_string) {
+        Some(id) => {
+            if app.hit_disabled(&id) {
                 return;
             }
-            if data_row.contains(pt) {
-                app.toggle_rollback_consent(true);
-                return;
+            app.a11y.pointer_focus(&id);
+            app.activate(&id);
+        }
+        None => {
+            // Click outside the modal dialog dismisses it
+            // (legacy); consent is discarded, nothing runs.
+            if app.channel_dialog {
+                app.activate("channel-close");
             }
-            if execute_btn.contains(pt) {
-                app.execute_rollback();
-                return;
-            }
-        }
-        for (ch, r) in channel_buttons(app, w, h) {
-            if r.contains(pt) {
-                app.set_channel(ch);
-                return;
-            }
-        }
-        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
-            || !d.contains(pt)
-        {
-            // Cancel is safe: consent is discarded, nothing runs.
-            app.close_channel_dialog();
-        }
-        return;
-    }
-    for (view, rect) in &lay.nav_items {
-        if rect.contains(pt) {
-            app.view = *view;
-            return;
-        }
-    }
-    if let Some(back) = lay.back {
-        if back.contains(pt) {
-            app.view = View::Home;
-            return;
-        }
-    }
-    if app.view == View::Detail {
-        if let Some(btn) = lay.detail_action {
-            if btn.contains(pt) {
-                let id = app.selected.clone();
-                app.primary_action(&id);
-                return;
-            }
-        }
-        if let Some(btn) = lay.detail_uninstall {
-            if btn.contains(pt) {
-                let id = app.selected.clone();
-                app.uninstall(&id);
-                return;
-            }
-        }
-        return;
-    }
-    if let Some(btn) = lay.check_updates {
-        if btn.contains(pt) {
-            app.start_check();
-            return;
-        }
-    }
-    if let Some(btn) = lay.channel_btn {
-        if btn.contains(pt) {
-            app.open_channel_dialog();
-            return;
-        }
-    }
-    if let Some(btn) = lay.verify_btn {
-        if btn.contains(pt) {
-            app.verify_library();
-            return;
-        }
-    }
-    if let Some(btn) = lay.reclaim_btn {
-        if btn.contains(pt) {
-            app.reclaim_library_gui();
-            return;
-        }
-    }
-    for (id, card, btn) in &lay.cards {
-        if btn.contains(pt) {
-            app.primary_action(id);
-            return;
-        }
-        if card.contains(pt) {
-            app.selected = id.clone();
-            app.view = View::Detail;
-            return;
         }
     }
 }
@@ -2723,6 +3321,16 @@ Usage:
                (anti-rollback gate + offline catalog cache)
   crabby-store --download <app-id> ... --base-file <installed-artifact>
                (signed delta when the manifest carries one)
+
+Keyboard: Tab/Shift+Tab move through every control with a
+visible focus ring, arrows move within the nav, app list and
+channel groups (selection follows focus; Enter opens the
+focused app), Alt+F/B/C/U activate Search/Back/Check for
+updates/Update channel, Ctrl+F focuses search, Enter or Space
+activates the focused control, Esc closes the dialog, leaves
+details or clears search. Controls publish names/roles to the
+AT-SPI bridge on Unix (CRABBY_A11Y_DISABLE=1 opts out); not yet
+verified with a real screen reader.
 
 Remote manifest/artifact URLs must be https (plain http is
 loopback-only for local fixtures). Manifests are Ed25519-verified
@@ -3463,7 +4071,20 @@ fn main() {
     if let Some(path) = render {
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            app.status =
+                "Keyboard focus on Update Crabby Task Manager. Tab moves, Enter activates.".into();
+            // Warm draw registers controls; Tab to the Task
+            // Manager update button so the ring is visible.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+                    break;
+                }
+                app.handle_key(Key::Tab, Modifiers::NONE);
+            }
+        }
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
@@ -3483,6 +4104,16 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9); CRABBY_A11Y_DISABLE=1 opts out.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Store"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut last = Instant::now();
     loop {
         let mut dirty = true;
@@ -3500,28 +4131,29 @@ fn main() {
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Text(s)) => {
-                if app.view == View::Home {
+                // Legacy: typing filters from Home. Typing with
+                // the search field focused brings Home forward;
+                // the modal dialog swallows text.
+                if !app.channel_dialog
+                    && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
+                {
+                    app.view = View::Home;
                     app.query.push_str(&s);
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
-            }) => match key {
-                Key::Escape => {
-                    if app.channel_dialog {
-                        app.close_channel_dialog();
-                    } else if app.view == View::Detail {
-                        app.view = View::Home;
-                    } else {
-                        app.query.clear();
-                    }
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                if !app.handle_key(key, modifiers) {
+                    dirty = false;
                 }
-                Key::Backspace => {
-                    app.query.pop();
-                }
-                _ => dirty = false,
-            },
+            }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         let dt = last.elapsed().as_secs_f64();
         last = Instant::now();
@@ -3530,7 +4162,7 @@ fn main() {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
     }
@@ -3928,7 +4560,125 @@ mod gui_wiring_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    fn a11y_app(name: &str) -> (App, PathBuf) {
+        let dir = rollback_test_dir(name);
+        let app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        (app, dir)
+    }
 
+    fn drawn(app: &mut App) {
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(app, &text, &mut fb, 1180.0, 760.0, 1.0);
+    }
+
+    #[test]
+    fn keyboard_traversal_activation_mnemonic_and_legacy() {
+        let (mut app, dir) = a11y_app("a11y-keys");
+        drawn(&mut app);
+        // Tab order: search, nav group stop, app group stop,
+        // then the per-app action buttons. Disabled status bar
+        // and non-selected group members are not Tab stops.
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+                break;
+            }
+            assert!(app.handle_key(Key::Tab, Modifiers::NONE));
+            drawn(&mut app);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+        }
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some("app-action:com.crabbyfiles.task-manager"),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|id| id == "search"), "{seen:?}");
+        assert!(seen.iter().any(|id| id == "nav:home"), "{seen:?}");
+        assert!(
+            seen.iter().any(|id| id == "app:com.crabbyfiles.files"),
+            "{seen:?}"
+        );
+        assert!(!seen.iter().any(|id| id == "status"), "{seen:?}");
+        assert!(!seen.iter().any(|id| id == "nav:updates"), "{seen:?}");
+        // Shift+Tab moves backwards.
+        assert!(app.handle_key(
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_ne!(
+            app.a11y.focused_id(),
+            Some("app-action:com.crabbyfiles.task-manager")
+        );
+        // Ctrl+F focuses search; Enter there lands on the first
+        // app card; arrows select without opening; Enter opens.
+        assert!(app.handle_key(
+            Key::Char('f'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("search"));
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("app:com.crabbyfiles.files"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        drawn(&mut app);
+        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert!(app.view == View::Home, "arrow selects, does not open");
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert!(app.view == View::Detail);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("detail-back"));
+        // Escape leaves Detail and returns focus to the card.
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(app.view == View::Home);
+        drawn(&mut app);
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some("app:com.crabbyfiles.task-manager")
+        );
+        // Nav arrows switch views (selection follows focus);
+        // Alt+U opens the channel dialog modally on the current
+        // channel radio, arrows switch channel, Escape returns
+        // focus to the opener.
+        assert!(app.a11y.focus("nav:home"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        assert!(app.view == View::Updates);
+        drawn(&mut app);
+        assert!(app.handle_key(
+            Key::Char('u'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert!(app.channel_dialog);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("channel:stable"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        drawn(&mut app);
+        assert_eq!(app.channel, Channel::Beta);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.channel_dialog);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("channel-open"));
+        // Legacy: Escape clears the search, Backspace edits it.
+        app.view = View::Home;
+        app.query = "term".into();
+        assert!(app.handle_key(Key::Backspace, Modifiers::NONE));
+        assert_eq!(app.query, "ter");
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(app.query.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[test]
     fn library_verify_and_two_step_reclaim_keep_current() {
         let dir = rollback_test_dir("library");
@@ -3985,6 +4735,145 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn atspi_tree_roles_names_audit_and_modal_containment() {
+        for state in ["home", "detail", "updates", "channel", "rollback"] {
+            let (mut app, dir) = a11y_app(&format!("a11y-tree-{state}"));
+            match state {
+                "detail" => app.view = View::Detail,
+                "updates" => app.view = View::Updates,
+                "channel" => {
+                    app.view = View::Updates;
+                    app.channel_dialog = true;
+                }
+                "rollback" => app.seed_rollback_demo(),
+                _ => {}
+            }
+            drawn(&mut app);
+            // Every control named, ids unique.
+            let mut ids = Vec::new();
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "{state}: unnamed {id}");
+                assert!(!meta.label.trim().is_empty(), "{state}: {id}");
+                assert!(!ids.contains(&id), "{state}: duplicate {id}");
+                ids.push(id);
+            }
+            let (node, issues) = app
+                .a11y
+                .publish("Crabby Store", Rect::new(0.0, 0.0, 1180.0, 760.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "{state}: {issues:?}"
+            );
+            let node = node.expect("published tree");
+            let role = |id: &str| {
+                node.find_by_action_id(id)
+                    .map(|n| ui::atspi::AtspiRole::from_role(n.role).name())
+            };
+            match state {
+                "home" => {
+                    assert_eq!(role("search"), Some("entry"));
+                    assert_eq!(role("nav:home"), Some("list item"));
+                    assert_eq!(role("app:com.crabbyfiles.files"), Some("list item"));
+                    assert_eq!(
+                        role("app-action:com.crabbyfiles.task-manager"),
+                        Some("push button")
+                    );
+                    assert_eq!(role("status"), Some("status bar"));
+                    let card = node.find_by_action_id("app:com.crabbyfiles.files").unwrap();
+                    assert!(card.state.selected);
+                    assert!(card.name.contains("CrabbyFiles"), "{}", card.name);
+                    let action = node
+                        .find_by_action_id("app-action:com.crabbyfiles.task-manager")
+                        .unwrap();
+                    assert_eq!(action.name, "Update Crabby Task Manager");
+                }
+                "detail" => {
+                    assert_eq!(role("detail-back"), Some("push button"));
+                    // CrabbyFiles is installed in the preview seed.
+                    assert_eq!(role("detail-uninstall"), Some("push button"));
+                    assert!(node.find_by_action_id("detail-summary").is_some());
+                }
+                "updates" => {
+                    assert_eq!(role("check-updates"), Some("push button"));
+                    assert_eq!(role("channel-open"), Some("push button"));
+                }
+                "channel" => {
+                    assert_eq!(role("channel-dialog"), Some("dialog"));
+                    assert_eq!(role("channel:stable"), Some("radio button"));
+                    assert!(
+                        node.find_by_action_id("channel:stable")
+                            .unwrap()
+                            .state
+                            .checked
+                    );
+                    // Modal: background controls are not registered.
+                    assert!(node.find_by_action_id("search").is_none());
+                    assert!(node.find_by_action_id("check-updates").is_none());
+                }
+                _ => {
+                    assert_eq!(role("channel-dialog"), Some("dialog"));
+                    assert_eq!(role("rollback-confirm"), Some("check box"));
+                    assert_eq!(role("rollback-data"), Some("check box"));
+                    assert!(
+                        node.find_by_action_id("rollback-confirm")
+                            .unwrap()
+                            .state
+                            .checked
+                    );
+                    assert!(node.find_by_action_id("search").is_none());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let (mut app, dir) = a11y_app("a11y-commands");
+        drawn(&mut app);
+        // Selection on Suite apps selects that app, no detail.
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Suite apps".into(),
+            index: 1,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert!(app.view == View::Home);
+        // Focus on a nav item switches to that view.
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "nav:library".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.view == View::Library);
+        drawn(&mut app);
+        // EditableText on search sets the query and goes Home.
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "search".into(),
+            text: "terminal".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.query, "terminal");
+        assert!(app.view == View::Home);
+        drawn(&mut app);
+        // Activate on the filtered card opens its detail;
+        // disabled Activate (status bar) is refused.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "status".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.view == View::Home);
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "app:com.crabbyfiles.terminal".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.view == View::Detail);
+        assert_eq!(app.selected, "com.crabbyfiles.terminal");
+        assert!(!app.poll_a11y_commands(), "queue drained");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn audit_demo_shows_findings_but_reclaim_never_deletes() {
         let dir = rollback_test_dir("audit-demo");
         let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
@@ -3998,6 +4887,30 @@ mod gui_wiring_tests {
         assert!(!app.reclaim_armed);
         assert!(!dir.join("install").exists());
         assert!(!state_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_verify_reclaim_registered_and_activate_via_a11y() {
+        // Round 6-10 Library surface must survive the a11y
+        // registry click path: both buttons registered with
+        // names, audit summary labelled, activation routed.
+        let (mut app, dir) = a11y_app("a11y-library");
+        app.view = View::Library;
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"verify-library"), "{ids:?}");
+        assert!(ids.contains(&"reclaim-library"), "{ids:?}");
+        assert!(ids.contains(&"nav:library"), "{ids:?}");
+        app.activate("verify-library");
+        assert!(app.library_audit.is_some());
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"library-audit"), "{ids:?}");
+        // Reclaim with nothing reclaimable is an honest no-op
+        // status, never a deletion.
+        app.activate("reclaim-library");
+        assert!(!app.reclaim_armed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
