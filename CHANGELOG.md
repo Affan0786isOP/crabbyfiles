@@ -7,6 +7,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Viewer Leap 1 finalization (2026-12-17)
+- **Image Viewer**: ICC A2B0 LUT profiles (lut8/lut16, XYZ/Lab
+  PCS) now convert to sRGB; chrome i18n en/fr/de/es
+  (`--locale`); AVIF/HEIC explicit open is a named refusal;
+  `apps/viewer/app.toml` finalized (associations, honest
+  limits, hand-written long description in crate README).
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
