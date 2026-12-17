@@ -148,10 +148,18 @@ cargo run -p crabby-text-editor -- [FILE...]
 - **Word wrap** (`src/wrap.rs`, Wrap button / Alt+Z, persisted):
   word-boundary breaks (long words hard-break), tab-aware visual
   columns, segments partition the line exactly so caret/mouse
-  mapping is a plain offset. Up/Down follow display rows,
-  Home/End go to the row edge first, horizontal scrolling is
-  off while wrap is on, and the scroll unit stays the logical
-  line (wheel scrolling jumps by lines, not rows).
+  mapping is a plain offset. Up/Down (and PageUp/PageDown)
+  follow display rows with a preserved visual goal column;
+  a short row clamps the landing to its end with upstream
+  caret affinity, so the row's visual end is a real caret
+  position and no wrapped position is skipped. Home/End go
+  to the row edge first (End shows at the row end), clicks
+  clamp to the clicked row, horizontal scrolling is off
+  while wrap is on, and the scroll position tracks the
+  segment within the first line so a line wrapping taller
+  than the viewport scrolls its later rows into view (wheel
+  scrolling still jumps by lines, not rows; multi-cursor
+  Up/Down still moves by logical line).
 - **Command palette** (Ctrl+Shift+P): subsequence-filtered
   command list (Up/Down/Enter/Esc, clickable, a11y-named rows)
   over sort lines asc/desc, join lines, move lines
@@ -169,13 +177,22 @@ cargo run -p crabby-text-editor -- [FILE...]
 - **Save safety** (`src/save.rs`): GUI save, save-as and the
   agent facade share one atomic write (create_new temp in the
   same directory, synced, renamed over the destination;
-  permissions preserved, symlinks written through, read-only
-  files refused) so a crash or write failure leaves the
+  permissions preserved with the temp created owner-only when
+  overwriting so restricted contents are never briefly
+  default-readable, symlinks resolved and their target
+  written atomically, dangling symlinks and read-only files
+  refused) so a crash or write failure leaves the
   previous file intact. Save-as onto an existing file that is
-  not the tab's own path needs a second Enter to confirm the
-  overwrite (dangling symlinks count as existing). Save-all
-  saves every dirty pathed tab and names failures and untitled
-  tabs instead of inventing filenames.
+  not the tab's own path — or onto a file open in another tab —
+  needs a second Enter to confirm the overwrite (dangling
+  symlinks count as existing); the confirmation is bound to
+  the tab and normalized target and is cleared by Esc, path
+  edits, tab switches and reopening the card, so a stale
+  arming cannot confirm a later save-as. Save-all saves every
+  dirty pathed tab and names failures and untitled tabs
+  instead of inventing filenames; two dirty buffers on one
+  path are refused as a set (left dirty, conflict named)
+  rather than last-writer-wins clobbering each other.
 
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload

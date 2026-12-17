@@ -828,7 +828,10 @@ impl AgentApi {
     /// not be able to use this as a search oracle (undoing the
     /// edit afterwards would hide the probe). The new text is
     /// built in one pass and refused before any mutation if it
-    /// would exceed the document size cap.
+    /// would exceed the document size cap. Returns
+    /// `(matches, changed)`: an identical replacement reports
+    /// its count with `changed == false` and makes no undo
+    /// step, so callers must not issue an undo token for it.
     pub fn replace_all(
         &mut self,
         tab: usize,
@@ -838,7 +841,7 @@ impl AgentApi {
         whole_word: bool,
         confirmed: bool,
         now: i64,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         self.gate("replace_all", confirmed, now)?;
         self.body_gate("replace_all", tab, now)?;
         if query.is_empty() || query.len() > MAX_QUERY_BYTES || replacement.len() > MAX_INSERT_BYTES
@@ -931,7 +934,7 @@ impl AgentApi {
                 true,
                 "no state changed",
             );
-            return Ok(count);
+            return Ok((count, false));
         }
         let doc = &mut self.editor.tabs[tab];
         doc.apply_formatted_text(new_text, caret, caret);
@@ -943,7 +946,7 @@ impl AgentApi {
             true,
             "undo in the editor to revert",
         );
-        Ok(count)
+        Ok((count, true))
     }
 
     pub fn undo(&mut self, tab: usize, confirmed: bool, now: i64) -> Result<bool, String> {
@@ -1296,7 +1299,8 @@ impl AgentApi {
     /// Regex replace-all: same grants as `replace_all`
     /// (control + body, since the count is content), same
     /// caps, one undo step, audit carries counts only — never
-    /// the pattern or replacement.
+    /// the pattern or replacement. Returns `(matches,
+    /// changed)` like `replace_all`.
     pub fn replace_all_regex(
         &mut self,
         tab: usize,
@@ -1305,7 +1309,7 @@ impl AgentApi {
         case_sensitive: bool,
         confirmed: bool,
         now: i64,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         self.gate("replace_all_regex", confirmed, now)?;
         self.body_gate("replace_all_regex", tab, now)?;
         if pattern.is_empty()
@@ -1367,7 +1371,7 @@ impl AgentApi {
                 true,
                 "no state changed",
             );
-            return Ok(count);
+            return Ok((count, false));
         }
         let doc = &mut self.editor.tabs[tab];
         let caret = doc.cursor.min(trial.text.len());
@@ -1380,7 +1384,7 @@ impl AgentApi {
             true,
             "undo in the editor to revert",
         );
-        Ok(count)
+        Ok((count, true))
     }
 
     /// Sort the whole document's lines (in memory, undoable).
@@ -1847,7 +1851,7 @@ mod tests {
         assert_eq!(
             api.replace_all(0, "world", "crab", false, false, true, now)
                 .unwrap(),
-            1
+            (1, true)
         );
         assert!(api.undo(0, true, now).unwrap());
         assert_eq!(api.editor.tabs[0].text, "hello brave world\n");
@@ -2052,7 +2056,7 @@ mod tests {
         assert_eq!(
             api.replace_all(0, "foo", "foo", true, false, true, now)
                 .unwrap(),
-            2
+            (2, false)
         );
         assert!(!api.editor.tabs[0].dirty);
         assert!(!api.undo(0, true, now).unwrap());
@@ -2169,7 +2173,7 @@ mod tests {
         assert_eq!(
             api.replace_all_regex(0, r"([a-z]+)(\d)", "$2$1", true, true, now)
                 .unwrap(),
-            2
+            (2, true)
         );
         assert_eq!(api.editor.tabs[0].text, "9zebra  \n1apple\n");
         assert_eq!(api.trim_trailing_whitespace(0, true, now).unwrap(), 1);
