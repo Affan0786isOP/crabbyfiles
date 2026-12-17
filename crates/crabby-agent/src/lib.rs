@@ -3,7 +3,7 @@
 //! One registry unifying every suite app's semantic actions
 //! (files, calculator, clock, clipboard, paint, terminal,
 //! task manager, text editor, image viewer, the P1 apps
-//! browser/mail/calendar/notes/media/pdf/archive/backup/store,
+//! browser/mail/calendar/notes/media/pdf/archive/backup/store/office,
 //! shell, settings, system tools, shell-adjacent apps, and
 //! read-only auth/login/lock status — never unlock, sign-in,
 //! or credential verbs) behind
@@ -29,6 +29,7 @@ pub mod ipc;
 pub mod json;
 pub mod live;
 pub mod mcp;
+pub mod office;
 pub mod policy;
 pub mod shell_apps;
 pub mod ttev;

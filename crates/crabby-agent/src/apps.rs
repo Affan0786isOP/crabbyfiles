@@ -2602,6 +2602,7 @@ pub fn register_suite(
     )));
     let mut ttev = options.ttev.clone();
     ttev.clipboard = Some(shared_clipboard);
+    registry.register(Box::new(crate::office::OfficeApp::empty()));
     crate::ttev::register_ttev(registry, &ttev);
     crate::apps_p1::register_p1(registry, &options.p1);
     crate::shell_apps::register_shell_suite(registry, &options.actor);
@@ -2616,4 +2617,159 @@ pub fn register_suite(
 /// Read-only files policy helper for hosts/tests.
 pub fn read_only_policy(root: PathBuf) -> AgentPolicy {
     AgentPolicy::default().grant(root, Access::ReadOnly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(descriptors: Vec<ActionDescriptor>) -> Vec<String> {
+        descriptors.into_iter().map(|d| d.name).collect()
+    }
+
+    /// Every facade catalog verb is registered exactly once,
+    /// in catalog order, for the hand-table adapters. This is
+    /// the test that would have caught the Calculator/Clock/
+    /// Paint drift (facade verbs with no adapter wiring).
+    #[test]
+    fn adapter_descriptors_match_facade_catalogs() {
+        let calc = CalculatorApp::new(crabby_calculator::Calculator::new());
+        let catalog: Vec<String> = calc
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| a.name.to_string())
+            .collect();
+        assert_eq!(names(calc.descriptors()), catalog);
+        assert_eq!(catalog.len(), 12);
+
+        let clock = ClockApp::new(Vec::new(), Vec::new(), 0);
+        let catalog: Vec<String> = clock
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| a.name.to_string())
+            .collect();
+        assert_eq!(names(clock.descriptors()), catalog);
+        assert_eq!(catalog.len(), 30);
+
+        let paint = PaintApp::new(crabby_paint::Canvas::new(4, 4, 0xFFFF_FFFF), None);
+        let catalog: Vec<String> = paint
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| a.name.to_string())
+            .collect();
+        assert_eq!(names(paint.descriptors()), catalog);
+        assert_eq!(catalog.len(), 11);
+
+        let clipboard = ClipboardApp::new(crabby_clipboard::History::new(10), false);
+        let catalog: Vec<String> = clipboard
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| a.name.to_string())
+            .collect();
+        let descriptors = clipboard.descriptors();
+        assert_eq!(names(descriptors.clone()), catalog);
+        // Sensitive reads stay sensitive (not readonly).
+        for d in &descriptors {
+            assert_eq!(d.sensitive, matches!(d.name.as_str(), "list" | "get"), "{}", d.id);
+        }
+    }
+
+    /// Mutation/confirmation sanity across the wired verbs:
+    /// every mutating verb except clipboard.add (facade:
+    /// audited, sensitive-looking text refused) requires
+    /// confirmation; no read verb mutates.
+    #[test]
+    fn wired_verbs_confirmation_matrix() {
+        let apps: Vec<Vec<ActionDescriptor>> = vec![
+            CalculatorApp::new(crabby_calculator::Calculator::new()).descriptors(),
+            ClockApp::new(Vec::new(), Vec::new(), 0).descriptors(),
+            PaintApp::new(crabby_paint::Canvas::new(4, 4, 0xFFFF_FFFF), None).descriptors(),
+            ClipboardApp::new(crabby_clipboard::History::new(10), false).descriptors(),
+            crate::office::OfficeApp::empty().descriptors(),
+        ];
+        for descriptors in apps {
+            for d in descriptors {
+                if d.mutates && d.id != "clipboard.add" {
+                    assert!(d.requires_confirmation, "{} mutates unconfirmed", d.id);
+                }
+                if d.requires_confirmation {
+                    assert!(d.mutates, "{} confirms but does not mutate", d.id);
+                }
+            }
+        }
+    }
+
+    /// The full suite registry contains every core-suite app,
+    /// Office included, with no duplicate action ids.
+    #[test]
+    fn register_suite_covers_all_core_apps() {
+        let mut registry = crate::bus::Registry::new();
+        register_suite(
+            &mut registry,
+            SuiteHostOptions {
+                actor: "test".into(),
+                policy: AgentPolicy::default(),
+                trash_dir: std::env::temp_dir().join("crabby-agent-test-trash"),
+                export_root: None,
+                ttev: crate::ttev::SuiteCapabilities::default(),
+                p1: crate::apps_p1::P1Options::new(),
+                auth_status: None,
+                now_unix: 0,
+            },
+        )
+        .unwrap();
+        let descriptors = registry.descriptors();
+        let mut ids: Vec<&str> = descriptors.iter().map(|(d, _, _)| d.id.as_str()).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate action ids in registry");
+        for app in [
+            "files",
+            "browser",
+            "mail",
+            "calendar",
+            "backup",
+            "office",
+            "store",
+            "media",
+            "pdf",
+            "archive",
+            "notes",
+            "image_viewer",
+            "task_manager",
+            "paint",
+            "text_editor",
+            "terminal",
+            "calculator",
+            "clock",
+            "clipboard",
+        ] {
+            assert!(
+                descriptors.iter().any(|(d, _, _)| d.app == app),
+                "core app {app} missing from registry"
+            );
+        }
+        // Spot-check the verbs this wiring added.
+        for id in [
+            "calculator.convert_typed",
+            "calculator.programmer",
+            "clock.start_stopwatch",
+            "clock.city_detail",
+            "clock.configure_focus",
+            "paint.draw_rect",
+            "paint.flood_fill",
+            "paint.resize",
+            "paint.undo",
+            "office.writer_summary",
+            "office.sheets_set_cell",
+            "files.redo",
+        ] {
+            assert!(ids.contains(&id), "{id} missing from registry");
+        }
+    }
 }

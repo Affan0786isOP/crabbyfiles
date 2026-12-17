@@ -289,6 +289,13 @@ pub fn register_live_suite(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
         options.export_root,
     )));
+    // Office has no live store yet: empty session models,
+    // same surface as register_suite (descriptors say so).
+    report.loaded.push((
+        "office".into(),
+        "empty session models (no live Office store yet)".into(),
+    ));
+    registry.register(Box::new(crate::office::OfficeApp::empty()));
     let mut ttev = options.ttev.clone();
     ttev.clipboard = Some(shared_clipboard);
     ttev.clipboard_store = clipboard_store;
