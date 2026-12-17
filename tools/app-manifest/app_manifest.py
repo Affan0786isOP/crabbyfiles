@@ -258,7 +258,7 @@ def validate(manifests):
                 f"{sorted(LONG_DESCRIPTION_STATUSES)}, got {long_status!r}")
         long_desc = text("listing", "long_description")
         if long_status == "hand-written":
-            if not (200 <= len(long_desc) <= 4000):
+            if not (200 <= len(long_desc.strip()) <= 4000):
                 err(f"listing.long_description length {len(long_desc)} "
                     f"outside 200..4000 (required when hand-written)")
         elif long_desc:

@@ -39,6 +39,25 @@ impl Locale {
         }
     }
 
+    /// Strict parse for `--locale`: `None` for an unsupported
+    /// language, so a typo errors instead of silently
+    /// falling back to English. Env vars stay lenient
+    /// (`from_tag`), matching POSIX locale behaviour.
+    pub fn try_from_tag(tag: &str) -> Option<Locale> {
+        let primary = tag
+            .split(['-', '_', '.', '@'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "en" => Some(Locale::En),
+            "es" => Some(Locale::Es),
+            "fr" => Some(Locale::Fr),
+            "de" => Some(Locale::De),
+            _ => None,
+        }
+    }
+
     pub fn from_env() -> Locale {
         for var in ["CRABBY_LOCALE", "LC_ALL", "LANG"] {
             if let Ok(value) = std::env::var(var) {
@@ -410,6 +429,10 @@ mod tests {
         assert_eq!(Locale::from_tag("de"), Locale::De);
         assert_eq!(Locale::from_tag("ja-JP"), Locale::En);
         assert_eq!(Locale::from_tag(""), Locale::En);
+        assert_eq!(Locale::try_from_tag("fr-FR.UTF-8"), Some(Locale::Fr));
+        assert_eq!(Locale::try_from_tag("en"), Some(Locale::En));
+        assert_eq!(Locale::try_from_tag("ja-JP"), None);
+        assert_eq!(Locale::try_from_tag(""), None);
     }
 
     #[test]

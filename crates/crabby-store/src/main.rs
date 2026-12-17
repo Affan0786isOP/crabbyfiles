@@ -5020,7 +5020,13 @@ fn main() {
             "--locale" => {
                 i += 1;
                 match args.get(i) {
-                    Some(tag) => locale_override = Some(Locale::from_tag(tag)),
+                    Some(tag) => match Locale::try_from_tag(tag) {
+                        Some(locale) => locale_override = Some(locale),
+                        None => {
+                            eprintln!("crabby-store: unsupported --locale {tag:?} (en|es|fr|de)");
+                            std::process::exit(2);
+                        }
+                    },
                     None => {
                         eprintln!("crabby-store: --locale needs a tag (en|es|fr|de)");
                         std::process::exit(2);

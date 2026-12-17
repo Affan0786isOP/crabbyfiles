@@ -30,8 +30,8 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "A fast photo viewer with zoom, gallery and EXIF — pure Rust, no frameworks."
-# Long description hand-written in crates/crabby-image-viewer/README.md (schema v1 has no long_description key).
 long_description_status = "hand-written"
+long_description = "Crabby Viewer is a fast photo viewer on the Crabby suite's own pure-Rust engine: gallery and filmstrip browsing, zoom, pan and rotate, animated GIF and WebP playback, an EXIF info panel, slideshow, albums with ratings and tags, and a non-destructive editor whose edits live in sidecars so originals are never modified. It decodes PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, QOI and TGA with its own decoders, applies EXIF orientation, and colour-manages embedded ICC profiles (matrix/TRC and A2B0 LUT) to sRGB. AVIF and HEIC are not decoded; opening one is a named refusal. Not yet released as a standalone download."
 keywords = ["image viewer", "photo viewer", "exif"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
