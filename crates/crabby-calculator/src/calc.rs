@@ -682,7 +682,7 @@ impl Calculator {
                 return;
             }
         }
-        for name in ["pi", "tau", "phi"] {
+        for name in ["egamma", "pi", "tau", "phi"] {
             if let Some(head) = self.expr.strip_suffix(name) {
                 if !head
                     .chars()
