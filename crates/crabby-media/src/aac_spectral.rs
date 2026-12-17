@@ -935,13 +935,9 @@ fn parse_ics(
 // raw_data_block
 // ------------------------------------------------------------------
 
-/// Decode one AAC `raw_data_block` (the payload of one ADTS
-/// frame or MP4 sample) for the given profile and
-/// sampling-frequency index (0..=12). Channels come back in
-/// element order (SCE = 1, CPE = 2, LFE = 1). PNS noise
-/// uses a fresh generator; streaming callers should use
-/// [`decode_raw_data_block_with_state`] so noise does not
-/// repeat every frame.
+/// Parse a `program_config_element` (the element id is
+/// already consumed). All counts come from fixed-width
+/// fields, so allocations are bounded by construction.
 fn parse_program_config(bits: &mut Bits) -> DecodeResult<AacProgramConfig> {
     let tag = bits.get(4)? as u8;
     let profile = bits.get(2)? as u8;
@@ -1020,6 +1016,13 @@ fn parse_program_config(bits: &mut Bits) -> DecodeResult<AacProgramConfig> {
     })
 }
 
+/// Decode one AAC `raw_data_block` (the payload of one ADTS
+/// frame or MP4 sample) for the given profile and
+/// sampling-frequency index (0..=12). Channels come back in
+/// element order (SCE = 1, CPE = 2, LFE = 1). PNS noise
+/// uses a fresh generator; streaming callers should use
+/// [`decode_raw_data_block_with_state`] so noise does not
+/// repeat every frame.
 pub fn decode_raw_data_block(
     payload: &[u8],
     profile: AacProfile,
@@ -2722,7 +2725,7 @@ mod tests {
 
     #[test]
     fn malformed_blocks_error_without_panic() {
-        // Empty, END only, coupling, PCE, reserved cb 12,
+        // Empty, END only, coupling, reserved cb 12,
         // max_sfb too large, truncated spectral data.
         assert!(decode_raw_data_block(&[], AacProfile::Lc, 4).is_err());
         assert!(decode_raw_data_block(&[0b1110_0000], AacProfile::Lc, 4).is_err());

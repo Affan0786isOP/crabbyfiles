@@ -30,7 +30,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 31 shots. Crabby Mail inbox, compose and account setup
-- [apps/media](#appsmedia) — 61 shots. Crabby Media player
+- [apps/media](#appsmedia) — 64 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 78 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 15 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 57 shots. Apps Office screenshots (Light/Dark/Glass where captured)
