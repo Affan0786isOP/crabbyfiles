@@ -17,8 +17,13 @@
 //!
 //! Editing (`can_control`) changes the in-memory document and
 //! is undoable through the editor's own undo; it does not
-//! touch the filesystem. Writing to disk needs the separate
-//! default-off `can_save` grant plus explicit confirmation on
+//! touch the filesystem. `replace_all` additionally needs
+//! `can_read_body`: its match count would otherwise be a
+//! content oracle that bypasses the search gate. Agent edits
+//! drop any multi-cursor set (extra cursors would otherwise
+//! keep stale offsets into the changed text). Writing to
+//! disk needs the separate default-off `can_save` grant plus
+//! explicit confirmation on
 //! every call, and save-as refuses to overwrite an existing
 //! file other than the document's own path. Opening a file
 //! reads the filesystem, so it needs `can_control` +
@@ -44,6 +49,20 @@ pub const MAX_LINES: usize = 500;
 pub const MAX_INSERT_BYTES: usize = 100 * 1024;
 /// Cap on file size `open_path` will load.
 pub const MAX_OPEN_BYTES: u64 = 10 * 1024 * 1024;
+/// Cap on retained audit entries; oldest are dropped and
+/// counted by `audit_dropped` so refusal spam cannot grow
+/// memory without bound or silently erase the trail's head.
+pub const MAX_AUDIT_ENTRIES: usize = 1024;
+/// Cap on tabs the agent may create/open. A host-built editor
+/// may already hold more; the agent just cannot add to it.
+pub const MAX_TABS: usize = 128;
+/// Cap on search/replace query size.
+pub const MAX_QUERY_BYTES: usize = 4096;
+/// Cap on document size for agent reads and edit growth.
+/// Host-opened documents may exceed it; agent body reads and
+/// growing edits then refuse instead of cloning/expanding
+/// without bound (shrinking edits still work).
+pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -124,6 +143,7 @@ pub struct AgentApi {
     pub editor: Editor,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -132,6 +152,7 @@ impl AgentApi {
             editor,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
@@ -139,11 +160,23 @@ impl AgentApi {
         &self.audit
     }
 
+    /// Entries dropped from the head of the audit trail to
+    /// keep it within `MAX_AUDIT_ENTRIES`.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
-            detail,
+            // Backstop bound: details are counts/titles only,
+            // but a hostile file name must not bloat an entry.
+            detail: detail.chars().take(256).collect(),
             ok,
             undo_note: undo.to_string(),
         });
@@ -221,8 +254,24 @@ impl AgentApi {
     pub fn read_document(&mut self, tab: usize, now: i64) -> Result<String, String> {
         self.body_gate("read_document", tab, now)?;
         self.doc_or_err("read_document", tab, now)?;
+        if self.editor.tabs[tab].text.len() > MAX_DOCUMENT_BYTES {
+            self.log(
+                now,
+                "read_document",
+                format!("refused body read of tab {tab}: document too large"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "document too large for agent read (max {MAX_DOCUMENT_BYTES} bytes); use read_lines"
+            ));
+        }
         let doc = &self.editor.tabs[tab];
-        let (title, words, chars) = (doc.title(), doc.word_count(), doc.text.chars().count());
+        let (title, words, chars) = (
+            audit_title(&doc.title()),
+            doc.word_count(),
+            doc.text.chars().count(),
+        );
         let text = doc.text.clone();
         self.log(
             now,
@@ -243,10 +292,41 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         self.body_gate("read_lines", tab, now)?;
+        if count == 0 {
+            self.log(
+                now,
+                "read_lines",
+                format!("refused line read on tab {tab}: count is zero"),
+                false,
+                "no state changed",
+            );
+            return Err("count must be at least 1".into());
+        }
         self.doc_or_err("read_lines", tab, now)?;
         let doc = &self.editor.tabs[tab];
-        let title = doc.title();
-        let lines: Vec<String> = (start..start.saturating_add(count.clamp(1, MAX_LINES)))
+        let title = audit_title(&doc.title());
+        // Bound the clone: 500 lines of a hostile document can
+        // still be one enormous line each.
+        let total_bytes: usize = (start..start.saturating_add(count.min(MAX_LINES)))
+            .take_while(|&i| i < doc.line_count())
+            .map(|i| {
+                let (a, b) = doc.line_range(i);
+                b - a
+            })
+            .sum();
+        if total_bytes > MAX_DOCUMENT_BYTES {
+            self.log(
+                now,
+                "read_lines",
+                format!("refused line read on tab {tab}: lines too large"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "requested lines too large for agent read (max {MAX_DOCUMENT_BYTES} bytes)"
+            ));
+        }
+        let lines: Vec<String> = (start..start.saturating_add(count.min(MAX_LINES)))
             .take_while(|&i| i < doc.line_count())
             .map(|i| doc.line_text(i).to_string())
             .collect();
@@ -265,6 +345,9 @@ impl AgentApi {
 
     /// Search one tab (`Some`) or all tabs (`None`). Needs the
     /// body grant; the query is never written to the audit.
+    /// Scanning stops as soon as `MAX_MATCHES` matches are
+    /// collected, so a one-character query over a huge document
+    /// does not materialise every match first.
     pub fn search(
         &mut self,
         tab: Option<usize>,
@@ -274,15 +357,19 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<SearchMatch>, String> {
         self.body_gate("search", tab.unwrap_or(usize::MAX), now)?;
-        if query.is_empty() {
+        if query.is_empty() || query.len() > MAX_QUERY_BYTES {
             self.log(
                 now,
                 "search",
-                "refused empty search query".into(),
+                "refused empty or oversized search query".into(),
                 false,
                 "no state changed",
             );
-            return Err("search query is empty".into());
+            return Err(if query.is_empty() {
+                "search query is empty".into()
+            } else {
+                format!("search query too large (max {MAX_QUERY_BYTES} bytes)")
+            });
         }
         if let Some(t) = tab {
             self.doc_or_err("search", t, now)?;
@@ -292,10 +379,28 @@ impl AgentApi {
             None => (0..self.editor.tabs.len()).collect(),
         };
         let mut out: Vec<SearchMatch> = Vec::new();
+        let mut capped = false;
         for t in tabs {
+            if capped {
+                break;
+            }
             let doc = &self.editor.tabs[t];
-            for (start, _end) in doc.find_all(query, case_sensitive, whole_word) {
+            // Collect one past the cap so the audit can say the
+            // result was truncated rather than exact.
+            let mut starts: Vec<usize> = Vec::new();
+            for_each_match(
+                &doc.text,
+                query,
+                case_sensitive,
+                whole_word,
+                &mut |start, _| {
+                    starts.push(start);
+                    starts.len() <= MAX_MATCHES - out.len()
+                },
+            );
+            for start in starts {
                 if out.len() >= MAX_MATCHES {
+                    capped = true;
                     break;
                 }
                 let (line, col) = doc.line_col(start);
@@ -312,9 +417,10 @@ impl AgentApi {
             now,
             "search",
             format!(
-                "searched ({} chars): {} matches returned",
+                "searched ({} chars): {} matches returned{}",
                 query.chars().count(),
-                out.len()
+                out.len(),
+                if capped { " (capped)" } else { "" }
             ),
             true,
             "read-only",
@@ -347,6 +453,10 @@ impl AgentApi {
             "permission denied: saving needs its own grant".to_string()
         };
         let open_allowed = p.can_control && p.can_read_body;
+        // Confirmation is only reported for actions that are
+        // actually allowed; a denied action needs a grant, not
+        // a confirmation.
+        let control_confirm = p.can_control && p.require_confirmation;
         let info = |name, description, allowed, requires_confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -387,49 +497,55 @@ impl AgentApi {
                 "new_tab",
                 "Open a new untitled tab",
                 p.can_control,
-                p.require_confirmation,
+                control_confirm,
                 control_reason.clone(),
             ),
             info(
                 "activate_tab",
                 "Make a tab active",
                 p.can_control,
-                p.require_confirmation,
+                control_confirm,
                 control_reason.clone(),
             ),
             info(
                 "insert_text",
                 "Insert text at an offset (in memory, undoable)",
                 p.can_control,
-                p.require_confirmation,
+                control_confirm,
                 control_reason.clone(),
             ),
             info(
                 "replace_all",
-                "Replace all matches in a tab (in memory, undoable)",
-                p.can_control,
-                p.require_confirmation,
-                control_reason.clone(),
+                "Replace all matches in a tab (in memory, undoable; match count needs the body grant)",
+                open_allowed,
+                control_confirm,
+                if open_allowed {
+                    control_reason.clone()
+                } else if !p.can_control {
+                    control_reason.clone()
+                } else {
+                    "permission denied: replace-all needs the body grant (match count is content)".into()
+                },
             ),
             info(
                 "undo",
                 "Undo the last edit in a tab",
                 p.can_control,
-                p.require_confirmation,
+                control_confirm,
                 control_reason.clone(),
             ),
             info(
                 "redo",
                 "Redo an undone edit in a tab",
                 p.can_control,
-                p.require_confirmation,
+                control_confirm,
                 control_reason.clone(),
             ),
             info(
                 "close_tab",
                 "Close a tab (dirty tabs need discard + confirmation)",
                 p.can_control,
-                true,
+                control_confirm,
                 if p.can_control {
                     "allowed; dirty tabs always confirm".into()
                 } else {
@@ -440,7 +556,7 @@ impl AgentApi {
                 "open_path",
                 "Open a file into a tab (reads the filesystem)",
                 open_allowed,
-                true,
+                open_allowed,
                 if open_allowed {
                     "allowed with explicit confirmation on every call".into()
                 } else {
@@ -451,14 +567,14 @@ impl AgentApi {
                 "save",
                 "Save a tab to its own path",
                 p.can_save,
-                true,
+                p.can_save,
                 save_reason.clone(),
             ),
             info(
                 "save_as",
                 "Save a tab to a new path (never overwrites another file)",
                 p.can_save,
-                true,
+                p.can_save,
                 save_reason.clone(),
             ),
             info(
@@ -472,7 +588,7 @@ impl AgentApi {
                 "rename_file",
                 "Rename a document's file within its own directory (never overwrites)",
                 p.can_save,
-                true,
+                p.can_save,
                 save_reason.clone(),
             ),
             info(
@@ -486,7 +602,7 @@ impl AgentApi {
                 "format_document",
                 "Format whitespace in a tab (trim trailing space, collapse blank runs, final newline; in memory, undoable)",
                 p.can_control,
-                p.require_confirmation,
+                control_confirm,
                 control_reason,
             ),
             info(
@@ -549,6 +665,16 @@ impl AgentApi {
 
     pub fn new_tab(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
         self.gate("new_tab", confirmed, now)?;
+        if self.editor.tabs.len() >= MAX_TABS {
+            self.log(
+                now,
+                "new_tab",
+                "refused new tab: tab cap reached".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("tab cap reached (max {MAX_TABS} tabs)"));
+        }
         let index = self.editor.new_tab();
         self.log(
             now,
@@ -576,7 +702,10 @@ impl AgentApi {
 
     /// Insert `text` at byte `offset` (`None` = caret, replacing
     /// any selection). In memory only; undoable. The inserted
-    /// text is never written to the audit.
+    /// text is never written to the audit. An explicit offset
+    /// must be in range and on a char boundary — silently
+    /// clamping it would land the edit somewhere the caller did
+    /// not ask for.
     pub fn insert_text(
         &mut self,
         tab: usize,
@@ -586,23 +715,64 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("insert_text", confirmed, now)?;
-        self.doc_or_err("insert_text", tab, now)?;
-        if text.len() > MAX_INSERT_BYTES {
+        if text.is_empty() || text.len() > MAX_INSERT_BYTES {
             self.log(
                 now,
                 "insert_text",
-                format!("refused insert into tab {tab}: too large"),
+                format!("refused insert into tab {tab}: empty or too large"),
                 false,
                 "no state changed",
             );
-            return Err(format!("insert too large (max {MAX_INSERT_BYTES} bytes)"));
+            return Err(if text.is_empty() {
+                "insert text is empty".into()
+            } else {
+                format!("insert too large (max {MAX_INSERT_BYTES} bytes)")
+            });
         }
-        let title = self.editor.tabs[tab].title();
+        self.doc_or_err("insert_text", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        {
+            let doc = &self.editor.tabs[tab];
+            if let Some(off) = offset {
+                if off > doc.text.len() || !doc.text.is_char_boundary(off) {
+                    self.log(
+                        now,
+                        "insert_text",
+                        format!("refused insert into tab {tab}: offset out of range"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("insert offset is out of range or not a char boundary".into());
+                }
+            }
+            let (sel_a, sel_b) = if offset.is_some() {
+                (0, 0)
+            } else {
+                doc.selection()
+            };
+            let projected = doc.text.len() - (sel_b - sel_a) + text.len();
+            if projected > MAX_DOCUMENT_BYTES {
+                self.log(
+                    now,
+                    "insert_text",
+                    format!("refused insert into tab {tab}: document size cap"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "document would exceed agent size cap (max {MAX_DOCUMENT_BYTES} bytes)"
+                ));
+            }
+        }
         let doc = &mut self.editor.tabs[tab];
         if let Some(off) = offset {
             doc.move_to(off, false);
         }
         doc.insert(text);
+        // Extra cursors would keep stale offsets into the new
+        // text; drop them rather than let the next UI edit land
+        // in the wrong place.
+        doc.reseed_multi();
         self.log(
             now,
             "insert_text",
@@ -617,7 +787,13 @@ impl AgentApi {
     }
 
     /// Replace every match in a tab as one undo step. Query and
-    /// replacement are never written to the audit.
+    /// replacement are never written to the audit. Needs the
+    /// body grant on top of control: the returned match count
+    /// is content information, so a control-only caller must
+    /// not be able to use this as a search oracle (undoing the
+    /// edit afterwards would hide the probe). The new text is
+    /// built in one pass and refused before any mutation if it
+    /// would exceed the document size cap.
     pub fn replace_all(
         &mut self,
         tab: usize,
@@ -629,20 +805,102 @@ impl AgentApi {
         now: i64,
     ) -> Result<usize, String> {
         self.gate("replace_all", confirmed, now)?;
-        self.doc_or_err("replace_all", tab, now)?;
-        if query.is_empty() {
+        self.body_gate("replace_all", tab, now)?;
+        if query.is_empty() || query.len() > MAX_QUERY_BYTES || replacement.len() > MAX_INSERT_BYTES
+        {
             self.log(
                 now,
                 "replace_all",
-                format!("refused empty query on tab {tab}"),
+                format!("refused replace on tab {tab}: empty or oversized query/replacement"),
                 false,
                 "no state changed",
             );
-            return Err("search query is empty".into());
+            return Err(if query.is_empty() {
+                "search query is empty".into()
+            } else {
+                format!(
+                    "query or replacement too large (max {MAX_QUERY_BYTES} / {MAX_INSERT_BYTES} bytes)"
+                )
+            });
         }
-        let title = self.editor.tabs[tab].title();
-        let count =
-            self.editor.tabs[tab].replace_all(query, replacement, case_sensitive, whole_word);
+        self.doc_or_err("replace_all", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let (new_text, count, caret) = {
+            let doc = &self.editor.tabs[tab];
+            let mut out = String::with_capacity(doc.text.len());
+            let mut last = 0usize;
+            let mut count = 0usize;
+            let mut too_big = false;
+            for_each_match(
+                &doc.text,
+                query,
+                case_sensitive,
+                whole_word,
+                &mut |start, end| {
+                    count += 1;
+                    // Projected final size, checked as we go so a
+                    // one-char query with a huge replacement over a
+                    // huge document aborts early instead of building
+                    // the whole expansion first.
+                    let projected =
+                        out.len() + (start - last) + replacement.len() + (doc.text.len() - end);
+                    // A shrinking replacement may start over the
+                    // cap and end under it; only abort early when
+                    // the projection cannot come back down.
+                    if projected > MAX_DOCUMENT_BYTES && replacement.len() >= query.len() {
+                        too_big = true;
+                        return false;
+                    }
+                    out.push_str(&doc.text[last..start]);
+                    out.push_str(replacement);
+                    last = end;
+                    true
+                },
+            );
+            if too_big {
+                self.log(
+                    now,
+                    "replace_all",
+                    format!("refused replace on tab {tab}: document size cap"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "document would exceed agent size cap (max {MAX_DOCUMENT_BYTES} bytes)"
+                ));
+            }
+            out.push_str(&doc.text[last..]);
+            // Shrinking path that still ends over the cap.
+            let out = (out.len() <= MAX_DOCUMENT_BYTES).then_some(out);
+            (out, count, doc.cursor)
+        };
+        let Some(new_text) = new_text else {
+            self.log(
+                now,
+                "replace_all",
+                format!("refused replace on tab {tab}: document size cap"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "document would exceed agent size cap (max {MAX_DOCUMENT_BYTES} bytes)"
+            ));
+        };
+        if count == 0 || new_text == self.editor.tabs[tab].text {
+            // No match, or replacement identical to the matched
+            // text: no mutation, no dirty flag, no undo step.
+            self.log(
+                now,
+                "replace_all",
+                format!("replaced {count} matches in tab {tab} {title:?} (no text change)"),
+                true,
+                "no state changed",
+            );
+            return Ok(count);
+        }
+        let doc = &mut self.editor.tabs[tab];
+        doc.apply_formatted_text(new_text, caret, caret);
+        doc.reseed_multi();
         self.log(
             now,
             "replace_all",
@@ -657,6 +915,7 @@ impl AgentApi {
         self.gate("undo", confirmed, now)?;
         self.doc_or_err("undo", tab, now)?;
         let done = self.editor.tabs[tab].undo();
+        self.editor.tabs[tab].reseed_multi();
         self.log(
             now,
             "undo",
@@ -671,6 +930,7 @@ impl AgentApi {
         self.gate("redo", confirmed, now)?;
         self.doc_or_err("redo", tab, now)?;
         let done = self.editor.tabs[tab].redo();
+        self.editor.tabs[tab].reseed_multi();
         self.log(
             now,
             "redo",
@@ -700,10 +960,22 @@ impl AgentApi {
             );
             return Err("permission denied: agent has read-only access".into());
         }
+        if self.permissions.require_confirmation && !confirmed {
+            // Before the tab lookup, so an unconfirmed caller
+            // cannot probe which tabs exist or are dirty.
+            self.log(
+                now,
+                "close_tab",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
         self.doc_or_err("close_tab", tab, now)?;
         let (title, dirty) = {
             let d = &self.editor.tabs[tab];
-            (d.title(), d.dirty)
+            (audit_title(&d.title()), d.dirty)
         };
         if dirty && (!discard_dirty || !confirmed) {
             self.log(
@@ -714,16 +986,6 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("tab has unsaved changes; discard and confirmation required".into());
-        }
-        if self.permissions.require_confirmation && !confirmed {
-            self.log(
-                now,
-                "close_tab",
-                "refused: confirmation required".into(),
-                false,
-                "no state changed",
-            );
-            return Err("confirmation required for this action".into());
         }
         self.editor.close_tab(tab);
         self.log(
@@ -742,6 +1004,11 @@ impl AgentApi {
 
     /// Open a file into a tab. Reads the filesystem: needs
     /// `can_control` + `can_read_body` and always confirms.
+    /// A file that is already open is focused without touching
+    /// the filesystem again (so it still works if the file was
+    /// since deleted or grew past the size cap). New files are
+    /// read through a capped reader: the size check and the
+    /// read cannot race a growing file into unbounded memory.
     pub fn open_path(&mut self, path: &Path, confirmed: bool, now: i64) -> Result<usize, String> {
         if !(self.permissions.can_control && self.permissions.can_read_body) {
             self.log(
@@ -763,56 +1030,118 @@ impl AgentApi {
             );
             return Err("confirmation required for this action".into());
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = audit_title(
+            &path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        // Already open? Focus it, mirroring Editor::open_path.
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for (i, doc) in self.editor.tabs.iter().enumerate() {
+            if let Some(existing_path) = &doc.path {
+                let existing =
+                    std::fs::canonicalize(existing_path).unwrap_or_else(|_| existing_path.clone());
+                if existing == canon {
+                    self.editor.active = i;
+                    self.log(
+                        now,
+                        "open_path",
+                        format!("focused already-open tab {i} {name:?}"),
+                        true,
+                        "activate another tab to undo",
+                    );
+                    return Ok(i);
+                }
+            }
+        }
+        let pristine_reuse = self.editor.tabs.len() == 1
+            && self.editor.tabs[0].path.is_none()
+            && self.editor.tabs[0].text.is_empty()
+            && !self.editor.tabs[0].dirty;
+        if self.editor.tabs.len() >= MAX_TABS && !pristine_reuse {
+            self.log(
+                now,
+                "open_path",
+                "refused open: tab cap reached".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("tab cap reached (max {MAX_TABS} tabs)"));
+        }
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "open_path", detail, false, "no state changed");
+            err
+        };
         match std::fs::metadata(path) {
             Ok(m) if m.is_file() && m.len() <= MAX_OPEN_BYTES => {}
             Ok(m) if m.is_file() => {
-                self.log(
-                    now,
-                    "open_path",
+                return Err(refuse(
+                    self,
                     format!("refused open of {name:?}: too large"),
-                    false,
-                    "no state changed",
-                );
-                return Err(format!(
-                    "file too large to open (max {MAX_OPEN_BYTES} bytes)"
+                    format!("file too large to open (max {MAX_OPEN_BYTES} bytes)"),
                 ));
             }
             _ => {
-                self.log(
-                    now,
-                    "open_path",
+                return Err(refuse(
+                    self,
                     format!("refused open of {name:?}: not a readable file"),
-                    false,
-                    "no state changed",
-                );
-                return Err(format!("cannot open {}", path.display()));
+                    format!("cannot open {}", path.display()),
+                ));
             }
         }
-        match self.editor.open_path(path.to_path_buf()) {
-            Ok(index) => {
+        let bytes = {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let read = std::fs::File::open(path)
+                .and_then(|f| f.take(MAX_OPEN_BYTES + 1).read_to_end(&mut buf).map(|_| ()));
+            match read {
+                Ok(()) if (buf.len() as u64) <= MAX_OPEN_BYTES => buf,
+                Ok(()) => {
+                    return Err(refuse(
+                        self,
+                        format!("refused open of {name:?}: too large"),
+                        format!("file too large to open (max {MAX_OPEN_BYTES} bytes)"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(refuse(
+                        self,
+                        format!("refused open of {name:?}: not a readable file"),
+                        format!("cannot open {}", path.display()),
+                    ));
+                }
+            }
+        };
+        match Document::from_bytes(path.to_path_buf(), &bytes) {
+            Ok(doc) => {
+                let repaired = doc.decode_had_errors;
+                let index = if pristine_reuse {
+                    self.editor.tabs[0] = doc;
+                    self.editor.active = 0;
+                    0
+                } else {
+                    self.editor.tabs.push(doc);
+                    self.editor.active = self.editor.tabs.len() - 1;
+                    self.editor.active
+                };
                 self.log(
                     now,
                     "open_path",
-                    format!("opened {name:?} as tab {index}"),
+                    format!(
+                        "opened {name:?} as tab {index}{}",
+                        if repaired {
+                            " (decode repaired some bytes)"
+                        } else {
+                            ""
+                        }
+                    ),
                     true,
                     "close the tab to undo",
                 );
                 Ok(index)
             }
-            Err(e) => {
-                self.log(
-                    now,
-                    "open_path",
-                    format!("open of {name:?} failed"),
-                    false,
-                    "no state changed",
-                );
-                Err(e)
-            }
+            Err(e) => Err(refuse(self, format!("open of {name:?} failed"), e)),
         }
     }
 
@@ -851,7 +1180,10 @@ impl AgentApi {
             std::fs::canonicalize(p).ok() == std::fs::canonicalize(path).ok()
                 && std::fs::canonicalize(path).is_ok()
         });
-        if path.exists() && !same {
+        // symlink_metadata, not exists(): a dangling symlink
+        // must not be followed into creating a file at its
+        // target, outside the directory the caller named.
+        if std::fs::symlink_metadata(path).is_ok() && !same {
             self.log(
                 now,
                 "save_as",
@@ -891,7 +1223,7 @@ impl AgentApi {
     ) -> Result<bool, String> {
         self.gate("format_document", confirmed, now)?;
         self.doc_or_err("format_document", tab, now)?;
-        let title = self.editor.tabs[tab].title();
+        let title = audit_title(&self.editor.tabs[tab].title());
         let formatted = format_whitespace(&self.editor.tabs[tab].text);
         if formatted == self.editor.tabs[tab].text {
             self.log(
@@ -912,6 +1244,7 @@ impl AgentApi {
             doc.insert(&formatted);
         }
         doc.move_to(caret, false);
+        doc.reseed_multi();
         self.log(
             now,
             "format_document",
@@ -941,11 +1274,12 @@ impl AgentApi {
         now: i64,
     ) -> Result<(PathBuf, PathBuf), String> {
         self.save_gate("rename_file", confirmed, now)?;
-        self.doc_or_err("rename_file", tab, now)?;
         let refuse = |api: &mut Self, detail: String, err: String| {
             api.log(now, "rename_file", detail, false, "no state changed");
             err
         };
+        // Name validation is tab-independent: do it before the
+        // lookup so it cannot probe tab existence.
         if !valid_basename(new_name) {
             return Err(refuse(
                 self,
@@ -954,6 +1288,7 @@ impl AgentApi {
                     .into(),
             ));
         }
+        self.doc_or_err("rename_file", tab, now)?;
         let doc = &self.editor.tabs[tab];
         let Some(old) = doc.path.clone() else {
             return Err(refuse(
@@ -969,6 +1304,16 @@ impl AgentApi {
                 "tab has unsaved changes; save before renaming".into(),
             ));
         }
+        match std::fs::metadata(&old) {
+            Ok(m) if m.is_file() => {}
+            _ => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of tab {tab}: file missing or not a file"),
+                    "the tab's file is missing or is not a regular file".into(),
+                ));
+            }
+        }
         let new = old.with_file_name(new_name);
         if new == old {
             return Err(refuse(
@@ -977,7 +1322,7 @@ impl AgentApi {
                 "new_name is the current file name".into(),
             ));
         }
-        if new.exists() {
+        if std::fs::symlink_metadata(&new).is_ok() {
             return Err(refuse(
                 self,
                 format!("refused rename of tab {tab}: target exists"),
@@ -997,10 +1342,12 @@ impl AgentApi {
             "rename_file",
             format!(
                 "renamed tab {tab} {:?} to {:?}",
-                old.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                new_name
+                audit_title(
+                    &old.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
+                audit_title(new_name)
             ),
             true,
             "rename back to undo",
@@ -1016,12 +1363,30 @@ impl AgentApi {
         now: i64,
     ) -> Result<PathBuf, String> {
         // Preserve the document's detected encoding + line
-        // ending, exactly like the UI save path.
-        let (title, (bytes_out, _lossy)) = {
+        // ending, exactly like the UI save path. Characters the
+        // encoding cannot represent would be written as '?':
+        // the UI warns after saving, but an agent caller gets
+        // no such warning channel, so refuse instead of
+        // silently destroying them (the tab stays dirty).
+        let (title, (bytes_out, lossy)) = {
             let d = &self.editor.tabs[tab];
-            (d.title(), d.to_bytes())
+            (audit_title(&d.title()), d.to_bytes())
         };
-        match std::fs::write(&path, &bytes_out) {
+        if lossy > 0 {
+            self.log(
+                now,
+                action,
+                format!(
+                    "refused save of tab {tab} {title:?}: {lossy} characters not representable in its encoding"
+                ),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "{lossy} characters are not representable in the document encoding;                  refusing to write them as '?'"
+            ));
+        }
+        match write_atomic(&path, &bytes_out) {
             Ok(()) => {
                 let bytes = bytes_out.len();
                 self.editor.tabs[tab].mark_saved(path.clone());
@@ -1048,11 +1413,203 @@ impl AgentApi {
     }
 }
 
+/// Title/name safe for an audit detail: control characters
+/// (a Unix file name may contain a newline) become spaces and
+/// the result is truncated, so an entry stays one bounded line.
+fn audit_title(title: &str) -> String {
+    title
+        .chars()
+        .take(80)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Visit non-overlapping matches of `query` in `text` with the
+/// same semantics as `Document::find_all` (advance by the
+/// needle on a match, by one char otherwise; whole-word checks
+/// the neighbouring chars), stopping early when the visitor
+/// returns false. `find_all` materialises every match first,
+/// which a one-character query over a huge document turns
+/// into an unbounded allocation despite the caller's cap.
+fn for_each_match(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    visit: &mut dyn FnMut(usize, usize) -> bool,
+) {
+    if query.is_empty() {
+        return;
+    }
+    let word_ok = |start: usize, end: usize| {
+        !whole_word
+            || (text[..start]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !is_word_char(c))
+                && text[end..]
+                    .chars()
+                    .next()
+                    .map_or(true, |c| !is_word_char(c)))
+    };
+    if case_sensitive {
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let Some(rel) = text[pos..].find(query) else {
+                return;
+            };
+            let start = pos + rel;
+            let end = start + query.len();
+            if word_ok(start, end) {
+                if !visit(start, end) {
+                    return;
+                }
+                pos = end;
+            } else {
+                // Advance one char past this candidate, exactly
+                // like find_all, so an overlapping later match
+                // is still found.
+                pos = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
+            }
+        }
+        return;
+    }
+    // Case-insensitive: rolling char window, comparing
+    // per-char lowercase like find_all.
+    let needle: Vec<char> = query.chars().collect();
+    let mut window: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
+    let mut before: Option<char> = None;
+    let mut iter = text.char_indices().peekable();
+    while let Some((byte, ch)) = iter.next() {
+        window.push_back((byte, ch));
+        if window.len() < needle.len() {
+            continue;
+        }
+        if window.len() > needle.len() {
+            before = window.pop_front().map(|(_, c)| c);
+        }
+        let matches = window
+            .iter()
+            .zip(&needle)
+            .all(|((_, a), b)| a.to_lowercase().eq(b.to_lowercase()));
+        if !matches {
+            continue;
+        }
+        let next_ch = iter.peek().map(|&(_, c)| c);
+        let ok = !whole_word
+            || (before.map_or(true, |c| !is_word_char(c))
+                && next_ch.map_or(true, |c| !is_word_char(c)));
+        if ok {
+            let start = window.front().map_or(byte, |&(b, _)| b);
+            if !visit(start, byte + ch.len_utf8()) {
+                return;
+            }
+            before = Some(ch);
+            window.clear();
+        }
+    }
+}
+
+/// Write `bytes` to `path` atomically: a `create_new` temp
+/// file in the same directory (never follows a planted
+/// symlink), synced, then renamed over the destination, so a
+/// crash or write failure leaves the previous file intact.
+/// Existing permissions are carried over. A destination that
+/// is itself a symlink is written through directly, preserving
+/// the link the user set up (rename would replace it with a
+/// regular file).
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return std::fs::write(path, bytes);
+    }
+    // Rename would replace even a read-only file when the
+    // directory is writable; a direct write would have been
+    // refused, so keep that guard.
+    if std::fs::metadata(path)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "file is read-only",
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".into());
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.crabby-tmp-{}-{n}", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        match result {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp file collision")
+    }))
+}
+
 /// Plain-basename check shared by rename verbs: non-empty, no
 /// separators or Windows-illegal characters, not `.`/`..`, no
 /// trailing dot/space (Windows would strip them silently).
 pub(crate) fn valid_basename(name: &str) -> bool {
-    !name.is_empty()
+    // Windows device names are reserved with any extension
+    // (CON, con.txt, COM1, ...); renaming to one would fail or
+    // address a device there.
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    !reserved
+        && !name.is_empty()
         && name.len() <= 255
         && name != "."
         && name != ".."
@@ -1150,6 +1707,7 @@ mod tests {
     fn edit_flow_is_undoable_and_dirty_close_is_gated() {
         let perms = AgentPermissions {
             can_control: true,
+            can_read_body: true,
             ..Default::default()
         };
         let mut api = AgentApi::new(editor_with("hello world\n"), perms);
@@ -1206,7 +1764,11 @@ mod tests {
         let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
         assert!(find("list_tabs").allowed);
         assert!(!find("read_document").allowed);
-        assert!(!find("save").allowed && find("save").requires_confirmation);
+        // Denied actions report no confirmation requirement:
+        // they need a grant, not a confirmation.
+        assert!(!find("save").allowed && !find("save").requires_confirmation);
+        assert!(!find("new_tab").allowed && !find("new_tab").requires_confirmation);
+        assert!(!find("replace_all").allowed);
         assert!(!find("delete_file").allowed);
         assert!(!find("run_document").allowed);
     }
@@ -1271,6 +1833,191 @@ mod tests {
         // Dirty tab refuses.
         api.editor.tabs[0].dirty = true;
         assert!(api.rename_file(0, "again.txt", true, now).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn replace_all_is_not_a_search_oracle_without_body_grant() {
+        // Control alone: insert works blind, but replace_all
+        // would report a match count, so it needs the body
+        // grant like search does.
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("the zebraunicorn hides\n"), perms);
+        let now = 1_700_000_100;
+        assert!(api
+            .replace_all(0, "zebraunicorn", "x", false, false, true, now)
+            .is_err());
+        assert_eq!(api.editor.tabs[0].text, "the zebraunicorn hides\n");
+        assert!(!api.editor.tabs[0].dirty);
+        let actions = api.actions();
+        let replace = actions.iter().find(|a| a.name == "replace_all").unwrap();
+        assert!(!replace.allowed);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("zebraunicorn")));
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_with_dropped_count() {
+        let mut api = AgentApi::new(editor_with("x"), AgentPermissions::default());
+        let now = 1_700_000_100;
+        for _ in 0..(MAX_AUDIT_ENTRIES + 25) {
+            let _ = api.read_document(0, now);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 25);
+    }
+
+    #[test]
+    fn insert_validates_offset_empty_and_drops_multi_cursors() {
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("a\u{1f980}b\n"), perms);
+        let now = 1_700_000_100;
+        assert!(api.insert_text(0, None, "", true, now).is_err());
+        assert!(api.insert_text(0, Some(999), "x", true, now).is_err());
+        // Inside the crab's UTF-8 bytes: not a char boundary.
+        assert!(api.insert_text(0, Some(2), "x", true, now).is_err());
+        assert_eq!(api.editor.tabs[0].text, "a\u{1f980}b\n");
+        // Extra cursors keep stale offsets after an agent edit,
+        // so the edit drops them.
+        api.editor.tabs[0].move_to(6, false);
+        api.editor.tabs[0].add_caret_at(0);
+        assert!(api.editor.tabs[0].multi.is_multi());
+        api.insert_text(0, Some(0), "z", true, now).unwrap();
+        assert!(!api.editor.tabs[0].multi.is_multi());
+    }
+
+    #[test]
+    fn search_and_replace_match_find_all_semantics_with_caps() {
+        // Whole-word overlapping candidate: the first "a-a" is
+        // preceded by a word char, the overlapping second is a
+        // real whole-word match.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("xa-a-a\n"), perms);
+        let now = 1_700_000_100;
+        let hits = api.search(Some(0), "a-a", true, true, now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].col, 3);
+        // Case-insensitive whole word + non-overlap.
+        let mut api = AgentApi::new(editor_with("Cat cat CAT scatter\n"), perms);
+        let hits = api.search(Some(0), "cat", false, true, now).unwrap();
+        assert_eq!(hits.len(), 3);
+        // Cap: more matches than MAX_MATCHES returns exactly the cap.
+        let many = "a ".repeat(MAX_MATCHES + 50);
+        let mut api = AgentApi::new(editor_with(&many), perms);
+        let hits = api.search(Some(0), "a", true, false, now).unwrap();
+        assert_eq!(hits.len(), MAX_MATCHES);
+        assert!(api.audit().last().unwrap().detail.contains("capped"));
+        // Identical replacement: count reported, no dirty/undo.
+        let mut api = AgentApi::new(editor_with("foo foo\n"), perms);
+        assert_eq!(
+            api.replace_all(0, "foo", "foo", true, false, true, now)
+                .unwrap(),
+            2
+        );
+        assert!(!api.editor.tabs[0].dirty);
+        assert!(!api.undo(0, true, now).unwrap());
+        // Oversized query/replacement refused before lookup.
+        assert!(api
+            .search(Some(99), &"q".repeat(MAX_QUERY_BYTES + 1), true, false, now)
+            .is_err());
+        assert!(api
+            .replace_all(
+                99,
+                "foo",
+                &"r".repeat(MAX_INSERT_BYTES + 1),
+                true,
+                false,
+                true,
+                now
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn tab_cap_and_read_lines_count_validation() {
+        let perms = AgentPermissions {
+            can_control: true,
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("one\ntwo\n"), perms);
+        let now = 1_700_000_100;
+        assert!(api.read_lines(0, 0, 0, now).is_err());
+        for _ in 1..MAX_TABS {
+            api.new_tab(true, now).unwrap();
+        }
+        assert_eq!(api.editor.tabs.len(), MAX_TABS);
+        assert!(api.new_tab(true, now).is_err());
+    }
+
+    #[test]
+    fn save_as_refuses_dangling_symlink_and_lossy_encoding() {
+        let dir = std::env::temp_dir().join(format!("crabby-editor-agent2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let perms = AgentPermissions {
+            can_save: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("body\n"), perms);
+        let now = 1_700_000_100;
+        #[cfg(unix)]
+        {
+            // Dangling symlink: exists() is false, but writing
+            // through it would create the target elsewhere.
+            let link = dir.join("link.txt");
+            let target = dir.join("elsewhere.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(api.save_as(0, &link, true, now).is_err());
+            assert!(!target.exists());
+            // Rename onto a dangling symlink is refused too.
+            std::fs::write(dir.join("real.txt"), "x").unwrap();
+            api.editor.tabs[0].path = Some(dir.join("real.txt"));
+            assert!(api.rename_file(0, "link.txt", true, now).is_err());
+            assert!(api.rename_file(0, "CON.txt", true, now).is_err());
+            assert!(api.rename_file(0, "com1", true, now).is_err());
+        }
+        // Windows-1252 document with an unrepresentable char:
+        // save refuses rather than writing '?'.
+        api.editor.tabs[0].encoding = crate::Encoding::Windows1252;
+        api.editor.tabs[0].text = "snowman \u{2603}\n".to_string();
+        let out = dir.join("out.txt");
+        assert!(api.save_as(0, &out, true, now).is_err());
+        assert!(!out.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_path_focuses_already_open_and_caps_reads() {
+        let dir = std::env::temp_dir().join(format!("crabby-editor-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(Editor::new(), perms);
+        let now = 1_700_000_100;
+        let idx = api.open_path(&file, true, now).unwrap();
+        // Delete the file: reopening focuses the existing tab
+        // instead of failing on the missing file.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(api.open_path(&file, true, now).unwrap(), idx);
+        assert_eq!(api.editor.tabs.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
