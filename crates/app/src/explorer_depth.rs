@@ -1481,6 +1481,11 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.load_done = true;
             app.tab().status = app.tab().load_error.clone().unwrap_or_default();
         }
+        "settings-about" => {
+            // Settings > About (section 5): update controls +
+            // identity/license card, Leap-1 finalization scene.
+            app.open_settings(5);
+        }
         "network-ftp" => {
             // Live FTP listing over a loopback mock server: the
             // header shows the Ctrl+D download / Del recursive
