@@ -221,7 +221,8 @@ impl AgentApi {
             confirmed,
             now,
         )?;
-        self.post_times.retain(|t| now - *t < 60 && *t <= now);
+        self.post_times
+            .retain(|t| *t <= now && now.saturating_sub(*t) < 60);
         if self.post_times.len() >= MAX_AGENT_POSTS_PER_MINUTE {
             self.log(
                 now,

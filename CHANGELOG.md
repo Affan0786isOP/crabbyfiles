@@ -7,6 +7,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notifications hardening (2026-12-17)
+- Agent posts attributed to Crabby Agent, confirmation-gated
+  and rate-capped (10/min, never critical, no caller actions);
+  bounded 0600 shared store never clobbers corrupt data;
+  posting input sanitised (controls/bidi, field caps, checked
+  TTL, same-app replacement); GUI defaults to the shared store.
+
 ### Disk Management bundle (2026-12-17)
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
