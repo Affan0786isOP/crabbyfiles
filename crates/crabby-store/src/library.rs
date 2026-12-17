@@ -1027,7 +1027,12 @@ mod tests {
         let mut state = StoreState::default();
         state.record_install(app, v("0.1.4"), 100);
         let audit = audit_library(&home, &state, None);
+        // Symlink findings only exist where symlinks were created (unix);
+        // on Windows the stray file alone is the attention item.
+        #[cfg(unix)]
         assert!(audit.attention_count() >= 2, "{audit:?}");
+        #[cfg(not(unix))]
+        assert!(audit.attention_count() >= 1, "{audit:?}");
         assert!(audit.findings.iter().all(|f| !f.reclaimable), "{audit:?}");
         let report = reclaim_library(&home, &state, None);
         assert!(report.removed.is_empty(), "{report:?}");

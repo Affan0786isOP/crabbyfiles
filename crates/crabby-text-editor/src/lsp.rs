@@ -1855,7 +1855,12 @@ mod tests {
     #[test]
     fn uri_round_trip() {
         let uri = uri_for_path(Path::new("/home/u/my file #1.rs"));
+        // On Windows a rooted path gains the current drive letter.
+        #[cfg(not(windows))]
         assert_eq!(uri, "file:///home/u/my%20file%20%231.rs");
+        #[cfg(windows)]
+        assert!(uri.ends_with(":/home/u/my%20file%20%231.rs"), "{uri}");
+        #[cfg(not(windows))]
         assert_eq!(
             path_for_uri(&uri),
             Some(PathBuf::from("/home/u/my file #1.rs"))
