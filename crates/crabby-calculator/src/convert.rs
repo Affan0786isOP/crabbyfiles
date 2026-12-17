@@ -173,6 +173,19 @@ pub const CATEGORIES: &[Category] = &[
         ],
     },
     Category {
+        name: "Frequency",
+        // Base unit hertz; rpm is revolutions per minute, so
+        // 1 rpm = 1/60 Hz exactly.
+        units: &[
+            u("Hertz", "Hz", 1.0),
+            u("Kilohertz", "kHz", 1_000.0),
+            u("Megahertz", "MHz", 1_000_000.0),
+            u("Gigahertz", "GHz", 1_000_000_000.0),
+            u("Terahertz", "THz", 1_000_000_000_000.0),
+            u("Revolutions / minute", "rpm", 1.0 / 60.0),
+        ],
+    },
+    Category {
         name: "Fuel economy",
         // Stored as litres per 100 km is reciprocal, so this
         // category is handled specially in convert() like
@@ -648,6 +661,57 @@ mod tests {
             30.0,
         );
         assert!(convert_named("Fuel economy", 0.0, "mpg", "l/100km").is_err());
+    }
+
+    #[test]
+    fn frequency_conversions() {
+        // Known values: SI prefixes are exact powers of 1000,
+        // and 60 rpm is exactly 1 Hz.
+        close(
+            convert_named("Frequency", 1.0, "kHz", "Hz").unwrap(),
+            1000.0,
+        );
+        close(
+            convert_named("Frequency", 2.4, "GHz", "MHz").unwrap(),
+            2400.0,
+        );
+        close(
+            convert_named("Frequency", 1.0, "THz", "GHz").unwrap(),
+            1000.0,
+        );
+        close(convert_named("Frequency", 60.0, "rpm", "Hz").unwrap(), 1.0);
+        close(
+            convert_named("Frequency", 3000.0, "rpm", "Hz").unwrap(),
+            50.0,
+        );
+        close(
+            convert_named("Frequency", 50.0, "Hz", "rpm").unwrap(),
+            3000.0,
+        );
+        // Round-trip every ordered pair.
+        let cat = category("Frequency").unwrap();
+        for (i, from) in cat.units.iter().enumerate() {
+            for (j, to) in cat.units.iter().enumerate() {
+                let there = convert(cat, 123.456, i, j).unwrap();
+                let back = convert(cat, there, j, i).unwrap();
+                assert!(
+                    (back - 123.456).abs() < 1e-9,
+                    "{} -> {} -> {}: {back}",
+                    from.symbol,
+                    to.symbol,
+                    from.symbol
+                );
+            }
+        }
+        // Typed quantities and readable-unit picking see it too.
+        let (value, cat, idx) = parse_quantity("2.4 GHz").unwrap();
+        close(value, 2.4);
+        assert_eq!(cat.name, "Frequency");
+        assert_eq!(cat.units[idx].symbol, "GHz");
+        let hz = cat.units.iter().position(|u| u.symbol == "Hz").unwrap();
+        let (unit, v) = best_unit(cat, 2_400_000_000.0, hz).unwrap();
+        assert_eq!(unit.symbol, "GHz");
+        close(v, 2.4);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //!   crabby-clock --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CLOCK_THEME / _RENDER / _STORE.
 //!
-//! World-clock DST uses current rule families (US/EU/AU/NZ),
+//! World-clock DST uses current rule families (US/EU/AU/NZ/Egypt),
 //! not a full timezone database. Honest limit, labelled in the
 //! window: alarms ring only while Crabby Clock is running.
 //!
@@ -40,8 +40,9 @@ use crabby_clock::time::{
     format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    day_part, deserialize_store, effective_offset, encode_png_argb, load_store, missed_alarms,
-    relative_day_label, save_store_full, serialize_store_full, ClockPrefs, DayPart, Store,
+    backup_path, day_part, deserialize_store, effective_offset, encode_png_argb, load_store,
+    missed_alarms, relative_day_label, save_store_full, serialize_store_full, ClockPrefs, DayPart,
+    Store,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -115,6 +116,12 @@ struct App {
     focus_finished: Option<FocusPhase>,
     next_id: u64,
     store_path: Option<PathBuf>,
+    /// The store file exists but neither it nor its last-good
+    /// backup could be read. Starting empty must not silently
+    /// overwrite it on the next save, so persistence is held
+    /// (and labelled) until the user moves/fixes it and
+    /// restarts.
+    store_unreadable: bool,
     last_tick_unix: i64,
     ringing: Option<u64>,
     finished_timer: Option<u64>,
@@ -170,6 +177,7 @@ impl App {
             focus_finished: None,
             next_id: 1,
             store_path,
+            store_unreadable: false,
             last_tick_unix: 0,
             ringing: None,
             finished_timer: None,
@@ -272,19 +280,45 @@ impl App {
                     if let Some(stopwatch) = store.stopwatch {
                         app.stopwatch = stopwatch;
                     }
-                    app.status = match (missed_note, focus_note) {
-                        (Some(missed), Some(focus)) => format!("{missed} {focus}"),
-                        (Some(note), None) | (None, Some(note)) => note,
-                        (None, None) => format!(
+                    // Recovery is never silent: a corrupt
+                    // primary supplied nothing, the last-good
+                    // backup supplied everything, and the next
+                    // save rewrites both files.
+                    let recovered_note = store.recovered_from_backup.then(|| {
+                        format!(
+                            "Store was unreadable; recovered from last-good backup {}. Next save rewrites both.",
+                            backup_path(path).display()
+                        )
+                    });
+                    let notes: Vec<String> = [recovered_note, missed_note, focus_note]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    app.status = if notes.is_empty() {
+                        format!(
                             "Alarms, timers, focus, stopwatch, pins and preferences loaded from {}.",
                             path.display()
-                        ),
+                        )
+                    } else {
+                        notes.join(" ")
                     };
                 }
-                Err(_) => {
-                    app.status =
-                        "No store yet; alarms, timers, focus, stopwatch, pins and preferences will be saved."
-                            .into();
+                Err(e) => {
+                    if path.exists() || backup_path(path).exists() {
+                        // A store is there but neither copy
+                        // parses. Do not call that "no store
+                        // yet" and do not overwrite it: hold
+                        // persistence until it is moved/fixed.
+                        app.store_unreadable = true;
+                        app.status = format!(
+                            "Store at {} could not be read ({e}); starting empty and not overwriting it. Move it aside or fix it, then restart to save again.",
+                            path.display()
+                        );
+                    } else {
+                        app.status =
+                            "No store yet; alarms, timers, focus, stopwatch, pins and preferences will be saved."
+                                .into();
+                    }
                 }
             }
         } else {
@@ -386,6 +420,12 @@ impl App {
     }
 
     fn persist(&mut self) {
+        if self.store_unreadable {
+            self.status =
+                "Store unreadable; changes are not being saved over it. Move it aside or fix it, then restart."
+                    .into();
+            return;
+        }
         if let Some(path) = &self.store_path {
             let now_ms = self.time.now_ms();
             let store = Store {
@@ -404,6 +444,8 @@ impl App {
                 pinned_cities: self.pinned_cities.clone(),
                 stopwatch: Some(self.stopwatch.clone()),
                 focus_finished_while_closed: None,
+                recovered_from_backup: false,
+                primary_error: None,
             };
             if let Err(e) = save_store_full(&store, now_ms, path) {
                 self.status = format!("Could not save store: {e}");
@@ -2836,14 +2878,14 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_CLOCK_RENDER too)
   --help           This text
 
-World-clock DST uses current US/EU/AU/NZ rule families, not a
+World-clock DST uses current US/EU/AU/NZ/Egypt rule families, not a
 full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; the star pins a city to
 the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
-world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed
+world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered
 renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
@@ -2947,6 +2989,49 @@ fn apply_render_state(app: &mut App, state: &str) {
             }
             app.status =
                 "Focus finished while Crabby Clock was closed; short break is ready.".into();
+        }
+        "store-recovered" => {
+            app.tab = 3;
+            // Save the demo state through the real store,
+            // corrupt the primary, and load it back, so the
+            // alarms and status are the recovery path's, not
+            // staged fields. The temp store is removed after.
+            let now_ms = app.time.now_ms();
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-clock-render-store-recovered-{}",
+                std::process::id()
+            ));
+            let path = dir.join("clock.crabby");
+            let store = Store {
+                alarms: app.alarms.clone(),
+                timers: app.timers.clone(),
+                focus: Some(app.focus.clone()),
+                pinned_cities: app.pinned_cities.clone(),
+                stopwatch: Some(app.stopwatch.clone()),
+                ..Store::default()
+            };
+            let recovered = save_store_full(&store, now_ms, &path)
+                .and_then(|()| {
+                    std::fs::write(&path, "crabby-clock-store 4\nbogus 1\n")
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|()| load_store(&path, now_ms));
+            match recovered {
+                Ok(store) if store.recovered_from_backup => {
+                    app.alarms = store.alarms;
+                    app.timers = store.timers;
+                    if let Some(focus) = store.focus {
+                        app.focus = focus;
+                    }
+                    app.status =
+                        "Store was unreadable; recovered from last-good backup clock.crabby.bak. Next save rewrites both."
+                            .into();
+                }
+                _ => {
+                    app.status = "Store recovery failed in render state.".into();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
         "city-no-matches" => {
             app.tab = 0;
@@ -3204,6 +3289,17 @@ mod gui_wiring_tests {
         assert!(next_transition(city, DEMO_NOW_UNIX).is_some());
     }
     #[test]
+    fn help_lists_every_dst_family_including_egypt() {
+        // dst.rs implements US/EU/Australia/NewZealand/Egypt;
+        // the help text must not omit Egypt (Cairo) again.
+        assert!(HELP.contains("US/EU/AU/NZ/Egypt"), "{HELP}");
+        let cairo = WORLD_CITIES
+            .iter()
+            .find(|c| c.name == "Cairo")
+            .expect("Cairo world-clock entry");
+        assert!(next_transition(cairo, DEMO_NOW_UNIX).is_some());
+    }
+    #[test]
     fn city_search_filters_and_upcoming_alarms_sort() {
         let mut app = App::new(
             ThemeKind::Light,
@@ -3268,6 +3364,7 @@ mod gui_wiring_tests {
         let path =
             std::env::temp_dir().join(format!("crabby-clock-r8-test-{}.store", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
         let mut app = App::new(
             ThemeKind::Light,
             false,
@@ -3312,6 +3409,7 @@ mod gui_wiring_tests {
         );
         assert_eq!(again.pinned_cities, vec!["Mumbai"]);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
     }
 
     #[test]
@@ -3385,6 +3483,23 @@ mod gui_wiring_tests {
         assert!(!app.hour12);
         assert_eq!(app.status, "24-hour clock.");
 
+        let mut app = demo();
+        let alarm_labels: Vec<String> = app.alarms.iter().map(|a| a.label.clone()).collect();
+        apply_render_state(&mut app, "store-recovered");
+        assert_eq!(app.tab, 3);
+        assert_eq!(
+            app.alarms
+                .iter()
+                .map(|a| a.label.clone())
+                .collect::<Vec<_>>(),
+            alarm_labels
+        );
+        assert!(
+            app.status.contains("recovered from last-good backup"),
+            "{}",
+            app.status
+        );
+
         // Unknown names are inert.
         let mut app = demo();
         let tab = app.tab;
@@ -3400,6 +3515,7 @@ mod gui_wiring_tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
         let mut app = App::new(
             ThemeKind::Light,
             false,
@@ -3466,6 +3582,42 @@ mod gui_wiring_tests {
         assert_eq!(back.focus.remaining_ms(back.time.now_ms()), 7 * 60_000);
         assert!(back.status.contains("restored paused"), "{}", back.status);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
+    }
+
+    #[test]
+    fn unreadable_store_is_not_overwritten() {
+        let path = std::env::temp_dir().join(format!(
+            "crabby-clock-r13-unreadable-{}.store",
+            std::process::id()
+        ));
+        std::fs::write(&path, "crabby-clock-store 4\nbogus 1\n").unwrap();
+        let _ = std::fs::remove_file(backup_path(&path));
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        assert!(app.store_unreadable);
+        assert!(app.status.contains("not overwriting it"), "{}", app.status);
+        // A change that would normally persist must leave the
+        // unreadable store (and absent backup) exactly as found.
+        app.activate("focus-toggle");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "crabby-clock-store 4\nbogus 1\n"
+        );
+        assert!(!backup_path(&path).exists());
+        assert!(
+            app.status.contains("not being saved over it"),
+            "{}",
+            app.status
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
     }
 
     fn drawn_app(tab: usize) -> App {

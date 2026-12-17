@@ -9,18 +9,22 @@
 //! - strip- and tile-organised data, chunky (interleaved) and planar
 //!   (per-channel) sample layouts;
 //! - compression: none (1), LZW (5, TIFF early-change variant,
-//!   horizontal predictor tag 317 honoured), PackBits (32773);
+//!   horizontal predictor tag 317 honoured), PackBits (32773),
+//!   Deflate (8 Adobe / 32946, zlib streams via the render
+//!   crate's own inflate, predictor honoured, output capped at
+//!   the expected segment size);
 //! - photometrics: WhiteIsZero (0), BlackIsZero (1), RGB (2),
 //!   palette (3, ColorMap tag), CMYK (5, per spec 0 = maximum ink);
 //! - 1/2/4/8/12/16/32-bit unsigned and signed integer samples
 //!   (any width 1..=64 unpacks), 16/32/64-bit float samples,
 //!   FillOrder 1 and 2, extra samples treated as alpha
 //!   (associated/premultiplied alpha is un-premultiplied);
-//! - multi-page files: the first page is shown and the page count is
-//!   reported (`TiffInfo::pages`) so the chrome can say so honestly.
+//! - multi-page files: every page in the IFD chain decodes
+//!   (`decode_tiff_page` / `tiff_page_info`); `decode_tiff` and
+//!   `tiff_info` remain page 0 for thumbnails and first-open.
 //!
 //! Honest limits, all reported as named errors rather than a generic
-//! "unknown format": BigTIFF (magic 43), JPEG/Deflate/CCITT/JBIG
+//! "unknown format": BigTIFF (magic 43), JPEG/CCITT/JBIG
 //! compression, YCbCr/Lab/LogLuv photometrics, floating-point
 //! predictor (317 = 3), and images over [`MAX_PIXELS`] pixels.
 //! EXIF orientation is *not* applied here; the caller applies it
@@ -48,12 +52,14 @@ pub fn is_tiff(data: &[u8]) -> bool {
         || data.starts_with(b"MM\0+")
 }
 
-/// Facts about a TIFF's first page, for the Info panel / `--info`.
+/// Facts about one TIFF page, for the Info panel / `--info`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TiffInfo {
     pub width: u32,
     pub height: u32,
-    /// Pages in the IFD chain (only the first is decoded).
+    /// Zero-based index of the page these facts describe.
+    pub page: usize,
+    /// Pages in the IFD chain.
     pub pages: usize,
     pub compression: &'static str,
     pub photometric: &'static str,
@@ -72,9 +78,15 @@ impl TiffInfo {
             .map(|b| format!("{b}-bit"))
             .unwrap_or_else(|| "?-bit".into());
         let layout = if self.tiled { " · tiled" } else { "" };
+        // "Uncompressed" truncates in the Info value column.
+        let compression = if self.compression == "Uncompressed" {
+            "Raw"
+        } else {
+            self.compression
+        };
         format!(
             "{} · {} · {}{}",
-            self.compression, self.photometric, bits, layout
+            compression, self.photometric, bits, layout
         )
     }
 }
@@ -255,7 +267,10 @@ impl<'a> Tiff<'a> {
         self.tag(entries, tag).and_then(|v| v.into_iter().next())
     }
 
-    fn pages(&self, ifd0: usize) -> usize {
+    /// IFD offsets of every page, in chain order. Cycle-safe: a
+    /// next-IFD pointer that revisits an offset (or runs past
+    /// [`MAX_PAGES`]) ends the chain instead of looping.
+    fn page_offsets(&self, ifd0: usize) -> Vec<usize> {
         let mut seen: Vec<usize> = Vec::new();
         let mut at = ifd0;
         while at != 0 && seen.len() < MAX_PAGES && !seen.contains(&at) {
@@ -265,7 +280,23 @@ impl<'a> Tiff<'a> {
                 Err(_) => break,
             }
         }
-        seen.len().max(1)
+        if seen.is_empty() {
+            seen.push(ifd0);
+        }
+        seen
+    }
+
+    fn page_ifd(&self, ifd0: usize, page: usize) -> Result<(Vec<Entry>, usize), String> {
+        let offsets = self.page_offsets(ifd0);
+        let at = offsets.get(page).copied().ok_or_else(|| {
+            format!(
+                "TIFF has {} page(s); page {} does not exist",
+                offsets.len(),
+                page + 1
+            )
+        })?;
+        let (entries, _) = self.ifd(at)?;
+        Ok((entries, offsets.len()))
     }
 }
 
@@ -412,13 +443,20 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
 
 /// Facts about the first page without decoding pixels.
 pub fn tiff_info(data: &[u8]) -> Result<TiffInfo, String> {
+    tiff_page_info(data, 0)
+}
+
+/// Facts about page `page` (zero-based) without decoding pixels.
+/// Errors by name when the page does not exist.
+pub fn tiff_page_info(data: &[u8], page: usize) -> Result<TiffInfo, String> {
     let (t, ifd0) = Tiff::open(data)?;
-    let (entries, _) = t.ifd(ifd0)?;
+    let (entries, pages) = t.page_ifd(ifd0, page)?;
     let h = header(&t, &entries)?;
     Ok(TiffInfo {
         width: h.width,
         height: h.height,
-        pages: t.pages(ifd0),
+        page,
+        pages,
         compression: compression_name(h.compression),
         photometric: photometric_name(h.photometric),
         bits_per_sample: h.bits,
@@ -444,9 +482,25 @@ fn decompress(compression: u16, raw: &[u8], expected: usize) -> Result<Vec<u8>, 
         }
         32773 => packbits(raw, expected),
         5 => lzw(raw, expected),
+        // Adobe Deflate (8) and Deflate (32946) are both zlib
+        // streams in files writers actually produce (libtiff and
+        // Pillow agree). Inflate with the render crate's own
+        // decoder, capped at the segment's expected size so a
+        // hostile strip cannot expand past its declared geometry.
+        8 | 32946 => {
+            let out = render::image::inflate_zlib_limited(raw, expected)
+                .map_err(|e| format!("TIFF Deflate strip is corrupt: {e}"))?;
+            if out.len() < expected {
+                return Err(format!(
+                    "TIFF Deflate strip is truncated ({} of {expected} bytes)",
+                    out.len()
+                ));
+            }
+            Ok(out)
+        }
         other => Err(format!(
             "TIFF {} compression ({other}) is not supported yet \
-             (supported: uncompressed, LZW, PackBits)",
+             (supported: uncompressed, LZW, PackBits, Deflate)",
             compression_name(other)
         )),
     }
@@ -738,8 +792,17 @@ fn to_u8(v: u16) -> u32 {
 
 /// Decode the first page of a TIFF to ARGB8888.
 pub fn decode_tiff(data: &[u8]) -> Result<Image, String> {
+    decode_tiff_page(data, 0)
+}
+
+/// Decode page `page` (zero-based) of a TIFF to ARGB8888. Each
+/// page carries its own geometry/compression/photometric, so a
+/// scanned-document TIFF whose pages differ still decodes page
+/// by page; a page past the end of the IFD chain is a named
+/// error, never a wrap to page 0.
+pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
     let (t, ifd0) = Tiff::open(data)?;
-    let (entries, _) = t.ifd(ifd0)?;
+    let (entries, _) = t.page_ifd(ifd0, page)?;
     let h = header(&t, &entries)?;
     match h.photometric {
         0 | 1 => {}
@@ -1073,6 +1136,7 @@ mod tests {
         let info = tiff_info(&data).unwrap();
         assert_eq!(info.pages, 1);
         assert_eq!(info.compression, "Uncompressed");
+        assert_eq!(info.summary(), "Raw · RGB · 8-bit");
         assert_eq!(info.photometric, "RGB");
         assert!(!info.tiled);
     }
@@ -1383,6 +1447,148 @@ mod tests {
         );
         let img = decode_tiff(&data).unwrap();
         assert_eq!(img.pixels, vec![0xff00_0000, 0xff80_8080, 0xffff_ffff]);
+    }
+
+    /// Little-endian multi-page TIFF of 8-bit grayscale pages:
+    /// (width, height, compression, strip bytes) per page, each
+    /// page with its own IFD chained by next-IFD offsets.
+    fn build_multipage(pages: &[(u32, u32, u16, &[u8])]) -> Vec<u8> {
+        const IFD_LEN: usize = 2 + 9 * 12 + 4;
+        let mut ifd_at = Vec::new();
+        let mut strip_at = Vec::new();
+        let mut cursor = 8usize;
+        for (_, _, _, strip) in pages {
+            ifd_at.push(cursor);
+            cursor += IFD_LEN;
+            strip_at.push(cursor);
+            cursor += strip.len() + (strip.len() % 2);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.extend(b"II");
+        out.extend(42u16.to_le_bytes());
+        out.extend(8u32.to_le_bytes());
+        for (i, (w, h, comp, strip)) in pages.iter().enumerate() {
+            assert_eq!(out.len(), ifd_at[i]);
+            let shorts: [(u16, u16); 4] = [(258, 8), (259, *comp), (262, 1), (277, 1)];
+            let longs: [(u16, u32); 5] = [
+                (256, *w),
+                (257, *h),
+                (273, strip_at[i] as u32),
+                (278, *h),
+                (279, strip.len() as u32),
+            ];
+            let mut tags: Vec<(u16, u16, u32, [u8; 4])> = Vec::new();
+            for (tag, v) in shorts {
+                let mut field = [0u8; 4];
+                field[..2].copy_from_slice(&v.to_le_bytes());
+                tags.push((tag, 3, 1, field));
+            }
+            for (tag, v) in longs {
+                tags.push((tag, 4, 1, v.to_le_bytes()));
+            }
+            tags.sort_by_key(|t| t.0);
+            out.extend((tags.len() as u16).to_le_bytes());
+            for (tag, typ, count, field) in tags {
+                out.extend(tag.to_le_bytes());
+                out.extend(typ.to_le_bytes());
+                out.extend(count.to_le_bytes());
+                out.extend(field);
+            }
+            let next = ifd_at.get(i + 1).copied().unwrap_or(0) as u32;
+            out.extend(next.to_le_bytes());
+            assert_eq!(out.len(), strip_at[i]);
+            out.extend(*strip);
+            if strip.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn multipage_decodes_every_page() {
+        // Three grayscale pages, each with its own geometry.
+        let data = build_multipage(&[
+            (2, 1, 1, &[0, 255]),
+            (1, 2, 1, &[64, 192]),
+            (3, 1, 1, &[10, 20, 30]),
+        ]);
+        assert_eq!(tiff_info(&data).unwrap().pages, 3);
+        assert_eq!(
+            decode_tiff(&data).unwrap().pixels,
+            vec![0xff00_0000, 0xffff_ffff]
+        );
+        let p1 = decode_tiff_page(&data, 1).unwrap();
+        assert_eq!((p1.width, p1.height), (1, 2));
+        assert_eq!(p1.pixels, vec![0xff40_4040, 0xffc0_c0c0]);
+        let p2 = decode_tiff_page(&data, 2).unwrap();
+        assert_eq!(p2.pixels, vec![0xff0a_0a0a, 0xff14_1414, 0xff1e_1e1e]);
+        let info = tiff_page_info(&data, 2).unwrap();
+        assert_eq!((info.page, info.pages, info.width), (2, 3, 3));
+        // Past the end is a named error, never a wrap to page 0.
+        assert!(decode_tiff_page(&data, 3)
+            .unwrap_err()
+            .contains("does not exist"));
+        assert!(tiff_page_info(&data, 3).is_err());
+        // A next-IFD cycle back to page 0 ends the chain at 3.
+        let mut cyclic = data.clone();
+        let last_next = cyclic.len() - 4 - 4; // strip(3+pad) then next field before it
+        cyclic[last_next..last_next + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(tiff_info(&cyclic).unwrap().pages, 3);
+        assert_eq!(decode_tiff_page(&cyclic, 2).unwrap().pixels, p2.pixels);
+    }
+
+    #[test]
+    fn deflate_compression_both_codes_and_predictor() {
+        // 8x4 RGB, rows of red/green/blue/(10,20,30) twice.
+        // zlib streams produced by Python zlib (level 9) over the
+        // raw rows and over predictor-2 differenced rows.
+        let plain: &[u8] = &[
+            120, 218, 251, 207, 192, 192, 240, 31, 132, 185, 68, 228, 254, 211, 128, 13, 0, 253,
+            204, 25, 201,
+        ];
+        let pred: &[u8] = &[
+            120, 218, 251, 207, 192, 192, 248, 31, 132, 185, 68, 228, 191, 190, 121, 4, 103, 255,
+            167, 146, 56, 0, 74, 146, 32, 241,
+        ];
+        let row = [
+            0xffff_0000,
+            0xff00_ff00,
+            0xff00_00ff,
+            0xff0a_141e,
+            0xffff_0000,
+            0xff00_ff00,
+            0xff00_00ff,
+            0xff0a_141e,
+        ];
+        let expect: Vec<u32> = row.iter().copied().cycle().take(32).collect();
+        for (code, strip, predictor) in [(8u16, plain, 1u16), (32946, pred, 2)] {
+            let (mut shorts, longs) = rgb_tags(8, 4);
+            shorts.retain(|(t, _)| *t != 259);
+            shorts.push((259, vec![code]));
+            shorts.push((317, vec![predictor]));
+            let data = build(true, shorts, longs, &[strip], false);
+            assert_eq!(tiff_info(&data).unwrap().compression, "Deflate");
+            assert_eq!(decode_tiff(&data).unwrap().pixels, expect, "code {code}");
+        }
+        // Corrupt and short Deflate strips are named errors.
+        let (mut shorts, longs) = rgb_tags(8, 4);
+        shorts.retain(|(t, _)| *t != 259);
+        shorts.push((259, vec![8]));
+        let data = build(
+            true,
+            shorts.clone(),
+            longs.clone(),
+            &[&[0x78, 0x9c, 1, 2, 3]],
+            false,
+        );
+        assert!(decode_tiff(&data).unwrap_err().contains("Deflate"));
+        // Valid stream, but the header promises twice the rows.
+        let (mut shorts, longs) = rgb_tags(8, 8);
+        shorts.retain(|(t, _)| *t != 259);
+        shorts.push((259, vec![32946]));
+        let data = build(true, shorts, longs, &[plain], false);
+        assert!(decode_tiff(&data).unwrap_err().contains("Deflate"));
     }
 
     #[test]
