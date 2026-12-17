@@ -1055,6 +1055,17 @@ impl App {
                     self.status = format!("{name} notebook: notes filed under {name}.");
                 }
             }
+            Some("phrase-search") => {
+                // Phrase/exclusion syntax: plain `markdown` also
+                // matches the reading-queue note; excluding the
+                // adjacent phrase "storage format" drops it.
+                self.query = "markdown -\"storage format\"".into();
+                self.focus = Focus::Search;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.sync_buffers();
+                self.status = "Phrase search: markdown, excluding \"storage format\".".into();
+            }
             Some("no-matches") => {
                 self.query = "atlantis".into();
                 self.focus = Focus::Search;
@@ -3861,7 +3872,7 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo]
   --help           This text
 
 In the window: click views/notebooks/tags and notes, tick
-checkboxes, type in search for full-text search (#tag filters),
+checkboxes, type in search for full-text search (#tag filters,\n\"quoted phrases\", -exclusions),
 Ctrl+N new note, Ctrl+D duplicate, Ctrl+F search, Ctrl+S save,
 Up/Down move in the list, Delete trashes the selected note
 (permanent delete needs a confirming second click). Click the
@@ -3872,7 +3883,7 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|
-library|search|archived|notebook|no-matches|a11y-focus|pinned|trash
+library|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
@@ -4595,6 +4606,19 @@ mod gui_wiring_tests {
         assert_eq!(app.focus, Focus::Search);
         assert!(app.visible_ids().is_empty());
         assert_eq!(app.selected, None);
+
+        // Phrase search: markdown minus the "storage format"
+        // phrase leaves only the welcome note.
+        let mut app = demo_app();
+        app.apply_render_state(Some("phrase-search"));
+        assert_eq!(app.query, "markdown -\"storage format\"");
+        assert_eq!(app.focus, Focus::Search);
+        let ids = app.visible_ids();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            app.store.note(ids[0]).unwrap().title,
+            "Welcome to Crabby Notes (demo)"
+        );
 
         // Unknown / absent states change nothing.
         let mut app = demo_app();
