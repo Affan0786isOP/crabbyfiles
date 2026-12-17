@@ -189,6 +189,13 @@ struct App {
     /// against the real stage volume) can be screenshot/QA'd.
     /// Execution is refused in this mode and nothing persists.
     plan_demo: bool,
+    /// Last library integrity audit (Library view panel), if run.
+    library_audit: Option<LibraryAudit>,
+    /// Reclaim is two-step: first click arms, second executes.
+    reclaim_armed: bool,
+    /// Explicit `--view audit` demo fixture: in-memory audit
+    /// findings for screenshot QA; reclaim refuses, nothing deletes.
+    audit_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -346,6 +353,9 @@ impl App {
             rollback_consent: None,
             rollback_demo: false,
             plan_demo: false,
+            library_audit: None,
+            reclaim_armed: false,
+            audit_demo: false,
             state,
             persisted,
             state_blocked,
@@ -944,6 +954,163 @@ impl App {
                 .into();
     }
 
+    /// Re-hash every installed/staged artifact and classify it
+    /// against the persisted state (and the verified remote
+    /// manifest, when one has been fetched). Read-only.
+    fn verify_library(&mut self) {
+        if self.audit_demo {
+            self.status =
+                "Demo audit preview (in-memory only): nothing was read from or written to disk"
+                    .into();
+            return;
+        }
+        if self.state_blocked {
+            self.status =
+                "Store state file is malformed; refusing to classify artifacts against it".into();
+            return;
+        }
+        self.reclaim_armed = false;
+        let audit = audit_library(&self.home, &self.state, self.remote_manifest.as_ref());
+        self.status = format!(
+            "Library audit: {}{}",
+            audit.summary(),
+            if self.remote_manifest.is_none() {
+                " (no signed manifest fetched: marker self-consistency only)"
+            } else {
+                ""
+            }
+        );
+        self.library_audit = Some(audit);
+    }
+
+    /// Two-step reclaim of superseded/orphan/redundant/unusable
+    /// artifacts. Never touches the current install or unknown
+    /// files (see `crabby_store::library`).
+    fn reclaim_library_gui(&mut self) {
+        if self.audit_demo {
+            self.status =
+                "Demo audit preview: reclaim is disabled in preview and nothing was deleted".into();
+            return;
+        }
+        if self.state_blocked {
+            self.status = "Store state file is malformed; refusing to reclaim against it".into();
+            return;
+        }
+        if self.library_audit.is_none() {
+            self.verify_library();
+        }
+        let reclaimable = self
+            .library_audit
+            .as_ref()
+            .map(|a| (a.reclaimable_count(), a.reclaimable_bytes))
+            .unwrap_or((0, 0));
+        if reclaimable.0 == 0 {
+            self.reclaim_armed = false;
+            self.status =
+                "Nothing reclaimable: no superseded, orphan, redundant, or unusable artifacts"
+                    .into();
+            return;
+        }
+        if !self.reclaim_armed {
+            self.reclaim_armed = true;
+            self.status = format!(
+                "Reclaim {} from {} superseded/orphan/redundant artifact(s)? Current installs and unknown files are kept. Click Confirm reclaim to proceed.",
+                format_bytes(reclaimable.1),
+                reclaimable.0
+            );
+            return;
+        }
+        self.reclaim_armed = false;
+        let report = reclaim_library(&self.home, &self.state, self.remote_manifest.as_ref());
+        self.library_audit = Some(audit_library(
+            &self.home,
+            &self.state,
+            self.remote_manifest.as_ref(),
+        ));
+        self.status = format!("Library reclaim: {}", report.summary());
+    }
+
+    /// Explicit demo fixture (`--view audit`, for screenshot QA):
+    /// in-memory audit findings covering current-verified,
+    /// superseded-reclaimable, unusable-stage, and missing-current.
+    /// `audit_demo` makes reclaim refuse and nothing is deleted.
+    fn seed_audit_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        self.persisted = false;
+        self.state_blocked = false;
+        self.audit_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.4"));
+        let finding =
+            |location, app_id: &str, version: &str, size, role, integrity, reclaimable| {
+                LibraryFinding {
+                    location,
+                    app_id: app_id.into(),
+                    version: Some(v(version)),
+                    entry_name: version.into(),
+                    path: self.home.join("install").join(app_id).join(version),
+                    size_bytes: size,
+                    role,
+                    integrity,
+                    reclaimable,
+                    unknown_files: Vec::new(),
+                }
+            };
+        let findings = vec![
+            finding(
+                ArtifactLocation::Installed,
+                "com.crabbyfiles.files",
+                "0.1.4",
+                8 * 1024 * 1024,
+                ArtifactRole::Current,
+                Integrity::VerifiedManifest,
+                false,
+            ),
+            finding(
+                ArtifactLocation::Installed,
+                "com.crabbyfiles.files",
+                "0.1.3",
+                7 * 1024 * 1024,
+                ArtifactRole::Superseded,
+                Integrity::SelfConsistent,
+                true,
+            ),
+            finding(
+                ArtifactLocation::Staged,
+                "com.crabbyfiles.files",
+                "0.1.5",
+                1024 * 1024,
+                ArtifactRole::StagedUnusable,
+                Integrity::Corrupt("marker says 8.0 MiB, bytes are 1.0 MiB".into()),
+                true,
+            ),
+            finding(
+                ArtifactLocation::Installed,
+                "com.crabbyfiles.mail",
+                "2.0.0",
+                0,
+                ArtifactRole::MissingCurrent,
+                Integrity::MissingArtifact,
+                false,
+            ),
+        ];
+        let total_bytes = findings.iter().map(|f| f.size_bytes).sum();
+        let reclaimable_bytes = findings
+            .iter()
+            .filter(|f| f.reclaimable)
+            .map(|f| f.size_bytes)
+            .sum();
+        self.library_audit = Some(LibraryAudit {
+            findings,
+            total_bytes,
+            reclaimable_bytes,
+        });
+        self.view = View::Library;
+        self.status =
+            "Demo library-audit preview (in-memory only): reclaim is disabled in preview and nothing is deleted"
+                .into();
+    }
+
     fn uninstall(&mut self, app_id: &str) {
         let version = self.store.state(app_id).installed_version().cloned();
         if self
@@ -1386,6 +1553,18 @@ struct Layout {
     detail_uninstall: Option<Rect>,
     check_updates: Option<Rect>,
     channel_btn: Option<Rect>,
+    verify_btn: Option<Rect>,
+    reclaim_btn: Option<Rect>,
+}
+
+/// Height of the Library audit panel when an audit has run
+/// (summary + up to four finding lines).
+fn audit_panel_h(app: &App) -> f32 {
+    if app.view == View::Library && app.library_audit.is_some() {
+        148.0
+    } else {
+        0.0
+    }
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -1406,6 +1585,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_uninstall = None;
     let mut check_updates = None;
     let mut channel_btn = None;
+    let mut verify_btn = None;
+    let mut reclaim_btn = None;
     let cx = NAV_W + 20.0;
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
@@ -1434,7 +1615,11 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
             check_updates = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
             channel_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
         }
-        let top = top_h() + 14.0 + 44.0;
+        if app.view == View::Library {
+            verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
+            reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
+        }
+        let top = top_h() + 14.0 + 44.0 + audit_panel_h(app);
         for (i, entry) in app.visible().iter().enumerate() {
             let y = top + i as f32 * 78.0;
             if y + 66.0 > h - status_h() {
@@ -1454,6 +1639,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_uninstall,
         check_updates,
         channel_btn,
+        verify_btn,
+        reclaim_btn,
     }
 }
 
@@ -2039,8 +2226,97 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             app.hover,
         );
     }
+    if let Some(btn) = lay.verify_btn {
+        draw_button(p, text, theme, btn, "Verify library", true, app.hover);
+    }
+    if let Some(btn) = lay.reclaim_btn {
+        let label = if app.reclaim_armed {
+            "Confirm reclaim".to_string()
+        } else {
+            match &app.library_audit {
+                Some(a) if a.reclaimable_bytes > 0 => {
+                    format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+                }
+                _ => "Reclaim space".to_string(),
+            }
+        };
+        draw_button(p, text, theme, btn, &label, app.reclaim_armed, app.hover);
+    }
+    if app.view == View::Library {
+        if let Some(audit) = &app.library_audit {
+            let panel = Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(app) - 14.0);
+            p.rounded_rect(panel, 12.0, theme.dialog_card());
+            p.border(panel, 12.0, 1.0, theme.border);
+            let accent = if audit.attention_count() > 0 {
+                theme.danger
+            } else if audit.reclaimable_count() > 0 {
+                Color::rgb(0xd9, 0x77, 0x06)
+            } else {
+                Color::rgb(0x16, 0xa3, 0x4a)
+            };
+            p.rounded_rect(
+                Rect::new(cx, panel.origin.y, 4.0, panel.size.height),
+                2.0,
+                accent,
+            );
+            text.draw(
+                p,
+                "LIBRARY INTEGRITY AUDIT",
+                cx + 16.0,
+                panel.origin.y + 20.0,
+                10.5,
+                theme.text_faint,
+            );
+            for (i, line) in text
+                .wrap(&audit.summary(), 13.5, cw - 32.0, 2)
+                .iter()
+                .enumerate()
+            {
+                text.draw(
+                    p,
+                    line,
+                    cx + 16.0,
+                    panel.origin.y + 40.0 + i as f32 * 17.0,
+                    13.5,
+                    theme.text,
+                );
+            }
+            let mut fy = panel.origin.y + 78.0;
+            for finding in audit.findings.iter().take(3) {
+                let color = if finding.needs_attention() {
+                    theme.danger
+                } else {
+                    theme.text_muted
+                };
+                for line in text.wrap(&finding.label(), 12.0, cw - 32.0, 1) {
+                    text.draw(p, &line, cx + 16.0, fy, 12.0, color);
+                }
+                fy += 17.0;
+            }
+            if audit.findings.len() > 3 {
+                text.draw(
+                    p,
+                    &format!(
+                        "… and {} more finding(s) (full list: --audit-library)",
+                        audit.findings.len() - 3
+                    ),
+                    cx + 16.0,
+                    fy,
+                    12.0,
+                    theme.text_faint,
+                );
+            }
+        }
+    }
     if lay.cards.is_empty() {
-        text.draw(p, empty, cx, top_h() + 84.0, 13.5, theme.text_muted);
+        text.draw(
+            p,
+            empty,
+            cx,
+            top_h() + 84.0 + audit_panel_h(app),
+            13.5,
+            theme.text_muted,
+        );
     }
     for (id, card, btn) in &lay.cards {
         let Some(entry) = app.catalog.get(id) else {
@@ -2387,6 +2663,18 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    if let Some(btn) = lay.verify_btn {
+        if btn.contains(pt) {
+            app.verify_library();
+            return;
+        }
+    }
+    if let Some(btn) = lay.reclaim_btn {
+        if btn.contains(pt) {
+            app.reclaim_library_gui();
+            return;
+        }
+    }
     for (id, card, btn) in &lay.cards {
         if btn.contains(pt) {
             app.primary_action(id);
@@ -2408,9 +2696,15 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
+  crabby-store --audit-library [--home <dir>] [--reclaim]
+               [--manifest-file <signed manifest> --pubkey <64 hex>]
+               (re-hash installed/staged artifacts, classify vs
+               persisted state; --reclaim removes superseded/
+               orphan/redundant/unusable artifacts only; exits
+               nonzero when a current install needs attention)
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
   crabby-store --check-manifest <path> --pubkey <64 hex>
   crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
@@ -2570,6 +2864,50 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
 fn run_cli(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let result: Result<(), String> = (|| {
+        if has("--audit-library") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            // A malformed state file refuses classification rather
+            // than calling every real install an orphan.
+            let state = load_state(&home)?.unwrap_or_default();
+            let manifest = match arg_value(args, "--manifest-file") {
+                Some(path) => Some(
+                    load_signed_manifest_file(std::path::Path::new(path), &cli_pubkey(args)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            if manifest.is_none() {
+                println!("no signed manifest given: integrity is marker self-consistency only (unsigned)");
+            }
+            let audit = audit_library(&home, &state, manifest.as_ref());
+            for finding in &audit.findings {
+                println!("{}", finding.label());
+            }
+            println!("library audit: {}", audit.summary());
+            if has("--reclaim") {
+                let report = reclaim_library(&home, &state, manifest.as_ref());
+                for removed in &report.removed {
+                    println!("reclaimed: {removed}");
+                }
+                println!("library reclaim: {}", report.summary());
+                let after = audit_library(&home, &state, manifest.as_ref());
+                println!("library audit after reclaim: {}", after.summary());
+                if after.attention_count() > 0 {
+                    return Err(format!(
+                        "library audit: {} finding(s) need attention",
+                        after.attention_count()
+                    ));
+                }
+            } else if audit.attention_count() > 0 {
+                return Err(format!(
+                    "library audit: {} finding(s) need attention",
+                    audit.attention_count()
+                ));
+            }
+            return Ok(());
+        }
         if has("--check-updates") {
             let Some(config) = remote_config_from_env().map_err(|e| e.to_string())? else {
                 println!("no remote store configured yet (no server or pinned signing key)");
@@ -2951,6 +3289,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--key-fingerprint",
         "--make-delta",
         "--apply-delta",
+        "--audit-library",
     ]
     .iter()
     .any(|f| has(f));
@@ -3007,6 +3346,7 @@ fn main() {
                     Some("channel") => View::Updates,
                     Some("rollback") => View::Updates,
                     Some("plan") => View::Detail,
+                    Some("audit") => View::Library,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -3107,6 +3447,11 @@ fn main() {
         // Labeled demo fixture only; execution refuses and
         // nothing persists (see `seed_plan_demo`).
         app.seed_plan_demo();
+    }
+    if args.iter().any(|a| a == "audit") {
+        // Labeled demo fixture only; reclaim refuses and
+        // nothing deletes (see `seed_audit_demo`).
+        app.seed_audit_demo();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -3581,6 +3926,78 @@ mod gui_wiring_tests {
             saved.rollback_target("com.crabbyfiles.files").unwrap().raw,
             "0.1.3"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_verify_and_two_step_reclaim_keep_current() {
+        let dir = rollback_test_dir("library");
+        let app_id = "com.crabbyfiles.files";
+        let mk = |version: &str, bytes: &[u8]| ManifestEntry {
+            app_id: app_id.into(),
+            version: Version::parse(version).unwrap(),
+            size_bytes: bytes.len() as u64,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+            url: "artifacts/x.bin".into(),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+        };
+        for (version, bytes) in [("0.1.3", &b"old"[..]), ("0.1.4", &b"new!"[..])] {
+            let e = mk(version, bytes);
+            stage_artifact_bytes(&e, bytes, &dir.join("stage"), "test").unwrap();
+            install_staged(&dir.join("stage"), &dir.join("install"), &e).unwrap();
+        }
+        let mut state = StoreState::default();
+        state.record_install(app_id, Version::parse("0.1.4").unwrap(), 100);
+        save_state(&dir, &state).unwrap();
+
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.view = View::Library;
+        app.verify_library();
+        let audit = app.library_audit.as_ref().unwrap();
+        assert_eq!(audit.reclaimable_count(), 1);
+        assert_eq!(audit.attention_count(), 0);
+        assert!(
+            app.status.contains("marker self-consistency only"),
+            "{}",
+            app.status
+        );
+        // First reclaim click only arms; nothing is deleted.
+        app.reclaim_library_gui();
+        assert!(app.reclaim_armed);
+        assert!(dir
+            .join("install")
+            .join(app_id)
+            .join("0.1.3/artifact.bin")
+            .is_file());
+        // Second click executes and re-audits.
+        app.reclaim_library_gui();
+        assert!(!app.reclaim_armed);
+        assert!(app.status.contains("reclaimed"), "{}", app.status);
+        assert!(!dir.join("install").join(app_id).join("0.1.3").exists());
+        assert!(dir
+            .join("install")
+            .join(app_id)
+            .join("0.1.4/artifact.bin")
+            .is_file());
+        assert_eq!(app.library_audit.as_ref().unwrap().reclaimable_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_demo_shows_findings_but_reclaim_never_deletes() {
+        let dir = rollback_test_dir("audit-demo");
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_audit_demo();
+        assert!(app.view == View::Library);
+        let audit = app.library_audit.as_ref().unwrap();
+        assert_eq!(audit.reclaimable_count(), 2);
+        assert_eq!(audit.attention_count(), 1);
+        app.reclaim_library_gui();
+        assert!(app.status.contains("disabled in preview"), "{}", app.status);
+        assert!(!app.reclaim_armed);
+        assert!(!dir.join("install").exists());
+        assert!(!state_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
