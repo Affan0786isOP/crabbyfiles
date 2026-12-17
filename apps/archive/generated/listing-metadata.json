@@ -1,0 +1,65 @@
+{
+  "generated_from": "apps/archive/app.toml",
+  "name": "Crabby Archive",
+  "package_id": "crabby-archive",
+  "crate_name": "crabby-archive",
+  "version": "0.2.0",
+  "tag_prefix": "archive-v",
+  "update_channel": "archive-stable",
+  "short_description": "Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager.",
+  "long_description_status": "owner-fill-in",
+  "keywords": [
+    "archiver",
+    "zip",
+    "7z",
+    "unzip"
+  ],
+  "category": "archiver",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/archive",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "zip",
+      "tar",
+      "gz",
+      "tgz",
+      "xz",
+      "bz2",
+      "zst",
+      "7z",
+      "rar",
+      "cbz"
+    ],
+    "mime_types": [
+      "application/zip",
+      "application/x-tar",
+      "application/gzip",
+      "application/x-xz",
+      "application/x-bzip2",
+      "application/zstd",
+      "application/x-7z-compressed",
+      "application/vnd.rar"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-archive.svg",
+  "honest_limits": [
+    "RAR is extraction-only; RAR writing is not offered (proprietary format).",
+    "No encrypted-archive writer by policy; legacy password schemes are decrypt-for-compatibility only.",
+    "Real WinRAR/7-Zip-binary interop unproven; py7zr/libarchive/Info-ZIP/python proven.",
+    "Unsigned and not yet released as a standalone download; no default-handler claim yet."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal).",
+    "Write the long listing description (owner-fill-in).",
+    "Decide default-handler claims per platform before associations register."
+  ]
+}

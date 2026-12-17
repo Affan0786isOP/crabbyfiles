@@ -21,6 +21,17 @@ version (currently 0.2.0, pre-release; packaging prep on
   refusals; catalog 379 to 381); install stays
   confirmation-gated and refuses without a host-pinned key —
   no production key or remote catalog exists yet.
+### Archive Leap 1 bundle (2026-12-17)
+- **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
+  `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model
+  errors verbatim), manifest finalized (associations aligned
+  with packaging catalog incl. tgz/cbz + full MIME set,
+  honest limits: RAR extraction-only, no encrypted writer,
+  interop unproven, unsigned) with generated
+  `apps/archive/generated/{website-page,listing-metadata}.json`,
+  Linux desktop entry aligned with suite catalog
+  (MimeType, `Exec %F`, Crabby Archive name).
+
 ### Viewer Leap 1 finalization (2026-12-17)
 - **Image Viewer**: ICC A2B0 LUT profiles (lut8/lut16, XYZ/Lab
   PCS) now convert to sRGB; chrome i18n en/fr/de/es
