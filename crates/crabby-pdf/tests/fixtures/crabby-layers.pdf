@@ -1,0 +1,82 @@
+%PDF-1.5
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /Name (Working view) /Creator (Crabby suite) /BaseState /ON /OFF [8 0 R 10 0 R]          /Locked [9 0 R]          /AS [<< /Event /Print /Category [/Print] /OCGs [7 0 R 10 0 R] >>          << /Event /Export /Category [/Export] /OCGs [8 0 R 7 0 R] >>]          /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >>          /Configs [<< /Name (Print proof) /Creator (Crabby suite) /BaseState /OFF          /ON [6 0 R 9 0 R 10 0 R] /Locked [9 0 R]          /Intent [/View /Design]          /Order [[(Proof) 10 0 R 6 0 R] 9 0 R 7 0 R 8 0 R] >>          << /Name (Review only) /Creator (Crabby suite) /BaseState /Unchanged /ON [6 0 R 8 0 R]          /AS [<< /Event /View /Category [/View] /OCGs [6 0 R] >>]          /Order [7 0 R 8 0 R 6 0 R 9 0 R] >>          << /Name (Print proof) /Creator (Acme CAD) /BaseState /ON          /OFF [7 0 R] /Locked [9 0 R] >>] >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]          /Resources << /Font << /F1 5 0 R >> /Properties <<          /OCBase 6 0 R /OCNotes 7 0 R /OCDraft 8 0 R          /OCFrame 9 0 R /OCMarks 10 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 1275 >>
+stream
+0.07 0.13 0.24 rg 0 700 612 92 re f
+0.94 0.39 0.14 rg 0 692 612 8 re f
+BT /F1 28 Tf 1 1 1 rg 56 738 Td (Layered document) Tj ET
+BT /F1 14 Tf 0.85 0.90 0.97 rg 56 714 Td (Optional content groups, toggled from the Layers panel) Tj ET
+/OC /OCBase BDC
+BT /F1 18 Tf 0.07 0.13 0.24 rg 56 640 Td (Base layer) Tj ET
+BT /F1 13 Tf 0.07 0.13 0.24 rg 56 612 Td (The base artwork is visible by default.) Tj ET
+0.85 0.90 0.97 rg 56 470 500 110 re f
+BT /F1 13 Tf 0.07 0.13 0.24 rg 76 540 Td (Base artwork panel) Tj ET
+EMC
+/OC /OCNotes BDC
+0.98 0.85 0.55 rg 56 380 500 64 re f
+BT /F1 14 Tf 0.07 0.13 0.24 rg 76 418 Td (Annotation layer) Tj ET
+BT /F1 12 Tf 0.07 0.13 0.24 rg 76 396 Td (Review notes live on their own layer.) Tj ET
+EMC
+/OC /OCDraft BDC
+BT /F1 54 Tf 0.94 0.39 0.14 rg 196 250 Td (DRAFT) Tj ET
+BT /F1 13 Tf 0.94 0.39 0.14 rg 56 330 Td (Draft layer secret: hidden until toggled on.) Tj ET
+EMC
+/OC /OCFrame BDC
+0.07 0.13 0.24 RG 2 w 36 120 540 540 re S
+BT /F1 12 Tf 0.07 0.13 0.24 rg 48 140 Td (Locked frame) Tj ET
+EMC
+/OC /OCMarks BDC
+0 0 0 RG 1 w 24 24 m 60 24 l S 24 24 m 24 60 l S 552 24 m 588 24 l S 588 24 m 588 60 l S 24 768 m 60 768 l S 24 768 m 24 732 l S 552 768 m 588 768 l S 588 768 m 588 732 l S
+BT /F1 12 Tf 0 0 0 rg 56 84 Td (Print marks (Design intent)) Tj ET
+EMC
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /OCG /Name (Base artwork)          /Usage << /View << /ViewState /OFF >> >> >>
+endobj
+7 0 obj
+<< /Type /OCG /Name (Annotations)          /Usage << /Print << /PrintState /OFF >>          /Export << /ExportState /OFF >> >> >>
+endobj
+8 0 obj
+<< /Type /OCG /Name (Draft watermark)          /Usage << /Export << /ExportState /ON >> >> >>
+endobj
+9 0 obj
+<< /Type /OCG /Name (Locked frame) >>
+endobj
+10 0 obj
+<< /Type /OCG /Name (Print marks) /Intent /Design          /Usage << /Print << /PrintState /ON >> >> >>
+endobj
+11 0 obj
+<< /Title (Layered Crabby PDF) /Author (Crabby suite) >>
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000009 00000 n 
+0000001002 00000 n 
+0000001059 00000 n 
+0000001305 00000 n 
+0000002631 00000 n 
+0000002701 00000 n 
+0000002804 00000 n 
+0000002949 00000 n 
+0000003058 00000 n 
+0000003111 00000 n 
+0000003231 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R /Info 11 0 R >>
+startxref
+3304
+%%EOF
