@@ -1,6 +1,6 @@
 //! Graphing analysis for expressions in `x`: discontinuity-aware
-//! sampling, root finding, extrema, numeric derivative and
-//! definite integrals. Pure functions over the expression
+//! sampling, root finding, extrema, numeric derivative,
+//! definite integrals and multi-function intersections. Pure functions over the expression
 //! engine; the Graphing tab is a thin view over these.
 //!
 //! Honest limits: everything here is numeric, not symbolic.
@@ -38,7 +38,11 @@ pub fn sample_series(expr: &str, lo: f64, hi: f64, n: usize, y_span: f64) -> Vec
     if n == 0 || !(hi > lo) {
         return Vec::new();
     }
-    let jump = y_span.abs().max(1.0) * 4.0;
+    let jump = if y_span == 0.0 {
+        4.0
+    } else {
+        y_span.abs() * 4.0
+    };
     let mut out = Vec::with_capacity(n + 2);
     let mut prev: Option<f64> = None;
     for i in 0..=n {
@@ -299,6 +303,372 @@ pub fn analysis_summary(expr: &str, lo: f64, hi: f64) -> String {
     }
 }
 
+// ---------- multi-function graphing ----------
+
+/// Maximum simultaneous functions on the Graphing tab.
+pub const MAX_GRAPH_FUNCTIONS: usize = 4;
+
+/// One graphed function slot: an expression in `x` plus its
+/// visibility. Colour is a view concern (theme tokens), keyed
+/// by slot index, so it is not stored here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphFunction {
+    pub expr: String,
+    pub visible: bool,
+}
+
+impl GraphFunction {
+    pub fn new(expr: impl Into<String>) -> Self {
+        Self {
+            expr: expr.into(),
+            visible: true,
+        }
+    }
+    /// Slot label, e.g. `y1` for index 0.
+    pub fn label(index: usize) -> String {
+        format!("y{}", index + 1)
+    }
+}
+
+/// Graphing-tab state: up to [`MAX_GRAPH_FUNCTIONS`] functions,
+/// the selected slot (editing / trace / analysis follow it)
+/// and the symmetric x range `[-range, range]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphState {
+    pub functions: Vec<GraphFunction>,
+    pub selected: usize,
+    pub range: f64,
+}
+
+impl Default for GraphState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GraphState {
+    pub fn new() -> Self {
+        Self {
+            functions: vec![GraphFunction::new("sin(x) + x/4")],
+            selected: 0,
+            range: 10.0,
+        }
+    }
+
+    /// Seeded demo: three visible curves that intersect each
+    /// other plus a fourth, hidden, asymptote example, so the
+    /// legend / toggle / intersection UI is visible at once.
+    pub fn demo() -> Self {
+        Self {
+            functions: vec![
+                GraphFunction::new("sin(x) + x/4"),
+                GraphFunction::new("cos(x)"),
+                GraphFunction::new("x^2/8 - 2"),
+                GraphFunction {
+                    expr: "1/x".into(),
+                    visible: false,
+                },
+            ],
+            selected: 0,
+            range: 10.0,
+        }
+    }
+
+    pub fn selected_expr(&self) -> &str {
+        self.functions
+            .get(self.selected)
+            .map(|f| f.expr.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn selected_expr_mut(&mut self) -> &mut String {
+        let i = self.selected.min(self.functions.len().saturating_sub(1));
+        &mut self.functions[i].expr
+    }
+
+    pub fn set_selected_expr(&mut self, expr: impl Into<String>) {
+        *self.selected_expr_mut() = expr.into();
+    }
+
+    pub fn select(&mut self, index: usize) -> bool {
+        if index < self.functions.len() {
+            self.selected = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_visible(&mut self, index: usize) -> Option<bool> {
+        let f = self.functions.get_mut(index)?;
+        f.visible = !f.visible;
+        Some(f.visible)
+    }
+
+    /// Append a function and select it. `false` at the cap.
+    pub fn add_function(&mut self, expr: impl Into<String>) -> bool {
+        if self.functions.len() >= MAX_GRAPH_FUNCTIONS {
+            return false;
+        }
+        self.functions.push(GraphFunction::new(expr));
+        self.selected = self.functions.len() - 1;
+        true
+    }
+
+    /// Remove the selected function. Keeps at least one slot.
+    pub fn remove_selected(&mut self) -> bool {
+        if self.functions.len() <= 1 {
+            return false;
+        }
+        self.functions.remove(self.selected);
+        self.selected = self.selected.min(self.functions.len() - 1);
+        true
+    }
+
+    pub fn visible_count(&self) -> usize {
+        self.functions
+            .iter()
+            .filter(|f| f.visible && !f.expr.trim().is_empty())
+            .count()
+    }
+}
+
+/// Sample every visible, non-empty function; hidden slots are
+/// omitted entirely. Returns `(slot index, samples)` pairs so
+/// the view can colour by slot.
+pub fn sample_visible(
+    functions: &[GraphFunction],
+    lo: f64,
+    hi: f64,
+    n: usize,
+    y_span: f64,
+) -> Vec<(usize, Vec<Sample>)> {
+    functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.visible && !f.expr.trim().is_empty())
+        .map(|(i, f)| (i, sample_series(&f.expr, lo, hi, n, y_span)))
+        .collect()
+}
+
+/// Trace readout for the selected function at `x`:
+/// `(slot, y, numeric derivative)`. Derivative is `None`
+/// where it cannot be estimated; the whole readout is `None`
+/// where the selected function is undefined at `x`.
+pub fn trace_selected(state: &GraphState, x: f64) -> Option<(usize, f64, Option<f64>)> {
+    let expr = state.selected_expr();
+    if expr.trim().is_empty() {
+        return None;
+    }
+    let y = f(expr, x)?;
+    Some((state.selected, y, derivative(expr, x)))
+}
+
+/// A numerically located intersection of two visible slots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Intersection {
+    pub x: f64,
+    pub y: f64,
+    pub first: usize,
+    pub second: usize,
+}
+
+fn diff(a: &str, b: &str, x: f64) -> Option<f64> {
+    Some(f(a, x)? - f(b, x)?)
+}
+
+/// Continuity guard for a candidate crossing at `x`: the
+/// difference just either side must have collapsed well below
+/// the bracket's initial magnitude. At a jump discontinuity or
+/// asymptote it stays at (or grows beyond) that magnitude, so
+/// the candidate is rejected instead of reported as a root.
+fn collapsed(a: &str, b: &str, x: f64, initial_scale: f64) -> bool {
+    let h = 1e-6 * (1.0 + x.abs());
+    let limit = (0.25 * initial_scale).max(1e-6);
+    match (diff(a, b, x - h), diff(a, b, x + h)) {
+        (Some(l), Some(r)) => l.abs() <= limit && r.abs() <= limit,
+        _ => false,
+    }
+}
+
+fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -> Option<f64> {
+    let initial_scale = dlo.abs().max(dhi.abs());
+    let mut dlo = dlo;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        // Undefined inside the bracket: a pole / domain edge,
+        // not a crossing we can honestly locate.
+        let dm = diff(a, b, mid)?;
+        if dm == 0.0 {
+            return collapsed(a, b, mid, initial_scale).then_some(mid);
+        }
+        // Difference exploding as the bracket shrinks is an
+        // asymptote signature; a genuine crossing collapses.
+        if dm.abs() > 100.0 * initial_scale.max(1.0) {
+            return None;
+        }
+        if (hi - lo) < 1e-11 * (1.0 + mid.abs()) {
+            let ok =
+                dm.abs() <= (1e-7 * initial_scale).max(1e-7) && collapsed(a, b, mid, initial_scale);
+            return ok.then_some(mid);
+        }
+        if (dlo < 0.0) == (dm < 0.0) {
+            lo = mid;
+            dlo = dm;
+        } else {
+            hi = mid;
+        }
+    }
+    let mid = 0.5 * (lo + hi);
+    match diff(a, b, mid) {
+        Some(dm)
+            if dm.abs() <= (1e-7 * initial_scale).max(1e-7)
+                && collapsed(a, b, mid, initial_scale) =>
+        {
+            Some(mid)
+        }
+        _ => None,
+    }
+}
+
+/// Intersections of every pair of visible, non-empty functions
+/// in `[lo, hi]`, sorted by x. Numeric only: sign changes of
+/// the difference on a 1000-cell grid, refined by bisection
+/// (x tolerance ~1e-11 relative). Honest limits: tangential
+/// touches are only found when a grid point lands on them,
+/// coincident functions (difference ~0 across the grid) are
+/// not listed as infinitely many points, crossings narrower
+/// than a grid cell can be missed, and sign changes at
+/// asymptotes / jump discontinuities are rejected by the
+/// magnitude + continuity guards rather than reported.
+pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<Intersection> {
+    const GRID: usize = 1000;
+    if !(hi > lo) {
+        return Vec::new();
+    }
+    let visible: Vec<usize> = functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.visible && !f.expr.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    // Pre-sample each visible function once for all pairs.
+    let sampled: Vec<Vec<Option<f64>>> = visible
+        .iter()
+        .map(|&i| {
+            (0..=GRID)
+                .map(|k| f(&functions[i].expr, lo + (hi - lo) * k as f64 / GRID as f64))
+                .collect()
+        })
+        .collect();
+    let mut out: Vec<Intersection> = Vec::new();
+    for p in 0..visible.len() {
+        for q in (p + 1)..visible.len() {
+            let (i, j) = (visible[p], visible[q]);
+            let (a, b) = (&functions[i].expr, &functions[j].expr);
+            let ds: Vec<Option<f64>> = sampled[p]
+                .iter()
+                .zip(&sampled[q])
+                .map(|(u, v)| match (u, v) {
+                    (Some(u), Some(v)) => Some(u - v),
+                    _ => None,
+                })
+                .collect();
+            // Coincident on the grid: not a list of points.
+            let finite = ds.iter().filter(|d| d.is_some()).count();
+            let tiny = ds
+                .iter()
+                .filter(|d| matches!(d, Some(v) if v.abs() <= 1e-12))
+                .count();
+            if finite > 0 && tiny * 2 > finite {
+                continue;
+            }
+            let push = |x: f64, out: &mut Vec<Intersection>| {
+                if let Some(y) = f(a, x) {
+                    if !out.iter().any(|e: &Intersection| {
+                        e.first == i && e.second == j && (e.x - x).abs() < 1e-7
+                    }) {
+                        out.push(Intersection {
+                            x,
+                            y,
+                            first: i,
+                            second: j,
+                        });
+                    }
+                }
+            };
+            for k in 0..=GRID {
+                let x = lo + (hi - lo) * k as f64 / GRID as f64;
+                if ds[k] == Some(0.0) {
+                    // Exact grid crossing/touch: require finite
+                    // neighbours that have collapsed toward it,
+                    // so a pole sampled as 0 by one side cannot
+                    // fake a point.
+                    let scale = [k.checked_sub(1), (k + 1 <= GRID).then_some(k + 1)]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| ds[n])
+                        .map(f64::abs)
+                        .fold(0.0, f64::max);
+                    if scale > 0.0 && collapsed(a, b, x, scale) {
+                        push(x, &mut out);
+                    }
+                }
+                if k == GRID {
+                    break;
+                }
+                if let (Some(d0), Some(d1)) = (ds[k], ds[k + 1]) {
+                    if d0 != 0.0 && d1 != 0.0 && (d0 < 0.0) != (d1 < 0.0) {
+                        let x1 = lo + (hi - lo) * (k + 1) as f64 / GRID as f64;
+                        if let Some(root) = bisect_diff(a, b, x, x1, d0, d1) {
+                            push(root, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|u, v| u.x.partial_cmp(&v.x).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// One-line intersection list for the Graphing tab, e.g.
+/// `y1=y2 at (0.71, 0.76); y1=y3 at (-1.41, -1.75)`.
+pub fn intersection_summary(points: &[Intersection]) -> String {
+    if points.is_empty() {
+        return "No intersections of visible functions in range".into();
+    }
+    let fmt = |v: f64| {
+        if v.abs() < 0.000_05 {
+            "0".to_string()
+        } else {
+            format!("{v:.4}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        }
+    };
+    let shown: Vec<String> = points
+        .iter()
+        .take(4)
+        .map(|e| {
+            format!(
+                "{}={} at ({}, {})",
+                GraphFunction::label(e.first),
+                GraphFunction::label(e.second),
+                fmt(e.x),
+                fmt(e.y)
+            )
+        })
+        .collect();
+    let more = if points.len() > 4 {
+        format!("; +{} more", points.len() - 4)
+    } else {
+        String::new()
+    };
+    format!("Intersections: {}{more}", shown.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +748,95 @@ mod tests {
         assert!(s.contains("roots"), "{s}");
         assert!(s.contains("integral"), "{s}");
         assert!(analysis_summary("x^2 + 1", -1.0, 1.0).contains("min"));
+    }
+    fn funcs(exprs: &[&str]) -> Vec<GraphFunction> {
+        exprs.iter().map(|e| GraphFunction::new(*e)).collect()
+    }
+
+    #[test]
+    fn intersections_of_pairs() {
+        // x^2 = 2x at x = 0 and x = 2.
+        let pts = find_intersections(&funcs(&["x^2", "2x"]), -5.0, 5.0);
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        close(pts[0].x, 0.0, 1e-9);
+        close(pts[1].x, 2.0, 1e-9);
+        close(pts[1].y, 4.0, 1e-9);
+        assert_eq!((pts[0].first, pts[0].second), (0, 1));
+        // sin = cos at pi/4 in [0, pi].
+        let pts = find_intersections(&funcs(&["sin(x)", "cos(x)"]), 0.0, 3.2);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, std::f64::consts::FRAC_PI_4, 1e-9);
+        // Parallel lines never meet; coincident lines are not
+        // reported as a flood of points.
+        assert!(find_intersections(&funcs(&["x + 1", "x + 2"]), -5.0, 5.0).is_empty());
+        assert!(find_intersections(&funcs(&["x + 1", "x + 1"]), -5.0, 5.0).is_empty());
+        // Summary names the slots.
+        let s = intersection_summary(&find_intersections(&funcs(&["x", "-x"]), -2.0, 2.0));
+        assert!(s.contains("y1=y2 at (0, 0)"), "{s}");
+    }
+
+    #[test]
+    fn asymptote_and_jump_are_not_intersections() {
+        // 1/x crosses y=0 in sign only, at its pole.
+        assert!(find_intersections(&funcs(&["1/x", "0"]), -2.0, 2.0).is_empty());
+        // tan(x) = 0 only at x=0 in [-2, 2]; the poles at
+        // +/-pi/2 are sign changes, not intersections.
+        let pts = find_intersections(&funcs(&["tan(x)", "0"]), -2.0, 2.0);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 0.0, 1e-9);
+        // floor(x) jumps over 0.5 at x=1 without equalling it.
+        assert!(find_intersections(&funcs(&["floor(x)", "0.5"]), -2.0, 3.0).is_empty());
+        // 1/x = x has genuine crossings at +/-1 despite the pole.
+        let pts = find_intersections(&funcs(&["1/x", "x"]), -3.0, 3.0);
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        close(pts[0].x, -1.0, 1e-9);
+        close(pts[1].x, 1.0, 1e-9);
+    }
+
+    #[test]
+    fn hidden_functions_are_excluded_everywhere() {
+        let mut fs = funcs(&["x", "-x", "x^2"]);
+        fs[1].visible = false;
+        let pts = find_intersections(&fs, -3.0, 3.0);
+        // Only y1=y3 remains: x = x^2 at 0 and 1.
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        assert!(pts.iter().all(|p| p.first == 0 && p.second == 2));
+        let sampled = sample_visible(&fs, -1.0, 1.0, 10, 2.0);
+        assert_eq!(
+            sampled.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert!(sampled.iter().all(|(_, s)| s.len() == 11));
+    }
+
+    #[test]
+    fn graph_state_caps_at_four_and_traces_selected() {
+        let mut st = GraphState::new();
+        assert!(st.add_function("cos(x)"));
+        assert!(st.add_function("x^2/8 - 2"));
+        assert!(st.add_function("1/x"));
+        assert!(!st.add_function("tan(x)"), "cap is {MAX_GRAPH_FUNCTIONS}");
+        assert_eq!(st.functions.len(), MAX_GRAPH_FUNCTIONS);
+        assert_eq!(st.selected, 3);
+        // Trace follows the selected slot, not slot 0.
+        let (slot, y, slope) = trace_selected(&st, 2.0).unwrap();
+        assert_eq!(slot, 3);
+        close(y, 0.5, 1e-12);
+        close(slope.unwrap(), -0.25, 1e-6);
+        assert!(st.select(1));
+        let (slot, y, _) = trace_selected(&st, 0.0).unwrap();
+        assert_eq!(slot, 1);
+        close(y, 1.0, 1e-12);
+        // Toggle + remove keep selection in bounds.
+        assert_eq!(st.toggle_visible(1), Some(false));
+        assert_eq!(st.visible_count(), 3);
+        assert!(st.remove_selected());
+        assert_eq!(st.functions.len(), 3);
+        assert!(st.selected < 3);
+        // Demo seeds the multi-graph screenshot state.
+        let demo = GraphState::demo();
+        assert_eq!(demo.functions.len(), 4);
+        assert_eq!(demo.visible_count(), 3);
+        assert!(!find_intersections(&demo.functions, -10.0, 10.0).is_empty());
     }
 }
