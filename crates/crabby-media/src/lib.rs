@@ -146,8 +146,10 @@ pub use aac::{
     AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use aac_ps::{
-    parse_ps_data, ps_icc_value, ps_iid_ratio, PsDecoded, PsFrame, PsHeader, PsPrevState,
-    PsSynthesizer,
+    parse_ps_data, ps_icc_value, ps_iid_ratio, PsAllpassDecorrelator, PsDecoded, PsFrame, PsHeader,
+    PsHybridAnalysis, PsHybridBand, PsHybridFrame, PsHybridGeometry, PsHybridSynthesis,
+    PsPrevState, PsSynthesizer, PS_DECORRELATOR_COEFFS, PS_HYBRID_BANDS, PS_HYBRID_BLOCK_SLOTS,
+    PS_QMF_BANDS,
 };
 pub use aac_sbr::{
     apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,

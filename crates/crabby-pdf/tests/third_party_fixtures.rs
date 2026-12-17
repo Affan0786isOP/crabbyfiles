@@ -133,3 +133,81 @@ fn crabby_signed_fixture_verifies() {
     assert_eq!(report.signer_name.as_deref(), Some("Crabby Test Signer"));
     assert!(report.valid(), "{report:?}");
 }
+
+/// Optional-content cross-check fixtures: the layered and
+/// context-managed-layers samples committed byte-for-byte
+/// (`crabby-layers.pdf`, `crabby-layers-context.pdf`) and
+/// checked externally with poppler 24.02 on 2026-12-17
+/// (`check-third-party.sh` re-runs it; full table in
+/// `tests/fixtures/README.md`). Poppler agrees on the core
+/// BaseState/ON/OFF groups and diverges in exactly two
+/// documented ways: it ignores `/Intent` (Print marks,
+/// `/OFF` + `/Design`, hidden in `pdftotext`, visible in
+/// Crabby's viewing context) and `pdftotext` does not
+/// evaluate Zoom/Language/User `/AS` applications (every
+/// context group extracts under BaseState `/ON`, where
+/// Crabby at the default context shows only Base). Acrobat
+/// is not available on the QA VM; no Acrobat result is
+/// claimed. This test pins the Crabby side of that table
+/// and the fixture/generator byte equality.
+#[test]
+fn layer_cross_check_fixtures_match_generators_and_poppler_table() {
+    let layered = include_bytes!("fixtures/crabby-layers.pdf");
+    let context = include_bytes!("fixtures/crabby-layers-context.pdf");
+    assert_eq!(layered, crabby_pdf::sample::layered_sample_pdf().as_slice());
+    assert_eq!(context, crabby_pdf::sample::context_sample_pdf().as_slice());
+
+    // Agreement rows: ON groups visible, OFF Draft hidden.
+    // Divergence row: Design-intent Print marks visible in
+    // Crabby's viewing context (poppler hides it).
+    let doc = Document::open_bytes(layered).expect("layered fixture opens");
+    let text = doc.page_text(0);
+    for visible in [
+        "Base layer",
+        "Annotation layer",
+        "Locked frame",
+        "Print marks",
+    ] {
+        assert!(text.contains(visible), "layered shows {visible}: {text:?}");
+    }
+    assert!(
+        !text.contains("Draft layer secret"),
+        "layered hides Draft: {text:?}"
+    );
+
+    // Context fixture at the default reader context (100%
+    // zoom, no locale, no identity): only Base. Poppler
+    // extracts all four because it does not evaluate the
+    // Zoom/Language/User /AS applications.
+    let mut doc = Document::open_bytes(context).expect("context fixture opens");
+    let text = doc.page_text(0);
+    assert!(text.contains("Base layer"), "{text:?}");
+    for hidden in ["Zoom detail layer", "French layer", "Reviewer layer"] {
+        assert!(
+            !text.contains(hidden),
+            "default context hides {hidden}: {text:?}"
+        );
+    }
+    // Under a matching reader context Crabby shows the same
+    // four layers poppler extracts -- by evaluating the /AS
+    // applications, including a free-text regional locale
+    // (fr-CA) against the document's fr group.
+    assert!(doc.set_layer_zoom(2.0));
+    assert!(doc.set_layer_language(Some("fr-CA")));
+    assert!(doc.set_layer_user(Some(crabby_pdf::LayerUser {
+        user_type: crabby_pdf::LayerUserType::Individual,
+        name: "Ada Lovelace".into(),
+    })));
+    let text = doc.page_text(0);
+    for visible in [
+        "Base layer",
+        "Zoom detail layer",
+        "French layer",
+        "Reviewer layer",
+    ] {
+        assert!(
+            text.contains(visible),
+            "matching context shows {visible}: {text:?}"
+        );
+    }
+}
