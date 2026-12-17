@@ -15,6 +15,7 @@ cargo run --manifest-path crates/crabby-mail/Cargo.toml
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --theme glass
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view compose
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view account
+cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view attachment
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --render out.png
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --once
 cargo test --manifest-path crates/crabby-mail/Cargo.toml
@@ -69,10 +70,26 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
   window leaves a draft, never a half-sent message), and new
   mail/replies carry a `-- ` signature from the account.
 - Attachments carry their bytes (up to 10 MiB stored locally;
-  larger parts stay metadata-only and are labelled as such):
-  click a reading-pane attachment card to save it to
-  `~/Downloads` (`CRABBY_MAIL_DOWNLOAD_DIR` overrides) with a
-  sanitized, de-duplicated filename. Compose has To/Cc/Bcc,
+  larger parts stay metadata-only locally and are labelled
+  "click to fetch from server"): clicking such a card fetches
+  that single MIME part on demand over IMAP
+  (`UID FETCH ... BODY.PEEK[<section>]` in 1 MiB partial
+  chunks, read-only EXAMINE, UIDVALIDITY checked against the
+  sync label so a stale UID is never fetched) on a background
+  thread and saves it to `~/Downloads`
+  (`CRABBY_MAIL_DOWNLOAD_DIR` overrides) with a sanitized,
+  de-duplicated filename. The MIME section and transfer
+  encoding are recorded at import; mail imported before that
+  is discovered with one full-message fetch, then backfilled.
+  Fetched bodies over 10 MiB are saved transiently and stay
+  metadata-only in the local store; smaller ones are kept.
+  Declared and decoded sizes are capped at 64 MiB (refused
+  before fetching, never truncated), a fetched size that does
+  not match the stored metadata is refused, and offline /
+  auth / server failures surface in the status line with the
+  attachment still metadata-only and retryable by clicking
+  again. Local/demo attachments with no server copy say so.
+  Compose has To/Cc/Bcc,
   an attach-by-path field with removable chips, and sends
   real `multipart/mixed`; metadata-only attachments are
   refused at queue time rather than silently dropped.
@@ -90,7 +107,9 @@ client (implicit TLS and STARTTLS; no downgrade path):
 - IMAP: greeting/capability, `LOGIN`, `LIST` folders (special-use
   mapping), `SELECT`/`EXAMINE`, `UID SEARCH`, header fetch and
   full-message fetch (`BODY.PEEK`, so fetching never marks mail
-  read), `UID STORE` flags, `NOOP`/`LOGOUT`. Sync mirrors the
+  read), single-part attachment re-fetch
+  (`BODY.PEEK[<section>]` partial chunks), `UID STORE` flags,
+  `NOOP`/`LOGOUT`. Sync mirrors the
   folder list and imports the newest Inbox messages, de-duplicated
   by UIDVALIDITY+UID and Message-ID, refreshing flags on re-sync.
 - SMTP submission: `EHLO`, `STARTTLS`, `AUTH PLAIN` (LOGIN
@@ -176,9 +195,15 @@ interop test.
   safe extracted text (no remote content, links not actionable).
 - Charsets beyond UTF-8/ASCII, ISO-8859-1/-15, Windows-1252
   and UTF-16 (e.g. Shift-JIS) fall back to lossy UTF-8.
-- Attachment bodies over 10 MiB are metadata-only locally;
-  there is no on-demand re-fetch of a single part yet, and
-  no file-picker dialog (attach is by typed path).
+- Attachment bodies over 10 MiB are metadata-only locally
+  and re-fetched on demand per click (see above); parts over
+  the 64 MiB re-fetch cap stay metadata-only, a fetched
+  oversized body is not kept locally (forwarding it still
+  refuses until it is saved and re-attached), and there is
+  no file-picker dialog (attach is by typed path). Legacy
+  imports whose full message exceeds the 32 MiB literal cap
+  cannot have their section discovered and stay
+  metadata-only until re-imported.
 - Date labels in the core are UTC; local-timezone rendering is a
   platform-layer follow-up.
 
