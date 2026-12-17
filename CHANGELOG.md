@@ -151,6 +151,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   accessibility_tree. Enable/disable/uninstall privilege
   limits unchanged and honest (sysfs errors surfaced).
 
+### Services whole vertical bundle (2026-12-17)
+- **Services**: offline systemd unit-file enumeration (precedence,
+  masked/enablement links, dependency parsing) with honest Unknown
+  state and unique /proc process matches; dependencies in detail
+  pane, `--detail`, and `services.dependencies`; new agent verbs
+  `services.health`/`services.export` (CSV); preferences
+  persistence; en/fr/de/es labels; Tab focus ring over actions;
+  dependencies/no-matches/failed/offline screenshot states.
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
