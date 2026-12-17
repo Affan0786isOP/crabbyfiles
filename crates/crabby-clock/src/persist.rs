@@ -643,7 +643,9 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let started: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| (-1..=MAX_UNIX_MS).contains(v) && *v <= now_ms.saturating_add(86_400_000))
+                .filter(|v| {
+                    (-1..=MAX_UNIX_MS).contains(v) && *v <= now_ms.saturating_add(86_400_000)
+                })
                 .ok_or_else(|| parse("stopwatch start"))?;
             if parts.next().is_some() || sw_accumulated.is_some() {
                 return Err(parse("stopwatch record"));

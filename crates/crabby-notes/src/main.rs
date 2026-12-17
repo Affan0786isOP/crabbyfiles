@@ -47,9 +47,9 @@ use std::time::{Duration, Instant};
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown_with_attachments, export_note_markdown,
-    export_notebook_markdown, link_summary, load_store, now_unix, orphan_notes, outgoing_links,
-    parse_markdown, related_notes, relative_date, rename_note, restore_revision_rewriting_links,
+    export_all_markdown_with_attachments, export_note_markdown, export_notebook_markdown,
+    link_summary, load_store, now_unix, orphan_notes, outgoing_links, parse_markdown,
+    related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
     Store, View,
 };
