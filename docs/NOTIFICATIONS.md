@@ -155,3 +155,23 @@ error.
    for quiet hours, and the shared suite `chrome` module
    (this crate carries its own copy, like the other suite
    apps).
+
+## Notifications bundle (2026-12-17)
+
+- Posting API for suite apps: `Poster` (in-process),
+  `post_to_store` (cross-process shared store), CLI `--post`;
+  60s same app+group+title coalescing; delivery obeys per-app
+  prefs and focus/DND. Other lanes: call `post_to_store(
+  &default_store_path(), NewNotification::new(...), now)` or
+  shell out to `--post`; do not keep a private toast list.
+- GUI, `--serve-dbus` and `--post` share one store file; GUI
+  reloads on mtime change, server saves after each call.
+  Last-writer-wins, no lock file yet.
+- Agent bus gains `notifications.post` (can_post, deny-by-
+  default) and `notifications.health`; `--summary` prints
+  counts only.
+- Chrome i18n En/Fr/De/Es (`--locale`), content untranslated;
+  semantic a11y tree (`--dump-a11y`, `inbox_tree`).
+- Still owed: store locking, app action callbacks, sound,
+  Windows/macOS transport, real AT bridge, shell tray reading
+  unread from this center instead of its own list.

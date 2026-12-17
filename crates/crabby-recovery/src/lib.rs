@@ -18,8 +18,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod i18n;
+pub mod prefs;
 pub mod snapshot_plan;
 mod winmac;
+pub use i18n::{tr, Key as I18nKey, Locale};
+pub use prefs::Prefs;
 pub use snapshot_plan::{
     diff_manifests, plan_restore, plan_retention, sha256_hex, verify_manifest, Manifest,
     ManifestDiff, ManifestEntry, RestorePlan, RetentionDecision, RetentionPolicy, VerifyReport,
@@ -1625,6 +1629,123 @@ fn summary_json(state: &RecoveryState) -> Json {
     ])
 }
 
+/// Evidence-based next steps. Every item names what was (not)
+/// found; nothing here claims protection that was not verified.
+pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    if state.sample_data {
+        out.push("Sample data: run a real scan before trusting any of this.".into());
+    }
+    if state.usable_providers() == 0 {
+        out.push(
+            "No usable snapshot provider detected: install/enable Timeshift, snapper, \
+             btrfs snapshots, VSS or Time Machine, then rescan."
+                .into(),
+        );
+    }
+    if state.points.is_empty() {
+        out.push("No restore points found: create one before the next system change.".into());
+    } else if let Some(latest) = state.latest_point().and_then(|p| p.created_unix) {
+        let age_days = (now_unix - latest).max(0) / 86_400;
+        if age_days > 30 {
+            out.push(format!(
+                "Latest restore point is {age_days} days old: create a fresh one."
+            ));
+        }
+        let unverified = state.points.iter().filter(|p| !p.verified).count();
+        if unverified > 0 {
+            out.push(format!(
+                "{unverified} restore point(s) are unverified: integrity is unproven."
+            ));
+        }
+    }
+    if !state.backups.iter().any(|b| b.state == BackupState::Healthy) {
+        out.push("No up-to-date backup confirmed: snapshots are not a backup.".into());
+    }
+    if out.is_empty() {
+        out.push("Coverage looks current; keep the cadence and test a restore.".into());
+    }
+    out
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Inventory export: providers, points, backups. Read-only data,
+/// safe to share; sample data is labelled in the first row.
+pub fn export_inventory_csv(state: &RecoveryState) -> String {
+    let mut out = String::from("kind,id,provider,label,created_unix,state_or_kind,detail\n");
+    if state.sample_data {
+        out.push_str("meta,sample_data,,,,sample,Not read from this machine\n");
+    }
+    for p in &state.providers {
+        out.push_str(&format!(
+            "provider,{},{},{},,{},{}\n",
+            csv_field(p.id()),
+            csv_field(p.id()),
+            csv_field(p.name()),
+            csv_field(p.status.label()),
+            csv_field(&p.detail)
+        ));
+    }
+    for p in &state.points {
+        out.push_str(&format!(
+            "point,{},{},{},{},{},{}\n",
+            csv_field(&p.id),
+            csv_field(&p.provider_id),
+            csv_field(&p.label),
+            p.created_unix.map(|n| n.to_string()).unwrap_or_default(),
+            csv_field(p.kind.label()),
+            csv_field(&p.description)
+        ));
+    }
+    for b in &state.backups {
+        out.push_str(&format!(
+            "backup,backup:{},{},,{},{},{}\n",
+            csv_field(&b.provider_id),
+            csv_field(&b.provider_id),
+            b.last_backup_unix
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            csv_field(b.state.label()),
+            csv_field(&b.detail)
+        ));
+    }
+    out
+}
+
+fn health_json(state: &RecoveryState) -> Json {
+    let now = now_unix();
+    let (score, reasons) = state.readiness(now);
+    Json::obj(vec![
+        ("readiness_score", Json::num(score as i64)),
+        (
+            "readiness_label",
+            Json::str(RecoveryState::readiness_label(score)),
+        ),
+        (
+            "readiness_reasons",
+            Json::Arr(reasons.iter().map(|r| Json::str(r)).collect()),
+        ),
+        (
+            "recommendations",
+            Json::Arr(
+                recommendations(state, now)
+                    .iter()
+                    .map(|r| Json::str(r))
+                    .collect(),
+            ),
+        ),
+        ("sample_data", Json::Bool(state.sample_data)),
+        ("destructive_actions_enabled", Json::Bool(false)),
+    ])
+}
+
 pub fn agent_dispatch(
     state: &RecoveryState,
     actor: Actor,
@@ -1771,6 +1892,95 @@ pub fn agent_dispatch(
                 ),
             }
         }
+        "recovery.health" => {
+            if !need(Permission::Read) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.health requires the Read permission.".into(),
+                    Json::Null,
+                );
+            }
+            respond(
+                audit,
+                true,
+                "ok",
+                "Recovery health and recommendations.".into(),
+                health_json(state),
+            )
+        }
+        "recovery.export" => {
+            if !need(Permission::Read) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.export requires the Read permission.".into(),
+                    Json::Null,
+                );
+            }
+            respond(
+                audit,
+                true,
+                "ok",
+                "Recovery inventory CSV.".into(),
+                Json::obj(vec![
+                    ("format", Json::str("csv")),
+                    ("csv", Json::str(&export_inventory_csv(state))),
+                ]),
+            )
+        }
+        "recovery.plan_retention" => {
+            if !need(Permission::Plan) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.plan_retention requires the Plan permission.".into(),
+                    Json::Null,
+                );
+            }
+            let keep_last = req
+                .label
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(3)
+                .clamp(1, 100);
+            let policy = RetentionPolicy {
+                keep_last,
+                ..RetentionPolicy::default()
+            };
+            let decisions = plan_retention(&state.points, &policy, now_unix());
+            let prune = decisions.iter().filter(|d| !d.keep).count();
+            let data = Json::obj(vec![
+                ("keep_last", Json::num(keep_last as i64)),
+                ("prune_candidates", Json::num(prune as i64)),
+                ("executable", Json::Bool(false)),
+                (
+                    "decisions",
+                    Json::Arr(
+                        decisions
+                            .iter()
+                            .map(|d| {
+                                Json::obj(vec![
+                                    ("point_id", Json::str(&d.point_id)),
+                                    ("keep", Json::Bool(d.keep)),
+                                    ("reason", Json::str(&d.reason)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]);
+            respond(
+                audit,
+                false,
+                "planned_not_executed",
+                "Retention is plan-only: pruning needs the provider's own tool or a privileged helper that does not exist yet.".into(),
+                data,
+            )
+        }
         "recovery.plan_create" => {
             if !need(Permission::Plan) {
                 return respond(
@@ -1889,7 +2099,7 @@ pub fn agent_dispatch(
             audit,
             false,
             "unknown_action",
-            format!("Unknown action \"{other}\". Known: recovery.summary, recovery.list, recovery.get, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive."),
+            format!("Unknown action \"{other}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive."),
             Json::Null,
         ),
     }
@@ -1952,6 +2162,8 @@ pub struct Args {
     pub dialog: Option<String>,
     pub once: bool,
     pub json: bool,
+    pub locale: Option<Locale>,
+    pub export_csv: bool,
     pub demo: bool,
     pub help: bool,
 }
@@ -1981,6 +2193,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--once" => a.once = true,
             "--json" => a.json = true,
             "--demo" => a.demo = true,
+            "--export-csv" => a.export_csv = true,
+            "--locale" => {
+                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
+            }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -2587,6 +2804,49 @@ mod tests {
         let decoded = render::decode_image(&big).expect("decode own png");
         assert_eq!((decoded.width, decoded.height), (400, 300));
         assert_eq!(decoded.pixels, px);
+    }
+
+    #[test]
+    fn health_export_retention_agent_verbs() {
+        let state = sample_state(1_800_000_000);
+        let perms: BTreeSet<Permission> = [Permission::Read, Permission::Plan]
+            .into_iter()
+            .collect();
+        let mut audit = AuditLog::new();
+        let health = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &perms,
+            &AgentRequest::new("recovery.health"),
+            &mut audit,
+        );
+        assert!(health.ok);
+        assert!(health.data.to_string().contains("recommendations"));
+        assert!(!recommendations(&state, 1_800_000_000).is_empty());
+        let csv = export_inventory_csv(&state);
+        assert!(csv.starts_with("kind,id,provider"));
+        assert!(csv.contains("sample_data"));
+        let mut req = AgentRequest::new("recovery.plan_retention");
+        req.label = "2".into();
+        let plan = agent_dispatch(&state, Actor::Agent, &perms, &req, &mut audit);
+        assert_eq!(plan.code, "planned_not_executed");
+        assert!(plan.data.to_string().contains("\"executable\":false"));
+        let denied = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &BTreeSet::new(),
+            &AgentRequest::new("recovery.health"),
+            &mut audit,
+        );
+        assert_eq!(denied.code, "permission_denied");
+        let args = parse_args(
+            ["--locale", "fr", "--export-csv"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(args.locale, Some(Locale::Fr));
+        assert!(args.export_csv);
     }
 
     #[test]
