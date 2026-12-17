@@ -2188,6 +2188,93 @@ impl Sheet {
         Ok(sheet)
     }
 
+    /// Serialise a whole workbook (every tab + active index) in
+    /// the own `CRABWORKBOOK 1` format. Each sheet embeds its
+    /// `CRABSHEET 1` block length-prefixed by line count, so a
+    /// multi-tab Save loses no tab (previously Save wrote the
+    /// active sheet only).
+    pub fn workbook_to_own_format(sheets: &[Sheet], active: usize) -> String {
+        let mut out = format!(
+            "CRABWORKBOOK 1\nactive|{}\n",
+            active.min(sheets.len().saturating_sub(1))
+        );
+        // Never silently drop a tab on Save: write every sheet.
+        // The parser cap below is far above any GUI/import count
+        // and refuses honestly instead of truncating.
+        for sheet in sheets.iter() {
+            let body = sheet.to_own_format();
+            out.push_str(&format!("sheet|{}\n", body.lines().count()));
+            out.push_str(&body);
+        }
+        out
+    }
+
+    /// Parse `CRABWORKBOOK 1`. Bounded (input size, at most 1024
+    /// sheets, each block line-count checked with overflow-safe
+    /// arithmetic) and strict about the header, the single
+    /// `active` record and truncation: a corrupt workbook is an
+    /// honest error, never a silently partial load.
+    pub fn workbook_from_own_format(s: &str) -> Result<(Vec<Sheet>, usize), String> {
+        const MAX_WORKBOOK_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_WORKBOOK_SHEETS: usize = 1024;
+        if s.len() > MAX_WORKBOOK_BYTES {
+            return Err("workbook file is too large".into());
+        }
+        let mut lines = s.lines();
+        if lines.next() != Some("CRABWORKBOOK 1") {
+            return Err("not a CRABWORKBOOK 1 workbook".into());
+        }
+        let rest: Vec<&str> = lines.collect();
+        let mut active: Option<usize> = None;
+        let mut sheets = Vec::new();
+        let mut i = 0usize;
+        while i < rest.len() {
+            let f = split_fields(rest[i]);
+            match f.first().map(|v| v.as_str()) {
+                Some("active") => {
+                    if active.is_some() {
+                        return Err("workbook has duplicate active records".into());
+                    }
+                    active = Some(
+                        f.get(1)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or("workbook active record is not a number")?,
+                    );
+                    i += 1;
+                }
+                Some("sheet") => {
+                    if sheets.len() >= MAX_WORKBOOK_SHEETS {
+                        return Err("workbook has too many sheets".into());
+                    }
+                    let n: usize = f
+                        .get(1)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("workbook sheet block missing line count")?;
+                    let end = i
+                        .checked_add(1)
+                        .and_then(|v| v.checked_add(n))
+                        .filter(|end| *end <= rest.len())
+                        .ok_or("workbook sheet block is truncated")?;
+                    let body = rest[i + 1..end].join("\n");
+                    sheets.push(Self::from_own_format(&body)?);
+                    i = end;
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown workbook line: {}",
+                        rest[i].chars().take(80).collect::<String>()
+                    ))
+                }
+            }
+        }
+        let active = active.unwrap_or(0);
+        if sheets.is_empty() {
+            return Err("workbook has no sheets".into());
+        }
+        let active = active.min(sheets.len() - 1);
+        Ok((sheets, active))
+    }
+
     /// Seeded demo budget (labelled DEMO DATA in the UI).
     pub fn demo() -> Self {
         let mut s = Self::new("Harbor Budget");
@@ -3120,6 +3207,37 @@ mod tests {
         let out = s.to_csv();
         let back = Sheet::from_csv("t", &out);
         assert_eq!(val(&back, "B2"), CellValue::Text("said \"hi\"".into()));
+    }
+
+    #[test]
+    fn workbook_own_format_round_trips_all_tabs() {
+        let mut a = Sheet::new("One");
+        a.set(CellAddr::parse("A1").unwrap(), "1");
+        let mut b = Sheet::new("Two");
+        b.set(CellAddr::parse("B2").unwrap(), "=2+3");
+        let text = Sheet::workbook_to_own_format(&[a, b], 1);
+        let (sheets, active) = Sheet::workbook_from_own_format(&text).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(active, 1);
+        assert_eq!(sheets[1].name, "Two");
+        assert_eq!(sheets[1].display(CellAddr::parse("B2").unwrap()), "5");
+        assert!(Sheet::workbook_from_own_format("junk").is_err());
+        assert!(Sheet::workbook_from_own_format("CRABWORKBOOK 1\nsheet|9\nCRABSHEET 1").is_err());
+        // Hostile line count must not overflow the slice bounds.
+        assert!(Sheet::workbook_from_own_format(&format!(
+            "CRABWORKBOOK 1\nsheet|{}\nCRABSHEET 1",
+            usize::MAX
+        ))
+        .is_err());
+        // Strict active record: bad or duplicate is an error.
+        assert!(Sheet::workbook_from_own_format("CRABWORKBOOK 1\nactive|nope").is_err());
+        assert!(Sheet::workbook_from_own_format("CRABWORKBOOK 1\nactive|0\nactive|0").is_err());
+        // More than 64 tabs round-trip: Save never drops a tab.
+        let many: Vec<Sheet> = (0..65).map(|i| Sheet::new(format!("S{i}"))).collect();
+        let text = Sheet::workbook_to_own_format(&many, 64);
+        let (sheets, active) = Sheet::workbook_from_own_format(&text).unwrap();
+        assert_eq!(sheets.len(), 65);
+        assert_eq!(active, 64);
     }
 
     #[test]
