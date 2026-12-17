@@ -80,7 +80,7 @@ use crabby_paint::paint_ops::{
     gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer, StrokePoint,
 };
 use crabby_paint::png::encode_png_rgba;
-use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+use crabby_paint::project::{decode_project, is_project, save_project_file, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
     clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, CandidateList,
     CompositionState, TextEntry, TEXT_MAX_CHARS, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
@@ -2433,20 +2433,21 @@ impl App {
         }
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(PROJECT_EXTENSION);
-        let bytes = encode_project(&self.doc);
-        match std::fs::write(&path, &bytes) {
-            Ok(()) => {
+        // Checked + atomic: an unsavable document or a failed
+        // write leaves any previous project file untouched.
+        match save_project_file(&path, &self.doc) {
+            Ok(bytes) => {
                 self.path = path.display().to_string();
                 self.status = format!(
                     "Saved project {} ({} layers, {} editable text, masks/blend preserved, {} KB)",
                     path.display(),
                     self.doc.layers.len(),
                     self.doc.text_object_count(),
-                    bytes.len() / 1024
+                    bytes / 1024
                 );
             }
             Err(e) => {
-                self.status = format!("Save project failed: cannot write {}: {e}", path.display())
+                self.status = format!("Save project failed: {e}");
             }
         }
     }
