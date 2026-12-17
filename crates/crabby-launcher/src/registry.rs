@@ -145,10 +145,14 @@ pub struct AppEntry {
     /// Extra search terms (space separated, lower case).
     pub keywords: String,
     /// argv, program first. Empty when the target is unknown
-    /// (for example a `.lnk` whose binary target was not parsed);
-    /// such entries are `launchable == false` and say why in
-    /// `note`. Launching never goes through a shell.
+    /// (for example a malformed `.lnk`); such entries are
+    /// `launchable == false` and say why in `note`. Launching
+    /// never goes through a shell.
     pub argv: Vec<String>,
+    /// Working directory the entry asks to start in (a parsed
+    /// `.lnk` WORKING_DIR), honoured by the launch plan via
+    /// `Command::current_dir`. `None` inherits the launcher's.
+    pub working_dir: Option<String>,
     pub icon: IconGlyph,
     /// Icon name from the source file, kept for display/debug.
     pub icon_name: String,
@@ -557,6 +561,7 @@ pub fn suite_entries() -> Vec<AppEntry> {
             category: a.category,
             keywords: a.keywords.to_string(),
             argv: a.argv.iter().map(|s| s.to_string()).collect(),
+            working_dir: None,
             icon: a.icon,
             icon_name: String::new(),
             source: AppSource::Suite,
@@ -1053,6 +1058,7 @@ mod tests {
             category: Category::Other,
             keywords: String::new(),
             argv: vec!["x".into()],
+            working_dir: None,
             icon: IconGlyph::Generic,
             icon_name: String::new(),
             source: AppSource::DesktopFile,

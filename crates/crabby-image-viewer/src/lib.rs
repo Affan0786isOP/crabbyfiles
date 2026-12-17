@@ -20,8 +20,9 @@
 //!   and the composed edit->filter->resize->encode export pipeline.
 //! - [`library`]: albums (folder/month/favorites/top-rated/user),
 //!   ratings, tags, favorites, search, curation sidecar.
-//! - [`tiff`]: baseline TIFF decoding (strips/tiles, LZW/PackBits,
-//!   palette/gray/RGB/CMYK, first page of multi-page files).
+//! - [`tiff`]: baseline TIFF decoding (strips/tiles,
+//!   LZW/PackBits/Deflate, palette/gray/RGB/CMYK, every page of
+//!   multi-page files).
 //!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
 //! grid gallery, albums surface, editor panel, EXIF panel,
@@ -60,7 +61,7 @@ pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
-pub use tiff::{decode_tiff, is_tiff, tiff_info, TiffInfo};
+pub use tiff::{decode_tiff, decode_tiff_page, is_tiff, tiff_info, tiff_page_info, TiffInfo};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
 use render::Image;
@@ -69,10 +70,23 @@ use render::Image;
 /// the own [`tiff`] decoder, everything else via the render crate's
 /// sniffing decoder (PNG/JPEG/GIF/WebP/BMP/PPM/PGM/SVG).
 pub fn decode_still(data: &[u8]) -> Result<Image, String> {
+    decode_still_page(data, 0)
+}
+
+/// Decode page `page` (zero-based) of a still image. Only TIFF
+/// carries pages; asking another format for page 1+ is a named
+/// error rather than silently re-showing page 0.
+pub fn decode_still_page(data: &[u8], page: usize) -> Result<Image, String> {
     if tiff::is_tiff(data) {
-        tiff::decode_tiff(data)
-    } else {
+        tiff::decode_tiff_page(data, page)
+    } else if page == 0 {
         render::decode_image(data).map_err(|e| e.to_string())
+    } else {
+        Err(format!(
+            "{} has no page {} (only TIFF is multi-page)",
+            exif::format_name(data),
+            page + 1
+        ))
     }
 }
 

@@ -7,6 +7,11 @@
 //!                [--open PATH]
 //!   crabby-paint --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
+//! The chosen text font family persists across sessions in
+//! the per-OS config dir (crabby-paint/settings.txt);
+//! CRABBY_PAINT_SETTINGS=<path> relocates it and
+//! CRABBY_PAINT_SETTINGS=off disables persistence. Demo and
+//! render modes never read or write it.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
 //! a text tool (click, type, Ctrl+Enter commits a retained,
@@ -20,7 +25,8 @@
 //! candidate popup where the backend supplies one, commit
 //! inserts and cancel discards only the preedit),
 //! rectangular selection with copy/cut/paste/crop and
-//! content transforms (flip/rotate/scale/nudge on the
+//! content transforms (flip/rotate/scale/nudge and
+//! eight-handle drag scaling, Shift keeps aspect, on the
 //! active layer, refused rather than clipped at the
 //! canvas edge), non-destructive adjustment layers (Adjust
 //! panel "As layer" toggle: invert/gray/sepia/bright/
@@ -73,7 +79,7 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{
     decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas, SelectionTransform,
 };
-use crabby_paint::document::{Adjustment, DocHistory, Document, Selection};
+use crabby_paint::document::{Adjustment, DocHistory, Document, Selection, SelectionHandle};
 use crabby_paint::encode_png_argb;
 use crabby_paint::font_picker::{FontCatalog, FontPicker};
 use crabby_paint::paint_ops::{
@@ -228,6 +234,19 @@ struct TextDrag {
     moved: bool,
 }
 
+/// In-progress selection drag-handle scale. Preview only:
+/// the document is untouched until pointer-up commits the
+/// target rectangle as one undo step (Esc cancels). The
+/// grab offset keeps the handle from jumping to the pointer
+/// when the press lands within the hit tolerance.
+struct SelectionDrag {
+    handle: SelectionHandle,
+    original: Selection,
+    target: Selection,
+    grab_dx: i32,
+    grab_dy: i32,
+}
+
 struct App {
     kind: ThemeKind,
     hover: Point,
@@ -245,6 +264,9 @@ struct App {
     color: u32,
     color2: u32,
     selection: Option<Selection>,
+    /// In-progress drag-handle scale of `selection`
+    /// (preview rectangle only; see `SelectionDrag`).
+    selection_drag: Option<SelectionDrag>,
     clipboard: Option<Canvas>,
     spray_seed: u64,
     recent: Vec<u32>,
@@ -300,10 +322,17 @@ struct App {
     /// Font picker: chosen family (`None` = suite UI font,
     /// the pre-picker default) and its loaded face, cached so
     /// preview/commit rasterize with exactly that face. The
-    /// choice persists for the session across entries and
-    /// tool switches; Paint has no on-disk settings yet.
+    /// choice persists across entries, tool switches and
+    /// sessions: confirming the picker writes the family name
+    /// to `settings_path`, and startup restores the name
+    /// (face resolved lazily on first text entry, so launch
+    /// never waits on the catalog scan; a family that is no
+    /// longer installed falls back with a status message).
     text_family: Option<String>,
     text_font: Option<Font>,
+    /// Settings file for the persisted font family; `None`
+    /// in demo/render/tests and when persistence is off.
+    settings_path: Option<PathBuf>,
     /// System family catalog, scanned lazily on first picker
     /// open (probing thousands of faces takes seconds) and
     /// cached for the session.
@@ -351,6 +380,7 @@ impl App {
             color: 0xfff0_6423,
             color2: 0xff1d_4e89,
             selection: None,
+            selection_drag: None,
             clipboard: None,
             spray_seed: 0x1234_5678_9abc_def0,
             recent: Vec::new(),
@@ -391,6 +421,7 @@ impl App {
             ime_anchor: None,
             text_family: None,
             text_font: None,
+            settings_path: None,
             font_catalog: None,
             font_picker: FontPicker::default(),
             font_picker_open: false,
@@ -633,11 +664,34 @@ impl App {
         self.focus_hex = false;
         self.selected_text = None;
         self.editing_text = None;
+        // A family restored from settings has no face loaded
+        // yet (startup must not scan the catalog); resolve it
+        // now so preview/commit use the real face, and say so
+        // when it is no longer installed.
+        let mut note = String::new();
+        if self.text_font.is_none() {
+            if let Some(family) = self.text_family.clone() {
+                match self.resolve_text_family(&family) {
+                    Some(true) => {
+                        note = format!(
+                            "{family} is not installed here, using {} instead. ",
+                            self.text_family_label()
+                        );
+                    }
+                    None => {
+                        note = "No font could be loaded; using the UI font. ".into();
+                        self.text_family = None;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
         let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
         entry.family = self.text_family.clone().unwrap_or_default();
         self.text_entry = Some(entry);
-        self.status =
-            "Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels.".into();
+        self.status = format!(
+            "{note}Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels."
+        );
         true
     }
 
@@ -1005,6 +1059,15 @@ impl App {
                         resolved.family
                     )
                 };
+                // Persist the explicit choice for next session;
+                // a failed write is reported, not hidden.
+                if let Some(path) = self.settings_path.clone() {
+                    if let Err(e) = save_settings(&path, &resolved.family) {
+                        self.status.push_str(&format!(
+                            " (Could not save the font choice for next time: {e}.)"
+                        ));
+                    }
+                }
             }
             None => {
                 self.status = "No font could be loaded; keeping the UI font.".into();
@@ -1149,14 +1212,47 @@ impl App {
                         self.refresh();
                     }
                 }
+                Tool::Select => {
+                    // A press on a selection handle starts a
+                    // drag-handle scale (preview only, commit
+                    // on release); anywhere else starts a new
+                    // marquee selection, as before. Tolerance
+                    // is in screen pixels so handles stay
+                    // grabbable at any zoom.
+                    let tol = (5.0 / self.canvas_scale.max(0.01)).ceil() as i32;
+                    let grabbed = self.selection.and_then(|sel| {
+                        SelectionHandle::hit_test(sel, cx as i32, cy as i32, tol)
+                            .map(|handle| (sel, handle))
+                    });
+                    match grabbed {
+                        Some((sel, handle)) => {
+                            let (hx, hy) = handle.position(sel);
+                            self.selection_drag = Some(SelectionDrag {
+                                handle,
+                                original: sel,
+                                target: sel,
+                                grab_dx: cx as i32 - hx,
+                                grab_dy: cy as i32 - hy,
+                            });
+                            self.status = format!(
+                                "Scaling selection {} x {} px: drag, Shift keeps aspect, Esc cancels.",
+                                sel.width, sel.height
+                            );
+                        }
+                        None => {
+                            self.drawing = true;
+                            self.shape_start = Some((cx, cy));
+                            self.shape_end = Some((cx, cy));
+                        }
+                    }
+                }
                 Tool::Line
                 | Tool::Rect
                 | Tool::Rounded
                 | Tool::Ellipse
                 | Tool::Triangle
                 | Tool::Star
-                | Tool::Gradient
-                | Tool::Select => {
+                | Tool::Gradient => {
                     self.drawing = true;
                     self.shape_start = Some((cx, cy));
                     self.shape_end = Some((cx, cy));
@@ -1216,9 +1312,42 @@ impl App {
         }
     }
 
-    fn pointer_move(&mut self, pt: Point) {
+    fn pointer_move(&mut self, pt: Point, modifiers: Modifiers) {
         self.hover = pt;
         self.cursor_canvas = self.to_canvas(pt).map(|(x, y)| (x as i32, y as i32));
+        if self.selection_drag.is_some() {
+            // Drag-handle scale preview: update the target
+            // rectangle only; pixels commit on release, so
+            // there is no cumulative resampling degradation.
+            // Releasing outside the canvas commits the
+            // clamped target (drag_target clamps inside).
+            let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
+                .clamp(0.0, self.doc.width as f32 - 1.0);
+            let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
+                .clamp(0.0, self.doc.height as f32 - 1.0);
+            let (doc_w, doc_h) = (self.doc.width, self.doc.height);
+            let drag = self.selection_drag.as_mut().unwrap();
+            drag.target = drag.handle.drag_target(
+                drag.original,
+                cx as i32 - drag.grab_dx,
+                cy as i32 - drag.grab_dy,
+                doc_w,
+                doc_h,
+                modifiers.shift,
+            );
+            let target = drag.target;
+            self.status = format!(
+                "Scaling selection to {} x {} px{}: release to apply, Esc cancels.",
+                target.width,
+                target.height,
+                if modifiers.shift {
+                    " (aspect kept)"
+                } else {
+                    ""
+                }
+            );
+            return;
+        }
         if self.text_drag.is_some() {
             // Drag-move a selected text object (clamped like
             // drawing, so it cannot be lost off-canvas).
@@ -1318,7 +1447,36 @@ impl App {
         }
     }
 
+    /// Cancel an in-progress drag-handle scale (Esc). The
+    /// document was never touched, so there is nothing to
+    /// roll back. Returns true when a drag was cancelled.
+    fn cancel_selection_drag(&mut self) -> bool {
+        if self.selection_drag.take().is_some() {
+            self.status = "Selection scaling cancelled; nothing changed.".into();
+            true
+        } else {
+            false
+        }
+    }
+
     fn pointer_up(&mut self) {
+        if let Some(drag) = self.selection_drag.take() {
+            if drag.target == drag.original {
+                self.status = format!(
+                    "Selection unchanged ({} x {} px). Drag a handle to scale it.",
+                    drag.original.width, drag.original.height
+                );
+            } else {
+                // One commit, one undo step; a refusal (the
+                // target is clamped inside the canvas, so
+                // this is only a backstop) pushes no history.
+                self.selection_transform(
+                    SelectionTransform::ScaleTo(drag.target),
+                    "Selection scaled by drag handle",
+                );
+            }
+            return;
+        }
         if let Some(drag) = self.text_drag.take() {
             if drag.moved {
                 // One undo step for the whole drag.
@@ -1336,7 +1494,7 @@ impl App {
                     ));
                     let sel = self.selection.unwrap();
                     self.status = format!(
-                        "Selected {} x {} px. Copy, cut, paste, crop or delete from the left panel.",
+                        "Selected {} x {} px. Drag a handle to scale (Shift keeps aspect), or copy, cut, paste, crop or delete from the left panel.",
                         sel.width, sel.height
                     );
                 } else {
@@ -1705,7 +1863,7 @@ impl App {
                             }
                         }
                         Tool::Select => {
-                            "Select: drag a rectangle, then copy, cut, paste, crop or delete."
+                            "Select: drag a rectangle, drag its handles to scale (Shift keeps aspect), then copy, cut, paste, crop or delete."
                                 .into()
                         }
                         Tool::Spray => "Spray: airbrush speckle; drag to build it up.".into(),
@@ -1989,6 +2147,14 @@ impl App {
             "sel-scale-double" => {
                 self.selection_transform(SelectionTransform::Scale(2.0), "Selection scaled to 200%")
             }
+            "sel-rot-cw15" => self.selection_transform(
+                SelectionTransform::Rotate(15.0),
+                "Selection rotated 15 degrees clockwise",
+            ),
+            "sel-rot-ccw15" => self.selection_transform(
+                SelectionTransform::Rotate(-15.0),
+                "Selection rotated 15 degrees counter-clockwise",
+            ),
             "sel-none" => {
                 self.selection = None;
                 self.status = "Selection cleared.".into();
@@ -2966,8 +3132,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 );
             }
         }
-        // Selection outline (dashed, with corner handles).
-        if let Some(sel) = app.selection {
+        // Selection outline (dashed, with eight drag
+        // handles). During a drag-handle scale the outline
+        // previews the target rectangle; the pixels commit
+        // on release.
+        if let Some(sel) = app
+            .selection_drag
+            .as_ref()
+            .map(|drag| drag.target)
+            .or(app.selection)
+        {
             let x0 = app.canvas_dest.x() + sel.x as f32 * app.canvas_scale;
             let y0 = app.canvas_dest.y() + sel.y as f32 * app.canvas_scale;
             let x1 = x0 + sel.width as f32 * app.canvas_scale;
@@ -2992,7 +3166,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             dash(&mut p, Point::new(x1, y0), Point::new(x1, y1));
             dash(&mut p, Point::new(x1, y1), Point::new(x0, y1));
             dash(&mut p, Point::new(x0, y1), Point::new(x0, y0));
-            for (hx, hy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            // Eight handles at constant screen size: corners
+            // and edge midpoints, matching SelectionHandle.
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            for (hx, hy) in [
+                (x0, y0),
+                (mx, y0),
+                (x1, y0),
+                (x1, my),
+                (x1, y1),
+                (mx, y1),
+                (x0, y1),
+                (x0, my),
+            ] {
                 p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
                 p.border(
                     Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
@@ -3846,11 +4032,13 @@ fn draw_tools(
     if app.tool == Tool::Select && cy + 96.0 < y + h {
         chrome::heading(text, p, "Transform", x + 14.0, cy + 14.0, pal);
         cy += 24.0;
-        let actions: [(&str, &str); 6] = [
+        let actions: [(&str, &str); 8] = [
             ("Flip H", "sel-flip-h"),
             ("Flip V", "sel-flip-v"),
             ("CW 90", "sel-rot-cw"),
             ("CCW 90", "sel-rot-ccw"),
+            ("CW 15", "sel-rot-cw15"),
+            ("CCW 15", "sel-rot-ccw15"),
             ("50%", "sel-scale-half"),
             ("200%", "sel-scale-double"),
         ];
@@ -3878,13 +4066,21 @@ fn draw_tools(
                 app.hits.push(r, *id);
             }
         }
-        cy += 76.0;
-        if cy + 14.0 < y + h {
+        cy += 114.0;
+        if cy + 28.0 < y + h {
             text.draw(
                 p,
-                "Arrows nudge, Shift 10px",
+                "Drag handles to scale",
                 x + 14.0,
                 cy + 10.0,
+                10.5,
+                pal.faint,
+            );
+            text.draw(
+                p,
+                "Shift aspect, arrows nudge",
+                x + 14.0,
+                cy + 24.0,
                 10.5,
                 pal.faint,
             );
@@ -5028,6 +5224,121 @@ fn draw_palette(
     }
 }
 
+// ---------- settings (persisted font family) ----------
+
+/// Default settings-file location (per-OS config dir, same
+/// pattern as crabby-terminal / crabby-text-editor). The GUI
+/// honours `CRABBY_PAINT_SETTINGS=<path>` over this, and
+/// `CRABBY_PAINT_SETTINGS=off` disables persistence.
+fn default_settings_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby-paint/settings.txt"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyPaint/settings.txt"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/CrabbyPaint/settings.txt"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/crabby-paint/settings.txt"))
+    }
+}
+
+fn escape_setting(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape_setting(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Settings file body: header plus one escaped
+/// `text-family<TAB>name` record. Unknown lines are ignored
+/// on load, so future settings stay additive.
+fn encode_settings(family: &str) -> String {
+    format!(
+        "crabby-paint settings v1\ntext-family\t{}\n",
+        escape_setting(family)
+    )
+}
+
+/// The persisted family name, or `None` for a missing,
+/// malformed or implausible record (empty, over-long, or
+/// carrying control characters — never guessed at).
+fn decode_settings(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("text-family\t") {
+            let family = unescape_setting(value).trim().to_string();
+            if family.is_empty()
+                || family.chars().count() > 256
+                || family.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            return Some(family);
+        }
+    }
+    None
+}
+
+fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, encode_settings(family))
+}
+
+fn load_settings(path: &std::path::Path) -> Option<String> {
+    // A settings file is tiny; refuse to slurp anything huge.
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    decode_settings(&std::fs::read_to_string(path).ok()?)
+}
+
+impl App {
+    /// Restore the persisted font family name at startup.
+    /// Only the name is restored — the face resolves lazily
+    /// on first text entry (catalog scan) or picker open, and
+    /// a family that is no longer installed falls back with
+    /// the existing status message at that point.
+    fn restore_settings(&mut self, path: Option<PathBuf>) {
+        self.settings_path = path;
+        if let Some(family) = self.settings_path.as_deref().and_then(load_settings) {
+            self.text_family = Some(family);
+            self.text_font = None;
+        }
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -5084,8 +5395,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|a11y-focus]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|rotate|a11y-focus]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|blank|rotate-doc|mask-paint]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5096,6 +5407,11 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
   --help           This text
+
+The chosen text font family persists across sessions
+(per-OS config dir, crabby-paint/settings.txt;
+CRABBY_PAINT_SETTINGS=<path> relocates it, =off disables;
+demo/render never read or write it).
 
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
@@ -5113,10 +5429,11 @@ Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop
 plus transforms of the selection's contents on the active
 layer (Select tool panel: flip H/V, rotate 90 CW/CCW,
-scale 50%/200% about the centre, arrow keys nudge 1px,
-Shift 10px, Ctrl+A selects all; a transform whose result
-would leave the canvas is refused, never clipped; text
-objects and layer masks are not transformed).
+free-angle rotate 15 CW/CCW, scale 50%/200% about the
+centre, arrow keys nudge 1px, Shift 10px, Ctrl+A selects
+all; a transform whose result would leave the canvas is
+refused, never clipped; the layer mask and text objects
+fully inside the selection transform with the pixels).
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
@@ -5175,10 +5492,44 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.selection_action("copy");
             true
         }
+        "rotate" => {
+            // Free-angle rotation through the same path the
+            // CW 15 button uses, on the house/path region.
+            app.tool = Tool::Select;
+            app.doc.active = 0;
+            app.selection = Some(Selection::from_corners(120, 330, 340, 560));
+            app.activate("sel-rot-cw15");
+            true
+        }
         "picker" => {
             app.tool = Tool::Picker;
             app.set_color(0xfff7_c948);
             app.status = "Picker: sampled the demo star colour; recent colours updated.".into();
+            true
+        }
+        "blank" => {
+            // New blank canvas through the same New-button path
+            // a user takes (size cycles, undo restores demo).
+            // The blank canvas is not demo artwork, so the demo
+            // label is dropped for this state.
+            app.activate("new");
+            app.demo = false;
+            true
+        }
+        "rotate-doc" => {
+            // Document rotated 90 degrees via the real Rotate
+            // control (portrait canvas, text glyphs upright).
+            // Named rotate-doc because "rotate" is main's
+            // free-angle selection-rotation state.
+            app.activate("rotate");
+            true
+        }
+        "mask-paint" => {
+            // Mask painting in Hide mode via the real M-cycle
+            // control; the demo Highlights layer already
+            // carries a mask, so strokes would fade it out.
+            app.tool = Tool::Brush;
+            app.activate("layer:mask-paint");
             true
         }
         _ => false,
@@ -5212,6 +5563,14 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    if !demo && render.is_none() {
+        let settings = match std::env::var("CRABBY_PAINT_SETTINGS").as_deref() {
+            Ok("off") => None,
+            Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            _ => default_settings_path(),
+        };
+        app.restore_settings(settings);
+    }
     apply_screenshot_view(&mut app, &args.view);
     if args.view == "dynamics" {
         // Brush panel open with the Ink preset and a real dynamic
@@ -5458,8 +5817,8 @@ fn main() {
                 h = height;
                 dirty = true;
             }
-            Some(Event::MouseMove { x, y, .. }) => {
-                app.pointer_move(Point::new(x as f32, y as f32));
+            Some(Event::MouseMove { x, y, modifiers }) => {
+                app.pointer_move(Point::new(x as f32, y as f32), modifiers);
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -5639,18 +5998,25 @@ fn main() {
                             app.open_path();
                         }
                         PKey::Escape => {
-                            // Esc while composing cancels the
-                            // composition only; a second Esc
-                            // cancels the entry.
-                            let cancelled_composition = app
-                                .text_entry
-                                .as_mut()
-                                .is_some_and(|entry| entry.cancel_composition());
-                            if cancelled_composition {
-                                app.status = "IME composition cancelled; typed text kept.".into();
-                            } else if !app.cancel_text_entry() {
-                                app.focus_path = false;
-                                app.focus_hex = false;
+                            // Esc cancels an in-progress
+                            // drag-handle scale first.
+                            if app.cancel_selection_drag() {
+                                // Preview discarded; redraw below.
+                            } else {
+                                // Esc while composing cancels the
+                                // composition only; a second Esc
+                                // cancels the entry.
+                                let cancelled_composition = app
+                                    .text_entry
+                                    .as_mut()
+                                    .is_some_and(|entry| entry.cancel_composition());
+                                if cancelled_composition {
+                                    app.status =
+                                        "IME composition cancelled; typed text kept.".into();
+                                } else if !app.cancel_text_entry() {
+                                    app.focus_path = false;
+                                    app.focus_hex = false;
+                                }
                             }
                         }
                         PKey::Char('[')
@@ -5705,6 +6071,9 @@ fn main() {
                                 app.tool = tool;
                                 app.status = if tool == Tool::Text {
                                     "Text: click and type, or click existing text to select/drag; double-click re-edits."
+                                    .into()
+                                } else if tool == Tool::Select {
+                                    "Select: drag a rectangle, drag its handles to scale (Shift keeps aspect)."
                                     .into()
                                 } else {
                                     format!("{} tool.", tool.label())
@@ -5868,6 +6237,95 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn selection_drag_handle_scales_preview_commit_and_cancel() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.tool = Tool::Select;
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        // Solid 40x20 block selected exactly.
+        app.doc
+            .active_canvas_mut()
+            .rect_shape(100, 100, 139, 119, 1.0, 0xffff_0000, true);
+        app.refresh();
+        app.selection = Some(Selection {
+            x: 100,
+            y: 100,
+            width: 40,
+            height: 20,
+        });
+        let depth = app.history.undo_depth();
+        // Press the SE handle (139,119) and drag to (179,159):
+        // preview only, document and history untouched.
+        app.pointer_down(Point::new(139.0, 119.0));
+        assert!(app.selection_drag.is_some(), "handle press starts drag");
+        app.pointer_move(Point::new(179.0, 159.0), Modifiers::NONE);
+        assert_eq!(
+            app.selection_drag.as_ref().unwrap().target,
+            Selection {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 60
+            }
+        );
+        assert_eq!(app.canvas.get(170, 150), Some(BACKGROUND), "preview only");
+        assert_eq!(app.history.undo_depth(), depth);
+        // Release commits once: contents scaled into the
+        // target, selection follows, one undo step.
+        app.pointer_up();
+        assert!(app.selection_drag.is_none());
+        assert_eq!(
+            app.selection,
+            Some(Selection {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 60
+            })
+        );
+        assert_eq!(app.canvas.get(170, 150), Some(0xffff_0000));
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        assert!(app.status.contains("drag handle"), "{}", app.status);
+        app.activate("undo");
+        assert_eq!(app.canvas.get(170, 150), Some(BACKGROUND));
+        app.activate("redo");
+        assert_eq!(app.canvas.get(170, 150), Some(0xffff_0000));
+
+        // Esc cancels a drag without mutating or recording.
+        let before = app.canvas.pixels.clone();
+        let depth = app.history.undo_depth();
+        app.pointer_down(Point::new(179.0, 159.0));
+        app.pointer_move(Point::new(300.0, 300.0), Modifiers::NONE);
+        assert!(app.cancel_selection_drag());
+        app.pointer_up();
+        assert_eq!(app.canvas.pixels, before);
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Shift keeps the aspect ratio on a corner drag:
+        // 80x60 dragged wider scales uniformly.
+        app.pointer_down(Point::new(179.0, 159.0));
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        app.pointer_move(Point::new(259.0, 169.0), shift);
+        let target = app.selection_drag.as_ref().unwrap().target;
+        assert_eq!((target.width, target.height), (160, 120));
+        assert!(app.cancel_selection_drag());
+
+        // A press away from handles starts a marquee instead.
+        app.pointer_down(Point::new(500.0, 400.0));
+        assert!(app.selection_drag.is_none());
+        assert!(app.drawing);
+        app.pointer_move(Point::new(540.0, 430.0), Modifiers::NONE);
+        app.pointer_up();
+        assert_eq!(
+            app.selection,
+            Some(Selection::from_corners(500, 400, 540, 430))
+        );
+    }
+
+    #[test]
     fn dynamics_panel_and_stroke_drive_paint_ops() {
         let mut app = App::new(ThemeKind::Light, false);
         assert!(!app.dynamics_active());
@@ -5887,7 +6345,7 @@ mod gui_wiring_tests {
         app.brush_radius = 12.0;
         app.pointer_down(Point::new(100.0, 320.0));
         for i in 1..=20 {
-            app.pointer_move(Point::new(100.0 + i as f32 * 20.0, 320.0));
+            app.pointer_move(Point::new(100.0 + i as f32 * 20.0, 320.0), Modifiers::NONE);
         }
         app.pointer_up();
         let mid = app.canvas.get(300, 320).unwrap();
@@ -6025,6 +6483,98 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn settings_encode_decode_round_trip_and_refusals() {
+        assert_eq!(
+            decode_settings(&encode_settings("DejaVu Serif")).as_deref(),
+            Some("DejaVu Serif")
+        );
+        // Escaped separators survive the round trip.
+        let odd = "Odd\\Family Name";
+        assert_eq!(decode_settings(&encode_settings(odd)).as_deref(), Some(odd));
+        // Unknown/future lines are ignored, not fatal.
+        assert_eq!(
+            decode_settings("crabby-paint settings v1\nfuture-key\tx\ntext-family\tSerif\n")
+                .as_deref(),
+            Some("Serif")
+        );
+        // Malformed/implausible records are refused whole.
+        assert_eq!(decode_settings(""), None);
+        assert_eq!(decode_settings("text-family\t\n"), None);
+        assert_eq!(decode_settings("text-family\t   \n"), None);
+        assert_eq!(
+            decode_settings(&format!("text-family\t{}\n", "x".repeat(257))),
+            None
+        );
+        assert_eq!(decode_settings("text-family\tBad\u{7}Name\n"), None);
+    }
+
+    #[test]
+    fn font_family_persists_across_sessions_via_settings_file() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/crabby-paint-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/settings.txt");
+
+        // Session 1: confirm a family in the picker; the
+        // choice is written to the settings file.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family, None, "no file yet, UI font default");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        app.activate("font-open");
+        app.activate("font:0");
+        app.activate("font-use");
+        assert_eq!(load_settings(&path).as_deref(), Some(embedded.as_str()));
+
+        // Session 2: a fresh App restores the name only (no
+        // catalog scan, no face loaded yet), then first text
+        // entry resolves it and carries it into the entry.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.text_font.is_none(), "face resolves lazily");
+        assert!(app.font_catalog.is_none(), "startup does not scan");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        assert!(app.text_font.is_some(), "resolved on first entry");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, embedded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_missing_family_falls_back_with_status_on_first_entry() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        // As restored from settings on a machine without it.
+        app.text_family = Some("No Such Family XYZ".into());
+        app.text_font = None;
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        // Falls back to the UI font when one loads, else the
+        // embedded face — either way not the missing name,
+        // and the status says which face is in use.
+        let label = app.text_family_label().to_string();
+        assert_ne!(label, "No Such Family XYZ");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, label);
+        assert!(
+            app.status
+                .contains("No Such Family XYZ is not installed here"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains(&label), "{}", app.status);
+        let _ = embedded;
+    }
+
+    #[test]
     fn demo_seed_contains_committed_title_text() {
         let app = App::new(ThemeKind::Dark, true);
         // Title ink (dark navy) present in the sky region.
@@ -6092,7 +6642,7 @@ mod gui_wiring_tests {
             app.text_entry.is_none(),
             "click on text must not start an entry"
         );
-        app.pointer_move(Point::new(180.0, 160.0));
+        app.pointer_move(Point::new(180.0, 160.0), Modifiers::NONE);
         app.pointer_up();
         let obj = app.doc.text_object(layer, id).unwrap();
         assert!(
@@ -6410,10 +6960,44 @@ mod gui_wiring_tests {
         assert!(!apply_screenshot_view(&mut app, "nope"));
 
         let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "rotate"));
+        assert!(matches!(app.tool, Tool::Select));
+        assert!(
+            app.status.contains("rotated 15 degrees clockwise"),
+            "{}",
+            app.status
+        );
+        // The rotated selection is the grown bounding box,
+        // and CCW 15 through the panel path succeeds too.
+        let sel = app.selection.unwrap();
+        assert!(sel.width > 221 && sel.height > 231, "{sel:?}");
+        app.activate("sel-rot-ccw15");
+        assert!(app.status.contains("counter-clockwise"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "adjustment"));
         assert!(app.adjust_as_layer);
         assert!(app.doc.active_layer().is_adjustment());
         assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "blank"));
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.demo);
+        assert!(app.status.contains("New blank canvas"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        let (w, h) = (app.doc.width, app.doc.height);
+        assert!(apply_screenshot_view(&mut app, "rotate-doc"));
+        assert_eq!((app.doc.width, app.doc.height), (h, w));
+        assert!(app.status.contains("Rotated"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "mask-paint"));
+        assert!(matches!(app.tool, Tool::Brush));
+        assert_eq!(app.mask_paint, Some(0));
+        assert!(app.doc.active_layer().has_mask());
+        assert!(app.status.contains("Paint mask: Hide"), "{}", app.status);
     }
 
     #[test]

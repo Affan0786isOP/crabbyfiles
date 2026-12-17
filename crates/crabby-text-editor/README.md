@@ -13,10 +13,13 @@ cargo run -p crabby-text-editor -- [FILE...]
 ```
 
 - **Outline sidebar** (toolbar `Outline`, Ctrl+Shift+O): lexical
-  symbol list — functions/types/impls (Rust), def/class (Python),
-  function/class/interface/arrow consts (JS/TS), Go funcs/types,
-  C/C++ types, shell functions, Markdown headings, TOML/YAML/JSON
-  sections, CSS selectors. Kind badge + line number per row,
+  symbol list — functions/types/impls/statics (Rust), def/class/
+  constants (Python), function/class/interface/type/arrow consts
+  and class methods (JS/TS), Go funcs/types/consts/vars, C/C++
+  functions and types, shell functions, Markdown headings
+  (fenced code excluded), TOML/YAML/JSON sections, CSS
+  selectors/@-rules, HTML headings and id landmarks. Comment
+  lines never outline. Kind badge + line number per row,
   current symbol highlighted, click to jump, wheel scrolls.
   Line-shape based, not a parser — labelled as such in the UI.
 - **Minimap strip**: whole-file density bars (code/comment/heading
@@ -25,17 +28,34 @@ cargo run -p crabby-text-editor -- [FILE...]
 - Themes cycle Light → Dark → Glass (`Theme` button,
   `CRABBY_EDIT_THEME=light|dark|glass`).
 - **Multi-cursor** (`src/multicursor.rs`): Ctrl+Shift+D adds the
-  next occurrence of the selection/word, Ctrl+Shift+L selects all
-  occurrences, Ctrl+Alt+Up/Down adds a cursor above/below,
-  Alt+click adds a caret, Esc collapses. Typing, Enter,
-  Backspace/Delete and Left/Right apply at every cursor as one
-  undo step; extra selections/carets are painted and the status
-  bar shows the cursor count.
+  next occurrence of the selection/word (wrapping; occurrences
+  overlapping an existing selection are skipped), Ctrl+Shift+L
+  selects all occurrences (adjacent occurrences stay separate
+  selections), Ctrl+Alt+Up/Down adds a cursor above/below (a
+  single-line selection spawns one over the same columns),
+  Alt+click adds a caret (on a selection edge it merges into
+  that selection), Esc collapses to the primary selection.
+  Typing, Enter, Backspace/Delete and Left/Right/Up/Down apply
+  at every cursor as one undo step — typed characters coalesce
+  like single-cursor typing, vertical movement keeps per-cursor
+  goal columns and steps over collapsed folds, and the primary
+  cursor keeps its identity across edits. Extra
+  selections/carets are painted and the status bar shows the
+  cursor count. Limits: occurrence search is single-line only
+  (a multi-line selection is refused, not mangled), movement is
+  char-wise rather than grapheme-cluster-wise, Enter inserts a
+  bare newline at each cursor without copying indent, and
+  primary-only jumps (Home/End, word move, PageUp/Down, Ctrl+A)
+  drop the extra cursors instead of editing at stale offsets.
 - **Code folding** (`src/folding.rs`): bracket blocks (`{}`,
   `[]`, `()`; strings/comments skipped, mismatched closers
-  recover), Python/YAML/plain-text indentation, Markdown
-  headings, region markers (`#region`, `// region`,
-  `<!-- #region -->`, `-- region`, …) and vim `{{{`/`}}}` markers.
+  recover), comment blocks (runs of 3+ line comments, `/* … */`,
+  `<!-- … -->`, Python docstrings), HTML/XML tag blocks (void
+  elements skipped, quoted attributes honoured),
+  Python/YAML/plain-text indentation (tab = 4 columns),
+  Markdown headings (fenced code excluded), region markers
+  (`#region`, `// region`, `<!-- #region -->`, `-- region`, …)
+  and vim `{{{`/`}}}` markers.
   Ctrl+Shift+[ folds at the caret, Ctrl+Shift+] unfolds,
   Ctrl+Alt+[ / ] fold/unfold all, Ctrl+K chord (Ctrl+0 fold all,
   Ctrl+J unfold all, Ctrl+1–5 fold level, Ctrl+[ / ] recursive),
@@ -48,19 +68,38 @@ cargo run -p crabby-text-editor -- [FILE...]
   replace-all report how many matches sit in folded blocks
   instead of acting on them silently. Lexical, not a parser. The
   module also carries the minimap viewport/click mapping.
-- **Snippets** (`src/snippets.rs`): VS Code body syntax
-  (`$1`, `${1:default}`, `${1|a,b|}` choices, mirrors, `$0`,
-  `$TM_FILENAME` variables, escapes; regex transforms are kept
-  literal with a warning, not mangled). Built-ins per language;
-  type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and press
-  Tab, then Tab through placeholders.
+- **Snippets** (`src/snippets.rs`, `src/snippet_regex.rs`):
+  VS Code body syntax (`$1`, `${1:default}` incl. nested
+  placeholders, `${1|a,b|}` choices with `\,`/`\|` escapes,
+  mirrors pre-filled with the placeholder's initial value,
+  `$0`, `$TM_FILENAME`-style variables with defaults, escapes)
+  and regex transforms (`${1/regex/format/flags}`,
+  `${VAR/…/}`) on our own bounded Pike-VM regex subset —
+  capture references, case modifiers, conditionals, inline
+  `(?i)` flags; no lookahead/backreferences. A malformed or
+  unsupported construct is kept literal with a warning, never
+  mangled; body/expansion/tabstop/warning counts are capped so
+  a hostile snippet pack cannot hang or flood the editor.
+  Expansion is one-shot: mirrors and transforms use the
+  placeholder's initial value and do not re-evaluate live
+  while typing, and multi-line bodies insert as authored (not
+  re-indented to the cursor line). Built-ins per language;
+  type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and
+  press Tab, then Tab through placeholders (mirrors are one
+  stop, not visited per occurrence).
 - **Encoding + line endings** (`src/encoding.rs`): BOM detection
-  for UTF-8/UTF-16LE/BE/UTF-32LE/BE, BOM-less UTF-16 heuristic,
-  Windows-1252 fallback for legacy files (CJK encodings are not
-  guessed). The detected encoding and LF/CRLF/CR ending are shown
-  in the status bar and preserved on save — a UTF-16LE PowerShell
-  script stays UTF-16LE. Repaired bytes and unrepresentable
-  characters are reported, never silent.
+  for UTF-8/UTF-16LE/BE/UTF-32LE/BE, BOM-less UTF-32/UTF-16
+  NUL-pattern heuristics (short and truncated files included),
+  mostly-valid UTF-8 with a few damaged bytes decoded as UTF-8
+  with the damage flagged rather than whole-file Windows-1252
+  mojibake, Windows-1252 fallback for legacy files (CJK
+  encodings are not guessed). The detected encoding — including
+  BOM *absence* — and LF/CRLF/CR ending are shown in the status
+  bar and preserved on save: a UTF-16LE PowerShell script stays
+  UTF-16LE+BOM and a BOM-less UTF-16 file does not gain a BOM.
+  Repaired bytes (invalid sequences, unpaired surrogates,
+  truncated final units) and unrepresentable characters are
+  reported, never silent.
 
 - **Session + recovery** (`src/session.rs`): theme, font size,
   outline visibility, open tabs (path, caret, scroll), recent
@@ -74,8 +113,14 @@ cargo run -p crabby-text-editor -- [FILE...]
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
   `CRABBY_EDIT_SESSION=off` disables persistence. Collapsed folds
-  restore per tab and per file path; undo history and find state
-  are not restored.
+  restore per tab and per file path. The global find-bar state
+  (open, query, replacement, case/whole-word options, and the
+  current match when its offset is still a match in the restored
+  tab) also restores — note that puts the search query and
+  replacement text on disk in the per-user session file, where
+  they can outlive the tab they were searched in (the same file
+  already holds unsaved buffer text; `CRABBY_EDIT_SESSION=off`
+  disables all persistence). Undo history is not restored.
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload
   in place keeping caret/scroll, dirty tabs warn once per change
@@ -86,10 +131,23 @@ cargo run -p crabby-text-editor -- [FILE...]
   panel, Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 go to
   definition, Shift+F12 find all references (bottom panel with
   file:line + source preview per row, sorted/de-duplicated,
-  Up/Down + Enter or click to jump, Esc closes), Shift+Alt+F
-  format selection/document as one undo step. Only capabilities
-  the server actually offers are used; rename/code actions/
-  semantic tokens are not implemented and not advertised.
+  Up/Down + Enter or click to jump, Esc closes), F2 rename
+  symbol (prepareRename when the server offers it, modal prompt
+  seeded with the placeholder; the returned WorkspaceEdit —
+  `changes` or `documentChanges` — is validated against every
+  affected file before any tab changes, closed files open as
+  tabs, and every touched tab is left dirty/unsaved, one undo
+  step each: rename never writes to disk by itself, and file
+  create/rename/delete operations in an edit are refused by
+  name), Shift+Alt+F format selection/document as one undo
+  step. Document sync follows the server's declared kind:
+  incremental servers (`textDocumentSync.change: 2`, static or
+  dynamically registered) get single range edits computed by
+  prefix/suffix diff, full-sync servers get the whole
+  document, and sync-none servers get no change events. Only
+  capabilities the server actually offers are used;
+  code actions/semantic tokens are not implemented and not
+  advertised.
 
 ## Agent API
 
