@@ -1341,12 +1341,15 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    renders the armed confirmation state, arming only;
                    =search renders the filtered process table;
                    =io-unsupported|io-unreadable|io-sampling renders
-                   the Resource Monitor counter states)
+                   the Resource Monitor counter states;
+                   a11y-focus renders keyboard focus on End task)
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
   --help           This text
 
-In the window: type to search, click a column to sort, Up/Down to
-select, Delete ends the selected task, F5 refreshes. Suspend/Resume,
+In the window: Tab/Shift+Tab move through controls, arrows move
+within tab/sort/process groups, Enter/Space activates; type to
+search while search is focused, click a column to sort, Up/Down
+selects from search, Delete ends the selected task, F5 refreshes. Suspend/Resume,
 Priority +/- and End/Force kill all ask first: click once to arm,
 again on the same button to confirm (Escape disarms).
 CPU % is per-core: 100% is one fully busy core.

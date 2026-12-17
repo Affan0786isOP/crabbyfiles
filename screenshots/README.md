@@ -2213,6 +2213,15 @@ Crabby Task Manager. Suite polish round 2: `task-manager-light/dark/glass.png` r
 ### morning5-task-manager-light.png
 <img src="apps/task-manager/morning5-task-manager-light.png" width="720" alt="morning5-task-manager-light.png">
 
+### task-manager-a11y-focus-dark.png
+<img src="apps/task-manager/task-manager-a11y-focus-dark.png" width="720" alt="task-manager-a11y-focus-dark.png">
+
+### task-manager-a11y-focus-glass.png
+<img src="apps/task-manager/task-manager-a11y-focus-glass.png" width="720" alt="task-manager-a11y-focus-glass.png">
+
+### task-manager-a11y-focus-light.png
+<img src="apps/task-manager/task-manager-a11y-focus-light.png" width="720" alt="task-manager-a11y-focus-light.png">
+
 ### task-manager-dark.png
 <img src="apps/task-manager/task-manager-dark.png" width="720" alt="task-manager-dark.png">
 

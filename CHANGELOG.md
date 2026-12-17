@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Task Manager keyboard + AT-SPI accessibility, issue #9)
+- **Task Manager**: adopted `SuiteA11y` — theme radios,
+  Refresh, tabs, summary cards, search, sort headers, visible
+  process rows and Suspend/Priority/End/Force actions register
+  names/roles/states (armed/disabled included); Tab/Shift+Tab
+  traversal with visible ring, roving arrows with selection
+  following focus, Alt+R/Alt+S, Enter/Space activation, AT
+  Action/EditableText/Selection routing, AT-SPI publishing on
+  Unix, high-contrast/reduced-transparency palette. Typing
+  searches only while search is focused; process actions are
+  disabled off the Processes tab. New
+  `CRABBY_TM_RENDER_STATE=a11y-focus` Light/Dark/Glass shots
+  (gallery 1090 to 1093). Honest limit: no real Orca/AT-SPI
+  desktop verification; only visible rows are in the tree.
+
 ### Added (Text Editor keyboard + AT-SPI accessibility, issue #9)
 - **Text Editor**: adopts `SuiteA11y` — tabs, toolbar,
   find/replace, path/go-to fields (modal-contained), outline

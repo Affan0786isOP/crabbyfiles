@@ -264,6 +264,22 @@ wired into the surfaces instead of sitting beside them:
   panel is not focus-trapped, and no real screen reader has
   verified any of it.
 
+- **Crabby Task Manager** (agent/taskmgr-a11y, issue #9):
+  adopted `SuiteA11y` over a semantic hit registry rebuilt
+  each frame — theme radios, Refresh, tab strip, summary
+  cards, search field, sort headers, visible process rows
+  (name/pid/state/CPU/memory in the accessible name), and
+  Suspend/Priority/End/Force actions with armed and disabled
+  states. Tab/Shift+Tab traverse with a visible ring, arrows
+  move within roving groups (selection follows focus in the
+  process list), Alt+R/Alt+S mnemonics, Enter/Space and AT
+  Action/EditableText/Selection commands activate through the
+  same path as pointer clicks, typing searches only while
+  search is focused, and the tree is published to the AT-SPI
+  bridge on Unix. Honest limits: only visible rows are in
+  the tree, graphs/cards expose summary names not data
+  series, and no real screen reader has verified any of it.
+
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
 claims it.
