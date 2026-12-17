@@ -72,9 +72,12 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   keyboard zoom, with accessible names/roles. Font size is
   the panel's only setting; it says so and shows the
   persistence state honestly.
-- **Link detection** (`src/links.rs`): URLs (incl. bare `www.`),
-  e-mail addresses and file paths with `:line:col` (compiler
-  errors, Windows drive paths) are underlined in the pane; the
+- **Link detection** (`src/links.rs`): URLs (incl. bare `www.`,
+  bracketed IPv6 hosts, bare `host:port/path` dev servers,
+  Markdown-embedded links and scp-like git remotes), e-mail
+  addresses (incl. `mailto:`) and file paths with `:line:col`
+  or MSVC `(line,col)` (compiler errors, Windows drive, UNC
+  and relative backslash paths) are underlined in the pane; the
   status bar counts visible links. OSC 8 explicit hyperlinks are
   parsed, and only http/https/mailto/file URIs are considered
   openable. Single-line links only (wrapped URLs are not joined).
