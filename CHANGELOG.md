@@ -12,6 +12,15 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (Clock screenshot states, 2026-12-17)
+- **Clock**: three new QA render states
+  (`CRABBY_CLOCK_RENDER_STATE=world-sorted|timer-finished|focus-finished`)
+  driven through the real sort activation and tick/poll paths,
+  with Light/Dark/Glass screenshots
+  `screenshots/apps/clock/clock-{world-sorted,timer-finished,focus-finished}-*.png`
+  (Clock 27 to 36 shots, gallery 1090 to 1099). Screenshot
+  states only; no behaviour change, no new dependencies.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
