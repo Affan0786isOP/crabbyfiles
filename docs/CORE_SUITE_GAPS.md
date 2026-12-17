@@ -137,6 +137,32 @@ nothing here claims real-Windows/Mac proof.
   interop beyond that is still open under remaining #3.
   Light/Dark/Glass shots in `screenshots/apps/pdf/pdf-objstm-*`
   (gallery 937 PNGs).
+- PDF: Standard security handler decryption + linearized
+  corpus. Encrypted PDFs (R2 RC4-40, R3/R4 RC4/AESV2
+  AES-128 crypt filters incl. Identity strings, R5/R6
+  AESV3 AES-256 with Algorithm 2.B) authenticate with the
+  empty/user/owner password and are rewritten decrypted in
+  memory only, so render, outline, search and forms read
+  them like plain files; the status line reports
+  `decrypted (RC4-128, R3)`-style provenance. Object
+  streams behind xref streams decrypt too (contained
+  strings are not individually encrypted), plaintext XMP
+  metadata from pre-R4 producers survives, and a synthetic
+  linearized fixture (linearization dict, first-page xref,
+  hint stream, main xref with `/Prev` back) proves both
+  xref sections merge. Independent corpus: committed
+  Ghostscript 10.02 pdfwrite fixtures (R3-128 empty-user,
+  R2-40 user-password; indirect `/Length`, plaintext XMP)
+  — they caught a password-padding bug the synthetic
+  fixtures were self-consistent through. Limits: no
+  password prompt UI yet (non-empty user password is a
+  clear open error; `open_bytes_with_password` is the API),
+  PubSec/SubFilter unsupported, bake/sign still refuse
+  encrypted originals, permission bits reported not
+  enforced, R5/R6 validated against spec fixtures only
+  (no Acrobat/qpdf producer on the VM). Light/Dark/Glass
+  shots in `screenshots/apps/pdf/pdf-encrypted-*`
+  (`CRABBY_PDF_SAMPLE=encrypted`; gallery 967 PNGs).
 - Archive: 7z writing end to end. Core `SevenZipWriter` emits
   one solid folder (Copy, Deflate, or LZMA1 via core's own
   greedy encoder — literal/new-match only, no rep matches or
@@ -358,9 +384,10 @@ nothing here claims real-Windows/Mac proof.
    third-party reader opening Crabby-written 7z). RAR writing
    stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
-   (object-stream/xref-stream support landed and its fixture
-   is poppler/Ghostscript-validated; a corpus of
-   producer-generated compressed/encrypted/linearized files
+   (object-stream/xref-stream and Standard-handler
+   decryption landed; Ghostscript encrypted fixtures are
+   committed, but an Acrobat/qpdf producer corpus —
+   AES-256 R6, linearized, hybrid — a password prompt UI,
    and third-party-reader checks of Crabby-written updates
    are still owed).
 4. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
@@ -372,7 +399,7 @@ nothing here claims real-Windows/Mac proof.
 7. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 10 after this round; gallery 964 PNGs,
+   Explorer properties 10 after this round; gallery 967 PNGs,
    index recounted.)
 8. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and

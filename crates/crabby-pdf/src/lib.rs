@@ -10,6 +10,10 @@
 //! - [`scan`] — xref tables/streams + object streams,
 //!   outline/bookmarks, Info metadata and page-text extraction
 //!   (honest scope in the module docs)
+//! - [`decrypt`] — Standard security handler decryption
+//!   (R2-R6, RC4/AES-128/AES-256): encrypted PDFs are
+//!   authenticated (empty/user/owner password) and rewritten
+//!   in memory for the render/scan layers
 //! - [`cmap`] — ToUnicode CMap parsing so CID-keyed subset
 //!   fonts extract/search as real Unicode
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
@@ -33,15 +37,16 @@
 //! - [`print`] — print settings + page-range parsing + full
 //!   job planning (odd/even, reverse, collation, booklet
 //!   imposition, N-up; spooler is a later platform slice)
-//! - [`sample`] — generated sample PDFs (plain 3-page and
-//!   object-stream/xref-stream) for first run, tests and
-//!   screenshot QA
+//! - [`sample`] — generated sample PDFs (plain 3-page,
+//!   object-stream/xref-stream, linearized and encrypted)
+//!   for first run, tests and screenshot QA
 //! - [`json`] — own minimal JSON for the sidecar files
 
 pub mod agent;
 pub mod annotations;
 pub mod bake;
 pub mod cmap;
+pub mod decrypt;
 pub mod document;
 pub mod extract;
 pub mod forms;
@@ -60,6 +65,7 @@ pub use annotations::{
     Annotation, AnnotationKind, AnnotationStore, EditHistory, HighlightColor, PageRect,
 };
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
+pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
 pub use document::{Document, OpenError, MAX_PDF_BYTES};
 pub use extract::{extract_runs, layout_lines, layout_text, TextLine, TextRun, TextWord};
 pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};

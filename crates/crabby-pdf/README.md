@@ -30,13 +30,18 @@ QA hooks: `CRABBY_PDF_RENDER=/path/out.ppm` renders headless and
 exits, `CRABBY_PDF_DEMO=1` seeds annotations, fills the sample
 form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`,
-`CRABBY_PDF_SAMPLE=objstm` opens the object-stream/xref-stream
-sample instead of the plain one.
+`CRABBY_PDF_SAMPLE=objstm|encrypted|linearized` opens the
+object-stream/xref-stream, owner-restricted encrypted, or
+linearized sample instead of the plain one.
 
 ## What works (P1)
 
 - Open model: file / bytes / sample, Info title+author, page count,
-  sizes, thumbnails, summary; encrypted/corrupt errors surfaced.
+  sizes, thumbnails, summary. Encrypted PDFs (Standard handler
+  R2-R6, RC4/AES-128/AES-256) decrypt in memory on open —
+  empty/user/owner password, status line shows the cipher —
+  and linearized files merge their first-page and main xref
+  sections; corrupt files surface honest errors.
 - Navigation: prev/next/first/last, typed page numbers, outline
   jumps, thumbnail sidebar, recent files reopen at last page.
 - Zoom: fit page, fit width, actual size, Acrobat-style ladder,
@@ -92,8 +97,8 @@ sample instead of the plain one.
   xref streams (`/W`, entry types 0/1/2, `/Index`, `/Prev`,
   hybrid `/XRefStm`) plus FlateDecode object streams (PNG/TIFF
   predictors), so compressed catalog/outline/page/form objects
-  are visible to search, forms, bake and signing. Encrypted or
-  corrupt xref/object streams surface an honest scan error
+  are visible to search, forms, bake and signing. Corrupt
+  xref/object streams surface an honest scan error
   instead of a fake empty outline/form; only FlateDecode is
   decoded for xref/object streams (another filter there is an
   error, not a silent skip).
@@ -148,5 +153,6 @@ writes annotations into `<name>.annotated.pdf` as real
 (original bytes preserved as a prefix, never overwritten).
 Existing /Annots from other tools import back into the editable
 model; `BakeMode::ReplaceExisting` makes that a true edit
-round-trip. Encrypted PDFs and object-stream page dicts are
-refused loudly. See `src/bake.rs`.
+round-trip. Baking/signing into an encrypted original is
+refused loudly (decryption is read-only, in memory). See
+`src/bake.rs` and `src/decrypt.rs`.

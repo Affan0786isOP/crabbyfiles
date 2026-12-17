@@ -1,7 +1,7 @@
 //! Generated sample PDFs used for first-run, tests and
 //! screenshot QA when no file is given: a plain PDF 1.4
 //! document (3 pages, outline tree, Info metadata, standard
-//! Helvetica) and a PDF 1.5 document whose catalog/pages/
+//! Helvetica), a PDF 1.5 document whose catalog/pages/
 //! outline/form live in an object stream behind an xref
 //! stream. Both go through exactly the same open/render/
 //! search path as a user file, so the screenshots are honest.
@@ -453,6 +453,270 @@ fn stream(content: &str) -> String {
         "<< /Length {} >>\nstream\n{content}endstream",
         content.len()
     )
+}
+
+/// An owner-restricted encrypted PDF the way Acrobat/Ghostscript
+/// write one: `/V 2 /R 3`, RC4-128, empty user password (opens
+/// without a prompt), owner password set, permissions locked
+/// down (`/P -3904`). Every string and the content stream are
+/// RC4-encrypted under their per-object keys; the encryption
+/// dictionary (20) and file ID are not. Used by tests and
+/// screenshot QA (`CRABBY_PDF_SAMPLE=encrypted`) so the
+/// decryption path is exercised exactly like a user file.
+pub fn encrypted_sample_pdf() -> Vec<u8> {
+    use crate::decrypt::{entries_r234, map_strings_in_body, md5, rc4};
+    let content = format!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+         0.94 0.39 0.14 rg 0 692 612 8 re f\n\
+         BT /F1 30 Tf 1 1 1 rg 56 738 Td (Encrypted PDF) Tj ET\n\
+         BT /F1 14 Tf 0.85 0.90 0.97 rg 56 714 Td (Owner-restricted, no open password) Tj ET\n\
+         {}\
+         0.98 0.85 0.55 rg 56 470 500 64 re f\n\
+         {}",
+        text_block(&[
+            (56.0, 640.0, 19.0, "Decrypted in memory"),
+            (
+                56.0,
+                608.0,
+                13.0,
+                "This page, its outline, search text and form field were",
+            ),
+            (
+                56.0,
+                588.0,
+                13.0,
+                "RC4-128 encrypted. The secret rendezvous word is quokka.",
+            ),
+            (
+                56.0,
+                556.0,
+                13.0,
+                "The original file is untouched; decryption is read-only.",
+            ),
+        ]),
+        text_block(&[
+            (76.0, 505.0, 14.0, "Standard security handler"),
+            (
+                76.0,
+                484.0,
+                12.0,
+                "R3 file key, per-object RC4 keys, empty user password.",
+            ),
+        ]),
+    );
+    let id: [u8; 16] = *b"crabby-encrypted";
+    let permissions = -3904;
+    let (o, u, file_key) = entries_r234(b"", b"crabby-owner", permissions, &id, 3, 16, true);
+    let object_key = |num: u32| -> Vec<u8> {
+        let mut input = file_key.clone();
+        input.extend_from_slice(&num.to_le_bytes()[..3]);
+        input.extend_from_slice(&0u16.to_le_bytes());
+        md5(&input)[..16].to_vec()
+    };
+    // (number, body, stream) — strings in bodies and the
+    // content stream get encrypted; object 20 is the
+    // encryption dictionary itself and stays plain.
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02X}")).collect() };
+    let objects: Vec<(u32, String, Option<Vec<u8>>)> = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /PageMode /UseOutlines /AcroForm 11 0 R >>".into(), None),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R /Annots [13 0 R] >>".into(), None),
+        (4, format!("<< /Length {} >>", content.len()), Some(content.into_bytes())),
+        (6, "<< /Title (Encrypted Crabby PDF) /Author (Crabby suite) /Creator (crabby-pdf) >>".into(), None),
+        (7, "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".into(), None),
+        (8, "<< /Title (Decrypted chapter) /Parent 7 0 R /Dest [3 0 R /XYZ 0 792 0] >>".into(), None),
+        (9, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(), None),
+        (11, "<< /Fields [12 0 R] /NeedAppearances true >>".into(), None),
+        (12, "<< /FT /Tx /T (full_name) /TU (Your full name) /V (Ada Lovelace) /Kids [13 0 R] >>".into(), None),
+        (13, "<< /Type /Annot /Subtype /Widget /Rect [56 300 320 324] /Parent 12 0 R /P 3 0 R /F 4 >>".into(), None),
+        (20, format!(
+            "<< /Filter /Standard /V 2 /Length 128 /R 3 /P {permissions} /O <{}> /U <{}> >>",
+            hex(&o),
+            hex(&u)
+        ), None),
+    ];
+    let mut pdf: Vec<u8> = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets: std::collections::BTreeMap<u32, usize> = Default::default();
+    for (num, body, stream) in &objects {
+        offsets.insert(*num, pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        if *num == 20 {
+            pdf.extend_from_slice(body.as_bytes());
+        } else {
+            let key = object_key(*num);
+            let encrypted = map_strings_in_body(body.as_bytes(), &mut |s| rc4(&key, s))
+                .expect("sample object body parses");
+            pdf.extend_from_slice(&encrypted);
+        }
+        if let Some(stream) = stream {
+            pdf.extend_from_slice(b"\nstream\n");
+            pdf.extend_from_slice(&rc4(&object_key(*num), stream));
+            pdf.extend_from_slice(b"\nendstream");
+        }
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 21\n0000000000 65535 f \n");
+    for num in 1..21u32 {
+        match offsets.get(&num) {
+            Some(off) => pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes()),
+            None => pdf.extend_from_slice(b"0000000000 65535 f \n"),
+        }
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size 21 /Root 1 0 R /Info 6 0 R /Encrypt 20 0 R \
+             /ID [<{}><{}>] >>\nstartxref\n{xref}\n%%EOF\n",
+            hex(&id),
+            hex(&id)
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// A linearized ("Fast Web View") PDF the way Acrobat writes
+/// one (ISO 32000 Annex F): linearization dictionary first,
+/// then the first-page cross-reference table (its trailer's
+/// `/Prev` points at the main xref), the hint stream, the
+/// first page's objects, the remaining objects, and finally
+/// the main cross-reference table holding only the remaining
+/// objects, its trailer `/Prev` pointing back at the
+/// first-page xref. `startxref` points at the main xref, so a
+/// reader must merge both sections to see every object.
+pub fn linearized_sample_pdf() -> Vec<u8> {
+    let page1 = format!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+         BT /F1 30 Tf 1 1 1 rg 56 738 Td (Linearized PDF) Tj ET\n\
+         {}",
+        text_block(&[
+            (56.0, 640.0, 19.0, "First page first"),
+            (
+                56.0,
+                608.0,
+                13.0,
+                "The first-page xref and hint stream precede this page;",
+            ),
+            (
+                56.0,
+                588.0,
+                13.0,
+                "the main xref at the end completes the object map.",
+            ),
+        ]),
+    );
+    let page2 = format!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+         BT /F1 24 Tf 1 1 1 rg 56 736 Td (Second linearized page) Tj ET\n\
+         {}",
+        text_block(&[
+            (
+                56.0,
+                640.0,
+                13.0,
+                "This page object lives in the main xref section only.",
+            ),
+            (56.0, 620.0, 13.0, "Search still finds the word rendezvous."),
+        ]),
+    );
+    let bodies: std::collections::BTreeMap<u32, String> = [
+        (2, "<< /Type /Catalog /Pages 3 0 R /Outlines 10 0 R /PageMode /UseOutlines >>".into()),
+        (3, "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".into()),
+        (4, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 8 0 R >> >> /Contents 5 0 R >>".into()),
+        (5, stream(&page1)),
+        (6, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 8 0 R >> >> /Contents 7 0 R >>".into()),
+        (7, stream(&page2)),
+        (8, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into()),
+        (10, "<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>".into()),
+        (11, "<< /Title (Linearized chapter) /Parent 10 0 R /Dest [4 0 R /XYZ 0 792 0] >>".into()),
+        (12, "<< /Title (Linearized Crabby PDF) /Author (Crabby suite) >>".into()),
+    ]
+    .into_iter()
+    .collect();
+    let hint = [0u8; 64];
+    build_linearized(&bodies, &hint)
+}
+
+fn build_linearized(bodies: &std::collections::BTreeMap<u32, String>, hint: &[u8]) -> Vec<u8> {
+    // Fixed-width numeric fields in the linearization dict so
+    // patching offsets cannot shift the layout.
+    let lin = |total: usize, hint_at: usize, first_end: usize, main_xref: usize| -> String {
+        format!(
+            "1 0 obj\n<< /Linearized 1.0 /L {total:010} /H [{hint_at:010} {}] /O 4 \
+             /E {first_end:010} /N 2 /T {main_xref:010} >>\nendobj\n",
+            hint.len()
+        )
+    };
+    let mut pdf: Vec<u8> = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let lin_at = pdf.len();
+    pdf.extend_from_slice(lin(0, 0, 0, 0).as_bytes());
+    // First-page xref: entries are fixed-width, so reserve the
+    // exact space and patch offsets in afterwards.
+    let first_xref = pdf.len();
+    let first_nums = [1u32, 2, 3, 4, 5, 8, 9];
+    let xref_section =
+        |nums: &[u32], offsets: &std::collections::BTreeMap<u32, usize>, prev: usize| -> Vec<u8> {
+            let mut out = b"xref\n".to_vec();
+            let mut i = 0;
+            while i < nums.len() {
+                let start = nums[i];
+                let mut j = i;
+                while j + 1 < nums.len() && nums[j + 1] == nums[j] + 1 {
+                    j += 1;
+                }
+                out.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
+                for num in &nums[i..=j] {
+                    let off = offsets.get(num).copied().unwrap_or(0);
+                    out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+                }
+                i = j + 1;
+            }
+            out.extend_from_slice(
+                format!("trailer\n<< /Size 13 /Root 2 0 R /Info 12 0 R /Prev {prev:010} >>\n")
+                    .as_bytes(),
+            );
+            out
+        };
+    let empty = std::collections::BTreeMap::new();
+    let first_xref_len = xref_section(&first_nums, &empty, 0).len();
+    pdf.resize(pdf.len() + first_xref_len, b' ');
+    let mut offsets: std::collections::BTreeMap<u32, usize> = Default::default();
+    offsets.insert(1, lin_at);
+    // Hint stream, then first-page objects.
+    offsets.insert(9, pdf.len());
+    let hint_at = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "9 0 obj\n<< /Length {} /S {} >>\nstream\n",
+            hint.len(),
+            hint.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(hint);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for num in [2u32, 3, 4, 5, 8] {
+        offsets.insert(num, pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n{}\nendobj\n", bodies[&num]).as_bytes());
+    }
+    let first_end = pdf.len();
+    for num in [6u32, 7, 10, 11, 12] {
+        offsets.insert(num, pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n{}\nendobj\n", bodies[&num]).as_bytes());
+    }
+    let main_xref = pdf.len();
+    let main_nums = [6u32, 7, 10, 11, 12];
+    pdf.extend_from_slice(&xref_section(&main_nums, &offsets, first_xref));
+    pdf.extend_from_slice(format!("startxref\n{main_xref}\n%%EOF\n").as_bytes());
+    let total = pdf.len();
+    // Patch the first xref and linearization dictionary in
+    // place (identical widths by construction).
+    let first = xref_section(&first_nums, &offsets, main_xref);
+    assert_eq!(first.len(), first_xref_len);
+    pdf[first_xref..first_xref + first.len()].copy_from_slice(&first);
+    let lin_text = lin(total, hint_at, first_end, main_xref);
+    pdf[lin_at..lin_at + lin_text.len()].copy_from_slice(lin_text.as_bytes());
+    pdf
 }
 
 #[cfg(test)]
