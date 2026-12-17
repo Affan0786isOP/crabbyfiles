@@ -20,7 +20,9 @@
 //! Audit details never contain entry text. Library facade
 //! only, not a network service.
 
-use crate::model::{looks_sensitive, masked_preview, AddOutcome, Entry, History, Source};
+use crate::model::{
+    looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
+};
 
 /// In-memory audit bound. Repeated refused calls must not
 /// grow memory without limit; when the bound is hit the
@@ -143,40 +145,21 @@ impl AgentApi {
         }
     }
 
-    /// Same term semantics as `History::search` (AND terms,
-    /// `#pin`/`pinned`, `kind:<label>`), but matching uses
-    /// effective sensitivity: a secret whose flag was cleared
-    /// still cannot be probed by content terms, only by its
-    /// kind label or pin state.
-    fn matches_query(entry: &Entry, terms: &[String]) -> bool {
-        terms.iter().all(|term| {
-            if term == "#pin" || term == "pinned" {
-                return entry.pinned;
-            }
-            if let Some(kind) = term.strip_prefix("kind:") {
-                return entry.kind.label().eq_ignore_ascii_case(kind);
-            }
-            if Self::effective_sensitive(entry) {
-                return entry.kind.label().to_ascii_lowercase().contains(term);
-            }
-            entry.text.to_ascii_lowercase().contains(term)
-                || entry.kind.label().to_ascii_lowercase().contains(term)
-        })
-    }
-
+    /// List/search with the full model grammar (AND terms,
+    /// `"quoted phrases"`, `-exclude`, `#pin`, `kind:url` /
+    /// `kind:color`, `source:manual`, Unicode
+    /// case-insensitive). `History::search` gates on
+    /// effective sensitivity, so a secret whose flag was
+    /// cleared still cannot be probed by content terms --
+    /// only kind/source/pin filters match it.
     pub fn list(&self, query: &str) -> Result<Vec<EntryView>, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
         Ok(self
             .history
-            .entries
-            .iter()
-            .filter(|e| Self::matches_query(e, &terms))
+            .search(query)
+            .into_iter()
             .map(|e| self.view(e))
             .collect())
     }
@@ -251,7 +234,7 @@ impl AgentApi {
                 description: "List/search history (sensitive masked)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
-                reason: read_reason,
+                reason: read_reason.clone(),
             },
             ActionInfo {
                 name: "get",
@@ -285,6 +268,31 @@ impl AgentApi {
                 allowed: self.permissions.can_control,
                 requires_confirmation: self.permissions.require_confirmation,
                 reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "pin",
+                description: "Pin or unpin an entry by id",
+                allowed: self.permissions.can_control,
+                requires_confirmation: false,
+                reason: if self.permissions.can_control {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent has read-only access".into()
+                },
+            },
+            ActionInfo {
+                name: "clear_sensitive",
+                description: "Remove every sensitive entry, pinned included",
+                allowed: self.permissions.can_control,
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "stats",
+                description: "History counts and byte totals (no content)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -340,6 +348,25 @@ impl AgentApi {
             return Err("permission denied: agent has read-only access".into());
         }
         if looks_sensitive(text) {
+            self.log(
+                now,
+                "add",
+                "refused: sensitive-looking text is not accepted from agents".into(),
+                false,
+                "no state changed",
+            );
+            return Err("refused: sensitive-looking text is not accepted from agents".into());
+        }
+        // A hand-built entry flagged sensitive whose text
+        // does not trip detection: deduping onto it would
+        // confirm its presence and hand back its id. Refuse
+        // with the same message as sensitive-looking text.
+        if self
+            .history
+            .entries
+            .iter()
+            .any(|e| e.text == text && Self::effective_sensitive(e))
+        {
             self.log(
                 now,
                 "add",
@@ -449,6 +476,58 @@ impl AgentApi {
             "entries cannot be restored",
         );
         Ok(removed)
+    }
+
+    /// Pin/unpin one entry. Control permission required;
+    /// reversible, so no confirmation, but always audited.
+    /// Unpinning re-enforces the cap/budget in the model.
+    pub fn pin(&mut self, id: u64, pinned: bool, now: i64) -> Result<bool, String> {
+        if !self.permissions.can_control {
+            self.log(now, "pin", "refused: read-only".into(), false, "no state changed");
+            return Err("permission denied: agent has read-only access".into());
+        }
+        match self.history.set_pin(id, pinned) {
+            Some(state) => {
+                self.log(
+                    now,
+                    "pin",
+                    format!("entry {id} {}", if state { "pinned" } else { "unpinned" }),
+                    true,
+                    &format!("pin entry {id} to {} to undo", !state),
+                );
+                Ok(state)
+            }
+            None => {
+                self.log(now, "pin", format!("no entry {id}"), false, "no state changed");
+                Err(format!("no entry with id {id}"))
+            }
+        }
+    }
+
+    /// Remove every sensitive entry (pinned included): the
+    /// panic button, behind the same confirmation gate as
+    /// other destructive actions. Audit notes the count
+    /// only, never content.
+    pub fn clear_sensitive(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate("clear_sensitive", confirmed, now)?;
+        let removed = self.history.clear_sensitive();
+        self.log(
+            now,
+            "clear_sensitive",
+            format!("removed {removed} sensitive entries; content not retained"),
+            true,
+            "entries cannot be restored",
+        );
+        Ok(removed)
+    }
+
+    /// Counts/byte totals only; sensitive entries contribute
+    /// counts, never content. Read permission required.
+    pub fn stats(&self) -> Result<HistoryStats, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        Ok(self.history.stats())
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -726,5 +805,52 @@ mod tests {
             api.audit().last().unwrap().at_unix,
             (MAX_AUDIT_ENTRIES + 5) as i64
         );
+    }
+
+    #[test]
+    fn pin_clear_sensitive_stats_and_grammar_parity() {
+        let mut history = History::new(50);
+        history.add("Caf\u{e9} release checklist", Source::Manual, 10);
+        history.add("#f06423", Source::Captured, 20);
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        history.add(&secret, Source::Captured, 30);
+        let note_id = history.entries.iter().find(|e| e.text.contains("checklist")).unwrap().id;
+        // Read-only: pin/clear refused, stats allowed.
+        let mut api = AgentApi::new(history.clone(), AgentPermissions::default());
+        assert!(api.pin(note_id, true, 100).is_err());
+        assert!(api.clear_sensitive(true, 100).is_err());
+        let stats = api.stats().unwrap();
+        assert_eq!((stats.total, stats.sensitive), (3, 1));
+        // Full model grammar through list: unicode, phrase,
+        // exclude, kind alias, source filter; no secret probe.
+        assert_eq!(api.list("CAF\u{c9}").unwrap().len(), 1);
+        assert_eq!(api.list("\"release checklist\"").unwrap().len(), 1);
+        assert_eq!(api.list("release -checklist").unwrap().len(), 0);
+        assert_eq!(api.list("kind:color").unwrap().len(), 1);
+        assert_eq!(api.list("source:manual").unwrap().len(), 1);
+        assert!(api.list("ghp_1234").unwrap().is_empty());
+        // Control: pin audited, clear_sensitive gated.
+        let mut api = AgentApi::new(history, perms(true, false, true, true));
+        assert!(api.pin(note_id, true, 101).unwrap());
+        assert!(api.history.get(note_id).unwrap().pinned);
+        assert!(api.clear_sensitive(false, 102).is_err());
+        assert_eq!(api.clear_sensitive(true, 103).unwrap(), 1);
+        assert_eq!(api.stats().unwrap().sensitive, 0);
+        for name in ["pin", "clear_sensitive", "stats"] {
+            assert!(api.actions().iter().any(|a| a.name == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn add_refuses_flagged_undetected_existing_entry() {
+        // Hand-built flagged-sensitive entry whose text does
+        // not trip detection: add must not dedupe-confirm it.
+        let mut history = History::new(50);
+        history.add("ordinary looking note", Source::Manual, 10);
+        history.entries[0].sensitive = true;
+        let mut api = AgentApi::new(history, perms(true, false, true, true));
+        let err = api.add("ordinary looking note", 100).unwrap_err();
+        assert!(err.contains("sensitive-looking"), "{err}");
+        assert_eq!(api.history.entries.len(), 1);
     }
 }

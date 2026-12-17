@@ -117,7 +117,18 @@ impl Entry {
         // preview into a label or accessibility name.
         let mut out: String = first
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| {
+                // Bidi/format controls can visually reorder a
+                // preview or accessible name (Trojan-source
+                // style spoofing); they never render as-is.
+                if c.is_control()
+                    || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}')
+                {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .take(90)
             .collect();
         if first.chars().count() > 90 || self.text.contains('\n') {
@@ -886,8 +897,12 @@ impl History {
         // Hash indexes keep a full-store load linear; the
         // naive per-entry scan is quadratic at the store
         // bound (5,000 entries, most of them pinned-exempt).
-        let mut seen_ids: std::collections::HashSet<u64> =
-            self.entries.iter().map(|e| e.id).collect();
+        let mut index_by_id: std::collections::HashMap<u64, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id, i))
+            .collect();
         let mut index_by_text: std::collections::HashMap<String, usize> = self
             .entries
             .iter()
@@ -897,7 +912,14 @@ impl History {
         let mut duplicates = 0;
         for entry in incoming {
             self.next_id = self.next_id.max(entry.id.saturating_add(1));
-            if !seen_ids.insert(entry.id) {
+            if let Some(&index) = index_by_id.get(&entry.id) {
+                // Same id, dropped copy still contributes its
+                // pin/copy count/sensitivity to the survivor,
+                // exactly as a same-text duplicate does.
+                let existing = &mut self.entries[index];
+                existing.pinned |= entry.pinned;
+                existing.copy_count = existing.copy_count.max(entry.copy_count);
+                existing.sensitive |= entry.sensitive;
                 duplicates += 1;
                 continue;
             }
@@ -910,6 +932,7 @@ impl History {
                 continue;
             }
             index_by_text.insert(entry.text.clone(), self.entries.len());
+            index_by_id.insert(entry.id, self.entries.len());
             self.entries.push(entry);
         }
         self.sort_newest_first();
@@ -1964,5 +1987,31 @@ mod tests {
         // Extreme timestamps do not overflow prune/relative.
         let _ = relative_time(i64::MAX, i64::MIN);
         assert_eq!(relative_time(i64::MIN, i64::MAX), "in the future");
+    }
+
+    #[test]
+    fn preview_sanitises_bidi_and_load_merges_id_duplicates() {
+        let mut h = History::new(50);
+        h.add("safe\u{202e}evil\u{2066}text", Source::Manual, 10);
+        let preview = h.entries[0].preview();
+        assert!(!preview.contains('\u{202e}'), "{preview}");
+        assert!(!preview.contains('\u{2066}'), "{preview}");
+        // Same-id duplicate on bulk load contributes pin and
+        // copy count to the survivor, like same-text dupes.
+        let mut loaded = History::new(50);
+        let entry = |pinned: bool, copies: u32| Entry {
+            id: 7,
+            text: "note".into(),
+            kind: EntryKind::Text,
+            pinned,
+            created_unix: 10,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: copies,
+        };
+        assert_eq!(loaded.load_entries(vec![entry(false, 1), entry(true, 9)]), 1);
+        assert_eq!(loaded.entries.len(), 1);
+        assert!(loaded.entries[0].pinned);
+        assert_eq!(loaded.entries[0].copy_count, 9);
     }
 }
