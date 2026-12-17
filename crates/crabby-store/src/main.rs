@@ -11,7 +11,7 @@
 //! remote manifest is configured (debug env fixture, see
 //! `docs/UPDATES.md` / `docs/SIGNING.md`).
 //!
-//!   crabby-store [--theme light|dark|glass]
+//!   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
 //!   crabby-store --render out.png          (headless screenshot)
 //!   crabby-store --once                    (text catalog, then exit)
 //!   crabby-store --check-updates           (configured remote, if any)
@@ -161,6 +161,7 @@ enum View {
 
 struct App {
     theme: Theme,
+    locale: Locale,
     catalog: Catalog,
     store: Store,
     view: View,
@@ -379,6 +380,7 @@ impl App {
         };
         Self {
             theme,
+            locale: Locale::from_env(),
             selected: "com.crabbyfiles.files".to_string(),
             catalog,
             store,
@@ -671,13 +673,17 @@ impl App {
 
     /// Accessible name for a card/row: name, category, version,
     /// availability, install state and tagline.
+    fn t(&self, key: &'static str) -> &'static str {
+        tr(self.locale, key)
+    }
+
     fn card_label(&self, entry: &AppEntry) -> String {
         format!(
             "{}, {}, {}, {}, {}. {}",
             entry.name,
-            entry.category.label(),
+            category_label(self.locale, Some(entry.category)),
             entry.version_label(),
-            entry.availability.label(),
+            availability_label(self.locale, entry.availability),
             self.store.state(&entry.id).chip_label(),
             entry.tagline
         )
@@ -686,14 +692,25 @@ impl App {
     /// Accessible name for the primary action button, naming the
     /// app it acts on (the painted label alone is ambiguous).
     fn action_semantic_label(&self, entry: &AppEntry) -> String {
-        let (label, _) = action_label(&self.store.state(&entry.id), entry);
-        match label {
-            "Get" | "Update" | "Retry" => format!("{label} {}", entry.name),
-            "Cancel" => format!("Cancel download of {}", entry.name),
-            "Dismiss" => format!("Dismiss failure for {}", entry.name),
-            "Installed" => format!("{} installed, view details", entry.name),
-            "Planned" => format!("{} planned, view details", entry.name),
-            _ => format!("{} working, view details", entry.name),
+        let state = self.store.state(&entry.id);
+        let (label, _) = action_label(self.locale, &state, entry);
+        match state {
+            InstallState::NotInstalled if entry.installable() => {
+                format!("{label} {}", entry.name)
+            }
+            InstallState::UpdateAvailable { .. }
+            | InstallState::Failed {
+                retryable: true, ..
+            } => {
+                format!("{label} {}", entry.name)
+            }
+            InstallState::Downloading { .. } | InstallState::Queued { .. } => {
+                format!("{label}: {}", entry.name)
+            }
+            InstallState::Installed { .. } | InstallState::NotInstalled => {
+                format!("{}: {label}", entry.name)
+            }
+            _ => format!("{}: {label}", entry.name),
         }
     }
 
@@ -805,9 +822,9 @@ impl App {
         }
         let lay = layout(self, w, h);
         let search_label = if self.query.is_empty() {
-            "Search suite apps".to_string()
+            self.t("search_hint").to_string()
         } else {
-            format!("Search suite apps, {}", self.query)
+            format!("{}, {}", self.t("search_hint"), self.query)
         };
         self.hits.push_semantic(
             lay.search,
@@ -819,17 +836,16 @@ impl App {
         );
         for (view, rect) in &lay.nav_items {
             let label = match view {
-                View::Home => "Home".to_string(),
+                View::Home | View::Detail => self.t("nav_home").to_string(),
                 View::Updates => {
                     let n = self.store.updates_pending();
                     if n > 0 {
-                        format!("Updates, {n} pending")
+                        format!("{}, {n} {}", self.t("nav_updates"), self.t("pending"))
                     } else {
-                        "Updates".to_string()
+                        self.t("nav_updates").to_string()
                     }
                 }
-                View::Library => "Library".to_string(),
-                View::Detail => "Home".to_string(),
+                View::Library => self.t("nav_library").to_string(),
             };
             let active = self.view == *view || (self.view == View::Detail && *view == View::Home);
             self.hits.push_semantic(
@@ -842,22 +858,21 @@ impl App {
             );
         }
         for (category, rect) in &lay.category_items {
-            let (id, label) = match category {
-                None => ("category:all", "All apps".to_string()),
-                Some(Category::Files) => ("category:files", "Files".to_string()),
-                Some(Category::System) => ("category:system", "System".to_string()),
-                Some(Category::Developer) => ("category:developer", "Developer tools".to_string()),
-                Some(Category::Productivity) => {
-                    ("category:productivity", "Productivity".to_string())
-                }
-                Some(Category::Suite) => ("category:suite", "Crabby suite".to_string()),
+            let id = match category {
+                None => "category:all",
+                Some(Category::Files) => "category:files",
+                Some(Category::System) => "category:system",
+                Some(Category::Developer) => "category:developer",
+                Some(Category::Productivity) => "category:productivity",
+                Some(Category::Suite) => "category:suite",
             };
+            let label = category_label(self.locale, *category);
             self.hits.push_semantic(
                 *rect,
                 id,
                 HitMeta::button(format!("Category: {label}"))
                     .role(ui::Role::ListItem)
-                    .group("Categories")
+                    .group(self.t("categories"))
                     .selected(self.category == *category),
             );
         }
@@ -975,9 +990,9 @@ impl App {
                         btn,
                         "check-updates",
                         HitMeta::button(if self.checking {
-                            "Checking for updates"
+                            self.t("checking_updates")
                         } else {
-                            "Check for updates"
+                            self.t("check_updates")
                         })
                         .access_key('c')
                         .disabled(self.checking),
@@ -987,18 +1002,18 @@ impl App {
                     self.hits.push_semantic(
                         btn,
                         "verify-library",
-                        HitMeta::button("Verify library"),
+                        HitMeta::button(self.t("verify_library")),
                     );
                 }
                 if let Some(btn) = lay.reclaim_btn {
                     let label = if self.reclaim_armed {
-                        "Confirm reclaim".to_string()
+                        self.t("confirm_reclaim").to_string()
                     } else {
                         match &self.library_audit {
                             Some(a) if a.reclaimable_bytes > 0 => {
                                 format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
                             }
-                            _ => "Reclaim space".to_string(),
+                            _ => self.t("reclaim_space").to_string(),
                         }
                     };
                     self.hits
@@ -1029,12 +1044,12 @@ impl App {
                         },
                         View::Updates => {
                             if self.remote_config.is_some() {
-                                "Everything is up to date. Use Check for updates to fetch the signed remote manifest.".into()
+                                self.t("up_to_date").into()
                             } else {
-                                "No remote store configured yet (no server or pinned signing key). Local catalog only.".into()
+                                self.t("no_remote").into()
                             }
                         }
-                        _ => "Nothing installed yet.".to_string(),
+                        _ => self.t("nothing_installed").to_string(),
                     };
                     self.hits.push_semantic(
                         Rect::new(cx, top_h() + 58.0, cw, 40.0),
@@ -1043,9 +1058,9 @@ impl App {
                     );
                 }
                 let group = match self.view {
-                    View::Home => "Suite apps",
-                    View::Updates => "Available updates",
-                    _ => "Installed apps",
+                    View::Home => self.t("cat_suite"),
+                    View::Updates => self.t("updates_title"),
+                    _ => self.t("library_title"),
                 };
                 // Cards first (one roving Tab stop), then their
                 // action buttons, so buttons win pointer hits
@@ -3063,19 +3078,21 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     }
 }
 
-fn action_label(state: &InstallState, entry: &AppEntry) -> (&'static str, bool) {
+fn action_label(locale: Locale, state: &InstallState, entry: &AppEntry) -> (&'static str, bool) {
     // (label, primary-filled)
     match state {
-        InstallState::NotInstalled if entry.installable() => ("Get", true),
-        InstallState::NotInstalled => ("Planned", false),
-        InstallState::UpdateAvailable { .. } => ("Update", true),
-        InstallState::Downloading { .. } | InstallState::Queued { .. } => ("Cancel", false),
+        InstallState::NotInstalled if entry.installable() => (tr(locale, "get"), true),
+        InstallState::NotInstalled => (tr(locale, "planned"), false),
+        InstallState::UpdateAvailable { .. } => (tr(locale, "update"), true),
+        InstallState::Downloading { .. } | InstallState::Queued { .. } => {
+            (tr(locale, "cancel"), false)
+        }
         InstallState::Failed {
             retryable: true, ..
-        } => ("Retry", true),
-        InstallState::Failed { .. } => ("Dismiss", false),
-        InstallState::Installed { .. } => ("Installed", false),
-        _ => ("Working…", false),
+        } => (tr(locale, "retry"), true),
+        InstallState::Failed { .. } => (tr(locale, "dismiss"), false),
+        InstallState::Installed { .. } => (tr(locale, "installed"), false),
+        _ => (tr(locale, "working"), false),
     }
 }
 
@@ -3164,7 +3181,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     text.draw(&mut p, "Crabby Store", 66.0, 35.0, 19.0, PAPER);
     text.draw(
         &mut p,
-        "Suite apps & signed updates",
+        app.t("tagline"),
         66.0 + text.width("Crabby Store", 19.0) + 14.0,
         35.0,
         13.0,
@@ -3174,7 +3191,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     p.rounded_rect(lay.search, 6.0, PAPER.with_alpha(24).blend_over(NAVY));
     p.border(lay.search, 6.0, 1.0, PAPER.with_alpha(70).blend_over(NAVY));
     let query_label = if app.query.is_empty() {
-        "Search suite apps".to_string()
+        app.t("search_hint").to_string()
     } else {
         format!("{}|", app.query)
     };
@@ -3205,9 +3222,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         theme.border,
     );
     let nav_labels = [
-        (View::Home, "Home"),
-        (View::Updates, "Updates"),
-        (View::Library, "Library"),
+        (View::Home, app.t("nav_home")),
+        (View::Updates, app.t("nav_updates")),
+        (View::Library, app.t("nav_library")),
     ];
     for ((view, rect), (_, label)) in lay.nav_items.iter().zip(nav_labels.iter()) {
         let active = app.view == *view || (app.view == View::Detail && *view == View::Home);
@@ -3236,17 +3253,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // category filter
     text.draw(
         &mut p,
-        "Categories",
+        app.t("categories"),
         16.0,
         top_h() + 14.0 + 3.0 * 42.0 + 20.0,
         12.0,
         theme.text_faint,
     );
     for (category, rect) in &lay.category_items {
-        let label = match category {
-            None => "All apps",
-            Some(c) => c.label(),
-        };
+        let label = category_label(app.locale, *category);
         let active = app.category == *category;
         suite::list_row(
             &mut p,
@@ -3309,7 +3323,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     text.draw(&mut p, &app.status, 14.0, h - 10.0, 12.0, theme.text_muted);
     text.draw_right(
         &mut p,
-        "Pre-release builds are unsigned · MIT · no telemetry",
+        app.t("status_unsigned"),
         w - 14.0,
         h - 10.0,
         12.0,
@@ -3375,18 +3389,22 @@ fn policy_buttons(app: &App, w: f32, h: f32) -> Vec<(PolicyAction, String, bool,
     let hold_active = app.state.hold_active(now_unix());
     let pinned = app.state.pinned.contains_key(&app.selected);
     [
-        (PolicyAction::Pin, "Pin selected".to_string(), pinned),
-        (PolicyAction::Skip, "Skip offer".to_string(), false),
+        (PolicyAction::Pin, app.t("pin_selected").to_string(), pinned),
+        (PolicyAction::Skip, app.t("skip_offer").to_string(), false),
         (
             PolicyAction::Hold,
             if hold_active {
-                "Clear hold".to_string()
+                app.t("clear_hold").to_string()
             } else {
-                "Hold 7 days".to_string()
+                app.t("hold_7_days").to_string()
             },
             hold_active,
         ),
-        (PolicyAction::Clear, "Clear policy".to_string(), false),
+        (
+            PolicyAction::Clear,
+            app.t("clear_policy").to_string(),
+            false,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -3480,7 +3498,7 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     p.border(d, 16.0, 1.0, pal.border);
     text.draw(
         p,
-        "Update channel",
+        app.t("update_channel"),
         d.x() + 24.0,
         d.y() + 42.0,
         19.0,
@@ -3488,7 +3506,7 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     );
     text.draw_right(
         p,
-        "Esc to close",
+        app.t("esc_close"),
         d.right() - 24.0,
         d.y() + 42.0,
         12.0,
@@ -3565,7 +3583,7 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         text,
         app,
         Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
-        "Close",
+        app.t("close"),
         false,
     );
 }
@@ -3578,13 +3596,13 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     draw_crab(p, cx + cw - 74.0, hero.origin.y + 56.0, 54.0, NAVY);
     text.draw(
         p,
-        "The Crabby suite",
+        app.t("home_title"),
         cx + 24.0,
         hero.origin.y + 40.0,
         24.0,
         PAPER,
     );
-    let sub = "Free, open-source apps on one pure-Rust engine. Updates are verified against an Ed25519-signed manifest before install.";
+    let sub = app.t("home_sub");
     for (i, line) in text.wrap(sub, 13.5, cw - 190.0, 2).iter().enumerate() {
         text.draw(
             p,
@@ -3626,9 +3644,9 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             p,
             &format!(
                 "{} · {} · {}",
-                entry.category.label(),
+                category_label(app.locale, Some(entry.category)),
                 entry.version_label(),
-                entry.availability.label()
+                availability_label(app.locale, entry.availability)
             ),
             tx,
             card.origin.y + 54.0,
@@ -3682,15 +3700,15 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 accent,
             );
         }
-        let (label, primary) = action_label(&state, entry);
+        let (label, primary) = action_label(app.locale, &state, entry);
         draw_button(p, text, app, *btn, label, primary);
     }
     if lay.cards.is_empty() {
         text.draw(
             p,
             match app.category {
-                Some(_) => "No apps in this category match your search.",
-                None => "No suite apps match your search.",
+                Some(_) => app.t("no_match_category"),
+                None => app.t("no_match"),
             },
             cx + 4.0,
             top_h() + 170.0,
@@ -3704,14 +3722,14 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     let theme = &app.theme;
     let (title, empty) = match app.view {
         View::Updates => (
-            "Updates",
+            app.t("nav_updates"),
             if app.remote_config.is_some() {
-                "Everything is up to date. Use Check for updates to fetch the signed remote manifest."
+                app.t("up_to_date")
             } else {
-                "No remote store configured yet (no server or pinned signing key). Local catalog only."
+                app.t("no_remote")
             },
         ),
-        _ => ("Library", "Nothing installed yet."),
+        _ => (app.t("nav_library"), app.t("nothing_installed")),
     };
     text.draw(p, title, cx, top_h() + 40.0, 22.0, theme.text);
     if let Some(btn) = lay.check_updates {
@@ -3721,9 +3739,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             app,
             btn,
             if app.checking {
-                "Checking…"
+                app.t("checking")
             } else {
-                "Check for updates"
+                app.t("check_updates")
             },
             true,
         );
@@ -3734,22 +3752,22 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             text,
             app,
             btn,
-            &format!("Channel: {}...", app.channel.name()),
+            &format!("{}: {}...", app.t("update_channel"), app.channel.name()),
             false,
         );
     }
     if let Some(btn) = lay.verify_btn {
-        draw_button(p, text, app, btn, "Verify library", true);
+        draw_button(p, text, app, btn, app.t("verify_library"), true);
     }
     if let Some(btn) = lay.reclaim_btn {
         let label = if app.reclaim_armed {
-            "Confirm reclaim".to_string()
+            app.t("confirm_reclaim").to_string()
         } else {
             match &app.library_audit {
                 Some(a) if a.reclaimable_bytes > 0 => {
                     format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
                 }
-                _ => "Reclaim space".to_string(),
+                _ => app.t("reclaim_space").to_string(),
             }
         };
         draw_button(p, text, app, btn, &label, app.reclaim_armed);
@@ -3773,7 +3791,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             );
             text.draw(
                 p,
-                "LIBRARY INTEGRITY AUDIT",
+                app.t("library_audit"),
                 cx + 16.0,
                 panel.origin.y + 20.0,
                 10.5,
@@ -3860,7 +3878,11 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 installed,
                 available,
             } => format!("Installed v{installed}  -  v{available} available"),
-            _ => format!("{} · {}", state.chip_label(), entry.category.label()),
+            _ => format!(
+                "{} · {}",
+                state.chip_label(),
+                category_label(app.locale, Some(entry.category))
+            ),
         };
         text.draw(
             p,
@@ -3871,7 +3893,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             theme.text_muted,
         );
         let _ = cw;
-        let (label, primary) = action_label(&state, entry);
+        let (label, primary) = action_label(app.locale, &state, entry);
         draw_button(p, text, app, *btn, label, primary);
     }
 }
@@ -3883,7 +3905,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     };
     let state = app.store.state(&entry.id);
     if let Some(back) = lay.back {
-        draw_button(p, text, app, back, "< Back", false);
+        draw_button(p, text, app, back, &format!("< {}", app.t("back")), false);
     }
     // header card (opaque even in Glass)
     let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
@@ -3906,9 +3928,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         &format!(
             "{} · {} · {} · {}",
             entry.publisher,
-            entry.category.label(),
+            category_label(app.locale, Some(entry.category)),
             entry.version_label(),
-            entry.availability.label()
+            availability_label(app.locale, entry.availability)
         ),
         tx,
         header.origin.y + 66.0,
@@ -3925,12 +3947,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         matches!(state, InstallState::UpdateAvailable { .. }),
     );
     if let Some(btn) = lay.detail_action {
-        let (label, primary) = action_label(&state, entry);
+        let (label, primary) = action_label(app.locale, &state, entry);
         draw_button(p, text, app, btn, label, primary);
     }
     if state.installed_version().is_some() && !state.is_busy() {
         if let Some(btn) = lay.detail_uninstall {
-            draw_button(p, text, app, btn, "Uninstall", false);
+            draw_button(p, text, app, btn, app.t("uninstall"), false);
         }
     }
     if let InstallState::Downloading { progress, .. } = &state {
@@ -3953,24 +3975,17 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
 
     // body: about + facts + release notes
     let mut y = header.origin.y + header.size.height + 30.0;
-    text.draw(p, "About", cx, y, 16.0, theme.text);
+    text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
     for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
         text.draw(p, &line, cx, y, 13.5, theme.text_muted);
         y += 19.0;
     }
     y += 14.0;
-    text.draw(p, "What's new", cx, y, 16.0, theme.text);
+    text.draw(p, app.t("whats_new"), cx, y, 16.0, theme.text);
     y += 22.0;
     if entry.release_notes.is_empty() {
-        text.draw(
-            p,
-            "No release notes in the local catalog for this app.",
-            cx,
-            y,
-            13.0,
-            theme.text_faint,
-        );
+        text.draw(p, app.t("no_release_notes"), cx, y, 13.0, theme.text_faint);
     }
     for note in &entry.release_notes {
         let head = if note.date.is_empty() {
@@ -4038,7 +4053,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         );
         text.draw(
             p,
-            "INSTALL PLAN",
+            app.t("install_plan"),
             cx + 16.0,
             plan_rect.origin.y + 20.0,
             10.5,
@@ -4083,10 +4098,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         p.rounded_rect(facts, 10.0, theme.dialog_card());
         p.border(facts, 10.0, 1.0, theme.border);
         let rows = [
-            ("Version", entry.version_label()),
-            ("Download size", entry.size_label()),
-            ("License", entry.license.clone()),
-            ("Platforms", entry.platforms.join(", ")),
+            (app.t("version"), entry.version_label()),
+            (app.t("download_size"), entry.size_label()),
+            (app.t("license"), entry.license.clone()),
+            (app.t("platforms"), entry.platforms.join(", ")),
             ("App ID", entry.id.clone()),
         ];
         let mut fy = facts.origin.y + 28.0;
@@ -4131,7 +4146,7 @@ Crabby Store / Updater (local catalog; remote fetch is real, no
 production store server or signing key exists yet)
 
 Usage:
-  crabby-store [--theme light|dark|glass]
+  crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
   crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
@@ -4958,6 +4973,7 @@ fn main() {
     let mut theme_kind = ThemeKind::Light;
     let mut render: Option<String> = None;
     let mut start_view = View::Home;
+    let mut locale_override: Option<Locale> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -5000,6 +5016,16 @@ fn main() {
                         std::process::exit(2);
                     }
                 };
+            }
+            "--locale" => {
+                i += 1;
+                match args.get(i) {
+                    Some(tag) => locale_override = Some(Locale::from_tag(tag)),
+                    None => {
+                        eprintln!("crabby-store: --locale needs a tag (en|es|fr|de)");
+                        std::process::exit(2);
+                    }
+                }
             }
             "--render" => {
                 i += 1;
@@ -5076,6 +5102,9 @@ fn main() {
         ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
     };
     let mut app = App::new(theme);
+    if let Some(locale) = locale_override {
+        app.locale = locale;
+    }
     app.view = start_view;
     if args.iter().any(|a| a == "channel") {
         app.channel_dialog = true;

@@ -214,10 +214,15 @@ app, the testing still owed before the app can be called done.
 - [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
       scrolling catalog, category filter, channel dialog and
       rollback consent; AT-SPI tree is model-tested only
-- [ ] Suite-app i18n: Store strings are English-only like the
-      other suite apps (no suite i18n framework exists yet;
-      Explorer catalogs do not cover suite apps). Needs the
-      framework plus a native-speaker pass per language
+- [x] Suite-app i18n (Leap-1): Store chrome depth sections
+      (nav/categories, catalog, detail/install-plan,
+      updates/library, channel/policy) localized en/es/fr/de
+      and wired painted + semantic; locale-fr trio rendered
+- [ ] Store i18n remainder: catalog app content, release
+      notes, manifest/plan step detail, chip labels and
+      engine status/error text stay English; native-speaker
+      pass owed per language; ar/ru/ja + partial languages
+      not started for Store
 - [ ] Large-artifact behavior: 512 MiB download/stage/install,
       delta creation index memory on real-size binaries, and
       library audit over many large artifacts (UI-thread audit

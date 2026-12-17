@@ -1,0 +1,434 @@
+//! Store UI string catalog (Leap-1 i18n depth): English source
+//! strings with Spanish, French and German translations for the
+//! window chrome in depth sections — nav/categories, catalog,
+//! detail/install-plan, updates/library, channel/policy dialog
+//! and status line. Catalog app names/taglines/descriptions,
+//! release notes, manifest/plan step detail and engine
+//! status/error text stay English for now (they are content and
+//! diagnostics, not chrome) and are labelled as such in
+//! docs/TESTING_BACKLOG.md — a partial catalog that is honest
+//! beats machine-mangled error text. Native-speaker review is
+//! still owed per language.
+//!
+//! Locale resolution matches the suite pattern (crabby-mail):
+//! `CRABBY_LOCALE`, then `LC_ALL`/`LANG`, reduced to the primary
+//! language subtag; `--locale <tag>` overrides in the GUI.
+//! Unknown locales fall back to English. No network, no files:
+//! the catalog is compiled in, like the rest of the suite.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Locale {
+    En,
+    Es,
+    Fr,
+    De,
+}
+
+impl Locale {
+    pub fn from_tag(tag: &str) -> Locale {
+        let primary = tag
+            .split(['-', '_', '.', '@'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "es" => Locale::Es,
+            "fr" => Locale::Fr,
+            "de" => Locale::De,
+            _ => Locale::En,
+        }
+    }
+
+    pub fn from_env() -> Locale {
+        for var in ["CRABBY_LOCALE", "LC_ALL", "LANG"] {
+            if let Ok(value) = std::env::var(var) {
+                if !value.trim().is_empty() {
+                    return Locale::from_tag(&value);
+                }
+            }
+        }
+        Locale::En
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::Es => "es",
+            Locale::Fr => "fr",
+            Locale::De => "de",
+        }
+    }
+}
+
+/// One catalog row: (key, en, es, fr, de), grouped by depth
+/// section. English values are the exact strings the GUI showed
+/// before localization, so the default locale is unchanged.
+const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
+    // ---- chrome / nav / categories
+    (
+        "tagline",
+        "Suite apps & signed updates",
+        "Apps de la suite y actualizaciones firmadas",
+        "Applications de la suite et mises à jour signées",
+        "Suite-Apps und signierte Updates",
+    ),
+    (
+        "search_hint",
+        "Search suite apps",
+        "Buscar apps de la suite",
+        "Rechercher des applications",
+        "Suite-Apps suchen",
+    ),
+    ("nav_home", "Home", "Inicio", "Accueil", "Start"),
+    (
+        "nav_updates",
+        "Updates",
+        "Actualizaciones",
+        "Mises à jour",
+        "Updates",
+    ),
+    ("nav_library", "Library", "Biblioteca", "Bibliothèque", "Bibliothek"),
+    (
+        "categories",
+        "Categories",
+        "Categorías",
+        "Catégories",
+        "Kategorien",
+    ),
+    ("cat_all", "All apps", "Todas las apps", "Toutes les applis", "Alle Apps"),
+    ("cat_files", "Files", "Archivos", "Fichiers", "Dateien"),
+    ("cat_system", "System", "Sistema", "Système", "System"),
+    (
+        "cat_developer",
+        "Developer tools",
+        "Herramientas de desarrollo",
+        "Outils de développement",
+        "Entwicklertools",
+    ),
+    (
+        "cat_productivity",
+        "Productivity",
+        "Productividad",
+        "Productivité",
+        "Produktivität",
+    ),
+    (
+        "cat_suite",
+        "Crabby suite",
+        "Suite Crabby",
+        "Suite Crabby",
+        "Crabby-Suite",
+    ),
+    (
+        "status_unsigned",
+        "Pre-release builds are unsigned · MIT · no telemetry",
+        "Las versiones preliminares no están firmadas · MIT · sin telemetría",
+        "Les versions préliminaires ne sont pas signées · MIT · sans télémétrie",
+        "Vorabversionen sind unsigniert · MIT · keine Telemetrie",
+    ),
+    // ---- catalog / home
+    (
+        "home_title",
+        "The Crabby suite",
+        "La suite Crabby",
+        "La suite Crabby",
+        "Die Crabby-Suite",
+    ),
+    (
+        "home_sub",
+        "Free, open-source apps on one pure-Rust engine. Updates are verified against an Ed25519-signed manifest before install.",
+        "Apps gratuitas y de código abierto sobre un único motor en Rust puro. Las actualizaciones se verifican contra un manifiesto firmado con Ed25519 antes de instalarse.",
+        "Applications gratuites et open source sur un seul moteur en Rust pur. Les mises à jour sont vérifiées par rapport à un manifeste signé Ed25519 avant installation.",
+        "Kostenlose Open-Source-Apps auf einer reinen Rust-Engine. Updates werden vor der Installation gegen ein Ed25519-signiertes Manifest geprüft.",
+    ),
+    (
+        "no_match_category",
+        "No apps in this category match your search.",
+        "Ninguna app de esta categoría coincide con tu búsqueda.",
+        "Aucune application de cette catégorie ne correspond à votre recherche.",
+        "Keine Apps in dieser Kategorie entsprechen Ihrer Suche.",
+    ),
+    (
+        "no_match",
+        "No suite apps match your search.",
+        "Ninguna app de la suite coincide con tu búsqueda.",
+        "Aucune application de la suite ne correspond à votre recherche.",
+        "Keine Suite-Apps entsprechen Ihrer Suche.",
+    ),
+    ("get", "Get", "Obtener", "Obtenir", "Holen"),
+    ("update", "Update", "Actualizar", "Mettre à jour", "Aktualisieren"),
+    ("planned", "Planned", "Planificada", "Prévue", "Geplant"),
+    ("cancel", "Cancel", "Cancelar", "Annuler", "Abbrechen"),
+    ("retry", "Retry", "Reintentar", "Réessayer", "Erneut versuchen"),
+    ("dismiss", "Dismiss", "Descartar", "Ignorer", "Verwerfen"),
+    ("installed", "Installed", "Instalada", "Installée", "Installiert"),
+    ("working", "Working…", "Trabajando…", "En cours…", "Arbeitet…"),
+    (
+        "available",
+        "Available",
+        "Disponible",
+        "Disponible",
+        "Verfügbar",
+    ),
+    ("preview", "Preview", "Vista previa", "Aperçu", "Vorschau"),
+    // ---- detail / install plan
+    ("about", "About", "Acerca de", "À propos", "Info"),
+    (
+        "install_plan",
+        "INSTALL PLAN",
+        "PLAN DE INSTALACIÓN",
+        "PLAN D'INSTALLATION",
+        "INSTALLATIONSPLAN",
+    ),
+    ("version", "Version", "Versión", "Version", "Version"),
+    (
+        "download_size",
+        "Download size",
+        "Tamaño de descarga",
+        "Taille du téléchargement",
+        "Downloadgröße",
+    ),
+    ("license", "License", "Licencia", "Licence", "Lizenz"),
+    ("platforms", "Platforms", "Plataformas", "Plateformes", "Plattformen"),
+    ("uninstall", "Uninstall", "Desinstalar", "Désinstaller", "Deinstallieren"),
+    ("back", "Back", "Atrás", "Retour", "Zurück"),
+    (
+        "whats_new",
+        "What's new",
+        "Novedades",
+        "Nouveautés",
+        "Neuigkeiten",
+    ),
+    (
+        "no_release_notes",
+        "No release notes in the local catalog for this app.",
+        "No hay notas de versión en el catálogo local para esta app.",
+        "Aucune note de version dans le catalogue local pour cette application.",
+        "Keine Versionshinweise im lokalen Katalog für diese App.",
+    ),
+    // ---- updates / library
+    (
+        "updates_title",
+        "Available updates",
+        "Actualizaciones disponibles",
+        "Mises à jour disponibles",
+        "Verfügbare Updates",
+    ),
+    (
+        "library_title",
+        "Installed apps",
+        "Apps instaladas",
+        "Applications installées",
+        "Installierte Apps",
+    ),
+    (
+        "check_updates",
+        "Check for updates",
+        "Buscar actualizaciones",
+        "Rechercher des mises à jour",
+        "Nach Updates suchen",
+    ),
+    ("checking", "Checking…", "Buscando…", "Recherche…", "Suche läuft…"),
+    (
+        "checking_updates",
+        "Checking for updates",
+        "Buscando actualizaciones",
+        "Recherche de mises à jour",
+        "Suche nach Updates",
+    ),
+    (
+        "pending",
+        "pending",
+        "pendientes",
+        "en attente",
+        "ausstehend",
+    ),
+    (
+        "up_to_date",
+        "Everything is up to date. Use Check for updates to fetch the signed remote manifest.",
+        "Todo está actualizado. Usa Buscar actualizaciones para obtener el manifiesto remoto firmado.",
+        "Tout est à jour. Utilisez Rechercher des mises à jour pour récupérer le manifeste distant signé.",
+        "Alles ist aktuell. Mit Nach Updates suchen wird das signierte Remote-Manifest abgerufen.",
+    ),
+    (
+        "no_remote",
+        "No remote store configured yet (no server or pinned signing key). Local catalog only.",
+        "Aún no hay tienda remota configurada (sin servidor ni clave de firma fijada). Solo catálogo local.",
+        "Aucune boutique distante configurée pour le moment (ni serveur ni clé de signature épinglée). Catalogue local uniquement.",
+        "Noch kein Remote-Store konfiguriert (kein Server, kein gepinnter Signaturschlüssel). Nur lokaler Katalog.",
+    ),
+    (
+        "nothing_installed",
+        "Nothing installed yet.",
+        "Aún no hay nada instalado.",
+        "Rien n'est encore installé.",
+        "Noch nichts installiert.",
+    ),
+    (
+        "verify_library",
+        "Verify library",
+        "Verificar biblioteca",
+        "Vérifier la bibliothèque",
+        "Bibliothek prüfen",
+    ),
+    (
+        "reclaim_space",
+        "Reclaim space",
+        "Recuperar espacio",
+        "Récupérer de l'espace",
+        "Speicher freigeben",
+    ),
+    (
+        "confirm_reclaim",
+        "Confirm reclaim",
+        "Confirmar recuperación",
+        "Confirmer la récupération",
+        "Freigabe bestätigen",
+    ),
+    (
+        "library_audit",
+        "LIBRARY INTEGRITY AUDIT",
+        "AUDITORÍA DE INTEGRIDAD DE LA BIBLIOTECA",
+        "AUDIT D'INTÉGRITÉ DE LA BIBLIOTHÈQUE",
+        "INTEGRITÄTSPRÜFUNG DER BIBLIOTHEK",
+    ),
+    // ---- channel / policy dialog
+    (
+        "update_channel",
+        "Update channel",
+        "Canal de actualización",
+        "Canal de mise à jour",
+        "Update-Kanal",
+    ),
+    (
+        "esc_close",
+        "Esc to close",
+        "Esc para cerrar",
+        "Échap pour fermer",
+        "Esc zum Schließen",
+    ),
+    ("close", "Close", "Cerrar", "Fermer", "Schließen"),
+    (
+        "pin_selected",
+        "Pin selected",
+        "Fijar seleccionada",
+        "Épingler la sélection",
+        "Auswahl anheften",
+    ),
+    (
+        "skip_offer",
+        "Skip offer",
+        "Omitir oferta",
+        "Ignorer l'offre",
+        "Angebot überspringen",
+    ),
+    (
+        "hold_7_days",
+        "Hold 7 days",
+        "Pausar 7 días",
+        "Suspendre 7 jours",
+        "7 Tage zurückstellen",
+    ),
+    (
+        "clear_hold",
+        "Clear hold",
+        "Quitar pausa",
+        "Lever la suspension",
+        "Zurückstellung aufheben",
+    ),
+    (
+        "clear_policy",
+        "Clear policy",
+        "Borrar política",
+        "Effacer la politique",
+        "Richtlinie löschen",
+    ),
+];
+
+/// Translate a catalog key. Unknown keys return the key itself
+/// so a missing row is visible in the UI and in tests, never a
+/// blank label.
+pub fn tr(locale: Locale, key: &'static str) -> &'static str {
+    for (k, en, es, fr, de) in CATALOG {
+        if *k == key {
+            return match locale {
+                Locale::En => en,
+                Locale::Es => es,
+                Locale::Fr => fr,
+                Locale::De => de,
+            };
+        }
+    }
+    key
+}
+
+/// Category display name in the locale; `None` is the
+/// all-categories filter row.
+pub fn category_label(locale: Locale, category: Option<crate::Category>) -> &'static str {
+    use crate::Category::*;
+    tr(
+        locale,
+        match category {
+            None => "cat_all",
+            Some(Files) => "cat_files",
+            Some(System) => "cat_system",
+            Some(Developer) => "cat_developer",
+            Some(Productivity) => "cat_productivity",
+            Some(Suite) => "cat_suite",
+        },
+    )
+}
+
+/// Availability chip label in the locale.
+pub fn availability_label(locale: Locale, availability: crate::Availability) -> &'static str {
+    use crate::Availability::*;
+    tr(
+        locale,
+        match availability {
+            Available => "available",
+            Preview => "preview",
+            Planned => "planned",
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_tags_reduce_to_primary_language() {
+        assert_eq!(Locale::from_tag("es-ES.UTF-8"), Locale::Es);
+        assert_eq!(Locale::from_tag("fr_FR"), Locale::Fr);
+        assert_eq!(Locale::from_tag("de"), Locale::De);
+        assert_eq!(Locale::from_tag("ja-JP"), Locale::En);
+        assert_eq!(Locale::from_tag(""), Locale::En);
+    }
+
+    #[test]
+    fn catalog_is_complete_unique_and_nonempty_in_every_locale() {
+        let mut seen = std::collections::HashSet::new();
+        for (key, en, es, fr, de) in CATALOG {
+            assert!(seen.insert(key), "duplicate key {key}");
+            assert!(
+                !en.is_empty() && !es.is_empty() && !fr.is_empty() && !de.is_empty(),
+                "{key}"
+            );
+            assert_eq!(tr(Locale::En, key), *en, "{key}");
+        }
+        assert_eq!(tr(Locale::Es, "nav_library"), "Biblioteca");
+        assert_eq!(tr(Locale::De, "check_updates"), "Nach Updates suchen");
+        assert_eq!(tr(Locale::En, "missing_key"), "missing_key");
+        // Depth sections all present.
+        for key in [
+            "tagline",
+            "cat_developer",
+            "home_sub",
+            "install_plan",
+            "library_audit",
+            "clear_policy",
+        ] {
+            assert_ne!(tr(Locale::Fr, key), key, "{key}");
+        }
+    }
+}
