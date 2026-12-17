@@ -1033,6 +1033,12 @@ impl CycleOutcome {
                     sync.flags_pushed
                 ));
             }
+            if sync.flag_conflicts > 0 {
+                parts.push(format!(
+                    "{} flag edit(s) conflicted with another client and stay pending",
+                    sync.flag_conflicts
+                ));
+            }
             if sync.expunges_pushed > 0 {
                 parts.push(format!(
                     "permanently deleted {} on the server",

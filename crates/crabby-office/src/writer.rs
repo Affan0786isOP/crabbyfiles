@@ -651,21 +651,35 @@ impl Document {
             .collect()
     }
     /// Case-insensitive find: (block, char_start, char_end) hits.
+    /// Hits are non-overlapping (replace-all applies them
+    /// back-to-front, so overlapping hits would corrupt text),
+    /// and offsets index the original paragraph chars: comparing
+    /// per-char lowercase forms avoids the offset shift a
+    /// whole-string `to_lowercase` causes when a character's
+    /// lowercase form has a different char count (e.g. `İ`).
     pub fn find(&self, needle: &str) -> Vec<(usize, usize, usize)> {
         if needle.is_empty() {
             return Vec::new();
         }
-        let needle_l: Vec<char> = needle.to_lowercase().chars().collect();
+        let needle_c: Vec<char> = needle.chars().collect();
         let mut hits = Vec::new();
         for (bi, block) in self.blocks.iter().enumerate() {
             let Block::Para(p) = block else { continue };
-            let hay: Vec<char> = p.text().to_lowercase().chars().collect();
-            if hay.len() < needle_l.len() {
+            let hay: Vec<char> = p.text().chars().collect();
+            if hay.len() < needle_c.len() {
                 continue;
             }
-            for i in 0..=hay.len() - needle_l.len() {
-                if hay[i..i + needle_l.len()] == needle_l[..] {
-                    hits.push((bi, i, i + needle_l.len()));
+            let mut i = 0usize;
+            while i + needle_c.len() <= hay.len() {
+                let matched = hay[i..i + needle_c.len()]
+                    .iter()
+                    .zip(needle_c.iter())
+                    .all(|(h, n)| h.to_lowercase().eq(n.to_lowercase()));
+                if matched {
+                    hits.push((bi, i, i + needle_c.len()));
+                    i += needle_c.len();
+                } else {
+                    i += 1;
                 }
             }
         }
@@ -1199,6 +1213,15 @@ mod tests {
         assert_eq!(doc.plain_text(), "lobster lobster lobster\nno match");
         assert!(doc.undo());
         assert!(doc.plain_text().contains("Crab"));
+        // Overlapping hits must not corrupt replace-all.
+        let mut doc = Document::from_plain_text("t", "aaa");
+        assert_eq!(doc.find("aa").len(), 1);
+        assert_eq!(doc.replace_all("aa", "b"), 1);
+        assert_eq!(doc.plain_text(), "ba");
+        // A char whose lowercase expands (İ) must not shift offsets.
+        let mut doc = Document::from_plain_text("t", "İ crab");
+        assert_eq!(doc.replace_all("crab", "lobster"), 1);
+        assert_eq!(doc.plain_text(), "İ lobster");
     }
 
     #[test]
