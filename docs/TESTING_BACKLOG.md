@@ -478,3 +478,10 @@ app, the testing still owed before the app can be called done.
       release; no C/framework/webview regression
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
+
+- [ ] Notifications bundle: concurrent posters to shared
+      store (locking), GUI reload under --serve-dbus + --post
+      load, D-Bus Notify from real apps (notify-send, Firefox),
+      Windows toast/macOS UNUserNotificationCenter transport,
+      AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
+      screenshot trio visual QA
