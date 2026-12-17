@@ -44,8 +44,10 @@
 //! the pid+name check runs against fresh state; an injected
 //! snapshot (tests, hosts with their own sampler) checks
 //! against the snapshot it was given, so hosts should refresh
-//! right before confirming a kill. On non-Linux platforms the
-//! sampler is the honest empty snapshot (see `sample_system`)
+//! right before confirming a kill. Linux samples `/proc`,
+//! Windows samples `NtQuerySystemInformation`; on platforms
+//! without a sampler (or when sampling fails) the snapshot is
+//! honestly empty and labelled (see `sample_system`/`SamplerKind`)
 //! and summaries say so instead of inventing numbers.
 //!
 //! Library facade only, not a network service or MCP endpoint.
@@ -249,7 +251,13 @@ impl AgentApi {
     }
 
     fn sampler_available(&self) -> bool {
-        cfg!(target_os = "linux") || !self.snapshot.procs.is_empty()
+        // Provenance, not row count: a supported sampler that
+        // failed (or an unsupported platform) is unavailable even
+        // though both also produce zero rows, and a supported
+        // sampler reporting rows is available. Injected snapshots
+        // (tests/hosts) with rows but no sampler tag still count.
+        (self.snapshot.sampler.is_supported() && self.snapshot.sampler_error.is_none())
+            || !self.snapshot.procs.is_empty()
     }
 
     pub fn system_summary(&self) -> Result<SystemSummary, String> {
@@ -862,6 +870,7 @@ mod tests {
             io_read_bytes: Some(4096),
             io_write_bytes: Some(8192),
             fd_count: Some(12),
+            handle_count: None,
         }
     }
 
