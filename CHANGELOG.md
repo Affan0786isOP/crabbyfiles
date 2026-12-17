@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fixed (Terminal selection vs scrollback trim, issue #13)
+- **Terminal**: a held selection no longer shifts onto newer
+  text when scrollback trims at its 2,000-line cap. The grid
+  counts dropped scrollback lines and the selection re-anchors
+  (`Selection::shift_for_trim`, linear and block): trim above
+  it shifts both endpoints, a partial trim clamps to the first
+  retained line (copy returns the retained suffix), and it
+  clears only when fully trimmed away. Typing/pasting/
+  tab-switch still clear.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
