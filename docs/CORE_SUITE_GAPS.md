@@ -973,16 +973,14 @@ nothing here claims real-Windows/Mac proof.
    unit-tested with synthetic buffers), and a macOS I/O
    counter source (still honestly unsupported).
 6. Screenshot coverage: Notes 36 (incl. issue #11 display-
-   scale set: 100%/125%/150% x Light/Dark/Glass via
-   tools/render-scale-screenshots.sh, visually inspected;
-   fixed Notes markdown spacing/card/button clipping at
-   scale), Clock 27, Clipboard 24, Terminal 27, Task
-   Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
-   counts verified against disk, all PNGs referenced in
-   the index; sha256 audit finds only the round-5
-   media-aac-huffman trio byte-identical to media-aac-synth.
-   Scale refresh of other surfaces still owed.
+   scale set), Clock 27, Clipboard 24, Terminal 27, Task
+   Manager 21, Paint 21, Text Editor 28 (find/replace,
+   snippet tab-stops and open-path states, PR #27); gallery
+   1099 PNGs, index counts verified against disk, all PNGs
+   referenced in the index; sha256 audit finds only the
+   round-5 media-aac-huffman trio byte-identical to
+   media-aac-synth. Scale refresh of other surfaces still
+   owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.

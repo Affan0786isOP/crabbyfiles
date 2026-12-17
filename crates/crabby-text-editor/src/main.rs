@@ -25,6 +25,9 @@
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
 //!   CRABBY_EDIT_THEME=light|dark|glass  initial theme (default dark)
 //!   CRABBY_EDIT_RECOVERED=1  demo: recovered unsaved tab (QA)
+//!   CRABBY_EDIT_FIND=1       demo: find/replace, case+word on (QA)
+//!   CRABBY_EDIT_SNIPPET=1    demo: expanded snippet tab-stops (QA)
+//!   CRABBY_EDIT_OPEN=1       demo: open-file path card (QA)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2132,6 +2135,40 @@ Outline + minimap: click to jump/scroll."
         app.status =
             "Session restored \u{b7} 3 tabs \u{b7} 1 unsaved buffer recovered (not yet saved to disk)"
                 .into();
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_FIND").is_some() {
+        // Screenshot QA: find/replace card with case-sensitive and
+        // whole-word toggles on, matches highlighted in the editor.
+        app.find_open = true;
+        app.find_query = "CrabbyEditor".into();
+        app.replace_text = "CrabbyText".into();
+        app.case_sensitive = true;
+        app.whole_word = true;
+        app.focus = Focus::Replace;
+        app.do_find(true);
+        app.status =
+            "Find/replace \u{b7} case-sensitive \u{b7} whole word \u{b7} Enter replaces one".into();
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_SNIPPET").is_some() {
+        // Screenshot QA: a Tab-expanded `fn` snippet with its first
+        // placeholder selected and more tab-stops queued.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+            PathBuf::from("snippet.rs"),
+            "// Crabby Text Editor \u{2014} snippets\nfn".into(),
+        );
+        app.editor.active = 0;
+        let end = app.editor.doc().text.len();
+        app.editor.doc_mut().move_to(end, false);
+        let expanded = try_expand_snippet(&mut app);
+        debug_assert!(expanded, "demo fn snippet must expand");
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_OPEN").is_some() {
+        // Screenshot QA: the open-file path card over the editor.
+        app.find_open = false;
+        app.run_action(Action::Open);
+        app.path_text = "~/notes.md".into();
     }
     for arg in &args {
         if !arg.starts_with('-') {
