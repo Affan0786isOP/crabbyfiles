@@ -1440,6 +1440,44 @@ nothing here claims real-Windows/Mac proof.
   FTP/IMAP server, Windows, Mac or screen-reader proof;
   Linux VM + CI only.
 
+## Closed 2026-12-17 (worker: Archive RAR split-volume depth)
+
+- Archive: split-volume RAR compressed/encrypted depth,
+  reconciled with main's RAR encryption (PR #68 rebased onto
+  chief integration rounds 6-10) — compressed entries spanning
+  volumes are now proven at every packed-stream cut point in
+  both generations (RAR5 and RAR4 version-29: fragments
+  reassemble, then decode, including empty and 1-byte outer
+  fragments and three-volume extract; the reassembly already
+  existed, the proof and the RAR4 proper-volume-header
+  coverage are new). Decryptable encrypted entries (RAR5
+  AES-256 / RAR4 AES-128, stored or non-solid compressed,
+  split or not, headers included) keep decrypting with a
+  password, now asked for by generation; entries a password
+  cannot help with refuse precisely instead of generically:
+  `RarEntry::unsupported_reason` (hence listing detail, read,
+  integrity and extract) names the exact combination —
+  RAR5/RAR4 x split/unsplit x stored/compressed — for solid,
+  malformed/unknown-version encryption record, implausible
+  KDF count, unknown unpacked size, pre-AES and saltless
+  entries, including for a lone fragment, where the feature
+  is named rather than a missing volume (a lone decryptable
+  fragment names the split). Header-encrypted volumes without
+  a password name their generation, and the split-volume set
+  when a set was supplied or sequenced from disk (part naming
+  / later-volume open), in list and extract alike — still
+  password-required. Fragment continuity now also compares
+  reserved compression flags and the unknown-size flag
+  (encryption record/salt already compared on main), so
+  mismatched continuations refuse to merge; a malformed RAR5
+  encryption record still lists as encrypted and refuses
+  precisely on read. Fixtures are synthetic spec-shaped
+  headers with placeholder ciphertext; no WinRAR/rar-produced
+  archive is claimed. Honest limits: solid, PPMd/VM-filter,
+  pre-AES and RAR 7.0 entries remain list-only (Remaining
+  #2). No UI layout/rendering changed (listing detail text
+  only), so no new screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1477,8 +1515,8 @@ nothing here claims real-Windows/Mac proof.
    indexed-only.) Largest honest-stub surface in the
    suite. (CEA-708 decoding and ALAC synthesis landed;
    see Closed.)
-2. Archive: solid-archive extraction, including
-   compressed/encrypted split-volume entries, RAR4 PPMd
+2. Archive: solid-archive extraction (including solid
+   split-volume entries), RAR4 PPMd
    blocks and VM filters, pre-AES RAR4 unpack versions
    15/20/26, RAR 7.0 algorithm-version-1 entries,
    BLAKE2sp hash-record verification, and a real
@@ -1491,7 +1529,9 @@ nothing here claims real-Windows/Mac proof.
    encrypted compressed RAR decrypt-then-unpack
    (RAR5 AES-256/RAR4 AES-128 non-solid) and the
    Explorer archive-browsing password prompt landed
-   round 10).
+   round 10; split-volume compressed proven at every cut
+   point and still-unsupported encrypted combinations named
+   precisely 2026-12-17).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
