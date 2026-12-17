@@ -31,16 +31,16 @@ pub mod saved_views;
 pub mod tail;
 
 pub use access::{describe_view, event_label, Node as AccessNode, Role as AccessRole};
+pub use analytics::{
+    collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
+    provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
+};
 pub use i18n::{tr, Locale, Msg};
 pub use saved_views::{
     default_views_path, delete_view, load_views, parse_views, save_views, serialize_views,
     upsert_view, SavedView,
 };
 pub use tail::{TailBatch, TailWatcher};
-pub use analytics::{
-    collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
-    provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
-};
 
 mod winmac;
 pub use winmac::{
@@ -491,15 +491,21 @@ fn load_dmesg(limit: usize) -> Result<Vec<Event>, String> {
 /// Read the tail of a log file (last ~2 MiB) and parse its lines.
 pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<Event>, String> {
     use std::io::{Read, Seek, SeekFrom};
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let mut f =
         std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = meta.len();
     const TAIL: u64 = 2 * 1024 * 1024;
     if len > TAIL {
         let _ = f.seek(SeekFrom::Start(len - TAIL));
     }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)
+    f.take(TAIL)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&buf);
     // If we seeked into the middle, drop the partial first line.
@@ -1000,6 +1006,13 @@ impl ExportFormat {
 }
 
 fn csv_escape(s: &str) -> String {
+    // Formula-injection guard: log text is attacker-controlled.
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
+    let s = &s;
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -1396,7 +1409,11 @@ impl AgentApi {
     }
 
     /// Accessibility description of the current loaded view.
-    pub fn describe(&mut self, filter: &Filter, current_source: &str) -> Result<Vec<String>, String> {
+    pub fn describe(
+        &mut self,
+        filter: &Filter,
+        current_source: &str,
+    ) -> Result<Vec<String>, String> {
         self.require(Permission::ReadLogs, "describe")?;
         let visible = query_events(&self.events, filter);
         let counts = level_counts(&self.events);
@@ -1706,7 +1723,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--view" => a.view = Some(value(&mut it, "--view")?),
             "--locale" => {
                 let v = value(&mut it, "--locale")?;
-                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
+                a.locale =
+                    Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
             }
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
@@ -2009,6 +2027,10 @@ mod tests {
         assert!(text.contains("[Info] systemd[1]:"), "{text}");
         assert_eq!(export_events(&[], ExportFormat::Text), "");
         assert_eq!(ExportFormat::parse("JSON"), Some(ExportFormat::Json));
+        // Formula injection: attacker-controlled log text.
+        e.message = "=cmd|calc".into();
+        let csv = export_events(&[&e], ExportFormat::Csv);
+        assert!(csv.contains("'=cmd|calc"), "{csv}");
     }
 
     #[test]

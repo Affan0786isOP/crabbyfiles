@@ -45,6 +45,12 @@ impl TailWatcher {
     pub fn open(path: &Path, source_id: &str, from_start: bool) -> Result<Self, String> {
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("cannot follow {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "cannot follow {}: not a regular file",
+                path.display()
+            ));
+        }
         Ok(TailWatcher {
             path: path.to_path_buf(),
             source_id: source_id.to_string(),
@@ -67,6 +73,12 @@ impl TailWatcher {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TailBatch::default()),
             Err(e) => return Err(format!("cannot stat {}: {e}", self.path.display())),
         };
+        if !meta.is_file() {
+            return Err(format!(
+                "cannot follow {}: not a regular file",
+                self.path.display()
+            ));
+        }
         let mut rotated = false;
         let inode = inode_of(&self.path);
         if meta.len() < self.offset || (self.inode.is_some() && inode != self.inode) {
@@ -77,26 +89,44 @@ impl TailWatcher {
         }
         self.inode = inode;
         if meta.len() == self.offset {
-            return Ok(TailBatch { events: Vec::new(), rotated });
+            return Ok(TailBatch {
+                events: Vec::new(),
+                rotated,
+            });
         }
         let mut f = std::fs::File::open(&self.path)
             .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
         f.seek(SeekFrom::Start(self.offset))
             .map_err(|e| format!("cannot seek {}: {e}", self.path.display()))?;
+        // Bounded per poll: a burst/rotation to a huge file is
+        // drained over successive polls, never one giant read.
+        const MAX_POLL_BYTES: u64 = 1024 * 1024;
+        const MAX_PARTIAL: usize = 64 * 1024;
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
+        f.take(MAX_POLL_BYTES)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
         self.offset += buf.len() as u64;
         let text = format!("{}{}", self.partial, String::from_utf8_lossy(&buf));
         let (complete, rest) = match text.rfind('\n') {
             Some(i) => (text[..=i].to_string(), text[i + 1..].to_string()),
+            // A never-terminated line must not grow without bound:
+            // flush it as one (truncated) event past the cap.
+            None if text.len() > MAX_PARTIAL => {
+                let cut = text
+                    .char_indices()
+                    .nth(MAX_PARTIAL)
+                    .map(|(i, _)| i)
+                    .unwrap_or(text.len());
+                (format!("{}\n", &text[..cut]), text[cut..].to_string())
+            }
             None => (String::new(), text),
         };
         self.partial = rest;
         let mut events = parse_log_text(&complete, &self.source_id);
         for e in &mut events {
             e.id = self.next_id;
-            self.next_id += 1;
+            self.next_id = self.next_id.saturating_add(1);
         }
         Ok(TailBatch { events, rotated })
     }
@@ -108,7 +138,8 @@ mod tests {
     use std::io::Write;
 
     fn tmp(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("crabby-ev-tail-{}-{name}.log", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-{}-{name}.log", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
     }
@@ -143,6 +174,33 @@ mod tests {
         assert_eq!(b.events.len(), 1);
         assert!(b.events[0].message.contains("after rotate"));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn partial_line_is_bounded() {
+        let p = tmp("c");
+        std::fs::write(&p, "x".repeat(200_000)).unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        let b = w.poll().unwrap();
+        assert_eq!(b.events.len(), 1, "oversized partial flushed, not held");
+        assert!(b.events[0].message.len() <= 64 * 1024 + 64);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_refused() {
+        let p = tmp("fifo");
+        let _ = std::fs::remove_file(&p);
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            assert!(TailWatcher::open(&p, "file:test", true).is_err());
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     #[test]

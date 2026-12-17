@@ -11,6 +11,8 @@ use crate::{Filter, Level, LevelSet};
 
 pub const MAX_VIEWS: usize = 64;
 pub const MAX_NAME: usize = 64;
+pub const MAX_FIELD: usize = 512;
+pub const MAX_VIEWS_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedView {
@@ -21,25 +23,52 @@ pub struct SavedView {
 }
 
 impl SavedView {
-    pub fn new(name: &str, source: Option<String>, filter: Filter, sort: EventSort) -> Result<Self, String> {
+    pub fn new(
+        name: &str,
+        source: Option<String>,
+        filter: Filter,
+        sort: EventSort,
+    ) -> Result<Self, String> {
         let name = name.trim().to_string();
         if name.is_empty() || name.chars().count() > MAX_NAME {
             return Err(format!("view name must be 1..={MAX_NAME} characters"));
         }
-        if name.chars().any(|c| c.is_control() || c == '[' || c == ']') {
+        if name.chars().any(|c| {
+            c.is_control()
+                || c == '['
+                || c == ']'
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
+        }) {
             return Err("view name contains illegal characters".into());
         }
-        Ok(SavedView { name, source, filter, sort })
+        let cap = |v: &str| v.chars().take(MAX_FIELD).collect::<String>();
+        let mut filter = filter;
+        filter.query = cap(&filter.query);
+        filter.provider = filter.provider.as_deref().map(cap);
+        Ok(SavedView {
+            name,
+            source: source.as_deref().map(cap),
+            filter,
+            sort,
+        })
     }
 
     /// One-line summary for lists/agent output.
     pub fn summary(&self) -> String {
-        let levels: Vec<&str> = Level::ALL.iter().filter(|l| self.filter.levels.contains(**l)).map(|l| l.label()).collect();
+        let levels: Vec<&str> = Level::ALL
+            .iter()
+            .filter(|l| self.filter.levels.contains(**l))
+            .map(|l| l.label())
+            .collect();
         format!(
             "{}: source={} levels={} query={:?} provider={} sort={}",
             self.name,
             self.source.as_deref().unwrap_or("any"),
-            if levels.is_empty() { "none".into() } else { levels.join("+") },
+            if levels.is_empty() {
+                "none".into()
+            } else {
+                levels.join("+")
+            },
             self.filter.query,
             self.filter.provider.as_deref().unwrap_or("any"),
             self.sort.label(),
@@ -48,7 +77,9 @@ impl SavedView {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 fn unesc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -100,10 +131,19 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
     let mut views: Vec<SavedView> = Vec::new();
     let mut skipped = 0usize;
     let mut cur: Option<(String, Option<String>, Filter, EventSort)> = None;
-    let flush = |cur: &mut Option<(String, Option<String>, Filter, EventSort)>, views: &mut Vec<SavedView>, skipped: &mut usize| {
+    let flush = |cur: &mut Option<(String, Option<String>, Filter, EventSort)>,
+                 views: &mut Vec<SavedView>,
+                 skipped: &mut usize| {
         if let Some((name, source, filter, sort)) = cur.take() {
             match SavedView::new(&name, source, filter, sort) {
-                Ok(v) if !views.iter().any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name)) && views.len() < MAX_VIEWS => views.push(v),
+                Ok(v)
+                    if !views
+                        .iter()
+                        .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
+                        && views.len() < MAX_VIEWS =>
+                {
+                    views.push(v)
+                }
                 _ => *skipped += 1,
             }
         }
@@ -118,8 +158,12 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             cur = Some((String::new(), None, Filter::default(), EventSort::Newest));
             continue;
         }
-        let Some((k, val)) = line.split_once('=') else { continue };
-        let Some((name, source, filter, sort)) = cur.as_mut() else { continue };
+        let Some((k, val)) = line.split_once('=') else {
+            continue;
+        };
+        let Some((name, source, filter, sort)) = cur.as_mut() else {
+            continue;
+        };
         match k.trim() {
             "name" => *name = unesc(val.trim()),
             "source" => *source = Some(unesc(val.trim())),
@@ -150,37 +194,90 @@ pub fn default_views_path() -> Option<PathBuf> {
         }
     }
     if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        if !x.is_empty() {
-            return Some(PathBuf::from(x).join("crabby/eventviewer-views.txt"));
+        let x = PathBuf::from(x);
+        if x.is_absolute() {
+            return Some(x.join("crabby/eventviewer-views.txt"));
         }
     }
-    std::env::var("HOME").ok().filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config/crabby/eventviewer-views.txt"))
+    std::env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(".config/crabby/eventviewer-views.txt"))
 }
 
 pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(parse_views(&text).0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("cannot read saved views {}: {e}", path.display())),
+    use std::io::Read;
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read saved views {}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!(
+            "saved views {} is not a regular file",
+            path.display()
+        ));
     }
+    if meta.len() > MAX_VIEWS_BYTES {
+        return Err(format!(
+            "saved views {} exceeds {MAX_VIEWS_BYTES} bytes; refusing to load",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_VIEWS_BYTES).read_to_string(&mut text))
+        .map_err(|e| format!("cannot read saved views {}: {e}", path.display()))?;
+    Ok(parse_views(&text).0)
 }
 
 /// Atomic save: write sibling temp file, rename over target.
 pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension("txt.tmp");
-    std::fs::write(&tmp, serialize_views(views)).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    // Unique create_new temp (never follow a planted symlink at a
+    // predictable path), owner-only on Unix, fsync before rename.
+    let mut tmp = path.with_extension("txt.tmp");
+    let mut file = None;
+    for n in 0..100u32 {
+        tmp = path.with_extension(format!("txt.tmp.{}-{n}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        }
+    }
+    let mut file =
+        file.ok_or_else(|| format!("cannot create temp file beside {}", path.display()))?;
+    use std::io::Write;
+    file.write_all(serialize_views(views).as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
 /// Insert or replace by name (case-insensitive); enforces MAX_VIEWS.
 pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), String> {
-    if let Some(slot) = views.iter_mut().find(|v| v.name.eq_ignore_ascii_case(&view.name)) {
+    if let Some(slot) = views
+        .iter_mut()
+        .find(|v| v.name.eq_ignore_ascii_case(&view.name))
+    {
         *slot = view;
         return Ok(());
     }
@@ -250,12 +347,41 @@ mod tests {
     }
 
     #[test]
+    fn oversized_views_file_refused_and_fields_capped() {
+        let dir = std::env::temp_dir().join(format!("crabby-ev-views-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("views.txt");
+        std::fs::write(&path, "x".repeat((MAX_VIEWS_BYTES + 1) as usize)).unwrap();
+        assert!(load_views(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = SavedView::new(
+            "Ok",
+            Some("s".repeat(5000)),
+            Filter {
+                query: "q".repeat(5000),
+                ..Default::default()
+            },
+            EventSort::Newest,
+        )
+        .unwrap();
+        assert_eq!(v.source.unwrap().chars().count(), MAX_FIELD);
+        assert_eq!(v.filter.query.chars().count(), MAX_FIELD);
+        assert!(SavedView::new(
+            "bad\u{202e}name",
+            None,
+            Filter::default(),
+            EventSort::Newest
+        )
+        .is_err());
+    }
+
+    #[test]
     fn file_save_load_atomic() {
         let dir = std::env::temp_dir().join(format!("crabby-ev-views-{}", std::process::id()));
         let path = dir.join("views.txt");
         save_views(&path, &[sample()]).unwrap();
         assert_eq!(load_views(&path).unwrap(), vec![sample()]);
-        assert!(!path.with_extension("txt.tmp").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().count() == 1);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(load_views(&path).unwrap().is_empty());
     }
