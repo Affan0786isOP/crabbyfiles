@@ -31,7 +31,9 @@ pub use convert::{
     metres_to_feet_inches, parse_int, parse_quantity, Base, BitOp, Category, Unit, WordSize,
     CATEGORIES,
 };
-pub use engine::{evaluate, evaluate_with_x, format_number, gamma, AngleMode, CalcError};
+pub use engine::{
+    evaluate, evaluate_with_x, format_number, gamma, is_multi_arg_function, AngleMode, CalcError,
+};
 pub use graph::{
     analysis_summary, derivative, find_extrema, find_intersections, find_roots, integrate,
     intersection_summary, sample_series, sample_visible, trace_selected, value_table, Extremum,

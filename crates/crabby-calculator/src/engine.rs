@@ -8,6 +8,15 @@
 //!   power   := postfix ('^' unary)?          // right-associative
 //!   postfix := primary ('!' | '%')*         // factorial, percent
 //!   primary := number | constant | func '(' expr ')' | '(' expr ')'
+//!            | multifunc '(' expr (',' expr)* ')'
+//!
+//! Multi-argument functions: `min`/`max`/`gcd`/`lcm`/`hypot`
+//! (variadic), `ncr`/`npr`/`atan2`/`logb`/`nthroot`/`pow`
+//! (exactly two). Inside a multi-argument call a comma is the
+//! argument separator, so thousands grouping is not recognised
+//! there (`min(1,234)` is the smaller of 1 and 234; write
+//! `min(1234, 5)` for a grouped value). Everywhere else commas
+//! keep grouping thousands (`1,234+1`, `sqrt(1,234)`).
 //!
 //! `%` is percent when it is not followed by an operand start
 //! (`50%` = 0.5, `200+10%` = 200.1) and modulo when it is
@@ -61,6 +70,7 @@ pub enum CalcError {
     UnexpectedEnd,
     UnbalancedParen,
     UnknownName(String),
+    WrongArity(String),
     DivideByZero,
     Domain(String),
     Overflow,
@@ -76,6 +86,7 @@ impl fmt::Display for CalcError {
             CalcError::UnexpectedEnd => write!(f, "expression ends unexpectedly"),
             CalcError::UnbalancedParen => write!(f, "unbalanced parenthesis"),
             CalcError::UnknownName(n) => write!(f, "unknown name {n:?}"),
+            CalcError::WrongArity(what) => write!(f, "wrong number of arguments: {what}"),
             CalcError::DivideByZero => write!(f, "division by zero"),
             CalcError::Domain(what) => write!(f, "domain error: {what}"),
             CalcError::Overflow => write!(f, "result out of range"),
@@ -96,18 +107,27 @@ enum Tok {
     Percent,
     Caret,
     Bang,
+    Comma,
     LParen,
     RParen,
 }
 
 fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
     let chars: Vec<char> = input.chars().collect();
-    let mut toks = Vec::new();
+    let mut toks: Vec<Tok> = Vec::new();
+    // One entry per open parenthesis: true when it opens a
+    // multi-argument call, where commas separate arguments
+    // instead of grouping thousands inside a number.
+    let mut paren_multi: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         match c {
-            ' ' | '\t' | '\n' | ',' => i += 1, // commas: thousands separators
+            ' ' | '\t' | '\n' => i += 1,
+            ',' => {
+                toks.push(Tok::Comma);
+                i += 1;
+            }
             '+' => {
                 toks.push(Tok::Plus);
                 i += 1;
@@ -147,10 +167,16 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                 i += 1;
             }
             '(' => {
+                let multi = matches!(
+                    toks.last(),
+                    Some(Tok::Ident(name)) if is_multi_arg_function(name)
+                );
+                paren_multi.push(multi);
                 toks.push(Tok::LParen);
                 i += 1;
             }
             ')' => {
+                paren_multi.pop();
                 toks.push(Tok::RParen);
                 i += 1;
             }
@@ -170,6 +196,7 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                     if d.is_ascii_digit() {
                         i += 1;
                     } else if d == ','
+                        && paren_multi.last() != Some(&true)
                         && matches!(chars.get(i + 1), Some(n) if n.is_ascii_digit())
                         && !seen_dot
                     {
@@ -379,6 +406,9 @@ impl Parser {
             }
             _ => {}
         }
+        if is_multi_arg_function(name) {
+            return self.multi_arg_call(name);
+        }
         if !is_function(name) {
             return Err(CalcError::UnknownName(name.to_string()));
         }
@@ -394,6 +424,45 @@ impl Parser {
             self.postfix()?
         };
         apply_function(name, arg, self.mode)
+    }
+}
+
+impl Parser {
+    /// `name '(' expr (',' expr)* ')'` for multi-argument
+    /// functions. Parentheses are required (a bare `min 2` has
+    /// no separator to read), empty argument lists and trailing
+    /// commas are arity/syntax errors, never silently dropped.
+    fn multi_arg_call(&mut self, name: &str) -> Result<f64, CalcError> {
+        if !matches!(self.peek(), Some(Tok::LParen)) {
+            return Err(CalcError::WrongArity(format!(
+                "{name} needs parenthesised arguments, e.g. {name}(a, b)"
+            )));
+        }
+        self.bump();
+        if matches!(self.peek(), Some(Tok::RParen)) {
+            return Err(CalcError::WrongArity(format!(
+                "{name} needs at least one argument"
+            )));
+        }
+        let mut args = vec![self.expr()?];
+        while matches!(self.peek(), Some(Tok::Comma)) {
+            self.bump();
+            if matches!(self.peek(), Some(Tok::RParen)) {
+                return Err(CalcError::WrongArity(format!(
+                    "{name} has a trailing comma with no argument after it"
+                )));
+            }
+            if args.len() >= 64 {
+                return Err(CalcError::WrongArity(format!(
+                    "{name} takes at most 64 arguments"
+                )));
+            }
+            args.push(self.expr()?);
+        }
+        match self.bump() {
+            Some(Tok::RParen) => apply_multi_function(name, &args, self.mode),
+            _ => Err(CalcError::UnbalancedParen),
+        }
     }
 }
 
@@ -413,6 +482,7 @@ fn tok_char(tok: &Tok) -> char {
         Tok::Percent => '%',
         Tok::Caret => '^',
         Tok::Bang => '!',
+        Tok::Comma => ',',
         Tok::LParen => '(',
         Tok::RParen => ')',
         Tok::Num(_) => '0',
@@ -420,36 +490,55 @@ fn tok_char(tok: &Tok) -> char {
     }
 }
 
-pub fn is_function(name: &str) -> bool {
+/// Functions taking comma-separated arguments (see module docs).
+pub fn is_multi_arg_function(name: &str) -> bool {
     matches!(
         name,
-        "sin"
-            | "cos"
-            | "tan"
-            | "asin"
-            | "acos"
-            | "atan"
-            | "sinh"
-            | "cosh"
-            | "tanh"
-            | "ln"
-            | "log"
-            | "log2"
-            | "sqrt"
-            | "cbrt"
-            | "abs"
-            | "exp"
-            | "floor"
-            | "ceil"
-            | "round"
-            | "trunc"
-            | "sign"
-            | "frac"
-            | "gamma"
-            | "asinh"
-            | "acosh"
-            | "atanh"
+        "min"
+            | "max"
+            | "gcd"
+            | "lcm"
+            | "hypot"
+            | "ncr"
+            | "npr"
+            | "atan2"
+            | "logb"
+            | "nthroot"
+            | "pow"
     )
+}
+
+pub fn is_function(name: &str) -> bool {
+    is_multi_arg_function(name)
+        || matches!(
+            name,
+            "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "sinh"
+                | "cosh"
+                | "tanh"
+                | "ln"
+                | "log"
+                | "log2"
+                | "sqrt"
+                | "cbrt"
+                | "abs"
+                | "exp"
+                | "floor"
+                | "ceil"
+                | "round"
+                | "trunc"
+                | "sign"
+                | "frac"
+                | "gamma"
+                | "asinh"
+                | "acosh"
+                | "atanh"
+        )
 }
 
 fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError> {
@@ -542,6 +631,164 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         Err(CalcError::Domain(format!(
             "{name}({x}) is not a real number"
         )))
+    } else {
+        Ok(v)
+    }
+}
+
+/// Integer-valued argument for gcd/lcm/ncr/npr, bounded to the
+/// exactly-representable f64 integer range so the i64 maths
+/// below is exact, never a rounded approximation.
+fn int_arg(name: &str, v: f64) -> Result<i64, CalcError> {
+    if v.fract() != 0.0 || v.abs() > 9_007_199_254_740_992.0 {
+        return Err(CalcError::Domain(format!("{name} needs integer arguments")));
+    }
+    Ok(v as i64)
+}
+
+fn gcd2(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Combinations/permutations by the multiplicative formula with
+/// the division interleaved, so intermediate values stay near
+/// the result instead of overflowing through n! first. A result
+/// past the finite f64 range is Overflow, not infinity.
+fn choose(name: &str, n: i64, r: i64, permute: bool) -> Result<f64, CalcError> {
+    if n < 0 {
+        return Err(CalcError::Domain(format!("{name} needs a non-negative n")));
+    }
+    // Standard combinatorial convention: choosing more than n
+    // (or a negative count) ways is zero, not an error.
+    if r < 0 || r > n {
+        return Ok(0.0);
+    }
+    let terms = if permute { r } else { r.min(n - r) };
+    if terms > 1_000_000 {
+        return Err(CalcError::Overflow);
+    }
+    let mut acc = 1.0f64;
+    for i in 1..=terms {
+        let numerator = n - terms + i;
+        acc *= numerator as f64;
+        if !permute {
+            acc /= i as f64;
+        }
+        if !acc.is_finite() {
+            return Err(CalcError::Overflow);
+        }
+    }
+    Ok(acc)
+}
+
+fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64, CalcError> {
+    let two = |name: &str| -> Result<(f64, f64), CalcError> {
+        match args {
+            [a, b] => Ok((*a, *b)),
+            _ => Err(CalcError::WrongArity(format!(
+                "{name} takes exactly 2 arguments, got {}",
+                args.len()
+            ))),
+        }
+    };
+    let v = match name {
+        "min" => args.iter().copied().fold(f64::INFINITY, f64::min),
+        "max" => args.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        "hypot" => {
+            if args.len() < 2 {
+                return Err(CalcError::WrongArity(
+                    "hypot takes at least 2 arguments".into(),
+                ));
+            }
+            // f64::hypot is overflow-safe pairwise.
+            args.iter().copied().fold(0.0, f64::hypot)
+        }
+        "gcd" | "lcm" => {
+            if args.len() < 2 {
+                return Err(CalcError::WrongArity(format!(
+                    "{name} takes at least 2 arguments"
+                )));
+            }
+            let mut acc: i128 = if name == "gcd" { 0 } else { 1 };
+            for &a in args {
+                let v = i128::from(int_arg(name, a)?.unsigned_abs());
+                acc = if name == "gcd" {
+                    gcd2(acc, v)
+                } else if acc == 0 || v == 0 {
+                    0
+                } else {
+                    // Divide before multiplying; refuse results
+                    // past the exact-integer range instead of
+                    // returning a rounded value as if exact.
+                    (acc / gcd2(acc, v))
+                        .checked_mul(v)
+                        .filter(|r| *r <= 9_007_199_254_740_992)
+                        .ok_or(CalcError::Overflow)?
+                };
+            }
+            acc as f64
+        }
+        "ncr" | "npr" => {
+            let (n, r) = two(name)?;
+            return choose(name, int_arg(name, n)?, int_arg(name, r)?, name == "npr");
+        }
+        "atan2" => {
+            let (y, x) = two(name)?;
+            if y == 0.0 && x == 0.0 {
+                return Err(CalcError::Domain("atan2(0, 0) is undefined".into()));
+            }
+            mode.from_rad(y.atan2(x))
+        }
+        "logb" => {
+            let (x, base) = two(name)?;
+            if x <= 0.0 || base <= 0.0 || base == 1.0 {
+                return Err(CalcError::Domain(
+                    "logb needs x > 0 and a base > 0 other than 1".into(),
+                ));
+            }
+            x.ln() / base.ln()
+        }
+        "nthroot" => {
+            let (x, n) = two(name)?;
+            if n == 0.0 {
+                return Err(CalcError::Domain("nthroot needs a non-zero index".into()));
+            }
+            if x < 0.0 {
+                // Real only for odd integer indices.
+                if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 && (n as i64) % 2 != 0 {
+                    -((-x).powf(1.0 / n))
+                } else {
+                    return Err(CalcError::Domain(
+                        "nthroot of a negative number needs an odd integer index".into(),
+                    ));
+                }
+            } else {
+                x.powf(1.0 / n)
+            }
+        }
+        "pow" => {
+            let (base, exp) = two(name)?;
+            let v = base.powf(exp);
+            if v.is_nan() {
+                return Err(CalcError::Domain(format!(
+                    "{base} raised to {exp} is not a real number"
+                )));
+            }
+            v
+        }
+        _ => return Err(CalcError::UnknownName(name.to_string())),
+    };
+    if v.is_nan() {
+        Err(CalcError::Domain(format!(
+            "{name}(...) is not a real number"
+        )))
+    } else if v.is_infinite() {
+        Err(CalcError::Overflow)
     } else {
         Ok(v)
     }
@@ -883,6 +1130,135 @@ mod tests {
         assert!((ev("asinh(sinh(2))") - 2.0).abs() < 1e-12);
         assert!(evaluate("acosh(0)", AngleMode::Deg).is_err());
         assert!(evaluate("atanh(1)", AngleMode::Deg).is_err());
+    }
+
+    #[test]
+    fn multi_arg_functions() {
+        close(ev("min(3,1,2)"), 1.0);
+        close(ev("max(3,1+4,2)"), 5.0);
+        close(ev("min(7)"), 7.0);
+        close(ev("2*max(3,4)+1"), 9.0);
+        close(ev("max(min(9,5),2)"), 5.0);
+        close(ev("gcd(48,36)"), 12.0);
+        close(ev("gcd(48,36,30)"), 6.0);
+        close(ev("gcd(-48,36)"), 12.0);
+        close(ev("gcd(0,5)"), 5.0);
+        close(ev("gcd(0,0)"), 0.0);
+        close(ev("lcm(4,6)"), 12.0);
+        close(ev("lcm(4,6,8)"), 24.0);
+        close(ev("lcm(0,5)"), 0.0);
+        close(ev("ncr(10,3)"), 120.0);
+        close(ev("ncr(52,5)"), 2_598_960.0);
+        close(ev("ncr(5,0)"), 1.0);
+        close(ev("ncr(5,7)"), 0.0);
+        close(ev("npr(10,3)"), 720.0);
+        close(ev("npr(5,5)"), 120.0);
+        close(ev("hypot(3,4)"), 5.0);
+        close(ev("hypot(2,3,6)"), 7.0);
+        close(ev("atan2(1,1)"), 45.0);
+        close(ev("atan2(1,-1)"), 135.0);
+        close(
+            evaluate("atan2(1,0)", AngleMode::Rad).unwrap(),
+            std::f64::consts::FRAC_PI_2,
+        );
+        close(ev("logb(8,2)"), 3.0);
+        close(ev("logb(1000,10)"), 3.0);
+        close(ev("nthroot(27,3)"), 3.0);
+        close(ev("nthroot(-27,3)"), -3.0);
+        close(ev("nthroot(16,2)"), 4.0);
+        close(ev("pow(2,10)"), 1024.0);
+        close(ev("2min(3,4)"), 6.0);
+        close(ev("min(50%,1)"), 0.5);
+        close(ev("max(10%3,0)"), 1.0);
+        close(ev("ncr(5!,2)"), 7140.0);
+        // Graphing variable inside multi-arg calls.
+        close(
+            evaluate_with_x("min(x,0)+max(x,0)", AngleMode::Rad, -3.0).unwrap(),
+            -3.0,
+        );
+    }
+
+    #[test]
+    fn comma_separator_vs_thousands() {
+        // Thousands grouping still works outside multi-arg calls
+        // and inside single-argument calls / plain parentheses.
+        close(ev("1,234+1"), 1235.0);
+        close(ev("sqrt(1,234)"), 1234f64.sqrt());
+        close(ev("min((1,234),5)"), 5.0);
+        close(ev("max(sqrt(1,234),40)"), 40.0);
+        close(ev("min(sqrt(1,234),40)"), 1234f64.sqrt());
+        // Inside a multi-arg call the comma separates, even when
+        // the next argument has three digits.
+        close(ev("min(1,234)"), 1.0);
+        close(ev("max(1234,567)"), 1234.0);
+        close(ev("min(2,300)"), 2.0);
+        // Grouping outside multi-arg calls is the pre-existing
+        // behaviour, even with a short final group.
+        close(ev("2,3"), 23.0);
+        // A comma that neither groups nor separates is an
+        // error, not silently skipped.
+        assert!(evaluate("2,+3", AngleMode::Deg).is_err());
+        assert!(evaluate("min(2,3),4", AngleMode::Deg).is_err());
+    }
+
+    #[test]
+    fn multi_arg_errors_are_typed() {
+        for expr in [
+            "min()",
+            "min 2",
+            "atan2(1)",
+            "atan2(1,2,3)",
+            "logb(8)",
+            "hypot(3)",
+            "gcd(6)",
+            "min(1,)",
+            "min(,1)",
+        ] {
+            assert!(
+                matches!(
+                    evaluate(expr, AngleMode::Deg),
+                    Err(CalcError::WrongArity(_)) | Err(CalcError::UnexpectedChar(',', _))
+                ),
+                "{expr}: {:?}",
+                evaluate(expr, AngleMode::Deg)
+            );
+        }
+        for expr in [
+            "gcd(1.5,3)",
+            "lcm(2.5,5)",
+            "ncr(-1,2)",
+            "ncr(5,1.5)",
+            "atan2(0,0)",
+            "logb(8,1)",
+            "logb(-8,2)",
+            "logb(8,-2)",
+            "nthroot(-16,2)",
+            "nthroot(16,0)",
+            "pow(-8,1/3)",
+        ] {
+            assert!(
+                matches!(evaluate(expr, AngleMode::Deg), Err(CalcError::Domain(_))),
+                "{expr}: {:?}",
+                evaluate(expr, AngleMode::Deg)
+            );
+        }
+        // Overflow is reported, not infinity.
+        assert_eq!(
+            evaluate("ncr(10000,5000)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
+        assert_eq!(
+            evaluate("npr(171,171)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
+        assert_eq!(
+            evaluate("lcm(9007199254740992,3)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
+        assert_eq!(
+            evaluate("pow(10,400)", AngleMode::Deg),
+            Err(CalcError::Overflow)
+        );
     }
 
     #[test]
