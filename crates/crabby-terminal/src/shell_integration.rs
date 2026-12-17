@@ -30,8 +30,12 @@
 //! caller does not adopt a remote (SSH) directory locally.
 
 /// Longest OSC payload considered; longer ones are not shell
-/// integration as far as this module is concerned.
-pub const MAX_PAYLOAD_BYTES: usize = 8192;
+/// integration as far as this module is concerned. Matches
+/// the session scanner's cap (`MAX_OSC_PAYLOAD`): the two
+/// used to disagree (16 KiB scanned, 8 KiB dispatched), so a
+/// percent-encoded OSC 7 report for a long cwd was scanned
+/// and then silently dropped here.
+pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Longest accepted cwd report, in bytes.
 pub const MAX_CWD_BYTES: usize = 4096;
 /// Longest retained command line, in chars (truncated, not
@@ -1080,6 +1084,14 @@ mod tests {
 
         let huge = format!("133;E;{};n", "x".repeat(MAX_PAYLOAD_BYTES));
         assert!(!si.on_osc(&huge, 40, 0));
+        // A percent-encoded OSC 7 cwd whose payload is past
+        // the old 8 KiB dispatch cap but within the scanner
+        // cap is adopted (decoded path within MAX_CWD_BYTES).
+        let encoded = "%20".repeat(3000);
+        let payload = format!("7;file://host/tmp/{encoded}");
+        assert!(payload.len() > 8192 && payload.len() <= MAX_PAYLOAD_BYTES);
+        assert!(si.on_osc(&payload, 41, 0));
+        assert!(si.cwd.as_deref().unwrap().starts_with("/tmp/"));
     }
 
     #[test]

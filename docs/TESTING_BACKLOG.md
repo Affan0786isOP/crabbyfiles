@@ -250,6 +250,17 @@ app, the testing still owed before the app can be called done.
 ### Terminal (Remy)
 
 - [ ] Standard end gate for the completed app
+- [x] Whole-app run (remy/terminal-whole) owed tests:
+      theme persistence round-trip + settings-panel theme
+      control, atomic owner-only save/load wiring, execve
+      child-env isolation (real bash PTY), aligned 16 KiB
+      OSC payload cap, profile-import caps, settings +
+      split-down Light/Dark/Glass screenshots with exact
+      gallery recount — evidenced in the PR end gate
+- [ ] Whole-app run leftovers needing real hardware/other
+      lanes: chdir-failure/NUL-arg/Drop-wedged-reader fault
+      injection, Windows ConPTY write path, standalone
+      i18n (suite catalog extraction is chief lane)
 - [ ] Real Windows ConPTY + PowerShell (pwsh → powershell → cmd
       preference) on Roshan's machine
 - [ ] XTWINOPS/selection/scrollback behavior against reference
