@@ -7,6 +7,18 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Text Editor screenshot coverage, 2026-12-17)
+
+- Three new demo render states (`CRABBY_EDIT_FIND`,
+  `CRABBY_EDIT_SNIPPET`, `CRABBY_EDIT_OPEN`) and 9
+  Light/Dark/Glass screenshots: find/replace with
+  case-sensitive + whole-word toggles and match count,
+  Tab-expanded `fn` snippet with placeholder selected, and
+  the open-file path card. Text Editor gallery 19 → 28,
+  total gallery 1066 → 1075 PNGs, index updated, sha256
+  audit finds no exact duplicates. No editor behavior
+  changed; demo/QA hooks only.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
