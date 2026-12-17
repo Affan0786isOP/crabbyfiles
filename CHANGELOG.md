@@ -110,7 +110,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   real Windows/Mac proof still owed (see
   docs/TESTING_BACKLOG.md).
 ### Firewall whole-vertical bundle (2026-12-17)
-- **Firewall**: en/fr/de/es chrome i18n (`--locale`), theme/profile/
+- **Firewall**: partial en/fr/de/es chrome i18n (`--locale`), theme/profile/
   locale prefs persistence, audit-log text persistence, SHA-256
   confirmation token bound to exact argv, honest per-backend rule
   enable/disable plans (Defender/macOS app rules; Linux refuses),

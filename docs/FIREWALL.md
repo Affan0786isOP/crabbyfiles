@@ -122,20 +122,27 @@ In `src/lib.rs` (`AgentSession`). An agent never touches argv:
 
 ## Bundle completion (2026-12-17)
 
-- **i18n** en/fr/de/es for chrome/status/profile/action labels
-  (`--locale`, `CRABBY_FW_LOCALE`, or prefs); backend raw lines and
-  rule names stay untranslated. Deeper dialog/form strings remain
+- **i18n** en/fr/de/es, partial: profile segment, new/delete
+  buttons and the demo subtitle localize in the GUI
+  (`--locale`, `CRABBY_FW_LOCALE`, or prefs), and action/direction/
+  profile label helpers exist for hosts/a11y; most other chrome,
+  dialog/form strings, backend raw lines and rule names remain
   English — recorded in `docs/TESTING_BACKLOG.md`.
 - **Persistence**: theme/profile/locale prefs at
   `$XDG_CONFIG_HOME/crabby-firewall/prefs.txt` (or `CRABBY_FW_PREFS`),
-  atomic tmp+rename, garbage-tolerant; demo mode never writes prefs.
+  atomic unique-tmp+fsync+rename (0600 on Unix), bounded
+  garbage-tolerant load; demo mode neither reads nor writes prefs.
   Audit entries serialize to/from tab-escaped text
-  (`bundle::save_audit`/`load_audit`) so a host can persist the
-  hash-chained log; tail truncation still needs an anchored head.
-- **Confirmation token**: `confirmation_token(plan)` is a SHA-256 over
-  the exact argv; `execute_plan_with_token` refuses a token minted
-  for any other command, closing the caller-asserted-bool caveat for
-  hosts that use it (the bool path remains for the GUI dialog).
+  (`bundle::save_audit`/`load_audit`, same atomic save, bounded
+  load) so a host can persist the hash-chained log; loading
+  verifies the chain, tail truncation still needs an anchored head.
+- **Confirmation token**: `confirmation_token(plan)` is a SHA-256
+  binding checksum over the exact argv; `execute_plan_with_token`
+  refuses a token minted for any other command, so a confirmed plan
+  cannot be swapped before execution. It is deterministic — not a
+  secret, not single-use or expiring — so the host must mint it only
+  after real user confirmation and never expose minting to the
+  requesting agent (the bool path remains for the GUI dialog).
 - **Rule enable/disable**: planned only where a real in-place toggle
   exists (Defender `netsh ... set rule new enable=`, macOS
   `socketfilterfw --blockapp/--unblockapp` for app rules);
@@ -143,8 +150,8 @@ In `src/lib.rs` (`AgentSession`). An agent never touches argv:
   loss). Local reordering/analysis stays analysis-only.
 - **Log viewer (read-only)**: `bundle::parse_log` parses ufw/kernel
   `[UFW BLOCK] SRC=.. DST=.. PROTO=.. DPT=..` lines from text/a named
-  file (`--once --log path`); junk lines are skipped, nothing is
-  tailed or invented.
+  file (`--once --log path`, bounded 16 MiB read, event/raw caps);
+  junk lines are skipped, nothing is tailed or invented.
 - **A11y semantics**: `bundle::a11y_tree`/`announcement` expose
   roles, non-colour-only row labels (action/direction/target/profile),
   selected/disabled state and unavailable alerts for a screen-reader

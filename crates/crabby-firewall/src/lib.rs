@@ -1638,15 +1638,24 @@ pub fn plan_set_enabled(backend: Backend, enabled: bool) -> Result<PlannedComman
 /// needs privilege and we do not have it, escalates via `pkexec` if
 /// available (the OS shows its own auth dialog); otherwise fails with
 /// instructions instead of pretending.
-/// One-shot confirmation token bound to the exact planned argv.
-/// Host shows plan, user confirms, host passes token back; a token
-/// minted for one command cannot execute another.
+/// Confirmation token bound to the exact planned argv: a token
+/// minted for one command cannot execute another, so the plan the
+/// user saw cannot be swapped between confirmation and execution.
+/// Honesty: the token is a deterministic SHA-256 binding checksum,
+/// not a secret — it is not unguessable, single-use, or expiring,
+/// and anyone who knows the argv can recompute it. The host must
+/// mint it only after real user confirmation and must never expose
+/// minting to the requesting agent; it proves plan identity, not
+/// user consent by itself.
 pub fn confirmation_token(plan: &PlannedCommand) -> String {
     let mut c = String::from("crabby-firewall-confirm-v1");
     for f in std::iter::once(plan.program.clone()).chain(plan.args.iter().cloned()) {
         c.push_str(&format!("|{}:{}", f.len(), f));
     }
-    foundation::crypto::sha256(c.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    foundation::crypto::sha256(c.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 pub fn execute_plan_with_token(plan: &PlannedCommand, token: &str) -> Result<String, String> {
     if token != confirmation_token(plan) {
@@ -1663,14 +1672,15 @@ pub fn plan_set_rule_enabled(rule: &Rule, enabled: bool) -> Result<PlannedComman
         Backend::WindowsDefender => Ok(PlannedCommand {
             program: "netsh".into(),
             args: vec!["advfirewall".into(), "firewall".into(), "set".into(), "rule".into(),
-                format!("name={}", rule.name), format!("new enable={}", if enabled {"yes"} else {"no"})],
+                format!("name={}", rule.name), "new".into(),
+                format!("enable={}", if enabled {"yes"} else {"no"})],
             summary: format!("{} rule {}", if enabled {"Enable"} else {"Disable"}, rule.name),
             requires_privilege: true, destructive: !enabled, warnings: vec![],
         }),
         Backend::MacPf => {
             let app = rule.app.as_deref().ok_or("macOS Application Firewall toggles app rules only; pf port rules need an anchor reload")?;
             Ok(PlannedCommand {
-                program: "socketfilterfw".into(),
+                program: "/usr/libexec/ApplicationFirewall/socketfilterfw".into(),
                 args: vec![if enabled {"--unblockapp".into()} else {"--blockapp".into()}, app.into()],
                 summary: format!("{} app {}", if enabled {"Unblock"} else {"Block"}, app),
                 requires_privilege: true, destructive: !enabled, warnings: vec![],
@@ -1689,7 +1699,12 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
     // firewall backends even if a future planner regresses.
     if !matches!(
         plan.program.as_str(),
-        "ufw" | "nft" | "iptables" | "netsh" | "pfctl" | "socketfilterfw"
+        "ufw"
+            | "nft"
+            | "iptables"
+            | "netsh"
+            | "pfctl"
+            | "/usr/libexec/ApplicationFirewall/socketfilterfw"
     ) {
         return Err(format!(
             "Refusing to execute non-firewall program {:?}",
@@ -1922,10 +1937,34 @@ impl AgentSession {
                 needs_confirmation: true,
                 destructive: true,
             },
-            AgentAction { id: "firewall.health", label: "Backend health + counts", permission: Permission::Read, needs_confirmation: false, destructive: false },
-            AgentAction { id: "firewall.analyze", label: "Exposure analysis", permission: Permission::Read, needs_confirmation: false, destructive: false },
-            AgentAction { id: "firewall.export_rules", label: "Export rules JSON", permission: Permission::Read, needs_confirmation: false, destructive: false },
-            AgentAction { id: "firewall.set_rule_enabled", label: "Enable/disable one rule", permission: Permission::ToggleFirewall, needs_confirmation: true, destructive: true },
+            AgentAction {
+                id: "firewall.health",
+                label: "Backend health + counts",
+                permission: Permission::Read,
+                needs_confirmation: false,
+                destructive: false,
+            },
+            AgentAction {
+                id: "firewall.analyze",
+                label: "Exposure analysis",
+                permission: Permission::Read,
+                needs_confirmation: false,
+                destructive: false,
+            },
+            AgentAction {
+                id: "firewall.export_rules",
+                label: "Export rules JSON",
+                permission: Permission::Read,
+                needs_confirmation: false,
+                destructive: false,
+            },
+            AgentAction {
+                id: "firewall.set_rule_enabled",
+                label: "Enable/disable one rule",
+                permission: Permission::ToggleFirewall,
+                needs_confirmation: true,
+                destructive: true,
+            },
         ]
     }
 
@@ -1990,21 +2029,60 @@ impl AgentSession {
     pub fn analyze(&mut self, snap: &Snapshot) -> Result<Vec<String>, String> {
         self.require_read("firewall.analyze")?;
         let out = bundle::analyze(snap);
-        self.log("firewall.analyze", "-", "read", &format!("{} warnings", out.len()));
+        self.log(
+            "firewall.analyze",
+            "-",
+            "read",
+            &format!("{} warnings", out.len()),
+        );
         Ok(out)
     }
     pub fn export_rules(&mut self, snap: &Snapshot) -> Result<String, String> {
         self.require_read("firewall.export_rules")?;
-        self.log("firewall.export_rules", "-", "read", &format!("{} rules", snap.rules.len()));
+        self.log(
+            "firewall.export_rules",
+            "-",
+            "read",
+            &format!("{} rules", snap.rules.len()),
+        );
         Ok(bundle::export_rules_json(snap))
     }
-    pub fn request_set_rule_enabled(&mut self, snap: &Snapshot, rule_id: &str, enabled: bool, confirmed: bool)
-        -> Result<PlannedCommand, String> {
-        self.gate("firewall.set_rule_enabled", Permission::ToggleFirewall, rule_id, confirmed)?;
-        let rule = snap.get(rule_id).ok_or_else(|| format!("no rule {rule_id}"))?;
+    pub fn request_set_rule_enabled(
+        &mut self,
+        snap: &Snapshot,
+        rule_id: &str,
+        enabled: bool,
+        confirmed: bool,
+    ) -> Result<PlannedCommand, String> {
+        self.gate(
+            "firewall.set_rule_enabled",
+            Permission::ToggleFirewall,
+            rule_id,
+            confirmed,
+        )?;
+        let Some(rule) = snap.get(rule_id) else {
+            self.log(
+                "firewall.set_rule_enabled",
+                rule_id,
+                "denied",
+                "no such rule",
+            );
+            return Err(format!("no rule {rule_id}"));
+        };
         match plan_set_rule_enabled(rule, enabled) {
-            Ok(plan) => { self.log("firewall.set_rule_enabled", rule_id, "planned", &plan.display()); Ok(plan) }
-            Err(e) => { self.log("firewall.set_rule_enabled", rule_id, "denied", &e); Err(e) }
+            Ok(plan) => {
+                self.log(
+                    "firewall.set_rule_enabled",
+                    rule_id,
+                    "planned",
+                    &plan.display(),
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log("firewall.set_rule_enabled", rule_id, "denied", &e);
+                Err(e)
+            }
         }
     }
 
@@ -2249,9 +2327,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--once" => a.once = true,
             "--json" => a.json = true,
             "--demo" => a.demo = true,
-            "--locale" => { let v = it.next().ok_or("--locale needs en|fr|de|es")?;
-                a.locale = Some(bundle::Locale::parse(&v).ok_or(format!("unknown locale '{v}'"))?); }
-            "--log" => { a.log = Some(it.next().ok_or("--log needs a path")?); }
+            "--locale" => {
+                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                a.locale = Some(bundle::Locale::parse(&v).ok_or(format!("unknown locale '{v}'"))?);
+            }
+            "--log" => {
+                a.log = Some(it.next().ok_or("--log needs a path")?);
+            }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme '{v}'"))?);
@@ -2267,7 +2349,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                 let v = &other["--locale=".len()..];
                 a.locale = Some(bundle::Locale::parse(v).ok_or(format!("unknown locale '{v}'"))?);
             }
-            other if other.starts_with("--log=") => { a.log = Some(other["--log=".len()..].to_string()); }
+            other if other.starts_with("--log=") => {
+                a.log = Some(other["--log=".len()..].to_string());
+            }
             other if other.starts_with("--render=") => {
                 a.render = Some(other["--render=".len()..].to_string());
             }
@@ -2756,20 +2840,34 @@ table inet filter {
         let snap = demo_snapshot();
         let rule = snap.rules[0].clone();
         // ufw has no in-place toggle: honest refusal.
-        assert!(plan_set_rule_enabled(&rule, false).unwrap_err().contains("no in-place"));
-        let mut win = rule.clone(); win.backend = Backend::WindowsDefender;
+        assert!(plan_set_rule_enabled(&rule, false)
+            .unwrap_err()
+            .contains("no in-place"));
+        let mut win = rule.clone();
+        win.backend = Backend::WindowsDefender;
         let plan = plan_set_rule_enabled(&win, false).unwrap();
         assert!(plan.display().contains("new enable=no"));
+        assert!(plan.args.iter().any(|a| a == "new") && plan.args.iter().any(|a| a == "enable=no"));
         let tok = confirmation_token(&plan);
         assert!(execute_plan_with_token(&plan, "wrong").is_err());
-        assert_ne!(tok, confirmation_token(&plan_set_rule_enabled(&win, true).unwrap()));
+        assert_ne!(
+            tok,
+            confirmation_token(&plan_set_rule_enabled(&win, true).unwrap())
+        );
         let mut ro = AgentSession::read_only("agent-x");
         assert!(ro.health(&snap).unwrap().contains("\"available\":true"));
         assert!(ro.export_rules(&snap).unwrap().contains("rules"));
         let _ = ro.analyze(&snap).unwrap();
         assert!(ro.actions().iter().any(|a| a.id == "firewall.health"));
-        assert!(ro.request_set_rule_enabled(&snap, &rule.id, false, true).is_err()); // no permission
-        let a = parse_args(["--locale=fr", "--log", "/tmp/x.log"].into_iter().map(String::from)).unwrap();
+        assert!(ro
+            .request_set_rule_enabled(&snap, &rule.id, false, true)
+            .is_err()); // no permission
+        let a = parse_args(
+            ["--locale=fr", "--log", "/tmp/x.log"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
         assert_eq!(a.locale, Some(bundle::Locale::Fr));
         assert_eq!(a.log.as_deref(), Some("/tmp/x.log"));
     }

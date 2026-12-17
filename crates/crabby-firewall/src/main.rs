@@ -309,9 +309,20 @@ impl App {
         }
     }
     fn save_prefs(&self) {
-        if self.demo { return; }
-        let theme = match self.theme.kind { ThemeKind::Light => "light", ThemeKind::Dark => "dark", ThemeKind::Glass => "glass" };
-        let _ = bundle::Prefs { theme: theme.into(), profile: self.profile_filter, locale: self.locale }.save();
+        if self.demo {
+            return;
+        }
+        let theme = match self.theme.kind {
+            ThemeKind::Light => "light",
+            ThemeKind::Dark => "dark",
+            ThemeKind::Glass => "glass",
+        };
+        let _ = bundle::Prefs {
+            theme: theme.into(),
+            profile: self.profile_filter,
+            locale: self.locale,
+        }
+        .save();
     }
     fn request_delete(&mut self) {
         let Some(rule) = self.selected_rule().cloned() else {
@@ -599,7 +610,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         )
     };
     let sub = if app.demo {
-        format!("{} — {}{issue_note}", bundle::t(app.locale, "demo"), bundle::announcement(&app.snap, app.locale))
+        format!(
+            "{} — {}{issue_note}",
+            bundle::t(app.locale, "demo"),
+            bundle::announcement(&app.snap, app.locale)
+        )
     } else {
         format!(
             "{} · {}{}",
@@ -1134,7 +1149,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text
         },
     );
-    button(app, text, p, l.new_btn, &format!("+  {}", bundle::t(app.locale, "new_rule")), 1);
+    button(
+        app,
+        text,
+        p,
+        l.new_btn,
+        &format!("+  {}", bundle::t(app.locale, "new_rule")),
+        1,
+    );
     button(
         app,
         text,
@@ -1661,17 +1683,39 @@ fn main() {
         };
         print_once(&snap, args.json);
         if let Some(path) = &args.log {
-            match std::fs::read_to_string(path) {
-                Ok(text) => { let ev = bundle::parse_log(&text);
+            match bundle::read_text_bounded(std::path::Path::new(path), 16 * 1024 * 1024) {
+                Ok(text) => {
+                    let ev = bundle::parse_log(&text);
                     println!("log {}: {}", path, bundle::log_summary(&ev));
-                    for e in ev.iter().take(20) { println!("  {} {} {} -> {} dpt={:?}", e.action, e.direction,
-                        e.src.as_deref().unwrap_or("?"), e.dst.as_deref().unwrap_or("?"), e.dpt); } }
-                Err(e) => { eprintln!("crabby-firewall: cannot read log {path}: {e}"); std::process::exit(1); }
+                    for e in ev.iter().take(20) {
+                        println!(
+                            "  {} {} {} -> {} dpt={:?}",
+                            e.action,
+                            e.direction,
+                            e.src.as_deref().unwrap_or("?"),
+                            e.dst.as_deref().unwrap_or("?"),
+                            e.dpt
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-firewall: cannot read log {path}: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         return;
     }
-    let prefs = bundle::Prefs::load();
+    if args.log.is_some() {
+        eprintln!("crabby-firewall: --log only works with --once");
+        std::process::exit(2);
+    }
+    // Demo/render runs are hermetic: real prefs never leak into them.
+    let prefs = if demo {
+        bundle::Prefs::default()
+    } else {
+        bundle::Prefs::load()
+    };
     let choice = args
         .theme
         .or_else(|| {
@@ -1679,16 +1723,32 @@ fn main() {
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
-        .or_else(|| parse_theme(&prefs.theme))
+        .or_else(|| {
+            if demo {
+                None
+            } else {
+                parse_theme(&prefs.theme)
+            }
+        })
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice), demo);
     app.locale = args.locale.unwrap_or_else(|| {
-        if std::env::var("CRABBY_FW_LOCALE").is_ok() { bundle::Locale::from_env() } else { prefs.locale }
+        if std::env::var("CRABBY_FW_LOCALE").is_ok() {
+            bundle::Locale::from_env()
+        } else if demo {
+            bundle::Locale::En
+        } else {
+            prefs.locale
+        }
     });
-    if !demo { app.profile_filter = prefs.profile; }
+    if !demo {
+        app.profile_filter = prefs.profile;
+    }
     if std::env::var("CRABBY_FW_STATE").as_deref() == Ok("unavailable") {
         app.snap = Snapshot::default();
-        app.snap.status.detail = "No firewall backend could be read on this machine (demo of the unavailable state).".into();
+        app.snap.status.detail =
+            "No firewall backend could be read on this machine (demo of the unavailable state)."
+                .into();
         app.snap.warnings = vec![app.snap.status.detail.clone()];
         app.selected = None;
     }
