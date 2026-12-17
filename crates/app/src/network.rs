@@ -285,7 +285,10 @@ pub(crate) fn ftp_to_remote(entries: &[FtpEntry]) -> Vec<RemoteEntry> {
             is_dir: e.is_dir,
             is_symlink: e.is_symlink,
             size: e.size,
-            modified_unix: 0, // FTP LIST dates are locale-ish text; skip
+            // MLSD listings carry a UTC modify timestamp; LIST
+            // dates are locale-ish text, so they stay 0 (unknown)
+            // rather than inventing an instant.
+            modified_unix: e.modified_unix.unwrap_or(0).max(0),
         })
         .collect()
 }
@@ -2149,8 +2152,10 @@ impl App {
     /// Screenshot scene (`network-ftp`): connect to an in-process
     /// mock FTP server (real protocol, loopback only) so the
     /// listing, header hints, and selection render exactly as a
-    /// live FTP session would. The mock thread ends with the
-    /// process; nothing is downloaded or deleted.
+    /// live FTP session would. The mock advertises MLST in FEAT
+    /// and serves an MLSD listing, so the date column shows the
+    /// UTC modify timestamps MLSD provides. The mock thread ends
+    /// with the process; nothing is downloaded or deleted.
     pub(crate) fn seed_network_ftp_scene(&mut self) {
         use std::io::{BufRead, BufReader, Write};
         // Fixed loopback port keeps screenshots deterministic;
@@ -2186,6 +2191,12 @@ impl App {
                     reply("331 password please\r\n");
                 } else if line.starts_with("PASS ") {
                     reply("230 logged in\r\n");
+                } else if line == "FEAT" {
+                    reply(
+                        "211-Features:\r\n MLST type*;size*;modify*;perm*;UNIX.mode*;\r\n UTF8\r\n211 End\r\n",
+                    );
+                } else if line.starts_with("OPTS MLST") {
+                    reply("200 MLST OPTS ok\r\n");
                 } else if line == "TYPE I" {
                     reply("200 binary\r\n");
                 } else if line == "PASV" {
@@ -2199,6 +2210,23 @@ impl App {
                         p % 256
                     ));
                     data_listener = Some(dl);
+                } else if line.starts_with("MLSD") {
+                    reply("150 listing\r\n");
+                    if let Some(dl) = data_listener.take() {
+                        if let Ok((mut data, _)) = dl.accept() {
+                            let _ = data.write_all(
+                                concat!(
+                                "type=cdir;modify=20261213120000;UNIX.mode=0755; /pub\r\n",
+                                "type=dir;modify=20261213000102;UNIX.mode=0755; Photos\r\n",
+                                "type=dir;modify=20261210143000;UNIX.mode=0755; Documents\r\n",
+                                "type=file;size=12345;modify=20261213120000;UNIX.mode=0644; report final.pdf\r\n",
+                                "type=file;size=2048;modify=20261209081530;UNIX.mode=0644; notes.txt\r\n",
+                            )
+                                .as_bytes(),
+                            );
+                        }
+                    }
+                    reply("226 done\r\n");
                 } else if line.starts_with("LIST") {
                     reply("150 listing\r\n");
                     if let Some(dl) = data_listener.take() {
@@ -3416,6 +3444,7 @@ mod tests {
                 size: 0,
                 permissions: "drwxr-xr-x".into(),
                 modified: String::new(),
+                modified_unix: None,
             },
             FtpEntry {
                 name: "file.txt".into(),
@@ -3423,12 +3452,15 @@ mod tests {
                 is_symlink: false,
                 size: 42,
                 permissions: "-rw-r--r--".into(),
-                modified: String::new(),
+                modified: "2026-12-13 12:00:00 UTC".into(),
+                modified_unix: Some(1797163200),
             },
         ];
         let mapped = ftp_to_remote(&ftp);
         assert_eq!(mapped.len(), 1);
         assert_eq!(mapped[0].size, 42);
+        // MLSD UTC timestamp reaches the listing date column.
+        assert_eq!(mapped[0].modified_unix, 1797163200);
 
         let smb = vec![SmbDirEntry {
             name: "Photos".into(),
