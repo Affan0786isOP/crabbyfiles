@@ -4883,6 +4883,18 @@ pub struct Args {
     /// `--lock-break-execute <id>:<token>`: break exactly the
     /// lock contents the plan's token was computed over.
     pub lock_break_execute: Option<String>,
+    /// `--list-jobs`: print jobs from the jobs file and exit.
+    pub list_jobs: bool,
+    /// `--enable-job <id>` / `--disable-job <id>`.
+    pub enable_job: Option<String>,
+    pub disable_job: Option<String>,
+    /// `--delete-job-plan <id>`: print what deletion removes
+    /// (jobs-file entry only) + confirmation token.
+    pub delete_job_plan: Option<String>,
+    /// `--delete-job <id>:<token>`: execute the delete plan.
+    pub delete_job: Option<String>,
+    /// `--verify-job <id>`: re-hash the latest snapshot.
+    pub verify_job: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -4900,6 +4912,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--list-jobs" => a.list_jobs = true,
             "--skip-missed" => a.skip_missed = true,
             "--jobs" => {
                 a.jobs =
@@ -4917,6 +4930,36 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 a.sources.push(
                     it.next()
                         .ok_or_else(|| BackupError::Invalid("--source needs a path".into()))?,
+                );
+            }
+            "--enable-job" => {
+                a.enable_job = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--enable-job needs a job id".into()))?,
+                );
+            }
+            "--disable-job" => {
+                a.disable_job = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--disable-job needs a job id".into()))?,
+                );
+            }
+            "--delete-job-plan" => {
+                a.delete_job_plan = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--delete-job-plan needs a job id".into()))?,
+                );
+            }
+            "--delete-job" => {
+                a.delete_job = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--delete-job needs a job id".into()))?,
+                );
+            }
+            "--verify-job" => {
+                a.verify_job = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--verify-job needs a job id".into()))?,
                 );
             }
             "--run-job" => {
@@ -5032,6 +5075,18 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    directories only, ** spans segments, and a
                    later !pattern re-includes (last match wins)
   --run-job <id>   Back up one job from the jobs file now
+  --list-jobs      List jobs from the jobs file and exit
+  --enable-job <id> / --disable-job <id>
+                   Enable or disable one job in the jobs file
+  --delete-job-plan <id>
+                   Print what deleting the job removes (the
+                   jobs-file entry only; snapshots stay on
+                   disk) plus a confirmation token
+  --delete-job <id>:<token>
+                   Delete exactly the job the plan token covers
+  --verify-job <id>
+                   Re-hash the job's latest snapshot; exit 1
+                   when missing or unhealthy
   --gc-plan <id>   Print the job's chunk garbage-collection plan
                    (unreferenced chunks; deletes nothing)
   --gc-execute <id>

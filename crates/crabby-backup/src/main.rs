@@ -2455,6 +2455,135 @@ fn main() {
         }
         return;
     }
+    if args.list_jobs
+        || args.enable_job.is_some()
+        || args.disable_job.is_some()
+        || args.delete_job_plan.is_some()
+        || args.delete_job.is_some()
+        || args.verify_job.is_some()
+    {
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        if args.list_jobs {
+            match load_jobs_file(path) {
+                Ok(jobs) => {
+                    for job in &jobs {
+                        println!(
+                            "{:<20} {:<28} {}  {} snapshot(s)  [{}]",
+                            job.id,
+                            job.name,
+                            job.schedule.label(),
+                            list_snapshots(job).len(),
+                            if job.enabled { "enabled" } else { "disabled" }
+                        );
+                    }
+                    if jobs.is_empty() {
+                        println!("no jobs in {}", path.display());
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some((id, enabled)) = args
+            .enable_job
+            .as_ref()
+            .map(|id| (id, true))
+            .or_else(|| args.disable_job.as_ref().map(|id| (id, false)))
+        {
+            match set_job_enabled_in_file(path, id, enabled) {
+                Ok(job) => println!(
+                    "{} job {:?} ({})",
+                    if enabled { "enabled" } else { "disabled" },
+                    job.name,
+                    job.id
+                ),
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if args.delete_job_plan.is_some() || args.delete_job.is_some() {
+            // Plan-first, like lock break: execute needs the
+            // exact token from the plan the human saw.
+            let (id, token) = match &args.delete_job {
+                Some(spec) => match spec.rsplit_once(':') {
+                    Some((id, token)) if !id.is_empty() && !token.is_empty() => {
+                        (id.to_string(), Some(token.to_string()))
+                    }
+                    _ => {
+                        eprintln!(
+                            "crabby-backup: --delete-job needs <id>:<token> from --delete-job-plan"
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => (args.delete_job_plan.clone().unwrap(), None),
+            };
+            match plan_delete_job(path, &id) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    match token {
+                        None => println!(
+                            "nothing removed; to confirm, re-run with --delete-job {}:{}",
+                            plan.job.id,
+                            plan.confirmation_token()
+                        ),
+                        Some(token) if token == plan.confirmation_token() => {
+                            match execute_delete_job(path, &plan) {
+                                Ok(removed) => println!(
+                                    "deleted job {:?} ({}); snapshots under {} stay on disk",
+                                    removed.name,
+                                    removed.id,
+                                    removed.job_dir().display()
+                                ),
+                                Err(e) => fail(e),
+                            }
+                        }
+                        Some(_) => {
+                            eprintln!(
+                                "crabby-backup: confirmation token does not match the current job; re-run --delete-job-plan {id}"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some(id) = &args.verify_job {
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+                eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                std::process::exit(2);
+            };
+            match list_snapshots(job).last() {
+                None => {
+                    eprintln!("crabby-backup: job {id:?} has no snapshot to verify");
+                    std::process::exit(1);
+                }
+                Some(snap) => match verify_snapshot(&snap.dir) {
+                    Ok(report) => {
+                        println!("{}: {}", job.id, report.summary());
+                        if !report.is_healthy() {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => fail(e),
+                },
+            }
+            return;
+        }
+    }
     if args.once {
         print_once(jobs_path);
         return;
