@@ -205,7 +205,7 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
             return chars[0].0;
         }
         i -= 1; // the base char
-        // ZWJ before this base joins the previous cluster.
+                // ZWJ before this base joins the previous cluster.
         if i > 0 && chars[i - 1].1 == ZWJ {
             i -= 1; // consume ZWJ, loop for its base
             if i == 0 {
@@ -299,7 +299,10 @@ mod tests {
             vec!["\u{1f44d}\u{1f3fd}\u{fe0f}", "!"]
         );
         // Keycap.
-        assert_eq!(clusters("1\u{fe0f}\u{20e3}2"), vec!["1\u{fe0f}\u{20e3}", "2"]);
+        assert_eq!(
+            clusters("1\u{fe0f}\u{20e3}2"),
+            vec!["1\u{fe0f}\u{20e3}", "2"]
+        );
     }
 
     #[test]

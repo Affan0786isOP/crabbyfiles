@@ -1315,7 +1315,9 @@ impl AgentApi {
             self.log(
                 now,
                 "replace_all_regex",
-                format!("refused regex replace on tab {tab}: empty or oversized pattern/replacement"),
+                format!(
+                    "refused regex replace on tab {tab}: empty or oversized pattern/replacement"
+                ),
                 false,
                 "no state changed",
             );
@@ -1403,7 +1405,11 @@ impl AgentApi {
             "sort_lines",
             format!(
                 "sorted tab {tab} {title:?} {}: {done}",
-                if descending { "descending" } else { "ascending" }
+                if descending {
+                    "descending"
+                } else {
+                    "ascending"
+                }
             ),
             true,
             "undo in the editor to revert",
@@ -2148,10 +2154,7 @@ mod tests {
     fn regex_sort_trim_stats_verbs_and_grants() {
         let now = 1_700_000_100;
         // Read-only: every new verb refuses; stats needs body.
-        let mut api = AgentApi::new(
-            editor_with("b  \na\n"),
-            AgentPermissions::default(),
-        );
+        let mut api = AgentApi::new(editor_with("b  \na\n"), AgentPermissions::default());
         assert!(api.replace_all_regex(0, "a", "x", true, true, now).is_err());
         assert!(api.sort_lines(0, false, true, now).is_err());
         assert!(api.trim_trailing_whitespace(0, true, now).is_err());

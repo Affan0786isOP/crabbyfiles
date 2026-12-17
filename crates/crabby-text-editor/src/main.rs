@@ -204,17 +204,45 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::SaveAll, "Save all files", "Ctrl+Alt+S"),
     (Command::ToggleWrap, "Toggle word wrap", "Alt+Z"),
     (Command::ToggleRegex, "Toggle regex find", "find bar .*"),
-    (Command::SortAsc, "Sort lines ascending", "selection or document"),
-    (Command::SortDesc, "Sort lines descending", "selection or document"),
+    (
+        Command::SortAsc,
+        "Sort lines ascending",
+        "selection or document",
+    ),
+    (
+        Command::SortDesc,
+        "Sort lines descending",
+        "selection or document",
+    ),
     (Command::JoinLines, "Join lines", ""),
     (Command::MoveLinesUp, "Move lines up", "Ctrl+Shift+Up"),
     (Command::MoveLinesDown, "Move lines down", "Ctrl+Shift+Down"),
-    (Command::UpperCase, "Transform to uppercase", "selection or word"),
-    (Command::LowerCase, "Transform to lowercase", "selection or word"),
-    (Command::TitleCase, "Transform to title case", "selection or word"),
-    (Command::TrimTrailing, "Trim trailing whitespace", "selection or document"),
+    (
+        Command::UpperCase,
+        "Transform to uppercase",
+        "selection or word",
+    ),
+    (
+        Command::LowerCase,
+        "Transform to lowercase",
+        "selection or word",
+    ),
+    (
+        Command::TitleCase,
+        "Transform to title case",
+        "selection or word",
+    ),
+    (
+        Command::TrimTrailing,
+        "Trim trailing whitespace",
+        "selection or document",
+    ),
     (Command::FinalNewline, "Ensure final newline", ""),
-    (Command::BracketMatch, "Go to matching bracket", "Ctrl+Shift+\\"),
+    (
+        Command::BracketMatch,
+        "Go to matching bracket",
+        "Ctrl+Shift+\\",
+    ),
     (Command::IndentInfo, "Show detected indentation", ""),
     (Command::FoldAll, "Fold all blocks", "Ctrl+Alt+["),
     (Command::UnfoldAll, "Unfold all blocks", "Ctrl+Alt+]"),
@@ -232,7 +260,11 @@ const COMMANDS: &[(Command, &str, &str)] = &[
 /// the command name; empty query lists everything in declared
 /// order.
 fn palette_matches(query: &str) -> Vec<usize> {
-    let q: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let q: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     COMMANDS
         .iter()
         .enumerate()
@@ -474,7 +506,7 @@ struct App {
     highlight_cache: RefCell<Option<(u64, Language, Vec<Vec<crabby_text_editor::Span>>)>>,
     matches_cache: RefCell<Option<(u64, String, bool, bool, bool, Vec<(usize, usize)>)>>,
     outline_cache: RefCell<Option<(u64, usize)>>,
-    bracket_cache: RefCell<Option<(u64, usize, Option<usize>)>>, 
+    bracket_cache: RefCell<Option<(u64, usize, Option<usize>)>>,
 }
 
 impl App {
@@ -916,8 +948,7 @@ impl App {
                 .doc()
                 .find_all(&self.find_query, self.case_sensitive, self.whole_word)
         };
-        *self.matches_cache.borrow_mut() =
-            Some((key.0, key.1, key.2, key.3, key.4, found.clone()));
+        *self.matches_cache.borrow_mut() = Some((key.0, key.1, key.2, key.3, key.4, found.clone()));
         found
     }
 
@@ -992,10 +1023,9 @@ impl App {
                 } else {
                     doc.find_all(&q, cs, ww)
                 };
-                let hidden = doc.folds.hidden_match_count(
-                    &folds,
-                    all.iter().map(|&(ms, _)| doc.line_col(ms).0),
-                );
+                let hidden = doc
+                    .folds
+                    .hidden_match_count(&folds, all.iter().map(|&(ms, _)| doc.line_col(ms).0));
                 self.status = format!("Match {} of {total}", i + 1);
                 if opened > 0 {
                     self.status.push_str(&format!(
@@ -1087,7 +1117,10 @@ impl App {
         } else if saved == 0 {
             "Save all: nothing to save".into()
         } else {
-            format!("Save all: {saved} file{} saved", if saved == 1 { "" } else { "s" })
+            format!(
+                "Save all: {saved} file{} saved",
+                if saved == 1 { "" } else { "s" }
+            )
         };
     }
 
@@ -1688,10 +1721,8 @@ impl App {
                     } else {
                         doc.find_all(&q, cs, ww)
                     };
-                    doc.folds.hidden_match_count(
-                        &folds,
-                        all.iter().map(|&(ms, _)| doc.line_col(ms).0),
-                    )
+                    doc.folds
+                        .hidden_match_count(&folds, all.iter().map(|&(ms, _)| doc.line_col(ms).0))
                 };
                 let n = if self.regex_find {
                     match self.editor.doc_mut().replace_all_regex(&q, &r, cs) {
@@ -3145,8 +3176,8 @@ fn draw(
             app.hits.push_semantic(rect, id, meta.group("Toolbar"));
         }
         let hovered = rect.contains(app.hover);
-        let toggled = (action == Action::Outline && app.outline_open)
-            || (action == Action::Wrap && app.wrap);
+        let toggled =
+            (action == Action::Outline && app.outline_open) || (action == Action::Wrap && app.wrap);
         suite::button_surface(
             &mut p,
             rect,
@@ -3243,7 +3274,7 @@ fn draw(
     // is first segment). Without wrap each line is one row;
     // with wrap a long line occupies several rows and
     // horizontal scrolling is off (scroll_col ignored).
-    let wrap_cols = (((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0)) as usize;
+    let wrap_cols = wrap_cols_for(app, area.width(), gutter_w, mono);
     app.wrap_cols = wrap_cols;
     let mut display_rows: Vec<(usize, usize, usize, bool)> = Vec::new();
     {
@@ -3285,21 +3316,20 @@ fn draw(
         }
         // Line number (first wrapped segment only).
         if first_seg {
-        let num = format!("{}", line_idx + 1);
-        let nw = mono.width(&num, app.font_size - 1.5);
-        mono.draw(
-            &mut p,
-            &num,
-            gutter_w - 12.0 - nw,
-            baseline,
-            app.font_size - 1.5,
-            if line_idx == cur_line {
-                t.text
-            } else {
-                t.text_faint
-            },
-        );
-
+            let num = format!("{}", line_idx + 1);
+            let nw = mono.width(&num, app.font_size - 1.5);
+            mono.draw(
+                &mut p,
+                &num,
+                gutter_w - 12.0 - nw,
+                baseline,
+                app.font_size - 1.5,
+                if line_idx == cur_line {
+                    t.text
+                } else {
+                    t.text_faint
+                },
+            );
         }
         // Fold chevron in the gutter for foldable lines.
         if first_seg && folds.iter().any(|f| f.start_line == line_idx) {
@@ -3393,7 +3423,21 @@ fn draw(
         };
         let mut plain_from = 0usize; // visual col
         let total_v = expanded.chars().count();
+        let seg_end_vcol = if app.wrap {
+            visual_col(line, seg_end.min(line.chars().count()))
+        } else {
+            usize::MAX
+        };
         let draw_run = |p: &mut Painter, from_v: usize, to_v: usize, color: Color| {
+            // In wrap mode draw only this row's segment slice,
+            // starting exactly at the text margin: drawing the
+            // whole line offset by the segment start drifts
+            // because glyph advances are not exactly char_w.
+            let (from_v, to_v) = if app.wrap {
+                (from_v.max(seg_vcol), to_v.min(seg_end_vcol))
+            } else {
+                (from_v, to_v)
+            };
             if to_v <= from_v {
                 return;
             }
@@ -3441,8 +3485,7 @@ fn draw(
         // Caret (on the wrapped segment that contains it).
         let caret_here = !app.wrap
             || (cur_col >= seg_start
-                && (cur_col < seg_end
-                    || (cur_col == seg_end && seg_end >= line.chars().count())));
+                && (cur_col < seg_end || (cur_col == seg_end && seg_end >= line.chars().count())));
         if line_idx == cur_line && caret_here && blink_on && app.focus == Focus::Editor {
             let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
             p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
@@ -3456,8 +3499,7 @@ fn draw(
                 let (l, c) = doc.line_col(sel.head);
                 if l == line_idx
                     && (!app.wrap
-                        || (c >= seg_start
-                            && (c < seg_end || seg_end >= line.chars().count())))
+                        || (c >= seg_start && (c < seg_end || seg_end >= line.chars().count())))
                 {
                     let cx = x0 + visual_col(line, c) as f32 * char_w;
                     p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
@@ -3499,7 +3541,11 @@ fn draw(
             );
         }
         // Folded-block placeholder chip.
-        if let Some(hidden) = doc.folds.placeholder(&folds, line_idx).filter(|_| first_seg) {
+        if let Some(hidden) = doc
+            .folds
+            .placeholder(&folds, line_idx)
+            .filter(|_| first_seg)
+        {
             let label = format!("+{hidden} lines");
             let chip_v = if app.wrap {
                 total_v.min(seg_vcol + wrap_cols)
@@ -4626,6 +4672,15 @@ fn draw(
     }
 }
 
+/// Wrap width in columns for a text area: average glyph
+/// advance, not 'M' width (discovered mono fonts vary enough
+/// that M-width columns overflow on long segments). One
+/// definition for render, ensure-visible and mouse mapping.
+fn wrap_cols_for(app: &App, area_width: f32, gutter_w: f32, mono: &Text) -> usize {
+    let avg = (mono.width("abcdefghijklmnopqrstuvwxyz0123456789", app.font_size) / 36.0).max(1.0);
+    (((area_width - gutter_w - 28.0) / avg).floor().max(8.0)) as usize
+}
+
 /// Keep the caret on screen (vertical + horizontal).
 fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     let area = editor_rect(app, w, h);
@@ -4661,7 +4716,7 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     let digits = format!("{}", app.editor.doc().line_count()).len().max(3);
     let gutter_w = digits as f32 * char_w + 26.0;
     let cols_visible = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
-    app.wrap_cols = cols_visible;
+    app.wrap_cols = wrap_cols_for(app, area.width(), gutter_w, mono);
     let doc = app.editor.doc_mut();
     let (line, col) = doc.line_col(doc.cursor);
     if app.wrap {
@@ -4680,11 +4735,9 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
         loop {
             let mut rows = 0usize;
             for &l in &vis[first_idx..cur_idx] {
-                rows += crabby_text_editor::wrap::wrap_line(doc.line_text(l), cols_visible)
-                    .len();
+                rows += crabby_text_editor::wrap::wrap_line(doc.line_text(l), app.wrap_cols).len();
             }
-            let segs =
-                crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols_visible);
+            let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), app.wrap_cols);
             rows += crabby_text_editor::wrap::segment_for_col(&segs, col);
             if rows < visible || first_idx >= cur_idx {
                 break;
@@ -4733,7 +4786,7 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     let (line, vcol) = if app.wrap {
         // Walk display rows to the clicked row; the click
         // column is relative to that row's segment.
-        let cols = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
+        let cols = wrap_cols_for(app, area.width(), gutter_w, mono);
         let mut remaining = row;
         let mut found = None;
         for &l in &vis[first_idx..] {
@@ -4747,7 +4800,10 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
         }
         found.unwrap_or_else(|| {
             let l = doc.line_count().saturating_sub(1);
-            (l, visual_col(doc.line_text(l), usize::MAX / 2).min(usize::MAX / 2))
+            (
+                l,
+                visual_col(doc.line_text(l), usize::MAX / 2).min(usize::MAX / 2),
+            )
         })
     } else {
         let line = vis
@@ -5692,7 +5748,6 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
         }
     }
 }
-
 
 /// Up/Down in wrap mode move by display row: within the
 /// logical line's segments first, then to the neighbouring

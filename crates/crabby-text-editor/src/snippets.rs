@@ -832,9 +832,7 @@ fn reindent_expanded(mut expanded: Expanded, indent: &str) -> Expanded {
         stop.start = shift(stop.start);
         stop.end = shift(stop.end);
     }
-    let mut text = String::with_capacity(
-        expanded.text.len() + indent.len() * insert_points.len(),
-    );
+    let mut text = String::with_capacity(expanded.text.len() + indent.len() * insert_points.len());
     let mut last = 0;
     for &point in &insert_points {
         text.push_str(&expanded.text[last..point]);
@@ -1427,10 +1425,8 @@ mod tests {
 
     #[test]
     fn expansion_reindents_to_caret_line() {
-        let mut doc = Document::from_path(
-            PathBuf::from("a.rs"),
-            "fn outer() {\n        \n}\n".into(),
-        );
+        let mut doc =
+            Document::from_path(PathBuf::from("a.rs"), "fn outer() {\n        \n}\n".into());
         doc.cursor = doc.offset_of(1, 8);
         doc.anchor = doc.cursor;
         let snippet = Snippet {

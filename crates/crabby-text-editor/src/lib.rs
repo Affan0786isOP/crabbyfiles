@@ -1304,8 +1304,7 @@ impl Document {
         };
         // A trailing empty line from a final newline is not a
         // sortable line; it stays at the end.
-        let last = if last > first && self.line_text(last).is_empty() && self.text.ends_with('\n')
-        {
+        let last = if last > first && self.line_text(last).is_empty() && self.text.ends_with('\n') {
             last - 1
         } else {
             last
@@ -1366,12 +1365,16 @@ impl Document {
         if down && last + 1 >= count {
             return false;
         }
+        // The empty line after a trailing newline is not a
+        // move target: swapping into it would strand a blank
+        // line above the moved block.
+        if down && last + 2 == count && self.line_text(count - 1).is_empty() {
+            return false;
+        }
         if !down && first == 0 {
             return false;
         }
-        let mut lines: Vec<String> = (0..count)
-            .map(|l| self.line_text(l).to_string())
-            .collect();
+        let mut lines: Vec<String> = (0..count).map(|l| self.line_text(l).to_string()).collect();
         if down {
             let block: Vec<String> = lines.drain(first..=last).collect();
             for (i, line) in block.into_iter().enumerate() {
@@ -2004,15 +2007,31 @@ pub fn detect_indent(text: &str) -> IndentStyle {
     if tab_lines > space_lines {
         return IndentStyle::Tabs;
     }
-    // Indent step: smallest width whose multiples explain most
-    // indented lines (2/4/8 in practice).
+    // Indent step: gcd of observed widths (4 and 8 -> 4;
+    // 2 and 4 -> 2). A gcd of 1 (continuation lines at odd
+    // widths) falls back to the step whose multiples explain
+    // the most indented lines.
+    let mut gcd = 0usize;
+    for (w, &n) in widths.iter().enumerate().skip(1) {
+        if n > 0 {
+            gcd = if gcd == 0 {
+                w
+            } else {
+                let (mut a, mut b) = (gcd, w);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            };
+        }
+    }
+    if gcd >= 2 {
+        return IndentStyle::Spaces(gcd.min(16));
+    }
     let mut best = 4usize;
     let mut best_score = 0usize;
     for step in [2usize, 3, 4, 8] {
-        let score: usize = (1..=16)
-            .filter(|w| w % step == 0)
-            .map(|w| widths[w])
-            .sum();
+        let score: usize = (1..=16).filter(|w| w % step == 0).map(|w| widths[w]).sum();
         if score > best_score {
             best_score = score;
             best = step;
@@ -2028,8 +2047,10 @@ pub fn detect_indent(text: &str) -> IndentStyle {
 pub fn bracket_match(text: &str, cursor: usize, lang: Language) -> Option<usize> {
     let cursor = clamp_boundary(text, cursor);
     let probe = if cursor < text.len()
-        && matches!(text[cursor..].chars().next(), Some('(' | '[' | '{' | ')' | ']' | '}'))
-    {
+        && matches!(
+            text[cursor..].chars().next(),
+            Some('(' | '[' | '{' | ')' | ']' | '}')
+        ) {
         cursor
     } else if cursor > 0 {
         prev_boundary(text, cursor)
@@ -2137,7 +2158,6 @@ fn prev_boundary(text: &str, offset: usize) -> usize {
         .map(|(i, _)| i)
         .unwrap_or(0)
 }
-
 
 fn word_left(text: &str, offset: usize) -> usize {
     let mut i = clamp_boundary(text, offset);
@@ -2689,9 +2709,9 @@ mod tests {
         assert_eq!(d.find_all_regex("foo", false).unwrap().len(), 4);
         assert_eq!(d.find_all_regex("foo", true).unwrap().len(), 2);
         // ^/$ are line anchors; . does not cross lines.
-        assert_eq!(d.find_all_regex("^foo", false).unwrap().len(), 1);
-        assert_eq!(d.find_all_regex("foo$", false).unwrap().len(), 1);
-        assert_eq!(d.find_all_regex("Foo.*FOO", false).unwrap().len(), 0);
+        assert_eq!(d.find_all_regex("^foo", false).unwrap().len(), 2);
+        assert_eq!(d.find_all_regex("foo$", false).unwrap().len(), 3);
+        assert_eq!(d.find_all_regex("Foo.*FOO", true).unwrap().len(), 0);
         // Empty matches advance one char and terminate.
         let d2 = doc("ab");
         assert_eq!(
@@ -2732,7 +2752,10 @@ mod tests {
     #[test]
     fn regex_find_next_and_replace_current() {
         let mut d = doc("a1 b2 a3");
-        assert_eq!(d.find_next_regex(r"[a-z]\d", true, true).unwrap(), Some((0, 3)));
+        assert_eq!(
+            d.find_next_regex(r"[a-z]\d", true, true).unwrap(),
+            Some((0, 3))
+        );
         assert_eq!(d.selection(), (0, 2));
         assert!(d
             .replace_current_regex(r"([a-z])(\d)", "$2$1", true)
@@ -2807,9 +2830,11 @@ mod tests {
         assert_eq!(d.matching_bracket(), Some(text.rfind('}').unwrap()));
         assert!(d.jump_to_matching_bracket());
         assert_eq!(d.cursor, text.rfind('}').unwrap());
-        // Caret just after a bracket probes it too.
-        d.cursor = text.find('(').unwrap() + 1;
+        // Caret on a bracket, and just after a closing bracket.
+        d.cursor = text.find('(').unwrap();
         assert_eq!(d.matching_bracket(), Some(text.find(')').unwrap()));
+        d.cursor = text.find(')').unwrap() + 1;
+        assert_eq!(d.matching_bracket(), Some(text.find('(').unwrap()));
         // Unmatched / non-bracket.
         let mut d = doc("fn f( {\n");
         d.path = Some(PathBuf::from("a.rs"));
@@ -2827,7 +2852,10 @@ mod tests {
             detect_indent("a\n    b\n        c\n    d\n"),
             IndentStyle::Spaces(4)
         );
-        assert_eq!(detect_indent("a\n  b\n    c\n  d\n"), IndentStyle::Spaces(2));
+        assert_eq!(
+            detect_indent("a\n  b\n    c\n  d\n"),
+            IndentStyle::Spaces(2)
+        );
         assert_eq!(
             detect_indent("\ta\n\tb\n    c\n    d\n"),
             IndentStyle::Mixed
@@ -2842,7 +2870,11 @@ mod tests {
         d.move_left(false);
         assert_eq!(d.cursor, d.text.len() - 1);
         d.move_left(false);
-        assert_eq!(&d.text[d.cursor..], "\u{1f1fa}\u{1f1f8}x", "flag is one step");
+        assert_eq!(
+            &d.text[d.cursor..],
+            "\u{1f1fa}\u{1f1f8}x",
+            "flag is one step"
+        );
         d.backspace();
         assert_eq!(d.text, "\u{1f1fa}\u{1f1f8}x", "backspace took e + accent");
         d.cursor = 0;

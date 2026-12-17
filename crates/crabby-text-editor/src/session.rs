@@ -250,6 +250,9 @@ impl SessionState {
 ",
             u8::from(self.outline_open)
         ));
+        if self.wrap {
+            out.push_str("wrap\t1\n");
+        }
         let active = if tabs.is_empty() {
             0
         } else {
@@ -261,11 +264,12 @@ impl SessionState {
         ));
         if !self.find.is_default() && self.find.within_caps() {
             out.push_str(&format!(
-                "find	{}	{}	{}	{}	{}	{}
+                "find	{}	{}	{}	{}	{}	{}	{}
 ",
                 u8::from(self.find.open),
                 u8::from(self.find.case_sensitive),
                 u8::from(self.find.whole_word),
+                u8::from(self.find.regex),
                 self.find
                     .current_match_start
                     .map(|n| n.to_string())
