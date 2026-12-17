@@ -237,6 +237,15 @@ app, the testing still owed before the app can be called done.
       statistics, unit conversion incl. Frequency) against a
       reference calculator
 - [ ] Accessibility live region with a real screen reader
+- [ ] Whole-app run owed tests: i18n catalog completeness +
+      GUI wiring, ui-* persistence roundtrip/default store,
+      live-region announcement politeness, new unit
+      categories + temperature difference, programmer
+      rotate/arithmetic-shift/shift-count, analysis
+      overflow/caps/outliers/regression-r, date/finance/
+      distribution depth, graph tangential roots/endpoint
+      intersections/improper integrals, agent extended
+      actions, engine erf/sinc/lgamma/mod/rem
 
 ### Clock (Remy)
 
