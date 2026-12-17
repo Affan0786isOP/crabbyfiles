@@ -102,6 +102,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   armed) and Light/Dark/Glass screenshots for those plus the
   existing tag-entry state — Notes 36 to 45 shots, gallery
   1090 to 1099. Screenshot states only; no behaviour change.
+### Added (Clock screenshot states, 2026-12-17)
+- **Clock**: three new QA render states
+  (`CRABBY_CLOCK_RENDER_STATE=world-sorted|timer-finished|focus-finished`)
+  driven through the real sort activation and tick/poll paths,
+  with Light/Dark/Glass screenshots
+  `screenshots/apps/clock/clock-{world-sorted,timer-finished,focus-finished}-*.png`
+  (Clock 27 to 36 shots, gallery 1090 to 1099). Screenshot
+  states only; no behaviour change, no new dependencies.
 
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
