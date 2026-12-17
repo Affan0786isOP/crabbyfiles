@@ -1149,14 +1149,13 @@ fn rar_entry_views(
             }
             if let Some(reason) = e.unsupported_reason() {
                 // Name the refused feature in the listing, the
-                // same reason read/integrity/extract report.
+                // same reason read/integrity/extract report. A
+                // decryptable encrypted entry has no reason: it
+                // prompts for its password instead.
                 detail.push_str(", lists only: ");
                 detail.push_str(reason);
             } else if e.method != 0 && !e.is_readable() && !e.encrypted {
                 detail.push_str(", compressed entry lists only");
-            }
-            if e.encrypted && e.method != 0 && !e.is_decryptable() {
-                detail.push_str(", encrypted compressed entry lists only");
             }
             if e.blake2sp().is_some() {
                 detail.push_str(", BLAKE2sp hash");

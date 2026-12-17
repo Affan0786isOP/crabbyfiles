@@ -7,6 +7,39 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
+- **Archive**: split-volume RAR compressed/encrypted depth,
+  reconciled with main's RAR encryption. Compressed entries
+  spanning volumes are proven at every packed-stream cut
+  point in both generations (RAR5 and RAR4 version-29:
+  fragments reassemble, then decode, including empty/1-byte
+  outer fragments and three-volume extract). Decryptable
+  encrypted entries (RAR5 AES-256 / RAR4 AES-128, stored or
+  non-solid compressed, split or not) keep decrypting with a
+  password and now ask for it by generation; entries a
+  password cannot help with (solid, malformed/unknown-version
+  encryption record, implausible KDF count, unknown unpacked
+  size, pre-AES, saltless) refuse by exact combination —
+  RAR5/RAR4, split/unsplit, stored/compressed — via
+  `RarEntry::unsupported_reason`, so listing detail, read,
+  integrity and extract agree, and a lone such fragment names
+  the feature rather than a missing volume (a lone decryptable
+  fragment names the split). Header-encrypted volumes without
+  a password name their generation and, when a volume set was
+  supplied or sequenced from disk, the split-volume set —
+  still password-required, since with the password they
+  decrypt. Fragment continuity also compares reserved
+  compression flags and the unknown-size flag (encryption
+  record/salt comparison already landed on main); mismatched
+  continuations refuse to merge. A malformed RAR5 encryption
+  record still lists as encrypted (main's listing resilience)
+  and now refuses precisely on read. Fixtures are synthetic
+  spec-shaped headers with placeholder ciphertext; no
+  WinRAR-produced archive is claimed. Honest limits: solid,
+  PPMd/VM-filter, pre-AES and RAR 7.0 entries remain
+  list-only; no RAR writing. No UI layout/rendering change,
+  no new dependencies.
+
 ### Integrated (chief round 12, 2026-12-17)
 - **Chief integration**: round-11 staging (ten depth
   branches + worker PRs #64/#66 union-merged, #65
