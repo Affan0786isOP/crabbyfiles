@@ -92,7 +92,12 @@ right; click an entry to reuse its result.
   persist in the store file alongside history/memory.
 - Date & Stats: Gregorian date difference/breakdown, add-days,
   fixed-rate loan payment, and dataset statistics (mean,
-  median, mode, quartiles, population/sample stdev).
+  median, mode, quartiles, population/sample stdev,
+  P10/P90/P99 percentiles, 10% trimmed mean, median absolute
+  deviation, standard error of the mean, Spearman rank
+  correlation vs index; the analysis library also has
+  weighted mean, skewness/kurtosis, covariance, histogram,
+  outliers, normal/binomial helpers).
 
 ## Honest limits
 
