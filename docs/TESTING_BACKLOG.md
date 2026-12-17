@@ -232,10 +232,15 @@ app, the testing still owed before the app can be called done.
 - [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
       scrolling catalog, category filter, channel dialog and
       rollback consent; AT-SPI tree is model-tested only
-- [ ] Suite-app i18n: Store strings are English-only like the
-      other suite apps (no suite i18n framework exists yet;
-      Explorer catalogs do not cover suite apps). Needs the
-      framework plus a native-speaker pass per language
+- [x] Suite-app i18n (Leap-1): Store chrome depth sections
+      (nav/categories, catalog, detail/install-plan,
+      updates/library, channel/policy) localized en/es/fr/de
+      and wired painted + semantic; locale-fr trio rendered
+- [ ] Store i18n remainder: catalog app content, release
+      notes, manifest/plan step detail, chip labels and
+      engine status/error text stay English; native-speaker
+      pass owed per language; ar/ru/ja + partial languages
+      not started for Store
 - [ ] Large-artifact behavior: 512 MiB download/stage/install,
       delta creation index memory on real-size binaries, and
       library audit over many large artifacts (UI-thread audit
@@ -516,12 +521,23 @@ app, the testing still owed before the app can be called done.
 
 ### Clipboard (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run:
+      fmt clean, 65 lib + 14 bin tests, insights Light/Dark/
+      Glass recaptured and visually verified, gallery exact
+      1702 after merging main; affected crabby-search 28 +
+      crabby-agent 68 tests)
 - [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
       images, files) copy in Crabby, paste in other apps and
       vice versa
 - [ ] Sensitive-entry handling: never bulk-revealed, excluded
       from Search provider; backup-store recovery after corruption
+- [x] Whole-app run owed tests: sensitivity false negatives
+      (DB_PASSWORD / oauth_client_secret / X-Api-Key / long
+      pure-alpha bearer) with false-positive guards; hostile
+      transform corpus (no panic, output caps enforced during
+      generation); agent pin/clear-sensitive/stats + search
+      grammar parity; persist byte-budget save refusal;
+      GUI cap-drop status, reveal auto-hide, clear-all confirm
 
 ## Firewall bundle (2026-12-17)
 

@@ -52,7 +52,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::{
-    classify, looks_sensitive, Entry, History, Source, DEFAULT_CAP, MAX_ENTRY_BYTES,
+    classify, looks_sensitive, Entry, History, Source, DEFAULT_BYTE_BUDGET, DEFAULT_CAP,
+    MAX_ENTRY_BYTES,
 };
 
 /// Header written by current versions.
@@ -396,6 +397,7 @@ fn validate_writable(history: &History) -> Result<(), String> {
     let mut texts = std::collections::HashSet::new();
     let mut written = 0usize;
     let mut unpinned = 0usize;
+    let mut unpinned_bytes = 0usize;
     for e in &history.entries {
         if e.sensitive || looks_sensitive(&e.text) {
             continue;
@@ -412,6 +414,7 @@ fn validate_writable(history: &History) -> Result<(), String> {
         written += 1;
         if !e.pinned {
             unpinned += 1;
+            unpinned_bytes = unpinned_bytes.saturating_add(e.text.len());
         }
     }
     if written > MAX_STORE_ENTRIES {
@@ -419,6 +422,9 @@ fn validate_writable(history: &History) -> Result<(), String> {
     }
     if unpinned > DEFAULT_CAP {
         return refuse("more unpinned entries than the history cap keeps on reload");
+    }
+    if unpinned_bytes > DEFAULT_BYTE_BUDGET {
+        return refuse("more unpinned text bytes than the byte budget keeps on reload");
     }
     Ok(())
 }
@@ -1209,6 +1215,32 @@ mod tests {
             "previous store untouched"
         );
         assert!(!backup_path(&path).exists(), "backup not clobbered");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_refuses_unpinned_bytes_over_budget() {
+        // Hand-built history bypassing model caps: unpinned
+        // bytes past the reload byte budget would be evicted
+        // on load, so the save must refuse up front.
+        let path = temp_store("byte-budget-save");
+        let mut h = History::default();
+        let chunk = "y".repeat(crate::model::MAX_ENTRY_BYTES - 16);
+        for i in 0..65u64 {
+            h.entries.push(Entry {
+                id: i + 1,
+                text: format!("{i:04}{chunk}"),
+                kind: crate::model::EntryKind::Text,
+                pinned: false,
+                created_unix: i as i64,
+                source: Source::Manual,
+                sensitive: false,
+                copy_count: 0,
+            });
+        }
+        let err = save_history(&h, &path).unwrap_err();
+        assert!(err.contains("byte budget"), "{err}");
+        assert!(!path.exists(), "nothing written");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
