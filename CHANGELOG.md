@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Calendar keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Calendar**: adopted `SuiteA11y` over a semantic hit
+  registry rebuilt each draw in Tab order (theme/view
+  radios, search, toolbar, mini-calendar days, calendar
+  visibility checkboxes, upcoming reminders, sync/week-start,
+  visible month/week/day/agenda days and events, search
+  results, reminder banner), replacing manual click
+  geometry: pointer, Tab/Shift+Tab traversal with visible
+  ring, roving-group arrows (spatial day grids; selection
+  follows focus for theme/view/days only), Alt mnemonics,
+  Enter/Space and AT Action/EditableText/Selection commands
+  all route through one `activate` path, and the audited
+  tree is published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Dialogs (event form
+  with steppers/unit cyclers, event detail, CalDAV with
+  conflict resolution) are modal in the registry with
+  focus-on-open and return-focus-on-close; the CalDAV
+  password name carries only its character count. Legacy
+  arrows/PageUp/PageDown/Home/type-to-search/Ctrl+N are
+  preserved outside roving groups. High-contrast palette
+  honoured. Light/Dark/Glass
+  `apps/calendar/calendar-a11y-focus-*.png` (gallery
+  1090 to 1093, Calendar 36 to 39). Honest limit: no real
+  Orca/AT-SPI desktop verification; issue #9 stays open.
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
