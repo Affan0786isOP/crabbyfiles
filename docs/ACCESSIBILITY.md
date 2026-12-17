@@ -333,6 +333,36 @@ wired into the surfaces instead of sitting beside them:
   reader has verified any of it. Screenshots:
   `screenshots/apps/backup/backup-a11y-focus-{light,dark,glass}.png`.
 
+- **Crabby Store** (agent/store-a11y, following the
+  Clock/Notes/Backup pattern): adopted `SuiteA11y` over a
+  semantic hit registry rebuilt each frame in Tab order —
+  search text field, nav views as a roving list (Updates
+  carries its pending count), visible app cards/rows (name,
+  category, version, availability, install state, tagline)
+  as a roving list with per-app action buttons naming their
+  app, detail Back/action/Uninstall with summary/About/facts
+  labels, Check for updates (disabled while checking), the
+  update-channel button, Library Verify/Reclaim (two-step
+  arm state announced) with the integrity-audit summary
+  label, and the status bar. Tab/Shift+Tab
+  traverse with a visible ring, arrows move within the nav /
+  app-list / channel groups (selection follows focus; Enter
+  opens the focused app), Alt+F/B/C/U mnemonics, Ctrl+F
+  focuses search, Enter/Space and AT Action/Focus/Selection/
+  EditableText (search) commands activate through the same
+  path as pointer clicks, and the audited tree is published
+  to the AT-SPI bridge on Unix (`CRABBY_A11Y_DISABLE=1` opts
+  out). The update-channel dialog is modal in the registry
+  with focus-on-open and return-on-close, rollback consent
+  checkboxes carry checked state, and the suite palette
+  (buttons, nav rows, dialog) honours high contrast / reduced
+  transparency. The legacy invisible detail-Uninstall click
+  target is gone; Uninstall registers only while painted.
+  Honest limits: only visible cards/rows are in the tree,
+  detail text is summary labels, search has no caret/
+  selection interface, and no real screen reader (Orca/
+  AT-SPI desktop, Narrator, VoiceOver) has verified any of it.
+
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
 claims it.

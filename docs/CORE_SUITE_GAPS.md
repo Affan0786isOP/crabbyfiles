@@ -1395,6 +1395,35 @@ nothing here claims real-Windows/Mac proof.
   no real Windows/Mac/server/screen-reader proof; Linux
   VM + CI only.
 
+## Closed 2026-12-17 (Store a11y, issue #9)
+
+- Store: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes/Backup pattern (SuiteA11y): semantic hit
+  registry in Tab order (search text field, nav views with
+  pending-update count, visible app cards/rows with category/
+  version/availability/install-state facts, per-app action
+  buttons naming their app, detail Back/action/Uninstall
+  with summary/About/facts labels, Check for updates with
+  honest disabled-while-checking, update-channel button,
+  Library Verify/Reclaim buttons (two-step arm state
+  announced) with the integrity-audit summary label,
+  status bar), Tab/Shift+Tab traversal with visible ring,
+  roving-group arrows with selection following focus (Enter
+  opens the focused app), Alt+F/B/C/U mnemonics, Ctrl+F
+  search focus, modal update-channel dialog with rollback
+  consent checkboxes, focus-on-open and return-on-close,
+  Enter/Space plus AT Action/Focus/Selection/EditableText
+  (search) commands through the same activate path as
+  pointer clicks, tree published to the AT-SPI bridge on
+  Unix, suite palette honours high contrast / reduced
+  transparency. The legacy invisible detail-Uninstall click
+  target is removed. Not verified with a real screen reader;
+  only visible cards/rows are in the tree, detail text is
+  summary labels, search has no caret/selection interface.
+  Light/Dark/Glass `apps/store/store-a11y-focus-*.png`
+  (Store 24 to 27, gallery 1324 to 1327 merged onto
+  round-10 main).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1488,19 +1517,21 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1324 PNGs after chief
-   integration round 10 + worker PR #63 (2026-12-17),
-   index counts recounted against disk, all 1324 PNGs
+6. Screenshot coverage: gallery 1327 PNGs after chief
+   integration round 10 + worker PR #63 + Store a11y
+   trio (2026-12-17),
+   index counts recounted against disk, all 1327 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
    duplicate). Per-app counts: Notes 57, Clock 48,
    Clipboard 45, Terminal 51, Task Manager 42, Paint 42,
    Text Editor 46, Calculator 18, Image Viewer 27,
-   Store 24, Browser 80, Calendar 51, Archive 40,
+   Store 27, Browser 80, Calendar 51, Archive 40,
    Backup 33, Office 51, Media 40. New Light/Dark/Glass
    trios this round: Explorer archive-password/
    archive-password-error, Terminal find-no-matches/
-   shell-exited/truecolor.
+   shell-exited/truecolor; Store a11y-focus trio
+   (store-a11y-focus-{light,dark,glass}).
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
