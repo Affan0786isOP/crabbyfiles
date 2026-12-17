@@ -2994,6 +2994,8 @@ pub struct AacFrameIndex {
     /// delta that is not one frame of samples, a zero-size
     /// frame, fragment samples not indexed), capped.
     pub warnings: Vec<String>,
+    /// PCE from first access unit when config is 0.
+    pub program_config: Option<crate::aac_spectral::AacProgramConfig>,
 }
 
 impl AacFrameIndex {
@@ -3032,13 +3034,20 @@ impl AacFrameIndex {
         }
         (self.total_bytes as f64 * 8.0 / self.duration_secs) as u32
     }
-    /// Output format: the SBR/PS extension rate when the
-    /// config declares one, else the core rate; channels
-    /// are 0 when the layout is program-config-defined.
+    pub fn resolved_channels(&self) -> Option<u16> {
+        self.config
+            .channels
+            .or_else(|| {
+                self.program_config
+                    .as_ref()
+                    .map(|p| p.channel_count() as u16)
+            })
+            .filter(|&c| c > 0)
+    }
     pub fn format(&self) -> crate::decoder::AudioFormat {
         crate::decoder::AudioFormat {
             sample_rate: self.config.output_sampling_frequency(),
-            channels: self.config.channels.unwrap_or(0),
+            channels: self.resolved_channels().unwrap_or(0),
         }
     }
 
@@ -3295,7 +3304,17 @@ pub fn index_aac_frames(data: &[u8]) -> Result<AacFrameIndex> {
         });
     }
     let total_samples = frames.len() as u64 * samples_per_frame;
+    let program_config = if config.channel_configuration == 0 {
+        frames.first().and_then(|f| {
+            let r = f.byte_range();
+            data.get(r.start as usize..r.end as usize)
+                .and_then(crate::aac_spectral::scan_program_config)
+        })
+    } else {
+        None
+    };
     Ok(AacFrameIndex {
+        program_config,
         config,
         track_id: track.id,
         timescale: track.timescale,
@@ -3394,7 +3413,7 @@ impl Mp4AacDecoder {
         c.audio_object_type == 5
             && c.core_audio_object_type == Some(2)
             && c.extension_sampling_frequency == Some(c.sampling_frequency.saturating_mul(2))
-            && matches!(c.channels, Some(1) | Some(2))
+            && matches!(self.index.resolved_channels(), Some(1) | Some(2))
     }
     /// Most recent concealed SBR failure, when one occurred.
     pub fn sbr_error(&self) -> Option<&str> {
@@ -3455,7 +3474,7 @@ impl Mp4AacDecoder {
                 config.codec_label()
             ));
         }
-        match config.channels {
+        match self.index.resolved_channels() {
             Some(1) | Some(2) => {}
             Some(ch) => {
                 return Some(format!(
@@ -3466,9 +3485,9 @@ impl Mp4AacDecoder {
             }
             None => {
                 return Some(
-                    "MP4/M4A AAC-LC with program-config-defined layout is not \
-                     implemented yet (access units are indexed for \
-                     duration/seek)"
+                    "MP4/M4A AAC-LC channel_configuration 0 without a \
+                     leading program config element: layout unknown \
+                     (access units are indexed for duration/seek)"
                         .into(),
                 );
             }

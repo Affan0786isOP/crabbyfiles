@@ -20,6 +20,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   depth/overnight4 trios removed, import/library/scale
   trios recaptured. Limits: no network sync protocol, sync
   folder not encrypted by the app, screen-reader proof owed.
+### Media Leap-1 finalization (2026-12-17)
+- **Media**: PCE channel_configuration 0 wired into ADTS +
+  MP4/M4A format reporting and mono/stereo synthesis
+  (`scan_program_config`, layout label); En/Fr/De/Es chrome
+  i18n (`--locale`) + locale-fr trio; manifest codec list /
+  long description / honest limits finalized; README truth
+  for AAC/H.264. CCE and SILK remain named gaps.
+
+### Archive Leap 1 bundle (2026-12-17)
+- **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
+  `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model
+  errors verbatim), manifest finalized (associations aligned
+  with packaging catalog incl. tgz/cbz + full MIME set,
+  honest limits: RAR extraction-only, no encrypted writer,
+  interop unproven, unsigned) with generated
+  `apps/archive/generated/{website-page,listing-metadata}.json`,
+  Linux desktop entry aligned with suite catalog
+  (MimeType, `Exec %F`, Crabby Archive name).
+
 ### Viewer Leap 1 finalization (2026-12-17)
 - **Image Viewer**: ICC A2B0 LUT profiles (lut8/lut16, XYZ/Lab
   PCS) now convert to sRGB; chrome i18n en/fr/de/es
