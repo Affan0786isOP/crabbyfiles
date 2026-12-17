@@ -490,3 +490,8 @@ app, the testing still owed before the app can be called done.
       release; no C/framework/webview regression
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
+
+- [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
+  screen-reader bridge over `access::describe_view`; follow mode
+  on journald (sd-journal) instead of F5 refresh; local-time
+  journal timestamps with a timezone database.
