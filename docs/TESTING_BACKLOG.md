@@ -63,15 +63,6 @@ app, the testing still owed before the app can be called done.
       companion (BLE/QR/PIN accept, encrypted transfer, resume)
 - [ ] macOS: Finder/FSEvents/Retina/IME/Gatekeeper on a real Mac
 - [ ] Linux Wayland compositor run (X11/Xvfb evidence only)
-- [ ] Leap-1 finalization (chief/explorer-leap1): manifest
-      owner decisions (package-id rename, accent vs icon bg,
-      long listing copy, default-handler claims, signing)
-- [ ] Leap-1: icon size generation (ico/icns/png) from
-      assets/icons/suite/crabby-files.svg via manifest pipeline
-- [ ] Leap-1: depth Settings section labels in partial
-      languages (hi/pt/zh/ko/it fall back to English)
-- [ ] Leap-1: screen-reader pass over Settings depth sections
-      with localized labels (VM tree evidence only)
 
 ### Browser (chief)
 
@@ -184,6 +175,13 @@ app, the testing still owed before the app can be called done.
 
 ### Office (chief)
 
+- [ ] Leap-1 finalization (2026-12-17): office.* bus verbs run
+      over in-process demo models in register_suite; live
+      host-state wiring (running window's documents) and
+      capability-grant UX owed; manifest generated JSON drift
+      is checked by app_manifest.py check (CI wiring owed if
+      absent); accent color + file-association defaults await
+      owner confirmation; long description owner-fill-in
 - [ ] Standard end gate for the completed app
 - [ ] Whole-app run (2026-12-17) owed: real screen-reader pass
       over the new SuiteA11y semantics/focus/AT commands;
@@ -237,18 +235,6 @@ app, the testing still owed before the app can be called done.
 
 ## Tejaswi lane
 
-### Services (Tejaswi, system-tools bundle)
-
-- [ ] Standard end gate for the completed app
-- [ ] Real systemd host: start/stop/restart/enable/disable a
-      disposable unit end-to-end (VM has no running systemd;
-      offline unit-file + /proc listing is what ran here)
-- [ ] Windows SCM and macOS launchd on real hardware
-- [ ] Screen-reader semantics proof (Tab focus ring + status
-      announcements are visual/text only so far)
-- [ ] User units (`systemctl --user`), template instances,
-      socket/timer units, journal tail — not covered yet
-
 ### Media (Tejaswi)
 
 - [ ] Standard end gate for the completed app
@@ -277,7 +263,6 @@ app, the testing still owed before the app can be called done.
 
 ### PDF (Tejaswi)
 
-- [x] Inline filespecs, cross-run search rects, chrome i18n (Leap-1)
 - [ ] Standard end gate for the completed app
 - [ ] Acrobat-produced corpus (hard wall: no Acrobat on the VM)
       and a true hybrid `/XRefStm` producer file
@@ -353,9 +338,6 @@ app, the testing still owed before the app can be called done.
 
 ### Task Manager (Tejaswi)
 
-- [x] Leap-1 finalization end gate 2026-12-17: i18n depth
-      (actions/confirmations/headers/search/startup labels
-      En/Fr/De/Es), manifest finalized, locale-fr renders
 - [ ] Standard end gate for the completed app
 - [ ] Real-Windows proof: NT process sampler, network/disk I/O
       counters (GetIfTable2 + IOCTL_DISK_PERFORMANCE),
@@ -364,25 +346,6 @@ app, the testing still owed before the app can be called done.
       disk statistics — compile-checked only, never run on a Mac
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
       Run keys) on each real OS
-
-### Security Center (Tejaswi, next-phase system tools)
-
-- [ ] Backup-signal probe against a real Crabby Backup jobs file +
-      destination history (configuration-only limit stands until
-      history is read). Fixture tests done 2026-12-17
-      (none/empty/disabled/manual/scheduled) in crabby-security
-      52 lib tests passing.
-- [ ] ClamAV signature freshness on a host with ClamAV installed
-      (fresh + stale databases). Fixture bands unit-tested
-      2026-12-17; screenshot overview shows the no-engine state.
-- [ ] Agent bus `security.health` / `security.recommendations`
-      grant/refusal flow end-to-end through a host transport.
-- [ ] i18n chrome (En/Es/Fr/De) visual pass; probe evidence stays
-      English by design. Native-speaker review owed.
-- [ ] Screen-reader proof (AT-SPI/Narrator/VoiceOver) for semantic
-      hits, focus order, modal containment, live announcements.
-- [ ] Vault master-password GUI entry; SHA-1 TOTP; per-app
-      permission enumeration; IPC transport for write scopes.
 
 ### Recovery (Tejaswi, system-tools bundle)
 
@@ -510,23 +473,6 @@ app, the testing still owed before the app can be called done.
       typed-phrase destructive confirmation for agent actions
 - [ ] Backend rule-reorder apply design (analysis-only today)
 
-## Settings / Control Panel bundle (2026-12-17, chief)
-
-- [x] End gate 2026-12-17: fmt clean; foundation 108,
-      crabby-shell 407+5, crabby-agent lib 24 + integration
-      suites passed; CLI export/search/applets/import/history
-      smoke (sensitive refused); bundle-{i18n-es,search,applets}
-      Light/Dark/Glass trios visually verified, gallery exact
-      (1832 at author gate; 1838 after union with #234)
-- [ ] Real Windows/Mac/Linux: applet sibling launches, deep-link
-      category switches, export/import round-trip on a real
-      profile, history file permissions
-- [ ] Per-module row-body i18n beyond category/chrome labels
-      (es/fr/de/pt landed; hi/ja/ar/ru/zh/ko/it/nl/pl/tr/uk/id
-      catalogues still owed, English fallback today)
-- [ ] Screen-reader pass (Orca/UIA/VoiceOver) over Settings
-      sidebar/search/applet rows; keyboard-only applet activation
-
 ### Disk Management (diskmgmt bundle)
 - [ ] GPT/MBR probe against real disks + sgdisk/fdisk cross-check (synthetic fixtures only so far)
 - [ ] 4K-sector GPT, hybrid MBR, backup-header recovery cases
@@ -581,8 +527,3 @@ app, the testing still owed before the app can be called done.
       Windows toast/macOS UNUserNotificationCenter transport,
       AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
       screenshot trio visual QA
-
-- [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
-  screen-reader bridge over `access::describe_view`; follow mode
-  on journald (sd-journal) instead of F5 refresh; local-time
-  journal timestamps with a timezone database.
