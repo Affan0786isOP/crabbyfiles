@@ -30,13 +30,14 @@ help, the JSON API (`"antivirus": false`) and this document.
 
 | Area | State |
 | --- | --- |
-| Protection overview | Firewall, updates, disk encryption, account sign-in, app permissions, agent API, malware scanning — weighted score, grade, worst-first recommendations |
+| Protection overview | Firewall, updates, disk encryption, account sign-in, app permissions, agent API, malware scanning, kernel hardening, backup — weighted score, grade, worst-first recommendations |
 | Firewall probe | ufw enable state from `/etc/ufw/ufw.conf`; firewalld/nftables/iptables presence is reported as not-verified (rules need admin rights) |
 | Updates probe | apt stamp age, pending-reboot flag, auto-upgrades config; other package managers detected, freshness not yet probed |
 | Disk encryption | LUKS volumes via `/sys/block/*/dm/uuid` `CRYPT-` targets; BitLocker/FileVault not probed yet (labeled) |
 | Account | root sign-in and gdm/lightdm autologin are verified findings; password/lock/2FA labeled not-verified |
 | App permissions | Flatpak/Snap runtime + app counts; individual grants not enumerated yet (labeled) |
-| Scan | ClamAV detection (`clamdscan`/`clamscan` + `--version`), real scan of a chosen/dropped file, engine-scoped verdicts, `--scan` exit code 3 on detection |
+| Backup signal | Aggregated from the Crabby Backup jobs file (`CRABBY_BACKUP_JOBS`, else XDG/APPDATA/`~/.config/crabby/backup-jobs.txt`): no file = Not verified, no/disabled/manual-only jobs = Needs attention, enabled+scheduled = still Not verified (configuration is not proof of a successful run; destination history is not read) |
+| Scan | ClamAV detection (`clamdscan`/`clamscan` + `--version`), real scan of a chosen/dropped file, engine-scoped verdicts, `--scan` exit code 3 on detection; signature freshness probed from the newest daily/main/bytecode database mtime in standard ClamAV dirs (≤2 days fresh, 3–7 attention, >7 at risk, none found = not verified) |
 | Hash | Streamed SHA-256, `--hash FILE`, drop-a-file in the GUI |
 | Quarantine | Real move into a quarantine dir under a hash name, `0600` + no execute bits on unix, copy verified by re-hash before the original is removed, restore/delete state machine, system paths and directories refused, tab-escaped persistence format |
 | Privacy toggles | Model with locked product promises (no telemetry, audit logging always on), opt-in crash reports, update checks, nearby discoverable, agent-API master switch; system settings are labeled "model only" and do not claim to apply |
@@ -59,9 +60,17 @@ crabby-security --scan FILE                         # hash + ClamAV if installed
 crabby-security --render out.png [--page overview|scan|privacy|agent|vault] [--theme ...]
 ```
 
-Env: `CRABBY_SEC_THEME`, `CRABBY_SEC_RENDER`. Keys: `1`–`5` switch
-pages, `R`/`F5` re-checks, `Esc` closes dialogs. Dropping a file on
-the window hashes/scans it.
+Env: `CRABBY_SEC_THEME`, `CRABBY_SEC_RENDER`, `CRABBY_LOCALE`.
+`--locale en|es|fr|de` localizes the window chrome (title, pages,
+category/status labels, subtitles); probe detail/evidence text
+stays English because it names files/commands verbatim. Keys:
+`1`–`5` switch pages, `R`/`F5` re-checks, `Esc` closes dialogs,
+`Tab`/`Shift+Tab`/arrows move keyboard focus (SuiteA11y semantic
+hits with names/roles/states, roving nav/theme groups, modal
+focus containment, status announcements via live region),
+`Enter`/`Space` activate the focused control through the same
+click path as the pointer. Dropping a file on the window
+hashes/scans it.
 
 ## Agent API shape
 
@@ -76,10 +85,15 @@ host/transport must call first: it resolves the catalog action,
 denies unknown actions, and audit-logs allow/confirm/deny alike;
 only `Allow` may proceed (`NeedsConfirmation` is not a token and
 must not be treated as covering a different action/target). The
-JSON payload renderers (`api_status`, `api_list_checks`,
-`api_list_actions`, `api_audit_tail`) are host-internal and do not
+JSON payload renderers (`api_status`, `api_health`,
+`api_list_checks`, `api_recommendations`, `api_list_actions`,
+`api_audit_tail`) are host-internal and do not
 check permissions themselves — never expose them directly as
-agent/MCP tools. There is no socket/IPC/MCP transport yet, and no
+agent/MCP tools. On the agent bus (`crabby-agent`) the read verbs are dispatched:
+`security.actions/evaluate/status/checks/health/recommendations/audit`
+(health/recommendations refuse until the same read scopes are
+granted; `healthy` is never true while anything is unverified).
+There is no socket/IPC/MCP transport yet, and no
 agent execution path for the write catalog actions
 (scan/quarantine/privacy) — they exist as gated catalog entries
 only. Audit entries are SHA-256 hash-chained over a
@@ -198,5 +212,12 @@ crabby-text, ui).
 - Per-app permission enumeration (Flatpak portals, TCC, Windows
   privacy) and firewall ruleset reading behind an explicit
   elevation prompt.
-- Scheduled scans / signature freshness are not claimed; ClamAV
-  presence is detected, its update state is not.
+- Scheduled/real-time scans are not claimed; ClamAV presence and
+  signature-database freshness are probed, scan scheduling is not.
+- Backup success is not verified: only job configuration is read,
+  not destination run history. Backups outside Crabby are invisible
+  to the probe and reported as such.
+- i18n covers window chrome only; probe evidence/detail, dialogs
+  and vault text remain English. Screen-reader proof on a real AT
+  stack is still owed (semantic hits/focus/announcements are wired
+  and unit-visible, not AT-verified).
