@@ -1158,8 +1158,11 @@ fn rar_entry_views(
             if e.encrypted && e.method != 0 && !e.is_decryptable() {
                 detail.push_str(", encrypted compressed entry lists only");
             }
+            if e.blake2sp().is_some() {
+                detail.push_str(", BLAKE2sp hash");
+            }
             if e.checksum_tweaked() {
-                detail.push_str(", tweaked CRC-32");
+                detail.push_str(", tweaked checksums");
             }
             if let Some(target) = &e.link_target {
                 detail.push_str(&format!(", link to {target}"));

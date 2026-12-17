@@ -15,6 +15,14 @@
 //!   (already the backend of the two dalek crates above; promoted to
 //!   a direct dependency for the nearby-sharing PAKE, adding no new
 //!   package to the tree)
+//! - BLAKE2sp (the parallel tree mode of BLAKE2s, RFC 7693 §3):
+//!   our own code, because the RustCrypto `blake2` crate already in
+//!   the tree (via `argon2`) exposes no tree-hashing parameters
+//!   (fanout/depth/node offset), so it cannot express BLAKE2sp at
+//!   all. Written from RFC 7693 for RAR5 file-hash verification
+//!   (a checksum, not a signature/MAC); verified against
+//!   independent tree-mode vectors in this module's tests. If the
+//!   crate grows parameter support, migrate like the rest.
 //!
 //! The public names and signatures here are unchanged from our own
 //! implementation, so callers (TLS, nearby sharing, SFTP, SMB) did
@@ -245,6 +253,182 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Vec<u8> 
         .expect("HKDF output length within RFC 5869 limit (255 * hash length)");
     okm
 }
+
+// --------------------------------------------------------------- BLAKE2sp
+
+/// BLAKE2sp: the 8-way parallel tree mode of BLAKE2s-256
+/// (RFC 7693 §3.2's tree parameters with fanout 8, depth 2,
+/// inner length 32). The input's 64-byte blocks are striped
+/// round-robin over eight leaf hashers (leaf `i` takes blocks
+/// `i, i+8, ...`, node offset `i`, the last leaf flagged
+/// last-node); the root hasher (node depth 1, last-node) hashes
+/// the eight 32-byte leaf digests in order. This is the checksum
+/// RAR5 file-hash records carry. Own code — see the module docs
+/// for why the `blake2` crate cannot express it.
+pub fn blake2sp(data: &[u8]) -> [u8; 32] {
+    let mut leaves = [[0u8; 32]; 8];
+    for (i, leaf) in leaves.iter_mut().enumerate() {
+        let mut hasher = Blake2sTree::new(i as u64, 0, i == 7);
+        let mut offset = i * 64;
+        while offset < data.len() {
+            let end = (offset + 64).min(data.len());
+            hasher.update(&data[offset..end]);
+            offset += 8 * 64;
+        }
+        *leaf = hasher.finalize();
+    }
+    let mut root = Blake2sTree::new(0, 1, true);
+    for leaf in &leaves {
+        root.update(leaf);
+    }
+    root.finalize()
+}
+
+/// One BLAKE2s-256 instance with tree parameters (fanout 8,
+/// depth 2, leaf length 0 = unbounded, inner length 32, no key,
+/// salt or personalization), streaming with the standard
+/// last-block buffering: the final block is only compressed at
+/// finalize time so its last-block flag and byte counter are
+/// exact even when the input ends on a block boundary.
+struct Blake2sTree {
+    h: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    /// Bytes already compressed (the buffered tail excluded).
+    compressed: u64,
+    last_node: bool,
+}
+
+impl Blake2sTree {
+    fn new(node_offset: u64, node_depth: u8, last_node: bool) -> Self {
+        // RFC 7693 §3.2 parameter block, as eight LE words:
+        // digest/key/fanout/depth, leaf length, node offset
+        // (48 bits), node depth + inner length, salt, personal.
+        let params: [u32; 8] = [
+            32 | (8 << 16) | (2 << 24),
+            0,
+            node_offset as u32,
+            ((node_offset >> 32) as u32) | (u32::from(node_depth) << 16) | (32 << 24),
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut h = BLAKE2S_IV;
+        for (word, param) in h.iter_mut().zip(params) {
+            *word ^= param;
+        }
+        Self {
+            h,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            compressed: 0,
+            last_node,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 && !data.is_empty() {
+                let block = self.buffer;
+                self.compressed += 64;
+                self.compress(&block, self.compressed, false);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() > 64 {
+            let (block, rest) = data.split_at(64);
+            self.compressed += 64;
+            self.compress(
+                block.try_into().expect("64-byte block"),
+                self.compressed,
+                false,
+            );
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total = self.compressed + self.buffer_len as u64;
+        let mut block = [0u8; 64];
+        block[..self.buffer_len].copy_from_slice(&self.buffer[..self.buffer_len]);
+        self.compress(&block, total, true);
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.h) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64], counter: u64, last_block: bool) {
+        let mut m = [0u32; 16];
+        for (word, chunk) in m.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_le_bytes(chunk.try_into().expect("4-byte word"));
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(&self.h);
+        v[8..].copy_from_slice(&BLAKE2S_IV);
+        v[12] ^= counter as u32;
+        v[13] ^= (counter >> 32) as u32;
+        if last_block {
+            v[14] = !v[14];
+            // The last-node flag (f1) applies only to the final
+            // block's compression, not to every block.
+            if self.last_node {
+                v[15] = !v[15];
+            }
+        }
+        fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        }
+        // RFC 7693 §3.1 message schedule (10 rounds for BLAKE2s).
+        const SIGMA: [[usize; 16]; 10] = [
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+            [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+            [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+            [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+            [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+            [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+            [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+            [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+            [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+        ];
+        for sigma in &SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[sigma[0]], m[sigma[1]]);
+            g(&mut v, 1, 5, 9, 13, m[sigma[2]], m[sigma[3]]);
+            g(&mut v, 2, 6, 10, 14, m[sigma[4]], m[sigma[5]]);
+            g(&mut v, 3, 7, 11, 15, m[sigma[6]], m[sigma[7]]);
+            g(&mut v, 0, 5, 10, 15, m[sigma[8]], m[sigma[9]]);
+            g(&mut v, 1, 6, 11, 12, m[sigma[10]], m[sigma[11]]);
+            g(&mut v, 2, 7, 8, 13, m[sigma[12]], m[sigma[13]]);
+            g(&mut v, 3, 4, 9, 14, m[sigma[14]], m[sigma[15]]);
+        }
+        for i in 0..8 {
+            self.h[i] ^= v[i] ^ v[i + 8];
+        }
+    }
+}
+
+/// RFC 7693 §3.1 IV (the SHA-256 IV words).
+const BLAKE2S_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
 
 // ----------------------------------------------------------------- X25519
 
@@ -508,6 +692,61 @@ mod tests {
                 25
             )),
             "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"
+        );
+    }
+
+    #[test]
+    fn blake2sp_vectors() {
+        // Independent vectors: Python hashlib (OpenSSL) BLAKE2s
+        // tree mode, fanout 8 / depth 2 / inner 32, leaves striped
+        // by 64-byte blocks — the BLAKE2sp definition. Lengths
+        // probe the empty input, the 64-byte leaf-block boundary
+        // and the 512-byte stripe boundary.
+        assert_eq!(
+            hex(&blake2sp(b"")),
+            "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"
+        );
+        assert_eq!(
+            hex(&blake2sp(b"abc")),
+            "70f75b58f1fecab821db43c88ad84edde5a52600616cd22517b7bb14d440a7d5"
+        );
+        for (len, expected) in [
+            (
+                63,
+                "32c7f3d01557a50b0e2d9aa97334be07bf663b82a220542cb6630912a5a85d0d",
+            ),
+            (
+                64,
+                "ee42f4dbc30a49b39e47acd064026ba4560f51db14ddb8f38fab1009026b4c8c",
+            ),
+            (
+                65,
+                "86d681b67cd3a8b9ee546a43a69fbe8e91180ea866dad50cb19537f81250c96a",
+            ),
+            (
+                511,
+                "fca9d243aaaf0de0a6d065aec55cb5fd91590de5c5d7e4cc3644f199a1a23135",
+            ),
+            (
+                512,
+                "e5c78b5cd735530b80a1377388c29164a54192ed3b1a745bce45488d1188e9bc",
+            ),
+            (
+                513,
+                "985dfa163dbd74d7a74a42f57144bb8dd99a0395c1953404a73c585c567b1037",
+            ),
+        ] {
+            assert_eq!(hex(&blake2sp(&vec![b'a'; len])), expected, "len {len}");
+        }
+        let range: Vec<u8> = (0..1024u32).map(|i| (i % 256) as u8).collect();
+        assert_eq!(
+            hex(&blake2sp(&range)),
+            "c9f79171d19c3703b7ebf9f762ce3fd24b302e2281f72da31a65014ff923c859"
+        );
+        let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            hex(&blake2sp(&big)),
+            "eb7050ea034453a75de798404d87f5568c4c0c6a7cccba79bd5863a40a33d10b"
         );
     }
 

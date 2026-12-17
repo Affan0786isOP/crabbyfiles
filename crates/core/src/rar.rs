@@ -64,7 +64,7 @@
 //! HMAC-SHA256) and the password check value (+32 rounds, folded
 //! to 8 bytes), and the reassembled ciphertext is decrypted,
 //! unpacked when compressed (at most 15 bytes of CBC padding may
-//! follow the compressed stream's last block), and CRC-verified
+//! follow the compressed stream's last block), and CRC/BLAKE2sp-verified
 //! over the unpacked bytes — split encrypted entries included.
 //! Encrypted RAR5 headers (archive encryption header, then each
 //! header as a clear IV plus AES-256-CBC header padded to 16
@@ -139,8 +139,15 @@
 //! [`ArchiveError::Unsupported`]. An entry whose unpacked size
 //! is unknown is capped at 1 GiB decoded. Decoded data
 //! (stored, compressed, or decrypted) is CRC-32-verified when
-//! the header carries a CRC (tweaked CRC when the RAR5 record
-//! says so; BLAKE2sp hash records are not verified).
+//! the header carries a CRC and BLAKE2sp-verified when it
+//! carries a file-hash record (both tweaked — HMAC-SHA256 under
+//! the hash key — when the RAR5 encryption record says so; a
+//! mismatch is [`ArchiveError::HashMismatch`] and the data is
+//! never returned). For a split entry every non-final
+//! fragment's hash record covers that fragment's packed bytes
+//! and is verified as such; the final fragment's covers the
+//! whole unpacked data. An unknown future hash-record type is
+//! skipped unverified, like other unknown extra records.
 //! Symlink/hardlink entries (RAR5 redirection extra record,
 //! RAR4 Unix symlink mode) are listed but never created on
 //! disk, mirroring the TAR reader. There is no RAR writer (the
@@ -237,6 +244,17 @@ pub struct RarEntry {
     /// Offset of the (first) data area within its volume's bytes.
     data_offset: usize,
     data_crc32: Option<u32>,
+    /// BLAKE2sp of the whole unpacked data from the RAR5
+    /// file-hash extra record, when present. For a split entry
+    /// this is the final fragment's record; a lone non-final
+    /// fragment's record covers its packed bytes instead and
+    /// lives in `packed_fragment_blake2sp`, so this stays `None`
+    /// until the entry is merged complete.
+    blake2sp: Option<[u8; 32]>,
+    /// Per-fragment BLAKE2sp of the packed bytes, parallel to
+    /// `fragments`: `Some` only for non-final fragments of a
+    /// split entry whose header carried a hash record.
+    packed_fragment_blake2sp: Vec<Option<[u8; 32]>>,
     /// Parsed RAR5 file encryption record, when present and
     /// well-formed. `None` for unencrypted entries, RAR4
     /// encryption (detection-only), and malformed records
@@ -390,6 +408,18 @@ impl RarEntry {
             return Some("rar4 solid compressed entry (dictionary continues from earlier files)");
         }
         None
+    }
+
+    /// Stored BLAKE2sp hash of the unpacked data from the RAR5
+    /// file-hash record, when present (listing depth: shown in
+    /// archive managers, verified on read). `None` for RAR4
+    /// entries, entries without a hash record, and a lone
+    /// non-final split fragment (whose record hashes its packed
+    /// bytes, not the unpacked data). When the entry's checksums
+    /// are tweaked ([`Self::checksum_tweaked`]) this is the
+    /// HMAC-transformed digest, not the plain content hash.
+    pub fn blake2sp(&self) -> Option<[u8; 32]> {
+        self.blake2sp
     }
 
     /// True when this entry is stored (method 0), unencrypted,
@@ -686,6 +716,60 @@ fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
+/// Tweaked BLAKE2sp: HMAC-SHA256 under the hash key over the
+/// plain 32-byte digest, replacing it — the same transform the
+/// tweaked CRC-32 below applies to its 4 checksum bytes (without
+/// the XOR fold, the digest already being 32 bytes).
+fn tweaked_blake2sp(digest: &[u8; 32], hash_key: &[u8; 32]) -> [u8; 32] {
+    foundation::crypto::hmac_sha256(hash_key, digest)
+}
+
+/// Verify `data` against a stored BLAKE2sp digest, applying the
+/// tweaked transform first when `hash_key` is present (an
+/// encrypted entry whose record says checksums are tweaked).
+fn verify_blake2sp(data: &[u8], expected: &[u8; 32], hash_key: Option<&[u8; 32]>) -> Result<()> {
+    let plain = foundation::crypto::blake2sp(data);
+    let actual = match hash_key {
+        Some(key) => tweaked_blake2sp(&plain, key),
+        None => plain,
+    };
+    if actual != *expected {
+        return Err(ArchiveError::HashMismatch {
+            expected: *expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Verify every non-final split fragment's packed bytes (the
+/// reassembled `packed` sliced back by fragment lengths) against
+/// its hash record, when it carried one.
+fn verify_packed_fragments(
+    entry: &RarEntry,
+    packed: &[u8],
+    hash_key: Option<&[u8; 32]>,
+) -> Result<()> {
+    let mut offset = 0usize;
+    for (fragment, expected) in entry
+        .fragments
+        .iter()
+        .zip(entry.packed_fragment_blake2sp.iter())
+    {
+        let len = fragment.len as usize;
+        if let Some(expected) = expected {
+            let slice = packed
+                .get(offset..offset + len)
+                .ok_or(ArchiveError::Invalid(
+                    "rar entry fragment sizes do not add up",
+                ))?;
+            verify_blake2sp(slice, expected, hash_key)?;
+        }
+        offset += len;
+    }
+    Ok(())
+}
+
 /// Tweaked CRC-32: HMAC-SHA256 under the hash key over the plain
 /// CRC's little-endian bytes, folded into 32 bits by XOR.
 fn tweaked_crc32(crc: u32, hash_key: &[u8; 32]) -> u32 {
@@ -952,6 +1036,7 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
 
     let mut encrypted = false;
     let mut encryption = None;
+    let mut hash_record = None;
     let mut link_target = None;
     let mut mtime = mtime;
     for (record_type, payload) in parse_extra_records(&block.extra)? {
@@ -960,7 +1045,28 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
                 encrypted = true;
                 encryption = parse_encryption_record(payload);
             }
-            EXTRA_HASH => {} // BLAKE2sp; CRC32 already verified on read.
+            EXTRA_HASH => {
+                // Hash type vint (0 = BLAKE2sp, 32-byte digest)
+                // plus the digest. An unknown future hash type is
+                // skipped unverified, like unknown extra records;
+                // a truncated BLAKE2sp record is a corrupt header
+                // (the header CRC already passed, so this is not
+                // a torn write) and fails the listing rather than
+                // silently dropping the only strong checksum.
+                let mut rec = Reader::new(payload);
+                if let Ok(hash_type) = rec.vint() {
+                    if hash_type == 0 {
+                        let digest: [u8; 32] = rec
+                            .take(32)
+                            .map_err(|_| {
+                                ArchiveError::Invalid("rar blake2sp hash record truncated")
+                            })?
+                            .try_into()
+                            .expect("32-byte digest");
+                        hash_record = Some(digest);
+                    }
+                }
+            }
             EXTRA_TIME => {
                 // Flags: 0x01 unix format, 0x02 mtime, 0x04 ctime,
                 // 0x08 atime. Unix times are uint32 seconds; Windows
@@ -1021,6 +1127,19 @@ fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry
         link_target,
         data_offset: block.data.start,
         data_crc32,
+        // A non-final split fragment's hash record covers its
+        // packed bytes; any other fragment's covers the whole
+        // unpacked data.
+        blake2sp: if block.flags & FLAG_SPLIT_AFTER != 0 {
+            None
+        } else {
+            hash_record
+        },
+        packed_fragment_blake2sp: vec![if block.flags & FLAG_SPLIT_AFTER != 0 {
+            hash_record
+        } else {
+            None
+        }],
         encryption,
         fragments: vec![RarFragment {
             volume: 0,
@@ -1307,6 +1426,8 @@ fn parse_rar4_file_header(
         link_target,
         data_offset,
         data_crc32: Some(file_crc),
+        blake2sp: None, // RAR4 has no file-hash record.
+        packed_fragment_blake2sp: vec![None],
         encryption: None,
         fragments: vec![RarFragment {
             volume: 0,
@@ -2824,6 +2945,23 @@ fn read_entry_fragments(
         }
         let keys = derive_rar5_keys(password, &encryption.salt, encryption.kdf_count)?;
         verify_rar5_check_value(&keys, encryption.check_value.as_ref(), "entry")?;
+        // Non-final split fragments hash their packed (ciphertext)
+        // bytes; verify before decrypting so a corrupt volume is
+        // named as such. A tweaked mismatch with no password
+        // check value may just be a wrong password.
+        verify_packed_fragments(
+            entry,
+            &bytes,
+            encryption.tweaked_checksums.then_some(&keys.hash_key),
+        )
+        .map_err(|e| match e {
+            ArchiveError::HashMismatch { .. }
+                if encryption.tweaked_checksums && encryption.check_value.is_none() =>
+            {
+                ArchiveError::Invalid("wrong password or corrupt rar encrypted entry")
+            }
+            other => other,
+        })?;
         let decrypted = aes256_cbc_decrypt(&keys.key, &encryption.iv, &bytes)?;
         let plain = if entry.method == 0 {
             let mut plain = decrypted;
@@ -2863,8 +3001,24 @@ fn read_entry_fragments(
                 return Err(ArchiveError::CrcMismatch { expected, actual });
             }
         }
+        if let Some(expected) = &entry.blake2sp {
+            verify_blake2sp(
+                &plain,
+                expected,
+                encryption.tweaked_checksums.then_some(&keys.hash_key),
+            )
+            .map_err(|e| match e {
+                ArchiveError::HashMismatch { .. } if encryption.check_value.is_none() => {
+                    ArchiveError::Invalid("wrong password or corrupt rar encrypted entry")
+                }
+                other => other,
+            })?;
+        }
         return Ok(plain);
     }
+    // Non-final split fragments hash their packed bytes; verify
+    // before decoding so a corrupt volume is named as such.
+    verify_packed_fragments(entry, &bytes, None)?;
     let bytes = if entry.method == 0 {
         if !entry.unknown_size && bytes.len() as u64 != entry.size {
             return Err(ArchiveError::Invalid(
@@ -2891,6 +3045,9 @@ fn read_entry_fragments(
             return Err(ArchiveError::CrcMismatch { expected, actual });
         }
     }
+    if let Some(expected) = &entry.blake2sp {
+        verify_blake2sp(&bytes, expected, None)?;
+    }
     Ok(bytes)
 }
 
@@ -2900,8 +3057,8 @@ fn read_entry_fragments(
 /// [`read_rar_entry_with_password`]), non-solid RAR5
 /// algorithm-version-0 compressed entries and non-solid RAR4
 /// unpack-version-29 compressed entries can be read (non-split,
-/// non-link); the data CRC32 is verified when the header carries
-/// one. An entry from a merged volume set whose data lies in (or
+/// non-link); the data CRC32 and BLAKE2sp hash are verified
+/// when the header carries them. An entry from a merged volume set whose data lies in (or
 /// spans) later volumes is refused here — use
 /// [`read_rar_entry_volumes`].
 pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
@@ -2948,7 +3105,7 @@ pub fn read_rar_entry_index_with_password(
 /// Stored, RAR5-compressed, RAR4 unpack-version-29 compressed
 /// and RAR5 AES-256 / RAR4 AES-128 encrypted entries
 /// are reassembled
-/// across volumes, decoded/decrypted and CRC-32 verified;
+/// across volumes, decoded/decrypted and CRC-32/BLAKE2sp verified;
 /// solid, RAR 7.0 and older-unpack-version entries stay
 /// `Unsupported`.
 pub fn read_rar_entry_volumes(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
@@ -3050,6 +3207,16 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                 // fragment carries. The latest fragment wins.
                 if entry.data_crc32.is_some() {
                     whole.data_crc32 = entry.data_crc32;
+                }
+                // Same split for BLAKE2sp: non-final fragments'
+                // records hash their packed bytes (kept per
+                // fragment, verified on read), the final
+                // fragment's hashes the whole unpacked data.
+                whole
+                    .packed_fragment_blake2sp
+                    .extend(entry.packed_fragment_blake2sp);
+                if entry.blake2sp.is_some() {
+                    whole.blake2sp = entry.blake2sp;
                 }
                 whole.fragments.extend(entry.fragments);
                 if entry.split_after {
@@ -3747,11 +3914,16 @@ mod tests {
         compression_extra: u64,
         /// Header says the unpacked size is unknown.
         unknown_size: bool,
+        /// No CRC32 field (BLAKE2sp-only header, WinRAR -htb).
+        omit_crc: bool,
     }
 
     fn file_block(spec: &FileSpec) -> Vec<u8> {
         let mut fields = Vec::new();
-        let mut file_flags = FILE_FLAG_MTIME | FILE_FLAG_CRC32;
+        let mut file_flags = FILE_FLAG_MTIME;
+        if !spec.omit_crc {
+            file_flags |= FILE_FLAG_CRC32;
+        }
         if spec.directory {
             file_flags |= FILE_FLAG_DIRECTORY;
         }
@@ -3765,12 +3937,14 @@ mod tests {
         );
         vint(&mut fields, 0o100644); // unix attributes
         fields.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // mtime
-        fields.extend_from_slice(
-            &spec
-                .crc_override
-                .unwrap_or_else(|| crc32(spec.data))
-                .to_le_bytes(),
-        );
+        if !spec.omit_crc {
+            fields.extend_from_slice(
+                &spec
+                    .crc_override
+                    .unwrap_or_else(|| crc32(spec.data))
+                    .to_le_bytes(),
+            );
+        }
         vint(&mut fields, (spec.method << 7) | spec.compression_extra);
         vint(&mut fields, 1); // host OS: unix
         vint(&mut fields, spec.name.len() as u64);
@@ -3796,6 +3970,7 @@ mod tests {
             crc_override: None,
             compression_extra: 0,
             unknown_size: false,
+            omit_crc: false,
         }
     }
 
@@ -3854,6 +4029,74 @@ mod tests {
             b"hello rar"
         );
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// BLAKE2sp file-hash extra record (type 2, hash type 0).
+    fn hash_extra(digest: &[u8; 32]) -> Vec<u8> {
+        let mut payload = vec![0u8]; // hash type: BLAKE2sp
+        payload.extend_from_slice(digest);
+        extra_record(EXTRA_HASH, &payload)
+    }
+
+    #[test]
+    fn blake2sp_hash_record_verified_stored_and_hash_only() {
+        // Digest computed independently (Python hashlib tree
+        // mode), not by the code under test.
+        let digest: [u8; 32] =
+            hex_bytes("281b5a3004eba37a2b7e1e18730fbeb4aa3a94395d67e9f0bf47116100312364")
+                .try_into()
+                .unwrap();
+        // CRC + hash, and hash-only (WinRAR -htb: no CRC field).
+        for omit_crc in [false, true] {
+            let mut spec = stored("hello.txt", b"hello rar");
+            spec.extra = hash_extra(&digest);
+            spec.omit_crc = omit_crc;
+            let data = archive(&[file_block(&spec)]);
+            let entries = list_rar(&data).unwrap();
+            assert_eq!(entries[0].blake2sp(), Some(digest));
+            assert_eq!(entries[0].crc32().is_some(), !omit_crc);
+            assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"hello rar");
+        }
+        // Corrupt one data byte (header CRC recomputed by the
+        // builder, data CRC overridden to the original so only
+        // the hash can catch it): HashMismatch, nothing extracted.
+        let mut spec = stored("hello.txt", b"hello raR");
+        spec.extra = hash_extra(&digest);
+        // CRC of the corrupted data, so the CRC passes and the
+        // hash is the failing check.
+        spec.crc_override = Some(crc32(b"hello raR"));
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::HashMismatch { expected, .. }) if expected == digest
+        ));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(matches!(
+            extract_rar(&data, &dest),
+            Err(ArchiveError::HashMismatch { .. })
+        ));
+        assert!(!dest.join("hello.txt").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn blake2sp_unknown_hash_type_skipped_truncated_refused() {
+        // Unknown future hash type: skipped unverified.
+        let mut spec = stored("future.txt", b"hello rar");
+        let mut payload = vec![7u8];
+        payload.extend_from_slice(&[0u8; 32]);
+        spec.extra = extra_record(EXTRA_HASH, &payload);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].blake2sp(), None);
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"hello rar");
+        // BLAKE2sp record with a short digest: corrupt header.
+        let mut spec = stored("short.txt", b"hello rar");
+        spec.extra = extra_record(EXTRA_HASH, &[0u8, 1, 2, 3]);
+        let data = archive(&[file_block(&spec)]);
+        assert!(matches!(list_rar(&data), Err(ArchiveError::Invalid(_))));
     }
 
     #[test]
@@ -4810,6 +5053,56 @@ mod tests {
     }
 
     #[test]
+    fn rar5_split_blake2sp_packed_fragments_and_unpacked() {
+        // Non-final fragment's hash record covers its packed
+        // bytes, the final fragment's covers the whole unpacked
+        // data (digests computed independently via Python
+        // hashlib tree mode).
+        let full: Vec<u8> = b"0123456789abcdef".repeat(8);
+        let frag_digest: [u8; 32] =
+            hex_bytes("2f31cdbdd61c2749dde071c3d9df52df0e4debd4e03891d209484c7196117b6b")
+                .try_into()
+                .unwrap();
+        let full_digest: [u8; 32] =
+            hex_bytes("8aa4f5af58b100069f2e29d8f519e6c80ecf0cc5dc4730d1c28fe7af86575e6c")
+                .try_into()
+                .unwrap();
+        let build = |first: &[u8]| {
+            let mut a = split_spec("big.bin", first, &full, FLAG_SPLIT_AFTER);
+            a.extra = hash_extra(&frag_digest);
+            let mut b = split_spec("big.bin", &full[64..], &full, FLAG_SPLIT_BEFORE);
+            b.extra = hash_extra(&full_digest);
+            (
+                rar5_volume(0, &[file_block(&a)], true),
+                rar5_volume(1, &[file_block(&b)], false),
+            )
+        };
+        let (v1, v2) = build(&full[..64]);
+        // A lone first volume lists the fragment without an
+        // unpacked hash (its record is the packed fragment's).
+        let lone = list_rar(&v1).unwrap();
+        assert_eq!(lone[0].blake2sp(), None);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries[0].blake2sp(), Some(full_digest));
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap(),
+            full
+        );
+        // Corrupt the first fragment's packed bytes (its CRC
+        // override still carries the full-data CRC, which the
+        // merged entry would only fail after reassembly): the
+        // packed-fragment hash catches it as HashMismatch.
+        let mut bad_first = full[..64].to_vec();
+        bad_first[0] ^= 0xff;
+        let (v1, v2) = build(&bad_first);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert!(matches!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+            Err(ArchiveError::HashMismatch { expected, .. }) if expected == frag_digest
+        ));
+    }
+
+    #[test]
     fn rar5_split_encrypted_stored_decrypts_across_volumes() {
         // Ciphertext sliced mid-block across two volumes; the
         // fragments reassemble before CBC decryption. Crypto
@@ -5644,6 +5937,82 @@ mod tests {
         // No check value, plain CRC: a wrong password surfaces as
         // wrong-password-or-corrupt from the unpack failure.
         let (data, _, _) = rar5_encrypted_compressed(&packed, &expected, false, false);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
+            expected
+        );
+        let err = read_rar_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn blake2sp_compressed_and_encrypted_tweaked() {
+        let (packed, expected) = abc_packed();
+        let digest = foundation::crypto::blake2sp(&expected);
+        // Plain compressed entry: hash over the unpacked bytes.
+        let mut spec = compressed_spec("abc.txt", &packed, &expected);
+        spec.extra = hash_extra(&digest);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].blake2sp(), Some(digest));
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        let mut bad = digest;
+        bad[0] ^= 0xff;
+        spec.extra = hash_extra(&bad);
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::HashMismatch { .. })
+        ));
+
+        // Encrypted + tweaked: stored digest is the HMAC
+        // transform under the hash key, alongside the encryption
+        // record. Correct password reads; a tampered stored
+        // digest is HashMismatch (check value proves the
+        // password); a wrong password stays wrong-password.
+        let (_data, cipher, extra) = rar5_encrypted_compressed(&packed, &expected, true, true);
+        let keys = derive_rar5_keys(b"packed-pw", &[0x42u8; 16], 10).unwrap();
+        let tweaked = tweaked_blake2sp(&digest, &keys.hash_key);
+        let build = |stored: &[u8; 32]| {
+            let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+            spec.extra = extra.clone();
+            spec.extra.extend(hash_extra(stored));
+            spec.crc_override = Some(tweaked_crc32(crc32(&expected), &keys.hash_key));
+            archive(&[file_block(&spec)])
+        };
+        let data = build(&tweaked);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries[0].blake2sp(), Some(tweaked));
+        assert!(entries[0].checksum_tweaked());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
+            expected
+        );
+        let err = read_rar_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        let mut bad = tweaked;
+        bad[31] ^= 0xff;
+        let data = build(&bad);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
+            Err(ArchiveError::HashMismatch { .. })
+        ));
+
+        // Encrypted, not tweaked, hash-only (no CRC, no check
+        // value): the plain hash is what catches a wrong
+        // password, reported as wrong-password-or-corrupt.
+        let (_data, cipher, extra) = rar5_encrypted_compressed(&packed, &expected, false, false);
+        let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+        spec.extra = extra;
+        spec.extra.extend(hash_extra(&digest));
+        spec.omit_crc = true;
+        let data = archive(&[file_block(&spec)]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(
             read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),

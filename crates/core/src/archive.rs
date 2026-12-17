@@ -65,6 +65,13 @@ pub enum ArchiveError {
         expected: u32,
         actual: u32,
     },
+    /// A stored cryptographic-strength file hash (RAR5 BLAKE2sp)
+    /// did not match the decoded data. Carries both digests so
+    /// the failure is diagnosable; the data is never returned.
+    HashMismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
     /// A multi-volume archive needs another volume file that is
     /// not present (or was not supplied). Carries the expected
     /// volume file name when naming determines it, so the user
@@ -81,6 +88,20 @@ impl fmt::Display for ArchiveError {
             Self::LimitExceeded(m) => write!(f, "archive extraction limit exceeded: {m}"),
             Self::CrcMismatch { expected, actual } => {
                 write!(f, "crc mismatch: expected {expected:08x}, got {actual:08x}")
+            }
+            Self::HashMismatch { expected, actual } => {
+                let hex = |digest: &[u8; 32]| {
+                    digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                };
+                write!(
+                    f,
+                    "hash mismatch: expected {}, got {}",
+                    hex(expected),
+                    hex(actual)
+                )
             }
             Self::MissingVolume(name) => {
                 write!(f, "missing archive volume: {name}")
