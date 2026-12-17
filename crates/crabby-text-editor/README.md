@@ -48,12 +48,25 @@ cargo run -p crabby-text-editor -- [FILE...]
   replace-all report how many matches sit in folded blocks
   instead of acting on them silently. Lexical, not a parser. The
   module also carries the minimap viewport/click mapping.
-- **Snippets** (`src/snippets.rs`): VS Code body syntax
-  (`$1`, `${1:default}`, `${1|a,b|}` choices, mirrors, `$0`,
-  `$TM_FILENAME` variables, escapes; regex transforms are kept
-  literal with a warning, not mangled). Built-ins per language;
-  type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and press
-  Tab, then Tab through placeholders.
+- **Snippets** (`src/snippets.rs`, `src/snippet_regex.rs`):
+  VS Code body syntax (`$1`, `${1:default}` incl. nested
+  placeholders, `${1|a,b|}` choices with `\,`/`\|` escapes,
+  mirrors pre-filled with the placeholder's initial value,
+  `$0`, `$TM_FILENAME`-style variables with defaults, escapes)
+  and regex transforms (`${1/regex/format/flags}`,
+  `${VAR/…/}`) on our own bounded Pike-VM regex subset —
+  capture references, case modifiers, conditionals, inline
+  `(?i)` flags; no lookahead/backreferences. A malformed or
+  unsupported construct is kept literal with a warning, never
+  mangled; body/expansion/tabstop/warning counts are capped so
+  a hostile snippet pack cannot hang or flood the editor.
+  Expansion is one-shot: mirrors and transforms use the
+  placeholder's initial value and do not re-evaluate live
+  while typing, and multi-line bodies insert as authored (not
+  re-indented to the cursor line). Built-ins per language;
+  type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and
+  press Tab, then Tab through placeholders (mirrors are one
+  stop, not visited per occurrence).
 - **Encoding + line endings** (`src/encoding.rs`): BOM detection
   for UTF-8/UTF-16LE/BE/UTF-32LE/BE, BOM-less UTF-16 heuristic,
   Windows-1252 fallback for legacy files (CJK encodings are not
