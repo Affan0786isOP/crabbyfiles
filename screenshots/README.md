@@ -37,6 +37,8 @@ Office Leap-1 union with main (2026-12-17, Viewer locale-fr trio + Notifications
 
 Office Leap-1 union with main (2026-12-17, Archive Leap-1 #249): gallery 1895 exact, refs == disk.
 
+Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exact, refs == disk.
+
 - [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
