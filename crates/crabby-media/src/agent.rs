@@ -189,7 +189,14 @@ impl AgentApi {
                 "Playback state",
                 self.permissions.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
+            ),
+            mk(
+                "queue",
+                "Up-next queue (no paths)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
             ),
             mk(
                 "play",
@@ -201,6 +208,20 @@ impl AgentApi {
             mk(
                 "pause",
                 "Pause playback",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "next",
+                "Skip to next track",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "previous",
+                "Back to previous track",
                 self.permissions.can_control,
                 false,
                 control_reason.clone(),
@@ -320,6 +341,54 @@ impl AgentApi {
         self.gate_control("pause", now)?;
         self.player.pause();
         self.log(now, "pause", "paused".into(), true, "resume to undo");
+        Ok(())
+    }
+
+    /// Up-next queue as path-free views, in play order.
+    /// `limit` is clamped to 1..=500 like `search`.
+    pub fn queue(&self, limit: usize) -> Result<Vec<TrackView>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the queue".into());
+        }
+        Ok(self
+            .player
+            .up_next(limit.clamp(1, 500))
+            .into_iter()
+            .filter_map(|id| self.library.get(id))
+            .map(Self::view)
+            .collect())
+    }
+
+    pub fn next(&mut self, now: i64) -> Result<(), String> {
+        self.gate_control("next", now)?;
+        let moved = self
+            .player
+            .next(&self.library, &mut self.recent, now.max(0) as u64);
+        self.log(
+            now,
+            "next",
+            format!("current {:?}", self.player.current_id()),
+            moved,
+            "previous to undo",
+        );
+        if moved {
+            Ok(())
+        } else {
+            Err("no next track".into())
+        }
+    }
+
+    pub fn previous(&mut self, now: i64) -> Result<(), String> {
+        self.gate_control("previous", now)?;
+        self.player
+            .previous(&self.library, &mut self.recent, now.max(0) as u64);
+        self.log(
+            now,
+            "previous",
+            format!("current {:?}", self.player.current_id()),
+            true,
+            "next to undo",
+        );
         Ok(())
     }
 
@@ -514,6 +583,14 @@ mod tests {
         api.clear_queue(true, 202).unwrap();
         // Scan still refused without can_scan, even confirmed.
         assert!(api.scan(&[PathBuf::from("/tmp")], true, 203).is_err());
+        // Queue read + next/previous control verbs.
+        api.play(id, 205).unwrap();
+        assert!(!api.queue(5).unwrap().is_empty());
+        api.next(206).unwrap();
+        assert_ne!(api.player_info().unwrap().current_id, Some(id));
+        api.previous(207).unwrap();
+        assert!(api.actions().iter().any(|a| a.name == "queue" && a.allowed));
+        assert!(api.actions().iter().any(|a| a.name == "next" && a.allowed));
         // Remove is catalog-only.
         let before = api.library.len();
         api.remove_from_library(id, true, 204).unwrap();
