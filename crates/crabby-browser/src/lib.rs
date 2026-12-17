@@ -67,6 +67,7 @@ pub mod regex;
 pub use crabby_suite_ui::png;
 pub mod service_worker;
 pub mod session;
+pub mod storage;
 pub mod tools;
 pub mod url;
 pub mod webfonts;
@@ -89,7 +90,7 @@ pub use engine::{
     resolve_url, scrollbar_offset_for_thumb, scrollbar_thumb, set_block_third_party_cookies,
     set_document_cookie, status_text_for, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear,
     ClipRect, Combinator, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Display,
-    Document, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
+    element_at_path, Document, Element, Node, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
     Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Offset, Overflow, Paint,
     Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip, ScrollBox,
     ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet,
@@ -105,7 +106,10 @@ pub use forms::{
     ControlKind as FormControlKind, Enctype, Form, FormControl, FormEntry, FormMethod,
     SelectOption, Submission,
 };
-pub use js::{run_document_scripts, ScriptReport};
+pub use js::{
+    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime,
+    DispatchOutcome, PageRuntime, ScriptReport,
+};
 pub use library::{
     filename_from_url, history_day_label, human_bytes, sanitize_filename, Bookmark, Bookmarks,
     Download, DownloadState, Downloads, History, HistoryEntry,
@@ -122,6 +126,10 @@ pub use print::{
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
 pub use session::{host_key, LoadState, NavEntry, Session, SiteZoom, Tab, ZOOM_LADDER};
+pub use storage::{
+    clear_web_storage, open_web_storage, origin_for_url, storage_counts,
+    MAX_STORAGE_BYTES_PER_ORIGIN,
+};
 pub use tools::{
     apply_clear, extract_reader, suggestions, ClearReport, ClearSelection, DataStores, FindInPage,
     PrivacySettings, ReaderDoc, ReaderPrefs, ReaderTheme, Suggestion, TrackingProtection,

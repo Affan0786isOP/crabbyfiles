@@ -545,6 +545,7 @@ enum Action {
     PickerUp,
     PickerConfirm,
     PickerCancel,
+    ScriptDialogOk,
 }
 
 struct App {
@@ -588,6 +589,13 @@ struct App {
     pending_initiator: Option<String>,
     /// `download` attribute of the link being followed.
     pending_download_attr: Option<String>,
+    /// Queued `alert()` dialogs from page scripts.
+    script_dialogs: std::collections::VecDeque<String>,
+    /// `location.href = ...` target waiting to be followed.
+    pending_script_navigation: Option<String>,
+    /// Script-navigation chain for loop protection.
+    script_nav_chain: Vec<String>,
+    following_script_nav: bool,
     hover: Point,
     status: String,
     hits: Vec<(Rect, Action)>,
@@ -627,6 +635,8 @@ struct LoadedPage {
     url: String,
     doc: Document,
     truncated: bool,
+    /// Retained JS runtime for input-event dispatch.
+    runtime: Option<PageRuntime>,
 }
 
 /// Bundled fixture rendered offline for screenshot QA (--page
@@ -745,6 +755,10 @@ impl App {
             viewport: (1180.0, 600.0),
             pending_initiator: None,
             pending_download_attr: None,
+            script_dialogs: std::collections::VecDeque::new(),
+            pending_script_navigation: None,
+            script_nav_chain: Vec::new(),
+            following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
             hits: Vec::new(),
@@ -843,9 +857,12 @@ impl App {
     /// Refresh the displayed cookie/cache counts from the real
     /// engine stores (they are no longer modeled counters).
     fn sync_stores(&mut self) {
+        let (storage_origins, storage_entries) = storage_counts();
         self.stores = DataStores {
             cookie_count: cookie_count(),
             cache_bytes: cache_bytes(),
+            storage_origins,
+            storage_entries,
         };
     }
 
@@ -1018,15 +1035,19 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
+                let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
                     doc.load_webfonts();
-                    let report = run_document_scripts(&mut doc);
+                    let (report, page_runtime) =
+                        run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
+                    self.script_dialogs.extend(report.alert_messages);
+                    runtime = Some(page_runtime);
                 } else if is_image {
                     doc.load_images();
                 }
@@ -1040,9 +1061,9 @@ impl App {
                         "Server returned {} {} for {} (error page shown)",
                         fetched.status, fetched.status_text, fetched.final_url
                     )
-                } else if let Some(target) = script_navigation {
+                } else if let Some(target) = &script_navigation {
                     format!(
-                        "Loaded {}; script requested navigation to {target} (not followed yet)",
+                        "Loaded {}; following script navigation to {target}",
                         fetched.final_url
                     )
                 } else if fetched.truncated {
@@ -1061,11 +1082,16 @@ impl App {
                         self.pending_anchor = Some(fragment.to_string());
                     }
                 }
+                if let Some(target) = script_navigation {
+                    self.pending_script_navigation =
+                        resolve_url(&fetched.final_url, &target).or(Some(target));
+                }
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage {
                     url: fetched.final_url,
                     doc,
                     truncated: fetched.truncated,
+                    runtime,
                 });
                 Some((final_url, title))
             }
@@ -1270,13 +1296,15 @@ impl App {
         self.apply_media_env(&mut doc);
         doc.load_external_stylesheets();
         doc.load_webfonts();
-        run_document_scripts(&mut doc);
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        self.script_dialogs.extend(report.alert_messages);
         doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage {
             url: url.to_string(),
             doc,
             truncated: false,
+            runtime: Some(runtime),
         });
         self.navigate_entry(NavEntry::new(url, title));
         self.session.active_mut().load_state = LoadState::Ready;
@@ -1293,6 +1321,10 @@ impl App {
     }
 
     fn navigate_input(&mut self, input: &str) {
+        if !self.following_script_nav {
+            self.script_nav_chain.clear();
+            self.pending_script_navigation = None;
+        }
         match parse_address(input, self.privacy.search_engine) {
             Address::Internal(page) => {
                 self.page = None;
@@ -1352,11 +1384,118 @@ impl App {
         }
         self.address_focused = false;
         self.sync_address();
+        self.follow_script_navigation();
+    }
+
+    /// Follow `location.href = ...` navigations with loop
+    /// protection (max 5 hops, no repeats in one chain).
+    fn follow_script_navigation(&mut self) {
+        while let Some(target) = self.pending_script_navigation.take() {
+            if is_blocked_link(&target) {
+                self.status =
+                    format!("Script navigation to a blocked scheme was refused: {target}");
+                return;
+            }
+            if self.script_nav_chain.len() >= 5
+                || self.script_nav_chain.contains(&target)
+            {
+                self.status = format!(
+                    "Script navigation stopped (loop protection): {target}"
+                );
+                return;
+            }
+            self.script_nav_chain.push(target.clone());
+            self.pending_initiator =
+                Some(self.session.active().current.url.clone());
+            self.following_script_nav = true;
+            self.navigate_input(&target);
+            self.following_script_nav = false;
+            self.pending_initiator = None;
+        }
+    }
+
+    /// Dispatch one input event into the loaded page's JS
+    /// runtime. Queues alert dialogs, records script
+    /// navigation for following, and surfaces handler errors
+    /// in the status bar.
+    fn dispatch_page(
+        &mut self,
+        path: Option<&[usize]>,
+        event: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+    ) -> DispatchOutcome {
+        let Some(page) = self.page.as_mut() else {
+            return DispatchOutcome::default();
+        };
+        let Some(runtime) = page.runtime.take() else {
+            return DispatchOutcome::default();
+        };
+        let (outcome, runtime) =
+            dispatch_page_event(&mut page.doc, runtime, path, event, key, value);
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+        outcome
+    }
+
+    fn dispatch_control(&mut self, control: &ControlHit, event: &str) -> DispatchOutcome {
+        let value = self
+            .form_state
+            .values
+            .get(&control.key)
+            .cloned()
+            .unwrap_or_else(|| control.value.clone());
+        let outcome =
+            self.dispatch_page(Some(&control.path), event, None, Some(&value));
+        // Script may have rewritten the control's value.
+        if let Some(page) = &self.page {
+            if let Some(el) = element_at_path(&page.doc.root, &control.path) {
+                if let Some(v) = el.attr("value") {
+                    if v != value {
+                        self.form_state.set_value(&control.key, v.to_string());
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    fn dispatch_control_by_key(&mut self, key: &str, event: &str) {
+        if let Some(control) = self
+            .control_rects
+            .iter()
+            .find(|(_, c)| c.key == key)
+            .map(|(_, c)| c.clone())
+        {
+            self.dispatch_control(&control, event);
+            self.follow_script_navigation();
+        }
     }
 
     /// Link click from a rendered page. Script/data links and
     /// other non-navigable schemes are refused, never run.
-    fn navigate_link(&mut self, url: &str, download: Option<String>, _path: &[usize]) {
+    fn navigate_link(&mut self, url: &str, download: Option<String>, path: &[usize]) {
+        // Page click handlers run first; preventDefault (or
+        // `return false`) stops the navigation.
+        if !path.is_empty() {
+            let outcome = self.dispatch_page(Some(path), "click", None, None);
+            if outcome.default_prevented {
+                self.follow_script_navigation();
+                return;
+            }
+            if self.pending_script_navigation.is_some() {
+                self.follow_script_navigation();
+                return;
+            }
+        }
         if is_blocked_link(url) {
             self.status = "Blocked link: script and data links are not followed".into();
             return;
@@ -1754,10 +1893,13 @@ impl App {
         // directory. This is the only path that writes them to
         // disk; demo/render runs never reach here, so screenshot
         // QA stays deterministic and profile-free.
-        let net_note = match open_net_state(&dir) {
+        let mut net_note = match open_net_state(&dir) {
             Ok(()) => None,
             Err(e) => Some(format!("Cookie/cache storage unavailable: {e}")),
         };
+        if let Err(e) = open_web_storage(&dir) {
+            net_note = Some(format!("Site storage unavailable: {e}"));
+        }
         match Profile::load_from(&dir) {
             Ok(profile) => {
                 let restored = !profile.history.is_empty()
@@ -1808,10 +1950,23 @@ impl App {
             self.status = "That control is disabled".into();
             return;
         }
+        // Page click handlers first; preventDefault stops the
+        // default action (toggle/submit/picker).
+        let click = self.dispatch_control(control, "click");
+        if click.default_prevented {
+            self.form_state.focused = Some(control.key.clone());
+            self.follow_script_navigation();
+            return;
+        }
+        if self.pending_script_navigation.is_some() {
+            self.follow_script_navigation();
+            return;
+        }
         match &control.kind {
             ControlKind::Checkbox => {
                 self.form_state.set_checked(&control.key, !control.checked);
                 self.form_state.focused = Some(control.key.clone());
+                self.dispatch_control(control, "change");
             }
             ControlKind::Radio => {
                 for (rect, other) in self.control_rects.clone() {
@@ -1822,6 +1977,7 @@ impl App {
                 }
                 self.form_state.set_checked(&control.key, true);
                 self.form_state.focused = Some(control.key.clone());
+                self.dispatch_control(control, "change");
             }
             ControlKind::Select { .. } => self.open_select_picker(control, anchor),
             ControlKind::Range { min, max, step } => {
@@ -1831,6 +1987,8 @@ impl App {
                 self.form_state
                     .set_value(&control.key, format!("{snapped}"));
                 self.form_state.focused = Some(control.key.clone());
+                self.dispatch_control(control, "input");
+                self.dispatch_control(control, "change");
             }
             ControlKind::Text { .. } | ControlKind::TextArea { .. } => {
                 self.form_state.focused = Some(control.key.clone());
@@ -1842,13 +2000,38 @@ impl App {
                 } else if *submit {
                     self.submit_form(control);
                 } else {
-                    self.status = "Button clicked (no script handler wired)".into();
+                    self.status = "Button clicked".into();
                 }
             }
             ControlKind::File { .. } => self.open_file_picker(control),
             ControlKind::Color => self.open_color_picker(control),
             ControlKind::Progress { .. } | ControlKind::Meter { .. } => {}
         }
+        self.follow_script_navigation();
+    }
+
+    /// DOM path of the nth <form> in the loaded page.
+    fn form_path(&self, index: usize) -> Option<Vec<usize>> {
+        fn walk(el: &Element, path: &mut Vec<usize>, want: usize, seen: &mut usize) -> Option<Vec<usize>> {
+            if el.tag == "form" {
+                if *seen == want {
+                    return Some(path.clone());
+                }
+                *seen += 1;
+            }
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child_el) = child {
+                    path.push(i);
+                    if let Some(found) = walk(child_el, path, want, seen) {
+                        return Some(found);
+                    }
+                    path.pop();
+                }
+            }
+            None
+        }
+        let page = self.page.as_ref()?;
+        walk(&page.doc.root, &mut Vec::new(), index, &mut 0)
     }
 
     fn form_controls(&self, control: &ControlHit) -> Vec<ControlHit> {
@@ -1860,6 +2043,15 @@ impl App {
     }
 
     fn reset_form(&mut self, control: &ControlHit) {
+        if let Some(info) = &control.form {
+            if let Some(path) = self.form_path(info.index) {
+                let outcome = self.dispatch_page(Some(&path), "reset", None, None);
+                if outcome.default_prevented {
+                    self.follow_script_navigation();
+                    return;
+                }
+            }
+        }
         for c in self.form_controls(control) {
             self.form_state.values.remove(&c.key);
             self.form_state.checked.remove(&c.key);
@@ -1877,6 +2069,21 @@ impl App {
     /// entries itself and silently dropped hidden fields, sent
     /// select labels, and downgraded multipart to urlencoded.
     fn submit_form(&mut self, control: &ControlHit) {
+        // Page submit handlers can cancel the submission.
+        if let Some(info) = &control.form {
+            if let Some(path) = self.form_path(info.index) {
+                let outcome = self.dispatch_page(Some(&path), "submit", None, None);
+                if outcome.default_prevented {
+                    self.status = "Submission cancelled by page script".into();
+                    self.follow_script_navigation();
+                    return;
+                }
+                if self.pending_script_navigation.is_some() {
+                    self.follow_script_navigation();
+                    return;
+                }
+            }
+        }
         let Some(info) = &control.form else {
             self.status = "That control is not associated with a form; nothing was sent".into();
             return;
@@ -2160,6 +2367,7 @@ impl App {
                         "downloads" => sel.downloads = !sel.downloads,
                         "cookies" => sel.cookies = !sel.cookies,
                         "cache" => sel.cache = !sel.cache,
+                        "storage" => sel.storage = !sel.storage,
                         _ => {}
                     }
                 }
@@ -2173,6 +2381,9 @@ impl App {
                     if sel.cache {
                         clear_cache();
                     }
+                    if sel.storage {
+                        clear_web_storage();
+                    }
                     let report = apply_clear(
                         sel,
                         &mut self.history,
@@ -2180,11 +2391,12 @@ impl App {
                         &mut self.stores,
                     );
                     self.status = format!(
-                        "Cleared {} history, {} downloads, {} cookies, {} cache",
+                        "Cleared {} history, {} downloads, {} cookies, {} cache, {} storage entries",
                         report.history_removed,
                         report.downloads_removed,
                         report.cookies_removed,
-                        human_bytes(report.cache_bytes_removed)
+                        human_bytes(report.cache_bytes_removed),
+                        report.storage_entries_removed
                     );
                     self.sync_stores();
                     self.refresh_find();
@@ -2264,6 +2476,9 @@ impl App {
             Action::PickerCancel => {
                 self.picker = None;
                 self.status = "Ready".into();
+            }
+            Action::ScriptDialogOk => {
+                self.script_dialogs.pop_front();
             }
             Action::ZoomStep(delta) => self.apply_zoom_step(delta),
             Action::ZoomReset => self.apply_zoom_step(0),
@@ -2428,6 +2643,98 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.picker.is_some() {
         draw_picker(app, text, &mut p, w, h);
     }
+    if !app.script_dialogs.is_empty() {
+        draw_script_dialog(app, text, &mut p, w, h);
+    }
+}
+
+/// Modal `alert()` dialog from a page script. Opaque dialog
+/// surface in every theme, Glass included.
+fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    let message = app.script_dialogs.front().cloned().unwrap_or_default();
+    let queued = app.script_dialogs.len();
+    let host = app
+        .page
+        .as_ref()
+        .map(|page| page.url.clone())
+        .unwrap_or_default();
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
+    let rect = Rect::new((w - 460.0) / 2.0, (h - 240.0) / 2.0, 460.0, 240.0);
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+    text.draw(
+        p,
+        "Page dialog",
+        rect.x() + 28.0,
+        rect.y() + 40.0,
+        17.0,
+        t.text,
+    );
+    let host_label = text.fit(&host, 12.0, rect.width() - 56.0);
+    text.draw(
+        p,
+        &host_label,
+        rect.x() + 28.0,
+        rect.y() + 62.0,
+        12.0,
+        t.text_muted,
+    );
+    // Wrap the message by words, up to four lines.
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in message.split_whitespace() {
+        let trial = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if text.fit(&trial, 14.0, rect.width() - 56.0) == trial || line.is_empty() {
+            line = trial;
+        } else {
+            lines.push(line);
+            line = word.to_string();
+        }
+        if lines.len() >= 4 {
+            break;
+        }
+    }
+    if !line.is_empty() && lines.len() < 4 {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("(empty message)".into());
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let shown = text.fit(line, 14.0, rect.width() - 56.0);
+        text.draw(
+            p,
+            &shown,
+            rect.x() + 28.0,
+            rect.y() + 96.0 + i as f32 * 22.0,
+            14.0,
+            t.text,
+        );
+    }
+    if queued > 1 {
+        text.draw(
+            p,
+            &format!("{} more dialog(s) queued", queued - 1),
+            rect.x() + 28.0,
+            rect.bottom() - 28.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    let ok = Rect::new(rect.right() - 140.0, rect.bottom() - 60.0, 112.0, 38.0);
+    button(app, text, p, ok, "OK", true, Action::ScriptDialogOk);
 }
 
 /// Print preview: sheet preview left, settings right (Edge-like).
@@ -5331,6 +5638,7 @@ impl App {
             self.status = format!("Selected: {label}");
             self.picker = None;
         }
+        self.dispatch_control_by_key(&key, "change");
     }
 
     fn picker_apply_color(&mut self, value: &str) {
@@ -5345,6 +5653,7 @@ impl App {
         self.form_state.set_value(&key, normalized.clone());
         self.status = format!("Color set to {normalized}");
         self.picker = None;
+        self.dispatch_control_by_key(&key, "change");
     }
 
     fn picker_file_row(&mut self, idx: usize) {
@@ -5436,8 +5745,9 @@ impl App {
                         human_bytes(bytes.len() as u64)
                     );
                     self.form_state.set_value(&key, name.clone());
-                    self.file_choices.insert(key, (name, bytes));
+                    self.file_choices.insert(key.clone(), (name, bytes));
                     self.picker = None;
+                    self.dispatch_control_by_key(&key, "change");
                 }
                 Err(e) => self.status = format!("Could not read that file: {e}"),
             },
@@ -5908,7 +6218,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     let t = app.theme;
     let sel = app.clear_dialog.unwrap_or_default();
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
-    let rect = Rect::new((w - 480.0) / 2.0, (h - 400.0) / 2.0, 480.0, 400.0);
+    let rect = Rect::new((w - 480.0) / 2.0, (h - 454.0) / 2.0, 480.0, 454.0);
     p.shadow(
         rect,
         16.0,
@@ -5936,7 +6246,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         13.0,
         t.text_muted,
     );
-    let rows: [(&str, String, bool, &'static str); 4] = [
+    let rows: [(&str, String, bool, &'static str); 5] = [
         (
             "History",
             format!("{} entries on this device", app.history.len()),
@@ -5960,6 +6270,15 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             format!("{} in the HTTP cache", human_bytes(app.stores.cache_bytes)),
             sel.cache,
             "cache",
+        ),
+        (
+            "Site storage",
+            format!(
+                "{} entries from {} site(s) (localStorage)",
+                app.stores.storage_entries, app.stores.storage_origins
+            ),
+            sel.storage,
+            "storage",
         ),
     ];
     for (i, (label, sub, on, name)) in rows.iter().enumerate() {
@@ -6111,6 +6430,13 @@ fn apply_page(app: &mut App, page: &str) {
         "clear" => {
             app.navigate_input(InternalPage::Settings.url());
             app.clear_dialog = Some(ClearSelection::default());
+        }
+        "dialog" => {
+            app.load_js_demo_page();
+            app.script_dialogs
+                .push_back("Your changes were saved by the page script.".into());
+            app.script_dialogs
+                .push_back("Second queued dialog.".into());
         }
         "reader" => {
             app.load_demo_page();
@@ -6527,7 +6853,14 @@ fn main() {
                         if let Some(max) = control.maxlength {
                             value = value.chars().take(max).collect();
                         }
-                        app.form_state.set_value(&control.key, value);
+                        app.form_state.set_value(&control.key, value.clone());
+                        app.dispatch_page(
+                            Some(&control.path),
+                            "input",
+                            None,
+                            Some(&value),
+                        );
+                        app.follow_script_navigation();
                     }
                 } else if app.find_open {
                     let mut query = app.find.query.clone();
@@ -6544,8 +6877,42 @@ fn main() {
             }) => {
                 dirty = true;
                 let primary = modifiers.primary();
-                if app.picker_key(key) {
+                if !app.script_dialogs.is_empty()
+                    && matches!(key, Key::Enter | Key::Escape)
+                {
+                    app.script_dialogs.pop_front();
+                } else if app.picker_key(key) {
                     // consumed by the open picker
+                } else if !primary
+                    && !app.address_focused
+                    && app.focused_control().is_some_and(|control| {
+                        let key_name = match key {
+                            Key::Enter => "Enter".to_string(),
+                            Key::Backspace => "Backspace".to_string(),
+                            Key::Delete => "Delete".to_string(),
+                            Key::Tab => "Tab".to_string(),
+                            Key::Space => " ".to_string(),
+                            Key::Left => "ArrowLeft".to_string(),
+                            Key::Right => "ArrowRight".to_string(),
+                            Key::Up => "ArrowUp".to_string(),
+                            Key::Down => "ArrowDown".to_string(),
+                            Key::Home => "Home".to_string(),
+                            Key::End => "End".to_string(),
+                            Key::Char(c) => c.to_string(),
+                            _ => return false,
+                        };
+                        let value = control.value.clone();
+                        app.dispatch_page(
+                            Some(&control.path),
+                            "keydown",
+                            Some(&key_name),
+                            Some(&value),
+                        )
+                        .default_prevented
+                    })
+                {
+                    // Page keydown handler cancelled the default.
+                    app.follow_script_navigation();
                 } else {
                     match key {
                         Key::Escape => {

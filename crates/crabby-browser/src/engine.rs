@@ -420,6 +420,19 @@ pub enum Node {
     Text(String),
 }
 
+/// Element at a child-index DOM path (the addressing JS
+/// handles and layout hits share), if it exists.
+pub fn element_at_path<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
+    let mut current = root;
+    for &index in path {
+        match current.children.get(index) {
+            Some(Node::Element(el)) => current = el,
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     pub tag: String,

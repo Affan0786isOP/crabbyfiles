@@ -684,15 +684,21 @@ impl AgentApi {
         self.gate_destructive("clear_data", confirmed, now)?;
         // Counts come from the real engine jar/cache, and the
         // clear empties them, not just the counters.
+        let (storage_origins, storage_entries) = crate::storage::storage_counts();
         self.stores = DataStores {
             cookie_count: crate::engine::cookie_count(),
             cache_bytes: crate::engine::cache_bytes(),
+            storage_origins,
+            storage_entries,
         };
         if selection.cookies {
             crate::engine::clear_cookies();
         }
         if selection.cache {
             crate::engine::clear_cache();
+        }
+        if selection.storage {
+            crate::storage::clear_web_storage();
         }
         let report = apply_clear(
             selection,
@@ -704,11 +710,12 @@ impl AgentApi {
             now,
             "clear_data",
             format!(
-                "cleared {} history, {} downloads, {} cookies, {} cache bytes",
+                "cleared {} history, {} downloads, {} cookies, {} cache bytes, {} storage entries",
                 report.history_removed,
                 report.downloads_removed,
                 report.cookies_removed,
-                report.cache_bytes_removed
+                report.cache_bytes_removed,
+                report.storage_entries_removed
             ),
             true,
             "clearing browsing data cannot be undone",
