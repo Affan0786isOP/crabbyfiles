@@ -1,0 +1,32 @@
+{
+  "generated_from": "apps/paint/app.toml",
+  "name": "Crabby Paint",
+  "slug": "paint",
+  "tier": 1,
+  "pitch": "Lightweight raster drawing \u2014 brush, shapes, fill and layers on Crabby's own engine, in pure Rust.",
+  "category": "graphics",
+  "accent": "#E45C9E",
+  "icon_master": "assets/icons/suite/crabby-paint.svg",
+  "path": "/apps/paint",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/paint",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-paint",
+  "honest_limits": [
+    "A focused drawing tool, not a Photoshop/GIMP replacement.",
+    "Not yet released as a standalone download; no signed installer yet.",
+    "No default-handler claim: associations are proposed-owner-confirm with default_for empty, and Crabby Image Viewer remains the distro default for image types.",
+    "Chrome-only i18n (en/es/fr/de toolbar/tools/headings); status messages stay English and native-speaker review is owed.",
+    "Mouse pressure is 1.0: no stylus pressure/tilt proof on real hardware, and IME composition is not yet proven on real Windows/macOS input methods.",
+    "PNG/BMP export flattens layers and text; only the .crabbypaint project format keeps layers/masks/blend modes/editable text, and there is no JPEG/GIF/WebP export.",
+    "The agent API is a library facade with permissions and confirmation, not a network endpoint until a suite agent bus with caller authentication exists."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Paint is a lightweight layered drawing app in pure Rust on the Crabby suite's own UI engine \u2014 no frameworks, no webview, no telemetry. Draw with pencil, soft and hard brush, spray, eraser, flood fill, gradient and line/rectangle/rounded/ellipse/triangle/star shapes; select rectangular regions to copy, cut, paste, crop and transform (flip, rotate, scale, skew, drag-handle scaling); and place retained editable text objects on a layer. Layers carry visibility, opacity, blend modes and paintable masks, with merge-down, adjustment layers, a colour palette with hex entry and harmonies, brush-dynamics controls, zoom and pan, and bounded undo/redo. Open PNG, JPEG, GIF, WebP and BMP images through the engine decoder, save layered work in Paint's own .crabbypaint project format (layers, masks, blend modes and editable text intact), and export a flattened PNG or BMP. Chrome labels are localized in English, Spanish, French and German, and a permission- and confirmation-gated agent facade exposes semantic drawing verbs. Honest limits: Paint is a focused drawing tool, not a Photoshop or GIMP replacement; export is PNG/BMP only and flattens layers; mouse pressure is fixed at 1.0 with no stylus pressure or tilt proof yet; status messages stay English; and it is not yet released as a signed standalone download and claims no default-handler status for image files."
+}

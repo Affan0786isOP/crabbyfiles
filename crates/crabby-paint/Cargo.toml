@@ -3,7 +3,7 @@ name = "crabby-paint"
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Crabby Paint: lightweight raster drawing (brush, shapes, fill, layers-free canvas) on the Crabby UI engine"
+description = "Crabby Paint: lightweight raster drawing (brush, shapes, fill and layers) on the Crabby UI engine"
 
 [[bin]]
 name = "crabby-paint"

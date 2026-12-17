@@ -32,6 +32,7 @@ no webview, no new dependencies, no emojis).
 cargo run -p crabby-paint
 cargo run -p crabby-paint -- --demo
 cargo run -p crabby-paint -- --open photo.jpg
+cargo run -p crabby-paint -- --locale es
 cargo run -p crabby-paint -- --open art.crabbypaint
 cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 cargo run -p crabby-paint -- --view selection --render out.png
@@ -127,7 +128,9 @@ tool shortcuts.
   atomically. Open refuses non-regular files and files
   over 512 MB by metadata size before reading. Chrome
   labels (toolbar, tools, headings) translate to Spanish,
-  French and German via CRABBY_LANG/LANG; status messages
+  French and German via --locale >
+  CRABBY_PAINT_LOCALE/CRABBY_LOCALE > CRABBY_LANG > LC_ALL >
+  LANG (an invalid --locale exits 2); status messages
   remain English. Adjustments
   apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
@@ -232,8 +235,8 @@ tool shortcuts.
   or newer-version files are rejected with the reason;
   checked, atomic save that cannot write an unopenable
   project or truncate the previous one).
-- `agent` — semantic facade: info/pick reads (can_read is
-  full canvas disclosure, unaudited), export/clear/filter/
+- `agent` — semantic facade: paint.health/info/pick reads
+  (can_read is full canvas disclosure, unaudited), export/clear/filter/
   draw-rect/draw-line/flood-fill/resize/undo/redo/host-undo
   control behind permissions + confirmation, bounded
   sanitised audit, hostile-geometry canvas refused.
