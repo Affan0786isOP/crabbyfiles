@@ -1,6 +1,6 @@
 //! Password encryption for backup exports (`.crabenc`).
 //!
-//! Snapshot folders stay plain (hard-link incrementals and manifest
+//! Snapshot folders and the chunk store stay plain (manifest
 //! verification depend on it); encryption is the *export* layer: seal
 //! a file — a tar/zip of a snapshot, a manifest, anything — before it
 //! leaves the machine, and open it again with the password.

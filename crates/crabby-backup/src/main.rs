@@ -421,11 +421,11 @@ impl App {
         match run_backup(&job, now_unix()) {
             Ok(report) => {
                 self.status = format!(
-                    "Snapshot {} for {}: {} copied, {} hard-linked, {} empty dirs ({})",
+                    "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs ({})",
                     report.snapshot_id,
                     job.name,
                     report.copied_files,
-                    report.hardlinked_files,
+                    report.fully_deduped_files,
                     report.empty_dirs,
                     report.diff.summary()
                 );
@@ -440,8 +440,8 @@ impl App {
     }
 
     /// Real incremental backup of sample files in the temp folder.
-    /// Each run edits one sample file, so run 2+ copies only that
-    /// file and hard-links the rest - the incremental path, live.
+    /// Each run edits one sample file, so run 2+ writes only that
+    /// file's new chunks and deduplicates the rest - live.
     fn run_demo_backup(&mut self) {
         self.run_demo_backup_at(now_unix());
     }
@@ -473,10 +473,10 @@ impl App {
         match run_backup(&job, now) {
             Ok(report) => {
                 self.status = format!(
-                    "Real demo snapshot {}: {} copied, {} hard-linked, {} empty dirs ({})",
+                    "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs ({})",
                     report.snapshot_id,
                     report.copied_files,
-                    report.hardlinked_files,
+                    report.fully_deduped_files,
                     report.empty_dirs,
                     report.diff.summary()
                 );
@@ -1039,7 +1039,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, line) in [
         "Each run hashes sources (SHA-256),",
         "copies only added + changed files,",
-        "hard-links the rest, and writes a",
+        "deduplicates the rest by chunk,",
         "manifest you can read in any editor.",
     ]
     .iter()
@@ -1622,15 +1622,77 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} hard-linked; {})",
+                "{}: snapshot {} ({} copied, {} deduplicated; {})",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
-                report.hardlinked_files,
+                report.fully_deduped_files,
                 report.diff.summary()
             ),
             Err(e) => {
                 eprintln!("crabby-backup: backup of {} failed: {e}", job.id);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.gc_plan.is_some() || args.gc_execute.is_some() {
+        let execute = args.gc_execute.is_some();
+        let id = args.gc_execute.as_ref().or(args.gc_plan.as_ref()).unwrap();
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+            eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+            std::process::exit(2);
+        };
+        // Plan first, always printed; execute runs exactly the
+        // plan shown (re-validated inside execute_gc).
+        match plan_gc(job) {
+            Ok(plan) => {
+                println!("{}: chunk GC plan: {}", job.id, plan.summary());
+                for chunk in &plan.unreferenced {
+                    println!(
+                        "  unreferenced {} ({})",
+                        chunk.sha256_hex,
+                        human_bytes(chunk.len)
+                    );
+                }
+                for hash in &plan.missing_referenced {
+                    println!("  MISSING referenced chunk {hash}");
+                }
+                for entry in &plan.invalid_entries {
+                    println!("  unrecognized store entry {entry} (never deleted)");
+                }
+                if execute {
+                    match execute_gc(job, &plan) {
+                        Ok(report) => println!(
+                            "{}: chunk GC deleted {} chunk(s), reclaimed {}, kept {}",
+                            job.id,
+                            report.deleted_chunks,
+                            human_bytes(report.reclaimed_bytes),
+                            report.kept_chunks
+                        ),
+                        Err(e) => {
+                            eprintln!("crabby-backup: chunk GC failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: chunk GC planning failed: {e}");
                 std::process::exit(1);
             }
         }

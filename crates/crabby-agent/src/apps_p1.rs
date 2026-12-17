@@ -3789,8 +3789,8 @@ impl SemanticApp for BackupApp {
                         ("copied_files", Json::Num(report.copied_files as f64)),
                         ("copied_bytes", Json::Num(report.copied_bytes as f64)),
                         (
-                            "hardlinked_files",
-                            Json::Num(report.hardlinked_files as f64),
+                            "fully_deduped_files",
+                            Json::Num(report.fully_deduped_files as f64),
                         ),
                         (
                             "skipped_symlinks",
