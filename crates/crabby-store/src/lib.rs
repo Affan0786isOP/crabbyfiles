@@ -644,6 +644,16 @@ pub enum StoreEvent {
         target: Version,
         total_bytes: u64,
     },
+    /// User explicitly confirmed a rollback to a strictly older
+    /// version (planner-gated in `channels::plan_rollback`: signed
+    /// manifest listing that exact version, explicit confirmation,
+    /// data-risk acknowledgement). Deliberately distinct from
+    /// `RequestInstall` so a downgrade can never ride the ordinary
+    /// install/update path.
+    RequestRollback {
+        target: Version,
+        total_bytes: u64,
+    },
     DownloadStarted,
     DownloadProgressed {
         downloaded: u64,
@@ -705,6 +715,7 @@ fn state_name(s: &InstallState) -> &'static str {
 fn event_name(e: &StoreEvent) -> &'static str {
     match e {
         StoreEvent::RequestInstall { .. } => "RequestInstall",
+        StoreEvent::RequestRollback { .. } => "RequestRollback",
         StoreEvent::DownloadStarted => "DownloadStarted",
         StoreEvent::DownloadProgressed { .. } => "DownloadProgressed",
         StoreEvent::DownloadFinished => "DownloadFinished",
@@ -756,6 +767,23 @@ pub fn transition(
         }
         // Reinstall same/newer over an installed app is an update path.
         (S::Installed { version }, E::RequestInstall { target, .. }) if target > version => {
+            Ok(S::Queued {
+                target: target.clone(),
+            })
+        }
+        // Rollback is the only downgrade transition, and only to a
+        // strictly older version from a resting installed state.
+        // The planner/consent/signature gates live in the caller
+        // (`channels::plan_rollback`); this machine only enforces
+        // that the move really is a downgrade of an installed app.
+        (S::Installed { version }, E::RequestRollback { target, .. }) if target < version => {
+            Ok(S::Queued {
+                target: target.clone(),
+            })
+        }
+        (S::UpdateAvailable { installed, .. }, E::RequestRollback { target, .. })
+            if target < installed =>
+        {
             Ok(S::Queued {
                 target: target.clone(),
             })
@@ -894,6 +922,10 @@ pub struct Store {
     /// Version being replaced, remembered across Queued -> Downloading
     /// so a failed/cancelled update restores the old install.
     updating_from: BTreeMap<String, Version>,
+    /// Apps whose in-flight download is a rollback, so cancelling
+    /// it restores `Installed` instead of inventing an "update
+    /// available" offer for the older target.
+    rolling_back: BTreeMap<String, Version>,
 }
 
 impl Store {
@@ -928,28 +960,56 @@ impl Store {
         event: StoreEvent,
     ) -> Result<InstallState, TransitionError> {
         let current = self.state(app_id);
-        if let StoreEvent::RequestInstall { total_bytes, .. } = &event {
-            self.pending_totals.insert(app_id.to_string(), *total_bytes);
+        let request_total = match &event {
+            StoreEvent::RequestInstall { total_bytes, .. }
+            | StoreEvent::RequestRollback { total_bytes, .. } => Some(*total_bytes),
+            _ => None,
+        };
+        let pending =
+            request_total.unwrap_or_else(|| self.pending_totals.get(app_id).copied().unwrap_or(0));
+        // Transition first: an illegal request must not poison the
+        // remembered replaced-version / rollback bookkeeping.
+        let mut next = transition(&current, &event, pending)?;
+        if let Some(total_bytes) = request_total {
+            self.pending_totals.insert(app_id.to_string(), total_bytes);
             if let Some(v) = current.installed_version() {
                 self.updating_from.insert(app_id.to_string(), v.clone());
             } else {
                 self.updating_from.remove(app_id);
             }
+            if matches!(event, StoreEvent::RequestRollback { .. }) {
+                if let Some(v) = current.installed_version() {
+                    self.rolling_back.insert(app_id.to_string(), v.clone());
+                }
+            } else {
+                self.rolling_back.remove(app_id);
+            }
         }
-        let pending = self.pending_totals.get(app_id).copied().unwrap_or(0);
-        let mut next = transition(&current, &event, pending)?;
         // Stamp the remembered replaced-version onto busy states.
         if let InstallState::Downloading { updating_from, .. } = &mut next {
             if updating_from.is_none() {
                 *updating_from = self.updating_from.get(app_id).cloned();
             }
         }
+        // A cancelled rollback returns to the version still on
+        // disk; the generic cancel transition would otherwise
+        // report the older target as an available "update".
+        if matches!(event, StoreEvent::Cancelled) {
+            if let Some(from) = self.rolling_back.get(app_id) {
+                next = InstallState::Installed {
+                    version: from.clone(),
+                };
+            }
+        }
         if matches!(
             next,
-            InstallState::Installed { .. } | InstallState::NotInstalled
+            InstallState::Installed { .. }
+                | InstallState::NotInstalled
+                | InstallState::Failed { .. }
         ) {
             self.pending_totals.remove(app_id);
             self.updating_from.remove(app_id);
+            self.rolling_back.remove(app_id);
         }
         self.states.insert(app_id.to_string(), next.clone());
         Ok(next)
@@ -1978,6 +2038,89 @@ mod tests {
             InstallState::UpdateAvailable {
                 installed: v("0.1.2"),
                 available: v("0.1.3"),
+            }
+        );
+    }
+
+    #[test]
+    fn rollback_is_the_only_downgrade_transition() {
+        let mut store = Store::new();
+        let id = "com.crabbyfiles.files";
+        store.set_installed(id, v("0.1.4"));
+        // Ordinary install path still refuses a downgrade.
+        assert!(store
+            .apply(
+                id,
+                StoreEvent::RequestInstall {
+                    target: v("0.1.3"),
+                    total_bytes: 10,
+                },
+            )
+            .is_err());
+        // Rollback to the same/newer version is not a rollback.
+        for target in ["0.1.4", "0.1.5"] {
+            assert!(store
+                .apply(
+                    id,
+                    StoreEvent::RequestRollback {
+                        target: v(target),
+                        total_bytes: 10,
+                    },
+                )
+                .is_err());
+        }
+        // Not-installed apps cannot roll back.
+        assert!(store
+            .apply(
+                "com.crabbyfiles.notes",
+                StoreEvent::RequestRollback {
+                    target: v("0.1.0"),
+                    total_bytes: 10,
+                },
+            )
+            .is_err());
+        // Legal rollback walks the same verified pipeline, and
+        // cancelling it restores the newer installed version
+        // (never an "update" offer for the older target).
+        store
+            .apply(
+                id,
+                StoreEvent::RequestRollback {
+                    target: v("0.1.3"),
+                    total_bytes: 10,
+                },
+            )
+            .unwrap();
+        let s = store.apply(id, StoreEvent::DownloadStarted).unwrap();
+        assert_eq!(s.installed_version(), Some(&v("0.1.4")));
+        let s = store.apply(id, StoreEvent::Cancelled).unwrap();
+        assert_eq!(
+            s,
+            InstallState::Installed {
+                version: v("0.1.4")
+            }
+        );
+        // Full rollback completion installs the older version.
+        store
+            .apply(
+                id,
+                StoreEvent::RequestRollback {
+                    target: v("0.1.3"),
+                    total_bytes: 10,
+                },
+            )
+            .unwrap();
+        store.apply(id, StoreEvent::DownloadStarted).unwrap();
+        store
+            .apply(id, StoreEvent::DownloadProgressed { downloaded: 10 })
+            .unwrap();
+        store.apply(id, StoreEvent::DownloadFinished).unwrap();
+        store.apply(id, StoreEvent::VerificationPassed).unwrap();
+        let s = store.apply(id, StoreEvent::InstallFinished).unwrap();
+        assert_eq!(
+            s,
+            InstallState::Installed {
+                version: v("0.1.3")
             }
         );
     }
