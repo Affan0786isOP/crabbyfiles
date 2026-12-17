@@ -256,13 +256,14 @@ fn collect_for_compress(paths: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)
     Ok(out)
 }
 
-fn mtime_of(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+/// Source modification time as Unix seconds, keeping pre-1970
+/// times negative; `None` when the metadata cannot be read.
+fn mtime_of(path: &Path) -> Option<i64> {
+    let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|secs| -secs),
+    }
 }
 
 /// Compress `paths` (files/folders, stored under their own names)
@@ -272,10 +273,10 @@ pub(crate) fn compress_zip(paths: &[PathBuf], dest: &Path) -> Result<usize, Stri
     let mut writer = ZipWriter::new();
     for (arc, src, is_dir) in &items {
         if *is_dir {
-            writer.add_dir(arc);
+            writer.add_dir_with_mtime(arc, mtime_of(src));
         } else {
             let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            writer.add_file(arc, &bytes, true);
+            writer.add_file_with_mtime(arc, &bytes, true, mtime_of(src));
         }
     }
     let count = items.len();
@@ -289,7 +290,7 @@ pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, S
     let mut writer = TarWriter::new();
     for (arc, src, is_dir) in &items {
         if *is_dir {
-            writer.add_dir(arc, 0o755, mtime_of(src));
+            writer.add_dir(arc, 0o755, mtime_of(src).unwrap_or(0));
         } else {
             let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
             #[cfg(unix)]
@@ -301,7 +302,7 @@ pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, S
             };
             #[cfg(not(unix))]
             let mode = 0o644;
-            writer.add_file(arc, &bytes, mode, mtime_of(src));
+            writer.add_file(arc, &bytes, mode, mtime_of(src).unwrap_or(0));
         }
     }
     let count = items.len();
@@ -317,10 +318,10 @@ pub(crate) fn compress_7z(paths: &[PathBuf], dest: &Path) -> Result<usize, Strin
     let mut writer = SevenZipWriter::new();
     for (arc, src, is_dir) in &items {
         if *is_dir {
-            writer.add_dir(arc);
+            writer.add_dir_with_mtime(arc, mtime_of(src));
         } else {
             let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            writer.add_file(arc, &bytes);
+            writer.add_file_with_mtime(arc, &bytes, mtime_of(src));
         }
     }
     let count = items.len();
@@ -1353,6 +1354,18 @@ mod tests {
         std::fs::write(src.join("sub/b.txt"), b"nested").unwrap();
         let loose = dir.join("loose.md");
         std::fs::write(&loose, b"# hi").unwrap();
+        // Deterministic source mtimes (odd second included); every
+        // format must carry them through compress -> list.
+        let set_mtime = |path: &Path, unix: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix))
+                .unwrap();
+        };
+        set_mtime(&src.join("a.txt"), 1_709_251_199);
+        set_mtime(&loose, 1_700_000_000);
 
         for (tag, ext) in [("zip", "out.zip"), ("tar", "out.tar.gz"), ("7z", "out.7z")] {
             let dest = dir.join(ext);
@@ -1366,6 +1379,15 @@ mod tests {
             let data = std::fs::read(&dest).unwrap();
             assert!(detect_format(&data).is_some());
             let entries = list_archive(&data).unwrap();
+            let time_of = |name: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.name.trim_end_matches('/') == name)
+                    .unwrap()
+                    .modified_unix
+            };
+            assert_eq!(time_of("proj/a.txt"), Some(1_709_251_199), "{tag}");
+            assert_eq!(time_of("loose.md"), Some(1_700_000_000), "{tag}");
             let root = rows_for(&entries, "");
             let names: Vec<&str> = root.iter().map(|r| r.name.as_str()).collect();
             assert_eq!(names, ["proj", "loose.md"]);

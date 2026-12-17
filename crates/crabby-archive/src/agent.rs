@@ -739,9 +739,19 @@ mod tests {
         // Create never overwrites.
         let src = root.join("note.txt");
         std::fs::write(&src, b"hello").unwrap();
+        // Agent create shares the queue expansion, so the source
+        // mtime lands in the archive (set deterministically).
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_709_251_199))
+            .unwrap();
         let out = root.join("made.zip");
         api.create_archive(&[src.clone()], &out, CreateSpec::default(), true, 204)
             .unwrap();
+        let made = ArchiveDoc::open_path(&out).unwrap();
+        assert_eq!(made.entries[0].modified_unix, Some(1_709_251_199));
         assert!(api
             .create_archive(&[src], &out, CreateSpec::default(), true, 205)
             .is_err());
