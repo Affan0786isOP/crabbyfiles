@@ -18,7 +18,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   (`--locale`/`CRABBY_LOCALE`); catalog content and engine
   status text stay English. Agent `store.catalog` +
   `store.install_plan` (plan-only, blockers mirror install
-  refusals; catalog 377 to 379); install stays
+  refusals; catalog 379 to 381); install stays
   confirmation-gated and refuses without a host-pinned key —
   no production key or remote catalog exists yet.
 
