@@ -11,11 +11,13 @@
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored/compressed and RAR4 stored plus
-//!   unpack-version-29 compressed entries (solid, PPMd-block,
-//!   VM-filter and older-unpack-version entries list only;
-//!   RAR5 AES-256 and RAR4 AES-128 encrypted entries (stored or
-//!   non-solid compressed, decrypt-then-unpack) and encrypted
-//!   headers decrypt with a password),
+//!   unpack-version-29 compressed entries, solid chains and
+//!   PPMd blocks included (standard VM delta/E8/E8E9/RGB/audio
+//!   filters run natively; Itanium/custom VM programs
+//!   and older unpack versions list only), RAR5 AES-256 and
+//!   RAR4 AES-128 encrypted entries (stored or compressed,
+//!   solid included, decrypt-then-unpack) and encrypted
+//!   headers decrypt with a password,
 //!   including split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
@@ -53,8 +55,8 @@
 //!   bzip2/Delta folders, including AES-encrypted headers) in
 //!   core's `sevenzip`; both are exposed through the same
 //!   `*_with_password` methods, as is RAR5 AES-256 / RAR4
-//!   AES-128 (stored and non-solid compressed entries via
-//!   decrypt-then-unpack, tweaked-CRC verification, encrypted
+//!   AES-128 (stored and compressed entries, solid included,
+//!   via decrypt-then-unpack, tweaked-CRC verification, encrypted
 //!   headers, split volumes). Without a password, encrypted
 //!   entries are flagged and refused for extract/test exactly
 //!   as before, and a wrong password fails honestly (ZIP check
@@ -69,8 +71,8 @@
 //!   methods take it again; a wrong RAR5 password is caught by
 //!   its password check value, RAR4 has none so wrong-password
 //!   is wrong-password-or-corrupt). ZIP strong
-//!   encryption and solid encrypted RAR entries are
-//!   still detection-only and refused with the reason. No
+//!   encryption is still detection-only and refused with
+//!   the reason. No
 //!   encrypted writer is offered for any format: decryption is
 //!   compatibility for existing archives
 //!   only.
@@ -81,7 +83,8 @@
 //!   (UT extra field preferred over DOS date/time), so ZIP
 //!   entries carry `modified_unix` like TAR/7z/RAR entries);
 //!   RAR5/RAR4 use core's encryption flags and
-//!   decryptable marking (solid RAR encryption never prompts); 7z
+//!   decryptable marking (solid encrypted RAR prompts like
+//!   any decryptable entry); 7z
 //!   listing now carries
 //!   the real coder chain (LZMA2, Delta+LZMA, AES-256+...), exact
 //!   packed size for non-solid folders, solid-folder marking and
@@ -168,7 +171,8 @@ pub struct EntryView {
     pub method: String,
     pub encryption: Encryption,
     /// Encrypted entry a password can actually decrypt (RAR5
-    /// AES-256 / RAR4 AES-128 stored or non-solid compressed,
+    /// AES-256 / RAR4 AES-128 stored or compressed, solid
+    /// included,
     /// 7z AES). ZIP
     /// decryptability is checked dynamically; undecryptable
     /// encryption never prompts.
@@ -303,8 +307,10 @@ pub struct ArchiveDoc {
     /// cleared: the other volumes are already here.
     pub probe: ArchiveProbe,
     data: Vec<u8>,
-    /// Complete RAR volume set when opened from a split set on
-    /// disk (`data` is then empty; reads go through the set).
+    /// RAR volume set (split set from disk, or a single-volume
+    /// set wrapping the bytes) when the format is RAR (`data`
+    /// is then empty; reads go through the set's session, so
+    /// forward solid reads decode each predecessor once).
     rar_set: Option<crabby_core::rar::RarVolumeSet>,
 }
 
@@ -365,11 +371,7 @@ impl ArchiveDoc {
                 .retain(|w| !w.contains("split") && !w.contains("volume"));
             let volume_count = set.volume_count();
             let archive_size = set.total_bytes();
-            let (data, rar_set) = if set.is_multivolume() {
-                (Vec::new(), Some(set))
-            } else {
-                (set.into_first_volume(), None)
-            };
+            let (data, rar_set) = (Vec::new(), Some(set));
             return Ok(Self {
                 path: Some(path.to_path_buf()),
                 display_name: name,
@@ -408,6 +410,34 @@ impl ArchiveDoc {
         }
         let format =
             detect_format(&data).ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
+        if format == ArchiveFormat::Rar {
+            // Keep the bytes in a single-volume set so reads
+            // share its solid-chain session instead of
+            // rebuilding the chain (and re-listing) per entry.
+            let set = crabby_core::rar::RarVolumeSet::from_single_volume(
+                display_name.clone(),
+                data,
+                password,
+            )?;
+            let entries = rar_entry_views(set.entries(), true);
+            if entries.len() > MAX_LISTED_ENTRIES {
+                return Err(ArchiveError::LimitExceeded(format!(
+                    "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
+                )));
+            }
+            let probe = probe_archive(&display_name, set.first_volume_bytes());
+            return Ok(Self {
+                path: None,
+                display_name,
+                format,
+                entries,
+                archive_size: set.total_bytes(),
+                volume_count: 1,
+                probe,
+                data: Vec::new(),
+                rar_set: Some(set),
+            });
+        }
         let entries = build_entries(format, &data, password)?;
         if entries.len() > MAX_LISTED_ENTRIES {
             return Err(ArchiveError::LimitExceeded(format!(
@@ -451,9 +481,9 @@ impl ArchiveDoc {
     /// Whether any encrypted entry can actually be decrypted
     /// with a password (ZipCrypto / WinZip AES ZIP, AES-256
     /// 7z, RAR5 AES-256 / RAR4 AES-128). The GUI prompts
-    /// only when this is true, so ZIP strong-encryption /
-    /// solid-RAR archives never ask for a password that
-    /// cannot help.
+    /// only when this is true, so archives whose only
+    /// encryption is undecryptable (e.g. ZIP strong) never
+    /// ask for a password that cannot help.
     pub fn has_decryptable_encrypted(&self) -> bool {
         self.entries.iter().any(|e| {
             e.encryption.is_encrypted()
@@ -552,11 +582,11 @@ impl ArchiveDoc {
     /// non-UTF-8 bytes are refused for 7z; RAR5 passwords are
     /// the raw UTF-8 bytes). Traditional-ZipCrypto, WinZip
     /// AES, 7z AES-256, and RAR5 AES-256 / RAR4 AES-128 entries
-    /// (stored, or non-solid compressed via decrypt-then-unpack)
-    /// decrypt with the correct password and fail
-    /// honestly with a wrong one; ZIP strong-encryption and
-    /// solid RAR entries are refused with the specific
-    /// reason whether or not a password is supplied.
+    /// (stored, or compressed — solid included — via
+    /// decrypt-then-unpack) decrypt with the correct password
+    /// and fail honestly with a wrong one; ZIP
+    /// strong-encryption entries are refused with the
+    /// specific reason whether or not a password is supplied.
     /// Unencrypted entries ignore the
     /// password, so one password can be offered for a mixed
     /// archive.
@@ -726,8 +756,8 @@ impl ArchiveDoc {
     /// AES-256 / RAR4 AES-128 entries are decrypted (and
     /// unpacked) and
     /// verified (a wrong password reports FAILED, never OK);
-    /// encrypted entries that cannot be decrypted (no password,
-    /// ZIP strong, solid RAR) stay `EncryptedSkipped`.
+    /// encrypted entries that cannot be decrypted (no
+    /// password, ZIP strong) stay `EncryptedSkipped`.
     pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
@@ -807,8 +837,8 @@ impl ArchiveDoc {
     /// ZipCrypto / WinZip AES ZIP, AES-256 7z, and RAR5
     /// AES-256 / RAR4 AES-128 entries. The preflight
     /// contract is unchanged and stronger for passwords: an
-    /// encrypted entry that cannot be decrypted (no password,
-    /// ZIP strong, solid RAR) aborts before `dest` is
+    /// encrypted entry that cannot be decrypted (no
+    /// password, ZIP strong) aborts before `dest` is
     /// created, and the verify pass decrypts + CRC-checks
     /// every entry before anything is written, so a wrong
     /// password leaves the destination unwritten.
@@ -3111,14 +3141,13 @@ mod agent_audit_tests {
     fn rar_refusals_named_in_list_integrity_and_extract() {
         // Spec-built RAR5 archive (synthetic; no WinRAR/rar
         // fixture claimed): a stored entry, a solid compressed
-        // entry and an unknown-method entry. Solid RAR now
-        // decodes through the dictionary chain (PR #115), so
-        // the solid entry lists as readable — its payload here
-        // is garbage, so integrity/extract fail on decode, not
-        // on a "rar5 solid" refusal. The still-refused unknown
-        // method must be named identically in the listing
-        // detail and the integrity report, and extract must
-        // write nothing (not even good.txt).
+        // entry (solid chains decode now, so it lists as a
+        // plain solid entry; its packed bytes are not a valid
+        // stream, so integrity/extract fail on decode) and an
+        // unknown-method entry, whose refused feature must be
+        // named identically in the listing detail, the
+        // integrity report and the extract error. Extract
+        // must write nothing (not even good.txt).
         fn vint(out: &mut Vec<u8>, mut value: u64) {
             loop {
                 let mut byte = (value & 0x7f) as u8;
@@ -3209,6 +3238,11 @@ mod agent_audit_tests {
         let dest = dir.join("out");
         let err = doc.extract_all(&dest, Overwrite::Fail).unwrap_err();
         assert!(!err.to_string().contains("rar5 solid"), "{err}");
+        assert!(
+            err.to_string().contains("unknown compression method")
+                || err.to_string().contains("rar5"),
+            "{err}"
+        );
         assert!(!dest.join("good.txt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
