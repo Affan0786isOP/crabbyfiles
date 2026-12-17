@@ -314,6 +314,39 @@ impl AacProgramConfig {
         let pairs = self.front.iter().chain(&self.side).chain(&self.back);
         pairs.map(|e| if e.is_cpe { 2 } else { 1 }).sum::<usize>() + self.lfe_tags.len()
     }
+    /// Human layout, e.g. `front CPE, back SCE, LFE`.
+    pub fn layout_label(&self) -> String {
+        let mut parts = Vec::new();
+        for (name, els) in [
+            ("front", &self.front),
+            ("side", &self.side),
+            ("back", &self.back),
+        ] {
+            for e in els {
+                parts.push(format!("{name} {}", if e.is_cpe { "CPE" } else { "SCE" }));
+            }
+        }
+        for _ in &self.lfe_tags {
+            parts.push("LFE".into());
+        }
+        if parts.is_empty() {
+            "empty PCE layout".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Scan a raw data block's leading program config element
+/// without decoding audio. PCE is defined to precede the
+/// channel elements it describes; `None` when the block does
+/// not start with a well-formed PCE.
+pub fn scan_program_config(payload: &[u8]) -> Option<AacProgramConfig> {
+    let mut bits = Bits::new(payload);
+    if bits.get(3).ok()? != 5 {
+        return None;
+    }
+    parse_program_config(&mut bits).ok()
 }
 
 /// Bit span of one syntactic element inside a raw data
@@ -2721,6 +2754,11 @@ mod tests {
         assert_eq!(block.elements[0].kind, AacElementKind::ProgramConfig);
         assert_eq!(block.channels.len(), 1);
         assert_eq!(&block.channels[0].quantized[..4], &[1, -2, -3, 4]);
+        let scanned = scan_program_config(&w.bytes()).expect("scan PCE");
+        assert_eq!(scanned.channel_count(), 1);
+        assert_eq!(scanned.layout_label(), "front SCE");
+        assert!(scan_program_config(&synthetic_mono()).is_none());
+        assert!(scan_program_config(&[]).is_none());
     }
 
     #[test]
