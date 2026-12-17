@@ -1400,11 +1400,22 @@ nothing here claims real-Windows/Mac proof.
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
    stages 1-2 parsing landed PR #30/#46: header/LBRR/
    stereo weights/frame type/gains/LSF stage-1+2
-   residuals/interpolation/pitch/LTP/LCG seed on libopus
-   NB/MB/WB/Hybrid fixtures; normalized-LSF
+   residuals/interpolation factor/pitch/LTP/LCG seed on
+   libopus NB/MB/WB/Hybrid fixtures; normalized-LSF
    reconstruction + stabilization landed round 10;
-   LSF interpolation, excitation, LPC synthesis still
-   missing), HE-AAC SBR
+   LSF interpolation math landed as exact RFC
+   §4.2.7.5.5 Q15 blending, proven on synthetic vectors
+   and on reconstructed fixture LSFs (cross-frame state
+   still the caller's); excitation decoding landed for
+   the first SILK frame (RFC §4.2.7.8 rate level/pulse
+   counts/LSB escapes/shell splits/signs/Q23
+   reconstruction, Tables 44-53 from the RFC text,
+   end-of-frame sync verified on mono libopus fixtures,
+   which also exposed and fixed LSF stage-2/prediction
+   selection-table transcription errors, Tables 17-18
+   and 21-22) — later regular/side frames, LSF-to-LPC
+   conversion (Tables 27-28), and LPC/LTP synthesis still
+   missing, so no PCM yet), HE-AAC SBR
    envelope/noise Huffman decoding, master band-table
    derivation, QMF HF reconstruction and PS (stage-1
    header/grid/dtdf parsing landed PR #48; no HE-AAC
