@@ -45,9 +45,10 @@
 //!   reference PCM), and AAC-LC mono/stereo ADTS streams
 //!   play; other AAC profiles/layouts and MP4/M4A AAC stay
 //!   indexed-only; HE-AAC SBR extension payloads are
-//!   stage-1 parsed ([`aac_sbr`]: header/grid/dtdf) and
-//!   flagged unapplied, envelope/QMF reconstruction and PS
-//!   not implemented. ALAC-in-MP4/M4A
+//!   parsed and envelope-decoded ([`aac_sbr`]:
+//!   header/grid/dtdf, band tables, envelope/noise
+//!   Huffman data) and flagged unapplied, QMF
+//!   reconstruction and PS not implemented. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
@@ -125,8 +126,9 @@ pub use aac::{
     AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use aac_sbr::{
-    parse_sbr_extension_data, SbrChannelGrid, SbrExtension, SbrFrameClass, SbrHeader, EXT_SBR_DATA,
-    EXT_SBR_DATA_CRC,
+    decode_sbr_extension_data, derive_sbr_band_tables, parse_sbr_extension_data, SbrBandTables,
+    SbrChannelData, SbrChannelGrid, SbrDecoded, SbrExtension, SbrFrameClass, SbrHeader,
+    SbrPrevChannel, EXT_SBR_DATA, EXT_SBR_DATA_CRC,
 };
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
