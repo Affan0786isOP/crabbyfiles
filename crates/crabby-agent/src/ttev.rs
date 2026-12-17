@@ -1062,6 +1062,20 @@ impl SemanticApp for TextEditorApp {
                 ("path", "string", true),
             ]))),
             "format_document" => Some(control(schema(&[("tab", "integer", true)]))),
+            "replace_all_regex" => Some(control(schema(&[
+                ("tab", "integer", true),
+                ("pattern", "string", true),
+                ("replacement", "string", true),
+                ("case_sensitive", "boolean", false),
+            ]))),
+            "sort_lines" => Some(control(schema(&[
+                ("tab", "integer", true),
+                ("descending", "boolean", false),
+            ]))),
+            "trim_trailing_whitespace" => {
+                Some(control(schema(&[("tab", "integer", true)])))
+            }
+            "document_stats" => Some(sensitive_read(schema(&[("tab", "integer", true)]))),
             "rename_file" => Some(destructive(schema(&[
                 ("tab", "integer", true),
                 ("new_name", "string", true),
@@ -1092,6 +1106,23 @@ impl SemanticApp for TextEditorApp {
             ),
             "format_document" => format!(
                 "Format whitespace in editor tab {} (in memory, undoable)",
+                arg_usize(args, "tab")?
+            ),
+            "replace_all_regex" => format!(
+                "Regex replace-all in tab {} (in memory, undoable); host must review pattern/replacement",
+                arg_usize(args, "tab")?
+            ),
+            "sort_lines" => format!(
+                "Sort all lines in editor tab {} {} (in memory, undoable)",
+                arg_usize(args, "tab")?,
+                if opt_bool(args, "descending", false) {
+                    "descending"
+                } else {
+                    "ascending"
+                }
+            ),
+            "trim_trailing_whitespace" => format!(
+                "Trim trailing whitespace in editor tab {} (in memory, undoable)",
                 arg_usize(args, "tab")?
             ),
             "rename_file" => format!(
@@ -1256,7 +1287,7 @@ impl SemanticApp for TextEditorApp {
             }
             "replace_all" => {
                 let tab = arg_usize(args, "tab")?;
-                let count = self
+                let (count, changed) = self
                     .api
                     .replace_all(
                         tab,
@@ -1268,14 +1299,17 @@ impl SemanticApp for TextEditorApp {
                         now,
                     )
                     .map_err(classify)?;
-                if count == 0 {
+                if !changed {
+                    // No match, or identical replacement: no
+                    // undo step was made, so no undo token —
+                    // issuing one would undo a prior edit.
                     return Ok(CallOutcome::mutated(
                         Json::obj(vec![
                             ("tab", Json::Num(tab as f64)),
-                            ("replaced", Json::Num(0.0)),
+                            ("replaced", Json::Num(count as f64)),
                         ]),
                         None,
-                        Some("nothing matched; nothing to undo".into()),
+                        Some("no text change; nothing to undo".into()),
                     ));
                 }
                 let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
@@ -1491,6 +1525,123 @@ impl SemanticApp for TextEditorApp {
                         ),
                     ]),
                 )
+            }
+            "replace_all_regex" => {
+                let tab = arg_usize(args, "tab")?;
+                let (count, changed) = self
+                    .api
+                    .replace_all_regex(
+                        tab,
+                        arg_str(args, "pattern")?,
+                        arg_str(args, "replacement")?,
+                        opt_bool(args, "case_sensitive", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                if !changed {
+                    return Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("replaced", Json::Num(count as f64)),
+                        ]),
+                        None,
+                        Some("no text change; nothing to undo".into()),
+                    ));
+                }
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
+                    Json::obj(vec![
+                        ("tab", Json::Num(tab as f64)),
+                        ("replaced", Json::Num(count as f64)),
+                    ]),
+                    format!("Undo regex replace-all in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "sort_lines" => {
+                let tab = arg_usize(args, "tab")?;
+                let changed = self
+                    .api
+                    .sort_lines(tab, opt_bool(args, "descending", false), confirmed, now)
+                    .map_err(classify)?;
+                if !changed {
+                    return Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("changed", Json::Bool(false)),
+                        ]),
+                        None,
+                        Some("already sorted; nothing to undo".into()),
+                    ));
+                }
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
+                    Json::obj(vec![
+                        ("tab", Json::Num(tab as f64)),
+                        ("changed", Json::Bool(true)),
+                    ]),
+                    format!("Undo line sort in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "trim_trailing_whitespace" => {
+                let tab = arg_usize(args, "tab")?;
+                let changed = self
+                    .api
+                    .trim_trailing_whitespace(tab, confirmed, now)
+                    .map_err(classify)?;
+                if changed == 0 {
+                    return Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("lines_changed", Json::Num(0.0)),
+                        ]),
+                        None,
+                        Some("no trailing whitespace; nothing to undo".into()),
+                    ));
+                }
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
+                    Json::obj(vec![
+                        ("tab", Json::Num(tab as f64)),
+                        ("lines_changed", Json::Num(changed as f64)),
+                    ]),
+                    format!("Undo trailing-whitespace trim in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "document_stats" => {
+                let (lines, words, indent) = self
+                    .api
+                    .document_stats(arg_usize(args, "tab")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("lines", Json::Num(lines as f64)),
+                    ("words", Json::Num(words as f64)),
+                    ("indent", Json::s(indent)),
+                ])))
             }
             "rename_file" => {
                 let tab = arg_usize(args, "tab")?;
