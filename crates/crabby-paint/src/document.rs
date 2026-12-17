@@ -1683,6 +1683,10 @@ impl Document {
         if !x.is_finite() || !y.is_finite() {
             return false;
         }
+        // Clamp near the canvas so a drag cannot move the
+        // object into an unsavable geometry (project cap).
+        let x = x.clamp(-8192.0, self.width as f32 + 8192.0);
+        let y = y.clamp(-8192.0, self.height as f32 + 8192.0);
         obj.raster_origin_x = (x + (obj.raster_origin_x as f32 - obj.x)).round() as i32;
         obj.raster_origin_y = (y + (obj.raster_origin_y as f32 - obj.y)).round() as i32;
         obj.x = x;

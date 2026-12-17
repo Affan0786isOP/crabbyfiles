@@ -332,10 +332,31 @@ impl CompositionState {
         selection: Option<(usize, usize)>,
         max_chars: usize,
     ) -> Self {
+        // Remap offsets through the filter: dropping a
+        // control character before the cursor/clause must
+        // shift the offsets with it, not highlight the
+        // wrong clause.
+        let remap = |offset: usize| -> usize {
+            let mut kept = 0usize;
+            let mut out = 0usize;
+            for (i, c) in raw.char_indices() {
+                if i >= offset {
+                    break;
+                }
+                if !c.is_control() && !is_format_control(c) && kept < max_chars {
+                    kept += 1;
+                    out += c.len_utf8();
+                }
+            }
+            out
+        };
         let text = sanitize_ime_text(raw, max_chars);
-        let cursor = snap_boundary(&text, cursor);
+        let cursor = snap_boundary(&text, remap(cursor));
         let selection = selection.and_then(|(a, b)| {
-            let (a, b) = (snap_boundary(&text, a), snap_boundary(&text, b));
+            let (a, b) = (
+                snap_boundary(&text, remap(a)),
+                snap_boundary(&text, remap(b)),
+            );
             let (a, b) = (a.min(b), a.max(b));
             (b > a).then_some((a, b))
         });
@@ -381,13 +402,24 @@ impl CandidateList {
     /// selection moved would otherwise hide it); a backend
     /// window that already contains it is kept as supplied.
     pub fn new(items: Vec<String>, selected: usize, page_start: usize, page_size: usize) -> Self {
-        let items: Vec<String> = items
-            .iter()
-            .map(|item| sanitize_ime_text(item, CANDIDATE_MAX_CHARS))
-            .filter(|item| !item.is_empty())
-            .take(CANDIDATE_MAX_ITEMS)
-            .collect();
-        let selected = selected.min(items.len().saturating_sub(1));
+        // Remap indices through the empty-item filter:
+        // ["", "A", "B"] with selected=1 means "A", not "B".
+        let mut kept: Vec<String> = Vec::new();
+        let mut remap = vec![0usize; items.len()];
+        for (i, item) in items.iter().enumerate() {
+            remap[i] = kept.len();
+            let clean = sanitize_ime_text(item, CANDIDATE_MAX_CHARS);
+            if !clean.is_empty() && kept.len() < CANDIDATE_MAX_ITEMS {
+                kept.push(clean);
+            }
+        }
+        let items = kept;
+        let selected = remap
+            .get(selected)
+            .copied()
+            .unwrap_or_else(|| items.len().saturating_sub(1))
+            .min(items.len().saturating_sub(1));
+        let page_start = remap.get(page_start).copied().unwrap_or(page_start);
         let page_start = if page_size == 0 || items.is_empty() {
             0
         } else {
@@ -532,7 +564,11 @@ impl TextEntry {
     /// stale list cannot outlive its preedit.
     pub fn set_candidates(&mut self, candidates: Option<CandidateList>) -> bool {
         let next = if self.is_composing() {
-            candidates.filter(|c| !c.is_empty())
+            // Re-sanitize: CandidateList fields are public, so
+            // a hand-built list must not bypass the caps.
+            candidates
+                .map(|c| CandidateList::new(c.items, c.selected, c.page_start, c.page_size))
+                .filter(|c| !c.is_empty())
         } else {
             None
         };
@@ -846,8 +882,12 @@ pub fn make_text_object(
     let (mw, mh) = measure_entry(font, entry);
     Some(TextObject {
         id: 0,
-        x: entry.x,
-        y: entry.y,
+        // Clamp the stored origin near the canvas: an entry
+        // far off-canvas whose ink reaches in must still
+        // save/reopen (project geometry cap), not commit
+        // into an unsavable state.
+        x: entry.x.clamp(-8192.0, width as f32 + 8192.0),
+        y: entry.y.clamp(-8192.0, height as f32 + 8192.0),
         text: entry.text.clone(),
         size: entry.size,
         bold: entry.bold,
@@ -859,10 +899,10 @@ pub fn make_text_object(
         // far off-canvas whose ink just reaches in still
         // reloads from its own project file.
         width: mw
-            .max((x1 as f32 + 1.0 - entry.x).max(0.0))
+            .max((x1 as f32 + 1.0 - entry.x.clamp(-8192.0, width as f32 + 8192.0)).max(0.0))
             .min(MAX_MEASURED_DIM),
         height: mh
-            .max((y1 as f32 + 1.0 - entry.y).max(0.0))
+            .max((y1 as f32 + 1.0 - entry.y.clamp(-8192.0, height as f32 + 8192.0)).max(0.0))
             .min(MAX_MEASURED_DIM),
         raster_origin_x: x0,
         raster_origin_y: y0,
@@ -1616,4 +1656,24 @@ mod tests {
         assert_eq!(reopened.text, "a\nb");
         assert_eq!(reopened.family, "Family");
     }
+    #[test]
+    fn ime_indices_remap_through_sanitizing_filter() {
+        // Empty first item filtered: selected=1 meant "A".
+        let c = CandidateList::new(
+            vec!["".into(), "A".into(), "B".into()],
+            1,
+            1,
+            0,
+        );
+        assert_eq!(c.items, vec!["A", "B"]);
+        assert_eq!(c.selected, 0);
+        assert_eq!(c.page()[0].1, "A");
+        assert!(c.page()[0].2);
+        // Control char before the clause shifts offsets.
+        let comp = CompositionState::new("\u{7}abc", 4, Some((1, 3)), TEXT_MAX_CHARS);
+        assert_eq!(comp.text, "abc");
+        assert_eq!(comp.cursor, 3);
+        assert_eq!(comp.selection, Some((0, 2)));
+    }
+
 }

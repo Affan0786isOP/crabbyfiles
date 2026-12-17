@@ -38,13 +38,16 @@
 //! directory, so a failed or interrupted save never truncates
 //! the previous project.
 
-use crate::canvas::Canvas;
-use crate::document::{Adjustment, BlendMode, Document, Layer, TextObject};
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
+use crate::document::{sanitize_layer_name, Adjustment, BlendMode, Document, Layer, TextObject};
 use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
 
 pub const PROJECT_EXTENSION: &str = "crabbypaint";
 const MAGIC: &[u8] = b"CRABBYPAINT3\n";
-const MAX_DIM: u32 = 16_384;
+/// Must match the canvas cap: a larger limit here let the
+/// checked encoder write projects the decoder then refused
+/// (Canvas::from_pixels caps at MAX_CANVAS_DIM).
+const MAX_DIM: u32 = MAX_CANVAS_DIM;
 const MAX_LAYERS: u32 = 64;
 const MAX_NAME: usize = 256;
 /// 256 megapixels across all layers (~1 GB of ARGB worst case is
@@ -80,7 +83,13 @@ fn magic_version(bytes: &[u8]) -> Option<(u32, usize)> {
     if digits == 0 || rest.get(digits) != Some(&b'\n') {
         return None;
     }
-    let version: u32 = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+    // Saturate instead of failing: a version with more
+    // digits than u32 holds is still a newer project, not
+    // an image for the fallback decoder.
+    let version: u32 = std::str::from_utf8(&rest[..digits])
+        .ok()?
+        .parse()
+        .unwrap_or(u32::MAX);
     Some((version, b"CRABBYPAINT".len() + digits + 1))
 }
 
@@ -157,6 +166,18 @@ pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
     Ok(encode_project(doc))
 }
 
+/// Control/bidi-format characters the text entry strips on
+/// input; a project carrying them would change meaning on
+/// first re-edit (trojan-source style), so decode and the
+/// checked encoder reject them. Newline is allowed in text
+/// content only.
+fn has_forbidden_chars(s: &str, allow_newline: bool) -> bool {
+    s.chars().any(|c| {
+        (c.is_control() && !(allow_newline && c == '\n'))
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    })
+}
+
 fn validate_document(doc: &Document) -> Result<(), String> {
     if doc.width == 0 || doc.height == 0 || doc.width > MAX_DIM || doc.height > MAX_DIM {
         return Err(format!(
@@ -179,7 +200,14 @@ fn validate_document(doc: &Document) -> Result<(), String> {
         return Err("document is too large to save as a project safely".into());
     }
     let mut seen_ids = std::collections::HashSet::new();
+    let mut max_text_id = 0u64;
     for layer in &doc.layers {
+        if has_forbidden_chars(&layer.name, false) {
+            return Err(format!(
+                "layer name {:?} carries control characters and cannot be saved",
+                layer.name
+            ));
+        }
         if layer.canvas.width != doc.width
             || layer.canvas.height != doc.height
             || layer.canvas.pixels.len() as u64 != pixels_per_layer
@@ -220,6 +248,17 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                     obj.id
                 ));
             }
+            max_text_id = max_text_id.max(obj.id);
+            if has_forbidden_chars(&obj.text, true)
+                || has_forbidden_chars(&obj.family, false)
+            {
+                return Err(
+                    "a text object carries control characters and cannot be saved".into(),
+                );
+            }
+            if !obj.size.is_finite() || obj.size != clamp_text_size(obj.size) {
+                return Err("a text object size is out of range".into());
+            }
             if obj.is_blank() {
                 return Err("a blank text object cannot be saved in a project".into());
             }
@@ -242,6 +281,16 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             if rw == 0 || rh == 0 || rw > MAX_DIM || rh > MAX_DIM {
                 return Err("a text object raster dimensions are out of range".into());
             }
+            // Raster must sit near its hit bounds: a raster
+            // disjoint from the bounds paints where the user
+            // cannot select or re-edit it.
+            let near = (obj.raster_origin_x as f32) < obj.x + obj.width + 4096.0
+                && (obj.raster_origin_x as f32 + rw as f32) > obj.x - 4096.0
+                && (obj.raster_origin_y as f32) < obj.y + obj.height + 4096.0
+                && (obj.raster_origin_y as f32 + rh as f32) > obj.y - 4096.0;
+            if !near {
+                return Err("a text object raster is disjoint from its bounds".into());
+            }
             let raster_pixels = rw as u64 * rh as u64;
             if obj.raster.pixels.len() as u64 != raster_pixels {
                 return Err("a text object raster size does not match its dimensions".into());
@@ -251,6 +300,9 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 return Err("document text rasters are too large to save safely".into());
             }
         }
+    }
+    if doc.next_text_id <= max_text_id {
+        return Err("document text-object id counter would reuse an id".into());
     }
     Ok(())
 }
@@ -276,6 +328,9 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
         out.push(layer.visible as u8);
         let milli = (layer.opacity.clamp(0.0, 1.0) * 1000.0).round() as u16;
         out.extend_from_slice(&milli.to_le_bytes());
+        // Blend byte is a frozen tag: values are the index
+        // into BlendMode::ALL as of format v1 and must never
+        // be reordered; new modes append only.
         let blend = BlendMode::ALL
             .iter()
             .position(|m| *m == layer.blend)
@@ -294,7 +349,7 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
         out.extend_from_slice(&(layer.text_objects.len() as u32).to_le_bytes());
         for obj in &layer.text_objects {
             out.extend_from_slice(&obj.id.to_le_bytes());
-            for v in [obj.x, obj.y, obj.size, obj.width, obj.height] {
+            for v in [obj.x, obj.y, clamp_text_size(obj.size), obj.width, obj.height] {
                 out.extend_from_slice(&v.to_bits().to_le_bytes());
             }
             out.push(obj.bold as u8);
@@ -502,8 +557,16 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         if name_len > MAX_NAME {
             return Err("project layer name too long".into());
         }
-        let name = String::from_utf8(r.take(name_len)?.to_vec())
+        let raw_name = String::from_utf8(r.take(name_len)?.to_vec())
             .map_err(|_| "project layer name is not UTF-8".to_string())?;
+        // Same sanitization as rename: control/bidi chars
+        // never reach the GUI status line.
+        let name = sanitize_layer_name(&raw_name);
+        let name = if name.is_empty() {
+            "Layer".to_string()
+        } else {
+            name
+        };
         let visible = r.bool("layer visibility")?;
         let opacity_milli = r.u16()?;
         if opacity_milli > 1000 {
@@ -571,6 +634,9 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                 }
                 let family = String::from_utf8(r.take(family_len)?.to_vec())
                     .map_err(|_| "project text family is not UTF-8".to_string())?;
+                if has_forbidden_chars(&family, false) {
+                    return Err("project text family carries control characters".into());
+                }
                 let text_len = r.u32()? as usize;
                 // TEXT_MAX_CHARS chars, worst case 4 bytes each.
                 if text_len > TEXT_MAX_CHARS * 4 {
@@ -580,6 +646,9 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                     .map_err(|_| "project text content is not UTF-8".to_string())?;
                 if text.trim().is_empty() {
                     return Err("project text object is blank".into());
+                }
+                if has_forbidden_chars(&text, true) {
+                    return Err("project text content carries control characters".into());
                 }
                 // The byte cap above is the allocation guard;
                 // the character cap is the model invariant the
@@ -608,6 +677,13 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                     rpixels.push(u32::from_le_bytes(
                         raw[i * 4..i * 4 + 4].try_into().unwrap(),
                     ));
+                }
+                let near = (raster_origin_x as f32) < x + bw + 4096.0
+                    && (raster_origin_x as f32 + rw as f32) > x - 4096.0
+                    && (raster_origin_y as f32) < y + bh + 4096.0
+                    && (raster_origin_y as f32 + rh as f32) > y - 4096.0;
+                if !near {
+                    return Err("project text raster is disjoint from its bounds".into());
                 }
                 let raster = Canvas::from_pixels(rw, rh, rpixels)
                     .ok_or_else(|| "project text raster pixel count mismatch".to_string())?;
@@ -1042,4 +1118,60 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn dimension_cap_matches_canvas_and_hostile_strings_refused() {
+        // 8193-wide document: checked encoder refuses (was:
+        // saved, then failed to reopen).
+        let mut doc = Document::new(8, 6, 0xffff_ffff);
+        doc.width = MAX_DIM + 1;
+        assert!(try_encode_project(&doc).is_err());
+        // Crafted header claiming 8193 width is refused at
+        // decode with the dimension error, not pixel mismatch.
+        let bytes = encode_project(&sample());
+        let patched = patched(bytes, MAGIC.len(), &(MAX_DIM + 1).to_le_bytes());
+        assert!(decode_project(&patched)
+            .unwrap_err()
+            .contains("dimensions"));
+        // Bidi override in a layer name: encoder refuses,
+        // decoder sanitizes a crafted file.
+        let mut doc = sample();
+        doc.layers[0].name = "Sky\u{202e}line".into();
+        assert!(try_encode_project(&doc).is_err());
+        let mut doc = sample();
+        doc.layers[0].name = "Skyline12".into();
+        let bytes = encode_project(&doc);
+        let at = bytes
+            .windows(9)
+            .position(|w| w == b"Skyline12")
+            .unwrap();
+        // Replace "12" with U+202E (3 bytes) is length-changing;
+        // instead patch first char to a control byte.
+        let patched = patched(bytes, at, &[0x07]);
+        let back = decode_project(&patched).unwrap();
+        assert_eq!(back.layers[0].name, "kyline12");
+        // Text size NaN / out of range refused at save.
+        let mut doc = Document::new(8, 6, 0xffff_ffff);
+        let mut obj = text_object(1);
+        obj.size = f32::NAN;
+        doc.layers[0].text_objects.push(obj);
+        doc.next_text_id = 2;
+        assert!(try_encode_project(&doc).is_err());
+        // Raster disjoint from bounds refused at save.
+        let mut doc = Document::new(8, 6, 0xffff_ffff);
+        let mut obj = text_object(1);
+        obj.raster_origin_x = 100_000;
+        doc.layers[0].text_objects.push(obj);
+        doc.next_text_id = 2;
+        assert!(try_encode_project(&doc)
+            .unwrap_err()
+            .contains("disjoint"));
+        // Future version with >u32 digits routes to the
+        // newer-version error, not the image decoder.
+        let future = b"CRABBYPAINT99999999999999999999\nrest";
+        assert!(is_project(future));
+        assert!(decode_project(future)
+            .unwrap_err()
+            .contains("newer Crabby Paint"));
+    }
+
 }
