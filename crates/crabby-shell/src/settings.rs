@@ -788,6 +788,14 @@ pub fn write_config_merged(owned: &Config) -> std::io::Result<()> {
     write_config_atomic(&path, &disk)
 }
 
+/// Replace the whole settings document atomically. Only for
+/// operations that already loaded and diffed the full document
+/// (import, reset-all); ordinary writers use the merge-save so
+/// they cannot clobber keys they do not own.
+pub fn write_config_document(cfg: &Config) -> std::io::Result<()> {
+    write_config_atomic(&Settings::file_path(), cfg)
+}
+
 fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
