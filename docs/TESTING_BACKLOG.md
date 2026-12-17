@@ -479,6 +479,9 @@ app, the testing still owed before the app can be called done.
       statistics, unit conversion incl. Frequency) against a
       reference calculator
 - [ ] Accessibility live region with a real screen reader
+- [x] Leap-1 end gate: manifest validator 19/0, locale-fr
+      Light/Dark/Glass trio, calculator + crabby-agent suites,
+      gallery recounted exact (counts in the Leap-1 PR)
 - [x] Whole-app run owed tests (all landed with the run): i18n catalog completeness +
       GUI wiring, ui-* persistence roundtrip/default store,
       live-region announcement politeness, new unit
