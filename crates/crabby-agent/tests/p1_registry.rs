@@ -233,7 +233,7 @@ fn every_facade_action_registered_exactly_once() {
     // Catalog verbs (grown with the whole-app rounds) + 3
     // extras (incl. archive.probe). Set equality above is
     // the real check; this pins the total.
-    assert_eq!(actual.len(), 117);
+    assert_eq!(actual.len(), 122);
 }
 
 #[test]

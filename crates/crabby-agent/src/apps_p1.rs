@@ -4101,6 +4101,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
+                    // Job management is not wired on the bus yet:
+                    // deny by default until a verb maps onto it.
+                    can_manage_jobs: false,
                     require_confirmation: true,
                 },
             ),
@@ -4151,6 +4154,31 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                // Job management verbs: catalogued by the
+                // facade, gated there by can_manage_jobs
+                // (false on this bus until a host opts in).
+                destructive(
+                    "create_job",
+                    &[
+                        ("name", "string", true),
+                        ("destination", "string", true),
+                        ("source", "string", false),
+                    ],
+                ),
+                destructive(
+                    "update_job",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("destination", "string", true),
+                        ("source", "string", false),
+                    ],
+                ),
+                destructive(
+                    "set_job_enabled",
+                    &[("job_id", "string", true), ("enabled", "boolean", true)],
+                ),
+                destructive("delete_job", &[("job_id", "string", true)]),
             ],
             vec![
                 extra(
@@ -4393,6 +4421,57 @@ impl SemanticApp for BackupApp {
                     "restored files are not undoable via the bus",
                 )
             }
+            "create_job" | "update_job" => {
+                // Facade gates on can_manage_jobs (deny by
+                // default on this bus) before validating.
+                let draft = crabby_backup::JobDraft {
+                    name: arg_str(args, "name")?.to_string(),
+                    sources: opt_str(args, "source")
+                        .map(|src| vec![PathBuf::from(src)])
+                        .unwrap_or_default(),
+                    destination: PathBuf::from(arg_str(args, "destination")?),
+                    ..Default::default()
+                };
+                let job = if action == "create_job" {
+                    self.api.create_job(&draft, confirmed, now)
+                } else {
+                    self.api
+                        .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
+                }
+                .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::s(&job.id)), ("name", Json::s(&job.name))]),
+                    "job list change; snapshot data untouched",
+                )
+            }
+            "set_job_enabled" => {
+                let job = self
+                    .api
+                    .set_job_enabled(
+                        arg_str(args, "job_id")?,
+                        opt_bool(args, "enabled", true),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("enabled", Json::Bool(job.enabled)),
+                    ]),
+                    "toggle back to revert",
+                )
+            }
+            "delete_job" => {
+                let job = self
+                    .api
+                    .delete_job(arg_str(args, "job_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::s(&job.id))]),
+                    "snapshots under the destination stay on disk",
+                )
+            }
             "apply_retention" => {
                 let pruned = self
                     .api
@@ -4501,6 +4580,7 @@ impl SemanticApp for StoreApp {
                 verb("search", false, &[("query", "string", false)]),
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
+                verb("revoked_installed", false, &[]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -4617,6 +4697,29 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("offers", Json::Arr(items))]))
+            }
+            "revoked_installed" => {
+                let items: Vec<Json> = self
+                    .api
+                    .revoked_installed()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("app_id", Json::s(&r.app_id)),
+                            ("installed", Json::s(r.installed.to_string())),
+                            ("reason", Json::s(&r.reason)),
+                            (
+                                "replacement",
+                                r.replacement
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("revoked", Json::Arr(items))]))
             }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);

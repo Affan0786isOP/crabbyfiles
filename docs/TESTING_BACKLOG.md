@@ -127,13 +127,27 @@ app, the testing still owed before the app can be called done.
 ### Backup (chief)
 
 - [ ] Standard end gate for the completed app
+- [x] Whole-app run (release/backup-wholeapp) end gate
+      2026-12-17: `cargo test -p crabby-backup` 107 lib + 14
+      bin passed (editor CRUD/delete token, i18n catalog,
+      progress/cancel, agent can_manage_jobs, GUI editor +
+      async), `cargo check -p crabby-agent` passed, CLI
+      smoke in temp dir (add/list/run/verify/disable/
+      delete-plan). Destructive paths confirmation-gated,
+      temp dirs only.
+- [x] Editor/progress screenshots Light/Dark/Glass
+      (editor-new/editor-edit/editor-error/progress + main
+      trio recaptured), visually inspected (fixed history
+      overflow, footer overlap, EN retention label), gallery
+      1675 to 1687, Backup 42 to 54, refs == disk
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff
 - [ ] Signed manifests / daemon / cloud destination if
       implemented; interrupted-backup resume
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
-      points, extended attributes)
+      points, extended attributes); real screen reader pass
+      for editor text fields; RTL layout mirroring
 
 ### Office (chief)
 
@@ -154,13 +168,39 @@ app, the testing still owed before the app can be called done.
 
 ### Store (chief)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (2026-12-17
+      whole-app run: fmt clean for touched crates, one
+      pre-existing crabby-paint fmt diff on main left
+      untouched; `cargo test -p crabby-store` 86 lib + 21 bin
+      passed; `cargo test -p crabby-agent` 89 passed across
+      suites; CLI smoke --once / --write-test-manifest /
+      --check-manifest / --audit-library plus
+      --manifest-url/--manifest-file mutual-exclusion refusal;
+      39 Light/Dark/Glass screenshots under
+      screenshots/apps/store/ visually inspected, gallery
+      refs == disk at 1705 after merging current main; CI result recorded on the PR)
 - [ ] Production signing key + remote catalog server (hard wall:
       no production key/server yet — staged rollout, signed
       security floor, version revocation/yank are model-tested)
 - [ ] Install/update/rollback on real Windows (MSIX/Inno),
       macOS, Linux packages; SmartScreen/Gatekeeper behavior
 - [ ] Disk-space preflight and interrupted-install recovery
+      (crash between stage/install/state-save on real hardware;
+      atomic-write + directory-sync is VM-tested only)
+- [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
+      scrolling catalog, category filter, channel dialog and
+      rollback consent; AT-SPI tree is model-tested only
+- [ ] Suite-app i18n: Store strings are English-only like the
+      other suite apps (no suite i18n framework exists yet;
+      Explorer catalogs do not cover suite apps). Needs the
+      framework plus a native-speaker pass per language
+- [ ] Large-artifact behavior: 512 MiB download/stage/install,
+      delta creation index memory on real-size binaries, and
+      library audit over many large artifacts (UI-thread audit
+      may need a worker thread)
+- [ ] Concurrent-operation UX on a real network: cancel during
+      a buffered HTTPS download only takes effect at the next
+      progress callback (no streaming transport yet)
 
 ## Tejaswi lane
 
