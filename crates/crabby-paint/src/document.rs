@@ -550,6 +550,9 @@ impl Layer {
             // pixels. Its mask can be painted instead.
             return None;
         }
+        // Multiples of 90 degrees take the exact paths in
+        // pixels, mask and text alike.
+        let transform = transform.canonical();
         let clipped = sel.clipped(self.canvas.width, self.canvas.height)?;
         // Lift the mask fragment before mutating anything.
         let mask_frag = if self.has_mask() {
@@ -568,7 +571,7 @@ impl Layer {
         // keeps the whole layer atomic.
         let dest = self.canvas.transform_region(sel, transform, clear)?;
         if let Some(frag) = mask_frag {
-            let (frag, fw, fh) = transform_mask_fragment(
+            let (frag, coverage, fw, fh) = transform_mask_fragment(
                 frag,
                 clipped.width,
                 clipped.height,
@@ -583,11 +586,19 @@ impl Layer {
                 let row = (clipped.y as usize + y) * w + clipped.x as usize;
                 mask[row..row + clipped.width as usize].fill(255);
             }
+            // Coverage is 1 everywhere except free-angle
+            // rotation, whose uncovered corners keep the
+            // existing mask (mirroring the pixel composite)
+            // and whose edges blend by coverage.
             for y in 0..dest.height as usize {
-                let row = (dest.y as usize + y) * w + dest.x as usize;
-                let src = y * dest.width as usize;
-                mask[row..row + dest.width as usize]
-                    .copy_from_slice(&frag[src..src + dest.width as usize]);
+                for x in 0..dest.width as usize {
+                    let i = (dest.y as usize + y) * w + dest.x as usize + x;
+                    let src = y * dest.width as usize + x;
+                    let cov = coverage[src];
+                    mask[i] = (frag[src] as f32 * cov + mask[i] as f32 * (1.0 - cov))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
             }
         }
         for obj in &mut self.text_objects {
@@ -632,6 +643,38 @@ impl Layer {
                     obj.raster_origin_x = dest.x + ory;
                     obj.raster_origin_y = dest.y + (clipped.width as i32 - orx - rw);
                 }
+                SelectionTransform::Rotate(degrees) => {
+                    // The object's centre orbits the selection
+                    // centre by the same angle the pixels
+                    // turned; glyphs stay upright, as with
+                    // flip/rotate-90. The dest-centre offset
+                    // keeps text aligned with the rotated
+                    // fragment when its bounding box parity
+                    // shifts the centre by half a pixel.
+                    let rad = degrees.to_radians();
+                    let (sin, cos) = rad.sin_cos();
+                    let sc = (
+                        clipped.x as f32 + (sw - 1.0) / 2.0,
+                        clipped.y as f32 + (sh - 1.0) / 2.0,
+                    );
+                    let dc = (
+                        dest.x as f32 + (dest.width as f32 - 1.0) / 2.0,
+                        dest.y as f32 + (dest.height as f32 - 1.0) / 2.0,
+                    );
+                    let orbit = |px: f32, py: f32| {
+                        let (ox, oy) = (px - sc.0, py - sc.1);
+                        (dc.0 + ox * cos - oy * sin, dc.1 + ox * sin + oy * cos)
+                    };
+                    let (cx, cy) = orbit(obj.x + obj.width / 2.0, obj.y + obj.height / 2.0);
+                    obj.x = cx - obj.width / 2.0;
+                    obj.y = cy - obj.height / 2.0;
+                    let (rcx, rcy) = orbit(
+                        obj.raster_origin_x as f32 + (rw as f32 - 1.0) / 2.0,
+                        obj.raster_origin_y as f32 + (rh as f32 - 1.0) / 2.0,
+                    );
+                    obj.raster_origin_x = (rcx - (rw as f32 - 1.0) / 2.0).round() as i32;
+                    obj.raster_origin_y = (rcy - (rh as f32 - 1.0) / 2.0).round() as i32;
+                }
                 SelectionTransform::Scale(f) => {
                     obj.x = dest.x as f32 + rx * f;
                     obj.y = dest.y as f32 + ry * f;
@@ -660,7 +703,10 @@ impl Layer {
 }
 
 /// Apply a selection transform to a lifted grayscale mask
-/// fragment. Flips/rotations/moves are exact; scale is
+/// fragment, returning values plus per-pixel coverage (1
+/// everywhere except free-angle rotation, whose uncovered
+/// corners report 0 so the caller keeps the existing mask
+/// there). Flips/rotations/moves are exact; scale is
 /// bilinear to the destination size (mask values are plain
 /// coverage, no premultiplication needed).
 fn transform_mask_fragment(
@@ -670,25 +716,29 @@ fn transform_mask_fragment(
     transform: SelectionTransform,
     dest_w: u32,
     dest_h: u32,
-) -> (Vec<u8>, u32, u32) {
+) -> (Vec<u8>, Vec<f32>, u32, u32) {
     let at = |x: u32, y: u32| frag[(y * w + x) as usize];
+    let full = |n: usize| vec![1.0f32; n];
     match transform {
-        SelectionTransform::Move(..) => (frag, w, h),
-        SelectionTransform::FlipHorizontal => (
-            (0..h)
+        SelectionTransform::Move(..) => {
+            let cov = full(frag.len());
+            (frag, cov, w, h)
+        }
+        SelectionTransform::FlipHorizontal => {
+            let out: Vec<u8> = (0..h)
                 .flat_map(|y| (0..w).rev().map(move |x| at(x, y)))
-                .collect(),
-            w,
-            h,
-        ),
-        SelectionTransform::FlipVertical => (
-            (0..h)
+                .collect();
+            let cov = full(out.len());
+            (out, cov, w, h)
+        }
+        SelectionTransform::FlipVertical => {
+            let out: Vec<u8> = (0..h)
                 .rev()
                 .flat_map(|y| (0..w).map(move |x| at(x, y)))
-                .collect(),
-            w,
-            h,
-        ),
+                .collect();
+            let cov = full(out.len());
+            (out, cov, w, h)
+        }
         // CW: (x, y) -> (h-1-y, x) in an h-wide fragment.
         SelectionTransform::Rotate90Cw => {
             let mut out = vec![255u8; frag.len()];
@@ -697,7 +747,8 @@ fn transform_mask_fragment(
                     out[(x * h + (h - 1 - y)) as usize] = at(x, y);
                 }
             }
-            (out, h, w)
+            let cov = full(out.len());
+            (out, cov, h, w)
         }
         // CCW: (x, y) -> (y, w-1-x) in an h-wide fragment.
         SelectionTransform::Rotate90Ccw => {
@@ -707,7 +758,45 @@ fn transform_mask_fragment(
                     out[((w - 1 - x) * h + y) as usize] = at(x, y);
                 }
             }
-            (out, h, w)
+            let cov = full(out.len());
+            (out, cov, h, w)
+        }
+        SelectionTransform::Rotate(degrees) => {
+            if degrees == 180.0 {
+                // Exact both-flips, mirroring the pixel path.
+                let out: Vec<u8> = (0..h)
+                    .rev()
+                    .flat_map(|y| (0..w).rev().map(move |x| at(x, y)))
+                    .collect();
+                let cov = full(out.len());
+                return (out, cov, w, h);
+            }
+            // Reuse the pixel resampler so mask and pixels
+            // share one rotation geometry: pack the mask as
+            // opaque grayscale, rotate, and read the value
+            // back from a colour channel with the resampled
+            // alpha as coverage.
+            let packed = Canvas::from_pixels(
+                w,
+                h,
+                frag.iter()
+                    .map(|&v| 0xff00_0000 | (v as u32) << 16 | (v as u32) << 8 | v as u32)
+                    .collect(),
+            )
+            .expect("mask fragment is w*h");
+            let rotated = packed.rotated(degrees);
+            debug_assert_eq!((rotated.width, rotated.height), (dest_w, dest_h));
+            let values = rotated
+                .pixels
+                .iter()
+                .map(|px| ((px >> 16) & 0xff) as u8)
+                .collect();
+            let coverage = rotated
+                .pixels
+                .iter()
+                .map(|px| ((px >> 24) & 0xff) as f32 / 255.0)
+                .collect();
+            (values, coverage, rotated.width, rotated.height)
         }
         SelectionTransform::Scale(_) => {
             let mut out = vec![255u8; (dest_w * dest_h) as usize];
@@ -730,7 +819,8 @@ fn transform_mask_fragment(
                     out[(dy * dest_w + dx) as usize] = v.round().clamp(0.0, 255.0) as u8;
                 }
             }
-            (out, dest_w, dest_h)
+            let cov = full(out.len());
+            (out, cov, dest_w, dest_h)
         }
     }
 }
@@ -1667,6 +1757,82 @@ mod tests {
         assert_eq!(layer.mask_at(3, 1), 0);
         let obj = &layer.text_objects[0];
         assert_eq!((obj.x, obj.y), (3.0, 1.0));
+    }
+
+    #[test]
+    fn selection_free_angle_rotate_carries_mask_and_text() {
+        // 20x20 layer, 8x8 selection at (6,6) rotated 45
+        // degrees: dest bbox 12x12 at (4,4).
+        let mut layer = Layer::new("L", Canvas::new(20, 20, WHITE));
+        layer.add_mask(255);
+        // 2x2 mask hole at the selection's left-middle; a
+        // single pixel would dilute under resampling.
+        for y in 9..11 {
+            for x in 6..8 {
+                layer.mask.as_mut().unwrap()[y * 20 + x] = 0;
+            }
+        }
+        layer.mask.as_mut().unwrap()[4 * 20 + 4] = 0; // outside sel, inside dest bbox corner
+        layer.text_objects.push(text_obj(7.0, 7.0, 2.0, 1.0));
+        // Partly outside the selection: must not move.
+        layer.text_objects.push(text_obj(12.0, 7.0, 4.0, 1.0));
+        let sel = Selection {
+            x: 6,
+            y: 6,
+            width: 8,
+            height: 8,
+        };
+        let dest = layer
+            .transform_selection(sel, SelectionTransform::Rotate(45.0), WHITE)
+            .unwrap();
+        assert_eq!(
+            dest,
+            Selection {
+                x: 4,
+                y: 4,
+                width: 12,
+                height: 12
+            }
+        );
+        // The mask hole orbited with the pixels to the
+        // upper-left diagonal; the uncovered dest corner
+        // kept its existing mask instead of being wiped.
+        assert!(layer.mask_at(7, 7) < 128, "hole at {}", layer.mask_at(7, 7));
+        assert_eq!(layer.mask_at(4, 4), 0, "uncovered corner mask kept");
+        assert_eq!(layer.mask_at(6, 6), 255, "cleared origin reveals");
+        // Text centre orbited CW about the selection centre,
+        // glyphs upright (size unchanged).
+        let obj = &layer.text_objects[0];
+        assert!((obj.x - 8.85).abs() < 0.1, "obj.x {}", obj.x);
+        assert!((obj.y - 6.53).abs() < 0.1, "obj.y {}", obj.y);
+        assert_eq!((obj.width, obj.height), (2.0, 1.0));
+        assert_eq!(layer.text_objects[1].x, 12.0, "partial text stays");
+
+        // Rotate(90) through the layer is identical to
+        // Rotate90Cw, mask and text included; a non-finite
+        // angle is refused atomically.
+        let mut a = Layer::new("L", Canvas::new(10, 8, WHITE));
+        a.add_mask(255);
+        a.mask.as_mut().unwrap()[2 * 10 + 1] = 0;
+        a.text_objects.push(text_obj(1.0, 2.0, 2.0, 1.0));
+        let mut b = a.clone();
+        let sel2 = Selection {
+            x: 1,
+            y: 2,
+            width: 4,
+            height: 2,
+        };
+        assert_eq!(
+            a.transform_selection(sel2, SelectionTransform::Rotate(90.0), WHITE),
+            b.transform_selection(sel2, SelectionTransform::Rotate90Cw, WHITE)
+        );
+        assert_eq!(a, b, "Rotate(90) == Rotate90Cw at layer level");
+        let before = a.clone();
+        assert_eq!(
+            a.transform_selection(sel2, SelectionTransform::Rotate(f32::NAN), WHITE),
+            None
+        );
+        assert_eq!(a, before, "refused rotation mutates nothing");
     }
 
     #[test]
