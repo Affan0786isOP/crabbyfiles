@@ -47,8 +47,8 @@ use std::time::{Duration, Instant};
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
+    export_all_markdown_with_attachments, export_note_markdown, link_summary, load_store, now_unix,
+    orphan_notes, outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
     restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
     Resolution, SearchIndex, Span, Store, View,
 };
@@ -1025,6 +1025,25 @@ impl App {
                 self.panel = Some(Panel::Library);
                 self.status = "Library totals, attachment audit and markdown export.".into();
             }
+            Some("export") => {
+                // Library panel with the attachment-bearing demo
+                // note selected: export-all copies attachment
+                // files alongside the markdown.
+                self.panel = Some(Panel::Library);
+                if let Some(id) = self
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| !n.attachments.is_empty() && !n.trashed)
+                    .map(|n| n.id)
+                {
+                    self.selected = Some(id);
+                    self.sync_buffers();
+                }
+                self.status =
+                    "Export all writes markdown plus attachment files; import keeps timestamps."
+                        .into();
+            }
             Some("search") => {
                 self.query = "markdown #demo".into();
                 self.focus = Focus::Search;
@@ -1199,9 +1218,24 @@ impl App {
                     dir = base.join(format!("crabby-notes-export-{n}"));
                     n += 1;
                 }
-                match export_all_markdown(&self.store, &dir) {
-                    Ok(paths) => {
-                        self.status = format!("Exported {} notes to {}", paths.len(), dir.display())
+                // Attachment files copy alongside the notes from
+                // the store folder, so embeds still resolve.
+                match export_all_markdown_with_attachments(&self.store, &dir, Some(&base)) {
+                    Ok(report) => {
+                        self.status = format!(
+                            "Exported {} notes and {} attachment files to {}{}",
+                            report.notes.len(),
+                            report.attachments_copied.len(),
+                            dir.display(),
+                            if report.attachments_missing.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " ({} attachment files missing on disk)",
+                                    report.attachments_missing.len()
+                                )
+                            }
+                        )
                     }
                     Err(e) => self.status = format!("Export all failed: {e}"),
                 }
@@ -3486,7 +3520,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             text.draw(
                 p,
                 &text.fit(
-                    "Plain markdown files; earlier exports are never overwritten.",
+                    "Markdown files plus attachment copies; earlier exports are never overwritten.",
                     11.5,
                     inner_w,
                 ),
@@ -3926,7 +3960,7 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
-library|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
+library|export|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
@@ -4734,6 +4768,14 @@ mod gui_wiring_tests {
             app.store.note(ids[0]).unwrap().title,
             "Welcome to Crabby Notes (demo)"
         );
+
+        // Export: Library panel, attachment-bearing note selected.
+        let mut app = demo_app();
+        app.apply_render_state(Some("export"));
+        assert_eq!(app.panel, Some(Panel::Library));
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert!(!selected.attachments.is_empty());
+        assert!(app.status.contains("attachment files"));
 
         // Unknown / absent states change nothing.
         let mut app = demo_app();

@@ -49,9 +49,9 @@ pub use model::{
     View, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,
 };
 pub use persist::{
-    deserialize_store, export_all_markdown, export_note_markdown, import_into, import_markdown_dir,
-    load_store, parse_imported_markdown, save_store, serialize_store, slugify, ImportedNote,
-    StoreError,
+    deserialize_store, export_all_markdown, export_all_markdown_with_attachments,
+    export_note_markdown, import_into, import_markdown_dir, load_store, parse_imported_markdown,
+    save_store, serialize_store, slugify, ExportReport, ImportedNote, StoreError,
 };
 pub use png::encode_png_argb;
 pub use search::{parse_query, phrase_occurrences, Hit, ParsedQuery, SearchIndex};
