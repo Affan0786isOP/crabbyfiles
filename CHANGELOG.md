@@ -22,6 +22,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; About version line now reads the crate version (was
   stale 0.1.3). Not standalone-released; engine/JS remain an
   own slice, not Chrome/Firefox parity.
+### Notes hardening (2026-12-17)
+- **Store**: atomic private save (unique `create_new` temp,
+  0600, fsync + rename + parent fsync; planted temp/destination
+  symlinks never followed), bounded load (128 MiB, regular
+  files only), record/field caps, duplicate `next-id`/`body`/
+  `revision-meta` rejection, attachment path/hash/mime/size
+  validation, linear-time record indexing.
+- **Import/export**: import folder entry/file/per-file/total
+  caps enforced before any note is inserted, symlinked
+  markdown refused, attachment count/per-file/total caps;
+  export markdown is `create_new` 0600 with slug suffixing past
+  existing files/symlinks, attachment copy is symlink-safe on
+  both sides, capped, and never overwrites.
+- **Sync**: manifest byte/record/clock/hash caps, sync-id
+  grammar (traversal ids rejected), exactly one device record
+  before records, duplicate attachment-hash rejection,
+  saturating vector-clock/retention arithmetic, remote-note
+  validation before apply, fresh local attachment ids on
+  pull/conflict, idempotent conflict re-apply. Re-verified
+  against the landed #254 folder transport at merge.
 
 ### Office Leap-1 finalization (chief, 2026-12-17)
 - Manifest MIME associations completed (docx/xlsx/pptx/odt/ods/
