@@ -9,8 +9,12 @@
 //! (`platform::process_sampler`) and reads network/disk I/O
 //! counters via IP Helper `GetIfTable2` +
 //! `IOCTL_DISK_PERFORMANCE` (`platform::system_io`, mapped in
-//! `resource::windows_resource_snapshot`); other platforms get
-//! an empty, labelled-unsupported snapshot (see
+//! `resource::windows_resource_snapshot`); macOS reads the
+//! same counters via `NET_RT_IFLIST2` + IOKit
+//! `IOBlockStorageDriver` statistics (mapped in
+//! `resource::macos_resource_snapshot`), though its process
+//! sampler is still unsupported; other platforms get an
+//! empty, labelled-unsupported snapshot (see
 //! `sample_system`/`SamplerKind`).
 //! Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
@@ -27,6 +31,7 @@ pub use resource::{
     group_by_name,
     human_rate,
     is_whole_disk_name,
+    macos_resource_snapshot,
     parse_diskstats,
     parse_net_dev,
     parse_pressure,
