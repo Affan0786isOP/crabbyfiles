@@ -7,6 +7,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notifications bundle (2026-12-17)
+- **Notifications**: posting API for suite apps (`Poster`,
+  `post_to_store`, CLI `--post` with 60s coalescing), GUI /
+  `--serve-dbus` / `--post` merged onto one shared store,
+  agent `post`/`health` verbs, `--summary`/`--dump-a11y`,
+  En/Fr/De/Es chrome i18n, locale-fr screenshot trio.
+
+
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
   (Content-Disposition/filename*, `download` attribute,
@@ -136,6 +144,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   refresh/about and page controls, keyboard focus/activation
   through the pointer click path, modal focus containment,
   live-region status announcements.
+
+### Recovery bundle (2026-12-17, Tejaswi lane)
+- **Recovery**: En/Fr/De/Es UI i18n, persisted theme/section/
+  locale prefs, SuiteA11y semantic hits with Tab/Enter and
+  focus ring, agent `health`/`export` (CSV inventory) and
+  plan-only `plan_retention` verbs, `--locale`/`--export-csv`
+  CLI, crate README. Destructive paths remain disabled.
 
 ### Device Manager whole vertical bundle (2026-12-17)
 - Bluetooth adapter enumeration and driver module-version

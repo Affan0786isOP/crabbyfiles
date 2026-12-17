@@ -7,11 +7,8 @@ Crabby UI engine (own platform/render/text/theme crates, pure
 Rust, no frameworks, no webview, no new dependencies, no
 emojis).
 
-The crate is intentionally standalone for now: it carries its
-own empty `[workspace]` table so it builds without touching
-the root workspace. Suite integration only needs to add
-`crates/crabby-notifications` to the root members list (and
-drop that table and this crate's `Cargo.lock`).
+It is a member of the root workspace and wired into the agent
+bus (`notifications.*`, including `post` and `health`).
 
 ## Run
 
@@ -27,10 +24,30 @@ Render states (`history`, `apps`, `dnd`) drive the frozen
 demo through the real tab/toggle/focus paths for the
 screenshot gallery; unknown names leave the demo untouched.
 
-Inbox, history, permissions and focus settings persist only
-with `--store PATH` (atomic write-temp-then-rename). `--demo`
-seeds clearly labelled sample notifications and never touches
-a store.
+Inbox, history, permissions and focus settings persist to the
+shared store (atomic write-temp-then-rename): `--store PATH`,
+`$CRABBY_NOTIFICATIONS_STORE`, or the default
+`~/.local/share/crabby/notifications.crabby`. The GUI,
+`--serve-dbus` and `--post` all use that one file (GUI reloads
+on change; last writer wins, no lock yet). `--demo` seeds
+clearly labelled sample notifications and never touches a store.
+
+## Posting from apps
+
+Suite apps post through `crabby_notifications::Poster`
+(in-process) or `post_to_store` (cross-process), or the CLI:
+
+```sh
+crabby-notifications --post --app-id crabby-backup \
+  --app-name "Crabby Backup" --title "Snapshot verified" \
+  --body "Integrity check passed" --urgency low --group job-1
+crabby-notifications --summary   # counts only, no bodies
+crabby-notifications --dump-a11y # semantic accessibility tree
+```
+
+Same app+group+title reposts within 60s coalesce in place.
+Delivery still obeys per-app prefs and focus/DND. Chrome
+localizes with `--locale en|fr|de|es` (content untranslated).
 
 ## Window
 
@@ -88,13 +105,14 @@ library facade, not a network endpoint.
 
 ## Honest limits
 
-- **No OS notification system is wired.** Linux D-Bus
-  (`org.freedesktop.Notifications`), Windows toast (WinRT)
-  and macOS (`UNUserNotificationCenter`) bridges are
-  designed stubs: parameter/payload conversion is real and
-  unit-tested (`src/platform_bridge.rs`), transport is not,
-  and the stub entry points return errors rather than
-  pretending. The Platform tab shows this in-product.
+- Linux D-Bus (`org.freedesktop.Notifications`) is wired
+  opt-in (`--serve-dbus`, polite name ownership,
+  ActionInvoked/NotificationClosed) and shares the store with
+  the GUI. Windows toast (WinRT) and macOS
+  (`UNUserNotificationCenter`) remain designed stubs:
+  payload conversion is real and tested, transport is not,
+  and stub entry points return errors. The Platform tab
+  shows this in-product.
 - Banners are drawn by this window, not the OS. Action
   buttons record the invocation; app callbacks are not wired.
 - No sound engine yet, so there are no per-app sound settings.

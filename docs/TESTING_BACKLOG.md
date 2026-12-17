@@ -359,6 +359,17 @@ app, the testing still owed before the app can be called done.
 - [ ] Vault master-password GUI entry; SHA-1 TOTP; per-app
       permission enumeration; IPC transport for write scopes.
 
+### Recovery (Tejaswi, system-tools bundle)
+
+- [x] Bundle end gate 2026-12-17: crabby-recovery tests,
+      crabby-agent tests, fr-locale Light/Dark/Glass renders
+- [ ] Privileged helper design/review before any create,
+      restore, reset, drive-write or prune execution exists
+- [ ] Real Windows VSS/reagentc and macOS tmutil proof on
+      hardware (parsers are fixture-tested only)
+- [ ] Real screen-reader pass over SuiteA11y hits
+- [ ] Provider detail strings i18n (UI labels done En/Fr/De/Es)
+
 ## Remy lane
 
 ### Paint (Remy)
@@ -516,3 +527,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Screen-reader pass over accessibility_tree model
       (Orca/UIA/VoiceOver); i18n beyond chrome labels
 - [ ] Enable/disable/uninstall on real Windows/macOS hardware
+- [ ] Notifications bundle: concurrent posters to shared
+      store (locking), GUI reload under --serve-dbus + --post
+      load, D-Bus Notify from real apps (notify-send, Firefox),
+      Windows toast/macOS UNUserNotificationCenter transport,
+      AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
+      screenshot trio visual QA
