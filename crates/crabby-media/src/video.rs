@@ -7,7 +7,10 @@
 //!   timestamps, and the audio stream's chunks.
 //! - **MP4/MOV** (ISO-BMFF): `moov/trak/mdia/minf/stbl` walk,
 //!   sample table (`stts`/`stsz`/`stsc`/`stco`/`co64`/`stss`)
-//!   expanded into a sample index with timestamps.
+//!   expanded into a sample index with timestamps, plus the
+//!   [`crate::mp4`] probe (brands, track list with `esds`
+//!   codec resolution, `ilst` metadata, `chpl` chapters,
+//!   faststart layout) attached to [`VideoInfo`].
 //! - **Frame decoding** for intra-only codecs that need no
 //!   motion compensation: Motion JPEG (`MJPG`/`jpeg`/`mjpa`/
 //!   `mjpb`, via the render crate's JPEG decoder), uncompressed
@@ -85,6 +88,12 @@ pub struct VideoInfo {
     /// scalar fields above mirror its primary video/audio
     /// tracks. Frame count stays 0: clusters are not indexed.
     pub matroska: Option<crate::matroska::MatroskaInfo>,
+    /// Full MP4/M4A probe (brands, track list, metadata,
+    /// chapters, layout) when the container is ISO-BMFF and
+    /// the strict probe accepted it; `None` otherwise. The
+    /// scalar fields above mirror its primary video/audio
+    /// tracks where they overlap.
+    pub mp4: Option<crate::mp4::Mp4Info>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -374,6 +383,7 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         unsupported_reason: Some(reason),
         audio,
         matroska: Some(mkv),
+        mp4: None,
     };
     Ok(VideoDecoder {
         data,
@@ -789,6 +799,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         },
         audio: audio.as_ref().map(|a| a.info.clone()),
         matroska: None,
+        mp4: None,
     };
     Ok(VideoDecoder {
         data,
@@ -1075,10 +1086,30 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         }
     });
 
+    // Strict metadata probe alongside the sample index;
+    // `None` only when the probe refused a file the lenient
+    // index walk accepted.
+    let probe = crate::mp4::parse_mp4(&data).ok();
     let vtrack = tracks
         .iter()
         .find(|t| &t.handler == b"vide")
-        .ok_or_else(|| DecodeError::Invalid("MP4/MOV has no video track".into()))?;
+        .ok_or_else(|| {
+            let detail = probe
+                .as_ref()
+                .and_then(|info| info.first_audio_track())
+                .map(|audio| {
+                    format!(
+                        " (audio-only {}: {})",
+                        probe
+                            .as_ref()
+                            .map(|info| info.container_label())
+                            .unwrap_or_default(),
+                        audio.codec_label
+                    )
+                })
+                .unwrap_or_default();
+            DecodeError::Invalid(format!("MP4/MOV has no video track{detail}"))
+        })?;
     check_dims(vtrack.width, vtrack.height)?;
     let frames = vtrack.sample_refs(data.len());
     if frames.is_empty() {
@@ -1116,6 +1147,17 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" => ("PCM".to_string(), false),
             other => (format!("{} audio", fourcc_text(other)), false),
         };
+        // Prefer the probe's resolved label/rate/channels
+        // (esds wins over sample-entry placeholders).
+        let (label, sample_rate, channels) =
+            match probe.as_ref().and_then(|info| info.first_audio_track()) {
+                Some(track) => (
+                    track.codec_label.clone(),
+                    track.audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),
+                    track.audio.as_ref().map(|a| a.channels).unwrap_or(0),
+                ),
+                None => (label, atrack.sample_rate, atrack.channels),
+            };
         // MP3-in-MP4: concatenate samples into an MP3 stream.
         let payload = if dec {
             let mut buf = Vec::new();
@@ -1129,8 +1171,8 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         audio = Some(AudioTrack {
             info: VideoAudioInfo {
                 codec: label,
-                sample_rate: atrack.sample_rate,
-                channels: atrack.channels,
+                sample_rate,
+                channels,
                 decodable: dec,
             },
             wave_format: Vec::new(),
@@ -1157,6 +1199,7 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         },
         audio: audio.as_ref().map(|a| a.info.clone()),
         matroska: None,
+        mp4: probe,
     };
     Ok(VideoDecoder {
         data,
@@ -1571,6 +1614,36 @@ mod tests {
             dec.decode_frame(0),
             Err(DecodeError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn mp4_probe_attached_with_tracks_metadata_chapters() {
+        let dec = VideoDecoder::new(crate::mp4::test_fixtures::sample_mp4()).unwrap();
+        let info = dec.info();
+        assert_eq!(info.container, "MP4/MOV");
+        assert_eq!(info.codec, "H.264");
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert_eq!(info.frame_count, 240);
+        assert!(!info.decodable);
+        let audio = info.audio.as_ref().expect("AAC audio track");
+        assert_eq!(audio.codec, "AAC LC");
+        assert_eq!((audio.sample_rate, audio.channels), (44_100, 2));
+        assert!(!audio.decodable);
+        assert!(dec.audio_decoder().is_none());
+        let mp4 = info.mp4.as_ref().expect("mp4 probe");
+        assert_eq!(mp4.tracks.len(), 4);
+        assert_eq!(mp4.subtitle_tracks().count(), 1);
+        assert_eq!(mp4.chapters.len(), 2);
+        assert_eq!(mp4.metadata.title.as_deref(), Some("Blue in Green"));
+        assert_eq!(mp4.faststart, Some(true));
+        // Audio-only M4A is not a video file, and says why.
+        match VideoDecoder::new(crate::mp4::test_fixtures::sample_m4a()) {
+            Err(DecodeError::Invalid(m)) => {
+                assert!(m.contains("no video track"), "{m}");
+                assert!(m.contains("AAC LC"), "{m}");
+            }
+            other => panic!("expected audio-only error, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]

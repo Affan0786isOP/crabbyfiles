@@ -70,6 +70,7 @@ pub mod matroska;
 pub mod mp3;
 pub mod mp3_l3_tables;
 pub mod mp3_synth;
+pub mod mp4;
 pub mod ogg;
 pub mod opus;
 pub mod output;
@@ -101,6 +102,10 @@ pub use matroska::{
     MatroskaSubtitleCue, MatroskaSubtitleCues, MatroskaSubtitleExtraction, MatroskaTrack,
     SkippedSubtitleTrack, TrackKind as MatroskaTrackKind,
 };
+pub use mp4::{
+    codec_label as mp4_codec_label, looks_like_isobmff, parse_mp4, probe_mp4_path, EsdsInfo,
+    Mp4Chapter, Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata, Mp4Track, TrackKind as Mp4TrackKind,
+};
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,
     OggDecoder, OggDemux, OggDemuxInfo, OggFile, OggIndex, OggPacket, OggStreamInfo,
@@ -120,11 +125,12 @@ pub use smart::{
     SmartPlaylist, SmartSort, StatsMap, TrackStats,
 };
 pub use subtitles::{
-    load_embedded_cues, Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack,
+    embedded_from_mp4, load_embedded_cues, Cue, CueSheet, SubtitleFormat, SubtitleSelection,
+    SubtitleTrack,
 };
 pub use track::{
-    classify_extension, classify_path, extract_cover_art, format_duration, CoverArt, MediaKind,
-    Track,
+    classify_extension, classify_path, extract_cover_art, format_duration, is_isobmff_path,
+    CoverArt, MediaKind, Track,
 };
 pub use video::{
     looks_like_video_container, open_video, probe_video, VideoAudioInfo, VideoDecoder, VideoInfo,
