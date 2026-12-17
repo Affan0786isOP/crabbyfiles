@@ -197,6 +197,15 @@ impl AgentApi {
         Ok(self.doc.probe.clone())
     }
 
+    /// Listing health (duplicates, collisions, unsafe names,
+    /// largest entries). Read-only, no entry contents.
+    pub fn health(&self) -> Result<crate::ListingHealth, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the archive".into());
+        }
+        Ok(crate::analyze_listing(&self.doc.entries))
+    }
+
     pub fn test_integrity(&self) -> Result<IntegrityReport, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the archive".into());
@@ -301,6 +310,13 @@ impl AgentApi {
             mk(
                 "probe",
                 "Structural probe (ZIP64/split/TAR variant/encryption)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "health",
+                "Listing health (duplicates/collisions/unsafe names)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
