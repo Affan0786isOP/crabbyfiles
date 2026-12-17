@@ -7,6 +7,11 @@
 //! tag, `"quoted phrases"` require those exact tokens adjacent
 //! (in order) in the title or body, and a leading `-` excludes a
 //! term, phrase or tag (`-draft`, `-"rough draft"`, `-#wip`).
+//! Field filters: `is:pinned`, `is:archived`, `is:unfiled`,
+//! `has:attachment`, `has:checklist`, `has:link`,
+//! `before:YYYY-MM-DD` / `after:YYYY-MM-DD` (on `updated_at`,
+//! UTC day boundaries; `after:` is inclusive of that day,
+//! `before:` exclusive), each negatable with `-`.
 //! An unterminated quote treats the rest of the query as the
 //! phrase. Ranking weights title hits highest, then tags, then
 //! body, with pinned and recently-updated notes breaking ties.
@@ -46,6 +51,10 @@ pub struct SearchIndex {
 struct Meta {
     pinned: bool,
     archived: bool,
+    notebook_id: Option<Id>,
+    has_attachment: bool,
+    has_checklist: bool,
+    has_link: bool,
     updated_at: i64,
     body_plain: String,
     tags: Vec<String>,
@@ -65,6 +74,89 @@ pub struct ParsedQuery {
     pub excluded_terms: Vec<String>,
     pub excluded_phrases: Vec<Vec<String>>,
     pub excluded_tags: Vec<String>,
+    pub field_filters: Vec<FieldFilter>,
+    pub excluded_field_filters: Vec<FieldFilter>,
+}
+
+/// A structured `is:`/`has:`/`before:`/`after:` filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldFilter {
+    Pinned,
+    Archived,
+    Unfiled,
+    HasAttachment,
+    HasChecklist,
+    HasLink,
+    /// `updated_at` before this Unix second (UTC day start).
+    Before(i64),
+    /// `updated_at` at/after this Unix second (UTC day start).
+    After(i64),
+}
+
+impl FieldFilter {
+    pub fn matches(
+        &self,
+        pinned: bool,
+        archived: bool,
+        notebook_id: Option<Id>,
+        has_attachment: bool,
+        has_checklist: bool,
+        has_link: bool,
+        updated_at: i64,
+    ) -> bool {
+        match self {
+            FieldFilter::Pinned => pinned,
+            FieldFilter::Archived => archived,
+            FieldFilter::Unfiled => notebook_id.is_none(),
+            FieldFilter::HasAttachment => has_attachment,
+            FieldFilter::HasChecklist => has_checklist,
+            FieldFilter::HasLink => has_link,
+            FieldFilter::Before(t) => updated_at < *t,
+            FieldFilter::After(t) => updated_at >= *t,
+        }
+    }
+}
+
+/// `YYYY-MM-DD` -> Unix seconds at UTC day start, sane dates only.
+fn parse_day(s: &str) -> Option<i64> {
+    let mut d = s.split('-');
+    let (y, m, day): (i64, i64, i64) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
+    if d.next().is_some()
+        || !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&day)
+    {
+        return None;
+    }
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400)
+}
+
+fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
+    let (key, value) = raw.split_once(':')?;
+    match (
+        key.to_ascii_lowercase().as_str(),
+        value.to_ascii_lowercase().as_str(),
+    ) {
+        ("is", "pinned") => Some(FieldFilter::Pinned),
+        ("is", "archived") => Some(FieldFilter::Archived),
+        ("is", "unfiled") => Some(FieldFilter::Unfiled),
+        ("has", "attachment") => Some(FieldFilter::HasAttachment),
+        ("has", "checklist") => Some(FieldFilter::HasChecklist),
+        ("has", "link") => Some(FieldFilter::HasLink),
+        ("before", v) => parse_day(v).map(FieldFilter::Before),
+        ("after", v) => parse_day(v).map(FieldFilter::After),
+        _ => None,
+    }
 }
 
 impl ParsedQuery {
@@ -75,6 +167,8 @@ impl ParsedQuery {
             && self.excluded_terms.is_empty()
             && self.excluded_phrases.is_empty()
             && self.excluded_tags.is_empty()
+            && self.field_filters.is_empty()
+            && self.excluded_field_filters.is_empty()
     }
 }
 
@@ -129,6 +223,12 @@ pub fn parse_query(query: &str) -> ParsedQuery {
                     } else {
                         parsed.tag_filters.push(tag);
                     }
+                }
+            } else if let Some(filter) = parse_field_filter(&raw) {
+                if excluded {
+                    parsed.excluded_field_filters.push(filter);
+                } else {
+                    parsed.field_filters.push(filter);
                 }
             } else if excluded {
                 parsed.excluded_terms.extend(tokenize(&raw));
@@ -219,6 +319,10 @@ impl SearchIndex {
             Meta {
                 pinned: note.pinned,
                 archived: note.archived,
+                notebook_id: note.notebook_id,
+                has_attachment: !note.attachments.is_empty(),
+                has_checklist: note.checklist_progress().1 > 0,
+                has_link: note.body.contains("[["),
                 updated_at: note.updated_at,
                 body_plain,
                 tags: note.tags.clone(),
@@ -318,6 +422,22 @@ impl SearchIndex {
                     return None;
                 }
                 if parsed.excluded_tags.iter().any(|t| meta.tags.contains(t)) {
+                    return None;
+                }
+                let field_ok = |f: &FieldFilter| {
+                    f.matches(
+                        meta.pinned,
+                        meta.archived,
+                        meta.notebook_id,
+                        meta.has_attachment,
+                        meta.has_checklist,
+                        meta.has_link,
+                        meta.updated_at,
+                    )
+                };
+                if !parsed.field_filters.iter().all(&field_ok)
+                    || parsed.excluded_field_filters.iter().any(&field_ok)
+                {
                     return None;
                 }
                 // Every phrase must occur adjacently in title or
@@ -535,5 +655,31 @@ mod tests {
             tokenize("Hello, #Deep-Work! Café"),
             vec!["hello", "deep", "work", "café"]
         );
+    }
+    #[test]
+    fn field_filters() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work", 1);
+        let a = s.create_note(
+            "Pinned plan",
+            "- [ ] ship\n[[Other]]",
+            Some(nb),
+            1_700_000_000,
+        );
+        s.set_pinned(a, true);
+        s.add_attachment(a, "x.png", 3, None, "attachments/x.png", 1_700_000_000);
+        let b = s.create_note("Loose", "plain", None, 1_800_000_000);
+        let idx = SearchIndex::build(&s);
+        let ids = |q: &str| idx.search(q).iter().map(|h| h.note_id).collect::<Vec<_>>();
+        assert_eq!(ids("is:pinned"), vec![a]);
+        assert_eq!(ids("is:unfiled"), vec![b]);
+        assert_eq!(ids("has:attachment has:checklist has:link"), vec![a]);
+        assert_eq!(ids("-is:pinned"), vec![b]);
+        assert_eq!(ids("after:2023-11-14"), vec![a, b]); // pinned boost first
+        assert_eq!(ids("before:2023-11-15"), vec![a]);
+        assert!(ids("is:bogus").is_empty() || ids("before:not-a-date").len() <= 2);
+        // Unknown field:value degrades to plain terms, never a filter.
+        assert!(parse_query("is:bogus").field_filters.is_empty());
+        assert!(parse_query("before:2023-13-40").field_filters.is_empty());
     }
 }

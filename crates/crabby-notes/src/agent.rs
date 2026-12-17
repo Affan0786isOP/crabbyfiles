@@ -205,6 +205,21 @@ impl AgentApi {
             .list(&View::All)
             .into_iter()
             .chain(self.store.list(&View::Archived))
+            .filter(|n| {
+                let field_ok = |f: &crate::search::FieldFilter| {
+                    f.matches(
+                        n.pinned,
+                        n.archived,
+                        n.notebook_id,
+                        !n.attachments.is_empty(),
+                        n.checklist_progress().1 > 0,
+                        n.body.contains("[["),
+                        n.updated_at,
+                    )
+                };
+                parsed.field_filters.iter().all(&field_ok)
+                    && !parsed.excluded_field_filters.iter().any(&field_ok)
+            })
             .filter(|n| parsed.tag_filters.iter().all(|t| n.tags.contains(t)))
             .filter(|n| !parsed.excluded_tags.iter().any(|t| n.tags.contains(t)))
             .filter(|n| {
