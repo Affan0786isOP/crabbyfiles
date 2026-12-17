@@ -21,18 +21,18 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/diskmgr](#appsdiskmgr) — 6 shots. Crabby Disk Management
 - [apps/eventviewer](#appseventviewer) — 6 shots. Crabby Event Viewer
 - [apps/firewall](#appsfirewall) — 6 shots. Crabby Firewall
-- [apps/image-viewer](#appsimageviewer) — 57 shots. Crabby Image Viewer and EXIF
+- [apps/image-viewer](#appsimageviewer) — 69 shots. Crabby Image Viewer and EXIF
 - [apps/installer](#appsinstaller) — 15 shots. Crabby Installer prototype (dry-run, Light/Dark/Glass)
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 31 shots. Crabby Mail inbox, compose and account setup
-- [apps/media](#appsmedia) — 40 shots. Crabby Media player
-- [apps/notes](#appsnotes) — 63 shots. Crabby Notes
+- [apps/media](#appsmedia) — 61 shots. Crabby Media player
+- [apps/notes](#appsnotes) — 78 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 15 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 57 shots. Apps Office screenshots (Light/Dark/Glass where captured)
-- [apps/paint](#appspaint) — 60 shots. Crabby Paint
-- [apps/pdf](#appspdf) — 39 shots. Crabby PDF reader
+- [apps/paint](#appspaint) — 66 shots. Crabby Paint
+- [apps/pdf](#appspdf) — 45 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
 - [apps/recovery](#appsrecovery) — 9 shots. Crabby Recovery
 - [apps/search](#appssearch) — 3 shots. Crabby Search
@@ -41,8 +41,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/shell](#appsshell) — 3 shots. Crabby Shell desktop
 - [apps/store](#appsstore) — 36 shots. Crabby Store
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
-- [apps/task-manager](#appstaskmanager) — 48 shots. Crabby Task Manager
-- [apps/terminal](#appsterminal) — 63 shots. Crabby Terminal
+- [apps/task-manager](#appstaskmanager) — 66 shots. Crabby Task Manager
+- [apps/terminal](#appsterminal) — 66 shots. Crabby Terminal
 - [apps/text-editor](#appstexteditor) — 52 shots. Crabby Text Editor
 - [apps/widgets](#appswidgets) — 12 shots. Crabby Widgets board
 - [apps/wm](#appswm) — 3 shots. Crabby Window Management

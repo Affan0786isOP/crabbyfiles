@@ -108,15 +108,12 @@ fn safe_detail_facts(entry: &Entry) -> Vec<(&'static str, String)> {
 /// named, so the line never claims "0 sensitive dropped"
 /// noise — and never hides a category either.
 ///
-/// `cap_dropped` is `Option` because PR #158 adds
-/// `LoadReport::cap_dropped` in persist.rs and it is not in
-/// this branch's base: the call site passes `None` here and
-/// the union with #158 is the one-line change to
-/// `Some(report.cap_dropped)` (see the call-site comment).
-/// Until then, if `dropped_anything` is set but every
-/// itemised count is zero, some unitemised category (the
-/// cap, once #158 lands) dropped entries and the summary
-/// says so instead of reporting a clean-looking zero.
+/// `cap_dropped` is `Option` for callers that cannot itemise
+/// it; the session load passes `Some(report.cap_dropped)`
+/// (PR #158). If `dropped_anything` is set but every
+/// itemised count is zero, some unitemised category dropped
+/// entries and the summary says so instead of reporting a
+/// clean-looking zero.
 fn load_drop_summary(
     skipped_total: usize,
     sensitive_dropped: usize,
@@ -232,16 +229,11 @@ impl App {
                 SessionLoad::Loaded(report) => {
                     let dropped = report.dropped_anything();
                     let recovered_from_backup = report.recovered_from_backup;
-                    // UNION with PR #158 (persist cap_dropped,
-                    // not in this base): pass
-                    // `Some(report.cap_dropped)` here instead
-                    // of `None` and the status line itemises
-                    // cap evictions with no other change.
                     let drop_summary = load_drop_summary(
                         report.skipped_total,
                         report.sensitive_dropped,
                         report.duplicates_dropped,
-                        None,
+                        Some(report.cap_dropped),
                         dropped,
                     );
                     let mut history = report.history;
