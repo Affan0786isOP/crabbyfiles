@@ -19,7 +19,7 @@
 //!   crabby-image-viewer --list folder        (print gallery, exit)
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
-//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|empty|error|slideshow
+//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|zoom-pan|empty|error|slideshow
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
 
@@ -559,12 +559,46 @@ impl App {
         self.fit_pending = false;
     }
 
+    fn zoom_label(&self) -> String {
+        format!("{}%", (self.transform.scale * 100.0).round() as i64)
+    }
+
     fn zoom_by(&mut self, vp: Rect, anchor: Point, factor: f32) {
         if let Some(img) = &self.image {
             let (w, h) = (img.width, img.height);
             self.transform.zoom_at(vp, w, h, anchor, factor);
             self.fit_mode = false;
+            self.status = format!(
+                "Zoom {} \u{b7} +/\u{2212} zoom \u{b7} arrows pan \u{b7} 0 fit \u{b7} 1 actual size",
+                self.zoom_label()
+            );
         }
+    }
+
+    /// Arrow-key pan: `dx`/`dy` are the direction the view moves
+    /// (ArrowRight reveals the right side, so the image shifts
+    /// left). Returns false when that axis fits the viewport, so
+    /// the caller can fall back to photo navigation. Pan is
+    /// clamped to the image edges by `clamp_pan`.
+    fn pan_by(&mut self, vp: Rect, dx: f32, dy: f32) -> bool {
+        let Some(img) = &self.image else { return false };
+        let (w, h) = (img.width, img.height);
+        let (dw, dh) = self.transform.displayed_size(w, h);
+        let pannable =
+            (dx != 0.0 && dw > vp.width() + 0.5) || (dy != 0.0 && dh > vp.height() + 0.5);
+        if !pannable {
+            return false;
+        }
+        const STEP: f32 = 64.0;
+        self.transform.pan.x -= dx * STEP;
+        self.transform.pan.y -= dy * STEP;
+        self.transform.clamp_pan(vp, w, h);
+        self.fit_mode = false;
+        self.status = format!(
+            "Zoom {} \u{b7} arrows pan \u{b7} 0 fit \u{b7} 1 actual size",
+            self.zoom_label()
+        );
+        true
     }
 
     fn do_action(&mut self, action: Action, vp: Rect) {
@@ -600,12 +634,20 @@ impl App {
             Action::ZoomLabel | Action::Fit => {
                 self.fit_mode = true;
                 self.fit_pending = true;
+                if let Some(img) = &self.image {
+                    let fit = fit_scale(vp, img.width, img.height, self.transform.rotation);
+                    self.status = format!(
+                        "Fit {}% \u{b7} +/\u{2212} zoom \u{b7} 1 actual size",
+                        (fit * 100.0).round() as i64
+                    );
+                }
             }
             Action::Actual => {
                 if let Some(img) = &self.image {
                     let (w, h) = (img.width, img.height);
                     self.transform.set_scale_at(vp, w, h, center, 1.0);
                     self.fit_mode = false;
+                    self.status = "Actual size 100% \u{b7} arrows pan \u{b7} 0 fit".into();
                 }
             }
             Action::Rotate => {
@@ -2760,7 +2802,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else if app.grid {
         "Click to select · double-click or Enter to open · G back to viewer".into()
     } else {
-        "Scroll zoom · drag pan · double-click fit/100% · arrows navigate · I info · V favorite · G gallery"
+        "+/− zoom · arrows pan when zoomed (navigate when fit) · 0 fit · 1 actual · I info · G gallery"
             .into()
     };
     let hint = text.fit(&hint, 12.5, w * 0.44);
@@ -3157,6 +3199,12 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
         Key::Tab if app.edit_open => app.edit_focus = (app.edit_focus + 1) % 10,
         Key::Left if app.edit_open => edit_slider_nudge(app, -1.0),
         Key::Right if app.edit_open => edit_slider_nudge(app, 1.0),
+        // Zoomed past the viewport: arrows pan (clamped). When the
+        // image fits (or in the grid) Left/Right still navigate.
+        Key::Left if !app.grid && app.pan_by(vp, -1.0, 0.0) => {}
+        Key::Right if !app.grid && app.pan_by(vp, 1.0, 0.0) => {}
+        Key::Up if !app.grid && app.pan_by(vp, 0.0, -1.0) => {}
+        Key::Down if !app.grid && app.pan_by(vp, 0.0, 1.0) => {}
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -3267,7 +3315,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll/+/- zoom, drag pan, arrows pan when zoomed (navigate when fit),\ndouble-click fit/100%, G gallery, A albums (search/filter), I info + library\ncuration, V favorite, R rotate, F immersive, T theme, Space slideshow,\nP pause/replay animation, [ ] TIFF page, 0 fit, 1 actual size,\nCtrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -3467,6 +3515,13 @@ fn apply_render_state(app: &mut App, state: &str) {
             // Applied after first layout below via a marker status.
             app.status = "__zoom__".into();
         }
+        "zoom-pan" => {
+            app.fit_mode = false;
+            app.fit_pending = false;
+            // Keyboard zoom + arrow pan, applied after first
+            // layout below via a marker status.
+            app.status = "__zoom_pan__".into();
+        }
         "empty" => {
             // Launch state with nothing open: the real
             // draw_empty surface (drop/paste hint + demo
@@ -3643,6 +3698,19 @@ fn main() {
                 3.0,
             );
             app.info = true;
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        }
+        if app.status == "__zoom_pan__" {
+            app.status.clear();
+            let vp = viewport(&app, w as f32, h as f32);
+            app.apply_fit(vp);
+            // Drive the real keyboard path: zoom in, then pan.
+            for _ in 0..4 {
+                key(&mut app, Key::Char('+'), false, vp);
+            }
+            key(&mut app, Key::Right, false, vp);
+            key(&mut app, Key::Right, false, vp);
+            key(&mut app, Key::Down, false, vp);
             draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         }
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -3940,6 +4008,76 @@ mod gui_wiring_tests {
             Rect::new(0.0, 0.0, 900.0, 700.0),
         );
         assert!(app.history.current().adj.exposure_ev > before);
+    }
+
+    #[test]
+    fn keyboard_zoom_pan_clamp_and_reset() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        let vp = Rect::new(0.0, top_h(), 900.0, 600.0);
+        app.apply_fit(vp);
+        let fit = app.transform.scale;
+        assert!(app.fit_mode || app.transform.pan == Point::ZERO);
+        // Fit: Left/Right navigate photos, no pan.
+        let idx = app.index;
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, idx + 1);
+        assert_eq!(app.transform.pan, Point::ZERO);
+        app.apply_fit(vp);
+        // '+' zooms in with a status label; '=' is the same key.
+        key(&mut app, Key::Char('+'), false, vp);
+        assert!(app.transform.scale > fit && !app.fit_mode);
+        assert!(app.status.starts_with("Zoom "), "{}", app.status);
+        let zoomed = app.transform.scale;
+        key(&mut app, Key::Char('-'), false, vp);
+        assert!(app.transform.scale < zoomed);
+        // '1' is actual size.
+        key(&mut app, Key::Char('1'), false, vp);
+        assert!((app.transform.scale - 1.0).abs() < 1e-6);
+        assert!(app.status.contains("Actual size 100%"), "{}", app.status);
+        // Zoom well past the viewport, then arrows pan (clamped),
+        // and do not navigate.
+        for _ in 0..6 {
+            key(&mut app, Key::Char('+'), false, vp);
+        }
+        let idx = app.index;
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, idx, "zoomed arrows pan, not navigate");
+        assert!(app.transform.pan.x < 0.0, "Right reveals right side");
+        key(&mut app, Key::Down, false, vp);
+        assert!(app.transform.pan.y < 0.0, "Down reveals bottom");
+        assert!(app.status.contains("arrows pan"), "{}", app.status);
+        for _ in 0..100 {
+            key(&mut app, Key::Right, false, vp);
+            key(&mut app, Key::Down, false, vp);
+        }
+        let (dw, dh) = app.transform.displayed_size(
+            app.image.as_ref().unwrap().width,
+            app.image.as_ref().unwrap().height,
+        );
+        assert!(
+            (app.transform.pan.x + (dw - vp.width()) / 2.0).abs() < 0.5,
+            "pan clamped x"
+        );
+        assert!(
+            (app.transform.pan.y + (dh - vp.height()) / 2.0).abs() < 0.5,
+            "pan clamped y"
+        );
+        // '0' resets to fit: pending fit reapplies centred.
+        key(&mut app, Key::Char('0'), false, vp);
+        assert!(app.fit_mode && app.fit_pending);
+        assert!(app.status.starts_with("Fit "), "{}", app.status);
+        app.apply_fit(vp);
+        assert_eq!(app.transform.pan, Point::ZERO);
+        assert!((app.transform.scale - fit).abs() < 1e-6);
+        // Grid arrows still navigate even when zoomed.
+        for _ in 0..6 {
+            key(&mut app, Key::Char('+'), false, vp);
+        }
+        app.grid = true;
+        let idx = app.index;
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, idx + 1, "grid Right navigates");
     }
 
     #[test]
