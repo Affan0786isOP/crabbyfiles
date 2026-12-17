@@ -22,7 +22,15 @@ photos show upright; the file itself is never rewritten. Edits
 persist in a `<photo>.crabbyedit` text sidecar and export writes
 a new copy — PNG by default (shared crabby-suite-ui encoder),
 JPEG, PPM or BMP selectable, with filter/resize options — the
-original is never modified. JPEG export is an own baseline
+original is never modified. TIFF photos open too (own baseline decoder, `src/tiff.rs`):
+both byte orders, strips or tiles, chunky or planar,
+uncompressed/LZW (predictor honoured)/PackBits, grayscale
+(incl. WhiteIsZero, 1-bit, 16-bit, signed and float samples),
+RGB, palette and CMYK, alpha from extra samples; multi-page
+files show the first page with a Pages row in Info. BigTIFF,
+JPEG/Deflate/CCITT compression and YCbCr/Lab photometrics are
+named unsupported errors, not silent failures. JPEG export is
+an own baseline
 encoder (`src/jpeg_encode.rs`, ITU T.81/JFIF, pure Rust, no new
 deps): standard Annex K quant/Huffman tables, quality 1–100
 (90 default; the Edit panel's Q chip cycles 60/75/85/90/95/100),
@@ -31,7 +39,7 @@ available in the library API), alpha flattened onto white since
 JPEG has no alpha channel. Progressive/arithmetic/CMYK JPEG
 encode is not claimed. The library half is window-free and
 unit-tested (`anim`, `gallery`, `view`, `exif`, `edit`, `filters`,
-`library`, `jpeg_encode` modules).
+`library`, `jpeg_encode`, `tiff` modules).
 
 ```sh
 cargo run -p crabby-image-viewer -- [photo-or-folder ...]
