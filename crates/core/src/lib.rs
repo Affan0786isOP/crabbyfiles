@@ -10,6 +10,8 @@
 //! - [`entry`]: directory enumeration, metadata, sorting, places, folder size
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
+//! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
+//!   validation, SDDL) with a cfg(windows) read/apply path
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
 //! - [`sha256`]: SHA-256 file hashing (delegates to foundation crypto)
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
@@ -60,6 +62,7 @@ pub mod loader;
 pub mod lzma;
 pub mod nearby;
 pub mod net;
+pub mod ntfs_acl;
 pub mod opqueue;
 pub mod ops;
 pub mod permissions;
@@ -119,6 +122,10 @@ pub use nearby::{
     PinGuard, SecureChannel, StaticKeypair, TransferControl, TransferHeader, TransferProgress,
     TransferState, TrustAssessment, TrustStore, TrustedDevice, HANDSHAKE_TIMEOUT, PIN_LOCKOUT_SECS,
     PIN_MAX_ATTEMPTS, PIN_TTL_SECS, PROTOCOL_VERSION, SERVICE_TYPE,
+};
+pub use ntfs_acl::{
+    acl_supported, apply_dacl, expand_generic, read_dacl, resolve_principal, write_set, AceEntry,
+    AceKind, AclError, AclIssue, AclResult, Dacl, IssueSeverity, RightsPreset, Sid,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
