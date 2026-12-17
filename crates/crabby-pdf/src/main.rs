@@ -14,13 +14,25 @@
 //! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate. The sidebar
 //! Document tools card wires Forms (fill + XFDF export), text
 //! and notes export, rotate and undo/redo.
+//! Password-protected PDFs (non-empty user password) raise a
+//! masked modal prompt: wrong passwords retry in place with
+//! an attempt count, Cancel leaves the current document
+//! untouched, and the password is used for that one open
+//! only - never retained, logged, or persisted, so reopening
+//! the same file prompts again. Owner-restricted files with
+//! an empty user password open directly, decrypted in memory.
 //! QA hooks: CRABBY_PDF_RENDER=/path/out.ppm renders headless
 //! and exits; CRABBY_PDF_DEMO=1 seeds annotations, fills the
-//! sample form and opens search; CRABBY_PDF_DIALOG=forms|print|open
-//! opens a dialog; CRABBY_PDF_THEME=light|dark|glass;
-//! CRABBY_PDF_SAMPLE=objstm|encrypted|linearized opens the
-//! object-stream/xref-stream, owner-restricted encrypted, or
-//! linearized sample instead of the plain one.
+//! sample form and opens search;
+//! CRABBY_PDF_DIALOG=forms|print|open|password|password-error
+//! opens a dialog (password states open the locked sample so
+//! the real prompt shows, with a dummy masked value / a real
+//! rejected attempt, for screenshot QA only);
+//! CRABBY_PDF_THEME=light|dark|glass;
+//! CRABBY_PDF_SAMPLE=objstm|encrypted|locked|linearized opens
+//! the object-stream/xref-stream, owner-restricted encrypted,
+//! password-protected (prompt), or linearized sample instead
+//! of the plain one.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,6 +40,9 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_pdf::annotations::{sidecar_path, AnnotationKind};
+use crabby_pdf::password_prompt::{
+    password_rejected, password_required, scrub_password, PasswordPrompt,
+};
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
@@ -188,6 +203,35 @@ enum Action {
     ThemeCycle,
 }
 
+/// Open waiting on the password prompt. Carries everything
+/// needed to retry after a wrong password and to report a
+/// cancel honestly; never carries the password itself. The
+/// bytes form is the in-memory QA sample (a user file is
+/// re-read from its path on each attempt).
+#[derive(Clone)]
+enum PendingOpen {
+    Path(PathBuf),
+    Bytes { name: String, bytes: Vec<u8> },
+}
+
+impl PendingOpen {
+    fn display_name(&self) -> String {
+        match self {
+            PendingOpen::Path(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            PendingOpen::Bytes { name, .. } => name.clone(),
+        }
+    }
+    fn display_path(&self) -> String {
+        match self {
+            PendingOpen::Path(path) => path.display().to_string(),
+            PendingOpen::Bytes { name, .. } => name.clone(),
+        }
+    }
+}
+
 struct App {
     theme: Theme,
     doc: Document,
@@ -209,6 +253,9 @@ struct App {
     note_draft: String,
     hover: Point,
     status: String,
+    /// Modal password prompt, when a protected PDF is waiting
+    /// to open. While set, it owns keyboard/clicks/drops.
+    prompt: Option<PasswordPrompt<PendingOpen>>,
     sidebar_scroll: f32,
     drag_start: Option<Point>,
     drag_now: Option<Point>,
@@ -248,6 +295,7 @@ impl App {
             note_draft: String::new(),
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
+            prompt: None,
             sidebar_scroll: 0.0,
             drag_start: None,
             drag_now: None,
@@ -294,13 +342,125 @@ impl App {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        if self.prompt.is_some() {
+            self.status = "Finish or cancel the password prompt before opening another PDF.".into();
+            return;
+        }
         match Document::open_path(&path) {
             Ok(doc) => {
                 self.status.clear();
                 self.open_document(doc);
             }
+            Err(e) if password_required(&e) => {
+                self.show_prompt(PendingOpen::Path(path));
+            }
             Err(e) => self.status = format!("{}: {e}", path.display()),
         }
+    }
+
+    /// Open in-memory bytes under a display name (the locked
+    /// QA sample; user files go through `open_path`). Same
+    /// prompt contract as a file open.
+    /// Returns true when the document actually opened (false
+    /// when the prompt is showing or the open failed).
+    fn open_bytes_named(&mut self, name: String, bytes: Vec<u8>) -> bool {
+        if self.prompt.is_some() {
+            self.status = "Finish or cancel the password prompt before opening another PDF.".into();
+            return false;
+        }
+        match Document::open_bytes(&bytes) {
+            Ok(doc) => {
+                self.status.clear();
+                self.open_document(doc);
+                true
+            }
+            Err(e) if password_required(&e) => {
+                self.show_prompt(PendingOpen::Bytes { name, bytes });
+                false
+            }
+            Err(e) => {
+                self.status = format!("{name}: {e}");
+                false
+            }
+        }
+    }
+
+    /// Show the modal password prompt for `pending`. The
+    /// password is used for that one open only and is never
+    /// retained, logged, or persisted (recents record the
+    /// path/title/page only, as for any document).
+    fn show_prompt(&mut self, pending: PendingOpen) {
+        self.dialog = Dialog::None;
+        self.search_open = false;
+        self.drag_start = None;
+        self.drag_now = None;
+        let detail = format!(
+            "{} is password-protected. Enter its password to open it.",
+            pending.display_name()
+        );
+        self.prompt = Some(PasswordPrompt::new(pending, "Password required", detail));
+        self.status =
+            "Password required. It is used once and never stored. Enter to unlock, Esc to cancel."
+                .into();
+    }
+
+    /// Enter / Unlock button: retry the pending open with the
+    /// typed password exactly once, scrub our copy, then close
+    /// on success, keep the prompt (error state, empty field,
+    /// attempt counted) on a rejected password, or close and
+    /// report any other failure honestly. The current
+    /// document is only replaced on success.
+    fn submit_prompt(&mut self) {
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        let pending = prompt.action().clone();
+        let mut password = prompt.take_password();
+        let result = match &pending {
+            PendingOpen::Path(path) => Document::open_path_with_password(path, &password),
+            PendingOpen::Bytes { bytes, .. } => {
+                Document::open_bytes_with_password(bytes, &password)
+            }
+        };
+        scrub_password(&mut password);
+        match result {
+            Ok(doc) => {
+                self.prompt = None;
+                self.status.clear();
+                self.open_document(doc);
+            }
+            Err(e) if password_rejected(&e) => {
+                if let Some(prompt) = &mut self.prompt {
+                    let next = prompt.attempts() + 1;
+                    let attempts = prompt.reject(format!(
+                        "Wrong password (attempt {next}). Check it and try again, or Cancel."
+                    ));
+                    self.status = format!(
+                        "Password rejected (attempt {attempts}). Nothing was opened; prompt kept open for retry."
+                    );
+                }
+            }
+            Err(e) => {
+                self.prompt = None;
+                self.status = format!(
+                    "Could not open {}: {e}; current document unchanged.",
+                    pending.display_path()
+                );
+            }
+        }
+    }
+
+    /// Esc / Cancel button: discard the typed password and
+    /// say plainly what did not happen.
+    fn cancel_prompt(&mut self) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        let pending = prompt.cancel();
+        self.status = format!(
+            "Open cancelled - {} was not opened; current document unchanged.",
+            pending.display_path()
+        );
     }
 
     fn goto_page(&mut self, page: usize) {
@@ -993,6 +1153,209 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Dialog::Forms => draw_forms_dialog(app, text, &mut p, w, h),
         Dialog::None => {}
     }
+    if app.prompt.is_some() {
+        draw_password_prompt(app, text, &mut p, w, h);
+    }
+}
+
+/// Wrap to at most two lines, ellipsizing dropped words
+/// (dialog detail / error text; same helper as Archive).
+fn wrap_two(text: &Text, s: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if text.width(&candidate, size) > max_w && !cur.is_empty() {
+            lines.push(cur);
+            cur = word.to_string();
+            if lines.len() == 2 {
+                break;
+            }
+        } else {
+            cur = candidate;
+        }
+    }
+    if lines.len() < 2 && !cur.is_empty() {
+        lines.push(cur);
+    }
+    let dropped = lines.join(" ").split_whitespace().count() < s.split_whitespace().count();
+    if let Some(last) = lines.last_mut() {
+        if dropped {
+            *last = text.fit(&format!("{last} ..."), size, max_w);
+        } else {
+            *last = text.fit(last, size, max_w);
+        }
+    }
+    lines
+}
+
+/// Password dialog geometry shared by draw + click:
+/// (dialog, password field, Unlock button, Cancel button).
+fn prompt_rects(w: f32, h: f32, has_error: bool) -> (Rect, Rect, Rect, Rect) {
+    let dw = (w - 80.0).clamp(360.0, 540.0);
+    let dh = if has_error { 344.0 } else { 292.0 };
+    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
+    let field = Rect::new(d.x() + 24.0, d.y() + 154.0, dw - 48.0, 40.0);
+    let unlock = Rect::new(d.right() - 24.0 - 130.0, d.bottom() - 58.0, 130.0, 38.0);
+    let cancel = Rect::new(unlock.x() - 10.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
+    (d, field, unlock, cancel)
+}
+
+fn draw_lock(p: &mut Painter, cx: f32, cy: f32, color: Color) {
+    // Shackle: rounded border whose lower half the body covers.
+    p.border(Rect::new(cx - 7.0, cy - 13.0, 14.0, 16.0), 7.0, 3.0, color);
+    // Body + keyhole.
+    p.rounded_rect(Rect::new(cx - 11.0, cy - 2.0, 22.0, 16.0), 3.5, color);
+    p.circle(Point::new(cx, cy + 4.0), 3.0, Color::WHITE);
+    p.fill_rect(Rect::new(cx - 1.2, cy + 5.0, 2.4, 5.0), Color::WHITE);
+}
+
+fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(prompt) = &app.prompt else {
+        return;
+    };
+    let t = &app.theme;
+    let pal = suite::palette(t.kind);
+    // Modal password prompt: opaque panel over a dim backdrop
+    // in every theme (Glass included), matching the other
+    // dialogs and the Archive prompt.
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::rgba(0x08, 0x12, 0x20, 140),
+    );
+    let (d, field, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 8.0),
+        22.0,
+        Color::rgba(0, 0, 0, 110),
+    );
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+    // Lock tile + title.
+    let tile = Rect::new(d.x() + 24.0, d.y() + 24.0, 44.0, 44.0);
+    p.rounded_rect(tile, 11.0, pal.accent_soft);
+    draw_lock(p, tile.center().x, tile.center().y + 1.0, CRAB);
+    text.draw(
+        p,
+        &text.fit(&prompt.title, 19.0, d.width() - 190.0),
+        d.x() + 84.0,
+        d.y() + 46.0,
+        19.0,
+        pal.ink,
+    );
+    text.draw(
+        p,
+        "Encrypted PDF",
+        d.x() + 84.0,
+        d.y() + 66.0,
+        12.0,
+        pal.muted,
+    );
+    if prompt.attempts() > 0 {
+        let chip_label = format!("Attempt {}", prompt.attempts() + 1);
+        let chip_w = text.width(&chip_label, 11.5) + 20.0;
+        let chip = Rect::new(d.right() - 24.0 - chip_w, d.y() + 28.0, chip_w, 24.0);
+        p.rounded_rect(chip, 12.0, pal.chip);
+        p.border(chip, 12.0, 1.0, pal.border);
+        text.draw(
+            p,
+            &chip_label,
+            chip.x() + 10.0,
+            chip.center().y + 4.0,
+            11.5,
+            pal.muted,
+        );
+    }
+    // What is protected / what will happen (never the password).
+    let mut ly = d.y() + 98.0;
+    for line in wrap_two(text, &prompt.detail, 13.0, d.width() - 48.0) {
+        text.draw(p, &line, d.x() + 24.0, ly, 13.0, pal.ink);
+        ly += 20.0;
+    }
+    text.draw(p, "Password", d.x() + 24.0, d.y() + 146.0, 12.0, pal.muted);
+    // Masked field: bullets only, tail shown when long.
+    p.rounded_rect(field, 9.0, pal.field);
+    p.border(field, 9.0, 1.5, CRAB);
+    if prompt.is_empty() {
+        text.draw(
+            p,
+            "PDF password",
+            field.x() + 22.0,
+            field.center().y + 5.0,
+            13.5,
+            pal.faint,
+        );
+        p.fill_rect(
+            Rect::new(field.x() + 14.0, field.center().y - 9.0, 1.6, 18.0),
+            CRAB,
+        );
+    } else {
+        let bullet_w = text.width("\u{2022}", 15.0).max(6.0);
+        let max_bullets = (((field.width() - 36.0) / bullet_w).floor() as usize).max(1);
+        let shown = prompt.char_count().min(max_bullets);
+        let masked = "\u{2022}".repeat(shown);
+        text.draw(
+            p,
+            &masked,
+            field.x() + 14.0,
+            field.center().y + 5.5,
+            15.0,
+            pal.ink,
+        );
+        let caret_x = field.x() + 16.0 + text.width(&masked, 15.0);
+        p.fill_rect(Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0), CRAB);
+    }
+    // Wrong-password error banner with retry guidance.
+    let mut note_y = d.y() + 220.0;
+    if let Some(error) = prompt.error() {
+        let banner = Rect::new(d.x() + 24.0, d.y() + 206.0, d.width() - 48.0, 46.0);
+        p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
+        p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
+        p.circle(
+            Point::new(banner.x() + 20.0, banner.center().y),
+            9.0,
+            pal.danger,
+        );
+        text.draw(
+            p,
+            "!",
+            banner.x() + 17.5,
+            banner.center().y + 4.5,
+            13.0,
+            Color::WHITE,
+        );
+        let mut ey = banner.y() + 19.0;
+        for line in wrap_two(text, error, 12.5, banner.width() - 52.0) {
+            text.draw(p, &line, banner.x() + 38.0, ey, 12.5, pal.ink);
+            ey += 17.0;
+        }
+        note_y = d.y() + 272.0;
+    }
+    text.draw(
+        p,
+        "Used to open this document only - never stored, logged, or sent anywhere.",
+        d.x() + 24.0,
+        note_y,
+        11.5,
+        pal.faint,
+    );
+    button(p, text, t, cancel, "Cancel", true, false, app.hover);
+    button(p, text, t, unlock, "Unlock", true, true, app.hover);
+    text.draw(
+        p,
+        "Enter to unlock - Esc to cancel",
+        d.x() + 24.0,
+        d.bottom() - 34.0,
+        11.5,
+        pal.faint,
+    );
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
@@ -1997,6 +2360,17 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    if let Some(prompt) = &app.prompt {
+        // Modal: only Unlock/Cancel respond; clicks elsewhere
+        // (including the backdrop) never dismiss or leak through.
+        let (_, _, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
+        if unlock.contains(pt) {
+            app.submit_prompt();
+        } else if cancel.contains(pt) {
+            app.cancel_prompt();
+        }
+        return;
+    }
     match app.dialog.clone() {
         Dialog::Print => {
             print_dialog_click(app, pt, w, h);
@@ -2283,6 +2657,11 @@ fn print_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
 }
 
 fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    if app.prompt.is_some() {
+        app.drag_start = None;
+        app.drag_now = None;
+        return;
+    }
     if let Some(start) = app.drag_start.take() {
         app.drag_now = None;
         let (disp, scale, (pw, ph)) = page_display(app, w, h);
@@ -2348,27 +2727,34 @@ fn main() {
     let (file, theme) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme, Document::sample());
+    let mut sample_attempted = false;
     if file.is_none() {
         let sample = match std::env::var("CRABBY_PDF_SAMPLE").as_deref() {
-            Ok("objstm") => Some(crabby_pdf::sample::compressed_sample_pdf()),
-            Ok("encrypted") => Some(crabby_pdf::sample::encrypted_sample_pdf()),
-            Ok("linearized") => Some(crabby_pdf::sample::linearized_sample_pdf()),
+            Ok("objstm") => Some(("sample.pdf", crabby_pdf::sample::compressed_sample_pdf())),
+            Ok("encrypted") => Some(("sample.pdf", crabby_pdf::sample::encrypted_sample_pdf())),
+            Ok("locked") => Some((
+                "locked-sample.pdf",
+                crabby_pdf::sample::password_sample_pdf(),
+            )),
+            Ok("linearized") => Some(("sample.pdf", crabby_pdf::sample::linearized_sample_pdf())),
             _ => None,
         };
-        if let Some(bytes) = sample {
-            match Document::open_bytes(&bytes) {
-                Ok(doc) => {
-                    app.status = format!("{} - sample document", doc.summary());
-                    app.open_document(doc);
-                }
-                Err(e) => app.status = format!("sample failed to open: {e}"),
+        if let Some((name, bytes)) = sample {
+            sample_attempted = true;
+            // The locked sample raises the real password
+            // prompt here; the others open directly. A failed
+            // sample keeps its honest error status.
+            if app.open_bytes_named(name.into(), bytes) {
+                app.status = format!("{} - sample document", app.doc.summary());
             }
         }
     }
     match file {
         Some(path) => app.open_path(path),
         None => {
-            app.status = format!("{} - sample document", app.doc.summary());
+            if !sample_attempted {
+                app.status = format!("{} - sample document", app.doc.summary());
+            }
         }
     }
     if std::env::var_os("CRABBY_PDF_DEMO").is_some() {
@@ -2381,6 +2767,28 @@ fn main() {
         }
         Ok("print") => app.dialog = Dialog::Print,
         Ok("open") => app.dialog = Dialog::OpenRecent,
+        Ok("password") | Ok("password-error") => {
+            // Screenshot QA: open the locked sample so the
+            // real prompt shows, then a dummy masked value
+            // (or a real rejected attempt, then retry typing)
+            // so the masked/error states can be reviewed
+            // headless. The dummy is not a credential.
+            if app.prompt.is_none() {
+                app.open_bytes_named(
+                    "locked-sample.pdf".into(),
+                    crabby_pdf::sample::password_sample_pdf(),
+                );
+            }
+            if std::env::var("CRABBY_PDF_DIALOG").as_deref() == Ok("password-error") {
+                if let Some(prompt) = &mut app.prompt {
+                    prompt.push_str("qa-dummy-password");
+                }
+                app.submit_prompt();
+            }
+            if let Some(prompt) = &mut app.prompt {
+                prompt.push_str("qa-dummy-password");
+            }
+        }
         _ => {}
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
@@ -2459,7 +2867,9 @@ fn main() {
                 modifiers,
                 ..
             }) => {
-                if (x as f32) < SIDEBAR_W {
+                if app.prompt.is_some() {
+                    // Modal prompt: page does not scroll/zoom behind it.
+                } else if (x as f32) < SIDEBAR_W {
                     app.sidebar_scroll = (app.sidebar_scroll + delta_y * 36.0).max(0.0);
                 } else if modifiers.ctrl {
                     let canvas = canvas_rect(w as f32, h as f32);
@@ -2486,7 +2896,10 @@ fn main() {
                 dirty = true;
             }
             Some(Event::DropFiles { paths, .. }) => {
-                if let Some(path) = paths
+                if app.prompt.is_some() {
+                    app.status =
+                        "Finish or cancel the password prompt before dropping files.".into();
+                } else if let Some(path) = paths
                     .iter()
                     .find(|p| {
                         p.extension()
@@ -2500,33 +2913,38 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                match &app.dialog {
-                    Dialog::Note(_) => app.note_draft.push_str(&s),
-                    Dialog::Print => {
-                        if matches!(app.print.range, PageRange::Custom(_)) {
-                            for ch in s.chars() {
-                                if ch.is_ascii_digit() || ch == '-' || ch == ',' || ch == ' ' {
-                                    app.print_range_text.push(ch);
+                if let Some(prompt) = &mut app.prompt {
+                    prompt.push_str(&s);
+                } else {
+                    match &app.dialog {
+                        Dialog::Note(_) => app.note_draft.push_str(&s),
+                        Dialog::Print => {
+                            if matches!(app.print.range, PageRange::Custom(_)) {
+                                for ch in s.chars() {
+                                    if ch.is_ascii_digit() || ch == '-' || ch == ',' || ch == ' ' {
+                                        app.print_range_text.push(ch);
+                                    }
                                 }
-                            }
-                            app.print.range = PageRange::Custom(app.print_range_text.clone());
-                        }
-                    }
-                    Dialog::Forms => {
-                        if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned() {
-                            if field.kind == FieldKind::Text {
-                                let next = format!("{}{}", field.value.as_text(), s);
-                                if let Err(e) = app.doc.form.set_value(&field.name, &next) {
-                                    app.status = e.to_string();
-                                }
+                                app.print.range = PageRange::Custom(app.print_range_text.clone());
                             }
                         }
+                        Dialog::Forms => {
+                            if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned()
+                            {
+                                if field.kind == FieldKind::Text {
+                                    let next = format!("{}{}", field.value.as_text(), s);
+                                    if let Err(e) = app.doc.form.set_value(&field.name, &next) {
+                                        app.status = e.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Dialog::None if app.search_open => {
+                            app.search_query.push_str(&s);
+                            app.run_search();
+                        }
+                        _ => {}
                     }
-                    Dialog::None if app.search_open => {
-                        app.search_query.push_str(&s);
-                        app.run_search();
-                    }
-                    _ => {}
                 }
                 dirty = true;
             }
@@ -2559,6 +2977,23 @@ fn main() {
 }
 
 fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) {
+    // Modal password prompt owns the keyboard: Enter unlocks,
+    // Esc cancels, Backspace edits; every other key (Ctrl
+    // shortcuts included) is swallowed so nothing acts on the
+    // document behind it.
+    if app.prompt.is_some() {
+        match key {
+            Key::Escape => app.cancel_prompt(),
+            Key::Enter => app.submit_prompt(),
+            Key::Backspace => {
+                if let Some(prompt) = &mut app.prompt {
+                    prompt.backspace();
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     // Dialog text editing first.
     match &app.dialog {
         Dialog::Note(id) => {
@@ -2755,6 +3190,151 @@ mod gui_wiring_tests {
             800.0,
         );
         assert_eq!(app.doc.form.field("color").unwrap().value.as_text(), "blue");
+    }
+
+    #[test]
+    fn password_prompt_wrong_retry_then_unlock() {
+        let mut app = app();
+        let before = app.doc.title.clone();
+        app.open_bytes_named(
+            "locked-sample.pdf".into(),
+            crabby_pdf::sample::password_sample_pdf(),
+        );
+        assert!(app.prompt.is_some(), "locked PDF must prompt");
+        assert_eq!(app.doc.title, before, "current document untouched");
+        // Empty submission is a rejected attempt, not a cancel.
+        app.submit_prompt();
+        let prompt = app.prompt.as_ref().expect("retry prompt kept open");
+        assert_eq!(prompt.attempts(), 1);
+        assert!(prompt.error().unwrap().contains("attempt 1"));
+        assert!(app.status.contains("attempt 1"), "{}", app.status);
+        // Wrong password: prompt stays, masked, empty field,
+        // password nowhere in status.
+        app.prompt.as_mut().unwrap().push_str("wrong-password");
+        assert_eq!(app.prompt.as_ref().unwrap().masked(), "\u{2022}".repeat(14));
+        app.submit_prompt();
+        let prompt = app.prompt.as_ref().expect("retry prompt kept open");
+        assert_eq!(prompt.attempts(), 2);
+        assert!(prompt.is_empty(), "retry starts empty");
+        assert_eq!(app.doc.title, before);
+        assert!(!app.status.contains("wrong-password"), "{}", app.status);
+        // Correct password on retry opens the decrypted doc.
+        app.prompt.as_mut().unwrap().push_str("crabby-user");
+        app.submit_prompt();
+        assert!(app.prompt.is_none());
+        assert_eq!(app.doc.title, "Password-protected Crabby PDF");
+        assert!(
+            app.status.contains("decrypted (RC4-128, R3)"),
+            "{}",
+            app.status
+        );
+        assert!(!app.status.contains("crabby-user"));
+        // No retention: opening the same locked bytes again
+        // prompts again instead of reusing the password.
+        app.open_bytes_named(
+            "locked-sample.pdf".into(),
+            crabby_pdf::sample::password_sample_pdf(),
+        );
+        assert!(app.prompt.is_some(), "password must not be retained");
+        app.cancel_prompt();
+        assert!(app.prompt.is_none());
+    }
+
+    #[test]
+    fn password_prompt_cancel_and_path_open() {
+        let mut app = app();
+        let before = app.doc.title.clone();
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-gui-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.pdf");
+        std::fs::write(&path, crabby_pdf::sample::password_sample_pdf()).unwrap();
+        app.open_path(path.clone());
+        assert!(app.prompt.is_some(), "locked file must prompt");
+        assert!(
+            app.prompt.as_ref().unwrap().detail.contains("locked.pdf"),
+            "{}",
+            app.prompt.as_ref().unwrap().detail
+        );
+        app.prompt.as_mut().unwrap().push_str("never-used");
+        app.cancel_prompt();
+        assert!(app.prompt.is_none());
+        assert_eq!(app.doc.title, before, "cancel keeps current document");
+        assert!(app.status.contains("Open cancelled"), "{}", app.status);
+        assert!(app.status.contains("was not opened"), "{}", app.status);
+        assert!(!app.status.contains("never-used"));
+        // A file removed while the prompt is open fails
+        // honestly on submit (not as a wrong password) and
+        // closes the prompt, document unchanged.
+        app.open_path(path.clone());
+        assert!(app.prompt.is_some());
+        std::fs::remove_file(&path).unwrap();
+        app.prompt.as_mut().unwrap().push_str("crabby-user");
+        app.submit_prompt();
+        assert!(app.prompt.is_none(), "non-password failure closes prompt");
+        assert_eq!(app.doc.title, before);
+        assert!(app.status.contains("Could not open"), "{}", app.status);
+        assert!(
+            app.status.contains("current document unchanged"),
+            "{}",
+            app.status
+        );
+        assert!(!app.status.contains("crabby-user"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_prompt_clicks_and_keys_are_modal() {
+        let mut app = app();
+        app.open_bytes_named(
+            "locked-sample.pdf".into(),
+            crabby_pdf::sample::password_sample_pdf(),
+        );
+        assert!(app.prompt.is_some());
+        // Backdrop / toolbar clicks never dismiss or leak.
+        click(&mut app, 10.0, 10.0, 1280.0, 800.0);
+        click(&mut app, 640.0, 100.0, 1280.0, 800.0);
+        assert!(app.prompt.is_some());
+        assert!(app.dialog == Dialog::None);
+        // Keys behind the modal do nothing; Backspace edits.
+        app.prompt.as_mut().unwrap().push_str("abc");
+        handle_key(&mut app, Key::Backspace, false, false, 1280.0, 800.0);
+        assert_eq!(app.prompt.as_ref().unwrap().char_count(), 2);
+        handle_key(&mut app, Key::PageDown, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, 0);
+        handle_key(&mut app, Key::Char('p'), true, false, 1280.0, 800.0);
+        assert!(app.dialog == Dialog::None, "Ctrl+P swallowed by modal");
+        assert!(app.prompt.is_some());
+        // Unlock button submits (wrong here: retry state).
+        let (_, _, unlock, _) = prompt_rects(1280.0, 800.0, false);
+        click(
+            &mut app,
+            unlock.center().x,
+            unlock.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(app.prompt.is_some(), "wrong password keeps prompt");
+        assert_eq!(app.prompt.as_ref().unwrap().attempts(), 1);
+        // Cancel button (error-state geometry) cancels.
+        let (_, _, _, cancel) = prompt_rects(1280.0, 800.0, true);
+        click(
+            &mut app,
+            cancel.center().x,
+            cancel.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("Open cancelled"), "{}", app.status);
+        // Esc cancels too.
+        app.open_bytes_named(
+            "locked-sample.pdf".into(),
+            crabby_pdf::sample::password_sample_pdf(),
+        );
+        handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
+        assert!(app.prompt.is_none());
     }
 
     #[test]

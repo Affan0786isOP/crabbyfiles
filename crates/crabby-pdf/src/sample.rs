@@ -464,35 +464,68 @@ fn stream(content: &str) -> String {
 /// screenshot QA (`CRABBY_PDF_SAMPLE=encrypted`) so the
 /// decryption path is exercised exactly like a user file.
 pub fn encrypted_sample_pdf() -> Vec<u8> {
+    encrypted_sample(
+        b"",
+        "Encrypted PDF",
+        "Owner-restricted, no open password",
+        "Decrypted in memory",
+        [
+            "This page, its outline, search text and form field were",
+            "RC4-128 encrypted. The secret rendezvous word is quokka.",
+            "The original file is untouched; decryption is read-only.",
+        ],
+        "Encrypted Crabby PDF",
+        "Decrypted chapter",
+    )
+}
+
+/// The same encrypted document with a non-empty user password
+/// (`crabby-user`; owner `crabby-owner`), so opening it needs
+/// the password prompt. Used by tests and screenshot QA
+/// (`CRABBY_PDF_SAMPLE=locked`, `CRABBY_PDF_DIALOG=password` /
+/// `password-error`) so the prompt path is exercised exactly
+/// like a user file. The password is a published sample
+/// credential, not a secret.
+pub fn password_sample_pdf() -> Vec<u8> {
+    encrypted_sample(
+        b"crabby-user",
+        "Password-protected PDF",
+        "User password required to open",
+        "Unlocked with the prompt",
+        [
+            "This page only decrypted after the password prompt",
+            "authenticated. The secret rendezvous word is quokka.",
+            "The password was used once and never stored.",
+        ],
+        "Password-protected Crabby PDF",
+        "Unlocked chapter",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypted_sample(
+    user_password: &[u8],
+    heading: &str,
+    subtitle: &str,
+    section: &str,
+    lines: [&str; 3],
+    title: &str,
+    outline_title: &str,
+) -> Vec<u8> {
     use crate::decrypt::{entries_r234, map_strings_in_body, md5, rc4};
     let content = format!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
          0.94 0.39 0.14 rg 0 692 612 8 re f\n\
-         BT /F1 30 Tf 1 1 1 rg 56 738 Td (Encrypted PDF) Tj ET\n\
-         BT /F1 14 Tf 0.85 0.90 0.97 rg 56 714 Td (Owner-restricted, no open password) Tj ET\n\
+         BT /F1 30 Tf 1 1 1 rg 56 738 Td ({heading}) Tj ET\n\
+         BT /F1 14 Tf 0.85 0.90 0.97 rg 56 714 Td ({subtitle}) Tj ET\n\
          {}\
          0.98 0.85 0.55 rg 56 470 500 64 re f\n\
          {}",
         text_block(&[
-            (56.0, 640.0, 19.0, "Decrypted in memory"),
-            (
-                56.0,
-                608.0,
-                13.0,
-                "This page, its outline, search text and form field were",
-            ),
-            (
-                56.0,
-                588.0,
-                13.0,
-                "RC4-128 encrypted. The secret rendezvous word is quokka.",
-            ),
-            (
-                56.0,
-                556.0,
-                13.0,
-                "The original file is untouched; decryption is read-only.",
-            ),
+            (56.0, 640.0, 19.0, section),
+            (56.0, 608.0, 13.0, lines[0]),
+            (56.0, 588.0, 13.0, lines[1]),
+            (56.0, 556.0, 13.0, lines[2]),
         ]),
         text_block(&[
             (76.0, 505.0, 14.0, "Standard security handler"),
@@ -500,13 +533,21 @@ pub fn encrypted_sample_pdf() -> Vec<u8> {
                 76.0,
                 484.0,
                 12.0,
-                "R3 file key, per-object RC4 keys, empty user password.",
+                "R3 file key, per-object RC4 keys, Standard handler.",
             ),
         ]),
     );
     let id: [u8; 16] = *b"crabby-encrypted";
     let permissions = -3904;
-    let (o, u, file_key) = entries_r234(b"", b"crabby-owner", permissions, &id, 3, 16, true);
+    let (o, u, file_key) = entries_r234(
+        user_password,
+        b"crabby-owner",
+        permissions,
+        &id,
+        3,
+        16,
+        true,
+    );
     let object_key = |num: u32| -> Vec<u8> {
         let mut input = file_key.clone();
         input.extend_from_slice(&num.to_le_bytes()[..3]);
@@ -522,9 +563,9 @@ pub fn encrypted_sample_pdf() -> Vec<u8> {
         (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None),
         (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R /Annots [13 0 R] >>".into(), None),
         (4, format!("<< /Length {} >>", content.len()), Some(content.into_bytes())),
-        (6, "<< /Title (Encrypted Crabby PDF) /Author (Crabby suite) /Creator (crabby-pdf) >>".into(), None),
+        (6, format!("<< /Title ({title}) /Author (Crabby suite) /Creator (crabby-pdf) >>"), None),
         (7, "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".into(), None),
-        (8, "<< /Title (Decrypted chapter) /Parent 7 0 R /Dest [3 0 R /XYZ 0 792 0] >>".into(), None),
+        (8, format!("<< /Title ({outline_title}) /Parent 7 0 R /Dest [3 0 R /XYZ 0 792 0] >>"), None),
         (9, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(), None),
         (11, "<< /Fields [12 0 R] /NeedAppearances true >>".into(), None),
         (12, "<< /FT /Tx /T (full_name) /TU (Your full name) /V (Ada Lovelace) /Kids [13 0 R] >>".into(), None),
