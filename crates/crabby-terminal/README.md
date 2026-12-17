@@ -29,6 +29,8 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - `+ PowerShell` / `+ bash` buttons, `+` for the default profile
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
   Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
+  (tab model caps at 64 tabs — each is a live PTY — and sanitizes
+  OSC titles for display; see `src/tabs.rs`)
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
 - Ctrl+Shift+F find in scrollback + live screen: smart-case
   (lowercase query = case-insensitive), all matches highlighted,
