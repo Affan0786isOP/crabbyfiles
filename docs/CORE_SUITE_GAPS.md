@@ -728,9 +728,9 @@ nothing here claims real-Windows/Mac proof.
    unit-tested with synthetic buffers) and a non-Linux
    network/disk I/O counter source (Linux counters +
    honest unsupported states landed).
-6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
+6. Screenshot coverage: Notes/Clipboard 24 each, Clock 27,
    Terminal 24, Task Manager 21, Paint 21, Text Editor 19
-   after this round; gallery 1048 PNGs, index counts
+   after this round; gallery 1051 PNGs, index counts
    verified against disk, sha256 audit finds no exact
    duplicates, all PNGs referenced in the index.
 7. Real-hardware verification debt across all apps: Windows
