@@ -92,6 +92,7 @@ pub struct SnapshotView {
     pub created_unix: u64,
     pub files: usize,
     pub empty_dirs: usize,
+    pub symlinks: usize,
     pub bytes: u64,
 }
 
@@ -170,6 +171,7 @@ impl AgentApi {
                 created_unix: s.manifest.created_unix,
                 files: s.manifest.files.len(),
                 empty_dirs: s.manifest.empty_dirs.len(),
+                symlinks: s.manifest.symlinks.len(),
                 bytes: s.manifest.total_bytes(),
             })
             .collect())

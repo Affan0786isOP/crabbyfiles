@@ -35,7 +35,23 @@
 //!   backup, and restore never deletes anything.
 //! - A destination inside a source (or a source inside the
 //!   destination) is rejected, so a job cannot back itself up.
-//! - Symlinks in sources are skipped and counted, never followed.
+//! - Symlinks in sources are preserved as links, never followed:
+//!   each is recorded verbatim (relative, absolute or dangling
+//!   target, plus whether it pointed at a file/directory when
+//!   scanned, which Windows needs to recreate it) in a `symlink`
+//!   manifest record and, where the OS allows creating it, also
+//!   materialized under the snapshot's `files/` so verify can
+//!   cross-check it (`stored` in the record says which; Windows
+//!   without symlink privilege records manifest-only rather than
+//!   failing the whole backup). A directory holding only links
+//!   is not empty. Restore recreates links plan-first: an
+//!   identical existing link is skipped, a different link is
+//!   replaced only under Overwrite (the link itself, never its
+//!   target), and a regular file/directory blocking a link is
+//!   never deleted to make room. Limits: non-UTF-8 link targets
+//!   are skipped and counted, link mtimes/ownership are not
+//!   recorded, and special files (FIFO/socket/device) are
+//!   skipped and counted, not backed up.
 //! - File metadata is part of the snapshot: each file's permission
 //!   mode is recorded in a `mode` manifest record (Unix bits incl.
 //!   the executable bit; on Windows the read-only flag maps to
@@ -477,6 +493,56 @@ impl FileEntry {
     }
 }
 
+/// What a symlink pointed at when scanned. Unix links carry no
+/// such distinction, but Windows must choose file- vs
+/// directory-symlink at creation, and a dangling link's kind is
+/// honestly `Unknown` (restore then tries file, then directory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkTargetKind {
+    File,
+    Dir,
+    Unknown,
+}
+
+impl LinkTargetKind {
+    fn code(&self) -> &'static str {
+        match self {
+            LinkTargetKind::File => "file",
+            LinkTargetKind::Dir => "dir",
+            LinkTargetKind::Unknown => "unknown",
+        }
+    }
+    fn from_code(s: &str) -> Option<Self> {
+        Some(match s {
+            "file" => LinkTargetKind::File,
+            "dir" => LinkTargetKind::Dir,
+            "unknown" => LinkTargetKind::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// One preserved symlink: snapshot-relative path plus the exact
+/// target text read from the source link (never resolved).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymlinkEntry {
+    pub rel_path: String,
+    /// Verbatim target: relative, absolute or dangling.
+    pub target: String,
+    pub target_kind: LinkTargetKind,
+    /// True when the link was also materialized under the
+    /// snapshot's `files/` (verify cross-checks it there).
+    /// False is the manifest-only record left when the OS
+    /// refused link creation during backup (e.g. Windows
+    /// without symlink privilege); restore uses the manifest
+    /// either way.
+    pub stored: bool,
+}
+
+/// Longest link target a manifest may record. Real targets are
+/// bounded by the OS path limit; anything longer is splicing.
+pub const MAX_LINK_TARGET_LEN: usize = 8192;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotManifest {
     pub version: u32,
@@ -501,6 +567,10 @@ pub struct SnapshotManifest {
     /// Empty for manifests written before `empty-dir` records
     /// existed: those parse exactly as before.
     pub empty_dirs: Vec<String>,
+    /// Preserved symlinks, sorted by rel_path. Empty for
+    /// manifests written before `symlink` records existed:
+    /// those parse exactly as before.
+    pub symlinks: Vec<SymlinkEntry>,
     pub files: Vec<FileEntry>,
 }
 
@@ -514,6 +584,9 @@ impl SnapshotManifest {
     }
     pub fn get(&self, rel_path: &str) -> Option<&FileEntry> {
         self.files.iter().find(|f| f.rel_path == rel_path)
+    }
+    pub fn get_link(&self, rel_path: &str) -> Option<&SymlinkEntry> {
+        self.symlinks.iter().find(|l| l.rel_path == rel_path)
     }
 
     /// Tab-separated text with percent-escaping: readable in any
@@ -540,6 +613,15 @@ impl SnapshotManifest {
         }
         for dir in &self.empty_dirs {
             s.push_str(&format!("empty-dir\t{}\n", escape(dir)));
+        }
+        for link in &self.symlinks {
+            s.push_str(&format!(
+                "symlink\t{}\t{}\t{}\t{}\n",
+                escape(&link.rel_path),
+                link.target_kind.code(),
+                if link.stored { 1 } else { 0 },
+                escape(&link.target)
+            ));
         }
         for f in &self.files {
             s.push_str(&format!(
@@ -585,6 +667,7 @@ impl SnapshotManifest {
             parent_manifest_sha256: None,
             sources: Vec::new(),
             empty_dirs: Vec::new(),
+            symlinks: Vec::new(),
             files: Vec::new(),
         };
         for (lineno, line) in text.lines().enumerate() {
@@ -655,6 +738,36 @@ impl SnapshotManifest {
                         return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
                     }
                     m.empty_dirs.push(rel_path);
+                }
+                "symlink" => {
+                    if parts.len() != 5 {
+                        return Err(bad("symlink needs rel, kind, stored, target"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    let target_kind = LinkTargetKind::from_code(parts[2])
+                        .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
+                    let stored = match parts[3] {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(bad("symlink stored flag is not 0/1")),
+                    };
+                    let target = unescape(parts[4]);
+                    if target.is_empty()
+                        || target.len() > MAX_LINK_TARGET_LEN
+                        || target.contains('\0')
+                    {
+                        return Err(bad("symlink target is empty, over-long or NUL-bearing"));
+                    }
+                    if m.symlinks.iter().any(|l| l.rel_path == rel_path) {
+                        return Err(bad(&format!("duplicate symlink record {rel_path:?}")));
+                    }
+                    m.symlinks.push(SymlinkEntry {
+                        rel_path,
+                        target,
+                        target_kind,
+                        stored,
+                    });
                 }
                 "file" => {
                     if parts.len() != 5 {
@@ -798,7 +911,46 @@ impl SnapshotManifest {
                 }
             }
         }
+        // A symlink record must not contradict the rest of the
+        // namespace: one path is exactly one thing, and nothing
+        // lives under a link (the scan never follows one), just
+        // as nothing lives under a file.
+        for link in &m.symlinks {
+            for f in &m.files {
+                if f.rel_path == link.rel_path
+                    || f.rel_path.starts_with(&format!("{}/", link.rel_path))
+                    || link.rel_path.starts_with(&format!("{}/", f.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest symlink {:?} contradicts file record {:?}",
+                        link.rel_path, f.rel_path
+                    ));
+                }
+            }
+            for dir in &m.empty_dirs {
+                if *dir == link.rel_path
+                    || link.rel_path.starts_with(&format!("{dir}/"))
+                    || dir.starts_with(&format!("{}/", link.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest symlink {:?} contradicts empty-dir {dir:?}",
+                        link.rel_path
+                    ));
+                }
+            }
+            for other in &m.symlinks {
+                if other.rel_path != link.rel_path
+                    && other.rel_path.starts_with(&format!("{}/", link.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest symlink {:?} lives under symlink {:?}",
+                        other.rel_path, link.rel_path
+                    ));
+                }
+            }
+        }
         m.empty_dirs.sort();
+        m.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         m.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(m)
     }
@@ -885,12 +1037,20 @@ pub struct ScanResult {
     /// (entry, absolute source path), sorted by rel_path.
     pub files: Vec<(FileEntry, PathBuf)>,
     /// Directories (snapshot-relative, sorted) with no backed-up
-    /// file anywhere under them. A directory containing only
-    /// excluded files or skipped symlinks counts: nothing of its
-    /// content is in the snapshot, so restore recreates it empty
-    /// rather than dropping the structure.
+    /// file or preserved symlink anywhere under them. A
+    /// directory containing only excluded files or unrecordable
+    /// symlinks counts: nothing of its content is in the
+    /// snapshot, so restore recreates it empty rather than
+    /// dropping the structure.
     pub empty_dirs: Vec<String>,
+    /// Preserved symlinks (never followed), sorted by rel_path.
+    /// `stored` is tentatively true; `run_backup` clears it for
+    /// any link the OS refuses to materialize in the snapshot.
+    pub symlinks: Vec<SymlinkEntry>,
+    /// Symlinks that could not be recorded (non-UTF-8 target).
     pub skipped_symlinks: usize,
+    /// Special files (FIFO/socket/device) seen and not backed up.
+    pub skipped_special: usize,
     pub skipped_excluded: usize,
 }
 
@@ -917,7 +1077,11 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             .unwrap_or_else(|| "root".into());
         let prefix = format!("{index}-{base}");
         if md.file_type().is_symlink() {
-            scan.skipped_symlinks += 1;
+            if job.excluded(&base) {
+                scan.skipped_excluded += 1;
+            } else {
+                push_link(&mut scan, prefix, source)?;
+            }
         } else if md.is_file() {
             if job.excluded(&base) {
                 scan.skipped_excluded += 1;
@@ -928,11 +1092,14 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             check_rel_path(&prefix)?;
             dirs.push(prefix.clone());
             walk_dir(job, source, &prefix, &mut scan, &mut dirs)?;
+        } else {
+            scan.skipped_special += 1;
         }
     }
     scan.files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
     dirs.sort();
     dirs.dedup();
+    scan.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     scan.empty_dirs = dirs
         .into_iter()
         .filter(|dir| {
@@ -940,6 +1107,10 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 .files
                 .iter()
                 .any(|(f, _)| f.rel_path.starts_with(&format!("{dir}/")))
+                && !scan
+                    .symlinks
+                    .iter()
+                    .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
         })
         .collect();
     Ok(scan)
@@ -959,7 +1130,11 @@ fn walk_dir(
         let name = entry.file_name().to_string_lossy().into_owned();
         let ft = entry.file_type()?;
         if ft.is_symlink() {
-            scan.skipped_symlinks += 1;
+            if job.excluded(&name) {
+                scan.skipped_excluded += 1;
+            } else {
+                push_link(scan, format!("{prefix}/{name}"), &path)?;
+            }
         } else if ft.is_dir() {
             let rel = format!("{prefix}/{name}");
             check_rel_path(&rel)?;
@@ -971,9 +1146,73 @@ fn walk_dir(
             } else {
                 push_file(scan, format!("{prefix}/{name}"), path)?;
             }
+        } else {
+            // FIFO/socket/device: not a file, not a link, and
+            // recreating one is not a backup's job. Counted so
+            // the run report never silently drops it.
+            scan.skipped_special += 1;
         }
     }
     Ok(())
+}
+
+/// Record one symlink without following it. The target is kept
+/// verbatim; only its kind (file/dir/dangling) is probed, for
+/// Windows recreation. A non-UTF-8 target cannot ride the text
+/// manifest, so it is counted as skipped, never lossy-mangled.
+fn push_link(scan: &mut ScanResult, rel_path: String, path: &Path) -> Result<()> {
+    check_rel_path(&rel_path)?;
+    let target = fs::read_link(path)?;
+    let Some(target) = target.to_str().map(|t| t.to_string()) else {
+        scan.skipped_symlinks += 1;
+        return Ok(());
+    };
+    if target.is_empty() || target.len() > MAX_LINK_TARGET_LEN {
+        scan.skipped_symlinks += 1;
+        return Ok(());
+    }
+    let target_kind = match fs::metadata(path) {
+        Ok(md) if md.is_dir() => LinkTargetKind::Dir,
+        Ok(md) if md.is_file() => LinkTargetKind::File,
+        _ => LinkTargetKind::Unknown,
+    };
+    scan.symlinks.push(SymlinkEntry {
+        rel_path,
+        target,
+        target_kind,
+        stored: true,
+    });
+    Ok(())
+}
+
+/// Create a symlink with exactly `target` text. Windows needs
+/// the file/dir distinction (and usually privilege/developer
+/// mode); an `Unknown` (dangling) target tries file first.
+pub fn create_symlink(target: &str, kind: LinkTargetKind, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = kind;
+        std::os::unix::fs::symlink(target, path)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        match kind {
+            LinkTargetKind::Dir => std::os::windows::fs::symlink_dir(target, path)?,
+            LinkTargetKind::File => std::os::windows::fs::symlink_file(target, path)?,
+            LinkTargetKind::Unknown => {
+                if std::os::windows::fs::symlink_file(target, path).is_err() {
+                    std::os::windows::fs::symlink_dir(target, path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, kind, path);
+        invalid("symlinks are not supported on this platform")
+    }
 }
 
 /// Permission mode to record for a source file. Unix exposes the
@@ -1035,6 +1274,13 @@ pub struct Diff {
     /// gone now — including one that gained files, which stops
     /// being empty and is implied by its file paths instead.
     pub deleted_empty_dirs: Vec<String>,
+    /// Symlinks added / retargeted (target or kind changed) /
+    /// deleted / unchanged. The `stored` flag is a snapshot
+    /// storage artifact, not source state, so it never diffs.
+    pub added_links: Vec<String>,
+    pub changed_links: Vec<String>,
+    pub deleted_links: Vec<String>,
+    pub unchanged_links: Vec<String>,
 }
 
 impl Diff {
@@ -1044,6 +1290,9 @@ impl Diff {
             && self.deleted.is_empty()
             && self.added_empty_dirs.is_empty()
             && self.deleted_empty_dirs.is_empty()
+            && self.added_links.is_empty()
+            && self.changed_links.is_empty()
+            && self.deleted_links.is_empty()
     }
     pub fn summary(&self) -> String {
         let mut s = format!(
@@ -1058,6 +1307,17 @@ impl Diff {
                 "; empty dirs +{} -{}",
                 self.added_empty_dirs.len(),
                 self.deleted_empty_dirs.len()
+            );
+        }
+        if !self.added_links.is_empty()
+            || !self.changed_links.is_empty()
+            || !self.deleted_links.is_empty()
+        {
+            s += &format!(
+                "; links +{} ~{} -{}",
+                self.added_links.len(),
+                self.changed_links.len(),
+                self.deleted_links.len()
             );
         }
         s
@@ -1081,6 +1341,19 @@ pub fn diff_against_with_empty_dirs(
     previous: Option<&SnapshotManifest>,
     current: &[FileEntry],
     current_empty_dirs: &[String],
+) -> Diff {
+    // Links assumed unchanged, as with `diff_against`.
+    let current_links: Vec<SymlinkEntry> = previous.map(|m| m.symlinks.clone()).unwrap_or_default();
+    diff_against_full(previous, current, current_empty_dirs, &current_links)
+}
+
+/// [`diff_against_with_empty_dirs`] plus the symlink diff
+/// between the previous manifest and the current scan.
+pub fn diff_against_full(
+    previous: Option<&SnapshotManifest>,
+    current: &[FileEntry],
+    current_empty_dirs: &[String],
+    current_links: &[SymlinkEntry],
 ) -> Diff {
     let prev: BTreeMap<&str, &FileEntry> = previous
         .map(|m| m.files.iter().map(|f| (f.rel_path.as_str(), f)).collect())
@@ -1125,6 +1398,30 @@ pub fn diff_against_with_empty_dirs(
     }
     diff.added_empty_dirs.sort();
     diff.deleted_empty_dirs.sort();
+    let prev_links: BTreeMap<&str, &SymlinkEntry> = previous
+        .map(|m| {
+            m.symlinks
+                .iter()
+                .map(|l| (l.rel_path.as_str(), l))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen_links: Vec<&str> = Vec::new();
+    for link in current_links {
+        seen_links.push(&link.rel_path);
+        match prev_links.get(link.rel_path.as_str()) {
+            None => diff.added_links.push(link.rel_path.clone()),
+            Some(old) if old.target != link.target || old.target_kind != link.target_kind => {
+                diff.changed_links.push(link.rel_path.clone())
+            }
+            Some(_) => diff.unchanged_links.push(link.rel_path.clone()),
+        }
+    }
+    for rel in prev_links.keys() {
+        if !seen_links.contains(rel) {
+            diff.deleted_links.push((*rel).to_string());
+        }
+    }
     diff
 }
 
@@ -1304,7 +1601,13 @@ pub struct RunReport {
     /// Empty directories recorded in the manifest (and created
     /// under `files/`), nested ones included.
     pub empty_dirs: usize,
+    /// Symlinks recorded in the manifest.
+    pub symlinks: usize,
+    /// Recorded symlinks the OS refused to materialize under
+    /// `files/` (manifest-only records; restore still works).
+    pub symlinks_not_stored: usize,
     pub skipped_symlinks: usize,
+    pub skipped_special: usize,
     pub skipped_excluded: usize,
 }
 
@@ -1326,10 +1629,11 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     let scan = scan_sources(job)?;
     let previous = list_snapshots(job).into_iter().last();
     let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
-    let diff = diff_against_with_empty_dirs(
+    let diff = diff_against_full(
         previous.as_ref().map(|p| &p.manifest),
         &current,
         &scan.empty_dirs,
+        &scan.symlinks,
     );
 
     // Unique snapshot id even for two runs in the same second.
@@ -1357,13 +1661,28 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     let mut stats = dedup::IngestStats::default();
     let (mut copied_files, mut fully_deduped_files) = (0usize, 0usize);
     let mut current = current;
+    let mut symlinks = scan.symlinks.clone();
     let build = |current: &mut Vec<FileEntry>,
+                 symlinks: &mut Vec<SymlinkEntry>,
                  stats: &mut dedup::IngestStats,
                  copied_files: &mut usize,
                  fully_deduped_files: &mut usize|
      -> Result<()> {
         for dir in &scan.empty_dirs {
             fs::create_dir_all(files_root.join(dir))?;
+        }
+        for link in symlinks.iter_mut() {
+            let dest = files_root.join(&link.rel_path);
+            let made = dest
+                .parent()
+                .map(fs::create_dir_all)
+                .transpose()
+                .map_err(BackupError::from)
+                .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
+            // Manifest-only fallback: a platform that refuses
+            // link creation (Windows privilege) must not fail
+            // the whole backup, and the record says so honestly.
+            link.stored = made.is_ok();
         }
         for ((_, src), entry) in scan.files.iter().zip(current.iter_mut()) {
             // Unchanged file whose previous references are still
@@ -1410,6 +1729,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     };
     if let Err(e) = build(
         &mut current,
+        &mut symlinks,
         &mut stats,
         &mut copied_files,
         &mut fully_deduped_files,
@@ -1447,6 +1767,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
             .map(|s| s.display().to_string())
             .collect(),
         empty_dirs: scan.empty_dirs.clone(),
+        symlinks: symlinks.clone(),
         files: current,
     };
     fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
@@ -1479,7 +1800,10 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         new_chunk_bytes: stats.new_bytes,
         reused_chunk_bytes: stats.reused_bytes,
         empty_dirs: scan.empty_dirs.len(),
+        symlinks: symlinks.len(),
+        symlinks_not_stored: symlinks.iter().filter(|l| !l.stored).count(),
         skipped_symlinks: scan.skipped_symlinks,
+        skipped_special: scan.skipped_special,
         skipped_excluded: scan.skipped_excluded,
     })
 }
@@ -1518,6 +1842,13 @@ pub struct VerifyReport {
     pub chunks_ok: usize,
     pub missing_chunks: Vec<String>,
     pub corrupt_chunks: Vec<String>,
+    /// Stored symlink records checked / found under `files/`
+    /// with exactly the recorded target. A missing or
+    /// retargeted stored link also flags its path in
+    /// `missing`/`corrupt` above. Manifest-only (`stored=0`)
+    /// links have nothing on disk to check.
+    pub links_checked: usize,
+    pub links_ok: usize,
 }
 
 impl VerifyReport {
@@ -1530,14 +1861,14 @@ impl VerifyReport {
     }
     pub fn summary(&self) -> String {
         if self.is_healthy() {
+            let mut s = format!("{} files verified OK", self.ok);
             if self.empty_dirs_checked > 0 {
-                format!(
-                    "{} files verified OK, {} empty directories OK",
-                    self.ok, self.empty_dirs_ok
-                )
-            } else {
-                format!("{} files verified OK", self.ok)
+                s += &format!(", {} empty directories OK", self.empty_dirs_ok);
             }
+            if self.links_checked > 0 {
+                s += &format!(", {} symlinks OK", self.links_ok);
+            }
+            s
         } else {
             format!(
                 "{} ok, {} missing, {} corrupt, {} unlisted, {} empty dirs missing, {} empty dirs unlisted",
@@ -1645,13 +1976,44 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             Err(_) => report.corrupt.push(dir.clone()),
         }
     }
-    // Only legacy plain files belong under `files/`; a plain copy
-    // of a chunked file there is unlisted content, not the file.
+    for link in manifest.symlinks.iter().filter(|l| l.stored) {
+        report.links_checked += 1;
+        let path = snapshot_dir.join("files").join(&link.rel_path);
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.file_type().is_symlink() => {
+                match fs::read_link(&path) {
+                    Ok(target) if target.to_str() == Some(link.target.as_str()) => {
+                        report.links_ok += 1
+                    }
+                    // Retargeted (or non-UTF-8) since backup:
+                    // the snapshot no longer holds what the
+                    // manifest records.
+                    _ => report.corrupt.push(link.rel_path.clone()),
+                }
+            }
+            Ok(_) => report.corrupt.push(link.rel_path.clone()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                report.missing.push(link.rel_path.clone())
+            }
+            Err(_) => report.corrupt.push(link.rel_path.clone()),
+        }
+    }
+    // Only legacy plain files and stored symlinks belong under
+    // `files/`; a plain copy of a chunked file there is unlisted
+    // content, not the file, and so is a link the manifest
+    // records as manifest-only (or does not record at all).
     let listed: std::collections::BTreeSet<&str> = manifest
         .files
         .iter()
         .filter(|f| !f.is_chunked())
         .map(|f| f.rel_path.as_str())
+        .chain(
+            manifest
+                .symlinks
+                .iter()
+                .filter(|l| l.stored)
+                .map(|l| l.rel_path.as_str()),
+        )
         .collect();
     let mut on_disk = Vec::new();
     let mut dirs_on_disk = Vec::new();
@@ -1684,6 +2046,11 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
                 .empty_dirs
                 .iter()
                 .any(|d| d.starts_with(&format!("{dir}/")))
+            || manifest
+                .symlinks
+                .iter()
+                .filter(|l| l.stored)
+                .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
     };
     report.missing_chunks.sort();
     report.missing_chunks.dedup();
@@ -1822,6 +2189,38 @@ pub struct RestoreDirAction {
     pub kind: RestoreDirActionKind,
 }
 
+/// What restore does about one recorded symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreLinkActionKind {
+    /// Nothing there yet: create the link.
+    Create,
+    /// A different symlink sits there and the policy is
+    /// Overwrite: replace the link itself (its target, wherever
+    /// it points, is never touched).
+    Replace,
+    /// An identical link is already there, or SkipExisting
+    /// leaves whatever is there alone.
+    Skip,
+    /// KeepBoth: create the link beside the existing entry as
+    /// `name.restored[-n]`.
+    Rename,
+    /// A regular file/directory blocks the path, an ancestor is
+    /// a file/symlink, or the policy is FailOnConflict. Restore
+    /// never deletes a file/directory to make room for a link,
+    /// Overwrite included.
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreLinkAction {
+    pub rel_path: String,
+    pub destination: PathBuf,
+    /// Verbatim target from the manifest record.
+    pub target: String,
+    pub target_kind: LinkTargetKind,
+    pub kind: RestoreLinkActionKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct RestorePlan {
     pub snapshot_id: String,
@@ -1835,6 +2234,9 @@ pub struct RestorePlan {
     /// Recorded empty directories, parents before children.
     /// Empty for legacy snapshots without `empty-dir` records.
     pub empty_dirs: Vec<RestoreDirAction>,
+    /// Recorded symlinks. Empty for legacy snapshots without
+    /// `symlink` records.
+    pub links: Vec<RestoreLinkAction>,
 }
 
 impl RestorePlan {
@@ -1852,6 +2254,11 @@ impl RestorePlan {
                 .empty_dirs
                 .iter()
                 .filter(|d| d.kind == RestoreDirActionKind::Fail)
+                .count()
+            + self
+                .links
+                .iter()
+                .filter(|l| l.kind == RestoreLinkActionKind::Fail)
                 .count()
     }
     pub fn writable_bytes(&self) -> u64 {
@@ -1892,6 +2299,18 @@ impl RestorePlan {
                 dirs(RestoreDirActionKind::Create),
                 dirs(RestoreDirActionKind::Skip),
                 dirs(RestoreDirActionKind::Fail)
+            );
+        }
+        if !self.links.is_empty() {
+            let links =
+                |k: RestoreLinkActionKind| self.links.iter().filter(|l| l.kind == k).count();
+            s += &format!(
+                "; symlinks: {} to create, {} to replace, {} renamed, {} skipped, {} blocked",
+                links(RestoreLinkActionKind::Create),
+                links(RestoreLinkActionKind::Replace),
+                links(RestoreLinkActionKind::Rename),
+                links(RestoreLinkActionKind::Skip),
+                links(RestoreLinkActionKind::Fail)
             );
         }
         s
@@ -2020,6 +2439,60 @@ pub fn plan_restore(
             kind,
         });
     }
+    // Symlinks: create what is missing, skip an identical link,
+    // and let the conflict policy decide about a different
+    // existing entry — except that a regular file/directory is
+    // never deleted to make room (Fail under Overwrite too),
+    // and a symlinked/file ancestor is a hard conflict.
+    let mut links = Vec::new();
+    for link in &manifest.symlinks {
+        check_rel_path(&link.rel_path)?;
+        let mut destination = target_root.join(&link.rel_path);
+        let kind = if restore_ancestor_has_symlink(target_root, &destination)
+            || restore_ancestor_is_file(target_root, &destination)
+        {
+            RestoreLinkActionKind::Fail
+        } else {
+            match fs::symlink_metadata(&destination) {
+                Err(_) => RestoreLinkActionKind::Create,
+                Ok(md) if md.file_type().is_symlink() => {
+                    let same = fs::read_link(&destination)
+                        .map(|t| t.to_str() == Some(link.target.as_str()))
+                        .unwrap_or(false);
+                    if same {
+                        RestoreLinkActionKind::Skip
+                    } else {
+                        match policy {
+                            ConflictPolicy::Overwrite => RestoreLinkActionKind::Replace,
+                            ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
+                            ConflictPolicy::FailOnConflict => RestoreLinkActionKind::Fail,
+                            ConflictPolicy::KeepBoth => {
+                                destination = keep_both_name(&destination);
+                                RestoreLinkActionKind::Rename
+                            }
+                        }
+                    }
+                }
+                Ok(_) => match policy {
+                    ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
+                    ConflictPolicy::KeepBoth => {
+                        destination = keep_both_name(&destination);
+                        RestoreLinkActionKind::Rename
+                    }
+                    ConflictPolicy::Overwrite | ConflictPolicy::FailOnConflict => {
+                        RestoreLinkActionKind::Fail
+                    }
+                },
+            }
+        };
+        links.push(RestoreLinkAction {
+            rel_path: link.rel_path.clone(),
+            destination,
+            target: link.target.clone(),
+            target_kind: link.target_kind,
+            kind,
+        });
+    }
     Ok(RestorePlan {
         snapshot_id: manifest.snapshot_id,
         snapshot_dir: snapshot_dir.to_path_buf(),
@@ -2027,6 +2500,7 @@ pub fn plan_restore(
         policy,
         actions,
         empty_dirs,
+        links,
     })
 }
 
@@ -2056,13 +2530,15 @@ fn keep_both_name(path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    // symlink_metadata, not exists(): a dangling link occupying
+    // the candidate name is still occupying it.
     let first = parent.join(format!("{name}.restored"));
-    if !first.exists() {
+    if fs::symlink_metadata(&first).is_err() {
         return first;
     }
     for n in 2.. {
         let cand = parent.join(format!("{name}.restored-{n}"));
-        if !cand.exists() {
+        if fs::symlink_metadata(&cand).is_err() {
             return cand;
         }
     }
@@ -2081,6 +2557,11 @@ pub struct RestoreReport {
     /// Recorded empty directories created / already present.
     pub empty_dirs_created: usize,
     pub empty_dirs_skipped: usize,
+    /// Recorded symlinks created / replaced / renamed / skipped.
+    pub links_created: usize,
+    pub links_replaced: usize,
+    pub links_renamed: usize,
+    pub links_skipped: usize,
 }
 
 /// True if any existing component of `destination` below
@@ -2100,6 +2581,26 @@ fn restore_path_has_symlink(target_root: &Path, destination: &Path) -> bool {
                     return true;
                 }
             }
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+/// True if any existing ancestor of `destination` below
+/// `target_root` (excluding the final component, which for a
+/// link action is the link itself) is a symlink.
+fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool {
+    let Ok(rel) = destination.strip_prefix(target_root) else {
+        return true;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = target_root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
             Err(_) => break,
         }
     }
@@ -2275,12 +2776,18 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
         .iter()
         .filter(|d| d.kind == RestoreDirActionKind::Fail)
         .count();
-    if failed_files + failed_dirs > 0 {
+    let failed_links = plan
+        .links
+        .iter()
+        .filter(|l| l.kind == RestoreLinkActionKind::Fail)
+        .count();
+    if failed_files + failed_dirs + failed_links > 0 {
         return invalid(format!(
-            "restore refused: {} file(s) and {} empty director{} would conflict under {:?}",
+            "restore refused: {} file(s), {} empty director{} and {} symlink(s) would conflict under {:?}",
             failed_files,
             failed_dirs,
             if failed_dirs == 1 { "y" } else { "ies" },
+            failed_links,
             plan.policy
         ));
     }
@@ -2464,6 +2971,135 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             _ => {}
         }
     }
+    // Preflight symlinks the same way, plus one check files do
+    // not need: every link action must match a `symlink` record
+    // in the snapshot's own manifest exactly, so a fabricated
+    // plan cannot plant an arbitrary link anywhere.
+    if !plan.links.is_empty() {
+        let text = fs::read_to_string(plan.snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
+            BackupError::NotFound(format!("manifest in {}: {e}", plan.snapshot_dir.display()))
+        })?;
+        let manifest = SnapshotManifest::from_text(&text)?;
+        for (i, l) in plan.links.iter().enumerate() {
+            check_rel_path(&l.rel_path)?;
+            if l.target.is_empty()
+                || l.target.len() > MAX_LINK_TARGET_LEN
+                || l.target.contains('\0')
+            {
+                return invalid(format!(
+                    "restore refused: malformed symlink target for {:?}",
+                    l.rel_path
+                ));
+            }
+            match manifest.get_link(&l.rel_path) {
+                Some(rec) if rec.target == l.target && rec.target_kind == l.target_kind => {}
+                _ => {
+                    return invalid(format!(
+                        "restore refused: symlink {:?} is not recorded in the snapshot manifest",
+                        l.rel_path
+                    ))
+                }
+            }
+            let expected = plan.target_root.join(&l.rel_path);
+            let dest_ok = if l.kind == RestoreLinkActionKind::Rename {
+                let orig = expected
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                l.destination.parent() == expected.parent()
+                    && l.destination
+                        .file_name()
+                        .map(|n| {
+                            let n = n.to_string_lossy();
+                            n == format!("{orig}.restored")
+                                || n.strip_prefix(&format!("{orig}.restored-"))
+                                    .map(|rest| {
+                                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+            } else {
+                l.destination == expected
+            };
+            if !dest_ok {
+                return invalid(format!(
+                    "restore refused: symlink destination {} is not under target {} for {:?}",
+                    l.destination.display(),
+                    plan.target_root.display(),
+                    l.rel_path
+                ));
+            }
+            if plan.links[..i].iter().any(|o| o.rel_path == l.rel_path)
+                || plan.actions.iter().any(|a| {
+                    a.rel_path == l.rel_path
+                        || a.rel_path.starts_with(&format!("{}/", l.rel_path))
+                        || l.rel_path.starts_with(&format!("{}/", a.rel_path))
+                })
+                || plan.empty_dirs.iter().any(|d| {
+                    d.rel_path == l.rel_path
+                        || d.rel_path.starts_with(&format!("{}/", l.rel_path))
+                        || l.rel_path.starts_with(&format!("{}/", d.rel_path))
+                })
+            {
+                return invalid(format!(
+                    "restore refused: duplicate or conflicting symlink {:?}",
+                    l.rel_path
+                ));
+            }
+            if restore_ancestor_has_symlink(&plan.target_root, &l.destination)
+                || restore_ancestor_is_file(&plan.target_root, &l.destination)
+            {
+                return invalid(format!(
+                    "restore refused: {} is or passes through a symlink or file",
+                    l.destination.display()
+                ));
+            }
+            let existing = fs::symlink_metadata(&l.destination).ok();
+            let same_link = existing
+                .as_ref()
+                .is_some_and(|md| md.file_type().is_symlink())
+                && fs::read_link(&l.destination)
+                    .map(|t| t.to_str() == Some(l.target.as_str()))
+                    .unwrap_or(false);
+            match l.kind {
+                RestoreLinkActionKind::Create | RestoreLinkActionKind::Rename
+                    if existing.is_some() =>
+                {
+                    return invalid(format!(
+                        "restore refused: {} appeared since planning; re-plan",
+                        l.destination.display()
+                    ))
+                }
+                RestoreLinkActionKind::Replace => {
+                    // Only a different symlink may be replaced;
+                    // if it became a file/dir (or the recorded
+                    // link) since planning, re-plan.
+                    if !existing
+                        .as_ref()
+                        .is_some_and(|md| md.file_type().is_symlink())
+                        || same_link
+                    {
+                        return invalid(format!(
+                            "restore refused: {} changed since planning; re-plan",
+                            l.destination.display()
+                        ));
+                    }
+                }
+                RestoreLinkActionKind::Skip => {
+                    let honest_skip = same_link
+                        || (plan.policy == ConflictPolicy::SkipExisting && existing.is_some());
+                    if !honest_skip {
+                        return invalid(format!(
+                            "restore refused: {} changed since planning; re-plan",
+                            l.destination.display()
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut report = RestoreReport::default();
     // Directories first (parents sort before children), then files.
     for d in &plan.empty_dirs {
@@ -2529,6 +3165,35 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     RestoreActionKind::Copy => report.copied += 1,
                     RestoreActionKind::Overwrite => report.overwritten += 1,
                     RestoreActionKind::Rename => report.renamed += 1,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    // Links last: their parent directories exist by now, and no
+    // file write can be redirected through a link this restore
+    // just planted (file preflight already refused symlinked
+    // destination chains).
+    for l in &plan.links {
+        match l.kind {
+            RestoreLinkActionKind::Skip => report.links_skipped += 1,
+            RestoreLinkActionKind::Fail => unreachable!("checked above"),
+            kind => {
+                if let Some(parent) = l.destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if kind == RestoreLinkActionKind::Replace {
+                    // Preflight proved this is a different
+                    // symlink; removing it cannot touch its
+                    // target. If creation then fails, the error
+                    // says so and no file content was lost.
+                    fs::remove_file(&l.destination)?;
+                }
+                create_symlink(&l.target, l.target_kind, &l.destination)?;
+                match kind {
+                    RestoreLinkActionKind::Create => report.links_created += 1,
+                    RestoreLinkActionKind::Replace => report.links_replaced += 1,
+                    RestoreLinkActionKind::Rename => report.links_renamed += 1,
                     _ => unreachable!(),
                 }
             }
@@ -2653,6 +3318,7 @@ pub struct DemoJob {
     pub last_snapshot: &'static str,
     pub last_run: &'static str,
     pub files: usize,
+    pub links: usize,
     pub size_bytes: u64,
     pub status: &'static str,
     pub diff: Diff,
@@ -2695,10 +3361,12 @@ pub fn demo_jobs() -> Vec<DemoJob> {
             last_snapshot: "20261215-020000",
             last_run: "Today 02:00 UTC",
             files: 1_284,
+            links: 3,
             size_bytes: 842 * 1024 * 1024,
             status: "Verified OK",
             diff: Diff {
                 added: vec!["a".into(); 12],
+                added_links: vec!["l".into()],
                 changed: vec!["c".into(); 5],
                 deleted: vec!["d".into(); 2],
                 unchanged: vec!["u".into(); 1_265],
@@ -2710,6 +3378,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
             last_snapshot: "20261213-033000",
             last_run: "Sun 03:30 UTC",
             files: 8_431,
+            links: 0,
             size_bytes: 24 * 1024 * 1024 * 1024,
             status: "Verified OK",
             diff: Diff {
@@ -2725,6 +3394,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
             last_snapshot: "20261215-160000",
             last_run: "16:00 UTC",
             files: 3_902,
+            links: 17,
             size_bytes: 1_150 * 1024 * 1024,
             status: "Due soon",
             diff: Diff {
@@ -3155,6 +3825,12 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec!["/home/x/Documents".into()],
             empty_dirs: vec!["0-documents/empty".into()],
+            symlinks: vec![SymlinkEntry {
+                rel_path: "0-documents/latest".into(),
+                target: "../a b\t%100.txt".into(),
+                target_kind: LinkTargetKind::File,
+                stored: true,
+            }],
             files: vec![FileEntry {
                 rel_path: "0-documents/a b.txt".into(),
                 size: 5,
@@ -3238,6 +3914,7 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec![],
             empty_dirs: vec![],
+            symlinks: vec![],
             files: vec![
                 entry("0-documents/a.txt", b"alpha"),
                 entry("0-documents/sub/b.txt", b"bravo bravo"),
@@ -3645,6 +4322,7 @@ mod tests {
             parent_manifest_sha256: None,
             sources: vec![],
             empty_dirs: vec![],
+            symlinks: vec![],
             files: vec![entry("a", "1"), entry("b", "2"), entry("c", "3")],
         };
         let cur = vec![entry("a", "1"), entry("b", "changed"), entry("d", "4")];
@@ -3743,6 +4421,7 @@ mod agent_audit_tests {
                 mode: None,
             }],
             empty_dirs: vec![],
+            links: vec![],
         };
         assert!(execute_restore(&evil).is_err());
         assert!(!root.join("escaped.txt").exists());
@@ -4220,6 +4899,346 @@ mod empty_dir_tests {
         fs::remove_dir_all(&partial).unwrap();
         dedup::execute_gc(&job, &plan).unwrap();
         let _ = tmp;
+    }
+
+    #[cfg(unix)]
+    fn link(target: &str, path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_preserved_verified_restored_and_diffed() {
+        let tmp = TempDir::new("links");
+        let src = tmp.path().join("documents");
+        write(&src.join("a.txt"), "alpha");
+        write(&src.join("sub/b.txt"), "bravo");
+        link("a.txt", &src.join("link-file"));
+        link("sub", &src.join("link-dir"));
+        link("no/such/place", &src.join("dangling"));
+        let abs_target = src.join("a.txt").display().to_string();
+        link(&abs_target, &src.join("abs"));
+        link("../a.txt", &src.join("only-links/inner"));
+        link("a.txt", &src.join("skip.tmp"));
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+        let mut job = BackupJob::new("Documents", vec![src.clone()], tmp.path().join("backups"));
+        job.excludes = vec!["*.tmp".into()];
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(report.symlinks, 5, "{:?}", report.manifest.symlinks);
+        assert_eq!(report.symlinks_not_stored, 0);
+        assert_eq!(report.skipped_excluded, 1);
+        assert_eq!(report.skipped_special, 1);
+        assert_eq!(report.skipped_symlinks, 0);
+        // A directory holding only a link is not empty.
+        assert!(!report
+            .manifest
+            .empty_dirs
+            .contains(&"0-documents/only-links".to_string()));
+        let get = |rel: &str| report.manifest.get_link(rel).unwrap();
+        assert_eq!(get("0-documents/link-file").target, "a.txt");
+        assert_eq!(
+            get("0-documents/link-file").target_kind,
+            LinkTargetKind::File
+        );
+        assert_eq!(get("0-documents/link-dir").target_kind, LinkTargetKind::Dir);
+        assert_eq!(
+            get("0-documents/dangling").target_kind,
+            LinkTargetKind::Unknown
+        );
+        assert_eq!(get("0-documents/abs").target, abs_target);
+        assert!(report.manifest.symlinks.iter().all(|l| l.stored));
+
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+        assert_eq!((verify.links_checked, verify.links_ok), (5, 5));
+        assert!(verify.summary().contains("5 symlinks OK"));
+
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(plan.links.len(), 5);
+        assert!(plan
+            .links
+            .iter()
+            .all(|l| l.kind == RestoreLinkActionKind::Create));
+        assert!(plan.summary().contains("symlinks: 5 to create"));
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.links_created, 5);
+        let read = |rel: &str| {
+            fs::read_link(target.join(rel))
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(read("0-documents/link-file"), "a.txt");
+        assert_eq!(read("0-documents/link-dir"), "sub");
+        assert_eq!(read("0-documents/dangling"), "no/such/place");
+        assert_eq!(read("0-documents/abs"), abs_target);
+        assert_eq!(read("0-documents/only-links/inner"), "../a.txt");
+        // Restoring again over identical links skips them all.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(plan
+            .links
+            .iter()
+            .all(|l| l.kind == RestoreLinkActionKind::Skip));
+        assert_eq!(execute_restore(&plan).unwrap().links_skipped, 5);
+
+        // Retarget + delete + add: the diff names each.
+        fs::remove_file(src.join("link-file")).unwrap();
+        link("sub/b.txt", &src.join("link-file"));
+        fs::remove_file(src.join("dangling")).unwrap();
+        link("a.txt", &src.join("new-link"));
+        let report2 = run_backup(&job, 1_765_003_600).unwrap();
+        assert_eq!(report2.diff.changed_links, vec!["0-documents/link-file"]);
+        assert_eq!(report2.diff.deleted_links, vec!["0-documents/dangling"]);
+        assert_eq!(report2.diff.added_links, vec!["0-documents/new-link"]);
+        assert!(report2
+            .diff
+            .unchanged_links
+            .contains(&"0-documents/link-dir".to_string()));
+        assert!(report2.diff.summary().contains("links +1 ~1 -1"));
+
+        // Tamper with the stored copies: retargeted, missing and
+        // unlisted links are all caught, and repair planning
+        // offers recreation from the manifest record.
+        let files = report2.snapshot_dir.join("files/0-documents");
+        fs::remove_file(files.join("link-dir")).unwrap();
+        link("elsewhere", &files.join("link-dir"));
+        fs::remove_file(files.join("abs")).unwrap();
+        link("a.txt", &files.join("planted"));
+        let verify = verify_snapshot(&report2.snapshot_dir).unwrap();
+        assert!(!verify.is_healthy());
+        assert!(verify.corrupt.contains(&"0-documents/link-dir".to_string()));
+        assert!(verify.missing.contains(&"0-documents/abs".to_string()));
+        assert!(verify.extra.contains(&"0-documents/planted".to_string()));
+        let repair = integrity::plan_repair(&job, &report2.snapshot_id).unwrap();
+        let recreate: Vec<&str> = repair
+            .symlinks_to_recreate
+            .iter()
+            .map(|l| l.rel_path.as_str())
+            .collect();
+        assert!(recreate.contains(&"0-documents/link-dir"), "{recreate:?}");
+        assert!(recreate.contains(&"0-documents/abs"), "{recreate:?}");
+        assert!(!repair
+            .unrecoverable
+            .contains(&"0-documents/link-dir".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_link_conflict_policies_and_fabrication() {
+        let tmp = TempDir::new("link-policies");
+        let src = tmp.path().join("src");
+        write(&src.join("a.txt"), "alpha");
+        link("a.txt", &src.join("link"));
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        write(&target.join("0-src/other.txt"), "other");
+        link("other.txt", &target.join("0-src/link"));
+
+        // Overwrite replaces the different link, never its target.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Replace);
+        assert_eq!(execute_restore(&plan).unwrap().links_replaced, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link")).unwrap().to_str(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("0-src/other.txt")).unwrap(),
+            "other"
+        );
+
+        // SkipExisting leaves a different link; KeepBoth renames
+        // beside it; FailOnConflict refuses everything.
+        fs::remove_file(target.join("0-src/link")).unwrap();
+        link("other.txt", &target.join("0-src/link"));
+        let plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Skip);
+        assert_eq!(execute_restore(&plan).unwrap().links_skipped, 1);
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::KeepBoth).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Rename);
+        assert_eq!(execute_restore(&plan).unwrap().links_renamed, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link.restored"))
+                .unwrap()
+                .to_str(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            fs::read_link(target.join("0-src/link")).unwrap().to_str(),
+            Some("other.txt")
+        );
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Fail);
+        assert!(execute_restore(&plan).is_err());
+        assert!(fs::symlink_metadata(target.join("0-src/link.restored-2")).is_err());
+
+        // A regular file blocking the link is never deleted,
+        // Overwrite included; KeepBoth goes beside it (past the
+        // dangling-name check: link.restored is taken).
+        fs::remove_file(target.join("0-src/link")).unwrap();
+        write(&target.join("0-src/link"), "mine");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Fail);
+        assert!(execute_restore(&plan).is_err());
+        assert_eq!(
+            fs::read_to_string(target.join("0-src/link")).unwrap(),
+            "mine"
+        );
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::KeepBoth).unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().links_renamed, 1);
+        assert_eq!(
+            fs::read_link(target.join("0-src/link.restored-2"))
+                .unwrap()
+                .to_str(),
+            Some("a.txt")
+        );
+
+        // A symlinked ancestor is a hard conflict.
+        let target2 = tmp.path().join("restore2");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&target2).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, target2.join("0-src")).unwrap();
+        let plan = plan_restore(&report.snapshot_dir, &target2, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.links[0].kind, RestoreLinkActionKind::Fail);
+        assert!(execute_restore(&plan).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // Fabricated link target (not in the manifest) refused;
+        // destination appearing after planning refused.
+        let target3 = tmp.path().join("restore3");
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target3, ConflictPolicy::Overwrite).unwrap();
+        plan.links[0].target = "/etc/passwd".into();
+        assert!(execute_restore(&plan).is_err());
+        assert!(fs::symlink_metadata(target3.join("0-src/link")).is_err());
+        let plan = plan_restore(&report.snapshot_dir, &target3, ConflictPolicy::Overwrite).unwrap();
+        link("a.txt", &target3.join("0-src/link"));
+        assert!(execute_restore(&plan).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_source_root_and_non_utf8_target() {
+        let tmp = TempDir::new("link-root");
+        let real = tmp.path().join("real");
+        write(&real.join("a.txt"), "alpha");
+        let root_link = tmp.path().join("linked-docs");
+        std::os::unix::fs::symlink(&real, &root_link).unwrap();
+        let job = BackupJob::new("Docs", vec![root_link], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(report.manifest.files.len(), 0);
+        assert_eq!(report.symlinks, 1);
+        assert_eq!(report.manifest.symlinks[0].rel_path, "0-linked-docs");
+        assert_eq!(report.manifest.symlinks[0].target_kind, LinkTargetKind::Dir);
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(execute_restore(&plan).unwrap().links_created, 1);
+        assert_eq!(fs::read_link(target.join("0-linked-docs")).unwrap(), real);
+
+        // Non-UTF-8 target: counted as skipped, never mangled.
+        use std::os::unix::ffi::OsStrExt;
+        let src = tmp.path().join("src2");
+        fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(
+            std::ffi::OsStr::from_bytes(b"bad\xfftarget"),
+            src.join("bad"),
+        )
+        .unwrap();
+        let job2 = BackupJob::new("Docs2", vec![src], tmp.path().join("backups2"));
+        let scan = scan_sources(&job2).unwrap();
+        assert_eq!(scan.symlinks.len(), 0);
+        assert_eq!(scan.skipped_symlinks, 1);
+    }
+
+    #[test]
+    fn symlink_manifest_splices_rejected() {
+        let m = SnapshotManifest {
+            version: 1,
+            snapshot_id: "20261215-020000".into(),
+            job_id: "docs".into(),
+            job_name: "Docs".into(),
+            created_unix: 1,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec!["0-docs/empty".into()],
+            symlinks: vec![SymlinkEntry {
+                rel_path: "0-docs/link".into(),
+                target: "a.txt".into(),
+                target_kind: LinkTargetKind::File,
+                stored: true,
+            }],
+            files: vec![FileEntry {
+                rel_path: "0-docs/a.txt".into(),
+                size: 1,
+                modified_unix: 1,
+                sha256_hex: "ab".repeat(32),
+                chunks: Vec::new(),
+                mode: None,
+            }],
+        };
+        let text = m.to_text();
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), m);
+        for evil in [
+            // duplicate record
+            format!("{text}symlink\t0-docs/link\tfile\t1\ta.txt\n"),
+            // bad kind / stored flag / empty target
+            text.replace(
+                "symlink\t0-docs/link\tfile\t1",
+                "symlink\t0-docs/link\tweird\t1",
+            ),
+            text.replace(
+                "symlink\t0-docs/link\tfile\t1",
+                "symlink\t0-docs/link\tfile\t2",
+            ),
+            text.replace(
+                "symlink\t0-docs/link\tfile\t1\ta.txt",
+                "symlink\t0-docs/link\tfile\t1\t",
+            ),
+            // link colliding with / under / above other records
+            text.replace("0-docs/link", "0-docs/a.txt"),
+            text.replace("0-docs/link", "0-docs/a.txt/inner"),
+            text.replace("0-docs/link", "0-docs/empty/inner"),
+            format!("{text}file\t0-docs/link/inner\t1\t1\t{}\n", "cd".repeat(32)),
+            // unsafe rel path
+            text.replace("0-docs/link", "../escape"),
+        ] {
+            assert!(
+                SnapshotManifest::from_text(&evil).is_err(),
+                "accepted splice: {evil}"
+            );
+        }
+        // Legacy manifest without symlink records parses empty.
+        let legacy: String = text
+            .lines()
+            .filter(|l| !l.starts_with("symlink\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(SnapshotManifest::from_text(&legacy)
+            .unwrap()
+            .symlinks
+            .is_empty());
     }
 
     #[test]

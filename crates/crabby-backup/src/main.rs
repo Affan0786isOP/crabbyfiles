@@ -168,6 +168,7 @@ struct JobView {
     last_run: String,
     last_snapshot: String,
     files: usize,
+    links: usize,
     size_bytes: u64,
     diff: Diff,
 }
@@ -181,6 +182,7 @@ fn demo_views() -> Vec<JobView> {
             last_run: d.last_run.to_string(),
             last_snapshot: d.last_snapshot.to_string(),
             files: d.files,
+            links: d.links,
             size_bytes: d.size_bytes,
             diff: d.diff,
         })
@@ -205,14 +207,18 @@ fn real_view(job: BackupJob) -> JobView {
         assess_job(&job, last_success, now_unix(), 3600).label()
     };
     let diff = match (snapshots.len(), last) {
-        (n, Some(snap)) if n >= 2 => diff_against_with_empty_dirs(
+        (n, Some(snap)) if n >= 2 => diff_against_full(
             Some(&snapshots[n - 2].manifest),
             &snap.manifest.files,
             &snap.manifest.empty_dirs,
+            &snap.manifest.symlinks,
         ),
-        (_, Some(snap)) => {
-            diff_against_with_empty_dirs(None, &snap.manifest.files, &snap.manifest.empty_dirs)
-        }
+        (_, Some(snap)) => diff_against_full(
+            None,
+            &snap.manifest.files,
+            &snap.manifest.empty_dirs,
+            &snap.manifest.symlinks,
+        ),
         _ => Diff::default(),
     };
     JobView {
@@ -223,6 +229,7 @@ fn real_view(job: BackupJob) -> JobView {
             .map(|snap| snap.id.clone())
             .unwrap_or_else(|| "none yet".into()),
         files: last.map(|snap| snap.manifest.files.len()).unwrap_or(0),
+        links: last.map(|snap| snap.manifest.symlinks.len()).unwrap_or(0),
         size_bytes: last.map(|snap| snap.manifest.total_bytes()).unwrap_or(0),
         job,
         status,
@@ -421,12 +428,13 @@ impl App {
         match run_backup(&job, now_unix()) {
             Ok(report) => {
                 self.status = format!(
-                    "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs ({})",
+                    "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
                     report.snapshot_id,
                     job.name,
                     report.copied_files,
                     report.fully_deduped_files,
                     report.empty_dirs,
+                    report.symlinks,
                     report.diff.summary()
                 );
                 self.refresh_real();
@@ -454,6 +462,18 @@ impl App {
             // A nested empty directory, so the demo backup records
             // and restores empty-dir structure for real.
             std::fs::create_dir_all(src.join("empty/nested"))?;
+            // A relative symlink, so the demo backup preserves
+            // and restores a link for real. Best-effort: Windows
+            // without symlink privilege simply demos without it
+            // and the status line reports the honest count.
+            let link = src.join("latest-notes");
+            if std::fs::symlink_metadata(&link).is_err() {
+                let _ = crabby_backup::create_symlink(
+                    "notes.txt",
+                    crabby_backup::LinkTargetKind::File,
+                    &link,
+                );
+            }
             if !src.join("notes.txt").exists() {
                 std::fs::write(src.join("notes.txt"), "Crabby Backup demo notes\n")?;
                 std::fs::write(src.join("reports/q1.txt"), "quarter one\n")?;
@@ -473,11 +493,12 @@ impl App {
         match run_backup(&job, now) {
             Ok(report) => {
                 self.status = format!(
-                    "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs ({})",
+                    "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
                     report.snapshot_id,
                     report.copied_files,
                     report.fully_deduped_files,
                     report.empty_dirs,
+                    report.symlinks,
                     report.diff.summary()
                 );
                 self.demo_summary = Some(format!(
@@ -648,14 +669,15 @@ impl App {
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = format!(
-                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created",
+                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created, {} symlinks created",
                     target.display(),
                     r.copied,
                     r.overwritten,
                     r.renamed,
                     r.skipped,
                     r.metadata_updated,
-                    r.empty_dirs_created
+                    r.empty_dirs_created,
+                    r.links_created + r.links_replaced + r.links_renamed
                 );
                 self.dialog = false;
             }
@@ -1102,15 +1124,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         (
             "Integrity",
-            "SHA-256 manifest - verify re-hashes every file".to_string(),
+            format!(
+                "SHA-256 manifest - verify re-hashes files, {} symlink(s) preserved as links",
+                demo.links
+            ),
         ),
         (
             "Compare",
             format!(
-                "vs previous snapshot: +{} added, ~{} changed, -{} deleted · selective restore estimates first",
+                "vs previous snapshot: +{} added, ~{} changed, -{} deleted, links +{} ~{} -{} · selective restore estimates first",
                 demo.diff.added.len(),
                 demo.diff.changed.len(),
-                demo.diff.deleted.len()
+                demo.diff.deleted.len(),
+                demo.diff.added_links.len(),
+                demo.diff.changed_links.len(),
+                demo.diff.deleted_links.len()
             ),
         ),
         (
@@ -1855,7 +1883,10 @@ fn main() {
             let base = now_unix().max(last + 3600);
             app.run_demo_backup_at(base);
             app.run_demo_backup_at(base + 3600);
-            app.health_dialog = true;
+            // Screenshot QA: CRABBY_BACKUP_RENDER_LINKS shows the
+            // main view after the demo backup (status line with
+            // the preserved-symlink count) instead of Health.
+            app.health_dialog = std::env::var_os("CRABBY_BACKUP_RENDER_LINKS").is_none();
         }
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
@@ -2001,6 +2032,7 @@ mod gui_wiring_tests {
                 last_run: "Never".into(),
                 last_snapshot: "none yet".into(),
                 files: 0,
+                links: 0,
                 size_bytes: 0,
                 diff: Diff::default(),
             });

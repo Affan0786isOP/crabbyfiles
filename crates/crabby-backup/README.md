@@ -40,7 +40,13 @@ temp directories:
   run reports count new vs reused chunk bytes. Built in a
   `.partial-` folder and renamed into place, so an interrupted run
   never looks complete (chunks it wrote are unreferenced, see GC).
-  Symlinks are skipped and counted, never followed. Manifests
+  Symlinks are preserved as links, never followed: verbatim
+  target (relative/absolute/dangling) plus file/dir kind in a
+  `symlink` manifest record, materialized under `files/` where
+  the OS allows (manifest-only `stored=0` where it refuses, e.g.
+  Windows without symlink privilege); non-UTF-8 targets and
+  special files (FIFO/socket/device) are skipped and counted.
+  Manifests
   written before dedup have no `chunk` records: those files stay
   plain under the snapshot's `files/`, parse byte-identically
   (parent-digest chain undisturbed), and verify/restore as before;
@@ -58,15 +64,20 @@ temp directories:
   re-assembled from the store, hash-verifying every chunk and the
   whole file; missing/corrupt chunks are named); reports missing
   and corrupt files by name, recorded empty directories missing
-  from `files/`, and unlisted files/directories present there.
+  from `files/`, stored symlinks missing/retargeted there, and
+  unlisted files/directories/links present there.
   Restore assembles chunked files to a temp file and verifies the
   manifest hash before anything lands at the destination.
 - **Restore, plan-first** — `plan_restore` classifies every file
-  (copy / overwrite / skip / keep-both-rename / fail) and every
+  (copy / overwrite / skip / keep-both-rename / fail), every
   recorded empty directory (create / already present / blocked)
-  before anything is written; identical target files always skip.
-  `execute_restore` refuses a plan containing conflicts under the
-  fail policy and never deletes anything. A file or symlink
+  and every recorded symlink (create / replace-different-link
+  under Overwrite / skip identical / keep-both-rename / fail)
+  before anything is written; identical target files and links
+  always skip. `execute_restore` refuses a plan containing
+  conflicts under the fail policy, cross-checks every link
+  action against the snapshot manifest (no fabricated links),
+  and never deletes a file/directory to make room for a link. A file or symlink
   blocking an empty directory's path (or an ancestor) blocks the
   whole restore under every policy, Overwrite included: making
   room would mean deleting or following it. Selective restore can

@@ -3814,6 +3814,11 @@ impl SemanticApp for BackupApp {
                             "fully_deduped_files",
                             Json::Num(report.fully_deduped_files as f64),
                         ),
+                        ("symlinks", Json::Num(report.symlinks as f64)),
+                        (
+                            "symlinks_not_stored",
+                            Json::Num(report.symlinks_not_stored as f64),
+                        ),
                         (
                             "skipped_symlinks",
                             Json::Num(report.skipped_symlinks as f64),
@@ -3859,6 +3864,10 @@ impl SemanticApp for BackupApp {
                         ("overwritten", Json::Num(report.overwritten as f64)),
                         ("renamed", Json::Num(report.renamed as f64)),
                         ("skipped", Json::Num(report.skipped as f64)),
+                        ("links_created", Json::Num(report.links_created as f64)),
+                        ("links_replaced", Json::Num(report.links_replaced as f64)),
+                        ("links_renamed", Json::Num(report.links_renamed as f64)),
+                        ("links_skipped", Json::Num(report.links_skipped as f64)),
                         ("bytes", Json::Num(report.bytes as f64)),
                     ]),
                     "restored files are not undoable via the bus",
