@@ -36,6 +36,7 @@ pub mod exif;
 pub mod filters;
 pub mod formats;
 pub mod gallery;
+pub mod i18n;
 pub mod jpeg_encode;
 pub mod library;
 pub mod recents;
@@ -90,7 +91,26 @@ pub fn decode_still_page(data: &[u8], page: usize) -> Result<Image, String> {
     decode_still_page_raw(data, page).map(|img| color::apply_color_profile(data, img).0)
 }
 
+/// Named refusal for ISO-BMFF stills we cannot decode (AV1/HEVC
+/// codecs are a hard wall): an explicit open says so instead of a
+/// generic unknown-format error, and the gallery never lists them.
+pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return None;
+    }
+    match &data[8..12] {
+        b"avif" | b"avis" => Some("AVIF"),
+        b"heic" | b"heix" | b"hevc" | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
+        _ => None,
+    }
+}
+
 fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
+    if let Some(kind) = unsupported_bmff_brand(data) {
+        return Err(format!(
+            "{kind} is not supported yet (no AV1/HEVC decoder); convert to JPEG/PNG to view"
+        ));
+    }
     if formats::is_qoi(data) {
         if page == 0 {
             formats::decode_qoi(data)
@@ -185,6 +205,19 @@ pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avif_heic_named_refusal() {
+        for (brand, kind) in [(b"avif", "AVIF"), (b"heic", "HEIC/HEIF")] {
+            let mut d = vec![0, 0, 0, 24];
+            d.extend(b"ftyp");
+            d.extend(brand);
+            d.extend([0; 8]);
+            assert_eq!(unsupported_bmff_brand(&d), Some(kind));
+            assert!(decode_still(&d).unwrap_err().contains(kind));
+        }
+        assert_eq!(unsupported_bmff_brand(b"not bmff at all"), None);
+    }
 
     #[test]
     fn synthetic_photo_is_deterministic_and_varied() {
