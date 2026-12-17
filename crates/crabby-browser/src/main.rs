@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -649,6 +649,8 @@ const PROMISE_DEMO_HTML: &str = include_str!("../tests/fixtures/promise.html");
 const PROMISE_DEMO_URL: &str = "https://example.com/promise.html";
 const MAP_SET_DEMO_HTML: &str = include_str!("../tests/fixtures/map-set.html");
 const MAP_SET_DEMO_URL: &str = "https://example.com/map-set.html";
+const MEDIA_QUERIES_DEMO_HTML: &str = include_str!("../tests/fixtures/media-queries.html");
+const MEDIA_QUERIES_DEMO_URL: &str = "https://example.com/media-queries.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -1093,6 +1095,12 @@ impl App {
         self.load_fixture_page(PROMISE_DEMO_HTML, PROMISE_DEMO_URL);
     }
 
+    /// Media Queries 4 fixture (--page mediaqueries): rows
+    /// turn green only when their condition really matches.
+    fn load_media_queries_demo_page(&mut self) {
+        self.load_fixture_page(MEDIA_QUERIES_DEMO_HTML, MEDIA_QUERIES_DEMO_URL);
+    }
+
     /// Map/Set collections fixture (--page mapset): rows only
     /// exist after the script runs.
     fn load_map_set_demo_page(&mut self) {
@@ -1105,6 +1113,7 @@ impl App {
             self.viewport.1,
             matches!(self.theme.kind, ThemeKind::Dark | ThemeKind::Glass),
         );
+        doc.set_media_resolution(self.session.active().zoom);
     }
 
     fn load_fixture_page(&mut self, html: &str, url: &str) {
@@ -4073,6 +4082,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         let viewport = app.viewport;
         let dark = matches!(app.theme.kind, ThemeKind::Dark | ThemeKind::Glass);
         page.doc.set_media_env(viewport.0, viewport.1, dark);
+        page.doc.set_media_resolution(zoom);
     }
     let (layout, webfonts) = {
         let page = app.page_for_current().unwrap();
@@ -5828,7 +5838,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -5898,6 +5908,7 @@ fn apply_page(app: &mut App, page: &str) {
         "fetch" => app.load_fetch_demo_page(),
         "promise" => app.load_promise_demo_page(),
         "mapset" => app.load_map_set_demo_page(),
+        "mediaqueries" => app.load_media_queries_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

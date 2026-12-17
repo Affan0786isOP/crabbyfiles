@@ -1,0 +1,62 @@
+<!doctype html>
+<html><head><title>Media Queries Level 4</title><style>
+body { background:#f7f3ec; color:#223; margin:0; font-size:15px; }
+.wrap { max-width:1020px; margin:0 auto; padding:18px 24px; }
+h1 { font-size:27px; color:#122238; margin:0 0 4px 0; }
+.lede { color:#556; margin:0 0 14px 0; }
+.row { background:#fbe9e4; border:1px solid #e3b7a8; border-left:6px solid #c0392b;
+       padding:10px 14px; margin:0 0 10px 0; color:#6b2418; }
+.row .q { font-family:monospace; font-size:13px; }
+/* Each row below turns green only when its media condition
+   really matches this viewport; the last row must stay red. */
+@media (min-width: 50vw) { #r-vw { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+@media (400px <= width <= 200vw) { #r-range { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+@media (width >= calc(50vw + 10px)) { #r-calc { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+@media (max-width: 10px) or (min-width: 20cm) { #r-or { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+@media screen and not (hover: none) { #r-not { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+@media (min-resolution: 0.5dppx) and (scripting: enabled) { #r-res { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+@media (width > 100vw) { #r-strict { background:#e7f4ec; border-color:#b9dcc6; border-left-color:#2e9e5b; color:#1d4d33; } }
+#status { background:#eef2f8; border:1px solid #c3d2e6; padding:12px 16px; color:#24344d; }
+@media (prefers-color-scheme: dark) {
+  body { background:#101826; color:#dbe4f0; }
+  h1 { color:#f2f6fc; }
+  .lede { color:#9fb0c4; }
+  .row { background:#2a1c18; border-color:#5c3a30; color:#f0c4b4; }
+  #status { background:#16233a; border-color:#2c4468; color:#c9d9f2; }
+}
+</style></head><body><div class="wrap">
+<h1>Media Queries Level 4 conditions</h1>
+<p class="lede">Viewport and absolute units, calc() lengths, double-ended
+ranges, or / not conditions and resolution, evaluated by the own engine
+against the real canvas. Green rows match; the final row must stay red.</p>
+<div class="row" id="r-vw"><b>Viewport units</b> —
+  <span class="q">@media (min-width: 50vw)</span></div>
+<div class="row" id="r-range"><b>Double-ended range</b> —
+  <span class="q">@media (400px &lt;= width &lt;= 200vw)</span></div>
+<div class="row" id="r-calc"><b>calc() length</b> —
+  <span class="q">@media (width &gt;= calc(50vw + 10px))</span></div>
+<div class="row" id="r-or"><b>or condition, absolute unit</b> —
+  <span class="q">@media (max-width: 10px) or (min-width: 20cm)</span></div>
+<div class="row" id="r-not"><b>Condition-level not</b> —
+  <span class="q">@media screen and not (hover: none)</span></div>
+<div class="row" id="r-res"><b>Resolution + scripting</b> —
+  <span class="q">@media (min-resolution: 0.5dppx) and (scripting: enabled)</span></div>
+<div class="row" id="r-strict"><b>Strict bound (expected no match)</b> —
+  <span class="q">@media (width &gt; 100vw)</span> stays red: width is not
+  greater than itself.</div>
+<p id="status">Script has not run yet.</p>
+<script>
+  const checks = [
+    "(min-width: 50vw)",
+    "(400px <= width <= 200vw)",
+    "(max-width: 10px) or (min-width: 20cm)",
+    "not (hover: none)",
+    "(width > 100vw)"
+  ];
+  const results = checks.map(q => matchMedia(q).matches ? "match" : "no");
+  document.getElementById("status").textContent =
+    "matchMedia agrees: " + results.join(", ") +
+    " - viewport " + innerWidth + "x" + innerHeight +
+    " at " + devicePixelRatio + "dppx.";
+</script>
+</div></body></html>
