@@ -3,7 +3,8 @@
 //! tables, images, autolinks), checklist state, attachment
 //! integrity/housekeeping (`attachments`), revision history
 //! (auto-snapshot per edit session, labelled/pinned revisions,
-//! restore, restore-as-new-note, line diff), full-text search,
+//! restore, restore-as-new-note, line diff), full-text search (terms,
+//! #tag filters, "quoted phrases", -exclusions),
 //! local persistence,
 //! markdown import/export, rename-rewrite of inbound wiki links
 //! (`links::rename_note`), cursor editing with undo/redo
@@ -52,7 +53,7 @@ pub use persist::{
     StoreError,
 };
 pub use png::encode_png_argb;
-pub use search::{Hit, SearchIndex};
+pub use search::{parse_query, phrase_occurrences, Hit, ParsedQuery, SearchIndex};
 pub use sync::{
     build_manifest, parse_manifest, plan_merge, serialize_manifest, MergeAction, SyncManifest,
     SyncRecord,

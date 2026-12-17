@@ -3,8 +3,12 @@
 //! An inverted index maps each token to per-note field counts
 //! (title / tags / body). Queries are whitespace-separated terms
 //! combined with AND; a term matches a token exactly or as a
-//! prefix (`mark` finds `markdown`), and `#tag` terms restrict to
-//! a tag. Ranking weights title hits highest, then tags, then
+//! prefix (`mark` finds `markdown`), `#tag` terms restrict to a
+//! tag, `"quoted phrases"` require those exact tokens adjacent
+//! (in order) in the title or body, and a leading `-` excludes a
+//! term, phrase or tag (`-draft`, `-"rough draft"`, `-#wip`).
+//! An unterminated quote treats the rest of the query as the
+//! phrase. Ranking weights title hits highest, then tags, then
 //! body, with pinned and recently-updated notes breaking ties.
 //! Trashed notes are never indexed; archived notes are indexed
 //! but flagged so the UI can show them separately.
@@ -45,6 +49,107 @@ struct Meta {
     updated_at: i64,
     body_plain: String,
     tags: Vec<String>,
+    /// Token streams kept for phrase (adjacency) matching.
+    title_tokens: Vec<String>,
+    body_tokens: Vec<String>,
+}
+
+/// A parsed search query (see module docs for the syntax).
+/// Shared with the agent facade so its metadata-only search
+/// speaks the same query language without touching bodies.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedQuery {
+    pub terms: Vec<String>,
+    pub phrases: Vec<Vec<String>>,
+    pub tag_filters: Vec<String>,
+    pub excluded_terms: Vec<String>,
+    pub excluded_phrases: Vec<Vec<String>>,
+    pub excluded_tags: Vec<String>,
+}
+
+impl ParsedQuery {
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+            && self.phrases.is_empty()
+            && self.tag_filters.is_empty()
+            && self.excluded_terms.is_empty()
+            && self.excluded_phrases.is_empty()
+            && self.excluded_tags.is_empty()
+    }
+}
+
+/// Parse `query` into terms / phrases / tag filters / exclusions.
+/// A one-token phrase degrades to a plain term; empty phrases and
+/// a lone `-` are ignored.
+pub fn parse_query(query: &str) -> ParsedQuery {
+    let mut parsed = ParsedQuery::default();
+    let chars: Vec<char> = query.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut excluded = false;
+        if chars[i] == '-' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+            excluded = true;
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            let phrase: String = chars[start..i].iter().collect();
+            if i < chars.len() {
+                i += 1; // closing quote
+            }
+            let tokens = tokenize(&phrase);
+            match tokens.len() {
+                0 => {}
+                1 if excluded => parsed.excluded_terms.push(tokens[0].clone()),
+                1 => parsed.terms.push(tokens[0].clone()),
+                _ if excluded => parsed.excluded_phrases.push(tokens),
+                _ => parsed.phrases.push(tokens),
+            }
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            if let Some(tag) = raw.strip_prefix('#') {
+                let tag = crate::model::normalize_tag(tag);
+                if !tag.is_empty() {
+                    if excluded {
+                        parsed.excluded_tags.push(tag);
+                    } else {
+                        parsed.tag_filters.push(tag);
+                    }
+                }
+            } else if excluded {
+                parsed.excluded_terms.extend(tokenize(&raw));
+            } else {
+                parsed.terms.extend(tokenize(&raw));
+            }
+        }
+    }
+    parsed
+}
+
+/// Count adjacent, in-order occurrences of `phrase` in `tokens`
+/// (exact token match; overlapping occurrences each count).
+pub fn phrase_occurrences(tokens: &[String], phrase: &[String]) -> usize {
+    if phrase.is_empty() || tokens.len() < phrase.len() {
+        return 0;
+    }
+    tokens
+        .windows(phrase.len())
+        .filter(|window| *window == phrase)
+        .count()
 }
 
 /// Lowercase alphanumeric tokens (Unicode-aware); `#tag` in body
@@ -81,9 +186,11 @@ impl SearchIndex {
             return;
         }
         let body_plain = markdown::plain_text(&note.body);
-        for token in tokenize(&note.title) {
+        let title_tokens = tokenize(&note.title);
+        let body_tokens = tokenize(&body_plain);
+        for token in &title_tokens {
             self.postings
-                .entry(token)
+                .entry(token.clone())
                 .or_default()
                 .entry(note.id)
                 .or_default()
@@ -99,9 +206,9 @@ impl SearchIndex {
                     .tags += 1;
             }
         }
-        for token in tokenize(&body_plain) {
+        for token in &body_tokens {
             self.postings
-                .entry(token)
+                .entry(token.clone())
                 .or_default()
                 .entry(note.id)
                 .or_default()
@@ -115,6 +222,8 @@ impl SearchIndex {
                 updated_at: note.updated_at,
                 body_plain,
                 tags: note.tags.clone(),
+                title_tokens,
+                body_tokens,
             },
         );
     }
@@ -138,28 +247,20 @@ impl SearchIndex {
     }
 
     /// Run a query. Empty query returns no hits (the UI shows the
-    /// current view instead). Results are best-first.
+    /// current view instead). Results are best-first. A query of
+    /// only exclusions (or only tag filters) starts from every
+    /// indexed note and filters.
     pub fn search(&self, query: &str) -> Vec<Hit> {
-        let mut tag_filters: Vec<String> = Vec::new();
-        let mut terms: Vec<String> = Vec::new();
-        for raw in query.split_whitespace() {
-            if let Some(tag) = raw.strip_prefix('#') {
-                let tag = crate::model::normalize_tag(tag);
-                if !tag.is_empty() {
-                    tag_filters.push(tag);
-                }
-            } else {
-                terms.extend(tokenize(raw));
-            }
-        }
-        if terms.is_empty() && tag_filters.is_empty() {
+        let parsed = parse_query(query);
+        if parsed.is_empty() {
             return Vec::new();
         }
+        let terms = &parsed.terms;
 
         // Score every candidate, requiring all terms to match (AND).
         let mut scores: HashMap<Id, f64> = HashMap::new();
         let mut matched_terms: HashMap<Id, usize> = HashMap::new();
-        for term in &terms {
+        for term in terms {
             let mut per_note: HashMap<Id, f64> = HashMap::new();
             for (token, notes) in &self.postings {
                 let exact = token == term;
@@ -181,6 +282,17 @@ impl SearchIndex {
             }
         }
 
+        // Notes an excluded term touches (exact or prefix, any
+        // field) are out, however well they otherwise score.
+        let mut excluded_ids: std::collections::HashSet<Id> = Default::default();
+        for term in &parsed.excluded_terms {
+            for (token, notes) in &self.postings {
+                if token == term || token.starts_with(term.as_str()) {
+                    excluded_ids.extend(notes.keys().copied());
+                }
+            }
+        }
+
         let candidates: Vec<Id> = if terms.is_empty() {
             self.meta.keys().copied().collect()
         } else {
@@ -191,14 +303,43 @@ impl SearchIndex {
                 .collect()
         };
 
+        // Snippet centres on a plain term, else a phrase's head.
+        let mut snippet_terms: Vec<String> = terms.clone();
+        snippet_terms.extend(parsed.phrases.iter().filter_map(|p| p.first().cloned()));
+
         let mut hits: Vec<Hit> = candidates
             .into_iter()
             .filter_map(|id| {
-                let meta = self.meta.get(&id)?;
-                if !tag_filters.iter().all(|t| meta.tags.contains(t)) {
+                if excluded_ids.contains(&id) {
                     return None;
                 }
-                let mut score = scores.get(&id).copied().unwrap_or(1.0);
+                let meta = self.meta.get(&id)?;
+                if !parsed.tag_filters.iter().all(|t| meta.tags.contains(t)) {
+                    return None;
+                }
+                if parsed.excluded_tags.iter().any(|t| meta.tags.contains(t)) {
+                    return None;
+                }
+                // Every phrase must occur adjacently in title or
+                // body; no excluded phrase may occur at all.
+                let mut phrase_score = 0.0;
+                for phrase in &parsed.phrases {
+                    let in_title = phrase_occurrences(&meta.title_tokens, phrase);
+                    let in_body = phrase_occurrences(&meta.body_tokens, phrase);
+                    if in_title + in_body == 0 {
+                        return None;
+                    }
+                    phrase_score += in_title as f64 * 10.0 + (in_body as f64).min(4.0) * 3.0;
+                }
+                for phrase in &parsed.excluded_phrases {
+                    if phrase_occurrences(&meta.title_tokens, phrase)
+                        + phrase_occurrences(&meta.body_tokens, phrase)
+                        > 0
+                    {
+                        return None;
+                    }
+                }
+                let mut score = scores.get(&id).copied().unwrap_or(1.0) + phrase_score;
                 if meta.pinned {
                     score += 2.0;
                 }
@@ -206,7 +347,7 @@ impl SearchIndex {
                     note_id: id,
                     score,
                     archived: meta.archived,
-                    snippet: snippet(&meta.body_plain, &terms),
+                    snippet: snippet(&meta.body_plain, &snippet_terms),
                 })
             })
             .collect();
@@ -324,6 +465,68 @@ mod tests {
         assert!(!index.search("markdown").iter().any(|h| h.note_id == a));
         index.remove(c);
         assert!(index.search("markdown").is_empty());
+    }
+
+    #[test]
+    fn parse_query_phrases_and_exclusions() {
+        let q = parse_query(r#"markdown "plain text" -draft -"rough draft" #docs -#wip"#);
+        assert_eq!(q.terms, vec!["markdown"]);
+        assert_eq!(q.phrases, vec![vec!["plain", "text"]]);
+        assert_eq!(q.excluded_terms, vec!["draft"]);
+        assert_eq!(q.excluded_phrases, vec![vec!["rough", "draft"]]);
+        assert_eq!(q.tag_filters, vec!["docs"]);
+        assert_eq!(q.excluded_tags, vec!["wip"]);
+        // One-token phrase is a term; unterminated quote runs to
+        // the end; empty phrase and lone dash are ignored.
+        assert_eq!(parse_query(r#""solo""#).terms, vec!["solo"]);
+        assert_eq!(
+            parse_query(r#"keep "plain text"#).phrases,
+            vec![vec!["plain", "text"]]
+        );
+        assert!(parse_query(r#""" -"#).is_empty());
+        assert_eq!(
+            phrase_occurrences(&tokenize("a a a"), &tokenize("a a")),
+            2,
+            "overlapping occurrences count"
+        );
+    }
+
+    #[test]
+    fn phrase_requires_adjacent_tokens() {
+        let mut s = Store::new();
+        let adjacent = s.create_note("Guide", "markdown is plain text here", None, 100);
+        let scattered = s.create_note("Other", "plain words then text later", None, 200);
+        let titled = s.create_note("Plain text notes", "nothing", None, 300);
+        let index = SearchIndex::build(&s);
+        let hits = index.search(r#""plain text""#);
+        let ids: Vec<Id> = hits.iter().map(|h| h.note_id).collect();
+        assert_eq!(ids.len(), 2, "scattered tokens do not match a phrase");
+        assert!(ids.contains(&adjacent) && ids.contains(&titled));
+        assert_eq!(hits[0].note_id, titled, "title phrase outranks body phrase");
+        // Phrase ANDs with plain terms and tag filters.
+        assert_eq!(index.search(r#"markdown "plain text""#).len(), 1);
+        assert!(index.search(r#""text plain""#).is_empty(), "order matters");
+    }
+
+    #[test]
+    fn exclusions_terms_phrases_and_tags() {
+        let (s, a, b, c) = seeded();
+        let index = SearchIndex::build(&s);
+        // -term drops the cookie note, keeps the guide.
+        let hits = index.search("markdown -cookies");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].note_id, a);
+        // Exclusion matches by prefix, like positive terms.
+        assert_eq!(index.search("markdown -cook").len(), 1);
+        // Excluded phrase only drops adjacent occurrences.
+        assert_eq!(index.search(r#"markdown -"plain text""#)[0].note_id, b);
+        assert_eq!(index.search(r#"markdown -"text plain""#).len(), 2);
+        // -#tag and a query of only exclusions.
+        assert_eq!(index.search("markdown -#home").len(), 1);
+        let rest = index.search("-markdown");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].note_id, c);
+        assert!(index.search("-#docs -#home -relevant").is_empty());
     }
 
     #[test]
