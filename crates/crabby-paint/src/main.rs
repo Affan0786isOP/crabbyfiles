@@ -5396,7 +5396,7 @@ Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|rotate|a11y-focus]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|blank|rotate-doc|mask-paint]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5505,6 +5505,31 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.tool = Tool::Picker;
             app.set_color(0xfff7_c948);
             app.status = "Picker: sampled the demo star colour; recent colours updated.".into();
+            true
+        }
+        "blank" => {
+            // New blank canvas through the same New-button path
+            // a user takes (size cycles, undo restores demo).
+            // The blank canvas is not demo artwork, so the demo
+            // label is dropped for this state.
+            app.activate("new");
+            app.demo = false;
+            true
+        }
+        "rotate-doc" => {
+            // Document rotated 90 degrees via the real Rotate
+            // control (portrait canvas, text glyphs upright).
+            // Named rotate-doc because "rotate" is main's
+            // free-angle selection-rotation state.
+            app.activate("rotate");
+            true
+        }
+        "mask-paint" => {
+            // Mask painting in Hide mode via the real M-cycle
+            // control; the demo Highlights layer already
+            // carries a mask, so strokes would fade it out.
+            app.tool = Tool::Brush;
+            app.activate("layer:mask-paint");
             true
         }
         _ => false,
@@ -6954,6 +6979,25 @@ mod gui_wiring_tests {
         assert!(app.adjust_as_layer);
         assert!(app.doc.active_layer().is_adjustment());
         assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "blank"));
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.demo);
+        assert!(app.status.contains("New blank canvas"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        let (w, h) = (app.doc.width, app.doc.height);
+        assert!(apply_screenshot_view(&mut app, "rotate-doc"));
+        assert_eq!((app.doc.width, app.doc.height), (h, w));
+        assert!(app.status.contains("Rotated"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "mask-paint"));
+        assert!(matches!(app.tool, Tool::Brush));
+        assert_eq!(app.mask_paint, Some(0));
+        assert!(app.doc.active_layer().has_mask());
+        assert!(app.status.contains("Paint mask: Hide"), "{}", app.status);
     }
 
     #[test]
