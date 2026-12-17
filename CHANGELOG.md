@@ -7,6 +7,33 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Clock keyboard + AT-SPI wiring, issue #9, 2026-12-16)
+- **Clock**: first suite app to adopt the shared `SuiteA11y`
+  wiring end to end. Every control on every tab now registers
+  an accessible name/role/state (`push_semantic`); Tab/Shift+Tab
+  traverse theme switcher, tab strip and the active tab's
+  controls with a visible focus ring, arrows move within the
+  tab strip (selecting the tab) and between controls, and
+  Enter/Space activates the focused control. Legacy shortcuts
+  (Space start/pause, L lap) still work when nothing is
+  focused, and Tab no longer cycles app tabs. Shared chrome
+  registers semantics too: theme switcher as a radio group,
+  tab strip as page tabs, window controls named. Roving-group
+  Tab stops now land on the selected member (active tab /
+  checked radio) in the focus registry.
+- **AT-SPI (issue #9)**: Clock publishes its audited semantics
+  tree to the AT-SPI bridge on Unix (`CRABBY_A11Y_DISABLE=1`
+  opts out) and routes Action/EditableText/Selection commands
+  through the same activation paths as keyboard input, so Orca
+  can in principle browse roles (page tab, radio/toggle button,
+  entry, list item) and invoke controls. **No real Orca or
+  AT-SPI desktop proof exists on this VM** — roles/actions are
+  unit-tested against the mapping and command queue only, and
+  Narrator/VoiceOver remain unverified. Other suite apps still
+  need per-app adoption. Screenshots:
+  `apps/clock/clock-a11y-focus-{light,dark,glass}.png`
+  (gallery 1048 to 1051). No new dependencies.
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
