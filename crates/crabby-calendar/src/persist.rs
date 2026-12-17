@@ -917,6 +917,33 @@ mod tests {
     }
 
     #[test]
+    fn by_week_no_rule_survives_store_round_trip() {
+        // The store shares the ICS RRULE text, so a BYWEEKNO
+        // yearly rule persists losslessly (incl. WKST, which
+        // renumbers its weeks).
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut event = Event::new(
+            "wn",
+            "work",
+            "Week 20 planning",
+            dt(2027, 5, 17, 9, 0),
+            dt(2027, 5, 17, 10, 0),
+        );
+        let mut rule = RecurrenceRule::new(Frequency::Yearly);
+        rule.count = Some(4);
+        rule.by_week_no = vec![20, -1];
+        rule.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+        rule.week_start = Some(Weekday::Sun);
+        event.recurrence = Some(rule);
+        store.add_event(event);
+        let text = serialize_store(&store);
+        assert!(text.contains("BYWEEKNO=20,-1"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, store);
+    }
+
+    #[test]
     fn reminder_repeat_suffix_and_old_shape() {
         // Plain alarms keep the original v1 record shape; a
         // repeating alarm appends count + interval seconds.

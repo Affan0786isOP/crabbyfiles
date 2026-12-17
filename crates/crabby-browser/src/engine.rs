@@ -28,7 +28,11 @@
 //!   fallbacks and cycle detection (CSS Variables 1: a cyclic or
 //!   unresolvable custom property is guaranteed-invalid, and a
 //!   declaration whose substitution fails is invalid at
-//!   computed-value time, i.e. `unset`); inherited text
+//!   computed-value time, i.e. `unset`); declaration-level
+//!   `calc()`/`min()`/`max()`/`clamp()` math (CSS Values 4
+//!   type rules, mixed length-percentage sums resolved at
+//!   layout; a `min`/`clamp` whose ordering needs the unknown
+//!   percentage basis is dropped, not approximated); inherited text
 //!   properties; box model
 //!   (margin/padding/width/height/max-width/border/background/
 //!   border-radius with elliptical/percentage radii, overlap
@@ -3830,11 +3834,14 @@ pub enum Clear {
 
 /// A `top`/`right`/`bottom`/`left` offset. Percentages resolve
 /// against the containing block (width for left/right, height
-/// for top/bottom) at layout time.
+/// for top/bottom) at layout time. `Calc` is a mixed
+/// length-percentage sum (`calc(50% - 10px)`): the two
+/// components stay separate until the basis is known.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Offset {
     Px(f32),
     Pct(f32),
+    Calc { px: f32, pct: f32 },
 }
 
 impl Offset {
@@ -3842,6 +3849,7 @@ impl Offset {
         match self {
             Offset::Px(px) => *px,
             Offset::Pct(pct) => basis * pct / 100.0,
+            Offset::Calc { px, pct } => px + basis * pct / 100.0,
         }
     }
 }
@@ -4395,6 +4403,59 @@ pub struct ComputedStyle {
     pub custom_properties: Vec<(String, Option<String>)>,
 }
 
+impl ComputedStyle {
+    /// Specified width resolved against the containing-block
+    /// width, when `width` was given. The px and percentage
+    /// components are both present for a mixed sum
+    /// (`width: calc(100% - 240px)`); a plain length sets only
+    /// `width`, a plain percentage only `width_pct`, as before.
+    pub fn used_width(&self, basis: f32) -> Option<f32> {
+        match (self.width, self.width_pct) {
+            // A calc() sum can resolve below zero
+            // (`calc(10% - 500px)`); the used width clamps at
+            // zero, per the property's range. A plain negative
+            // length keeps its pre-calc behavior.
+            (Some(px), Some(pct)) => Some((px + basis * pct / 100.0).max(0.0)),
+            (Some(px), None) => Some(px),
+            (None, Some(pct)) => Some((basis * pct / 100.0).max(0.0)),
+            (None, None) => None,
+        }
+    }
+
+    /// Specified `flex-basis` resolved against the flex
+    /// container's inner main size; same component split as
+    /// [`ComputedStyle::used_width`].
+    pub fn used_flex_basis(&self, basis: f32) -> Option<f32> {
+        match (self.flex_basis, self.flex_basis_pct) {
+            (Some(px), Some(pct)) => Some((px + basis * pct / 100.0).max(0.0)),
+            (Some(px), None) => Some(px),
+            (None, Some(pct)) => Some((basis * pct / 100.0).max(0.0)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Store a parsed length-percentage into a `(px, pct)` field
+/// pair: a plain percentage leaves the px field `None` (the
+/// pre-calc representation layout already understood), a mixed
+/// `calc()` sum sets both.
+fn store_length_pct(
+    px_field: &mut Option<f32>,
+    pct_field: &mut Option<f32>,
+    value: Option<(f32, f32)>,
+) {
+    match value {
+        Some((px, pct)) => {
+            *px_field = (pct == 0.0 || px != 0.0).then_some(px);
+            *pct_field = (pct != 0.0).then_some(pct);
+        }
+        None => {
+            *px_field = None;
+            *pct_field = None;
+        }
+    }
+}
+
 impl Default for ComputedStyle {
     fn default() -> Self {
         ComputedStyle {
@@ -4636,13 +4697,17 @@ fn parse_offset(v: &str, font_size: f32) -> Option<Offset> {
     if t == "auto" {
         return None;
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        return pct
-            .parse::<f32>()
-            .ok()
-            .map(|p| Offset::Pct(p.clamp(-400.0, 400.0)));
-    }
-    parse_length(&t, font_size).map(|px| Offset::Px(px.clamp(-4000.0, 4000.0)))
+    let (px, pct) = parse_length_pct(&t, font_size)?;
+    Some(if pct == 0.0 {
+        Offset::Px(px.clamp(-4000.0, 4000.0))
+    } else if px == 0.0 {
+        Offset::Pct(pct.clamp(-400.0, 400.0))
+    } else {
+        Offset::Calc {
+            px: px.clamp(-4000.0, 4000.0),
+            pct: pct.clamp(-400.0, 400.0),
+        }
+    })
 }
 
 fn parse_align(v: &str) -> Option<Align> {
@@ -4654,12 +4719,446 @@ fn parse_align(v: &str) -> Option<Align> {
     }
 }
 
-/// CSS length to px. `em`/`rem` relative to 16px root (approx),
-/// `%` handled by callers that know the containing width.
-fn parse_length(v: &str, font_size: f32) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
-    if v == "0" {
-        return Some(0.0);
+/// Split a declaration value into top-level whitespace-separated
+/// tokens, keeping parenthesised functions (`calc(1px + 2px)`)
+/// and quoted strings whole. Shorthand parsers use this instead
+/// of `split_whitespace`, which would shred a `calc()` sum.
+fn split_value_tokens(v: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    for (i, c) in v.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    start.get_or_insert(i);
+                }
+                '(' => {
+                    depth += 1;
+                    start.get_or_insert(i);
+                }
+                ')' => depth = (depth - 1).max(0),
+                c if c.is_whitespace() && depth == 0 => {
+                    if let Some(s) = start.take() {
+                        out.push(&v[s..i]);
+                    }
+                }
+                _ => {
+                    start.get_or_insert(i);
+                }
+            },
+        }
+    }
+    if let Some(s) = start {
+        out.push(&v[s..]);
+    }
+    out
+}
+
+/// One evaluated `calc()`-family value (CSS Values 4 math
+/// functions). A length-percentage sum stays as separate px
+/// and percentage components (`calc(100% - 240px)` is
+/// `{ px: -240.0, pct: 100.0 }`) until a caller that knows the
+/// percentage basis resolves it; that linearity is exactly
+/// what `calc()` addition/subtraction and scaling by a number
+/// preserve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CalcValue {
+    Number(f32),
+    LengthPct { px: f32, pct: f32 },
+}
+
+impl CalcValue {
+    fn is_finite(self) -> bool {
+        match self {
+            CalcValue::Number(n) => n.is_finite(),
+            CalcValue::LengthPct { px, pct } => px.is_finite() && pct.is_finite(),
+        }
+    }
+
+    fn add(self, rhs: CalcValue, sign: f32) -> Option<CalcValue> {
+        // Adding a number to a length-percentage is a type
+        // error in CSS (`calc(1px + 2)` is invalid), never a
+        // coercion.
+        let out = match (self, rhs) {
+            (CalcValue::Number(a), CalcValue::Number(b)) => CalcValue::Number(a + sign * b),
+            (CalcValue::LengthPct { px: a, pct: ap }, CalcValue::LengthPct { px: b, pct: bp }) => {
+                CalcValue::LengthPct {
+                    px: a + sign * b,
+                    pct: ap + sign * bp,
+                }
+            }
+            _ => return None,
+        };
+        out.is_finite().then_some(out)
+    }
+
+    fn scale(self, factor: f32) -> Option<CalcValue> {
+        let out = match self {
+            CalcValue::Number(n) => CalcValue::Number(n * factor),
+            CalcValue::LengthPct { px, pct } => CalcValue::LengthPct {
+                px: px * factor,
+                pct: pct * factor,
+            },
+        };
+        out.is_finite().then_some(out)
+    }
+}
+
+/// Bounded evaluator for declaration-level `calc()` / `min()` /
+/// `max()` / `clamp()`. Type rules follow CSS Values 4: `+`/`-`
+/// need matching types and whitespace on both sides (so
+/// `calc(100%-20px)` stays invalid, as in browsers), `*` needs
+/// a number on one side, `/` a non-zero number divisor, and
+/// `min`/`max`/`clamp` arguments must share a type. Units:
+/// px, em (the passed font size), rem (16px root, as elsewhere
+/// in this engine), pt/pc/in/cm/mm/q anchored at 96px per inch,
+/// vw at the engine's existing 1200px-viewport approximation,
+/// and `%` as the percentage component. Viewport-height and
+/// font-metric units (vh/vmin/vmax/ch/ex) have no basis in
+/// `parse_length`'s callers and are invalid here rather than
+/// approximated; media queries keep their own evaluator, which
+/// knows the real viewport.
+struct CalcParser {
+    chars: Vec<char>,
+    pos: usize,
+    font_size: f32,
+    depth: usize,
+}
+
+impl CalcParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    /// Skip whitespace; reports whether any was present (the
+    /// `+`/`-` whitespace rule needs to know).
+    fn skip_ws(&mut self) -> bool {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn parse_sum(&mut self) -> Option<CalcValue> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            let save = self.pos;
+            let ws_before = self.skip_ws();
+            let sign = match self.peek() {
+                Some('+') => 1.0,
+                Some('-') => -1.0,
+                _ => {
+                    self.pos = save;
+                    break;
+                }
+            };
+            self.pos += 1;
+            let ws_after = self.skip_ws();
+            if !ws_before || !ws_after {
+                return None;
+            }
+            let rhs = self.parse_term()?;
+            lhs = lhs.add(rhs, sign)?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<CalcValue> {
+        let mut lhs = self.parse_factor()?;
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    let rhs = self.parse_factor()?;
+                    lhs = match (lhs, rhs) {
+                        (CalcValue::Number(n), other) => other.scale(n)?,
+                        (other, CalcValue::Number(n)) => other.scale(n)?,
+                        // Two lengths (or a length and a
+                        // percentage) cannot multiply.
+                        _ => return None,
+                    };
+                }
+                Some('/') => {
+                    self.pos += 1;
+                    let rhs = self.parse_factor()?;
+                    let CalcValue::Number(divisor) = rhs else {
+                        return None;
+                    };
+                    if divisor == 0.0 {
+                        return None;
+                    }
+                    lhs = lhs.scale(1.0 / divisor)?;
+                }
+                _ => {
+                    self.pos = save;
+                    break;
+                }
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_factor(&mut self) -> Option<CalcValue> {
+        self.depth += 1;
+        if self.depth > 32 {
+            return None;
+        }
+        let out = self.parse_factor_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<CalcValue> {
+        self.skip_ws();
+        match self.peek()? {
+            '(' => {
+                self.pos += 1;
+                let value = self.parse_sum()?;
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(value)
+            }
+            '-' => {
+                self.pos += 1;
+                self.parse_factor()?.scale(-1.0)
+            }
+            '+' => {
+                self.pos += 1;
+                self.parse_factor()
+            }
+            c if c.is_ascii_alphabetic() => {
+                let start = self.pos;
+                while self
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    self.pos += 1;
+                }
+                let name: String = self.chars[start..self.pos].iter().collect();
+                // A function token has no space before `(`:
+                // `calc (1px)` is not a calc.
+                if self.peek() != Some('(') {
+                    return None;
+                }
+                self.pos += 1;
+                let mut args = vec![self.parse_sum()?];
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(',') {
+                        self.pos += 1;
+                        args.push(self.parse_sum()?);
+                        if args.len() > 16 {
+                            return None;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                match name.as_str() {
+                    "calc" if args.len() == 1 => Some(args[0]),
+                    "min" | "max" => pick_min_max(&args, name == "min"),
+                    "clamp" if args.len() == 3 => {
+                        // clamp(MIN, VAL, MAX) =
+                        // max(MIN, min(VAL, MAX)).
+                        let capped = pick_min_max(&args[1..3], true)?;
+                        pick_min_max(&[args[0], capped], false)
+                    }
+                    _ => None,
+                }
+            }
+            _ => self.parse_number_unit(),
+        }
+    }
+
+    fn parse_number_unit(&mut self) -> Option<CalcValue> {
+        let start = self.pos;
+        let mut seen_digit = false;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '.' {
+                seen_digit |= c.is_ascii_digit();
+                self.pos += 1;
+            } else if (c == 'e' || c == 'E')
+                && self.pos > start
+                && self.chars[self.pos - 1].is_ascii_digit()
+            {
+                // Exponent, only when digits follow the optional
+                // sign (so `1em` stays a unit).
+                let mut look = self.pos + 1;
+                if matches!(self.chars.get(look), Some('+' | '-')) {
+                    look += 1;
+                }
+                if self.chars.get(look).is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos = look;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if !seen_digit {
+            return None;
+        }
+        let number: String = self.chars[start..self.pos].iter().collect();
+        let amount: f32 = number.parse().ok()?;
+        if !amount.is_finite() {
+            return None;
+        }
+        let unit_start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '%')
+        {
+            self.pos += 1;
+        }
+        let unit: String = self.chars[unit_start..self.pos].iter().collect();
+        let value = match unit.as_str() {
+            "" => CalcValue::Number(amount),
+            "%" => CalcValue::LengthPct {
+                px: 0.0,
+                pct: amount,
+            },
+            _ => {
+                let scale = match unit.as_str() {
+                    "px" => 1.0,
+                    "em" => self.font_size,
+                    "rem" => 16.0,
+                    "pt" => 96.0 / 72.0,
+                    "pc" => 16.0,
+                    "in" => 96.0,
+                    "cm" => 96.0 / 2.54,
+                    "mm" => 96.0 / 25.4,
+                    "q" => 96.0 / 101.6,
+                    // Existing engine approximation: a 1200px
+                    // viewport (see parse_length history).
+                    "vw" => 12.0,
+                    _ => return None,
+                };
+                CalcValue::LengthPct {
+                    px: amount * scale,
+                    pct: 0.0,
+                }
+            }
+        };
+        value.is_finite().then_some(value)
+    }
+}
+
+/// `min()`/`max()` over same-typed arguments. Length-percentage
+/// arguments only reduce to one linear sum when the ordering
+/// does not depend on the unknown percentage basis: all
+/// percentage components equal (order by px), or all px
+/// components equal (order by percentage, for the non-negative
+/// bases layout uses). `min(50%, 200px)` therefore does not
+/// reduce here and the declaration is dropped, rather than
+/// guessing a basis; `clamp(200px, 50%, 600px)` likewise.
+fn pick_min_max(args: &[CalcValue], want_min: bool) -> Option<CalcValue> {
+    if args.iter().all(|a| matches!(a, CalcValue::Number(_))) {
+        let mut best = match args[0] {
+            CalcValue::Number(n) => n,
+            _ => unreachable!(),
+        };
+        for arg in &args[1..] {
+            if let CalcValue::Number(n) = arg {
+                best = if want_min { best.min(*n) } else { best.max(*n) };
+            }
+        }
+        return Some(CalcValue::Number(best));
+    }
+    let mut parts: Vec<(f32, f32)> = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            CalcValue::LengthPct { px, pct } => parts.push((*px, *pct)),
+            CalcValue::Number(_) => return None,
+        }
+    }
+    let same_pct = parts.iter().all(|p| p.1 == parts[0].1);
+    let same_px = parts.iter().all(|p| p.0 == parts[0].0);
+    if !same_pct && !same_px {
+        return None;
+    }
+    let key = |p: &(f32, f32)| if same_pct { p.0 } else { p.1 };
+    let mut best = parts[0];
+    for part in &parts[1..] {
+        if (want_min && key(part) < key(&best)) || (!want_min && key(part) > key(&best)) {
+            best = *part;
+        }
+    }
+    Some(CalcValue::LengthPct {
+        px: best.0,
+        pct: best.1,
+    })
+}
+
+/// Evaluate a whole declaration value that is a `calc()` /
+/// `min()` / `max()` / `clamp()` function. Anything else
+/// (including trailing tokens after the closing paren) is
+/// `None`.
+fn eval_calc(v: &str, font_size: f32) -> Option<CalcValue> {
+    let t = v.trim().to_ascii_lowercase();
+    if !["calc(", "min(", "max(", "clamp("]
+        .iter()
+        .any(|f| t.starts_with(f))
+    {
+        return None;
+    }
+    let mut parser = CalcParser {
+        chars: t.chars().collect(),
+        pos: 0,
+        font_size,
+        depth: 0,
+    };
+    let value = parser.parse_factor()?;
+    parser.skip_ws();
+    (parser.pos == parser.chars.len()).then_some(value)
+}
+
+/// CSS length-percentage to `(px, pct)` components: a plain
+/// length, a plain percentage, or a `calc()`-family sum mixing
+/// the two. Callers with a percentage basis (width, offsets,
+/// flex-basis) resolve `px + basis * pct / 100` at layout;
+/// callers without one use [`parse_length`], which rejects a
+/// non-zero percentage component instead of inventing a basis.
+fn parse_length_pct(v: &str, font_size: f32) -> Option<(f32, f32)> {
+    let t = v.trim().to_ascii_lowercase();
+    if t.contains('(') {
+        return match eval_calc(&t, font_size)? {
+            CalcValue::LengthPct { px, pct } => Some((px, pct)),
+            // calc(10) is a <number>, not a length.
+            CalcValue::Number(_) => None,
+        };
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        let pct: f32 = pct.parse().ok()?;
+        return pct.is_finite().then_some((0.0, pct));
+    }
+    // Plain length. `em` is relative to the passed font size,
+    // `rem` to the 16px root (approx, as before); a unitless
+    // value is accepted as px for legacy pages, as before.
+    if t == "0" {
+        return Some((0.0, 0.0));
     }
     for (suffix, factor) in [
         ("px", 1.0),
@@ -4667,39 +5166,44 @@ fn parse_length(v: &str, font_size: f32) -> Option<f32> {
         ("rem", 16.0),
         ("em", font_size),
         ("vw", 12.0),
+        ("pc", 16.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
     ] {
-        if let Some(num) = v.strip_suffix(suffix) {
-            return num.trim().parse::<f32>().ok().map(|n| n * factor);
+        if let Some(num) = t.strip_suffix(suffix) {
+            let px = num.trim().parse::<f32>().ok()? * factor;
+            return px.is_finite().then_some((px, 0.0));
         }
     }
-    v.parse::<f32>().ok()
+    let px: f32 = t.parse().ok()?;
+    px.is_finite().then_some((px, 0.0))
+}
+
+/// CSS length to px, for properties with no percentage basis
+/// in this engine (margin/padding/gap/border/font-size...).
+/// A `calc()` whose percentage component cancels out
+/// (`calc(50% - 50% + 10px)`) still resolves; one that does
+/// not is invalid here, never approximated.
+fn parse_length(v: &str, font_size: f32) -> Option<f32> {
+    let (px, pct) = parse_length_pct(v, font_size)?;
+    (pct == 0.0).then_some(px)
 }
 
 /// One `border-radius` component token: a non-negative
-/// length or percentage. `calc()` and other functions are
-/// outside the subset and reject the whole declaration, as
-/// a negative radius does in CSS.
+/// length or percentage, including a `calc()` that reduces to
+/// one or the other. A mixed sum (`calc(50% - 4px)`) cannot be
+/// stored as a single radius component and rejects the whole
+/// declaration, as a negative radius does in CSS.
 fn parse_radius_value(token: &str, font_size: f32) -> Option<RadiusValue> {
-    let t = token.trim().to_ascii_lowercase();
-    if t.is_empty() || t.contains('(') {
+    let (px, pct) = parse_length_pct(token, font_size)?;
+    if px < 0.0 || pct < 0.0 || (px != 0.0 && pct != 0.0) {
         return None;
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        let pct: f32 = pct.parse().ok()?;
-        if !pct.is_finite() || pct < 0.0 {
-            return None;
-        }
-        return Some(if pct == 0.0 {
-            RadiusValue::Zero
-        } else {
-            RadiusValue::Pct(pct.min(1000.0))
-        });
-    }
-    let px = parse_length(&t, font_size)?;
-    if !px.is_finite() || px < 0.0 {
-        return None;
-    }
-    Some(if px == 0.0 {
+    Some(if pct != 0.0 {
+        RadiusValue::Pct(pct.min(1000.0))
+    } else if px == 0.0 {
         RadiusValue::Zero
     } else {
         RadiusValue::Px(px.min(10000.0))
@@ -4726,15 +5230,30 @@ fn expand_radius_values(values: &[RadiusValue]) -> Option<[RadiusValue; 4]> {
 /// its neighbors (`10px/20px`). Any invalid token rejects
 /// the declaration whole, leaving earlier values in place.
 fn parse_border_radius(v: &str, font_size: f32) -> Option<BorderRadius> {
-    let mut sides = v.split('/');
-    let horizontal = sides.next()?;
-    let vertical = sides.next();
-    if sides.next().is_some() {
-        return None;
+    // The separating slash is at paren depth 0; a slash inside
+    // `calc(20px / 2)` is division, not the separator.
+    let mut depth = 0i32;
+    let mut slash: Option<usize> = None;
+    for (i, c) in v.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '/' if depth == 0 => {
+                if slash.is_some() {
+                    return None;
+                }
+                slash = Some(i);
+            }
+            _ => {}
+        }
     }
+    let (horizontal, vertical) = match slash {
+        Some(i) => (&v[..i], Some(&v[i + 1..])),
+        None => (v, None),
+    };
     let parse_side = |side: &str| -> Option<[RadiusValue; 4]> {
-        let values: Option<Vec<RadiusValue>> = side
-            .split_whitespace()
+        let values: Option<Vec<RadiusValue>> = split_value_tokens(side)
+            .iter()
             .map(|t| parse_radius_value(t, font_size))
             .collect();
         expand_radius_values(&values?)
@@ -4754,8 +5273,8 @@ fn parse_border_radius(v: &str, font_size: f32) -> Option<BorderRadius> {
 /// Parse a corner longhand: `<length-percentage>{1,2}`
 /// (horizontal, then vertical when present).
 fn parse_corner_radius(v: &str, font_size: f32) -> Option<(RadiusValue, RadiusValue)> {
-    let values: Option<Vec<RadiusValue>> = v
-        .split_whitespace()
+    let values: Option<Vec<RadiusValue>> = split_value_tokens(v)
+        .iter()
         .map(|t| parse_radius_value(t, font_size))
         .collect();
     match values?.as_slice() {
@@ -5239,7 +5758,13 @@ fn apply_declarations(
                     "large" => Some(18.0),
                     "x-large" => Some(24.0),
                     "xx-large" => Some(32.0),
-                    other => parse_length(other, style.font_size),
+                    // Percentages (plain or inside calc())
+                    // resolve against the inherited font size,
+                    // which style.font_size still holds here
+                    // unless an earlier font-size declaration
+                    // in this cascade already replaced it.
+                    other => parse_length_pct(other, style.font_size)
+                        .map(|(px, pct)| px + pct / 100.0 * style.font_size),
                 };
                 if let Some(size) = size {
                     style.font_size = size.clamp(8.0, 96.0);
@@ -5304,27 +5829,28 @@ fn apply_declarations(
             "padding-bottom" => set_side(&mut style.padding[2], v, style.font_size),
             "padding-left" => set_side(&mut style.padding[3], v, style.font_size),
             "width" => {
-                if let Some(pct) = v.trim().strip_suffix('%') {
-                    style.width_pct = pct.parse::<f32>().ok();
-                    style.width = None;
-                } else {
-                    style.width = parse_length(v, style.font_size);
-                    style.width_pct = None;
-                }
+                // Plain length, plain percentage, or a mixed
+                // calc() sum; `auto`/invalid clears both, as
+                // before.
+                let parsed = parse_length_pct(v, style.font_size);
+                store_length_pct(&mut style.width, &mut style.width_pct, parsed);
             }
             "max-width" => style.max_width = parse_length(v, style.font_size),
             "line-height" => {
                 let t = v.trim();
                 if let Ok(n) = t.parse::<f32>() {
                     style.line_height = n.clamp(0.8, 3.0);
-                } else if let Some(px) = parse_length(t, style.font_size) {
+                } else if let Some((px, pct)) = parse_length_pct(t, style.font_size) {
+                    // Percentage line-height is relative to the
+                    // element's own font size.
                     if style.font_size > 0.0 {
-                        style.line_height = (px / style.font_size).clamp(0.8, 3.0);
+                        let resolved = px + pct / 100.0 * style.font_size;
+                        style.line_height = (resolved / style.font_size).clamp(0.8, 3.0);
                     }
                 }
             }
             "border" | "border-top" | "border-bottom" => {
-                for token in v.split_whitespace() {
+                for token in split_value_tokens(v) {
                     if let Some(w) = parse_length(token, style.font_size) {
                         if w > 0.0 && w < 40.0 {
                             style.border_width = w;
@@ -5371,15 +5897,27 @@ fn apply_declarations(
                 }
             }
             "height" => {
-                if let Some(pct) = v.trim().strip_suffix('%') {
-                    style.height_pct = pct.parse::<f32>().ok();
-                    style.height = None;
-                } else if v.trim() == "auto" {
-                    style.height = None;
-                    style.height_pct = None;
-                } else {
-                    style.height = parse_length(v, style.font_size);
-                    style.height_pct = None;
+                // Layout does not yet resolve height
+                // percentages (no containing-block height is
+                // threaded through), so a value with a
+                // percentage component records the percentage
+                // and leaves the px height unset: storing the
+                // px part of `calc(100% - 10px)` alone would
+                // size the box at -10px. A pure-length calc()
+                // sizes the box normally.
+                match parse_length_pct(v, style.font_size) {
+                    Some((px, pct)) if pct == 0.0 => {
+                        style.height = Some(px);
+                        style.height_pct = None;
+                    }
+                    Some((_, pct)) => {
+                        style.height = None;
+                        style.height_pct = Some(pct);
+                    }
+                    None => {
+                        style.height = None;
+                        style.height_pct = None;
+                    }
                 }
             }
             "min-width" => style.min_width = parse_length(v, style.font_size),
@@ -5482,8 +6020,8 @@ fn apply_declarations(
                 }
             }
             "gap" => {
-                let parts: Vec<f32> = v
-                    .split_whitespace()
+                let parts: Vec<f32> = split_value_tokens(v)
+                    .iter()
                     .filter_map(|p| parse_length(p, style.font_size))
                     .collect();
                 if let Some(first) = parts.first() {
@@ -5533,7 +6071,7 @@ fn apply_declarations(
                     }
                     _ => {
                         let mut numbers = Vec::new();
-                        for token in t.split_whitespace() {
+                        for token in split_value_tokens(&t) {
                             if let Ok(n) = token.parse::<f32>() {
                                 numbers.push(n);
                             } else {
@@ -5685,8 +6223,8 @@ fn apply_declarations(
             "bottom" => style.offsets[2] = parse_offset(v, style.font_size),
             "left" => style.offsets[3] = parse_offset(v, style.font_size),
             "inset" => {
-                let parts: Vec<Option<Offset>> = v
-                    .split_whitespace()
+                let parts: Vec<Option<Offset>> = split_value_tokens(v)
+                    .iter()
                     .map(|p| parse_offset(p, style.font_size))
                     .collect();
                 style.offsets = match parts.len() {
@@ -5754,7 +6292,7 @@ fn apply_declarations(
                 // One component sets both axes, two set
                 // width then height; each is `none`, a length,
                 // or `auto <length>`.
-                let parts: Vec<&str> = v.split_whitespace().collect();
+                let parts: Vec<&str> = split_value_tokens(v);
                 let (w, h) = match parts.as_slice() {
                     [one] => {
                         let one = parse_contain_intrinsic(one, style.font_size);
@@ -5830,12 +6368,9 @@ fn apply_flex_basis(style: &mut ComputedStyle, v: &str) {
     if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("content") {
         style.flex_basis = None;
         style.flex_basis_pct = None;
-    } else if let Some(pct) = t.strip_suffix('%') {
-        style.flex_basis_pct = pct.parse::<f32>().ok();
-        style.flex_basis = None;
     } else {
-        style.flex_basis = parse_length(t, style.font_size);
-        style.flex_basis_pct = None;
+        let parsed = parse_length_pct(t, style.font_size);
+        store_length_pct(&mut style.flex_basis, &mut style.flex_basis_pct, parsed);
     }
 }
 
@@ -5872,12 +6407,28 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
                 break;
             };
             let args = &inner[..close];
-            let upper = args.rsplit(',').next().unwrap_or("1fr").trim();
+            // Upper bound after the top-level comma; a comma
+            // inside a nested min()/clamp() is not the split.
+            let mut depth = 0i32;
+            let mut upper = args.trim();
+            for (i, c) in args.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => upper = args[i + 1..].trim(),
+                    _ => {}
+                }
+            }
             out.push(parse_track(upper, font_size));
             rest = inner[close + 1..].trim_start();
             continue;
         }
-        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        // One track token; whitespace inside a calc() sum does
+        // not end it.
+        let token_end = split_value_tokens(rest)
+            .first()
+            .map(|t| t.len())
+            .unwrap_or(rest.len());
         let token = &rest[..token_end];
         if !token.starts_with('[') {
             // Named lines `[name]` are skipped.
@@ -5987,12 +6538,13 @@ fn parse_track(token: &str, font_size: f32) -> TrackSize {
     if let Some(fr) = t.strip_suffix("fr") {
         return TrackSize::Fr(fr.parse::<f32>().unwrap_or(1.0).clamp(0.0, 100.0));
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        return TrackSize::Pct(pct.parse::<f32>().unwrap_or(0.0).clamp(0.0, 400.0));
-    }
-    match parse_length(&t, font_size) {
-        Some(px) => TrackSize::Px(px.max(0.0)),
-        None => TrackSize::Auto,
+    // Plain percentage, or a calc() reducing to a pure length
+    // or pure percentage. A mixed sum has no TrackSize form
+    // and degrades to auto, like other out-of-subset tracks.
+    match parse_length_pct(&t, font_size) {
+        Some((px, pct)) if pct == 0.0 => TrackSize::Px(px.max(0.0)),
+        Some((px, pct)) if px == 0.0 => TrackSize::Pct(pct.clamp(0.0, 400.0)),
+        _ => TrackSize::Auto,
     }
 }
 
@@ -6003,7 +6555,7 @@ fn set_side(side: &mut f32, v: &str, font_size: f32) {
 }
 
 fn apply_box(box4: &mut [f32; 4], auto_lr: &mut bool, v: &str, font_size: f32) {
-    let parts: Vec<&str> = v.split_whitespace().collect();
+    let parts: Vec<&str> = split_value_tokens(v);
     let vals: Vec<f32> = parts
         .iter()
         .map(|p| {
@@ -7755,10 +8307,8 @@ impl Ctx<'_> {
             // Desired content-box width; avail_w stays the
             // containing-block width so percentage widths and
             // offsets inside resolve against it.
-            let content_w = if let Some(w) = style.width {
+            let content_w = if let Some(w) = style.used_width(cb_w) {
                 w
-            } else if let Some(pct) = style.width_pct {
-                cb_w * pct / 100.0
             } else if let (Some(l), Some(r)) = (left, right) {
                 (cb_w - l - r - margins_lr - padding_lr).max(20.0)
             } else {
@@ -7994,11 +8544,8 @@ impl Ctx<'_> {
         // overflow clips cut and what scrollable-overflow /
         // root horizontal scroll ranges measure. Flex/grid/
         // float/abspos sizing still imposes `forced_w` below.
-        if let Some(w) = style.width {
+        if let Some(w) = style.used_width(avail_w) {
             content_w = w;
-        }
-        if let Some(pct) = style.width_pct {
-            content_w = avail_w * pct / 100.0;
         }
         if let Some(max) = style.max_width {
             content_w = content_w.min(max);
@@ -8412,10 +8959,8 @@ impl Ctx<'_> {
                             + child_style.padding[3]
                             + child_style.border_width * 2.0;
                         let margins_lr = child_style.margin[1] + child_style.margin[3];
-                        let content_w = if let Some(cw) = child_style.width {
+                        let content_w = if let Some(cw) = child_style.used_width(w) {
                             cw
-                        } else if let Some(pct) = child_style.width_pct {
-                            w * pct / 100.0
                         } else if child_el.tag == "img" {
                             self.image_atomic(child_el, &child_style).w
                         } else {
@@ -8847,11 +9392,15 @@ impl Ctx<'_> {
         avail: f32,
     ) -> f32 {
         let style = computed_style(self.doc, path, parent);
-        if let Some(w) = style.width {
-            return w + style.padding[1] + style.padding[3];
-        }
-        if let Some(pct) = style.width_pct {
-            return avail * pct / 100.0;
+        if let Some(w) = style.used_width(avail) {
+            // A px component carries its padding with it (the
+            // pre-calc plain-length behavior); a pure
+            // percentage did not, and still does not.
+            return if style.width.is_some() {
+                w + style.padding[1] + style.padding[3]
+            } else {
+                w
+            };
         }
         // Size/inline-size containment: intrinsic inline size
         // is determined as if the element had no content
@@ -9147,14 +9696,10 @@ impl Ctx<'_> {
         let mut bases: Vec<f32> = items
             .iter()
             .map(|item| {
-                let base = if let Some(b) = item.style.flex_basis {
+                let base = if let Some(b) = item.style.used_flex_basis(w) {
                     b
-                } else if let Some(pct) = item.style.flex_basis_pct {
-                    w * pct / 100.0
-                } else if let Some(cw) = item.style.width {
+                } else if let Some(cw) = item.style.used_width(w) {
                     cw
-                } else if let Some(pct) = item.style.width_pct {
-                    w * pct / 100.0
                 } else {
                     match item.el {
                         Some(child_el) => self.intrinsic_width(child_el, &item.path, style, w),
@@ -10586,14 +11131,16 @@ impl Ctx<'_> {
             let padding_lr = style.padding[1] + style.padding[3];
             let border_lr = style.border_width * 2.0;
             let margin_lr = style.margin[1] + style.margin[3];
-            let (avail_w, forced_w) = if let Some(w) = style.width {
+            let (avail_w, forced_w) = if let (Some(w), None) = (style.width, style.width_pct) {
                 (w + padding_lr + border_lr + margin_lr, None)
-            } else if let Some(pct) = style.width_pct {
+            } else if let Some(content) = style.used_width(self.viewport_w) {
                 // Percentage against the containing block;
                 // collection does not know it yet, so the
                 // viewport stands in (labeled approximation,
-                // exact for top-level inline-blocks).
-                let content = (self.viewport_w * pct / 100.0).max(20.0);
+                // exact for top-level inline-blocks). A mixed
+                // calc() sum resolves its px part exactly and
+                // its percentage part against the viewport.
+                let content = content.max(20.0);
                 (content + padding_lr + border_lr + margin_lr, Some(content))
             } else {
                 // Shrink-to-fit, estimated like flex/grid items.
@@ -14755,6 +15302,173 @@ mod tests {
     }
 
     #[test]
+    fn calc_math_functions_in_declarations() {
+        // Evaluator: arithmetic, nesting, units, type rules.
+        assert_eq!(parse_length("calc(10px + 2 * 3px)", 16.0), Some(16.0));
+        assert_eq!(parse_length("calc((10px + 6px) / 2)", 16.0), Some(8.0));
+        assert_eq!(parse_length("calc(1rem + 0.5em)", 20.0), Some(26.0));
+        assert_eq!(parse_length("calc(1in - 24px)", 16.0), Some(72.0));
+        assert_eq!(parse_length("calc(-1 * 4px)", 16.0), Some(-4.0));
+        assert_eq!(
+            parse_length("min(300px, calc(180px + 60px))", 16.0),
+            Some(240.0)
+        );
+        assert_eq!(parse_length("max(10px, 2rem, 12px)", 16.0), Some(32.0));
+        assert_eq!(parse_length("clamp(220px, 34vw, 520px)", 16.0), Some(408.0));
+        assert_eq!(parse_length("clamp(220px, 10vw, 520px)", 16.0), Some(220.0));
+        // Mixed length-percentage stays split until layout.
+        assert_eq!(
+            parse_length_pct("calc(100% - 240px)", 16.0),
+            Some((-240.0, 100.0))
+        );
+        assert_eq!(
+            parse_length_pct("calc((50% + 10px) * 2)", 16.0),
+            Some((20.0, 100.0))
+        );
+        // A percentage that cancels resolves even with no basis.
+        assert_eq!(parse_length("calc(50% - 50% + 10px)", 16.0), Some(10.0));
+        // Same-percentage min() ordering is basis-independent.
+        assert_eq!(
+            parse_length_pct("min(calc(50% - 10px), calc(50% + 10px))", 16.0),
+            Some((-10.0, 50.0))
+        );
+        // Type errors and malformed sums are invalid, never
+        // coerced or approximated.
+        for bad in [
+            "calc(1px + 2)",    // length + number
+            "calc(2px * 3px)",  // length * length
+            "calc(10px / 2px)", // divide by a length
+            "calc(10px / 0)",   // divide by zero
+            "calc(100%-20px)",  // + / - need whitespace
+            "calc(100% -20px)",
+            "calc (10px)",     // function token has no space
+            "calc(10px) 20px", // trailing token
+            "calc(10)",        // a number is not a length
+            "calc(10vh)",      // no viewport-height basis here
+            "min(50%, 200px)", // ordering needs the basis
+            "clamp(200px, 50%, 600px)",
+            "calc(10px + )",
+            "calc()",
+        ] {
+            assert_eq!(parse_length_pct(bad, 16.0), None, "{bad}");
+        }
+        // Depth cap: deeply nested calc() is invalid, not a
+        // stack overflow.
+        let deep = format!("calc({}1px{})", "(".repeat(64), ")".repeat(64));
+        assert_eq!(parse_length(&deep, 16.0), None);
+
+        // Declarations: width/offset/flex-basis keep both
+        // components; shorthands keep calc() tokens whole;
+        // var() substitutes into the sum.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "--sidebar: 180px; width: calc(100% - var(--sidebar)); \
+                 left: calc(50% - 90px); flex-basis: calc(33% - 8px); \
+                 margin: calc(2 * 5px) calc(1rem + 4px); \
+                 padding: calc(0.5rem + 6px); gap: calc(8px + 4px) 6px; \
+                 border: calc(1px + 1px) solid red; \
+                 border-radius: calc(6px + 6px) / calc(20px / 2); \
+                 font-size: calc(1rem + 2px); line-height: calc(100% + 50%)",
+            ),
+            &[],
+        );
+        assert_eq!((style.width, style.width_pct), (Some(-180.0), Some(100.0)));
+        assert_eq!(style.used_width(900.0), Some(720.0));
+        assert_eq!(
+            style.offsets[3],
+            Some(Offset::Calc {
+                px: -90.0,
+                pct: 50.0
+            })
+        );
+        assert_eq!(style.offsets[3].unwrap().resolve(900.0), 360.0);
+        assert_eq!(style.used_flex_basis(900.0), Some(289.0));
+        assert_eq!(style.margin, [10.0, 20.0, 10.0, 20.0]);
+        assert_eq!(style.padding, [14.0, 14.0, 14.0, 14.0]);
+        assert_eq!((style.gap_row, style.gap_col), (12.0, 6.0));
+        assert_eq!(style.border_width, 2.0);
+        assert_eq!(
+            style.border_radius.corners[0],
+            (RadiusValue::Px(12.0), RadiusValue::Px(10.0))
+        );
+        assert_eq!(style.font_size, 18.0);
+        assert_eq!(style.line_height, 1.5);
+
+        // inset shorthand with a mixed sum; plain values keep
+        // their pre-calc representation.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations("inset: calc(10% + 5px) 20px; width: 50%"),
+            &[],
+        );
+        assert_eq!(style.offsets[0], Some(Offset::Calc { px: 5.0, pct: 10.0 }));
+        assert_eq!(style.offsets[1], Some(Offset::Px(20.0)));
+        assert_eq!((style.width, style.width_pct), (None, Some(50.0)));
+        // A mixed sum resolving below zero clamps at zero.
+        style.width = Some(-500.0);
+        style.width_pct = Some(10.0);
+        assert_eq!(style.used_width(900.0), Some(0.0));
+        // Height percentages are recorded, not resolved: the
+        // px part of a mixed sum must not size the box alone.
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations("height: calc(100% - 10px)"),
+            &[],
+        );
+        assert_eq!((style.height, style.height_pct), (None, Some(100.0)));
+        apply_declarations(
+            &mut style,
+            &parse_declarations("height: calc(40px + 10px)"),
+            &[],
+        );
+        assert_eq!((style.height, style.height_pct), (Some(50.0), None));
+
+        // Grid tracks: calc() token with spaces, pure-percentage
+        // calc(), and a minmax() whose upper bound contains a
+        // nested comma.
+        assert_eq!(
+            parse_tracks("calc(120px + 40px) calc(25% + 0px) 1fr", 16.0),
+            vec![
+                TrackSize::Px(160.0),
+                TrackSize::Pct(25.0),
+                TrackSize::Fr(1.0)
+            ]
+        );
+        assert_eq!(
+            parse_tracks("minmax(100px, min(300px, 240px)) 1fr", 16.0),
+            vec![TrackSize::Px(240.0), TrackSize::Fr(1.0)]
+        );
+
+        // Layout: a mixed width resolves against the containing
+        // block (900px viewport, body margin 0), and a relative
+        // calc() offset shifts the painted box.
+        let layout = laid_out_vp(
+            "<html><head><style>body{margin:0}\
+             .a{width:calc(100% - 200px);height:40px;background:rgb(18,52,86)}\
+             .b{position:relative;left:calc(50% - 50px);width:100px;height:40px;\
+                background:rgb(86,52,18)}\
+             </style></head><body><div class=\"a\"></div><div class=\"b\"></div></body></html>",
+            900.0,
+            800.0,
+            &ScrollState::default(),
+        );
+        let a = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { w, color, .. } if *color == CssColor::rgb(18, 52, 86) => Some(*w),
+            _ => None,
+        });
+        assert_eq!(a, Some(700.0), "calc(100% - 200px) of 900px");
+        let b = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { x, color, .. } if *color == CssColor::rgb(86, 52, 18) => Some(*x),
+            _ => None,
+        });
+        assert_eq!(b, Some(400.0), "left: calc(50% - 50px) of 900px");
+    }
+
+    #[test]
     fn contain_paint_clips_to_padding_box_without_scroller() {
         // Paint containment: oversized kid clipped to the
         // padding box (border excluded), no scroll box, and
@@ -15849,11 +16563,14 @@ mod tests {
             parse_corner_radius("12px 6px", 16.0),
             Some((px(12.0), px(6.0)))
         );
-        // Invalid declarations reject whole.
+        // Invalid declarations reject whole. A calc() that
+        // reduces to one component is valid now; a mixed
+        // length-percentage sum is not storable as one radius.
+        assert!(parse_border_radius("calc(10px)", 16.0).is_some());
         for bad in [
             "-4px",
             "10px 20px 30px 40px 50px",
-            "calc(10px)",
+            "calc(50% - 4px)",
             "10px /",
             "/ 10px",
             "10px / 20px / 30px",
