@@ -1,14 +1,18 @@
-//! Opus SILK/Hybrid LP-layer parsing, stage 1 (RFC 6716
-//! §4.2.2–§4.2.7.5.1): config derivation, header bits (VAD +
+//! Opus SILK/Hybrid LP-layer parsing, stages 1-2 (RFC 6716
+//! §4.2.2–§4.2.7.7): config derivation, header bits (VAD +
 //! LBRR flags), per-frame LBRR flags, stereo prediction
 //! weights and mid-only flag, and the first SILK frame's
-//! indices through frame type, subframe gains, and the
-//! normalized-LSF stage-1 index.
+//! indices through frame type, subframe gains, normalized-LSF
+//! stage-1 + stage-2 residuals (with backwards-prediction
+//! residual dequantization), LSF interpolation factor, pitch
+//! lag/contour, LTP periodicity/filter indices and taps,
+//! LTP scaling, and the LCG seed.
 //!
-//! What is not here: LSF stage-2 residuals and reconstruction,
-//! pitch/LTP parameters, excitation (shell) decoding, LPC/LTP
-//! synthesis, stereo unmixing, resampling, and the Hybrid
-//! CELT high band. Only the first SILK frame's indices are
+//! What is not here: LSF reconstruction from the stage-1
+//! codebook vectors (Tables 23-24) and stabilization,
+//! LSF-to-LPC conversion, excitation (shell) decoding,
+//! LPC/LTP synthesis, stereo unmixing, resampling, and the
+//! Hybrid CELT high band. Only the first SILK frame's indices are
 //! reachable without excitation decoding, because every
 //! later frame's indices follow the previous frame's
 //! excitation in the range-coded stream. Nothing here makes
@@ -18,9 +22,11 @@
 //! Table provenance: every PDF below is transcribed from
 //! RFC 6716 §4.2 (Tables 4, 6–14), the same normative-spec
 //! source as the CELT tables in [`crate::celt`]. No reference
-//! (BSD) or other implementation tables were copied. The
-//! remaining SILK stages need the much larger LSF/LTP/
-//! excitation tables (RFC Tables 15–52); whether to
+//! (BSD) or other implementation tables were copied. Stage 2
+//! adds Tables 15-22 and 26, 29-43 on the same basis. The
+//! remaining SILK stages need the stage-1 LSF codebook
+//! vectors (Tables 23-24), stabilization/cosine tables
+//! (25, 27-28), and excitation tables (44-52); whether to
 //! transcribe those from the RFC or seek another provenance
 //! is a coordinator decision, flagged like the AAC Huffman
 //! tables.
@@ -112,6 +118,349 @@ const LSF_STAGE1_PDF: [[[u16; 32]; 2]; 2] = [
     ],
 ];
 
+/// LSF stage-2 PDFs (RFC Tables 15-16), `[wideband][codebook]`;
+/// symbol - 4 is the residual index, +/-4 escapes via Table 19.
+const LSF_STAGE2_PDF: [[[u16; 9]; 8]; 2] = [
+    [
+        [1, 1, 1, 15, 224, 11, 1, 1, 1],
+        [1, 1, 2, 34, 183, 32, 1, 1, 1],
+        [1, 1, 4, 42, 149, 55, 2, 1, 1],
+        [1, 1, 8, 52, 123, 61, 8, 1, 1],
+        [1, 3, 16, 53, 101, 74, 6, 1, 1],
+        [1, 3, 17, 55, 90, 73, 15, 1, 1],
+        [1, 7, 24, 53, 74, 67, 26, 3, 1],
+        [1, 1, 18, 63, 78, 58, 30, 6, 1],
+    ],
+    [
+        [1, 1, 1, 9, 232, 9, 1, 1, 1],
+        [1, 1, 2, 28, 186, 35, 1, 1, 1],
+        [1, 1, 3, 42, 152, 53, 2, 1, 1],
+        [1, 1, 10, 49, 126, 65, 2, 1, 1],
+        [1, 4, 19, 48, 100, 77, 5, 1, 1],
+        [1, 1, 14, 54, 100, 72, 12, 1, 1],
+        [1, 1, 15, 61, 87, 61, 25, 4, 1],
+        [1, 7, 21, 50, 77, 81, 17, 1, 1],
+    ],
+];
+/// LSF stage-2 codebook selection (RFC Tables 17-18): one
+/// letter per coefficient, a-h for NB/MB, i-p for WB, indexed
+/// by stage-1 index. (Table 17's row 6 is mislabelled "g" in
+/// the RFC; it is I1 = 6.)
+const LSF_STAGE2_SELECT_NB: [&str; 32] = [
+    "aaaaaaaaaa",
+    "bdbccbcbbb",
+    "cbbbbbbbbb",
+    "bccccbcbbb",
+    "cddddccccc",
+    "afddccccbb",
+    "accccccccb",
+    "cdgeeeefef",
+    "ceffefegee",
+    "ceehfefefe",
+    "eddcdccccc",
+    "bffgefefff",
+    "chegffffff",
+    "chfffffgfe",
+    "ddfeefeeff",
+    "cddffeeeff",
+    "ceegfeffff",
+    "cfegffffef",
+    "chefffffff",
+    "cfeghgfgfe",
+    "dghegffgef",
+    "chgeeeeeff",
+    "effeggfgef",
+    "cfgefgffef",
+    "efffdheffe",
+    "cddefeefef",
+    "cdcddeeddd",
+    "bbbccccdcc",
+    "effgggfgef",
+    "dffeeeeddc",
+    "cfdhffeeff",
+    "eefefgfgfe",
+];
+const LSF_STAGE2_SELECT_WB: [&str; 32] = [
+    "iiiiiiiiiiiiiiii",
+    "klllllkkkkkjjjil",
+    "knnlpmmnknmnnmll",
+    "ikjkkjjjjjiiiiij",
+    "ionmompnmmmnnmml",
+    "ilnnmllnllllllkm",
+    "iiiiiiiiiiiiiiii",
+    "ikolpknlmnnnlmll",
+    "iokoomnmonmmnlll",
+    "kjiiiiiiiiiiiiii",
+    "ijiiiiiiiiiiiiij",
+    "kklmnlllllllkkjl",
+    "kkllmllllllllkjl",
+    "lmmmommnlnmmnmlm",
+    "iomnmpnkonpmmlnl",
+    "ijijjjjjjjiiiiji",
+    "jonpnmnnnlnmlmlm",
+    "jllmnmnnnnnlnnlm",
+    "kllkkklkjkjkjjjm",
+    "iklnllkkjjiiiiii",
+    "lmlnllkkjjjjjkkm",
+    "kolppmnmnlnllkll",
+    "klnlooolnlmlnnlm",
+    "jllmmmmmmlnjjjjj",
+    "knloompmmnlmmlll",
+    "iojjiiiiiiiiiiii",
+    "ioolnnknnlmppmmm",
+    "llplnmlllkklllkl",
+    "iijiiikjkjkkjjjj",
+    "ilklnllklkjiijij",
+    "lnnmpnllklkkjiji",
+    "klnlmlllkjkomiii",
+];
+/// LSF index extension PDF (RFC Table 19).
+const LSF_EXT_PDF: [u16; 7] = [156, 60, 24, 9, 4, 2, 1];
+/// LSF prediction weights Q8 (RFC Table 20): columns A, B for
+/// NB/MB coefficients 0..=8, C, D for WB coefficients 0..=14.
+const LSF_PRED_Q8: [[i32; 15]; 4] = [
+    [
+        179, 138, 140, 148, 151, 149, 153, 151, 163, 0, 0, 0, 0, 0, 0,
+    ],
+    [116, 67, 82, 59, 92, 72, 100, 89, 92, 0, 0, 0, 0, 0, 0],
+    [
+        175, 148, 160, 176, 178, 173, 174, 164, 177, 174, 196, 182, 198, 192, 182,
+    ],
+    [
+        68, 62, 66, 60, 72, 117, 85, 90, 118, 136, 151, 142, 160, 142, 155,
+    ],
+];
+/// Prediction-weight selection (RFC Tables 21-22), A/B or C/D
+/// per coefficient, indexed by stage-1 index.
+const LSF_PRED_SELECT_NB: [&str; 32] = [
+    "ABAAAAAAA",
+    "BAAAAAAAA",
+    "AAAAAAAAA",
+    "BBBAAAABA",
+    "ABAAAAAAA",
+    "ABAAAAAAA",
+    "BABBAAABA",
+    "ABBAABBAA",
+    "AABBABABB",
+    "AABBAABBB",
+    "AAAAAAAAA",
+    "ABABBBBBA",
+    "ABABBBBBA",
+    "ABBBBBBBA",
+    "BABBBBBBB",
+    "ABBBBABAB",
+    "AABBABABA",
+    "AABBBABAB",
+    "ABABAAABA",
+    "AABABABAB",
+    "ABBABABAB",
+    "AABBAABAB",
+    "AAAAABBBB",
+    "AABBABBAB",
+    "AAABAABAB",
+    "ABBBBBBBA",
+    "AAAAAAAAA",
+    "AAAAAAAAA",
+    "AABAABABA",
+    "BAAABAAAA",
+    "AAABABABA",
+    "BABBABBBB",
+];
+const LSF_PRED_SELECT_WB: [&str; 32] = [
+    "CCCCCCCCCCCCCCD",
+    "CCCCCCCCCCCCCCC",
+    "CCDCCDDDCDDDDCC",
+    "CCCCCCCCCCCCDCC",
+    "CDDCDCDDCDDDDDC",
+    "CCDCCCCCCCCCCCC",
+    "DCCCCCCCCCCDCDC",
+    "CDDCCCDCDDDCDCD",
+    "CDCDDCDCDCDDDDD",
+    "CCCCCCCCCCCCCCD",
+    "CDCCCCCCCCCCCCC",
+    "CCDCDDDDDDDCCDC",
+    "CCDCDCCDDDDCCDC",
+    "CCCCDDCDCDDDDCC",
+    "CDCCDCDCDDDCDDD",
+    "CCDDCCCCCCCCDDC",
+    "CDDCDCDDDDDCDCC",
+    "CCDCCCCDCCDDDCC",
+    "CCCCCCCCCCCCCCD",
+    "CCCCCCCCCCCCDCC",
+    "CCCCCCCCCCCCCCC",
+    "CDCDCDDCDDCDDDC",
+    "CCDDDDCDDCCDDCC",
+    "CCDCDCCCDCCCDCC",
+    "CCCDDCDCDDDDDDD",
+    "CCCCCCCCCCCCCCD",
+    "CDDCCCDDCCDDDDD",
+    "CCCCCDCCCDCDDDC",
+    "CCCCCCCCCCCCCCD",
+    "CCCCCCCCCCCCCCD",
+    "DCCCCCCCCCCDCCC",
+    "CCDCCDDDCCDCCDC",
+];
+/// LSF interpolation factor PDF (RFC Table 26), 20 ms only.
+const LSF_INTERP_PDF: [u16; 5] = [13, 22, 29, 11, 181];
+/// Pitch lag high-part PDF (RFC Table 29).
+const PITCH_LAG_HIGH_PDF: [u16; 32] = [
+    3, 3, 6, 11, 21, 30, 32, 19, 11, 10, 12, 13, 13, 12, 11, 9, 8, 7, 6, 4, 2, 2, 2, 1, 1, 1, 1, 1,
+    1, 1, 1, 1,
+];
+/// Pitch contour PDFs (RFC Table 32): [NB10, NB20, MBWB10, MBWB20].
+const PITCH_CONTOUR_PDF: [&[u16]; 4] = [
+    &[143, 50, 63],
+    &[68, 12, 21, 17, 19, 22, 30, 24, 17, 16, 10],
+    &[91, 46, 39, 19, 14, 12, 8, 7, 6, 5, 5, 4],
+    &[
+        33, 22, 18, 16, 15, 14, 14, 13, 13, 10, 9, 9, 8, 6, 6, 6, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2,
+        2, 2, 2, 1, 1, 1, 1,
+    ],
+];
+/// Pitch contour offsets (RFC Tables 33-36), same order.
+const PITCH_CONTOUR_NB10: [[i32; 2]; 3] = [[0, 0], [1, 0], [0, 1]];
+const PITCH_CONTOUR_NB20: [[i32; 4]; 11] = [
+    [0, 0, 0, 0],
+    [2, 1, 0, -1],
+    [-1, 0, 1, 2],
+    [-1, 0, 0, 1],
+    [-1, 0, 0, 0],
+    [0, 0, 0, 1],
+    [0, 0, 1, 1],
+    [1, 1, 0, 0],
+    [1, 0, 0, 0],
+    [0, 0, 0, -1],
+    [1, 0, 0, -1],
+];
+const PITCH_CONTOUR_MBWB10: [[i32; 2]; 12] = [
+    [0, 0],
+    [0, 1],
+    [1, 0],
+    [-1, 1],
+    [1, -1],
+    [-1, 2],
+    [2, -1],
+    [-2, 2],
+    [2, -2],
+    [-2, 3],
+    [3, -2],
+    [-3, 3],
+];
+const PITCH_CONTOUR_MBWB20: [[i32; 4]; 34] = [
+    [0, 0, 0, 0],
+    [0, 0, 1, 1],
+    [1, 1, 0, 0],
+    [-1, 0, 0, 0],
+    [0, 0, 0, 1],
+    [1, 0, 0, 0],
+    [-1, 0, 0, 1],
+    [0, 0, 0, -1],
+    [-1, 0, 1, 2],
+    [1, 0, 0, -1],
+    [-2, -1, 1, 2],
+    [2, 1, 0, -1],
+    [-2, 0, 0, 2],
+    [-2, 0, 1, 3],
+    [2, 1, -1, -2],
+    [-3, -1, 1, 3],
+    [2, 0, 0, -2],
+    [3, 1, 0, -2],
+    [-3, -1, 2, 4],
+    [-4, -1, 1, 4],
+    [3, 1, -1, -3],
+    [-4, -1, 2, 5],
+    [4, 2, -1, -3],
+    [4, 1, -1, -4],
+    [-5, -1, 2, 6],
+    [5, 2, -1, -4],
+    [-6, -2, 2, 6],
+    [-5, -2, 2, 5],
+    [6, 2, -1, -5],
+    [-7, -2, 3, 8],
+    [6, 2, -2, -6],
+    [5, 2, -2, -5],
+    [8, 3, -2, -7],
+    [-9, -3, 3, 9],
+];
+/// LTP periodicity PDF (RFC Table 37) and filter PDFs (Table 38).
+const LTP_PERIODICITY_PDF: [u16; 3] = [77, 80, 99];
+const LTP_FILTER_PDF: [&[u16]; 3] = [
+    &[185, 15, 13, 13, 9, 9, 6, 6],
+    &[57, 34, 21, 20, 15, 13, 12, 13, 10, 10, 9, 10, 9, 8, 7, 8],
+    &[
+        15, 16, 14, 12, 12, 12, 11, 11, 11, 10, 9, 9, 9, 9, 8, 8, 8, 8, 7, 7, 6, 6, 5, 4, 5, 4, 4,
+        4, 3, 4, 3, 2,
+    ],
+];
+/// LTP 5-tap filter codebooks Q7 (RFC Tables 39-41).
+const LTP_TAPS: [&[[i32; 5]]; 3] = [
+    &[
+        [4, 6, 24, 7, 5],
+        [0, 0, 2, 0, 0],
+        [12, 28, 41, 13, -4],
+        [-9, 15, 42, 25, 14],
+        [1, -2, 62, 41, -9],
+        [-10, 37, 65, -4, 3],
+        [-6, 4, 66, 7, -8],
+        [16, 14, 38, -3, 33],
+    ],
+    &[
+        [13, 22, 39, 23, 12],
+        [-1, 36, 64, 27, -6],
+        [-7, 10, 55, 43, 17],
+        [1, 1, 8, 1, 1],
+        [6, -11, 74, 53, -9],
+        [-12, 55, 76, -12, 8],
+        [-3, 3, 93, 27, -4],
+        [26, 39, 59, 3, -8],
+        [2, 0, 77, 11, 9],
+        [-8, 22, 44, -6, 7],
+        [40, 9, 26, 3, 9],
+        [-7, 20, 101, -7, 4],
+        [3, -8, 42, 26, 0],
+        [-15, 33, 68, 2, 23],
+        [-2, 55, 46, -2, 15],
+        [3, -1, 21, 16, 41],
+    ],
+    &[
+        [-6, 27, 61, 39, 5],
+        [-11, 42, 88, 4, 1],
+        [-2, 60, 65, 6, -4],
+        [-1, -5, 73, 56, 1],
+        [-9, 19, 94, 29, -9],
+        [0, 12, 99, 6, 4],
+        [8, -19, 102, 46, -13],
+        [3, 2, 13, 3, 2],
+        [9, -21, 84, 72, -18],
+        [-11, 46, 104, -22, 8],
+        [18, 38, 48, 23, 0],
+        [-16, 70, 83, -21, 11],
+        [5, -11, 117, 22, -8],
+        [-6, 23, 117, -12, 3],
+        [3, -8, 95, 28, 4],
+        [-10, 15, 77, 60, -15],
+        [-1, 4, 124, 2, -4],
+        [3, 38, 84, 24, -25],
+        [2, 13, 42, 13, 31],
+        [21, -4, 56, 46, -1],
+        [-1, 35, 79, -13, 19],
+        [-7, 65, 88, -9, -14],
+        [20, 4, 81, 49, -29],
+        [20, 0, 75, 3, -17],
+        [5, -9, 44, 92, -8],
+        [1, -3, 22, 69, 31],
+        [-6, 95, 41, -12, 5],
+        [39, 67, 16, -4, 1],
+        [0, -6, 120, 55, -36],
+        [-13, 44, 122, 4, -24],
+        [81, 5, 11, 3, 7],
+        [2, 0, 9, 10, 88],
+    ],
+];
+/// LTP scaling PDF (RFC Table 42); values Q14.
+const LTP_SCALING_PDF: [u16; 3] = [128, 64, 64];
+const LTP_SCALING_Q14: [i32; 3] = [15565, 12288, 8192];
+
 /// SILK parameters derived from a TOC config (RFC 6716
 /// Table 2 and §4.2.2). `None` for CELT configs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,9 +520,27 @@ pub enum SilkSignalType {
     Voiced,
 }
 
+/// Pitch/LTP parameters of a voiced first SILK frame
+/// (RFC §4.2.7.6). The first frame of its type always uses
+/// absolute lag coding and carries LTP scaling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SilkPitch {
+    /// Primary pitch lag in internal-rate samples.
+    pub primary_lag: i32,
+    pub contour_index: usize,
+    /// Per-subframe pitch lags, contour applied and clamped
+    /// to the bandwidth's lag range.
+    pub subframe_lags: Vec<i32>,
+    pub periodicity_index: usize,
+    pub ltp_filter_indices: Vec<usize>,
+    /// Per-subframe 5-tap LTP filters, Q7.
+    pub ltp_taps_q7: Vec<[i32; 5]>,
+    pub ltp_scaling_q14: i32,
+}
+
 /// Indices of the first SILK frame in an Opus frame, decoded
-/// through the LSF stage-1 index. The range decoder stops
-/// there; LSF stage-2 residuals follow in the stream.
+/// through the LCG seed. The range decoder stops there;
+/// excitation follows in the stream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SilkFirstFrame {
     /// True when this is an LBRR (FEC) frame rather than a
@@ -198,9 +565,23 @@ pub struct SilkFirstFrame {
     pub gains_q16: Vec<i32>,
     /// Normalized-LSF stage-1 codebook index, 0..=31.
     pub lsf_stage1: usize,
+    /// LSF stage-2 residual indices I2[k], -10..=10, one per
+    /// LPC coefficient.
+    pub lsf_stage2: Vec<i32>,
+    /// Backwards-prediction residual dequantized, Q10
+    /// (RFC §4.2.7.5.2); added to the weighted stage-1
+    /// codebook vector during reconstruction (not yet done).
+    pub lsf_residual_q10: Vec<i32>,
+    /// LSF interpolation factor w_Q2, 0..=4 (20 ms frames
+    /// only; `None` for 10 ms).
+    pub lsf_interp_q2: Option<usize>,
+    /// Pitch/LTP parameters (voiced frames only).
+    pub pitch: Option<SilkPitch>,
+    /// LCG seed, 0..=3 (RFC §4.2.7.7).
+    pub lcg_seed: usize,
 }
 
-/// Parsed SILK/Hybrid LP layer of one Opus frame (stage 1).
+/// Parsed SILK/Hybrid LP layer of one Opus frame (stages 1-2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SilkFrame {
     pub config: SilkConfig,
@@ -214,8 +595,8 @@ pub struct SilkFrame {
     /// frame for interval i); 0 when no LBRR.
     pub lbrr_flags: Vec<u8>,
     pub first_frame: SilkFirstFrame,
-    /// Range-decoder bits consumed through the LSF stage-1
-    /// index (`tell()`), against `frame_bits` total.
+    /// Range-decoder bits consumed through the LCG seed
+    /// (`tell()`), against `frame_bits` total.
     pub bits_consumed: i32,
     pub frame_bits: usize,
 }
@@ -361,11 +742,112 @@ fn finish(
     }
     let gains_q16 = log_gains.iter().map(|g| gain_q16(*g)).collect();
 
-    // LSF stage-1 index (§4.2.7.5.1). Stage-2 residuals
-    // follow; decoding stops here.
+    // LSF stage-1 index (§4.2.7.5.1).
     let wideband = usize::from(cfg.lpc_order == 16);
     let voiced = usize::from(signal_type == SilkSignalType::Voiced);
     let lsf_stage1 = dec_pdf(&mut dec, &LSF_STAGE1_PDF[wideband][voiced]);
+
+    // LSF stage-2 residuals (§4.2.7.5.2): per-coefficient PDF
+    // selected by stage-1 index, +/-4 escapes via Table 19.
+    let select = if wideband == 1 {
+        LSF_STAGE2_SELECT_WB[lsf_stage1]
+    } else {
+        LSF_STAGE2_SELECT_NB[lsf_stage1]
+    };
+    let base = if wideband == 1 { b'i' } else { b'a' };
+    let mut lsf_stage2 = Vec::with_capacity(cfg.lpc_order);
+    for k in 0..cfg.lpc_order {
+        let codebook = (select.as_bytes()[k] - base) as usize;
+        let mut idx = dec_pdf(&mut dec, &LSF_STAGE2_PDF[wideband][codebook]) as i32 - 4;
+        if idx.abs() == 4 {
+            let ext = dec_pdf(&mut dec, &LSF_EXT_PDF) as i32;
+            idx += ext * idx.signum();
+        }
+        lsf_stage2.push(idx);
+    }
+    // Backwards-prediction residual dequantization, from the
+    // last coefficient backwards.
+    let pred_select = if wideband == 1 {
+        LSF_PRED_SELECT_WB[lsf_stage1]
+    } else {
+        LSF_PRED_SELECT_NB[lsf_stage1]
+    };
+    let pred_base = if wideband == 1 { 2 } else { 0 };
+    let qstep: i32 = if wideband == 1 { 9830 } else { 11796 };
+    let mut lsf_residual_q10 = vec![0i32; cfg.lpc_order];
+    for k in (0..cfg.lpc_order).rev() {
+        let pred = if k + 1 < cfg.lpc_order {
+            let col = pred_base
+                + usize::from(
+                    pred_select.as_bytes()[k] == b'B' || pred_select.as_bytes()[k] == b'D',
+                );
+            (lsf_residual_q10[k + 1] * LSF_PRED_Q8[col][k]) >> 8
+        } else {
+            0
+        };
+        let i2 = lsf_stage2[k];
+        lsf_residual_q10[k] = pred + ((((i2 << 10) - i2.signum() * 102) * qstep) >> 16);
+    }
+
+    // LSF interpolation factor (§4.2.7.5.5), 20 ms only.
+    let lsf_interp_q2 = if cfg.silk_frame_ms == 20 {
+        Some(dec_pdf(&mut dec, &LSF_INTERP_PDF))
+    } else {
+        None
+    };
+
+    // Pitch/LTP (§4.2.7.6), voiced only. First frame of its
+    // type: absolute lag, scaling present.
+    let pitch = if signal_type == SilkSignalType::Voiced {
+        let (scale, lag_min, lag_max, low_pdf): (i32, i32, i32, &[u16]) = match cfg.bandwidth {
+            "NB" => (4, 16, 144, &[64, 64, 64, 64]),
+            "MB" => (6, 24, 216, &[43, 42, 43, 43, 42, 43]),
+            _ => (8, 32, 288, &[32; 8]),
+        };
+        let lag_high = dec_pdf(&mut dec, &PITCH_LAG_HIGH_PDF) as i32;
+        let lag_low = dec_pdf(&mut dec, low_pdf) as i32;
+        let primary_lag = lag_high * scale + lag_low + lag_min;
+        let contour_kind = match (cfg.bandwidth == "NB", cfg.silk_frame_ms) {
+            (true, 10) => 0,
+            (true, _) => 1,
+            (false, 10) => 2,
+            (false, _) => 3,
+        };
+        let contour_index = dec_pdf(&mut dec, PITCH_CONTOUR_PDF[contour_kind]);
+        let offsets: Vec<i32> = match contour_kind {
+            0 => PITCH_CONTOUR_NB10[contour_index].to_vec(),
+            1 => PITCH_CONTOUR_NB20[contour_index].to_vec(),
+            2 => PITCH_CONTOUR_MBWB10[contour_index].to_vec(),
+            _ => PITCH_CONTOUR_MBWB20[contour_index].to_vec(),
+        };
+        let subframe_lags = offsets
+            .iter()
+            .map(|o| (primary_lag + o).clamp(lag_min, lag_max))
+            .collect();
+        let periodicity_index = dec_pdf(&mut dec, &LTP_PERIODICITY_PDF);
+        let mut ltp_filter_indices = Vec::with_capacity(cfg.subframes);
+        let mut ltp_taps_q7 = Vec::with_capacity(cfg.subframes);
+        for _ in 0..cfg.subframes {
+            let idx = dec_pdf(&mut dec, LTP_FILTER_PDF[periodicity_index]);
+            ltp_filter_indices.push(idx);
+            ltp_taps_q7.push(LTP_TAPS[periodicity_index][idx]);
+        }
+        let ltp_scaling_q14 = LTP_SCALING_Q14[dec_pdf(&mut dec, &LTP_SCALING_PDF)];
+        Some(SilkPitch {
+            primary_lag,
+            contour_index,
+            subframe_lags,
+            periodicity_index,
+            ltp_filter_indices,
+            ltp_taps_q7,
+            ltp_scaling_q14,
+        })
+    } else {
+        None
+    };
+
+    // LCG seed (§4.2.7.7); excitation follows.
+    let lcg_seed = dec_pdf(&mut dec, &[64, 64, 64, 64]);
 
     SilkFrame {
         config: cfg,
@@ -383,6 +865,11 @@ fn finish(
             log_gains,
             gains_q16,
             lsf_stage1,
+            lsf_stage2,
+            lsf_residual_q10,
+            lsf_interp_q2,
+            pitch,
+            lcg_seed,
         },
         bits_consumed: dec.tell(),
         frame_bits: frame.len() * 8,
@@ -449,6 +936,95 @@ mod tests {
         }
         for row in GAIN_MSB_PDF {
             assert_eq!(row.iter().sum::<u16>(), 256);
+        }
+        for row in LSF_STAGE2_PDF.iter().flatten() {
+            assert_eq!(row.iter().sum::<u16>(), 256);
+        }
+        for pdf in [
+            &LSF_EXT_PDF[..],
+            &LSF_INTERP_PDF[..],
+            &PITCH_LAG_HIGH_PDF[..],
+            &LTP_PERIODICITY_PDF[..],
+            &LTP_SCALING_PDF[..],
+        ] {
+            assert_eq!(pdf.iter().sum::<u16>(), 256);
+        }
+        for pdf in PITCH_CONTOUR_PDF.iter().chain(LTP_FILTER_PDF.iter()) {
+            assert_eq!(pdf.iter().sum::<u16>(), 256);
+        }
+        assert!(LSF_STAGE2_SELECT_NB.iter().all(|r| r.len() == 10));
+        assert!(LSF_STAGE2_SELECT_WB.iter().all(|r| r.len() == 16));
+        assert!(LSF_PRED_SELECT_NB.iter().all(|r| r.len() == 9));
+        assert!(LSF_PRED_SELECT_WB.iter().all(|r| r.len() == 15));
+    }
+
+    #[test]
+    fn stage2_indices_pitch_and_ltp_on_fixtures() {
+        for (data, order, lag_range) in [
+            (
+                &include_bytes!("../tests/fixtures/tone-silk-nb.opus")[..],
+                10,
+                (16, 144),
+            ),
+            (
+                &include_bytes!("../tests/fixtures/tone-silk-wb-stereo.opus")[..],
+                16,
+                (32, 288),
+            ),
+            (
+                &include_bytes!("../tests/fixtures/tone-hybrid-swb.opus")[..],
+                16,
+                (32, 288),
+            ),
+        ] {
+            let frames = fixture_frames(data);
+            let mut voiced = 0;
+            let mut interp4 = 0;
+            let mut small_residuals = 0;
+            let mut residuals = 0;
+            for f in &frames {
+                let ff = &f.first_frame;
+                assert_eq!(ff.lsf_stage2.len(), order);
+                assert_eq!(ff.lsf_residual_q10.len(), order);
+                assert!(ff.lsf_stage2.iter().all(|i| (-10..=10).contains(i)));
+                assert!(ff.lcg_seed < 4);
+                assert!((f.bits_consumed as usize) < f.frame_bits);
+                if ff.lsf_interp_q2 == Some(4) {
+                    interp4 += 1;
+                }
+                small_residuals += ff.lsf_stage2.iter().filter(|i| i.abs() <= 1).count();
+                residuals += order;
+                match (&ff.pitch, ff.signal_type) {
+                    (Some(p), SilkSignalType::Voiced) => {
+                        voiced += 1;
+                        assert!(
+                            (lag_range.0..=lag_range.1).contains(&p.primary_lag),
+                            "lag {}",
+                            p.primary_lag
+                        );
+                        assert_eq!(p.subframe_lags.len(), f.config.subframes);
+                        assert!(p
+                            .subframe_lags
+                            .iter()
+                            .all(|l| (lag_range.0..=lag_range.1).contains(l)));
+                        assert_eq!(p.ltp_taps_q7.len(), f.config.subframes);
+                        assert!(p.periodicity_index < 3);
+                        assert!(LTP_SCALING_Q14.contains(&p.ltp_scaling_q14));
+                    }
+                    (None, t) => assert_ne!(t, SilkSignalType::Voiced),
+                    _ => panic!("pitch/signal mismatch"),
+                }
+            }
+            assert!(voiced >= 10, "voiced {voiced}");
+            // Table 26 puts 181/256 on 4 (no interpolation);
+            // a desynced stream would not reproduce that.
+            assert!(interp4 * 2 > frames.len(), "interp4 {interp4}");
+            // Stage-2 PDFs peak at 0: most residuals are
+            // -1..=1 in a correctly synced stream.
+            assert!(
+                small_residuals * 2 > residuals,
+                "small {small_residuals}/{residuals}"
+            );
         }
     }
 
@@ -557,6 +1133,55 @@ mod tests {
         }
     }
 
+    /// Stage-2 fixtures (same synthetic signal/encoder as
+    /// stage 1): MB `-b:a 12k -cutoff 6000`, WB10 `-b:a 16k
+    /// -cutoff 8000 -frame_duration 10`, NB10 `-b:a 8k
+    /// -cutoff 4000 -frame_duration 10`, all mono voip.
+    #[test]
+    fn mb_and_10ms_fixtures_stage2() {
+        let mb = fixture_frames(include_bytes!("../tests/fixtures/tone-silk-mb.opus"));
+        assert!(mb.len() >= 50);
+        assert!(mb
+            .iter()
+            .all(|f| f.config.bandwidth == "MB" && f.config.lpc_order == 10));
+        let mb_voiced = mb
+            .iter()
+            .filter_map(|f| f.first_frame.pitch.as_ref())
+            .collect::<Vec<_>>();
+        assert!(mb_voiced.len() >= 10);
+        assert!(mb_voiced
+            .iter()
+            .all(|p| (24..=216).contains(&p.primary_lag) && p.subframe_lags.len() == 4));
+        for (data, bw, lag_max) in [
+            (
+                &include_bytes!("../tests/fixtures/tone-silk-nb10.opus")[..],
+                "NB",
+                144,
+            ),
+            (
+                &include_bytes!("../tests/fixtures/tone-silk-wb10.opus")[..],
+                "WB",
+                288,
+            ),
+        ] {
+            let frames = fixture_frames(data);
+            assert!(frames.len() >= 100, "{} {}", bw, frames.len());
+            assert!(frames.iter().all(|f| f.config.bandwidth == bw
+                && f.config.silk_frame_ms == 10
+                && f.config.subframes == 2
+                && f.first_frame.lsf_interp_q2.is_none()
+                && (f.bits_consumed as usize) <= f.frame_bits));
+            let voiced = frames
+                .iter()
+                .filter_map(|f| f.first_frame.pitch.as_ref())
+                .collect::<Vec<_>>();
+            assert!(voiced.len() >= 10, "{bw} voiced {}", voiced.len());
+            assert!(voiced
+                .iter()
+                .all(|p| p.primary_lag <= lag_max && p.subframe_lags.len() == 2));
+        }
+    }
+
     #[test]
     fn header_bits_match_msb_extraction() {
         // RFC §4.2.3: uniform header bits are the MSBs of the
@@ -592,6 +1217,12 @@ mod tests {
                 mutated[i] ^= flip;
                 let parsed = parse_silk_frame(9, true, &mutated[1..]).unwrap();
                 assert!(parsed.first_frame.lsf_stage1 < 32);
+                assert!(parsed
+                    .first_frame
+                    .lsf_stage2
+                    .iter()
+                    .all(|i| (-10..=10).contains(i)));
+                assert!(parsed.first_frame.lcg_seed < 4);
                 assert!(parsed.first_frame.log_gains.iter().all(|g| *g < 64));
             }
         }

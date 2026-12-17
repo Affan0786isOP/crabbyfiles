@@ -1130,10 +1130,11 @@ nothing here claims real-Windows/Mac proof.
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
-   stage-1 parsing landed PR #30: header/LBRR/stereo
-   weights/frame type/gains/LSF stage-1 on libopus
-   fixtures; LSF stage-2, pitch/LTP, excitation, LPC
-   synthesis still missing), video frame decoding (H.264
+   stages 1-2 parsing landed PR #30/#46: header/LBRR/
+   stereo weights/frame type/gains/LSF stage-1+2
+   residuals/interpolation/pitch/LTP/LCG seed on libopus
+   NB/MB/WB/Hybrid fixtures; LSF reconstruction,
+   excitation, LPC synthesis still missing), video frame decoding (H.264
    stage-1 structure parsing landed PR #38: Annex B/AVCC
    NAL splitting, avcC, SPS/PPS and slice headers verified
    against libx264 High/Baseline fixtures; macroblock
