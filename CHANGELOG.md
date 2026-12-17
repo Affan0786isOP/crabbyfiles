@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Task Manager macOS I/O counters)
+- **Task Manager**: macOS network/disk I/O counter source
+  (Remaining #5). Network via the `NET_RT_IFLIST2` sysctl
+  (64-bit `if_data64` counters; down interfaces omitted,
+  loopback flagged), disk via IOKit `IOBlockStorageDriver`
+  `Statistics` dictionaries through CoreFoundation FFI
+  (driver-level rows, whole-device BSD names, a driver with
+  missing/malformed statistics fails the source rather than
+  understating the total). Mapped in
+  `resource::macos_resource_snapshot` with per-source
+  unavailable reasons, mirroring the Windows source. No new
+  dependencies; parsers unit-tested with synthetic buffers
+  and the FFI compile-checked for apple-darwin, but never
+  run on a real Mac. No UI change, no screenshots.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
