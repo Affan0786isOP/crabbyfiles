@@ -66,21 +66,24 @@
 //! unfiltered bytes). This follows the behaviour of libarchive's
 //! BSD-licensed RAR5 reader (Antoniak); the UnRAR source was not
 //! used. Split compressed entries decode once their fragments are
-//! merged from a complete volume set. Solid entries (per-file
-//! flag, or archive-level declaration marking every entry after
-//! the first data entry) decode in archive order through a
-//! dictionary chain: the window of earlier files' unpacked
-//! bytes (stored and decrypted entries feed it too), the Huffman
-//! tables a block may reuse from the previous file, the distance
-//! cache and the last match length all carry across entries
-//! until a non-solid entry resets the chain. Reading one solid
-//! entry rebuilds that chain from the last reset; extract
-//! decodes sequentially, once per pass. Per-entry CRC/BLAKE2sp
-//! verification is unchanged, and an earlier entry that cannot
-//! decode fails the solid target with no partial output. The
-//! window is trimmed to the header's dictionary size, output
-//! filters stay per-file, and a solid-flagged first entry
-//! decodes against the empty chain.
+//! merged from a complete volume set. Solid RAR5 entries decode
+//! against the chain earlier entries left, exactly as solid
+//! RAR4 does below: the dictionary window (stored entries feed
+//! it too, trimmed to the header's dictionary size), the
+//! Huffman tables (a solid file's first block may omit them and
+//! reuse the previous file's), the 4-entry distance cache and
+//! the repeat-last length all continue across the file
+//! boundary; output filters stay per-file (their ranges address
+//! the current file's bytes). Reading one solid entry rebuilds
+//! that chain from the last non-solid entry, unless a read
+//! session ([`RarVolumeSet`]) already decoded through an
+//! earlier entry, in which case only the gap decodes; a
+//! predecessor that cannot decode fails the solid read with
+//! no partial output.
+//! A non-solid entry resets the chain. A solid-flagged first
+//! entry decodes against the empty chain. An archive-level
+//! solid declaration marks every entry after the first data
+//! entry solid, and decrypted entries feed the window too.
 //!
 //! RAR5 encryption (version 0, AES-256-CBC) is supported for
 //! stored entries and for algorithm-version-0
@@ -125,22 +128,31 @@
 //! dispatching literal-escape, new-block (switching between
 //! PPMd and LZ mid-file), end-of-file, match and run codes; a
 //! VM filter reached through an escape still refuses by name.
+//! LZ-stream VM filters (symbol 257) parse their descriptor
+//! (program list persists across solid entries) and the
+//! standard delta/E8/E8E9/RGB/audio programs run natively,
+//! applied in-stream once their block is written so later
+//! matches copy filtered bytes; Itanium and custom programs
+//! refuse by name, as does a block reaching past the entry.
 //! This follows the behaviour of libarchive's BSD-licensed RAR
 //! reader and Shkarin's/Pavlov's public-domain PPMd variant H;
 //! the UnRAR source was not used. PPMd fixtures are spec-built
 //! (an independent encoder), so no WinRAR interop is claimed.
 //! Split compressed entries decode once their fragments are
 //! merged from a complete volume set. Solid RAR4 entries
-//! carry the dictionary chain, the delta length-table base,
-//! low-offset state and the PPMd context model (a non-reset
-//! PPMd block in a later file continues the model; the range
-//! coder restarts from each file's packed bytes and the
-//! trailing escape pair at each PPMd file's end is consumed
-//! so the model updates exactly as the encoder's did); an LZ
-//! file's end marker decides whether the next solid file
-//! starts with fresh tables or reuses the previous file's
-//! directly, and a stream ending without the marker leaves
-//! the next file to carry its own block header.
+//! decode against the chain earlier entries left: the
+//! dictionary window (stored entries feed it too), the LZ
+//! tables/caches (an end marker can carry the tables into
+//! the next file with no block header), and the PPMd context
+//! model (a non-reset PPMd block in a later file continues
+//! the model; the range coder restarts from each file's
+//! packed bytes, and the trailing escape pair at each PPMd
+//! file's end is consumed so the model updates exactly as
+//! the encoder's did). Reading one solid entry rebuilds that
+//! chain from the last non-solid entry, unless a read session
+//! already decoded through an earlier entry; a predecessor
+//! that cannot decode fails the solid read with no partial
+//! output. A non-solid entry resets the chain.
 //!
 //! Encrypted RAR4 entries (stored, and
 //! unpack-version-29 compressed via decrypt-then-unpack, solid
@@ -162,8 +174,9 @@
 //! unpack versions (15/20/26) stay `Unsupported` even with the
 //! password. A wrong password on a compressed entry surfaces as
 //! wrong-password-or-corrupt (the decrypted stream fails to
-//! unpack or its CRC fails), except that a VM filter inside a
-//! correctly decrypted stream still reports `Unsupported`.
+//! unpack or its CRC fails), except that a non-standard VM
+//! filter inside a correctly decrypted stream still reports
+//! `Unsupported`.
 
 //!
 //! Header-detectable refusals (unknown/reserved
@@ -172,14 +185,15 @@
 //! [`RarEntry::unsupported_reason`] before any decoding, in the
 //! list, read, integrity-test and extract paths alike;
 //! VM-filter commands are only detectable inside the packed
-//! stream, so those refuse by name when reached and no partial
-//! output is returned or written. An archive-level solid flag
+//! stream: standard programs run, Itanium/custom ones refuse
+//! by name when reached and no partial output is returned or
+//! written. An archive-level solid flag
 //! (RAR5 main header / RAR4 MHD_SOLID) also marks every entry
 //! after the first data entry solid, even if a writer omitted
 //! the per-file solid flag there.
 //!
-//! Honest limits: VM-filter programs (including one reached
-//! through a PPMd escape), RAR4 compressed
+//! Honest limits: Itanium/custom VM-filter programs and one
+//! reached through a PPMd escape, RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
 //! 1.5/2.x algorithms) and RAR 7.0 algorithm-version-1 entries
 //! still list with full metadata; reading one
@@ -403,7 +417,8 @@ impl RarEntry {
     /// split-volume vs unsplit entries in both generations.
     /// `None` does not promise the packed stream decodes: a
     /// RAR4 VM-filter command is only visible inside the
-    /// stream and refuses by name at read time, and
+    /// stream (standard programs run; Itanium/custom refuse
+    /// by name at read time), and
     /// a decryptable encrypted entry still needs its password
     /// (password-required is not unsupported). Stored entries
     /// at recognized old unpack versions have no reason
@@ -616,8 +631,8 @@ impl RarEntry {
     /// True when this entry's bytes can be read: stored, a
     /// RAR5 algorithm-version-0 compressed entry, or a
     /// RAR4 unpack-version-29 compressed entry, solid included
-    /// (its read rebuilds the chain; a
-    /// VM filter inside such an entry still refuses at read
+    /// (its read rebuilds the chain; an Itanium/custom VM
+    /// filter inside such an entry still refuses at read
     /// time); unencrypted, not a link, and every
     /// fragment present (use [`read_rar_entry`] for a
     /// single-volume listing, [`read_rar_entry_volumes`] /
@@ -642,9 +657,9 @@ impl RarEntry {
     /// stored entries unpack version 29+ — the AES generation,
     /// older versions used other ciphers — compressed entries
     /// exactly unpack version 29, the only compressed
-    /// algorithm the reader decodes). RAR4 VM-filter streams
-    /// stay list-only (only detectable after
-    /// decryption). The password-aware readers still verify the
+    /// algorithm the reader decodes). An Itanium/custom VM
+    /// filter is only detectable after decryption and refuses
+    /// then. The password-aware readers still verify the
     /// RAR5 password check value (when present) and the data
     /// CRC before returning bytes.
     pub fn is_decryptable(&self) -> bool {
@@ -2665,10 +2680,12 @@ fn copy_match(
 // (archive_read_support_format_rar.c): byte-aligned blocks with
 // a PPMd/LZ flag, delta-coded Huffman table lengths, command
 // codes, distance cache and low-distance repeats. Written from
-// that behaviour, not from UnRAR. VM-filter programs are
-// `Unsupported`, as they are there. PPMd blocks (below) decode
-// through the variant-H context model; only a VM filter
-// reached through a PPMd escape refuses.
+// that behaviour, not from UnRAR. Standard VM-filter programs
+// (delta/E8/E8E9/RGB/audio, identified by code fingerprint)
+// run natively, as they do there; Itanium/custom programs
+// refuse by name. PPMd blocks (below) decode through the
+// variant-H context model; only a VM filter reached through
+// a PPMd escape refuses.
 
 // ---------- PPMd variant H, stage 1: block header + coder ----------
 //
@@ -4152,6 +4169,11 @@ struct Rar4State {
     /// range coder restarts, from that file's packed bytes).
     ppmd_model: Option<Box<PpmdModel>>,
     ppmd_escape: u8,
+    /// VM programs declared so far in this solid chain (a
+    /// later filter command may reuse one by number), and the
+    /// most recently used program index.
+    vm_programs: Vec<VmProgram>,
+    vm_last_program: usize,
     /// The next entry's stream starts with a block header
     /// (true initially, after a PPMd file, and whenever the
     /// previous LZ file's end marker promised new tables;
@@ -4172,18 +4194,384 @@ impl Default for Rar4State {
             low_offset_repeats: 0,
             ppmd_model: None,
             ppmd_escape: 2,
+            vm_programs: Vec::new(),
+            vm_last_program: 0,
             need_tables: true,
         }
     }
 }
 
-/// Decode a RAR4 unpack-version-29 compressed stream to
-/// exactly `expected` bytes for this entry. `dict_size` is the
-/// header's dictionary size (0 = no stated limit beyond the
-/// format's 4 MiB maximum distance). `window` is the solid
-/// dictionary (earlier files' unpacked bytes, empty for a
-/// non-solid entry) and `state` carries tables/caches and
-/// the PPMd model across solid entries. Returns only this
+/// One RAR4 VM program declared in the stream, identified by
+/// the standard-filter fingerprint (code length in the high
+/// word, CRC-32 of the code bytes in the low word) exactly as
+/// libarchive's BSD RAR reader identifies them. Only the
+/// standard programs WinRAR emits are run, natively; any
+/// other program refuses by name.
+#[derive(Clone, Copy)]
+struct VmProgram {
+    fingerprint: u64,
+    old_block_length: u32,
+    usage_count: u32,
+}
+
+/// A declared VM filter over this entry's output: `start`/`len`
+/// address the entry's unfiltered bytes (matches keep reading
+/// those; the transform is applied to a copy at the end, in
+/// declaration order, so chained filters see earlier output).
+struct VmFilter {
+    fingerprint: u64,
+    start: usize,
+    len: usize,
+    registers: [u32; 8],
+}
+
+const VM_FP_DELTA: u64 = 0x1D_0E06_077D;
+const VM_FP_E8: u64 = 0x35_AD57_6887;
+const VM_FP_E8E9: u64 = 0x39_3CD7_E57E;
+const VM_FP_RGB: u64 = 0x95_1C2C_5DC8;
+const VM_FP_AUDIO: u64 = 0xD8_BC85_E701;
+const VM_FP_ITANIUM: u64 = 0x78_3769_893F;
+
+/// The RAR VM variable-length number: a 2-bit tag selects a
+/// 4/8/16/32-bit value (the 8-bit form escapes to a
+/// sign-extended 12-bit value below 16).
+fn vm_number(reader: &mut BitReader) -> u32 {
+    match reader.bits(2) {
+        0 => reader.bits(4),
+        1 => {
+            let val = reader.bits(8);
+            if val >= 16 {
+                val
+            } else {
+                0xFFFF_FF00 | (val << 4) | reader.bits(4)
+            }
+        }
+        2 => reader.bits(16),
+        _ => reader.bits(32),
+    }
+}
+
+/// Parse one VM-filter descriptor (the bytes after the 257
+/// symbol: a flags byte whose low 3 bits encode the descriptor
+/// length, then that many descriptor bytes, all raw bits in
+/// the LZ stream). `write_pos` is this entry's decoded length
+/// so far; the filter block starts at `write_pos` plus the
+/// descriptor's delta (plus 258 when flag 0x40 is set).
+fn parse_vm_filter(
+    reader: &mut BitReader,
+    write_pos: usize,
+    dict_size: u32,
+    state: &mut Rar4State,
+) -> Result<VmFilter> {
+    let flags = reader.bits(8) as u8;
+    let mut length = (flags & 0x07) as usize + 1;
+    if length == 7 {
+        length = reader.bits(8) as usize + 7;
+    } else if length == 8 {
+        length = ((reader.bits(8) as usize) << 8) | reader.bits(8) as usize;
+    }
+    if reader.pos + length * 8 > reader.data.len() * 8 {
+        return Err(ArchiveError::Invalid("rar4 VM filter descriptor truncated"));
+    }
+    let mut bytes = Vec::with_capacity(length);
+    for _ in 0..length {
+        bytes.push(reader.bits(8) as u8);
+    }
+    let mut br = BitReader {
+        data: &bytes,
+        pos: 0,
+    };
+    let total_bits = bytes.len() * 8;
+    let mut num = state.vm_last_program;
+    if flags & 0x80 != 0 {
+        let n = vm_number(&mut br);
+        if n == 0 {
+            // Program list reset; the new program follows.
+            state.vm_programs.clear();
+            num = 0;
+        } else {
+            num = (n - 1) as usize;
+        }
+        if num > state.vm_programs.len() {
+            return Err(ArchiveError::Invalid(
+                "rar4 VM filter program number out of range",
+            ));
+        }
+        state.vm_last_program = num;
+    }
+    if num > state.vm_programs.len() {
+        return Err(ArchiveError::Invalid(
+            "rar4 VM filter program number out of range",
+        ));
+    }
+    let existing = state.vm_programs.get(num).copied();
+    if let Some(prog) = state.vm_programs.get_mut(num) {
+        prog.usage_count += 1;
+    }
+    let start_delta = vm_number(&mut br) as usize + if flags & 0x40 != 0 { 258 } else { 0 };
+    let start = write_pos
+        .checked_add(start_delta)
+        .ok_or(ArchiveError::Invalid("rar4 VM filter offset overflow"))?;
+    let block_length = if flags & 0x20 != 0 {
+        vm_number(&mut br)
+    } else {
+        existing.map(|p| p.old_block_length).unwrap_or(0)
+    };
+    if dict_size != 0 && block_length > dict_size {
+        return Err(ArchiveError::Invalid(
+            "rar4 VM filter block exceeds the dictionary size",
+        ));
+    }
+    let mut registers = [0u32; 8];
+    registers[3] = 0x3C000; // system global address
+    registers[4] = block_length;
+    registers[5] = existing.map(|p| p.usage_count + 1).unwrap_or(0);
+    registers[7] = 0x40000; // VM memory size
+    if flags & 0x10 != 0 {
+        let mask = br.bits(7);
+        for (i, reg) in registers.iter_mut().take(7).enumerate() {
+            if mask & (1 << i) != 0 {
+                *reg = vm_number(&mut br);
+            }
+        }
+    }
+    let fingerprint = match existing {
+        Some(prog) => prog.fingerprint,
+        None => {
+            let code_len = vm_number(&mut br) as usize;
+            if code_len == 0 || code_len > 0x10000 {
+                return Err(ArchiveError::Invalid("rar4 VM filter code size"));
+            }
+            let mut code = Vec::with_capacity(code_len);
+            for _ in 0..code_len {
+                code.push(br.bits(8) as u8);
+            }
+            // First code byte is the XOR checksum of the rest.
+            if code[1..].iter().fold(0u8, |a, b| a ^ b) != code[0] {
+                return Err(ArchiveError::Invalid(
+                    "rar4 VM filter code checksum mismatch",
+                ));
+            }
+            let fingerprint = ((code_len as u64) << 32) | u64::from(crc32(&code));
+            state.vm_programs.push(VmProgram {
+                fingerprint,
+                old_block_length: block_length,
+                usage_count: 0,
+            });
+            fingerprint
+        }
+    };
+    if let Some(prog) = state.vm_programs.get_mut(num) {
+        prog.old_block_length = block_length;
+    }
+    if flags & 0x08 != 0 {
+        // User global data: bounded, carried for the program;
+        // the native standard filters do not read it.
+        let global_len = vm_number(&mut br) as usize;
+        if global_len > 0x2000 - 0x40 {
+            return Err(ArchiveError::Invalid(
+                "rar4 VM filter global data too large",
+            ));
+        }
+        for _ in 0..global_len {
+            br.bits(8);
+        }
+    }
+    if br.pos > total_bits {
+        return Err(ArchiveError::Invalid("rar4 VM filter descriptor truncated"));
+    }
+    Ok(VmFilter {
+        fingerprint,
+        start,
+        len: block_length as usize,
+        registers,
+    })
+}
+
+/// Apply one standard VM filter to `out[start..start+len]`,
+/// reading the unfiltered `raw` bytes (the same range, before
+/// this filter; chained filters pass the previous output as
+/// both). Delta/E8/E8E9/RGB/audio run natively; Itanium and
+/// custom programs refuse by name.
+fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> {
+    let (start, len) = (filter.start, filter.len);
+    match filter.fingerprint {
+        VM_FP_DELTA => {
+            let channels = filter.registers[0] as usize;
+            if channels == 0 || channels > 32 || len > 0x3C000 / 2 {
+                return Err(ArchiveError::Invalid("rar4 VM delta filter parameters"));
+            }
+            let mut src = start;
+            for channel in 0..channels {
+                let mut prev = 0u8;
+                let mut dest = start + channel;
+                while dest < start + len {
+                    prev = prev.wrapping_sub(raw[src]);
+                    out[dest] = prev;
+                    src += 1;
+                    dest += channels;
+                }
+            }
+            Ok(())
+        }
+        VM_FP_E8 | VM_FP_E8E9 => {
+            if len > 0x3C000 || len <= 4 {
+                return Err(ArchiveError::Invalid("rar4 VM E8 filter parameters"));
+            }
+            out[start..start + len].copy_from_slice(&raw[start..start + len]);
+            const FILE_SIZE: u32 = 0x100_0000;
+            let mut i = 0;
+            while i + 4 < len {
+                let b = raw[start + i];
+                i += 1;
+                if b == 0xE8 || (filter.fingerprint == VM_FP_E8E9 && b == 0xE9) {
+                    let addr =
+                        u32::from_le_bytes(raw[start + i..start + i + 4].try_into().unwrap());
+                    let currpos = (start + i) as u32;
+                    let fixed = if addr & 0x8000_0000 != 0 {
+                        (currpos >= addr.wrapping_neg()).then(|| addr.wrapping_add(FILE_SIZE))
+                    } else {
+                        (addr < FILE_SIZE).then(|| addr.wrapping_sub(currpos))
+                    };
+                    if let Some(fixed) = fixed {
+                        out[start + i..start + i + 4].copy_from_slice(&fixed.to_le_bytes());
+                    }
+                    i += 4;
+                }
+            }
+            Ok(())
+        }
+        VM_FP_RGB => {
+            let stride = filter.registers[0] as usize;
+            let byte_offset = filter.registers[1] as usize;
+            if len > 0x3C000 / 2 || stride > len || len < 3 || byte_offset > 2 {
+                return Err(ArchiveError::Invalid("rar4 VM RGB filter parameters"));
+            }
+            // Source is grouped by colour channel; prediction
+            // from the left and above neighbours (libarchive's
+            // execute_filter_rgb, following the format).
+            let raw = &raw[start..start + len];
+            let mut src = 0usize;
+            for channel in 0..3 {
+                let mut byte = 0u8;
+                let mut j = channel;
+                while j < len {
+                    if j >= stride {
+                        let prev = j - stride;
+                        let above = out[start + prev];
+                        let above_next = if stride > 3 && prev + 3 < len {
+                            out[start + prev + 3]
+                        } else {
+                            above
+                        };
+                        let delta1 = (i32::from(above_next) - i32::from(above)).abs();
+                        let delta2 = (i32::from(byte) - i32::from(above)).abs();
+                        let delta3 =
+                            (i32::from(above_next) - i32::from(above) + i32::from(byte)
+                                - i32::from(above))
+                                .abs();
+                        if delta1 > delta2 || delta1 > delta3 {
+                            byte = if delta2 <= delta3 { above_next } else { above };
+                        }
+                    }
+                    byte = byte.wrapping_sub(raw[src]);
+                    src += 1;
+                    out[start + j] = byte;
+                    j += 3;
+                }
+            }
+            // Green channel is added back into red and blue.
+            let mut i = byte_offset;
+            while i + 2 < len {
+                let green = out[start + i + 1];
+                out[start + i] = out[start + i].wrapping_add(green);
+                out[start + i + 2] = out[start + i + 2].wrapping_add(green);
+                i += 3;
+            }
+            Ok(())
+        }
+        VM_FP_AUDIO => {
+            let channels = filter.registers[0] as usize;
+            if channels == 0 || channels > 32 || len > 0x3C000 / 2 {
+                return Err(ArchiveError::Invalid("rar4 VM audio filter parameters"));
+            }
+            // Per-channel adaptive predictor (the standard
+            // audio program's published algorithm): source is
+            // grouped by channel, destination interleaved.
+            let raw = &raw[start..start + len];
+            let mut src = 0usize;
+            for channel in 0..channels {
+                let (mut last_byte, mut last_delta) = (0i32, 0i32);
+                let (mut delta, mut weight, mut error) = ([0i32; 3], [0i32; 3], [0i32; 7]);
+                let mut count = 0u32;
+                let mut dest = channel;
+                while dest < len {
+                    let d = i32::from(raw[src] as i8);
+                    src += 1;
+                    delta[2] = delta[1];
+                    delta[1] = last_delta - delta[0];
+                    delta[0] = last_delta;
+                    let pred = ((8 * last_byte
+                        + weight[0] * delta[0]
+                        + weight[1] * delta[1]
+                        + weight[2] * delta[2])
+                        >> 3)
+                        & 0xFF;
+                    let byte = (pred - d) & 0xFF;
+                    let pred_error = d << 3;
+                    error[0] += pred_error.abs();
+                    error[1] += (pred_error - delta[0]).abs();
+                    error[2] += (pred_error + delta[0]).abs();
+                    error[3] += (pred_error - delta[1]).abs();
+                    error[4] += (pred_error + delta[1]).abs();
+                    error[5] += (pred_error - delta[2]).abs();
+                    error[6] += (pred_error + delta[2]).abs();
+                    last_delta = i32::from((byte - last_byte) as i8);
+                    last_byte = byte;
+                    out[start + dest] = byte as u8;
+                    if count & 0x1F == 0 {
+                        let mut idx = 0usize;
+                        for k in 1..7 {
+                            if error[k] < error[idx] {
+                                idx = k;
+                            }
+                        }
+                        error = [0; 7];
+                        match idx {
+                            1 if weight[0] >= -16 => weight[0] -= 1,
+                            2 if weight[0] < 16 => weight[0] += 1,
+                            3 if weight[1] >= -16 => weight[1] -= 1,
+                            4 if weight[1] < 16 => weight[1] += 1,
+                            5 if weight[2] >= -16 => weight[2] -= 1,
+                            6 if weight[2] < 16 => weight[2] += 1,
+                            _ => {}
+                        }
+                    }
+                    count += 1;
+                    dest += channels;
+                }
+            }
+            Ok(())
+        }
+        VM_FP_ITANIUM => Err(ArchiveError::Unsupported(
+            "rar4 VM Itanium filter (standard program recognised; not implemented)",
+        )),
+        _ => Err(ArchiveError::Unsupported(
+            "rar4 VM filter program (only the standard delta/E8/E8E9/RGB/audio programs can be extracted)",
+        )),
+    }
+}
+
+/// Decode a RAR4 unpack-version-29 compressed entry's packed
+/// bytes to exactly `expected` bytes for this entry.
+/// `dict_size` is the header's dictionary size (0 = no stated
+/// limit beyond the format's 4 MiB maximum distance).
+/// `window` is the solid dictionary (earlier files' unpacked
+/// bytes, empty for a non-solid entry): matches may reach back
+/// into it. `state` carries tables/caches and the PPMd model
+/// across solid entries and is updated for the next one, even
+/// on failure paths the caller must not reuse it (a failed
+/// entry fails the whole chain read). Returns only this
 /// entry's bytes.
 fn decompress_rar4(
     packed: &[u8],
@@ -4255,6 +4643,7 @@ fn decompress_rar4(
             ));
         }
     }
+    let mut vm_filters: Vec<VmFilter> = Vec::new();
     let mut dist_cache = state.dist_cache;
     let mut last_len = state.last_len;
     let mut last_dist = state.last_dist;
@@ -4308,6 +4697,21 @@ fn decompress_rar4(
         return Ok(Vec::new());
     }
     while ((out.len() - base) as u64) < expected {
+        // Apply each declared VM filter as soon as its block
+        // is fully written, so later matches copy filtered
+        // bytes exactly as the encoder's dictionary held them.
+        while vm_filters
+            .first()
+            .is_some_and(|f| f.start + f.len <= out.len() - base)
+        {
+            let filter = vm_filters.remove(0);
+            let raw = out.clone();
+            let shifted = VmFilter {
+                start: base + filter.start,
+                ..filter
+            };
+            apply_vm_filter(&mut out, &raw, &shifted)?;
+        }
         if tables.is_none() {
             // PPMd block: symbols are bytes, except the escape
             // symbol, which introduces a control code.
@@ -4406,9 +4810,8 @@ fn decompress_rar4(
                 set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
             }
             257 => {
-                return Err(ArchiveError::Unsupported(
-                    "rar4 VM filter in compressed stream (VM filters are not implemented; only LZSS/Huffman commands can be extracted)",
-                ));
+                let write_pos = out.len() - base;
+                vm_filters.push(parse_vm_filter(&mut reader, write_pos, dict_size, state)?);
             }
             258 => {
                 // Repeat the last match; with no last match the
@@ -4541,7 +4944,22 @@ fn decompress_rar4(
     state.last_dist = last_dist;
     state.last_low_offset = last_low_offset;
     state.low_offset_repeats = low_offset_repeats;
-    Ok(out[base..].to_vec())
+    let mut file = out.split_off(base);
+    // Filters whose block completed during decode already ran
+    // in-stream; any left transform ranges of this entry's
+    // output in declaration order. A range reaching past this
+    // entry (into a later solid file) is refused rather than
+    // half-applied.
+    for filter in &vm_filters {
+        if filter.start + filter.len > file.len() {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block extends past the entry",
+            ));
+        }
+        let raw = file.clone();
+        apply_vm_filter(&mut file, &raw, filter)?;
+    }
+    Ok(file)
 }
 
 /// Standalone decode with an empty window and fresh state
@@ -4942,9 +5360,87 @@ fn read_entry_in_context(
     Ok(result)
 }
 
-/// Locate `entry` in a fresh listing of the same archive (exact
-/// field equality: a listing of the same bytes reproduces the
-/// entry bit for bit) so a solid read can rebuild its chain.
+/// Read session over one entry list: the solid chain state
+/// after decoding through some entry, plus that entry's
+/// bytes. Forward reads decode only the entries not yet
+/// decoded, so reading a whole solid archive in order (or
+/// extracting it) is linear instead of rebuilding the chain
+/// from the last non-solid entry for every solid read. A
+/// backward read rebuilds from the chain start. The password
+/// is never retained: only its SHA-256 fingerprint, so a
+/// password change resets the session. Any decode failure
+/// invalidates the session (the chain may be half-advanced).
+#[derive(Default)]
+struct RarReadSession {
+    chain: SolidChain,
+    decoded_through: Option<usize>,
+    last: Option<(usize, Vec<u8>)>,
+    password_fingerprint: Option<[u8; 32]>,
+}
+
+impl RarReadSession {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn read(
+        &mut self,
+        volumes: &[&[u8]],
+        entries: &[RarEntry],
+        index: usize,
+        password: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let fingerprint = password.map(foundation::crypto::sha256);
+        if fingerprint != self.password_fingerprint {
+            self.reset();
+            self.password_fingerprint = fingerprint;
+        }
+        if let Some((at, bytes)) = &self.last {
+            if *at == index {
+                return Ok(bytes.clone());
+            }
+        }
+        let target = &entries[index];
+        let start = if !target.solid {
+            // Non-solid reads reset the chain in
+            // decode_entry_with_chain; nothing before the
+            // target needs decoding.
+            index
+        } else if let Some(through) = self.decoded_through.filter(|&t| t < index) {
+            // Chain already reflects every entry through
+            // `through`; decode only the gap.
+            through + 1
+        } else {
+            self.chain = SolidChain::default();
+            (0..=index)
+                .rev()
+                .find(|&i| {
+                    !entries[i].solid && !entries[i].is_dir && entries[i].link_target.is_none()
+                })
+                .unwrap_or(0)
+        };
+        let mut result = Vec::new();
+        for (i, entry) in entries.iter().enumerate().take(index + 1).skip(start) {
+            if i != index && (entry.is_dir || entry.link_target.is_some()) {
+                continue;
+            }
+            match decode_entry_with_chain(volumes, entry, password, &mut self.chain) {
+                Ok(bytes) => result = bytes,
+                Err(err) => {
+                    self.reset();
+                    return Err(err);
+                }
+            }
+        }
+        self.decoded_through = Some(index);
+        self.last = Some((index, result.clone()));
+        Ok(result)
+    }
+}
+
+/// Locate `entry` in a fresh listing of the same archive
+/// (field-for-field, fragments included) so a solid read can
+/// rebuild its chain.
 fn find_entry_index(entries: &[RarEntry], entry: &RarEntry) -> Option<usize> {
     entries.iter().position(|candidate| candidate == entry)
 }
@@ -5248,21 +5744,36 @@ fn split_volume_header_error(error: ArchiveError, in_volume_set: bool) -> Archiv
     }
 }
 
+/// Decode every non-directory, non-link entry once, in
+/// archive order through `session` (forward solid reads), for
+/// [`extract_entries`]. Directories and links yield `None`.
+fn decode_all_in_session(
+    session: &mut RarReadSession,
+    volumes: &[&[u8]],
+    entries: &[RarEntry],
+    password: Option<&[u8]>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut decoded = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_dir || entry.link_target.is_some() {
+            decoded.push(None);
+        } else {
+            decoded.push(Some(session.read(volumes, entries, index, password)?));
+        }
+    }
+    Ok(decoded)
+}
+
 /// Shared extraction: pre-check every entry (zip-slip names,
 /// bomb budget over declared sizes, full CRC-verified decode)
 /// before writing anything, so a failure never leaves a
 /// half-extracted tree. Link entries are skipped, never created.
 fn extract_entries(
-    volumes: &[&[u8]],
     entries: &[RarEntry],
     dest: &Path,
-    password: Option<&[u8]>,
+    decode_all: &dyn Fn() -> Result<Vec<Option<Vec<u8>>>>,
 ) -> Result<ExtractionReport> {
-    // Each pass decodes in archive order through one solid
-    // chain, so every entry is decoded once per pass however
-    // many solid entries follow it.
     let mut budget = ExtractionBudget::default();
-    let mut chain = SolidChain::default();
     for entry in entries {
         if entry.link_target.is_some() {
             continue;
@@ -5272,15 +5783,19 @@ fn extract_entries(
             if entry.is_dir { 0 } else { entry.size },
             Some(entry.packed_size),
         )?;
-        if !entry.is_dir {
-            decode_entry_with_chain(volumes, entry, password, &mut chain)?;
-        }
     }
+    // Decode every file exactly once, in archive order through
+    // one solid-chain session, before writing anything: the
+    // preflight contract (nothing written unless every entry
+    // decodes) without the old decode-twice, rebuild-the-chain
+    // -per-entry quadratic behaviour. Decoded bytes are held
+    // for the write pass; the budget above bounds their total
+    // by the declared sizes.
+    let decoded = decode_all()?;
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
-    let mut chain = SolidChain::default();
-    for entry in entries {
+    for (entry, bytes) in entries.iter().zip(&decoded) {
         if entry.link_target.is_some() {
             continue;
         }
@@ -5289,8 +5804,8 @@ fn extract_entries(
             mtimes.dir(&path, entry.mtime_unix);
             continue;
         }
-        let bytes = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
-        let path = write_contained_file(&dest, &entry.name, &bytes)?;
+        let bytes = bytes.as_deref().unwrap_or(&[]);
+        let path = write_contained_file(&dest, &entry.name, bytes)?;
         // Stamp before applying the stored mode (read-only modes
         // must not block it); chmod does not change mtime.
         mtimes.file(&path, entry.mtime_unix);
@@ -5343,7 +5858,9 @@ pub fn extract_rar_with_password_and_report(
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
     let entries = parse_entries(data, password)?;
-    extract_entries(&[data], &entries, dest, password)
+    extract_entries(&entries, dest, &|| {
+        decode_all_in_session(&mut RarReadSession::default(), &[data], &entries, password)
+    })
 }
 
 /// Extract a complete RAR volume set (volume bytes in set order)
@@ -5379,7 +5896,9 @@ pub fn extract_rar_volumes_with_password_and_report(
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
     let entries = list_rar_volumes_with_password(volumes, password)?;
-    extract_entries(volumes, &entries, dest, password)
+    extract_entries(&entries, dest, &|| {
+        decode_all_in_session(&mut RarReadSession::default(), volumes, &entries, password)
+    })
 }
 
 // ---------- volume naming & loading from disk ----------
@@ -5534,16 +6053,62 @@ pub const MAX_RAR_VOLUMES: u32 = 4096;
 pub const MAX_RAR_VOLUME_SET_BYTES: u64 = 512 * 1024 * 1024;
 
 /// A complete RAR volume set loaded from disk: every volume's
-/// bytes plus the merged logical entries.
-#[derive(Clone, Debug)]
+/// bytes plus the merged logical entries. Reads go through an
+/// interior read session, so forward solid reads decode each
+/// predecessor once instead of rebuilding the chain per read;
+/// cloning a set starts a fresh session.
 pub struct RarVolumeSet {
     names: Vec<String>,
     volumes: Vec<Vec<u8>>,
     entries: Vec<RarEntry>,
     is_rar5: bool,
+    session: std::cell::RefCell<RarReadSession>,
+}
+
+impl Clone for RarVolumeSet {
+    fn clone(&self) -> Self {
+        Self {
+            names: self.names.clone(),
+            volumes: self.volumes.clone(),
+            entries: self.entries.clone(),
+            is_rar5: self.is_rar5,
+            session: std::cell::RefCell::new(RarReadSession::default()),
+        }
+    }
+}
+
+impl std::fmt::Debug for RarVolumeSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RarVolumeSet")
+            .field("names", &self.names)
+            .field("entries", &self.entries.len())
+            .field("is_rar5", &self.is_rar5)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RarVolumeSet {
+    /// A set holding one in-memory archive (no disk volumes),
+    /// so single-volume reads get the same session caching.
+    /// Listing uses `password` for header-encrypted archives;
+    /// it is not retained.
+    pub fn from_single_volume(
+        name: String,
+        data: Vec<u8>,
+        password: Option<&[u8]>,
+    ) -> Result<Self> {
+        let volume = parse_volume(&data, password)?;
+        let is_rar5 = volume.is_rar5;
+        let entries = merge_volumes(vec![volume])?;
+        Ok(Self {
+            names: vec![name],
+            volumes: vec![data],
+            entries,
+            is_rar5,
+            session: std::cell::RefCell::new(RarReadSession::default()),
+        })
+    }
+
     /// Merged logical entries (split files appear once).
     pub fn entries(&self) -> &[RarEntry] {
         &self.entries
@@ -5585,8 +6150,9 @@ impl RarVolumeSet {
 
     /// Read the entry at `index` (as in [`RarVolumeSet::entries`]),
     /// reassembling split data across volumes with CRC-32
-    /// verification. Solid entries decode in context;
-    /// VM-filter entries are `Unsupported`;
+    /// verification. Solid entries decode in context through
+    /// the set's read session (forward reads decode each
+    /// predecessor once; a backward read rebuilds the chain);
     /// encrypted entries need
     /// [`RarVolumeSet::read_entry_with_password`].
     pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
@@ -5600,11 +6166,13 @@ impl RarVolumeSet {
         index: usize,
         password: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        if self.entries.get(index).is_none() {
+        if index >= self.entries.len() {
             return Err(ArchiveError::Invalid("archive entry index"));
         }
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        read_entry_in_context(&volumes, &self.entries, index, password)
+        self.session
+            .borrow_mut()
+            .read(&volumes, &self.entries, index, password)
     }
 
     /// Extract the whole set under `dest` with the same zip-slip
@@ -5639,7 +6207,14 @@ impl RarVolumeSet {
         password: Option<&[u8]>,
     ) -> Result<ExtractionReport> {
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        extract_entries(&volumes, &self.entries, dest, password)
+        extract_entries(&self.entries, dest, &|| {
+            decode_all_in_session(
+                &mut self.session.borrow_mut(),
+                &volumes,
+                &self.entries,
+                password,
+            )
+        })
     }
 }
 
@@ -5763,6 +6338,7 @@ pub fn load_rar_volume_set_with_limit_and_password(
                 volumes,
                 entries,
                 is_rar5,
+                session: std::cell::RefCell::new(RarReadSession::default()),
             });
         }
         // A plain name.rar first volume may belong to either
@@ -8813,16 +9389,21 @@ mod tests {
             Err(ArchiveError::Invalid(_))
         ));
 
-        // VM filter symbol: honest Unsupported.
+        // VM filter symbol with a custom program descriptor:
+        // honest Unsupported naming the program kind.
         let table = rar4_table_lengths();
         let mut w = BitWriter::default();
         rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
         w.code(&rar4_main_lengths(), 257);
+        for byte in vm_descriptor_custom() {
+            w.bits(u32::from(byte), 8);
+        }
+        w.code(&rar4_main_lengths(), usize::from(b'f'));
         w.align();
         let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
             b"filt.bin",
             &w.bytes,
-            b"filtered data",
+            b"f",
         ))]);
         let entries = list_rar(&data).unwrap();
         assert!(matches!(
@@ -9130,6 +9711,99 @@ mod tests {
         writer
     }
 
+    /// Descriptor bytes for a VM filter declaring a fresh
+    /// custom program (2 code bytes, XOR checksum valid) over
+    /// a 1-byte block at the current position.
+    fn vm_descriptor_custom() -> Vec<u8> {
+        fn number(w: &mut BitWriter, v: u32) {
+            if v < 16 {
+                w.bits(0, 2);
+                w.bits(v, 4);
+            } else if v < 256 {
+                w.bits(1, 2);
+                w.bits(v, 8);
+            } else {
+                w.bits(2, 2);
+                w.bits(v, 16);
+            }
+        }
+        let mut desc = BitWriter::default();
+        number(&mut desc, 0); // reset program list
+        number(&mut desc, 0); // block start delta
+        number(&mut desc, 1); // block length
+        number(&mut desc, 2); // code length
+        desc.bits(0, 8); // XOR checksum byte
+        desc.bits(0, 8); // code byte
+        while desc.nbits % 8 != 0 {
+            desc.bits(0, 1);
+        }
+        // Flags: program number + block length present, low
+        // bits encode descriptor length - 1.
+        let mut out = vec![0x80 | 0x20 | (desc.bytes.len() - 1) as u8];
+        out.extend_from_slice(&desc.bytes);
+        out
+    }
+
+    #[test]
+    fn rar4_vm_standard_filter_transforms() {
+        let filter = |fingerprint, registers| VmFilter {
+            fingerprint,
+            start: 0,
+            len: 0,
+            registers,
+        };
+        // Delta, 2 channels: grouped source de-interleaves
+        // with a running subtraction per channel.
+        let raw = [10u8, 5, 20, 7];
+        let mut out = [0u8; 4];
+        let mut f = filter(VM_FP_DELTA, [2, 0, 0, 0, 4, 0, 0, 0]);
+        f.len = 4;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(out, [246, 236, 241, 229]);
+        // E8: stored absolute address converts back relative
+        // to the call position; a negative stored address
+        // gains the file size.
+        let mut raw = vec![0xE8, 10, 0, 0, 0, 0xE8, 0xFB, 0xFF, 0xFF, 0xFF];
+        let mut out = vec![0u8; 10];
+        let mut f = filter(VM_FP_E8, [0; 8]);
+        f.len = 10;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(&out[1..5], &9u32.to_le_bytes());
+        assert_eq!(&out[6..10], &(0x100_0000u32.wrapping_sub(5)).to_le_bytes());
+        raw[5] = 0xE9;
+        // E8 alone leaves E9 alone; E8E9 converts it.
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(&out[6..10], &0xFFFF_FFFBu32.to_le_bytes());
+        f.fingerprint = VM_FP_E8E9;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(&out[6..10], &(0x100_0000u32.wrapping_sub(5)).to_le_bytes());
+        // RGB, stride 6 (two pixels wide), green added back
+        // into red/blue; expected values hand-derived from
+        // the predictor.
+        let raw = [10u8, 20, 30, 40, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut out = [0u8; 12];
+        let mut f = filter(VM_FP_RGB, [6, 0, 0, 0, 12, 0, 0, 0]);
+        f.len = 12;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(
+            out,
+            [245, 255, 250, 223, 253, 242, 190, 250, 232, 146, 246, 220]
+        );
+        // Audio, one channel: predictor starts at zero.
+        let raw = [10u8, 20];
+        let mut out = [0u8; 2];
+        let mut f = filter(VM_FP_AUDIO, [1, 0, 0, 0, 2, 0, 0, 0]);
+        f.len = 2;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(out, [246, 226]);
+        // Itanium / custom refuse by name.
+        for (fp, name) in [(VM_FP_ITANIUM, "Itanium"), (0x1234, "only the standard")] {
+            let mut f = filter(fp, [0; 8]);
+            f.len = 4;
+            assert_unsupported(apply_vm_filter(&mut [0u8; 4], &[0u8; 4], &f), name);
+        }
+    }
+
     #[test]
     fn rar4_ppmd_and_vm_refusals_no_partial_output() {
         // PPMd as a later block, after an LZ block produced a
@@ -9152,12 +9826,18 @@ mod tests {
             Err(ArchiveError::Invalid(_))
         ));
 
-        // VM-filter command after a literal: refused by name,
-        // the literal is never returned as partial output.
+        // VM-filter command after a literal, carrying a
+        // well-formed descriptor for a custom (non-standard)
+        // program: refused by name, the literal is never
+        // returned as partial output.
         let mut writer = rar4_minimal_lz_block();
         writer.bits(0b00, 2); // literal 'a'
         writer.bits(0b10, 2); // VM filter command
-        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"ab");
+        for byte in vm_descriptor_custom() {
+            writer.bits(u32::from(byte), 8);
+        }
+        writer.bits(0b00, 2); // literal 'a'
+        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"aa");
         let data = rar4_archive(&[
             rar4_file(&rar4_stored(b"good.txt", b"good")),
             rar4_file(&spec),
@@ -9856,6 +10536,65 @@ mod tests {
             read_rar_entry(&data, &entries[1]),
             "rar5 unknown compression method",
         );
+    }
+
+    #[test]
+    fn rar_read_session_forward_backward_and_invalidation() {
+        let hello = hello_packed();
+        let continuation = hello_continuation_packed();
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &hello, b"hello hello ")),
+            file_block(&rar5_solid_spec(
+                "two.txt",
+                &continuation,
+                b"hello hello hel",
+            )),
+        ]);
+        // Forward reads through a volume set decode each
+        // predecessor once: the session advances entry by
+        // entry and caches the last result.
+        let set = RarVolumeSet::from_single_volume("solid.rar".into(), data.clone(), None).unwrap();
+        assert_eq!(set.read_entry(0).unwrap(), b"hello hello ");
+        assert_eq!(set.session.borrow().decoded_through, Some(0));
+        assert_eq!(set.read_entry(1).unwrap(), b"hello hello hel");
+        assert_eq!(set.session.borrow().decoded_through, Some(1));
+        // Repeat read is the cached bytes; a password change
+        // (ignored by unencrypted entries) resets the session
+        // and still reads correctly.
+        assert_eq!(set.read_entry(1).unwrap(), b"hello hello hel");
+        assert_eq!(
+            set.read_entry_with_password(1, Some(b"ignored")).unwrap(),
+            b"hello hello hel"
+        );
+        assert_eq!(set.session.borrow().decoded_through, Some(1));
+        // Backward read rebuilds the chain from the start.
+        assert_eq!(set.read_entry(0).unwrap(), b"hello hello ");
+        assert_eq!(set.session.borrow().decoded_through, Some(0));
+        assert_eq!(set.read_entry(1).unwrap(), b"hello hello hel");
+
+        // A decode failure invalidates the session; the next
+        // read rebuilds instead of reusing a half-advanced
+        // chain (here it fails the same honest way).
+        let mut bad = compressed_spec("one.txt", &hello, b"hello hello ");
+        bad.crc_override = Some(crc32(b"other"));
+        let data = archive(&[
+            file_block(&bad),
+            file_block(&rar5_solid_spec(
+                "two.txt",
+                &continuation,
+                b"hello hello hel",
+            )),
+        ]);
+        let set = RarVolumeSet::from_single_volume("bad.rar".into(), data, None).unwrap();
+        assert!(matches!(
+            set.read_entry(1),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
+        assert_eq!(set.session.borrow().decoded_through, None);
+        assert!(matches!(
+            set.read_entry(1),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
     }
 
     #[test]
@@ -11460,8 +12199,21 @@ mod tests {
             rar4_file(&spec),
         ]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
-        assert_extract_writes_nothing(&data, "rar4-solid-vm", "rar4 VM filter");
+        // Standard VM programs decode now; a bare VM symbol with
+        // no descriptor bytes is a truncated descriptor: Invalid,
+        // and extract writes nothing.
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::Invalid(_))
+        ));
+        let dest = std::env::temp_dir().join(format!(
+            "crabby-rar-refuse-{}-rar4-solid-vm",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar(&data, &dest).is_err());
+        assert!(!dest.exists(), "failed extract must write nothing");
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[test]
