@@ -402,10 +402,24 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                 }
             }
             _ => {
-                // Copy one UTF-8 scalar; the input is &str-derived
-                // bytes, so sequences are valid.
-                let rest = std::str::from_utf8(&bytes[*pos..]).map_err(|_| "bad UTF-8")?;
+                // Copy one UTF-8 scalar, validating only its
+                // own bytes (lead-byte length, at most 4):
+                // validating the whole remaining input per
+                // character made long strings quadratic and
+                // stalled the reader thread.
+                let width = match b {
+                    0x00..=0x7F => 1,
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => return Err("bad UTF-8".into()),
+                };
+                let end = (*pos + width).min(bytes.len());
+                let rest = std::str::from_utf8(&bytes[*pos..end]).map_err(|_| "bad UTF-8")?;
                 let ch = rest.chars().next().ok_or("unterminated string")?;
+                if ch.len_utf8() != width {
+                    return Err("bad UTF-8".into());
+                }
                 if (ch as u32) < 0x20 {
                     return Err("raw control character in string".into());
                 }
@@ -511,9 +525,26 @@ impl Position {
         ])
     }
     fn from_json(value: &Json) -> Option<Position> {
+        // Strict: negative, fractional or >u32::MAX positions
+        // are malformed, not coerced — coercing would apply a
+        // server edit at a wrong offset instead of refusing
+        // the edit set.
+        fn field(value: &Json, key: &str) -> Option<u32> {
+            match value.get(key)? {
+                Json::Num(n)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && *n >= 0.0
+                        && *n <= u32::MAX as f64 =>
+                {
+                    Some(*n as u32)
+                }
+                _ => None,
+            }
+        }
         Some(Position {
-            line: value.get("line")?.as_i64()?.max(0) as u32,
-            character: value.get("character")?.as_i64()?.max(0) as u32,
+            line: field(value, "line")?,
+            character: field(value, "character")?,
         })
     }
 }
@@ -2348,6 +2379,30 @@ mod tests {
         }
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(Json::parse(&deep).is_err(), "depth cap");
+    }
+
+    #[test]
+    fn long_string_parses_and_positions_are_strict() {
+        // Regression: per-character whole-rest UTF-8
+        // validation made long strings quadratic.
+        let body = "é".repeat(128 * 1024);
+        let parsed = Json::parse(&format!("\"{body}\"")).unwrap();
+        assert_eq!(parsed, Json::Str(body));
+        // Malformed positions are refused, not coerced to a
+        // wrong edit offset.
+        for bad in [
+            r#"{"line":-1,"character":0}"#,
+            r#"{"line":0,"character":1.5}"#,
+            r#"{"line":4294967296,"character":0}"#,
+            r#"{"line":"0","character":0}"#,
+        ] {
+            assert!(
+                Position::from_json(&Json::parse(bad).unwrap()).is_none(),
+                "{bad}"
+            );
+        }
+        let ok = Position::from_json(&Json::parse(r#"{"line":3,"character":7}"#).unwrap());
+        assert_eq!(ok, Some(Position { line: 3, character: 7 }));
     }
 
     #[test]

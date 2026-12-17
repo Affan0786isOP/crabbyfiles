@@ -2256,7 +2256,8 @@ mod tests {
         let api = AgentApi::new(editor_with("secret body\n"), AgentPermissions::default());
         let h = api.health().unwrap();
         assert_eq!(h.tabs_total, 1);
-        assert_eq!(h.tabs_untitled, 1);
+        assert_eq!(h.tabs_file_backed, 1);
+        assert_eq!(h.tabs_untitled, 0);
         assert!(h.can_read && !h.can_read_body && !h.can_control && !h.can_save);
         let health = api
             .actions()

@@ -858,6 +858,21 @@ impl App {
     /// Files changed on disk by another program: reload clean
     /// tabs in place; warn once per change on dirty tabs and keep
     /// the user's edits (Save overwrites, as in VS Code/Notepad++).
+    /// A clean tab whose on-disk change cannot be reloaded
+    /// (binary, oversized, unreadable): record the stamp so
+    /// the file is not re-read on every poll, and warn once
+    /// per distinct change. The in-memory copy is kept.
+    fn note_external_reload_failed(&mut self, path: &PathBuf, stamp: (SystemTime, u64)) {
+        self.file_stamps.insert(path.clone(), stamp);
+        if self.external_warned.get(path) != Some(&stamp) {
+            self.external_warned.insert(path.clone(), stamp);
+            self.status = format!(
+                "{} changed on disk but could not be reloaded \u{2014} keeping the open copy",
+                path.display()
+            );
+        }
+    }
+
     fn check_external_changes(&mut self) -> bool {
         self.last_external_check = Instant::now();
         let mut changed_ui = false;
@@ -905,7 +920,13 @@ impl App {
                             self.file_stamps.insert(path.clone(), stamp);
                             self.status = format!("Reloaded {title} (changed on disk)");
                             changed_ui = true;
+                        } else {
+                            self.note_external_reload_failed(&path, stamp);
+                            changed_ui = true;
                         }
+                    } else {
+                        self.note_external_reload_failed(&path, stamp);
+                        changed_ui = true;
                     }
                 }
             }
@@ -2167,12 +2188,12 @@ impl App {
             {
                 return doc.text.clone();
             }
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.len() <= 1024 * 1024 => std::fs::read(&path)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default(),
-                _ => String::new(),
-            }
+            // Server-named path: bounded regular-file read
+            // only (a FIFO/device must not block or balloon
+            // the preview cache).
+            crabby_text_editor::read_file_capped_to(&path, 1024 * 1024)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
         });
         text.lines()
             .nth(location.range.start.line as usize)
@@ -5195,6 +5216,10 @@ fn main() {
     // --locale is strict: a missing or unsupported value is a
     // usage error (exit 2), never a silent English fallback.
     let mut cli_locale: Option<String> = None;
+    // Positional files, collected during the same scan so a
+    // `--locale fr` value is never mistaken for a file named
+    // "fr" (and does not suppress session-tab restore).
+    let mut cli_files: Vec<String> = Vec::new();
     {
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -5208,6 +5233,8 @@ fn main() {
                 }
             } else if let Some(value) = arg.strip_prefix("--locale=") {
                 cli_locale = Some(value.to_string());
+            } else if !arg.starts_with('-') {
+                cli_files.push(arg.clone());
             }
         }
     }
@@ -5328,7 +5355,7 @@ Outline + minimap: click to jump/scroll."
         if let Some(path) = app.session_path.clone() {
             match SessionState::load_from(&path) {
                 Ok(state) => {
-                    let has_files = args.iter().any(|a| !a.starts_with('-'));
+                    let has_files = !cli_files.is_empty();
                     app.status = app.restore_session(state, !has_files);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -5577,17 +5604,15 @@ Outline + minimap: click to jump/scroll."
         // Explicit --locale wins over demo render states too.
         app.lang = lang.clone();
     }
-    for arg in &args {
-        if !arg.starts_with('-') {
-            let path = PathBuf::from(arg);
-            match app.editor.open_path(path.clone()) {
-                Ok(_) => {
-                    app.stamp_file(&path);
-                    app.note_recent(path);
-                    app.apply_remembered_folds();
-                }
-                Err(e) => app.status = e,
+    for arg in &cli_files {
+        let path = PathBuf::from(arg);
+        match app.editor.open_path(path.clone()) {
+            Ok(_) => {
+                app.stamp_file(&path);
+                app.note_recent(path);
+                app.apply_remembered_folds();
             }
+            Err(e) => app.status = e,
         }
     }
     if !demo {

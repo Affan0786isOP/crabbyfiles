@@ -65,19 +65,48 @@ pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// between a metadata check and the read still cannot force
 /// an unbounded allocation.
 pub fn read_file_capped(path: &Path) -> Result<Vec<u8>, String> {
+    read_file_capped_to(path, MAX_FILE_BYTES)
+}
+
+/// Capped regular-file read with a caller-chosen cap.
+/// Non-regular files (FIFO, device, socket, directory) are
+/// refused from metadata before opening, so a FIFO cannot
+/// block the UI thread on open/read and `/dev/zero` cannot
+/// burn a full cap of reads; the handle is re-checked after
+/// open and the read itself is `take(cap + 1)` bounded, so a
+/// file swapped or grown mid-read still cannot force an
+/// unbounded allocation.
+pub fn read_file_capped_to(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file; not opened",
+            path.display()
+        ));
+    }
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    match file.metadata() {
+        Ok(handle_meta) if handle_meta.is_file() => {}
+        _ => {
+            return Err(format!(
+                "{} is not a regular file; not opened",
+                path.display()
+            ))
+        }
+    }
     let mut bytes = Vec::new();
     file.by_ref()
-        .take(MAX_FILE_BYTES + 1)
+        .take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    if bytes.len() as u64 > cap {
         return Err(format!(
             "{} is larger than the {} MiB editor limit; not opened",
             path.display(),
-            MAX_FILE_BYTES / (1024 * 1024)
+            cap / (1024 * 1024)
         ));
     }
     Ok(bytes)
