@@ -32,17 +32,18 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clock::dst::{business_overlap, cities_by_offset, next_transition};
 use crabby_clock::model::{
-    pinned_first, search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch,
-    TimerState, TIMER_PRESETS, WORLD_CITIES,
+    parse_duration, pinned_first, search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession,
+    Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
 };
+use crabby_clock::strings::Locale;
 use crabby_clock::time::{
-    civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
-    format_remaining, format_time, OffsetSource,
+    civil_from_unix, discover_offset_min, format_duration_ms, format_offset, format_remaining,
+    format_time, OffsetSource,
 };
 use crabby_clock::{
-    backup_path, day_part, deserialize_store, effective_offset, encode_png_argb, load_store,
-    missed_alarms, relative_day_label, save_store_full, serialize_store_full, ClockPrefs, DayPart,
-    Store,
+    backup_path, deserialize_store, effective_offset, encode_png_argb, format_sun_minute,
+    load_store, missed_alarms, relative_day_label, save_store_full, serialize_store_full,
+    sun_times, ClockPrefs, DayPart, Store, SunTimes,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -180,6 +181,9 @@ struct App {
     offset_min: i32,
     offset_source: OffsetSource,
     hour12: bool,
+    /// UI locale (chrome strings + long date). Chosen by
+    /// --lang / CRABBY_CLOCK_LANG / persisted pref / LANG.
+    locale: Locale,
     /// Selected world-clock city (index into WORLD_CITIES).
     selected_city: usize,
     /// World list sorted west-to-east by effective offset.
@@ -216,8 +220,22 @@ struct App {
     /// World-clock city search (name/country substring).
     city_query: String,
     city_search_focus: bool,
+    /// World-clock list page (the 85-city catalogue does not
+    /// fit one screen; Prev/Next page through it).
+    city_page: usize,
     // Custom timer
     custom_minutes: i64,
+    /// Typed custom-timer duration (`1h30m`, `1:30`, `90s`);
+    /// empty = use the stepper minutes.
+    custom_duration: String,
+    custom_duration_focus: bool,
+    /// Typed custom-timer label; empty = auto label.
+    custom_label: String,
+    custom_label_focus: bool,
+    /// Repeat cycles for the next custom timer (1 = once).
+    custom_cycles: u32,
+    /// Analog seconds hand visibility (persisted pref).
+    show_seconds: bool,
 }
 
 /// Repair duplicate/zero/u64::MAX ids across alarms+timers
@@ -259,6 +277,16 @@ fn repair_ids(alarms: &mut Vec<Alarm>, timers: &mut Vec<CountdownTimer>) -> (usi
 }
 
 impl App {
+    /// Local day number (days since epoch in the app offset),
+    /// for focus daily totals rolling at local midnight.
+    fn local_day(&self) -> i64 {
+        (self.time.now_unix() + self.offset_min as i64 * 60).div_euclid(86_400)
+    }
+
+    fn strings(&self) -> &'static crabby_clock::strings::Strings {
+        self.locale.strings()
+    }
+
     fn new(
         kind: ThemeKind,
         demo: bool,
@@ -286,7 +314,11 @@ impl App {
             offset_min,
             offset_source,
             hour12: true,
-            selected_city: 9,
+            locale: Locale::En,
+            selected_city: WORLD_CITIES
+                .iter()
+                .position(|c| c.name == "London")
+                .unwrap_or(0),
             sort_by_offset: false,
             pinned_cities: Vec::new(),
             stopwatch: Stopwatch::new(),
@@ -309,7 +341,14 @@ impl App {
             focus_label: false,
             city_query: String::new(),
             city_search_focus: false,
+            city_page: 0,
             custom_minutes: 5,
+            custom_duration: String::new(),
+            custom_duration_focus: false,
+            custom_label: String::new(),
+            custom_label_focus: false,
+            custom_cycles: 1,
+            show_seconds: true,
         };
         app.last_tick_unix = app.time.now_unix();
         if demo {
@@ -397,6 +436,10 @@ impl App {
                     }
                     app.hour12 = store.prefs.hour12;
                     app.sort_by_offset = store.prefs.sort_by_offset;
+                    app.show_seconds = store.prefs.show_seconds;
+                    if let Some(locale) = Locale::parse(&store.prefs.locale) {
+                        app.locale = locale;
+                    }
                     app.custom_minutes = store.prefs.custom_minutes.clamp(1, 24 * 60);
                     if let Some(name) = &store.prefs.selected_city {
                         if let Some(i) = WORLD_CITIES.iter().position(|c| c.name == name) {
@@ -491,7 +534,11 @@ impl App {
         tea.start(now_ms - 60_000);
         tea.pause(now_ms - 15_000);
         let pasta = CountdownTimer::new(3, "Pasta", 600_000);
-        self.timers = vec![focus, tea, pasta];
+        let mut intervals = CountdownTimer::new(8, "Intervals", 60_000);
+        intervals.set_cycles_total(4);
+        intervals.start(now_ms - 20_000);
+        intervals.cycles_done = 1; // second cycle running
+        self.timers = vec![focus, tea, pasta, intervals];
         // Alarms.
         let mut wake = Alarm::new(4, "Wake up", 7, 30);
         wake.days = [false, true, true, true, true, true, false];
@@ -502,11 +549,14 @@ impl App {
         let mut flight = Alarm::new(7, "Leave for airport", 5, 45);
         flight.enabled = false;
         self.alarms = vec![wake, gym, meds, flight];
-        self.next_id = 8;
+        self.next_id = 9;
         // Focus: two sessions done, third running with 17:32 left.
         self.focus.completed_total = 2;
         self.focus.completed_in_set = 2;
         self.focus.focused_ms_total = 50 * 60_000;
+        self.focus.completed_today = 2;
+        self.focus.focused_ms_today = 50 * 60_000;
+        self.focus.today_stamp = self.local_day();
         self.focus
             .start(now_ms - (25 * 60_000 - (17 * 60_000 + 32_000)));
     }
@@ -617,6 +667,8 @@ impl App {
                 prefs: ClockPrefs {
                     hour12: self.hour12,
                     sort_by_offset: self.sort_by_offset,
+                    locale: self.locale.code().to_string(),
+                    show_seconds: self.show_seconds,
                     selected_city: WORLD_CITIES
                         .get(self.selected_city)
                         .map(|c| c.name.to_string()),
@@ -642,7 +694,21 @@ impl App {
         for timer in &mut self.timers {
             if timer.poll(now_ms) {
                 self.finished_timer = Some(timer.id);
-                finished_labels.push(sanitize_display(&timer.label, "Timer"));
+                let label = sanitize_display(&timer.label, "Timer");
+                finished_labels.push(if timer.cycles_total > 1 {
+                    format!(
+                        "{label} (cycle {} of {}{})",
+                        timer.cycles_done,
+                        timer.cycles_total,
+                        if timer.state == TimerState::Finished {
+                            ", done"
+                        } else {
+                            ", restarted"
+                        }
+                    )
+                } else {
+                    label
+                });
             }
         }
         if !finished_labels.is_empty() {
@@ -660,7 +726,7 @@ impl App {
             };
             self.persist();
         }
-        if let Some(finished) = self.focus.poll(now_ms) {
+        if let Some(finished) = self.focus.poll_on_day(now_ms, self.local_day()) {
             self.focus_finished = Some(finished);
             let note = format!(
                 "{} finished. {} is ready when you are.",
@@ -720,10 +786,14 @@ impl App {
     /// pause, L lap) still work when nothing is focused.
     /// Returns true when the key was consumed.
     fn handle_key(&mut self, key: PKey, modifiers: Modifiers) -> bool {
-        let editing = self.city_search_focus || self.focus_label;
+        let editing = self.city_search_focus
+            || self.focus_label
+            || self.custom_duration_focus
+            || self.custom_label_focus;
         match key {
             PKey::Backspace if self.city_search_focus => {
                 self.city_query.pop();
+                self.city_page = 0;
                 true
             }
             PKey::Enter if self.city_search_focus => {
@@ -741,6 +811,20 @@ impl App {
                 self.edit_label.pop();
                 true
             }
+            PKey::Backspace if self.custom_duration_focus => {
+                self.custom_duration.pop();
+                true
+            }
+            PKey::Backspace if self.custom_label_focus => {
+                self.custom_label.pop();
+                true
+            }
+            PKey::Enter if self.custom_duration_focus || self.custom_label_focus => {
+                self.custom_duration_focus = false;
+                self.custom_label_focus = false;
+                self.activate("custom-add");
+                true
+            }
             PKey::Enter if self.focus_label => {
                 self.focus_label = false;
                 self.save_edited_alarm();
@@ -749,6 +833,8 @@ impl App {
             PKey::Escape => {
                 self.focus_label = false;
                 self.city_search_focus = false;
+                self.custom_duration_focus = false;
+                self.custom_label_focus = false;
                 true
             }
             PKey::Tab => {
@@ -850,11 +936,20 @@ impl App {
                 ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
                     "city-search" => {
                         self.city_query = sanitize_input(&text, MAX_QUERY_CHARS);
+                        self.city_page = 0;
                         self.tab = 0;
                     }
                     "edit-label" => {
                         self.edit_label = sanitize_input(&text, MAX_LABEL_CHARS);
                         self.tab = 3;
+                    }
+                    "custom-duration" => {
+                        self.custom_duration = sanitize_input(&text, 24);
+                        self.tab = 2;
+                    }
+                    "custom-label" => {
+                        self.custom_label = sanitize_input(&text, MAX_LABEL_CHARS);
+                        self.tab = 2;
                     }
                     _ => {}
                 },
@@ -954,17 +1049,27 @@ impl App {
             }
             "city-search-clear" => {
                 self.city_query.clear();
+                self.city_page = 0;
                 self.city_search_focus = false;
                 self.status = "City search cleared.".into();
             }
             "sort-offset" => {
                 self.sort_by_offset = !self.sort_by_offset;
+                self.city_page = 0;
                 self.status = if self.sort_by_offset {
                     "World clock sorted west to east by effective offset (pinned first).".into()
                 } else {
                     "World clock in curated order (pinned first).".into()
                 };
                 self.persist();
+            }
+            "city-page-prev" => {
+                self.city_page = self.city_page.saturating_sub(1);
+                self.status = format!("World clock page {}.", self.city_page + 1);
+            }
+            "city-page-next" => {
+                self.city_page = self.city_page.saturating_add(1);
+                self.status = format!("World clock page {}.", self.city_page + 1);
             }
             "hour12" => {
                 self.hour12 = !self.hour12;
@@ -1026,6 +1131,16 @@ impl App {
             "timer-dismiss" => {
                 if let Some(tid) = self.finished_timer.take() {
                     match self.timers.iter_mut().find(|t| t.id == tid) {
+                        Some(t) if t.state == TimerState::Running => {
+                            // Intermediate repeat cycle: dismiss
+                            // the banner, keep counting.
+                            self.status = format!(
+                                "{} cycle {} of {} done; next cycle running.",
+                                sanitize_display(&t.label, "Timer"),
+                                t.cycles_done,
+                                t.cycles_total
+                            );
+                        }
                         Some(t) => {
                             t.reset();
                             self.status = format!(
@@ -1052,7 +1167,8 @@ impl App {
                 self.persist();
             }
             "focus-skip" => {
-                self.focus.skip();
+                let day = self.local_day();
+                self.focus.skip_on_day(day);
                 self.focus_finished = None;
                 self.status = format!("Skipped to {}.", self.focus.phase.label());
                 self.persist();
@@ -1078,20 +1194,89 @@ impl App {
                 self.status = "New alarm: set time, days and label, then Add.".into();
             }
             "custom-add" => {
-                if self.timers.len() >= MAX_GUI_TIMERS {
-                    self.status = format!(
-                        "Timer limit reached ({MAX_GUI_TIMERS}); delete a timer before adding another."
-                    );
-                } else if let Some(id) = self.alloc_id() {
-                    let minutes = self.custom_minutes.clamp(1, 24 * 60);
-                    let label = format!("{minutes} min timer");
-                    self.timers
-                        .push(CountdownTimer::new(id, label, minutes * 60_000));
-                    self.status = "Timer added. Press Start on its card.".into();
-                    self.persist();
+                // Typed duration wins over the stepper; a parse
+                // error is shown, never silently replaced.
+                let typed = self.custom_duration.trim().to_string();
+                let duration_ms = if typed.is_empty() {
+                    Ok(self.custom_minutes.clamp(1, 24 * 60) * 60_000)
                 } else {
-                    self.status = "No timer ids left; delete a timer first.".into();
+                    parse_duration(&typed)
+                };
+                match duration_ms {
+                    Err(e) => {
+                        self.status = format!("Custom duration not added: {e}.");
+                    }
+                    Ok(duration_ms) if self.timers.len() >= MAX_GUI_TIMERS => {
+                        self.status = format!(
+                            "Timer limit reached ({MAX_GUI_TIMERS}); delete a timer before adding another."
+                        );
+                        let _ = duration_ms;
+                    }
+                    Ok(duration_ms) => match self.alloc_id() {
+                        Some(id) => {
+                            let label = {
+                                let typed_label =
+                                    sanitize_input(self.custom_label.trim(), MAX_LABEL_CHARS);
+                                if typed_label.trim().is_empty() {
+                                    format!("{} timer", format_duration_ms(duration_ms, false))
+                                } else {
+                                    typed_label.trim().to_string()
+                                }
+                            };
+                            let mut timer = CountdownTimer::new(id, label, duration_ms);
+                            timer.set_cycles_total(self.custom_cycles);
+                            self.timers.push(timer);
+                            self.status = if self.custom_cycles > 1 {
+                                format!(
+                                    "Repeating timer added ({} cycles). Press Start on its card.",
+                                    self.custom_cycles
+                                )
+                            } else {
+                                "Timer added. Press Start on its card.".into()
+                            };
+                            self.persist();
+                        }
+                        None => {
+                            self.status = "No timer ids left; delete a timer first.".into();
+                        }
+                    },
                 }
+            }
+            "custom-duration" => {
+                self.custom_duration_focus = true;
+                self.custom_label_focus = false;
+                self.status =
+                    "Type a duration like 1h30m, 90s or 1:30, then Add timer. Empty uses the stepper."
+                        .into();
+            }
+            "custom-label" => {
+                self.custom_label_focus = true;
+                self.custom_duration_focus = false;
+                self.status = "Type a label for the custom timer, then Add timer.".into();
+            }
+            "custom-cycles" => {
+                self.custom_cycles = match self.custom_cycles {
+                    1 => 2,
+                    2 => 3,
+                    3 => 4,
+                    4 => 5,
+                    5 => 10,
+                    _ => 1,
+                };
+                self.status = if self.custom_cycles == 1 {
+                    "Custom timer will run once.".into()
+                } else {
+                    format!("Custom timer will repeat {} cycles.", self.custom_cycles)
+                };
+            }
+            "seconds-toggle" => {
+                self.show_seconds = !self.show_seconds;
+                self.status = if self.show_seconds {
+                    "Seconds hand shown.".into()
+                } else {
+                    "Seconds hand hidden.".into()
+                };
+                self.persist();
             }
             _ => {
                 if let Some(rest) = id.strip_prefix("focus-step:") {
@@ -1164,6 +1349,12 @@ impl App {
         }
         if id != "city-search" {
             self.city_search_focus = false;
+        }
+        if id != "custom-duration" {
+            self.custom_duration_focus = false;
+        }
+        if id != "custom-label" {
+            self.custom_label_focus = false;
         }
     }
 
@@ -1377,7 +1568,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Clock",
-        "World clock, stopwatch, timers, alarms and focus",
+        app.strings().subtitle,
         app.kind,
         &pal,
         &mut app.hits,
@@ -1388,14 +1579,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         16.0,
         tabs_y,
-        &TABS,
+        &app.strings().tabs,
         app.tab,
         &pal,
         app.hover,
         &mut app.hits,
     );
     if app.demo {
-        let label = "DEMO DATA";
+        let label = app.strings().demo_data;
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(w - 16.0 - cw, tabs_y + 6.0, cw, 22.0);
         p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
@@ -1560,6 +1751,7 @@ fn analog_clock(
     hour: u32,
     minute: u32,
     second: u32,
+    show_seconds: bool,
     pal: &Pal,
 ) {
     p.circle(center, radius, pal.paper);
@@ -1619,7 +1811,9 @@ fn analog_clock(
         4.5,
         pal.ink,
     );
-    hand(p, second as f32 / 60.0, radius * 0.82, 2.0, CRAB);
+    if show_seconds {
+        hand(p, second as f32 / 60.0, radius * 0.82, 2.0, CRAB);
+    }
     p.circle(center, 7.0, CRAB);
     p.circle(center, 3.0, Color::WHITE);
 }
@@ -1668,7 +1862,7 @@ fn draw_clock_tab(
     let left_w = (w * 0.38).min(460.0);
     let card_r = Rect::new(x, y, left_w, h);
     chrome::card(p, card_r, pal, glass);
-    let radius = (left_w / 2.0 - 34.0).min(h * 0.34);
+    let radius = (left_w / 2.0 - 34.0).min(h * 0.295);
     analog_clock(
         text,
         p,
@@ -1677,6 +1871,7 @@ fn draw_clock_tab(
         local.hour,
         local.minute,
         local.second,
+        app.show_seconds,
         pal,
     );
     let digital = format_time(&local, app.hour12, true);
@@ -1684,16 +1879,16 @@ fn draw_clock_tab(
         p,
         &digital,
         x + left_w / 2.0,
-        y + radius * 2.0 + 84.0,
+        y + radius * 2.0 + 76.0,
         42.0,
         pal.ink,
         true,
     );
     text.draw_center(
         p,
-        &format_date_long(&local),
+        &app.locale.format_date_long(&local),
         x + left_w / 2.0,
-        y + radius * 2.0 + 114.0,
+        y + radius * 2.0 + 104.0,
         15.0,
         pal.muted,
         false,
@@ -1707,7 +1902,7 @@ fn draw_clock_tab(
         p,
         &offset_note,
         x + left_w / 2.0,
-        y + radius * 2.0 + 138.0,
+        y + radius * 2.0 + 126.0,
         12.5,
         pal.faint,
         false,
@@ -1729,7 +1924,7 @@ fn draw_clock_tab(
                 left_w - 28.0,
             ),
             x + left_w / 2.0,
-            y + radius * 2.0 + 164.0,
+            y + radius * 2.0 + 148.0,
             12.5,
             CRAB,
             true,
@@ -1739,7 +1934,7 @@ fn draw_clock_tab(
     // transition + today's 9-17 business overlap with local.
     {
         let city = &WORLD_CITIES[app.selected_city.min(WORLD_CITIES.len() - 1)];
-        let dy = y + radius * 2.0 + 180.0;
+        let dy = y + radius * 2.0 + 166.0;
         if dy + 24.0 < y + h - 54.0 {
             let dst_line = match next_transition(city, now) {
                 Some((when, to_dst)) => {
@@ -1749,7 +1944,7 @@ fn draw_clock_tab(
                         city.name,
                         if to_dst { "DST starts" } else { "DST ends" },
                         format_time(&civil, app.hour12, false),
-                        format_date_long(&civil),
+                        app.locale.format_date_long(&civil),
                         format_remaining(when - now)
                     )
                 }
@@ -1786,19 +1981,60 @@ fn draw_clock_tab(
                 p,
                 &text.fit(&overlap_line, 12.0, left_w - 28.0),
                 x + left_w / 2.0,
-                dy + 22.0,
+                dy + 20.0,
                 12.0,
                 pal.muted,
                 false,
             );
+            // Approximate sunrise/sunset for the selected city
+            // today (NOAA estimate from city-centre coords).
+            let (city_offset, _) = effective_offset(city, now);
+            let city_civil = civil_from_unix(now, city_offset);
+            let sun_line = match sun_times(
+                city,
+                city_civil.year,
+                city_civil.month,
+                city_civil.day,
+                city_offset,
+            ) {
+                SunTimes::RiseSet {
+                    sunrise_min,
+                    sunset_min,
+                } => format!(
+                    "{} sunrise ~{} sunset ~{} (day {})",
+                    city.name,
+                    format_sun_minute(sunrise_min),
+                    format_sun_minute(sunset_min),
+                    format_remaining(((sunset_min - sunrise_min) * 60.0) as i64)
+                ),
+                SunTimes::PolarDay => format!("{}: polar day (sun up all day)", city.name),
+                SunTimes::PolarNight => {
+                    format!("{}: polar night (sun down all day)", city.name)
+                }
+            };
+            if dy + 40.0 < y + h - 56.0 {
+                text.draw_center(
+                    p,
+                    &text.fit(&sun_line, 12.0, left_w - 28.0),
+                    x + left_w / 2.0,
+                    dy + 40.0,
+                    12.0,
+                    pal.muted,
+                    false,
+                );
+            }
         }
     }
-    let toggle = Rect::new(x + left_w / 2.0 - 62.0, y + h - 52.0, 124.0, 34.0);
+    let toggle = Rect::new(x + left_w / 2.0 - 128.0, y + h - 52.0, 124.0, 34.0);
     chrome::button(
         text,
         p,
         toggle,
-        if app.hour12 { "12-hour" } else { "24-hour" },
+        if app.hour12 {
+            app.strings().hour12
+        } else {
+            app.strings().hour24
+        },
         Btn::Normal,
         pal,
         toggle.contains(app.hover),
@@ -1815,14 +2051,36 @@ fn draw_clock_tab(
         .role(ui::Role::ToggleButton)
         .checked(app.hour12),
     );
+    let seconds_r = Rect::new(x + left_w / 2.0 + 4.0, y + h - 52.0, 124.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        seconds_r,
+        if app.show_seconds {
+            "Seconds on"
+        } else {
+            "Seconds off"
+        },
+        Btn::Normal,
+        pal,
+        seconds_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push_semantic(
+        seconds_r,
+        "seconds-toggle",
+        HitMeta::button("Show seconds hand")
+            .role(ui::Role::ToggleButton)
+            .checked(app.show_seconds),
+    );
 
     // World clock: two columns of city cards.
     let wx = x + left_w + 16.0;
     let ww = x + w - wx;
-    chrome::heading(text, p, "World clock", wx, y + 18.0, pal);
+    chrome::heading(text, p, app.strings().world_clock, wx, y + 18.0, pal);
     text.draw_right(
         p,
-        "DST rules applied; not a full tz database",
+        app.strings().dst_note,
         x + w - 118.0,
         y + 18.0,
         12.0,
@@ -1842,9 +2100,9 @@ fn draw_clock_tab(
         p,
         sort_r,
         if app.sort_by_offset {
-            "Curated"
+            app.strings().curated
         } else {
-            "Sort W-E"
+            app.strings().sort_w_e
         },
         Btn::Normal,
         pal,
@@ -1881,7 +2139,7 @@ fn draw_clock_tab(
         },
     );
     let shown = if app.city_query.is_empty() {
-        "Search cities or countries…".to_string()
+        app.strings().search_placeholder.to_string()
     } else {
         format!(
             "{}{}",
@@ -1912,7 +2170,7 @@ fn draw_clock_tab(
             text,
             p,
             clear_r,
-            "Clear",
+            app.strings().clear,
             Btn::Normal,
             pal,
             clear_r.contains(app.hover),
@@ -1943,26 +2201,89 @@ fn draw_clock_tab(
         );
         return;
     }
-    let cols = 2;
-    let rows = ((ordered.len() + cols - 1) / cols).max(1);
+    let cols = 2usize;
     let gap = 10.0;
     let cw = (ww - gap) / cols as f32;
-    let chh = ((h - 76.0) / rows as f32 - gap).clamp(40.0, 74.0);
-    if !app.city_query.trim().is_empty() {
-        text.draw(
-            p,
-            &format!(
-                "Showing {} of {} cities — Clear to see all.",
+    // Fixed card height with paging: the full catalogue is
+    // far taller than one screen, so page through it with
+    // Prev/Next instead of shrinking cards off-screen.
+    let chh = 62.0f32;
+    let rows_fit = (((h - 74.0 - 44.0 + gap) / (chh + gap)).floor() as usize).max(1);
+    let per_page = rows_fit * cols;
+    let pages = ((ordered.len() + per_page - 1) / per_page).max(1);
+    if app.city_page >= pages {
+        app.city_page = pages - 1;
+    }
+    let page = app.city_page;
+    let start = page * per_page;
+    let end = (start + per_page).min(ordered.len());
+    // Footer: page indicator + Prev/Next (always shown when
+    // more than one page, so the rest of the catalogue is
+    // discoverable; search narrows to fewer pages).
+    {
+        let fy = y + h - 38.0;
+        let label = if app.city_query.trim().is_empty() {
+            format!(
+                "Page {} of {} \u{b7} {} cities \u{b7} {}-{} shown",
+                page + 1,
+                pages,
+                ordered.len(),
+                if ordered.is_empty() { 0 } else { start + 1 },
+                end
+            )
+        } else {
+            format!(
+                "Page {} of {} \u{b7} {} of {} cities match \u{2014} Clear to see all",
+                page + 1,
+                pages,
                 ordered.len(),
                 WORLD_CITIES.len()
-            ),
+            )
+        };
+        text.draw(
+            p,
+            &text.fit(&label, 12.5, ww - 218.0),
             wx + 4.0,
-            y + 74.0 + rows as f32 * (chh + gap) + 22.0,
+            fy + 22.0,
             12.5,
             pal.muted,
         );
+        if pages > 1 {
+            let prev_r = Rect::new(x + w - 204.0, fy, 98.0, 34.0);
+            let next_r = Rect::new(x + w - 98.0, fy, 98.0, 34.0);
+            chrome::button(
+                text,
+                p,
+                prev_r,
+                app.strings().prev,
+                Btn::Normal,
+                pal,
+                prev_r.contains(app.hover),
+                12.5,
+            );
+            chrome::button(
+                text,
+                p,
+                next_r,
+                app.strings().next,
+                Btn::Normal,
+                pal,
+                next_r.contains(app.hover),
+                12.5,
+            );
+            app.hits.push_semantic(
+                prev_r,
+                "city-page-prev",
+                HitMeta::button("Previous page of world cities"),
+            );
+            app.hits.push_semantic(
+                next_r,
+                "city-page-next",
+                HitMeta::button("Next page of world cities"),
+            );
+        }
     }
-    for (slot, (i, city)) in ordered.iter().enumerate() {
+    for (slot, (i, city)) in ordered[start..end].iter().enumerate() {
         let i = *i;
         let city = *city;
         let col = slot % cols;
@@ -1987,12 +2308,22 @@ fn draw_clock_tab(
         );
         let (offset_min, is_dst) = effective_offset(city, now);
         let civil = civil_from_unix(now, offset_min);
-        day_part_icon(
-            p,
-            Point::new(r.x() + 26.0, r.y() + chh / 2.0),
-            day_part(civil.hour),
-            pal,
-        );
+        // Day/night marker from the solar estimate for this
+        // city today, not a fixed hour bucket (a 17:00 winter
+        // sunset and a 21:00 summer sunset differ).
+        let minute_of_day = civil.hour as f64 * 60.0 + civil.minute as f64;
+        let daylight = sun_times(city, civil.year, civil.month, civil.day, offset_min)
+            .is_daylight(minute_of_day);
+        let part = if daylight {
+            match civil.hour {
+                5..=10 => DayPart::Morning,
+                11..=16 => DayPart::Afternoon,
+                _ => DayPart::Evening,
+            }
+        } else {
+            DayPart::Night
+        };
+        day_part_icon(p, Point::new(r.x() + 26.0, r.y() + chh / 2.0), part, pal);
         let compact = chh < 58.0;
         text.draw_bold(
             p,
@@ -2243,14 +2574,9 @@ fn draw_stopwatch_tab(
     let lw = x + w - lx;
     let panel = Rect::new(lx, y, lw, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Laps", lx + 16.0, y + 28.0, pal);
+    chrome::heading(text, p, app.strings().laps, lx + 16.0, y + 28.0, pal);
     if app.stopwatch.laps.is_empty() {
-        let lines = text.wrap(
-            "No laps yet. Start the stopwatch and press Lap (or the L key) to record splits.",
-            13.0,
-            lw - 32.0,
-            4,
-        );
+        let lines = text.wrap(app.strings().no_laps, 13.0, lw - 32.0, 4);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
                 p,
@@ -2357,7 +2683,7 @@ fn draw_timer_tab(
     glass: bool,
 ) {
     let now_ms = app.time.now_ms();
-    chrome::heading(text, p, "Quick timers", x, y + 18.0, pal);
+    chrome::heading(text, p, app.strings().quick_timers, x, y + 18.0, pal);
     let mut cx = x;
     for (i, (label, _)) in TIMER_PRESETS.iter().enumerate() {
         let bw = text.width(label, 13.5) + 44.0;
@@ -2425,16 +2751,115 @@ fn draw_timer_tab(
         "custom-add",
         HitMeta::button(format!("Add {} minute timer", app.custom_minutes)),
     );
+    // Typed duration / label / repeat cycles for the custom
+    // timer (second row). Empty duration = stepper minutes;
+    // empty label = auto label.
+    let fy = cy + 44.0;
+    let dur_r = Rect::new(x + 76.0, fy, 190.0, 36.0);
+    p.rounded_rect(dur_r, 9.0, pal.field);
+    p.border(
+        dur_r,
+        9.0,
+        if app.custom_duration_focus { 1.8 } else { 1.0 },
+        if app.custom_duration_focus {
+            CRAB
+        } else {
+            pal.border
+        },
+    );
+    let dur_shown = if app.custom_duration.is_empty() {
+        "Duration: 1h30m / 1:30".to_string()
+    } else {
+        format!(
+            "{}{}",
+            app.custom_duration,
+            if app.custom_duration_focus { "|" } else { "" }
+        )
+    };
+    text.draw(
+        p,
+        &text.fit(&dur_shown, 13.5, dur_r.width() - 24.0),
+        dur_r.x() + 12.0,
+        fy + 23.0,
+        13.5,
+        if app.custom_duration.is_empty() {
+            pal.faint
+        } else {
+            pal.ink
+        },
+    );
+    app.hits.push_semantic(
+        dur_r,
+        "custom-duration",
+        HitMeta::button("Custom timer duration, like 1h30m or 1:30").role(ui::Role::TextField),
+    );
+    let label_r = Rect::new(x + 278.0, fy, 230.0, 36.0);
+    p.rounded_rect(label_r, 9.0, pal.field);
+    p.border(
+        label_r,
+        9.0,
+        if app.custom_label_focus { 1.8 } else { 1.0 },
+        if app.custom_label_focus {
+            CRAB
+        } else {
+            pal.border
+        },
+    );
+    let label_shown = if app.custom_label.is_empty() {
+        "Label (optional)".to_string()
+    } else {
+        format!(
+            "{}{}",
+            app.custom_label,
+            if app.custom_label_focus { "|" } else { "" }
+        )
+    };
+    text.draw(
+        p,
+        &text.fit(&label_shown, 13.5, label_r.width() - 24.0),
+        label_r.x() + 12.0,
+        fy + 23.0,
+        13.5,
+        if app.custom_label.is_empty() {
+            pal.faint
+        } else {
+            pal.ink
+        },
+    );
+    app.hits.push_semantic(
+        label_r,
+        "custom-label",
+        HitMeta::button("Custom timer label").role(ui::Role::TextField),
+    );
+    let cycles_r = Rect::new(x + 520.0, fy, 150.0, 36.0);
+    let cycles_label = if app.custom_cycles == 1 {
+        "Repeat: once".to_string()
+    } else {
+        format!("Repeat: {} cycles", app.custom_cycles)
+    };
+    chrome::button(
+        text,
+        p,
+        cycles_r,
+        &cycles_label,
+        Btn::Normal,
+        pal,
+        cycles_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push_semantic(
+        cycles_r,
+        "custom-cycles",
+        HitMeta::button(format!(
+            "Custom timer repeat cycles, currently {}",
+            app.custom_cycles
+        )),
+    );
 
     // Timer cards grid.
-    let gy = cy + 56.0;
+    let gy = cy + 100.0;
     if app.timers.is_empty() {
-        let lines = text.wrap(
-            "No timers yet. Pick a quick timer above (it starts immediately) or add a custom one.",
-            14.0,
-            w - 32.0,
-            3,
-        );
+        let lines = text.wrap(app.strings().no_timers, 14.0, w - 32.0, 3);
         for (i, line) in lines.iter().enumerate() {
             text.draw(p, line, x, gy + 24.0 + i as f32 * 21.0, 14.0, pal.muted);
         }
@@ -2472,14 +2897,23 @@ fn draw_timer_tab(
             pal.ink,
         );
         let state_label = match timer.state {
-            TimerState::Idle => "Ready",
-            TimerState::Running => "Running",
-            TimerState::Paused => "Paused",
-            TimerState::Finished => "Finished",
+            TimerState::Idle => "Ready".to_string(),
+            TimerState::Running => "Running".to_string(),
+            TimerState::Paused => "Paused".to_string(),
+            TimerState::Finished => "Finished".to_string(),
+        };
+        let state_label = if timer.cycles_total > 1 {
+            format!(
+                "{state_label} · cycle {}/{}",
+                (timer.cycles_done + 1).min(timer.cycles_total),
+                timer.cycles_total
+            )
+        } else {
+            state_label
         };
         text.draw_right(
             p,
-            state_label,
+            &state_label,
             r.x() + cw - 16.0,
             r.y() + 30.0,
             12.5,
@@ -2672,7 +3106,7 @@ fn draw_focus_tab(
     let rw = x + w - rx;
     let right = Rect::new(rx, y, rw, h);
     chrome::card(p, right, pal, glass);
-    chrome::heading(text, p, "Focus cycle", rx + 20.0, y + 32.0, pal);
+    chrome::heading(text, p, app.strings().focus_cycle, rx + 20.0, y + 32.0, pal);
     let mut cy = y + 56.0;
     for (label, value, key, step) in [
         (
@@ -2737,8 +3171,9 @@ fn draw_focus_tab(
         pal.border,
     );
     cy += 18.0;
-    chrome::heading(text, p, "Totals", rx + 20.0, cy + 14.0, pal);
+    chrome::heading(text, p, app.strings().totals, rx + 20.0, cy + 14.0, pal);
     cy += 34.0;
+    let (today_done, today_ms) = app.focus.today_totals(app.local_day());
     for (label, value) in [
         (
             "Focus sessions completed",
@@ -2748,6 +3183,8 @@ fn draw_focus_tab(
             "Focused time (completed)",
             format_duration_ms(app.focus.focused_ms_total, false),
         ),
+        ("Completed today", format!("{today_done}")),
+        ("Focused today", format_duration_ms(today_ms, false)),
     ] {
         text.draw(p, label, rx + 20.0, cy + 16.0, 13.5, pal.muted);
         text.draw_right(p, &value, rx + rw - 20.0, cy + 16.0, 15.0, pal.ink, true);
@@ -2786,7 +3223,7 @@ fn draw_alarms_tab(
     let now = app.time.now_unix();
     let editor_w = 360.0;
     let list_w = w - editor_w - 16.0;
-    chrome::heading(text, p, "Alarms", x, y + 18.0, pal);
+    chrome::heading(text, p, app.strings().alarms, x, y + 18.0, pal);
     text.draw_right(
         p,
         "Ring only while the app runs",
@@ -2797,12 +3234,7 @@ fn draw_alarms_tab(
         false,
     );
     if app.alarms.is_empty() {
-        let lines = text.wrap(
-            "No alarms yet. Set a time and repeat days in the editor, then press Add alarm.",
-            14.0,
-            list_w - 16.0,
-            3,
-        );
+        let lines = text.wrap(app.strings().no_alarms, 14.0, list_w - 16.0, 3);
         for (i, line) in lines.iter().enumerate() {
             text.draw(p, line, x, y + 56.0 + i as f32 * 21.0, 14.0, pal.muted);
         }
@@ -3077,12 +3509,12 @@ fn draw_alarms_tab(
     {
         let ny = y + 356.0;
         if ny + 120.0 < y + h - 104.0 {
-            chrome::heading(text, p, "Next up", ex + 18.0, ny, pal);
+            chrome::heading(text, p, app.strings().next_up, ex + 18.0, ny, pal);
             let upcoming = app.upcoming_alarms();
             if upcoming.is_empty() {
                 text.draw(
                     p,
-                    "No enabled alarms.",
+                    app.strings().no_enabled_alarms,
                     ex + 18.0,
                     ny + 26.0,
                     12.5,
@@ -3167,6 +3599,7 @@ struct Args {
     store: Option<PathBuf>,
     offset_min: Option<i32>,
     now: Option<i64>,
+    lang: Option<Locale>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -3179,6 +3612,7 @@ fn parse_args() -> Result<Args, String> {
         store: None,
         offset_min: None,
         now: None,
+        lang: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -3204,6 +3638,13 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--lang" => {
+                let v = value(&mut it, "--lang")?;
+                a.lang = Some(
+                    Locale::parse(&v)
+                        .ok_or_else(|| format!("unknown language {v:?} (en|es|de|fr|pt)"))?,
+                );
+            }
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
@@ -3254,11 +3695,13 @@ Crabby Clock — world clock, stopwatch, timers, alarms and focus
 Usage: crabby-clock [--theme light|dark|glass] [--demo]
                     [--store PATH] [--offset-min N] [--now UNIX]
                     [--tab clock|stopwatch|timer|alarms|focus]
-                    [--render out.png]
+                    [--lang en|es|de|fr|pt] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLOCK_THEME works too)
   --demo           Frozen demo clock with seeded data (labelled)
+  --lang <code>    UI language en|es|de|fr|pt (default: env
+                   CRABBY_CLOCK_LANG, persisted pref, LANG, en)
   --store <path>   Persist alarms (incl. snooze), timers, focus,
                    stopwatch, pinned cities and preferences
                    (env CRABBY_CLOCK_STORE works too)
@@ -3269,14 +3712,14 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_CLOCK_RENDER too)
   --help           This text
 
-World-clock DST uses current US/EU/AU/NZ/Egypt rule families, not a
+World-clock DST uses current US/EU/AU/NZ/Egypt/Israel/Chile/Cuba rule families, not a
 full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; the star pins a city to
 the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
-world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered
+world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered|spanish|world-page2|timer-custom|clock-no-seconds
 renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
@@ -3468,6 +3911,25 @@ fn apply_render_state(app: &mut App, state: &str) {
             // the toggle state render in 24-hour form.
             app.activate("hour12");
         }
+        "spanish" => {
+            app.locale = Locale::Es;
+            app.hour12 = false;
+            app.tab = 0;
+        }
+        "world-page2" => {
+            app.tab = 0;
+            app.city_page = 1;
+        }
+        "timer-custom" => {
+            app.tab = 2;
+            app.custom_duration = "1h30m".into();
+            app.custom_label = "Deep work".into();
+            app.custom_cycles = 3;
+        }
+        "clock-no-seconds" => {
+            app.tab = 0;
+            app.show_seconds = false;
+        }
         "focus-break" => {
             app.tab = 4;
             app.activate("focus-skip");
@@ -3518,6 +3980,24 @@ fn main() {
             .or_else(|| std::env::var_os("CRABBY_CLOCK_STORE").map(PathBuf::from))
     };
     let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
+    // Locale: --lang wins, then env detection; a persisted
+    // preference (store v5) applies inside App::new load and
+    // is overridden here only when explicitly chosen.
+    if let Some(lang) = args.lang {
+        app.locale = lang;
+        app.hour12 = lang.default_hour12();
+    } else if std::env::var_os("CRABBY_CLOCK_LANG").is_some()
+        || std::env::var_os("LC_ALL").is_some()
+        || std::env::var_os("LANG").is_some()
+    {
+        let detected = Locale::detect();
+        if app.locale == Locale::En {
+            app.locale = detected;
+            if demo {
+                app.hour12 = detected.default_hour12();
+            }
+        }
+    }
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
@@ -3617,6 +4097,20 @@ fn main() {
                         }
                     }
                     dirty = true;
+                } else if app.custom_duration_focus && app.tab == 2 {
+                    for c in s.chars() {
+                        if !is_spoof_char(c) && app.custom_duration.chars().count() < 24 {
+                            app.custom_duration.push(c);
+                        }
+                    }
+                    dirty = true;
+                } else if app.custom_label_focus && app.tab == 2 {
+                    for c in s.chars() {
+                        if !is_spoof_char(c) && app.custom_label.chars().count() < MAX_LABEL_CHARS {
+                            app.custom_label.push(c);
+                        }
+                    }
+                    dirty = true;
                 } else if app.focus_label && app.tab == 3 {
                     for c in s.chars() {
                         if !is_spoof_char(c) && app.edit_label.chars().count() < MAX_LABEL_CHARS {
@@ -3660,6 +4154,10 @@ fn main() {
 mod gui_wiring_tests {
     use super::*;
 
+    fn city_index(name: &str) -> usize {
+        WORLD_CITIES.iter().position(|c| c.name == name).unwrap()
+    }
+
     #[test]
     fn city_selection_and_sort_toggle() {
         let mut app = App::new(
@@ -3670,8 +4168,9 @@ mod gui_wiring_tests {
             None,
             None,
         );
-        app.activate("city:6");
-        assert_eq!(app.selected_city, 6);
+        let ny = city_index("New York");
+        app.activate(&format!("city:{ny}"));
+        assert_eq!(app.selected_city, ny);
         assert!(app.status.contains("New York"), "{}", app.status);
         app.activate("sort-offset");
         assert!(app.sort_by_offset);
@@ -3683,7 +4182,10 @@ mod gui_wiring_tests {
     fn help_lists_every_dst_family_including_egypt() {
         // dst.rs implements US/EU/Australia/NewZealand/Egypt;
         // the help text must not omit Egypt (Cairo) again.
-        assert!(HELP.contains("US/EU/AU/NZ/Egypt"), "{HELP}");
+        assert!(
+            HELP.contains("US/EU/AU/NZ/Egypt/Israel/Chile/Cuba"),
+            "{HELP}"
+        );
         let cairo = WORLD_CITIES
             .iter()
             .find(|c| c.name == "Cairo")
@@ -3765,12 +4267,14 @@ mod gui_wiring_tests {
             Some(DEMO_NOW_UNIX),
         );
         // Pin Tokyo then Mumbai: pin order wins over catalogue.
-        app.activate("pin:18");
-        app.activate("pin:15");
+        let tokyo = city_index("Tokyo");
+        let mumbai = city_index("Mumbai");
+        app.activate(&format!("pin:{tokyo}"));
+        app.activate(&format!("pin:{mumbai}"));
         let names: Vec<&str> = app.visible_cities().iter().map(|(_, c)| c.name).collect();
-        assert_eq!(&names[..3], &["Tokyo", "Mumbai", "Honolulu"]);
+        assert_eq!(&names[..3], &["Tokyo", "Mumbai", "Pago Pago"]);
         app.activate("hour12"); // -> 24-hour
-        app.activate("city:18"); // select Tokyo
+        app.activate(&format!("city:{tokyo}")); // select Tokyo
         app.activate("sw-toggle"); // stopwatch running
         app.activate("custom-step:10");
         // A fresh app over the same store restores everything.
@@ -3789,7 +4293,7 @@ mod gui_wiring_tests {
         assert_eq!(back.custom_minutes, 15);
         // Unpinning persists too.
         let mut back = back;
-        back.activate("pin:18");
+        back.activate(&format!("pin:{}", city_index("Tokyo")));
         let again = App::new(
             ThemeKind::Light,
             false,
@@ -4117,9 +4621,11 @@ mod gui_wiring_tests {
         assert!(role_name("theme:light").3, "active theme checked");
         assert_eq!(role_name("city-search").0, "entry");
         assert_eq!(role_name("hour12").0, "toggle button");
-        let city = role_name("city:6");
+        // First page shows the westernmost cities; Pago Pago
+        // leads the catalogue.
+        let city = role_name(&format!("city:{}", city_index("Pago Pago")));
         assert_eq!(city.0, "list item");
-        assert!(city.1.contains("New York"), "{}", city.1);
+        assert!(city.1.contains("Pago Pago"), "{}", city.1);
         // The bridge snapshot is the same tree.
         let (snapshot, _gen) = app.a11y_shared.snapshot();
         assert!(snapshot
@@ -4314,5 +4820,63 @@ mod gui_wiring_tests {
         app.next_id = u64::MAX;
         app.alarms.push(Alarm::new(u64::MAX, "max", 7, 0));
         assert!(app.alloc_id().is_none());
+    }
+    #[test]
+    fn whole_app_gui_states() {
+        let demo = || {
+            App::new(
+                ThemeKind::Light,
+                true,
+                -300,
+                OffsetSource::Explicit,
+                None,
+                None,
+            )
+        };
+        // Spanish render state localises chrome + 24-hour.
+        let mut app = demo();
+        apply_render_state(&mut app, "spanish");
+        assert_eq!(app.locale, Locale::Es);
+        assert!(!app.hour12);
+        assert_eq!(app.strings().tabs[0], "Reloj");
+        // World paging + accent search through real fields.
+        let mut app = demo();
+        apply_render_state(&mut app, "world-page2");
+        assert_eq!(app.city_page, 1);
+        app.activate("city-page-next");
+        assert_eq!(app.city_page, 2);
+        app.activate("city-page-prev");
+        assert_eq!(app.city_page, 1);
+        app.city_query = "sao paulo".into();
+        assert!(app
+            .visible_cities()
+            .iter()
+            .any(|(_, c)| c.name == "Sao Paulo"));
+        // Custom timer typed duration/label/cycles.
+        let mut app = demo();
+        apply_render_state(&mut app, "timer-custom");
+        let before = app.timers.len();
+        app.activate("custom-add");
+        assert_eq!(app.timers.len(), before + 1);
+        let t = app.timers.last().unwrap();
+        assert_eq!(t.label, "Deep work");
+        assert_eq!(t.duration_ms, 90 * 60_000);
+        assert_eq!(t.cycles_total, 3);
+        // Bad typed duration is refused with the reason.
+        app.custom_duration = "banana".into();
+        app.activate("custom-add");
+        assert_eq!(app.timers.len(), before + 1);
+        assert!(app.status.contains("not added"), "{}", app.status);
+        // Seconds toggle + render state.
+        let mut app = demo();
+        assert!(app.show_seconds);
+        apply_render_state(&mut app, "clock-no-seconds");
+        assert!(!app.show_seconds);
+        app.activate("seconds-toggle");
+        assert!(app.show_seconds);
+        // Demo focus today totals + repeating timer seeded.
+        let app = demo();
+        assert_eq!(app.focus.today_totals(app.local_day()), (2, 50 * 60_000));
+        assert!(app.timers.iter().any(|t| t.cycles_total == 4));
     }
 }

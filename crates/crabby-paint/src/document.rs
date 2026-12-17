@@ -173,19 +173,30 @@ pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u
         let a = src_a.round() as u32;
         return blend_over(dst, (src & 0x00ff_ffff) | (a << 24));
     }
-    let t = src_a / 255.0;
-    let dst_a = (dst >> 24) & 0xff;
-    let out_a = (src_a + dst_a as f32 * (1.0 - t)).round() as u32;
+    // W3C compositing/blending in premultiplied form:
+    //   co = as(1-ab)Cs + as*ab*B(Cb,Cs) + (1-as)ab*Cb
+    //   ao = as + ab - as*ab,  Co = co/ao
+    // The stored RGB of a (nearly) transparent backdrop
+    // therefore cannot contaminate the result.
+    let a_s = src_a / 255.0;
+    let a_b = ((dst >> 24) & 0xff) as f32 / 255.0;
+    let a_o = a_s + a_b - a_s * a_b;
+    if a_o <= 0.0 {
+        return 0;
+    }
     let chan = |shift: u32| -> u32 {
-        let d = (dst >> shift) & 0xff;
-        let s = (src >> shift) & 0xff;
-        let blended = mode.channel(d, s) as f32;
-        // Where the backdrop is transparent there is nothing to
-        // blend with, so fall back to the source colour.
-        let base = if dst_a == 0 { s as f32 } else { blended };
-        (d as f32 * (1.0 - t) + base * t).round() as u32
+        let d = ((dst >> shift) & 0xff) as f32 / 255.0;
+        let src_c = ((src >> shift) & 0xff) as f32 / 255.0;
+        let blended = mode.channel(
+            ((dst >> shift) & 0xff) as u32,
+            ((src >> shift) & 0xff) as u32,
+        ) as f32
+            / 255.0;
+        let co = a_s * (1.0 - a_b) * src_c + a_s * a_b * blended + (1.0 - a_s) * a_b * d;
+        (co / a_o * 255.0).round().clamp(0.0, 255.0) as u32
     };
-    (out_a.min(255) << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
+    let out_a = (a_o * 255.0).round().clamp(0.0, 255.0) as u32;
+    (out_a << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
 }
 
 /// A non-destructive per-pixel adjustment carried by an
@@ -750,6 +761,40 @@ impl Layer {
                     obj.raster_origin_x = dest.x + (orx as f32 * f).round() as i32;
                     obj.raster_origin_y = dest.y + (ory as f32 * f).round() as i32;
                 }
+                SelectionTransform::SkewHorizontal(degrees)
+                | SelectionTransform::SkewVertical(degrees) => {
+                    // The object's centre shears with the
+                    // pixels; glyphs stay upright, as with
+                    // flip/rotate (the raster is not sheared,
+                    // honestly — re-edit re-renders upright).
+                    let horizontal = matches!(transform, SelectionTransform::SkewHorizontal(_));
+                    let t = degrees.to_radians().tan();
+                    let sc = (
+                        clipped.x as f32 + (sw - 1.0) / 2.0,
+                        clipped.y as f32 + (sh - 1.0) / 2.0,
+                    );
+                    let dc = (
+                        dest.x as f32 + (dest.width as f32 - 1.0) / 2.0,
+                        dest.y as f32 + (dest.height as f32 - 1.0) / 2.0,
+                    );
+                    let shear = |px: f32, py: f32| {
+                        let (ox, oy) = (px - sc.0, py - sc.1);
+                        if horizontal {
+                            (dc.0 + ox + t * oy, dc.1 + oy)
+                        } else {
+                            (dc.0 + ox, dc.1 + oy + t * ox)
+                        }
+                    };
+                    let (cx, cy) = shear(obj.x + obj.width / 2.0, obj.y + obj.height / 2.0);
+                    obj.x = cx - obj.width / 2.0;
+                    obj.y = cy - obj.height / 2.0;
+                    let (rcx, rcy) = shear(
+                        obj.raster_origin_x as f32 + (rw as f32 - 1.0) / 2.0,
+                        obj.raster_origin_y as f32 + (rh as f32 - 1.0) / 2.0,
+                    );
+                    obj.raster_origin_x = (rcx - (rw as f32 - 1.0) / 2.0).round() as i32;
+                    obj.raster_origin_y = (rcy - (rh as f32 - 1.0) / 2.0).round() as i32;
+                }
                 SelectionTransform::ScaleTo(_) => {
                     // Non-uniform drag-handle scale: position
                     // and bounds scale per axis; the em size
@@ -891,6 +936,35 @@ fn transform_mask_fragment(
                 .map(|px| ((px >> 24) & 0xff) as f32 / 255.0)
                 .collect();
             (values, coverage, rotated.width, rotated.height)
+        }
+        SelectionTransform::SkewHorizontal(degrees) | SelectionTransform::SkewVertical(degrees) => {
+            // Same packed-grayscale reuse as Rotate, so mask
+            // and pixels share one shear geometry; resampled
+            // alpha is the coverage.
+            let packed = Canvas::from_pixels(
+                w,
+                h,
+                frag.iter()
+                    .map(|&v| 0xff00_0000 | (v as u32) << 16 | (v as u32) << 8 | v as u32)
+                    .collect(),
+            )
+            .expect("mask fragment is w*h");
+            let skewed = packed.skewed(
+                matches!(transform, SelectionTransform::SkewHorizontal(_)),
+                degrees,
+            );
+            debug_assert_eq!((skewed.width, skewed.height), (dest_w, dest_h));
+            let values = skewed
+                .pixels
+                .iter()
+                .map(|px| ((px >> 16) & 0xff) as u8)
+                .collect();
+            let coverage = skewed
+                .pixels
+                .iter()
+                .map(|px| ((px >> 24) & 0xff) as f32 / 255.0)
+                .collect();
+            (values, coverage, skewed.width, skewed.height)
         }
         SelectionTransform::Scale(_) | SelectionTransform::ScaleTo(_) => {
             let mut out = vec![255u8; (dest_w * dest_h) as usize];
@@ -1181,6 +1255,26 @@ pub const MAX_HISTORY_ENTRIES: usize = 256;
 /// " copy" suffix instead of growing on every duplicate.
 const MAX_LAYER_NAME_BYTES: usize = 256;
 
+/// Strip control and bidi/format characters, trim, and cap
+/// at 256 bytes on a char boundary. Shared by layer rename
+/// and project decode so a name means the same thing however
+/// it arrived.
+pub fn sanitize_layer_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_LAYER_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     pub width: u32,
@@ -1407,6 +1501,50 @@ impl Document {
     /// and the below layer's text must not resurface on top of
     /// the merged pixels). An invisible top layer merges
     /// nothing, so the below layer's text stays editable.
+    /// Why merge-down would not be flatten-equivalent, if
+    /// it would not: the merged layer keeps the below
+    /// layer's visibility/opacity/blend/mask, so merging
+    /// into a hidden, translucent, blended or masked layer
+    /// (or baking an adjustment into anything but the
+    /// bottom layer, since flatten applies it to the whole
+    /// composite beneath) would change the image. Refusing
+    /// is honest; the user can unhide/reset/apply first.
+    pub fn merge_down_refusal(&self) -> Option<&'static str> {
+        if self.active == 0 || self.active >= self.layers.len() {
+            return Some("Nothing below to merge into.");
+        }
+        let top = &self.layers[self.active];
+        let below = &self.layers[self.active - 1];
+        if below.is_adjustment() {
+            return Some(
+                "Cannot merge into an adjustment layer. Merge the adjustment down, or delete/reorder it first.",
+            );
+        }
+        if !top.visible {
+            return None; // removing a hidden layer is exact
+        }
+        if !below.visible {
+            return Some(
+                "Cannot merge into a hidden layer: the result would disappear. Show it first.",
+            );
+        }
+        if sanitized_opacity(below.opacity) != 1.0 {
+            return Some("Cannot merge into a translucent layer: set its opacity to 100% first.");
+        }
+        if below.blend != BlendMode::Normal {
+            return Some("Cannot merge into a blended layer: set its blend mode to Normal first.");
+        }
+        if below.has_mask() {
+            return Some("Cannot merge into a masked layer: apply or remove its mask first.");
+        }
+        if top.is_adjustment() && self.active - 1 != 0 {
+            return Some(
+                "An adjustment layer can only merge into the bottom layer; it affects everything beneath it.",
+            );
+        }
+        None
+    }
+
     pub fn merge_down(&mut self) -> bool {
         if !self.normalize_active() || self.active == 0 {
             return false;
@@ -1423,6 +1561,9 @@ impl Document {
         // Merging an adjustment *down* into a pixel layer is
         // the bake path below.
         if self.layers[self.active - 1].is_adjustment() {
+            return false;
+        }
+        if self.merge_down_refusal().is_some() {
             return false;
         }
         let top = self.layers.remove(self.active);
@@ -1598,6 +1739,10 @@ impl Document {
         if !x.is_finite() || !y.is_finite() {
             return false;
         }
+        // Clamp near the canvas so a drag cannot move the
+        // object into an unsavable geometry (project cap).
+        let x = x.clamp(-8192.0, self.width as f32 + 8192.0);
+        let y = y.clamp(-8192.0, self.height as f32 + 8192.0);
         obj.raster_origin_x = (x + (obj.raster_origin_x as f32 - obj.x)).round() as i32;
         obj.raster_origin_y = (y + (obj.raster_origin_y as f32 - obj.y)).round() as i32;
         obj.x = x;
@@ -1761,6 +1906,91 @@ impl Document {
         }
         self.width = clipped.width;
         self.height = clipped.height;
+        true
+    }
+
+    /// Resize the whole document canvas: every layer canvas
+    /// and mask, text objects shifted by the anchor offset.
+    /// `offset_x/y` place the old origin in the new canvas
+    /// (0,0 = top-left anchored; (new-old)/2 = centred).
+    /// Bottom layer grows with `background`, upper layers
+    /// transparent; new mask area reveals (255). Refuses
+    /// (without mutating) zero/oversized dimensions and a
+    /// total layer-pixel count past the project budget, so a
+    /// resize cannot OOM or create an unsavable document.
+    pub fn resize_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        offset_x: i32,
+        offset_y: i32,
+        background: u32,
+    ) -> bool {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return false;
+        }
+        let total = width as u64 * height as u64 * self.layers.len().max(1) as u64;
+        if total > 256_000_000 {
+            return false;
+        }
+        if width == self.width && height == self.height && offset_x == 0 && offset_y == 0 {
+            return false;
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            if layer.has_mask() {
+                let (ow, oh) = (layer.canvas.width, layer.canvas.height);
+                let old = layer.mask.take().unwrap();
+                let mut mask = vec![255u8; width as usize * height as usize];
+                for y in 0..oh as i32 {
+                    let dy = y + offset_y;
+                    if dy < 0 || dy >= height as i32 {
+                        continue;
+                    }
+                    for x in 0..ow as i32 {
+                        let dx = x + offset_x;
+                        if dx < 0 || dx >= width as i32 {
+                            continue;
+                        }
+                        if let Some(&v) = old.get((y as u32 * ow + x as u32) as usize) {
+                            mask[(dy as u32 * width + dx as u32) as usize] = v;
+                        }
+                    }
+                }
+                layer.mask = Some(mask);
+            }
+            layer.canvas.resize_anchored(
+                width,
+                height,
+                if i == 0 { background } else { 0 },
+                offset_x,
+                offset_y,
+            );
+            for obj in &mut layer.text_objects {
+                obj.x += offset_x as f32;
+                obj.y += offset_y as f32;
+                obj.raster_origin_x = obj.raster_origin_x.saturating_add(offset_x);
+                obj.raster_origin_y = obj.raster_origin_y.saturating_add(offset_y);
+            }
+        }
+        self.width = width;
+        self.height = height;
+        true
+    }
+
+    /// Rename a layer. The name is sanitized the same way
+    /// project decode sanitizes it (control/bidi-format
+    /// characters stripped, trimmed, capped at 256 bytes);
+    /// an empty result or bad index refuses without
+    /// mutating. Returns true when the name changed.
+    pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return false;
+        };
+        let clean = sanitize_layer_name(name);
+        if clean.is_empty() || clean == layer.name {
+            return false;
+        }
+        layer.name = clean;
         true
     }
 
@@ -2982,5 +3212,100 @@ mod tests {
         obj.width = f32::INFINITY;
         assert!(!obj.contains(100.0, 0.0, f32::NAN) || obj.contains(0.5, 0.5, f32::NAN));
         assert!(!obj.contains(f32::NAN, 0.0, 3.0));
+    }
+    #[test]
+    fn resize_canvas_anchors_layers_masks_and_text() {
+        let mut doc = Document::new(4, 3, WHITE);
+        doc.layers[0].canvas.set(0, 0, RED);
+        assert!(doc.add_layer());
+        doc.layers[1].canvas.set(3, 2, RED);
+        doc.layers[1].add_mask(0);
+        // Grow centred: offset (+2, +1).
+        assert!(doc.resize_canvas(8, 5, 2, 1, WHITE));
+        assert_eq!((doc.width, doc.height), (8, 5));
+        assert_eq!(doc.layers[0].canvas.get(2, 1), Some(RED));
+        assert_eq!(
+            doc.layers[0].canvas.get(0, 0),
+            Some(WHITE),
+            "bottom grows bg"
+        );
+        assert_eq!(
+            doc.layers[1].canvas.get(0, 0),
+            Some(0),
+            "upper grows transparent"
+        );
+        assert_eq!(doc.layers[1].canvas.get(5, 3), Some(RED));
+        assert_eq!(doc.layers[1].mask_at(0, 0), 255, "new mask area reveals");
+        assert_eq!(doc.layers[1].mask_at(2, 1), 0, "old mask shifted");
+        // Shrink with negative offset crops top/left.
+        assert!(doc.resize_canvas(4, 3, -2, -1, WHITE));
+        assert_eq!(doc.layers[0].canvas.get(0, 0), Some(RED));
+        // Refusals do not mutate.
+        let before = doc.clone();
+        assert!(!doc.resize_canvas(0, 3, 0, 0, WHITE));
+        assert!(!doc.resize_canvas(8193, 3, 0, 0, WHITE));
+        assert!(!doc.resize_canvas(4, 3, 0, 0, WHITE), "no-op");
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn rename_layer_sanitizes_and_refuses_empty() {
+        let mut doc = Document::new(2, 2, WHITE);
+        assert!(doc.rename_layer(0, "  Sky\u{202e}line\n "));
+        assert_eq!(doc.layers[0].name, "Skyline");
+        assert!(!doc.rename_layer(0, "Skyline"), "unchanged");
+        assert!(!doc.rename_layer(0, " \u{202e}\t "));
+        assert!(!doc.rename_layer(9, "Nope"));
+        assert_eq!(doc.layers[0].name, "Skyline");
+        let long = "x".repeat(400);
+        assert!(doc.rename_layer(0, &long));
+        assert_eq!(doc.layers[0].name.len(), 256);
+    }
+    #[test]
+    fn blend_over_semi_transparent_backdrop_is_premultiplied() {
+        // Half-transparent red backdrop, opaque blue source,
+        // Multiply: W3C gives opaque blue at ~50%, not black.
+        let out = blend_layer_pixel(0x80ff_0000, 0xff00_00ff, 1.0, BlendMode::Multiply);
+        assert_eq!(out >> 24, 0xff);
+        assert!((out & 0xff) >= 0x70 && (out & 0xff) <= 0x90, "{out:08x}");
+        assert_eq!((out >> 16) & 0xff, 0);
+        // Transparent backdrop RGB must not matter.
+        for mode in BlendMode::ALL {
+            assert_eq!(
+                blend_layer_pixel(0x00ff_0000, 0x8000_00ff, 1.0, mode),
+                blend_layer_pixel(0x0000_0000, 0x8000_00ff, 1.0, mode),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_down_refuses_non_equivalent_below_layer() {
+        let mut doc = Document::new(4, 4, WHITE);
+        assert!(doc.add_layer());
+        doc.layers[1].canvas.set(0, 0, RED);
+        let before = doc.flatten();
+        assert!(doc.merge_down());
+        assert_eq!(doc.flatten().pixels, before.pixels, "flatten-equivalent");
+        // Hidden below: refuse, nothing changes.
+        let mut doc = Document::new(4, 4, WHITE);
+        assert!(doc.add_layer());
+        doc.layers[0].visible = false;
+        let before = doc.clone();
+        assert!(doc.merge_down_refusal().is_some());
+        assert!(!doc.merge_down());
+        assert_eq!(doc, before);
+        // Translucent / blended / masked below: refuse.
+        for mutate in 0..3 {
+            let mut doc = Document::new(4, 4, WHITE);
+            assert!(doc.add_layer());
+            match mutate {
+                0 => doc.layers[0].opacity = 0.5,
+                1 => doc.layers[0].blend = BlendMode::Multiply,
+                _ => doc.layers[0].add_mask(255),
+            }
+            assert!(!doc.merge_down(), "case {mutate}");
+            assert_eq!(doc.layers.len(), 2);
+        }
     }
 }
