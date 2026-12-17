@@ -34,13 +34,19 @@ sets the first day of week (also a sidebar toggle, persisted).
 
 ## Core (`src/lib.rs`, pure std)
 
-- `datetime` + `tz` — civil date/time math; timezone model: UTC,
-  fixed offsets, floating wall time are exact; common named IANA
-  zones (50+ in the embedded table) convert with real DST rules,
-  including spring-forward gaps and fall-back overlaps; named
-  zones outside the table are preserved but labelled **offset
-  unresolved** (nothing fakes a conversion). Historical rule
-  changes are not modelled — current rules only.
+- `datetime` + `tz` + `vtimezone` — civil date/time math;
+  timezone model: UTC, fixed offsets, floating wall time are
+  exact; common named IANA zones (50+ in the embedded table)
+  convert with real DST rules, including spring-forward gaps and
+  fall-back overlaps; a `VTIMEZONE` definition in an imported
+  document resolves its TZID from its own STANDARD/DAYLIGHT
+  observances (RRULE/RDATE onsets, TZOFFSETFROM/TO, gap/overlap
+  policies, southern-hemisphere and seconds offsets) and travels
+  with the event through recurrence, export, and persistence;
+  named zones with neither are preserved but labelled **offset
+  unresolved** (nothing fakes a conversion). Embedded-table
+  historical rule changes are not modelled — current rules only;
+  a document's own VTIMEZONE may carry historical rules.
 - `reminders` — delivery state machine over the computed
   triggers: fire-once dedupe per occurrence, snooze presets
   (incl. tomorrow 9 AM), dismiss, missed-after-grace handling,
@@ -56,7 +62,9 @@ sets the first day of week (also a sidebar toggle, persisted).
 - `views` — month (6x7 grid, chip overflow), week/day timelines
   with overlap columns, agenda grouping.
 - `ics` — RFC 5545 import/export basics: unfolding, escaping,
-  DATE/floating/UTC/TZID times, DURATION, RRULE, EXDATE/RDATE,
+  DATE/floating/UTC/TZID times, VTIMEZONE definitions (import
+  resolves custom TZIDs; export re-emits definitions for
+  definition-carrying zones), DURATION, RRULE, EXDATE/RDATE,
   VALARM relative triggers, 75-octet folding. Unsupported RRULE
   parts (BYSETPOS, BYYEARDAY, ...) import the event without
   recurrence plus a warning instead of failing.
