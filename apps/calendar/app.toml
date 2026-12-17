@@ -1,0 +1,55 @@
+# Crabby Calendar — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Calendar"
+slug = "calendar"
+tier = 2  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "Month, week, day and agenda views with recurrence, reminders and ICS import/export."
+category = "calendar"
+accent = "#0E9594"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-calendar.svg"
+
+[binary]
+package_id = "crabby-calendar"
+crate_path = "crates/crabby-calendar"
+crate_name = "crabby-calendar"
+binary_name = "crabby-calendar"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = ["ics"]
+mime_types = ["text/calendar"]
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "Month, week, day and agenda views with recurrence, reminders and ICS import/export."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["calendar", "ics", "reminders"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/calendar"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/calendar"
+screenshots_dir = "screenshots/apps/calendar"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "calendar-stable"
+tag_prefix = "calendar-v"
+
+[limits]
+honest_limits = ["No hosted sync service; ICS import/export is the interchange path.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal)."]

@@ -1,0 +1,55 @@
+# Crabby Terminal — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Terminal"
+slug = "terminal"
+tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "A tabbed terminal for PowerShell and bash on Crabby's own UI engine — small, fast, no webview."
+category = "terminal"
+accent = "#2F9E6E"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-terminal.svg"
+
+[binary]
+package_id = "crabby-terminal"
+crate_path = "crates/crabby-terminal"
+crate_name = "crabby-terminal"
+binary_name = "crabby-terminal"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = []
+mime_types = []
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "A tabbed terminal for PowerShell and bash on Crabby's own UI engine — small, fast, no webview."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["terminal", "powershell", "console"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/terminal"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/terminal"
+screenshots_dir = "screenshots/apps/terminal"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "terminal-stable"
+tag_prefix = "terminal-v"
+
+[limits]
+honest_limits = ["Real-Windows PowerShell verification still owed.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal)."]

@@ -1,0 +1,55 @@
+# Crabby Browser — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Browser"
+slug = "browser"
+tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "A tabbed browser on Crabby's own pure-Rust engine — no webview, no Chromium, reader fallback built in."
+category = "web-browser"
+accent = "#2E86E4"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-browser.svg"
+
+[binary]
+package_id = "crabby-browser"
+crate_path = "crates/crabby-browser"
+crate_name = "crabby-browser"
+binary_name = "crabby-browser"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = ["html", "htm"]
+mime_types = ["text/html"]
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "A tabbed browser on Crabby's own pure-Rust engine — no webview, no Chromium, reader fallback built in."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["browser", "rust", "lightweight"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/browser"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/browser"
+screenshots_dir = "screenshots/apps/browser"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "browser-stable"
+tag_prefix = "browser-v"
+
+[limits]
+honest_limits = ["Own HTML/CSS engine slice, not a full web platform: complex sites will not render like Chrome/Firefox.", "JS is a subset interpreter; many web apps will not run.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal).", "Decide whether to claim http/https default-handler status in listings."]
