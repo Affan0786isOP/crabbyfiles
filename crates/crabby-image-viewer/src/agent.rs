@@ -409,7 +409,7 @@ impl AgentApi {
             ),
             info(
                 "set_slideshow",
-                "Start/stop slideshow (host window applies it)",
+                "Start/stop slideshow (host window applies it in tick)",
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),

@@ -1752,6 +1752,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -1762,6 +1763,7 @@ impl App {
                 release_notes: "Demo rollback entry from the test manifest".into(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -1809,6 +1811,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -1819,6 +1822,7 @@ impl App {
                 release_notes: "Demo update entry from the test manifest".into(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -1866,11 +1870,13 @@ impl App {
                 release_notes: "Demo entry from the test manifest".into(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }
         };
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4"),
@@ -1924,11 +1930,13 @@ impl App {
                 release_notes: "Demo entry from the test manifest".into(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }
         };
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4"),
@@ -1984,11 +1992,13 @@ impl App {
                 release_notes: "Demo entry from the test manifest".into(),
                 deltas: Vec::new(),
                 security_floor: floor.map(v),
+                revoked: Vec::new(),
             }
         };
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4", Some("0.1.3")),
@@ -3843,6 +3853,7 @@ fn demo_manifest() -> Manifest {
     Manifest {
         channel: "stable".into(),
         generated_at: "2026-12-15T00:00:00Z".into(),
+        expires_at: None,
         rollout_percent: None,
         entries: vec![ManifestEntry {
             app_id: "com.crabbyfiles.files".into(),
@@ -3853,6 +3864,7 @@ fn demo_manifest() -> Manifest {
             release_notes: "Demo entry from the test manifest".into(),
             deltas: Vec::new(),
             security_floor: None,
+            revoked: Vec::new(),
         }],
     }
 }
@@ -3944,6 +3956,12 @@ fn print_offers(offers: &[UpdateOffer]) {
             ),
             None => String::new(),
         };
+        let revoked_note = match &o.installed_revocation {
+            Some(reason) => {
+                format!(" [installed build revoked by publisher: {reason}; update required]")
+            }
+            None => String::new(),
+        };
         let floor_note = if o.below_security_floor() {
             format!(
                 " [security update required: installed build is below the v{} floor]",
@@ -3953,15 +3971,34 @@ fn print_offers(offers: &[UpdateOffer]) {
             String::new()
         };
         println!(
-            "update: {} v{} -> v{} ({}) {}{}{}",
+            "update: {} v{} -> v{} ({}) {}{}{}{}",
             o.app_id,
             o.installed,
             o.available,
             format_bytes(o.download_size_bytes()),
             o.release_notes,
             delta_note,
-            floor_note
+            floor_note,
+            revoked_note
         );
+    }
+}
+
+/// Name installed builds the verified manifest yanks, even
+/// when no replacement is offered (the emergency-yank case
+/// `print_offers` alone would stay silent about).
+fn print_revoked_warnings(installed: &[(String, Version)], manifest: &Manifest) {
+    for r in revoked_installed(installed, manifest) {
+        match &r.replacement {
+            Some(v) => println!(
+                "revoked: {} v{} was revoked by the publisher ({}); update to v{v}",
+                r.app_id, r.installed, r.reason
+            ),
+            None => println!(
+                "revoked: {} v{} was revoked by the publisher ({}); no replacement offered yet, roll back or stop using it",
+                r.app_id, r.installed, r.reason
+            ),
+        }
     }
 }
 
@@ -4035,10 +4072,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            let installed = installed_set(args)?;
             let (manifest, offers, freshness) = check_remote_updates_gated(
                 &client,
                 &config,
-                &installed_set(args)?,
+                &installed,
                 &home.join("cache"),
                 &state.channel.clone(),
                 state.last_seen_manifest_epoch,
@@ -4073,6 +4111,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|(o, _)| o.clone())
                 .collect();
             print_offers(&offered);
+            print_revoked_warnings(&installed, &manifest);
             for (offer, decision) in evaluated.iter().filter(|(_, d)| !d.is_offer()) {
                 println!(
                     "held: {} v{} -> v{} ({})",
@@ -4123,7 +4162,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     );
                 }
             }
-            print_offers(&check_updates(&installed_set(args)?, manifest));
+            let installed = installed_set(args)?;
+            print_offers(&check_updates(&installed, manifest));
+            print_revoked_warnings(&installed, manifest);
             return Ok(());
         }
         if has("--download") {
@@ -4547,6 +4588,7 @@ fn main() {
                         );
                         let installed = installed_set(&args).unwrap_or_default();
                         print_offers(&check_updates(&installed, &manifest));
+                        print_revoked_warnings(&installed, &manifest);
                     }
                     Err(e) => {
                         eprintln!("crabby-store: {e}");
@@ -4806,6 +4848,7 @@ mod gui_wiring_tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: Vec::new(),
         };
@@ -4817,6 +4860,7 @@ mod gui_wiring_tests {
             release_notes: String::new(),
             delta_size_bytes: None,
             security_floor: None,
+            installed_revocation: None,
         };
         let offers = vec![
             offer("com.crabbyfiles.files", "0.1.3", "0.1.4"),
@@ -5013,6 +5057,7 @@ mod gui_wiring_tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: Vec::new(),
         };
@@ -5024,6 +5069,7 @@ mod gui_wiring_tests {
             release_notes: String::new(),
             delta_size_bytes: None,
             security_floor: None,
+            installed_revocation: None,
         }];
         let _ = app.policy_filtered_offers(&manifest, &offers, 1_000);
         let first = load_state(&dir).unwrap().unwrap().device_id.unwrap();
@@ -5064,6 +5110,7 @@ mod gui_wiring_tests {
         app.remote_manifest = Some(Manifest {
             channel: manifest_channel.into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -5074,6 +5121,7 @@ mod gui_wiring_tests {
                 release_notes: "fixture".into(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }],
         });
         app
@@ -5382,6 +5430,7 @@ mod gui_wiring_tests {
             release_notes: String::new(),
             deltas: Vec::new(),
             security_floor: None,
+            revoked: Vec::new(),
         };
         for (version, bytes) in [("0.1.3", &b"old"[..]), ("0.1.4", &b"new!"[..])] {
             let e = mk(version, bytes);

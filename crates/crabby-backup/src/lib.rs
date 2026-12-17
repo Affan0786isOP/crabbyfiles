@@ -62,6 +62,28 @@
 //!   are skipped and counted, link mtimes/ownership are not
 //!   recorded, and special files (FIFO/socket/device) are
 //!   skipped and counted, not backed up.
+//! - Hard links are preserved as one inode, not two copies:
+//!   when two or more scanned paths are the same file (Unix
+//!   device+inode with link count > 1), the first path in
+//!   sorted order is the primary and each other path gets a
+//!   `hardlink` manifest record naming it (the secondary still
+//!   records its own size/hash/chunks/mode, so it verifies and
+//!   can restore alone). Restore lands a secondary as a hard
+//!   link to the restored primary — staged beside the
+//!   destination and renamed into place like any landing, and
+//!   only after the primary's landed bytes hash-match — so
+//!   editing one restored path edits the other, exactly as in
+//!   the source. An identical-but-separate existing secondary
+//!   is re-linked as a metadata-only action on Unix (where
+//!   same-inode is checkable). Limits: detection is Unix-only
+//!   (std exposes no stable Windows file identity, though a
+//!   Unix-made manifest still restores its links on Windows);
+//!   a secondary restored without its primary, or onto a
+//!   different filesystem than the primary, falls back to a
+//!   verified byte copy (content correct, link not recreated);
+//!   duplicate content in separate inodes is not a hard link
+//!   and is never merged into one. Manifests written before
+//!   `hardlink` records parse unchanged (no links recorded).
 //! - File metadata is part of the snapshot: each file's permission
 //!   mode is recorded in a `mode` manifest record (Unix bits incl.
 //!   the executable bit; on Windows the read-only flag maps to
@@ -529,6 +551,13 @@ pub struct FileEntry {
     /// read-only to `0o444`, writable to `0o666`). `None` on
     /// manifests written before `mode` records existed.
     pub mode: Option<u32>,
+    /// Primary path this file was hard-linked to in the source
+    /// (same inode; see crate docs), when this is a secondary
+    /// path of a hard-link group. `None` for the primary, for
+    /// unlinked files, and on manifests written before
+    /// `hardlink` records existed. The primary always sorts
+    /// before the secondary and is never itself a secondary.
+    pub hardlink_of: Option<String>,
 }
 
 impl FileEntry {
@@ -725,6 +754,13 @@ impl SnapshotManifest {
             if let Some(mode) = f.mode {
                 s.push_str(&format!("mode\t{}\t{mode:04o}\n", escape(&f.rel_path)));
             }
+            if let Some(primary) = &f.hardlink_of {
+                s.push_str(&format!(
+                    "hardlink\t{}\t{}\n",
+                    escape(&f.rel_path),
+                    escape(primary)
+                ));
+            }
         }
         s
     }
@@ -739,6 +775,7 @@ impl SnapshotManifest {
         // 0,1,2,... per file exactly as the writer emits them.
         let mut chunk_records: Vec<(String, usize, ChunkRef)> = Vec::new();
         let mut mode_records: Vec<(String, u32)> = Vec::new();
+        let mut hardlink_records: Vec<(String, String)> = Vec::new();
         let mut m = SnapshotManifest {
             version: 0,
             snapshot_id: String::new(),
@@ -905,6 +942,7 @@ impl SnapshotManifest {
                         sha256_hex: parts[4].to_ascii_lowercase(),
                         chunks: Vec::new(),
                         mode: None,
+                        hardlink_of: None,
                     });
                 }
                 "chunk" => {
@@ -962,6 +1000,19 @@ impl SnapshotManifest {
                     }
                     mode_records.push((rel_path, mode));
                 }
+                "hardlink" => {
+                    if parts.len() != 3 {
+                        return Err(bad("hardlink needs rel and primary rel"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    let primary = unescape(parts[2]);
+                    check_rel_path(&primary)?;
+                    if hardlink_records.iter().any(|(rel, _)| *rel == rel_path) {
+                        return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
+                    }
+                    hardlink_records.push((rel_path, primary));
+                }
                 other => return Err(bad(&format!("unknown record {other:?}"))),
             }
         }
@@ -1011,6 +1062,56 @@ impl SnapshotManifest {
                 ));
             };
             file.mode = Some(mode);
+        }
+        // Attach hardlink records: both paths must be recorded
+        // files, the primary must sort first (the writer's
+        // canonical choice; it also makes cycles impossible),
+        // the primary must not itself be a secondary, and the
+        // two records must describe one inode — same size, hash
+        // and mtime, and the same mode where both are known.
+        // Anything else is a spliced manifest, rejected rather
+        // than guessed: restore would otherwise link a path to
+        // different bytes than its own record vouches for.
+        for (rel_path, primary) in &hardlink_records {
+            if primary >= rel_path {
+                return invalid(format!(
+                    "manifest hardlink {rel_path:?} primary {primary:?} does not sort first"
+                ));
+            }
+            if hardlink_records.iter().any(|(rel, _)| rel == primary) {
+                return invalid(format!(
+                    "manifest hardlink {rel_path:?} primary {primary:?} is itself a secondary"
+                ));
+            }
+            let Some(file) = m.files.iter().find(|f| f.rel_path == *rel_path) else {
+                return invalid(format!(
+                    "manifest hardlink record for unknown file {rel_path:?}"
+                ));
+            };
+            let Some(primary_file) = m.files.iter().find(|f| f.rel_path == *primary) else {
+                return invalid(format!(
+                    "manifest hardlink {rel_path:?} names unknown primary {primary:?}"
+                ));
+            };
+            if file.size != primary_file.size
+                || file.sha256_hex != primary_file.sha256_hex
+                || file.modified_unix != primary_file.modified_unix
+                || (file.mode.is_some()
+                    && primary_file.mode.is_some()
+                    && file.mode != primary_file.mode)
+            {
+                return invalid(format!(
+                    "manifest hardlink {rel_path:?} and primary {primary:?} do not describe one inode"
+                ));
+            }
+        }
+        for (rel_path, primary) in hardlink_records {
+            let file = m
+                .files
+                .iter_mut()
+                .find(|f| f.rel_path == rel_path)
+                .expect("checked above");
+            file.hardlink_of = Some(primary);
         }
         // An empty-dir record must not contradict the file list: the
         // same path cannot be both, a directory claimed empty cannot
@@ -1273,6 +1374,7 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
         }
     }
     scan.files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+    mark_hardlinks(&mut scan.files);
     dirs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     dirs.dedup_by(|a, b| a.rel_path == b.rel_path);
     scan.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1326,6 +1428,74 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
         .collect();
     scan.dirs = dirs;
     Ok(scan)
+}
+
+/// Unix identity of a regular file: (device, inode). `None`
+/// where std exposes no stable identity (Windows), so no
+/// hard-link group is ever invented there.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = fs::metadata(path).ok()?;
+        if !md.is_file() {
+            return None;
+        }
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// True when both paths are the same file (one inode), as far
+/// as this platform can tell. False when either is missing or
+/// identity is unavailable — never a guess.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (file_identity(a), file_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Mark hard-link groups in a sorted scan: paths sharing one
+/// inode (link count > 1, so a lone path whose other links
+/// live outside the sources stays a plain file) get the first
+/// sorted path as primary and `hardlink_of` on the rest.
+/// Duplicate content in separate inodes is not a hard link and
+/// is left alone — merging it would change edit semantics the
+/// source never had. Excluded paths never reach the scan, so
+/// excluding the primary simply promotes the next kept path.
+fn mark_hardlinks(files: &mut [(FileEntry, PathBuf)]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut primary_by_inode: BTreeMap<(u64, u64), String> = BTreeMap::new();
+        for (entry, path) in files.iter_mut() {
+            let Ok(md) = fs::metadata(path) else {
+                continue;
+            };
+            if !md.is_file() || md.nlink() <= 1 {
+                continue;
+            }
+            let key = (md.dev(), md.ino());
+            match primary_by_inode.get(&key) {
+                Some(primary) if *primary != entry.rel_path => {
+                    entry.hardlink_of = Some(primary.clone());
+                }
+                Some(_) => {}
+                None => {
+                    primary_by_inode.insert(key, entry.rel_path.clone());
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = files;
+    }
 }
 
 fn walk_dir(
@@ -1523,6 +1693,7 @@ fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<(
             sha256_hex,
             chunks: Vec::new(),
             mode: recorded_mode(&md),
+            hardlink_of: None,
         },
         path,
     ));
@@ -1680,8 +1851,12 @@ pub fn diff_against_with_dirs(
             Some(old)
                 if old.sha256_hex != f.sha256_hex
                     || old.size != f.size
+                    || old.hardlink_of != f.hardlink_of
                     || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
             {
+                // A hard-link relationship gained/lost/repointed
+                // is a real change (restore must recreate it),
+                // even though the bytes and chunks are reused.
                 diff.changed.push(f.rel_path.clone())
             }
             Some(_) => diff.unchanged.push(f.rel_path.clone()),
@@ -1931,6 +2106,9 @@ pub struct RunReport {
     /// Recorded symlinks the OS refused to materialize under
     /// `files/` (manifest-only records; restore still works).
     pub symlinks_not_stored: usize,
+    /// Secondary hard-link paths recorded in the manifest
+    /// (each names its primary; see crate docs).
+    pub hardlinks: usize,
     pub skipped_symlinks: usize,
     pub skipped_special: usize,
     pub skipped_excluded: usize,
@@ -2114,6 +2292,11 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         },
     )?;
 
+    let hardlinks = manifest
+        .files
+        .iter()
+        .filter(|f| f.hardlink_of.is_some())
+        .count();
     Ok(RunReport {
         snapshot_id,
         snapshot_dir,
@@ -2130,6 +2313,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         symlinks: symlinks.len(),
         dirs: scan.dirs.len(),
         symlinks_not_stored: symlinks.iter().filter(|l| !l.stored).count(),
+        hardlinks,
         skipped_symlinks: scan.skipped_symlinks,
         skipped_special: scan.skipped_special,
         skipped_excluded: scan.skipped_excluded,
@@ -2512,6 +2696,14 @@ pub struct RestoreAction {
     /// Recorded permission mode; `None` on legacy manifests.
     /// Applied masked to `0o777` (see crate docs).
     pub mode: Option<u32>,
+    /// Primary rel-path this file was hard-linked to, when the
+    /// plan can land it as a hard link to the restored primary
+    /// (primary in the plan and landing the recorded bytes).
+    /// Cleared by planning when that is not so — the action
+    /// then lands a verified byte copy instead. A selective
+    /// plan that filters the primary out keeps the record, and
+    /// execute falls back to the copy the same way.
+    pub hardlink_of: Option<String>,
 }
 
 /// What restore does about one recorded empty directory.
@@ -2649,6 +2841,13 @@ impl RestorePlan {
                 .filter(|d| d.kind == RestoreDirMetaKind::Fail)
                 .count()
     }
+    /// The primary action a hard-link secondary would link to,
+    /// when it is part of this plan (a selective plan may have
+    /// filtered it out; the secondary then copies bytes).
+    pub fn hardlink_primary<'a>(&'a self, action: &RestoreAction) -> Option<&'a RestoreAction> {
+        let primary = action.hardlink_of.as_ref()?;
+        self.actions.iter().find(|a| &a.rel_path == primary)
+    }
     pub fn writable_bytes(&self) -> u64 {
         self.actions
             .iter()
@@ -2660,6 +2859,10 @@ impl RestorePlan {
                         | RestoreActionKind::Rename
                 )
             })
+            // A secondary landing as a hard link writes no
+            // content bytes; one whose primary was filtered
+            // out of a selective plan copies, and counts.
+            .filter(|a| self.hardlink_primary(a).is_none())
             .map(|a| a.size)
             .sum()
     }
@@ -2678,6 +2881,24 @@ impl RestorePlan {
                 "; {} metadata-only (mode/mtime)",
                 count(RestoreActionKind::Metadata)
             );
+        }
+        let hardlinks = self
+            .actions
+            .iter()
+            .filter(|a| {
+                a.hardlink_of.is_some()
+                    && self.hardlink_primary(a).is_some()
+                    && matches!(
+                        a.kind,
+                        RestoreActionKind::Copy
+                            | RestoreActionKind::Overwrite
+                            | RestoreActionKind::Rename
+                            | RestoreActionKind::Metadata
+                    )
+            })
+            .count();
+        if hardlinks > 0 {
+            s += &format!("; {hardlinks} hard link(s) to restored primary");
         }
         if !self.empty_dirs.is_empty() {
             let dirs =
@@ -2845,7 +3066,85 @@ pub fn plan_restore(
             chunks: f.chunks.clone(),
             modified_unix: f.modified_unix,
             mode: f.mode,
+            hardlink_of: f.hardlink_of.clone(),
         });
+    }
+    // Hard-link secondaries: keep the link only when the
+    // primary is in this plan and will hold the recorded bytes
+    // after it executes (landing, metadata-only, or already
+    // identical). A primary skipped over different bytes, or
+    // blocked, means the secondary lands its own verified copy
+    // — linking to wrong bytes is never an option. An
+    // identical-but-separate existing secondary becomes a
+    // metadata-only re-link on Unix (bytes already match, so
+    // no conflict policy is engaged, exactly like a mode/mtime
+    // repair); where same-inode cannot be checked it stays a
+    // skip rather than churning the file every restore.
+    {
+        let primaries: BTreeMap<String, (RestoreActionKind, PathBuf, String, u64, bool)> = actions
+            .iter()
+            .map(|a| {
+                (
+                    a.rel_path.clone(),
+                    (
+                        a.kind,
+                        a.destination.clone(),
+                        a.sha256_hex.clone(),
+                        a.size,
+                        a.hardlink_of.is_some(),
+                    ),
+                )
+            })
+            .collect();
+        for a in &mut actions {
+            let Some(primary_rel) = a.hardlink_of.clone() else {
+                continue;
+            };
+            let linkable = match primaries.get(&primary_rel) {
+                Some((kind, dest, sha, size, primary_is_secondary))
+                    if !primary_is_secondary
+                        && *sha == a.sha256_hex
+                        && *size == a.size
+                        && primary_rel < a.rel_path =>
+                {
+                    match kind {
+                        RestoreActionKind::Copy
+                        | RestoreActionKind::Overwrite
+                        | RestoreActionKind::Rename
+                        | RestoreActionKind::Metadata => true,
+                        RestoreActionKind::Skip => hash_file(dest)
+                            .map(|(s, h)| s == a.size && h == a.sha256_hex)
+                            .unwrap_or(false),
+                        RestoreActionKind::Fail => false,
+                    }
+                }
+                _ => false,
+            };
+            if !linkable {
+                a.hardlink_of = None;
+                continue;
+            }
+            if matches!(
+                a.kind,
+                RestoreActionKind::Skip | RestoreActionKind::Metadata
+            ) {
+                let (_, primary_dest, _, _, _) = &primaries[&primary_rel];
+                let already_linked = matches!(
+                    primaries[&primary_rel].0,
+                    RestoreActionKind::Skip | RestoreActionKind::Metadata
+                ) && same_file(&a.destination, primary_dest);
+                if already_linked {
+                    // Nothing to link; a metadata-only stamp on
+                    // the shared inode is the whole action, and
+                    // summaries must not promise a new link.
+                    if a.kind == RestoreActionKind::Metadata {
+                        a.hardlink_of = None;
+                    }
+                } else if a.kind == RestoreActionKind::Skip && cfg!(unix) {
+                    a.kind = RestoreActionKind::Metadata;
+                }
+            }
+        }
     }
     // Empty directories: create what is missing, skip a directory
     // that is already there, and fail (every policy) when a file
@@ -2943,7 +3242,7 @@ pub fn plan_restore(
             matches!(
                 a.kind,
                 RestoreActionKind::Copy | RestoreActionKind::Overwrite | RestoreActionKind::Rename
-            )
+            ) || (a.kind == RestoreActionKind::Metadata && a.hardlink_of.is_some())
         })
         .map(|a| a.rel_path.as_str())
         .chain(
@@ -3059,7 +3358,20 @@ pub struct RestoreReport {
     pub skipped: usize,
     /// Identical-byte files whose mode/mtime were re-applied.
     pub metadata_updated: usize,
+    /// Secondary paths landed (or re-linked) as hard links to
+    /// their restored primary, a subset of the copied /
+    /// overwritten / renamed / metadata-only counts. A
+    /// secondary that fell back to a byte copy (primary not
+    /// restored, different filesystem) is not counted here and
+    /// its bytes are in `bytes`; a linked landing writes no
+    /// content bytes.
+    pub hardlinks_created: usize,
     pub bytes: u64,
+    /// Zero bytes seek-skipped as holes while landing restored
+    /// files (a subset of `bytes`): all-zero chunks and zero
+    /// runs in legacy plain files are not written, so sparse
+    /// sources stay sparse where the filesystem allows.
+    pub sparse_bytes: u64,
     /// Recorded empty directories created / already present.
     pub empty_dirs_created: usize,
     pub empty_dirs_skipped: usize,
@@ -3226,12 +3538,13 @@ fn land_staged_restore(temp_path: &Path, destination: &Path) -> Result<()> {
 /// landed file keeps the permissions `fs::copy` would have
 /// produced: the existing destination's on overwrite, else the
 /// snapshot file's.
-fn restore_plain_file(a: &RestoreAction) -> Result<()> {
+fn restore_plain_file(a: &RestoreAction) -> Result<u64> {
     let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<u64> {
         let mut source = fs::File::open(&a.source)?;
         let mut hasher = Sha256::new();
         let mut size = 0u64;
+        let mut holes = 0u64;
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = source.read(&mut buf)?;
@@ -3239,9 +3552,19 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
                 break;
             }
             hasher.update(&buf[..n]);
-            temp_file.write_all(&buf[..n])?;
+            // Zero runs land as holes, not written zeros (the
+            // hash above still covers every byte).
+            if buf[..n].iter().all(|&b| b == 0) {
+                use std::io::{Seek, SeekFrom};
+                temp_file.seek(SeekFrom::Current(n as i64))?;
+                holes += n as u64;
+            } else {
+                temp_file.write_all(&buf[..n])?;
+            }
             size += n as u64;
         }
+        // A trailing hole still lands at full size.
+        temp_file.set_len(size)?;
         if size != a.size || hex(&hasher.finalize()) != a.sha256_hex.to_ascii_lowercase() {
             return invalid(format!(
                 "restore refused: snapshot file {:?} does not match its manifest hash; destination untouched",
@@ -3256,7 +3579,7 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
             };
             fs::set_permissions(&temp_path, perms)?;
         }
-        Ok(())
+        Ok(holes)
     })();
     drop(temp_file);
     if let Err(e) = outcome {
@@ -3267,7 +3590,7 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    Ok(())
+    outcome
 }
 
 /// Assemble a chunked file to a temp file beside its destination,
@@ -3277,12 +3600,17 @@ fn restore_plain_file(a: &RestoreAction) -> Result<()> {
 /// crash or disk-full mid-copy truncated the old file). Any
 /// failure removes the temp file and leaves the destination
 /// untouched.
-fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+fn restore_chunked_file(a: &RestoreAction) -> Result<u64> {
     let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
-    let assembled = dedup::assemble_chunks(&a.source, &a.chunks, Some(&mut temp_file));
+    let assembled = dedup::assemble_chunks_sparse(&a.source, &a.chunks, &mut temp_file);
     let outcome = match assembled {
-        Ok((size, hash)) if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() => {
-            temp_file.sync_all().map_err(BackupError::from)
+        Ok((size, hash, holes))
+            if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() =>
+        {
+            temp_file
+                .sync_all()
+                .map(|()| holes)
+                .map_err(BackupError::from)
         }
         Ok(_) => invalid(format!(
             "restore refused: assembled {:?} does not match its manifest hash; destination untouched",
@@ -3302,7 +3630,7 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    Ok(())
+    outcome
 }
 
 /// Job directory owning a restore plan's snapshot, when the
@@ -3408,6 +3736,110 @@ fn apply_restored_dir_metadata(a: &RestoreDirMetaAction) -> Result<()> {
     Ok(())
 }
 
+enum HardlinkLanding {
+    /// The destination now shares the primary's inode.
+    Landed,
+    /// The destination already shared it; nothing to do.
+    AlreadyLinked,
+    /// No link was made (primary not in the plan, its landed
+    /// bytes do not hash-match, a different filesystem, or the
+    /// OS refused): the caller falls back to a verified byte
+    /// copy, or to metadata-only for an identical existing
+    /// file. Content correctness never depends on the link.
+    Unavailable,
+}
+
+/// Land a hard-link secondary as a link to its restored
+/// primary, staged beside the destination and renamed into
+/// place like every other landing, so an overwrite never
+/// truncates the old file and a failure leaves it untouched.
+/// The primary's destination must be the one planning would
+/// have produced under `target_root`, a real non-symlink file,
+/// and its bytes must hash-match the secondary's record
+/// before anything links to them — a plan is plain data and
+/// must not become a link-to-arbitrary-file primitive.
+fn try_land_hardlink(plan: &RestorePlan, a: &RestoreAction) -> HardlinkLanding {
+    let Some(primary) = plan.hardlink_primary(a) else {
+        return HardlinkLanding::Unavailable;
+    };
+    if primary.hardlink_of.is_some()
+        || primary.sha256_hex != a.sha256_hex
+        || primary.size != a.size
+        || primary.rel_path >= a.rel_path
+    {
+        return HardlinkLanding::Unavailable;
+    }
+    let expected = plan.target_root.join(&primary.rel_path);
+    let dest_ok = if primary.kind == RestoreActionKind::Rename {
+        let orig = expected
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        primary.destination.parent() == expected.parent()
+            && primary
+                .destination
+                .file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n == format!("{orig}.restored")
+                        || n.strip_prefix(&format!("{orig}.restored-"))
+                            .map(|rest| {
+                                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                            })
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+    } else {
+        primary.destination == expected
+    };
+    if !dest_ok
+        || restore_path_has_symlink(&plan.target_root, &primary.destination)
+        || !matches!(
+            fs::symlink_metadata(&primary.destination),
+            Ok(md) if md.is_file() && !md.file_type().is_symlink()
+        )
+        || !hash_file(&primary.destination)
+            .map(|(size, hash)| size == a.size && hash == a.sha256_hex)
+            .unwrap_or(false)
+    {
+        return HardlinkLanding::Unavailable;
+    }
+    if same_file(&primary.destination, &a.destination) {
+        return HardlinkLanding::AlreadyLinked;
+    }
+    // Stage the link beside the destination (same directory,
+    // so landing is a same-filesystem rename). `hard_link`
+    // itself refuses an existing name, so the candidate loop
+    // needs no pre-created temp file.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let parent = a
+        .destination
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    for _ in 0..100 {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let candidate = parent.join(format!(".crabby-restore-link-{}-{seq}", std::process::id()));
+        match fs::hard_link(&primary.destination, &candidate) {
+            Ok(()) => {
+                return match land_staged_restore(&candidate, &a.destination) {
+                    Ok(()) => HardlinkLanding::Landed,
+                    Err(_) => {
+                        let _ = fs::remove_file(&candidate);
+                        HardlinkLanding::Unavailable
+                    }
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            // Cross-filesystem primary, a filesystem without
+            // hard links, link-count limits: copy instead.
+            Err(_) => return HardlinkLanding::Unavailable,
+        }
+    }
+    HardlinkLanding::Unavailable
+}
+
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
 /// `Fail` file or empty-directory action, if any action's destination is not the one
 /// `plan_restore` would have produced under `plan.target_root`
@@ -3471,7 +3903,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
         ));
     }
     // Preflight every action before writing anything.
-    for a in &plan.actions {
+    for (index, a) in plan.actions.iter().enumerate() {
         if a.kind == RestoreActionKind::Skip {
             continue;
         }
@@ -3574,6 +4006,34 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 "restore refused: recorded mode for {:?} exceeds 07777",
                 a.rel_path
             ));
+        }
+        if let Some(primary_rel) = &a.hardlink_of {
+            check_rel_path(primary_rel)?;
+            // The primary sorts first and executes first; a
+            // primary present in the plan must describe the
+            // same inode and not itself be a secondary. A
+            // primary filtered out of a selective plan is
+            // allowed: the secondary copies its bytes instead.
+            let primary = plan
+                .actions
+                .iter()
+                .enumerate()
+                .find(|(_, p)| &p.rel_path == primary_rel);
+            let bad = primary_rel >= &a.rel_path
+                || matches!(
+                    primary,
+                    Some((primary_index, p))
+                        if primary_index > index
+                            || p.hardlink_of.is_some()
+                            || p.sha256_hex != a.sha256_hex
+                            || p.size != a.size
+                );
+            if bad {
+                return invalid(format!(
+                    "restore refused: hard link {:?} does not name an earlier primary in the plan",
+                    a.rel_path
+                ));
+            }
         }
         let dest_exists = fs::symlink_metadata(&a.destination).is_ok();
         match a.kind {
@@ -3876,6 +4336,14 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
         match a.kind {
             RestoreActionKind::Skip => report.skipped += 1,
             RestoreActionKind::Metadata => {
+                // An identical-but-separate secondary re-links
+                // to its primary here (planned as metadata-only:
+                // the bytes already match). Unavailable (no
+                // primary in a selective plan, other filesystem)
+                // leaves the correct separate copy in place.
+                if matches!(try_land_hardlink(plan, a), HardlinkLanding::Landed) {
+                    report.hardlinks_created += 1;
+                }
                 apply_restored_metadata(a)?;
                 report.metadata_updated += 1;
             }
@@ -3914,13 +4382,21 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                         }
                     }
                 }
-                if a.chunks.is_empty() {
-                    restore_plain_file(a)?;
+                // A hard-link secondary links to the restored
+                // primary when it can (hash-verified there);
+                // otherwise it lands its own verified copy.
+                let linked = matches!(try_land_hardlink(plan, a), HardlinkLanding::Landed);
+                if linked {
+                    report.hardlinks_created += 1;
+                } else if a.chunks.is_empty() {
+                    report.sparse_bytes += restore_plain_file(a)?;
                 } else {
-                    restore_chunked_file(a)?;
+                    report.sparse_bytes += restore_chunked_file(a)?;
                 }
                 apply_restored_metadata(a)?;
-                report.bytes += a.size;
+                if !linked {
+                    report.bytes += a.size;
+                }
                 match kind {
                     RestoreActionKind::Copy => report.copied += 1,
                     RestoreActionKind::Overwrite => report.overwritten += 1,
@@ -4694,6 +5170,7 @@ mod tests {
                 sha256_hex: "ab".repeat(32),
                 chunks: Vec::new(),
                 mode: Some(0o755),
+                hardlink_of: None,
             }],
         };
         let parsed = SnapshotManifest::from_text(&m.to_text()).unwrap();
@@ -4759,6 +5236,7 @@ mod tests {
             sha256_hex: hex(&foundation::crypto::sha256(body)),
             chunks: Vec::new(),
             mode: None,
+            hardlink_of: None,
         };
         let legacy = SnapshotManifest {
             version: MANIFEST_VERSION,
@@ -4843,6 +5321,7 @@ mod tests {
                 sha256_hex: hex(&foundation::crypto::sha256(body)),
                 chunks: Vec::new(),
                 mode: None,
+                hardlink_of: None,
             }],
         };
         fs::write(legacy_dir.join(MANIFEST_NAME), legacy.to_text()).unwrap();
@@ -5562,6 +6041,7 @@ mod tests {
             sha256_hex: hash.into(),
             chunks: Vec::new(),
             mode: None,
+            hardlink_of: None,
         };
         let prev = SnapshotManifest {
             version: 1,
@@ -5759,6 +6239,29 @@ mod tests {
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
     }
+
+    #[test]
+    fn sparse_file_restores_with_hole_bytes_reported() {
+        let (tmp, job) = fixture();
+        let src = &job.sources[0];
+        // Mostly-zero file (VM-image shape) plus the fixture's
+        // small text files.
+        let mut data = b"header".to_vec();
+        data.extend(std::iter::repeat(0u8).take(2 * 1024 * 1024));
+        data.extend_from_slice(b"footer");
+        fs::write(src.join("vm.img"), &data).unwrap();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore-sparse");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(fs::read(target.join("0-documents/vm.img")).unwrap(), data);
+        assert!(
+            done.sparse_bytes >= 1024 * 1024,
+            "hole bytes reported: {}",
+            done.sparse_bytes
+        );
+        assert!(done.sparse_bytes <= done.bytes);
+    }
 }
 
 #[cfg(test)]
@@ -5830,6 +6333,7 @@ mod agent_audit_tests {
                 chunks: vec![],
                 modified_unix: 0,
                 mode: None,
+                hardlink_of: None,
             }],
             empty_dirs: vec![],
             links: vec![],
@@ -6630,6 +7134,7 @@ mod empty_dir_tests {
                 sha256_hex: "ab".repeat(32),
                 chunks: Vec::new(),
                 mode: None,
+                hardlink_of: None,
             }],
         };
         let text = m.to_text();
@@ -6688,5 +7193,258 @@ mod empty_dir_tests {
         assert_eq!(a.lock_break_execute.as_deref(), Some("docs:abc123"));
         assert!(parse_args(["--lock-break-plan"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--lock-break-execute"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hardlink_tests {
+    use super::*;
+    use crate::compare::{compare_manifests, plan_selective_restore, RestoreSelection};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-backup-hardlink-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// a.txt and sub/b.txt are one inode; c.txt duplicates the
+    /// content in its own inode; d.txt and z.txt differ.
+    fn fixture(tag: &str) -> (TempDir, BackupJob, RunReport) {
+        let tmp = TempDir::new(tag);
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"shared body").unwrap();
+        fs::hard_link(src.join("a.txt"), src.join("sub/b.txt")).unwrap();
+        fs::write(src.join("c.txt"), b"shared body").unwrap();
+        fs::write(src.join("d.txt"), b"different").unwrap();
+        fs::write(src.join("z.txt"), b"shared body").unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        (tmp, job, report)
+    }
+
+    #[test]
+    fn backup_records_and_restore_recreates_one_inode() {
+        let (tmp, _job, report) = fixture("roundtrip");
+        assert_eq!(report.hardlinks, 1);
+        let manifest = &report.manifest;
+        assert_eq!(
+            manifest
+                .get("0-docs/sub/b.txt")
+                .unwrap()
+                .hardlink_of
+                .as_deref(),
+            Some("0-docs/a.txt")
+        );
+        // Duplicate content in a separate inode is not merged.
+        assert_eq!(manifest.get("0-docs/c.txt").unwrap().hardlink_of, None);
+        assert_eq!(manifest.get("0-docs/z.txt").unwrap().hardlink_of, None);
+        let text = manifest.to_text();
+        assert!(text.contains("hardlink\t0-docs/sub/b.txt\t0-docs/a.txt\n"));
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), *manifest);
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+
+        let target = tmp.path().join("target");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.writable_bytes(), manifest.total_bytes() - 11);
+        assert!(
+            plan.summary().contains("1 hard link(s)"),
+            "{}",
+            plan.summary()
+        );
+        let restored = execute_restore(&plan).unwrap();
+        assert_eq!(restored.hardlinks_created, 1);
+        assert_eq!(restored.bytes, manifest.total_bytes() - 11);
+        let a = target.join("0-docs/a.txt");
+        let b = target.join("0-docs/sub/b.txt");
+        assert!(same_file(&a, &b), "restored paths share one inode");
+        assert!(!same_file(&a, &target.join("0-docs/c.txt")));
+        // One inode means an edit through either path is the
+        // same file, exactly as in the source.
+        fs::write(&a, b"edited once").unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"edited once");
+
+        // Restoring the recorded bytes again over the linked
+        // pair is a plain skip: no re-link churn.
+        fs::write(&a, b"shared body").unwrap();
+        // Stamp the recorded mtime back (the edit moved it);
+        // one inode, so this stamps both paths.
+        let recorded = manifest.get("0-docs/a.txt").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(recorded.modified_unix))
+            .unwrap();
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let secondary = plan
+            .actions
+            .iter()
+            .find(|x| x.rel_path == "0-docs/sub/b.txt")
+            .unwrap();
+        assert_eq!(secondary.kind, RestoreActionKind::Skip);
+        assert_eq!(execute_restore(&plan).unwrap().hardlinks_created, 0);
+    }
+
+    #[test]
+    fn identical_separate_secondary_relinks_and_fallbacks_copy() {
+        let (tmp, _job, report) = fixture("fallback");
+        let target = tmp.path().join("target");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        execute_restore(&plan).unwrap();
+        // Replace the secondary with an identical separate copy,
+        // metadata stamped to the record: content is right, the
+        // link is gone, so the next restore re-links it as a
+        // metadata-only action under every policy.
+        let b = target.join("0-docs/sub/b.txt");
+        fs::remove_file(&b).unwrap();
+        fs::write(&b, b"shared body").unwrap();
+        let recorded = report.manifest.get("0-docs/sub/b.txt").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(recorded.modified_unix))
+            .unwrap();
+        assert!(!same_file(&target.join("0-docs/a.txt"), &b));
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        let secondary = plan
+            .actions
+            .iter()
+            .find(|x| x.rel_path == "0-docs/sub/b.txt")
+            .unwrap();
+        assert_eq!(secondary.kind, RestoreActionKind::Metadata);
+        let restored = execute_restore(&plan).unwrap();
+        assert_eq!(restored.hardlinks_created, 1);
+        assert!(same_file(&target.join("0-docs/a.txt"), &b));
+
+        // Selective restore of the secondary alone copies its
+        // verified bytes and creates no primary.
+        let solo = tmp.path().join("solo");
+        let selection = RestoreSelection {
+            paths: vec!["0-docs/sub/b.txt".into()],
+            prefixes: vec![],
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &report.snapshot_dir,
+            &solo,
+            ConflictPolicy::Overwrite,
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(estimate.hardlinks_to_create, 0);
+        assert_eq!(estimate.bytes_to_write, 11);
+        let restored = execute_restore(&plan).unwrap();
+        assert_eq!(restored.hardlinks_created, 0);
+        assert_eq!(restored.bytes, 11);
+        assert_eq!(
+            fs::read(solo.join("0-docs/sub/b.txt")).unwrap(),
+            b"shared body"
+        );
+        assert!(!solo.join("0-docs/a.txt").exists());
+
+        // A primary skipped over different bytes is never
+        // linked to: the secondary lands its own copy.
+        let blocked = tmp.path().join("blocked");
+        fs::create_dir_all(blocked.join("0-docs")).unwrap();
+        fs::write(blocked.join("0-docs/a.txt"), b"wrong bytes!").unwrap();
+        let plan =
+            plan_restore(&report.snapshot_dir, &blocked, ConflictPolicy::SkipExisting).unwrap();
+        let secondary = plan
+            .actions
+            .iter()
+            .find(|x| x.rel_path == "0-docs/sub/b.txt")
+            .unwrap();
+        assert_eq!(secondary.hardlink_of, None);
+        let restored = execute_restore(&plan).unwrap();
+        assert_eq!(restored.hardlinks_created, 0);
+        assert_eq!(
+            fs::read(blocked.join("0-docs/sub/b.txt")).unwrap(),
+            b"shared body"
+        );
+        assert_eq!(
+            fs::read(blocked.join("0-docs/a.txt")).unwrap(),
+            b"wrong bytes!"
+        );
+    }
+
+    #[test]
+    fn hardlink_manifest_splices_rejected_and_relationship_diffs() {
+        let (_tmp, _job, report) = fixture("splice");
+        let text = report.manifest.to_text();
+        for evil in [
+            // Duplicate record.
+            format!("{text}hardlink\t0-docs/sub/b.txt\t0-docs/a.txt\n"),
+            // Unknown primary.
+            format!("{text}hardlink\t0-docs/c.txt\t0-docs/nope.txt\n"),
+            // Primary does not sort first.
+            format!("{text}hardlink\t0-docs/a.txt\t0-docs/sub/b.txt\n"),
+            // Chain: the primary is itself a secondary.
+            format!("{text}hardlink\t0-docs/z.txt\t0-docs/sub/b.txt\n"),
+            // Different inode: hash/size/mtime disagree.
+            format!("{text}hardlink\t0-docs/d.txt\t0-docs/a.txt\n"),
+            // Self-link.
+            format!("{text}hardlink\t0-docs/c.txt\t0-docs/c.txt\n"),
+        ] {
+            assert!(
+                SnapshotManifest::from_text(&evil).is_err(),
+                "accepted splice: {evil}"
+            );
+        }
+        // Legacy manifest without hardlink records parses empty.
+        let legacy: String = text
+            .lines()
+            .filter(|l| !l.starts_with("hardlink\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let legacy = SnapshotManifest::from_text(&legacy).unwrap();
+        assert!(legacy.files.iter().all(|f| f.hardlink_of.is_none()));
+
+        // Gaining the relationship is a change in both diffs,
+        // even though no byte moved.
+        let diff = diff_against(Some(&legacy), &report.manifest.files);
+        assert_eq!(diff.changed, vec!["0-docs/sub/b.txt".to_string()]);
+        let compared = compare_manifests(&legacy, &report.manifest);
+        assert_eq!(compared.changed, vec!["0-docs/sub/b.txt".to_string()]);
+    }
+
+    #[test]
+    fn excluded_primary_leaves_secondary_a_plain_file() {
+        let tmp = TempDir::new("excluded");
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"shared body").unwrap();
+        fs::hard_link(src.join("a.txt"), src.join("sub/b.txt")).unwrap();
+        let mut job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        job.excludes = vec!["a.txt".into()];
+        let scan = scan_sources(&job).unwrap();
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].0.rel_path, "0-docs/sub/b.txt");
+        assert_eq!(scan.files[0].0.hardlink_of, None);
     }
 }

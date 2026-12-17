@@ -941,7 +941,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     out
 }
 
-/// Formula text for an XLSX `<f>` element. XLOOKUP and
+/// Formula text for an XLSX `<f>` element. XLOOKUP, XMATCH and
 /// MAXIFS/MINIFS are post-2007 functions, so Excel stores
 /// (and expects) them with the `_xlfn.` future-function
 /// prefix; writing the bare name would show `#NAME?` in
@@ -981,7 +981,7 @@ fn xlsx_formula_text(body: &str) -> String {
                 }
                 let ident: String = chars[start..i].iter().collect();
                 let upper = ident.to_ascii_uppercase();
-                if matches!(upper.as_str(), "XLOOKUP" | "MAXIFS" | "MINIFS")
+                if matches!(upper.as_str(), "XLOOKUP" | "XMATCH" | "MAXIFS" | "MINIFS")
                     && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -4959,6 +4959,11 @@ mod tests {
             "CONCAT(\"XLOOKUP(\",A1)"
         );
         assert_eq!(xlsx_formula_text("MYXLOOKUP(A1)"), "MYXLOOKUP(A1)");
+        assert_eq!(
+            xlsx_formula_text("XMATCH(\"pear\",A1:A3)"),
+            "_xlfn.XMATCH(\"pear\",A1:A3)"
+        );
+        assert_eq!(xlsx_formula_text("MYXMATCH(A1)"), "MYXMATCH(A1)");
 
         let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");
         sheet.set(
@@ -5087,6 +5092,64 @@ mod tests {
                 back[0].input(CellAddr::parse(addr).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn match_index_xlsx_and_ods_round_trip() {
+        use crate::import::import_ods_bytes;
+        // MATCH/INDEX are native to both formats: bare names in
+        // XLSX (no _xlfn. prefix) and plain OpenFormula names
+        // in ODS, reimported as live formulas.
+        assert_eq!(
+            xlsx_formula_text("INDEX(C1:C3,MATCH(\"pear\",A1:A3,0))"),
+            "INDEX(C1:C3,MATCH(\"pear\",A1:A3,0))"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("INDEX(A1:C3,2,MATCH(\"qty\",A1:C1,0))"),
+            "INDEX([.A1:.C3];2;MATCH(\"qty\";[.A1:.C1];0))"
+        );
+        let mut sheet = Sheet::from_csv("t", "item,qty,price\napple,10,2\npear,4,3\n");
+        for (addr, formula) in [
+            ("E1", "=MATCH(\"pear\",A2:A3,0)"),
+            ("E2", "=INDEX(C2:C3,MATCH(\"pear\",A2:A3,0))"),
+            ("E3", "=INDEX(A2:C3,1,MATCH(\"qty\",A1:C1,0))"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), formula);
+        }
+        let bytes = export_xlsx(&[sheet.clone()], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains("MATCH(") && !xml.contains("_xlfn.MATCH"),
+            "{xml}"
+        );
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport match/index xlsx");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        for (addr, want) in [("E1", 2.0), ("E2", 3.0), ("E3", 10.0)] {
+            assert_eq!(
+                back[0].value(CellAddr::parse(addr).unwrap()),
+                CellValue::Number(want),
+                "xlsx {addr} input {:?}",
+                back[0].input(CellAddr::parse(addr).unwrap())
+            );
+        }
+        let bytes = export_ods(&[sheet], 0);
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport match/index ods");
+        for (addr, want) in [("E1", 2.0), ("E2", 3.0), ("E3", 10.0)] {
+            assert_eq!(
+                back[0].value(CellAddr::parse(addr).unwrap()),
+                CellValue::Number(want),
+                "ods {addr} input {:?}",
+                back[0].input(CellAddr::parse(addr).unwrap())
+            );
+        }
+        assert_eq!(
+            back[0].input(CellAddr::parse("E2").unwrap()),
+            "=INDEX(C2:C3,MATCH(\"pear\",A2:A3,0))"
+        );
     }
 
     #[test]

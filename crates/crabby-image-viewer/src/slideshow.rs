@@ -1,0 +1,288 @@
+//! Slideshow order + settings model (UI-free).
+//!
+//! Shuffle is a no-repeat permutation ("shuffle bag"): every
+//! photo shows once per cycle, and a reshuffle never opens
+//! with the photo that closed the previous cycle, so there
+//! are no immediate repeats at cycle boundaries either.
+//! Deterministic xorshift64* — no new dependency, and tests
+//! (and screenshot render states) are reproducible.
+
+/// One shuffle cycle over `0..len`, drawn without repeats.
+#[derive(Clone, Debug)]
+pub struct ShuffleBag {
+    order: Vec<usize>,
+    pos: usize,
+    state: u64,
+}
+
+impl ShuffleBag {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            order: Vec::new(),
+            pos: 0,
+            state: seed.max(1),
+        }
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Fresh permutation of `0..len` excluding `current`
+    /// (the photo on screen starts the cycle), so the next
+    /// `len - 1` draws visit every other photo once.
+    pub fn restart(&mut self, len: usize, current: usize) {
+        self.order = (0..len).filter(|&i| i != current).collect();
+        // Fisher-Yates with the local PRNG.
+        for i in (1..self.order.len()).rev() {
+            let j = (self.next_rand() % (i as u64 + 1)) as usize;
+            self.order.swap(i, j);
+        }
+        self.pos = 0;
+    }
+
+    /// Next photo index. `current`/`len` describe the show
+    /// now; a stale bag (gallery size changed, current no
+    /// longer matches the cycle) restarts transparently.
+    /// Returns `current` when there is nowhere to go.
+    pub fn next(&mut self, len: usize, current: usize) -> usize {
+        if len < 2 {
+            return current.min(len.saturating_sub(1));
+        }
+        if self.pos >= self.order.len()
+            || self.order.iter().any(|&i| i >= len)
+            || self.order.len() + 1 != len
+        {
+            // New cycle: exclude current, which also prevents
+            // an immediate repeat across the boundary.
+            self.restart(len, current);
+        }
+        let idx = self.order[self.pos];
+        self.pos += 1;
+        if idx == current {
+            // Manual navigation landed on the queued photo;
+            // draw once more rather than repeat it.
+            return self.next(len, current);
+        }
+        idx
+    }
+
+    /// Photos left in this cycle (for status/tests).
+    pub fn remaining(&self) -> usize {
+        self.order.len().saturating_sub(self.pos)
+    }
+}
+
+pub const MIN_INTERVAL_SECS: u64 = 1;
+pub const MAX_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_INTERVAL_SECS: u64 = 3;
+
+/// Persisted slideshow settings: interval / loop / shuffle
+/// as a small `key=value` text file — human-editable,
+/// unknown keys ignored, values clamped on load so a
+/// hand-edited file cannot wedge the show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlideshowSettings {
+    pub interval_secs: u64,
+    pub loop_on: bool,
+    pub shuffle: bool,
+}
+
+impl Default for SlideshowSettings {
+    fn default() -> Self {
+        Self {
+            interval_secs: DEFAULT_INTERVAL_SECS,
+            loop_on: true,
+            shuffle: false,
+        }
+    }
+}
+
+impl SlideshowSettings {
+    pub fn clamped(mut self) -> Self {
+        self.interval_secs = self
+            .interval_secs
+            .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
+        self
+    }
+
+    pub fn to_text(&self) -> String {
+        format!(
+            "# Crabby Image Viewer slideshow settings\ninterval_secs={}\nloop={}\nshuffle={}\n",
+            self.interval_secs,
+            if self.loop_on { "on" } else { "off" },
+            if self.shuffle { "on" } else { "off" },
+        )
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match (k.trim(), v.trim()) {
+                ("interval_secs", v) => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        s.interval_secs = n;
+                    }
+                }
+                ("loop", v) => s.loop_on = parse_on_off(v).unwrap_or(s.loop_on),
+                ("shuffle", v) => s.shuffle = parse_on_off(v).unwrap_or(s.shuffle),
+                _ => {}
+            }
+        }
+        s.clamped()
+    }
+
+    pub fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .map(|t| Self::from_text(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.clamped().to_text())
+    }
+
+    /// Status fragment, e.g. `5s · loop off · shuffle on`.
+    pub fn label(&self) -> String {
+        format!(
+            "{}s \u{b7} loop {} \u{b7} shuffle {}",
+            self.interval_secs,
+            if self.loop_on { "on" } else { "off" },
+            if self.shuffle { "on" } else { "off" },
+        )
+    }
+}
+
+fn parse_on_off(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// `$CRABBY_IMAGE_SLIDESHOW_SETTINGS` override (tests/QA),
+/// else `~/.config/crabby/image-viewer-slideshow.txt`
+/// beside the shared suite settings.
+pub fn default_settings_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("CRABBY_IMAGE_SLIDESHOW_SETTINGS") {
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join(".config/crabby/image-viewer-slideshow.txt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_bag_visits_every_photo_once_per_cycle() {
+        let mut bag = ShuffleBag::new(42);
+        let len = 8;
+        let mut current = 3usize;
+        // Three full cycles: each block of len-1 draws plus
+        // the starting photo covers every index once, and
+        // no draw repeats the photo on screen (including
+        // across cycle boundaries).
+        for _cycle in 0..3 {
+            let mut seen = vec![current];
+            for _ in 0..len - 1 {
+                let next = bag.next(len, current);
+                assert_ne!(next, current, "immediate repeat");
+                assert!(!seen.contains(&next), "repeat within cycle");
+                seen.push(next);
+                current = next;
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, (0..len).collect::<Vec<_>>());
+        }
+        assert_eq!(bag.remaining(), 0);
+    }
+
+    #[test]
+    fn shuffle_bag_deterministic_and_edge_sizes() {
+        let seq = |seed| {
+            let mut bag = ShuffleBag::new(seed);
+            let mut cur = 0;
+            (0..12)
+                .map(|_| {
+                    cur = bag.next(6, cur);
+                    cur
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seq(7), seq(7));
+        assert_ne!(seq(7), seq(8));
+        let mut bag = ShuffleBag::new(1);
+        assert_eq!(bag.next(1, 0), 0);
+        assert_eq!(bag.next(0, 0), 0);
+        // Two photos must alternate.
+        let mut cur = 0;
+        for _ in 0..6 {
+            cur = bag.next(2, cur);
+        }
+        assert_eq!(cur, 0);
+        // Gallery shrinks mid-cycle: stale bag restarts.
+        let mut bag = ShuffleBag::new(9);
+        let _ = bag.next(10, 0);
+        let n = bag.next(3, 0);
+        assert!(n < 3 && n != 0);
+    }
+
+    #[test]
+    fn settings_round_trip_clamp_and_lenient_parse() {
+        let s = SlideshowSettings {
+            interval_secs: 5,
+            loop_on: false,
+            shuffle: true,
+        };
+        assert_eq!(SlideshowSettings::from_text(&s.to_text()), s);
+        assert_eq!(s.label(), "5s \u{b7} loop off \u{b7} shuffle on");
+        let s = SlideshowSettings::from_text(
+            "interval_secs=999\nloop=maybe\nshuffle=YES\nbogus=1\nno-equals\n",
+        );
+        assert_eq!(s.interval_secs, MAX_INTERVAL_SECS);
+        assert!(s.loop_on, "bad loop value keeps default");
+        assert!(s.shuffle);
+        assert_eq!(
+            SlideshowSettings::from_text("interval_secs=0").interval_secs,
+            MIN_INTERVAL_SECS
+        );
+        assert_eq!(
+            SlideshowSettings::from_text(""),
+            SlideshowSettings::default()
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-viewer-slideshow-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.txt");
+        s.save(&path).unwrap();
+        assert_eq!(SlideshowSettings::load(&path), s);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            SlideshowSettings::load(&path),
+            SlideshowSettings::default(),
+            "missing file = defaults"
+        );
+    }
+}

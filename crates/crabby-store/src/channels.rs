@@ -18,6 +18,11 @@
 //!   (FNV-1a of app id + device id) against a rollout percentage,
 //!   so a release can reach 10% of devices first and the same
 //!   device consistently lands in the same bucket for an app.
+//! - **Revocation**: an installed build yanked by a signed
+//!   `revoked:` line is offered its replacement despite
+//!   pin/skip/hold/rollout (like the security floor, but for an
+//!   exact version), and a rollback *to* a yanked version is
+//!   refused outright.
 //! - **Rollback**: plan a return to an older version *only* when a
 //!   signature-verified manifest itself lists that exact version
 //!   (publisher-issued), the user explicitly confirmed, and the
@@ -184,6 +189,12 @@ pub enum OfferDecision {
     SecurityUpdate {
         floor: Version,
     },
+    /// Installed build is yanked by a signed `revoked:` line.
+    /// Offered despite pin/skip/hold/rollout deferral; the
+    /// user still chooses to install (no silent updates).
+    RevokedInstalled {
+        reason: String,
+    },
     ChannelMismatch {
         manifest_channel: String,
     },
@@ -205,7 +216,9 @@ impl OfferDecision {
     pub fn is_offer(&self) -> bool {
         matches!(
             self,
-            OfferDecision::Offer | OfferDecision::SecurityUpdate { .. }
+            OfferDecision::Offer
+                | OfferDecision::SecurityUpdate { .. }
+                | OfferDecision::RevokedInstalled { .. }
         )
     }
     pub fn label(&self) -> String {
@@ -213,6 +226,9 @@ impl OfferDecision {
             OfferDecision::Offer => "Update available".into(),
             OfferDecision::SecurityUpdate { floor } => {
                 format!("Security update required (installed build is below the v{floor} floor)")
+            }
+            OfferDecision::RevokedInstalled { reason } => {
+                format!("Installed build was revoked by the publisher ({reason}); update required")
             }
             OfferDecision::ChannelMismatch { manifest_channel } => {
                 format!("Manifest is for the {manifest_channel} channel")
@@ -229,9 +245,10 @@ impl OfferDecision {
 
 /// Decide one offer under policy. Check order is deliberate:
 /// channel first (a wrong-channel manifest is not ours to act on),
-/// then the signed security floor (a below-floor build is not a
-/// deferral preference; it overrides pin/skip/hold/rollout),
-/// then explicit user choices (pin/skip/hold), then rollout.
+/// then signed revocation / security floor (a yanked or
+/// below-floor build is not a deferral preference; both override
+/// pin/skip/hold/rollout), then explicit user choices
+/// (pin/skip/hold), then rollout.
 pub fn evaluate_offer(
     offer: &UpdateOffer,
     manifest_channel: &Channel,
@@ -241,6 +258,11 @@ pub fn evaluate_offer(
     if !policy.channel.accepts(manifest_channel) {
         return OfferDecision::ChannelMismatch {
             manifest_channel: manifest_channel.name().to_string(),
+        };
+    }
+    if let Some(reason) = &offer.installed_revocation {
+        return OfferDecision::RevokedInstalled {
+            reason: reason.clone(),
         };
     }
     if offer.below_security_floor() {
@@ -410,6 +432,12 @@ pub enum RollbackRefusal {
     ChannelMismatch {
         manifest_channel: String,
     },
+    /// Target version is yanked by a signed `revoked:` line;
+    /// rolling back onto a pulled build is never planned.
+    TargetRevoked {
+        target: Version,
+        reason: String,
+    },
 }
 
 impl RollbackRefusal {
@@ -432,6 +460,9 @@ impl RollbackRefusal {
             RollbackRefusal::ChannelMismatch { manifest_channel } => {
                 format!("Manifest is for the {manifest_channel} channel")
             }
+            RollbackRefusal::TargetRevoked { target, reason } => format!(
+                "v{target} was revoked by the publisher ({reason}); refusing rollback onto a yanked build"
+            ),
         }
     }
 }
@@ -479,6 +510,12 @@ pub fn plan_rollback(
         .ok_or_else(|| RollbackRefusal::TargetNotInManifest {
             target: target.clone(),
         })?;
+    if let Some(r) = entry.revocation(target) {
+        return Err(RollbackRefusal::TargetRevoked {
+            target: target.clone(),
+            reason: r.reason.clone(),
+        });
+    }
     if !user_confirmed {
         return Err(RollbackRefusal::NotConfirmed);
     }
@@ -531,6 +568,7 @@ mod tests {
             release_notes: String::new(),
             delta_size_bytes: None,
             security_floor: None,
+            installed_revocation: None,
         }
     }
 
@@ -661,6 +699,72 @@ mod tests {
     }
 
     #[test]
+    fn revoked_installed_overrides_deferral_not_channel() {
+        let mut o = offer("com.crabbyfiles.files", "0.1.3", "0.1.4");
+        o.installed_revocation = Some("data loss on save".into());
+        // Pin, skip, hold, and a 0% wave all defer a normal
+        // offer; none defers escaping a yanked build.
+        let mut policy = UpdatePolicy {
+            rollout_percent: 0,
+            device_id: "demo-device-0001".into(),
+            hold_until_unix: Some(2_000),
+            ..UpdatePolicy::default()
+        };
+        policy.pinned.insert(o.app_id.clone(), v("0.1.3"));
+        policy.skipped.insert(o.app_id.clone(), v("0.1.4"));
+        let d = evaluate_offer(&o, &Channel::Stable, &policy, 1_000);
+        assert!(d.is_offer());
+        assert!(matches!(d, OfferDecision::RevokedInstalled { .. }));
+        assert!(d.label().contains("data loss on save"));
+        // Channel mismatch still wins: a wrong-channel manifest
+        // is not ours to act on, revocation included.
+        let d = evaluate_offer(&o, &Channel::Nightly, &policy, 1_000);
+        assert!(matches!(d, OfferDecision::ChannelMismatch { .. }));
+    }
+
+    #[test]
+    fn rollback_onto_revoked_target_is_refused() {
+        // Publisher re-issues v1.1.0 as the rollback target but
+        // the same signed entry yanks it: never plan onto it,
+        // even with verification, consent, and data-risk ack.
+        let mut manifest = manifest_with("1.1.0");
+        manifest.entries[0].revoked = vec![crate::RevokedVersion {
+            version: v("1.1.0"),
+            reason: "data loss on save".into(),
+        }];
+        let err = plan_rollback(
+            "crabby-notes",
+            &v("1.2.0"),
+            &v("1.1.0"),
+            &manifest,
+            true,
+            &Channel::Stable,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RollbackRefusal::TargetRevoked { .. }));
+        assert!(err.label().contains("data loss on save"));
+        // The same target without the yank plans normally, and
+        // a yank of an even older build does not block it.
+        manifest.entries[0].revoked = vec![crate::RevokedVersion {
+            version: v("1.0.0"),
+            reason: "compromised artifact".into(),
+        }];
+        assert!(plan_rollback(
+            "crabby-notes",
+            &v("1.2.0"),
+            &v("1.1.0"),
+            &manifest,
+            true,
+            &Channel::Stable,
+            true,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn rollout_bucket_is_deterministic_and_gated() {
         let bucket = rollout_bucket("crabby-notes", "device-42");
         assert_eq!(bucket, rollout_bucket("crabby-notes", "device-42"));
@@ -699,6 +803,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "crabby-notes".into(),
@@ -709,6 +814,7 @@ mod tests {
                 release_notes: String::new(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }],
         }
     }

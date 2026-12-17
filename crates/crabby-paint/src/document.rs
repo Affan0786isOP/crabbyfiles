@@ -151,8 +151,21 @@ impl BlendMode {
 
 /// Blend one layer pixel over the composite beneath it, honouring
 /// layer opacity (0..=1) and the layer pixel's own alpha.
+/// Layer opacity as actually applied: finite values clamp to
+/// 0..=1 and a non-finite opacity (hand-edited project, stray
+/// NaN through the pub field) means invisible rather than
+/// poisoning the composite -- a NaN here used to fall through
+/// every comparison and erase the backdrop to transparent.
+pub fn sanitized_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u32 {
-    let src_a = ((src >> 24) & 0xff) as f32 * opacity.clamp(0.0, 1.0);
+    let src_a = ((src >> 24) & 0xff) as f32 * sanitized_opacity(opacity);
     if src_a <= 0.5 {
         return dst;
     }
@@ -341,10 +354,21 @@ impl TextObject {
     /// Hit test against the measured bounds, expanded by `pad`
     /// canvas pixels on each side.
     pub fn contains(&self, x: f32, y: f32, pad: f32) -> bool {
-        x >= self.x - pad
-            && y >= self.y - pad
-            && x < self.x + self.width.max(1.0) + pad
-            && y < self.y + self.height.max(1.0) + pad
+        if ![x, y, self.x, self.y].iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+        let w = if self.width.is_finite() {
+            self.width.max(1.0)
+        } else {
+            1.0
+        };
+        let h = if self.height.is_finite() {
+            self.height.max(1.0)
+        } else {
+            1.0
+        };
+        x >= self.x - pad && y >= self.y - pad && x < self.x + w + pad && y < self.y + h + pad
     }
     pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
@@ -352,19 +376,34 @@ impl TextObject {
     /// Composite the cached raster over `canvas` (source-over,
     /// clipped). Returns pixels touched.
     pub fn composite_over(&self, canvas: &mut Canvas) -> usize {
+        // Iterate only the raster/canvas intersection (a huge
+        // or far-off-canvas raster costs nothing), in i64 so a
+        // hostile origin cannot overflow, and tolerate a
+        // raster/canvas whose pixel buffer does not match its
+        // declared size instead of panicking on the index.
+        let (ox, oy) = (self.raster_origin_x as i64, self.raster_origin_y as i64);
+        let rx0 = (-ox).max(0);
+        let ry0 = (-oy).max(0);
+        let rx1 = (canvas.width as i64 - ox).min(self.raster.width as i64);
+        let ry1 = (canvas.height as i64 - oy).min(self.raster.height as i64);
         let mut touched = 0;
-        for ry in 0..self.raster.height as i32 {
-            for rx in 0..self.raster.width as i32 {
-                let px = self.raster.pixels[(ry as u32 * self.raster.width + rx as u32) as usize];
+        for ry in ry0..ry1 {
+            for rx in rx0..rx1 {
+                let Some(&px) = self
+                    .raster
+                    .pixels
+                    .get((ry * self.raster.width as i64 + rx) as usize)
+                else {
+                    continue;
+                };
                 if (px >> 24) == 0 {
                     continue;
                 }
-                let (cx, cy) = (self.raster_origin_x + rx, self.raster_origin_y + ry);
-                if cx < 0 || cy < 0 || cx >= canvas.width as i32 || cy >= canvas.height as i32 {
-                    continue;
+                let idx = ((oy + ry) * canvas.width as i64 + (ox + rx)) as usize;
+                if let Some(dst) = canvas.pixels.get_mut(idx) {
+                    *dst = blend_over(*dst, px);
+                    touched += 1;
                 }
-                canvas.set(cx, cy, px);
-                touched += 1;
             }
         }
         touched
@@ -422,9 +461,17 @@ impl Layer {
         self.adjustment.is_some()
     }
     pub fn has_mask(&self) -> bool {
-        self.mask
-            .as_ref()
-            .is_some_and(|m| m.len() == self.canvas.pixels.len())
+        // The mask must match the declared geometry as well as
+        // the pixel buffer, or flip/rotate indexing into it by
+        // width/height could run off the end.
+        self.canvas.width > 0
+            && self.canvas.height > 0
+            && self.canvas.width as u64 * self.canvas.height as u64
+                == self.canvas.pixels.len() as u64
+            && self
+                .mask
+                .as_ref()
+                .is_some_and(|m| m.len() == self.canvas.pixels.len())
     }
     /// Add (or reset) a mask filled with `value` (255 = reveal all,
     /// 0 = hide all, the two mainstream starting points).
@@ -465,21 +512,37 @@ impl Layer {
         value: u8,
         strength: f32,
     ) -> usize {
+        // Non-finite geometry/strength is refused without
+        // mutating (a NaN centre used to stamp mask pixel
+        // (0,0) to 0; an infinite radius looped over the whole
+        // i32 range). The loop is clipped to the canvas first,
+        // so an enormous finite radius costs canvas-size work.
+        if ![cx, cy, radius, strength].iter().all(|v| v.is_finite()) || strength <= 0.0 {
+            return 0;
+        }
+        let (w, h) = (self.canvas.width as i64, self.canvas.height as i64);
+        if w == 0 || h == 0 {
+            return 0;
+        }
+        let r = (radius.max(0.5)) as f64;
+        let (cx, cy) = (cx as f64, cy as f64);
+        let x0 = ((cx - r - 1.0).floor() as i64).max(0);
+        let x1 = ((cx + r + 1.0).ceil() as i64).min(w - 1);
+        let y0 = ((cy - r - 1.0).floor() as i64).max(0);
+        let y1 = ((cy + r + 1.0).ceil() as i64).min(h - 1);
+        if x0 > x1 || y0 > y1 {
+            return 0;
+        }
         if !self.has_mask() {
             self.add_mask(255);
         }
-        let (w, h) = (self.canvas.width as i32, self.canvas.height as i32);
-        let r = radius.max(0.5);
-        let strength = strength.clamp(0.0, 1.0);
+        let strength = strength.clamp(0.0, 1.0) as f64;
         let mut touched = 0;
         let mask = self.mask.as_mut().unwrap();
-        for y in (cy - r - 1.0).floor() as i32..=(cy + r + 1.0).ceil() as i32 {
-            for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
-                if x < 0 || y < 0 || x >= w || y >= h {
-                    continue;
-                }
-                let dx = x as f32 + 0.5 - cx;
-                let dy = y as f32 + 0.5 - cy;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f64 + 0.5 - cx;
+                let dy = y as f64 + 0.5 - cy;
                 let dist = (dx * dx + dy * dy).sqrt();
                 if dist > r {
                     continue;
@@ -487,8 +550,8 @@ impl Layer {
                 let feather = 1.0 - (dist / r).powi(2);
                 let t = (strength * feather).clamp(0.0, 1.0);
                 let i = (y * w + x) as usize;
-                let cur = mask[i] as f32;
-                mask[i] = (cur + (value as f32 - cur) * t).round() as u8;
+                let cur = mask[i] as f64;
+                mask[i] = (cur + (value as f64 - cur) * t).round() as u8;
                 touched += 1;
             }
         }
@@ -714,10 +777,21 @@ impl Layer {
 
     /// Effective opacity of one pixel: layer opacity x mask.
     fn effective_opacity(&self, index: usize) -> f32 {
+        let opacity = sanitized_opacity(self.opacity);
         if self.has_mask() {
-            self.opacity * self.mask.as_ref().unwrap()[index] as f32 / 255.0
+            // An index past this layer's mask (an adjustment
+            // layer smaller than the composite beneath it)
+            // counts as unmasked, matching `mask_at`.
+            let m = self
+                .mask
+                .as_ref()
+                .unwrap()
+                .get(index)
+                .copied()
+                .unwrap_or(255);
+            opacity * m as f32 / 255.0
         } else {
-            self.opacity
+            opacity
         }
     }
 }
@@ -857,33 +931,37 @@ pub struct Selection {
 impl Selection {
     /// Normalise a drag between two corners (inclusive).
     pub fn from_corners(ax: i32, ay: i32, bx: i32, by: i32) -> Self {
+        // i64 throughout: corners at opposite i32 extremes
+        // overflowed the width subtraction (panic in debug,
+        // a wrapped tiny selection in release).
         let x = ax.min(bx);
         let y = ay.min(by);
         Self {
             x,
             y,
-            width: (ax.max(bx) - x + 1).max(1) as u32,
-            height: (ay.max(by) - y + 1).max(1) as u32,
+            width: (ax.max(bx) as i64 - x as i64 + 1).clamp(1, u32::MAX as i64) as u32,
+            height: (ay.max(by) as i64 - y as i64 + 1).clamp(1, u32::MAX as i64) as u32,
         }
     }
     pub fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x
-            && y >= self.y
-            && x < self.x + self.width as i32
-            && y < self.y + self.height as i32
+        let (x, y) = (x as i64, y as i64);
+        x >= self.x as i64
+            && y >= self.y as i64
+            && x < self.x as i64 + self.width as i64
+            && y < self.y as i64 + self.height as i64
     }
     /// Intersection with a `w` x `h` canvas, if any.
     pub fn clipped(&self, w: u32, h: u32) -> Option<Selection> {
-        let x0 = self.x.max(0);
-        let y0 = self.y.max(0);
-        let x1 = (self.x + self.width as i32).min(w as i32);
-        let y1 = (self.y + self.height as i32).min(h as i32);
+        let x0 = (self.x as i64).max(0);
+        let y0 = (self.y as i64).max(0);
+        let x1 = (self.x as i64 + self.width as i64).min(w as i64);
+        let y1 = (self.y as i64 + self.height as i64).min(h as i64);
         if x1 <= x0 || y1 <= y0 {
             None
         } else {
             Some(Selection {
-                x: x0,
-                y: y0,
+                x: x0 as i32,
+                y: y0 as i32,
                 width: (x1 - x0) as u32,
                 height: (y1 - y0) as u32,
             })
@@ -938,12 +1016,15 @@ impl SelectionHandle {
     /// Handle centre in canvas coordinates (inclusive pixel
     /// coordinates, matching [`Selection::from_corners`]).
     pub fn position(self, sel: Selection) -> (i32, i32) {
+        // i64 edges clamped back to i32: a selection hugging
+        // i32::MAX with a huge width overflowed `x + width`.
+        let clamp_i32 = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let left = sel.x;
-        let right = sel.x + sel.width.max(1) as i32 - 1;
+        let right = clamp_i32(sel.x as i64 + sel.width.max(1) as i64 - 1);
         let top = sel.y;
-        let bottom = sel.y + sel.height.max(1) as i32 - 1;
-        let mid_x = left + (right - left) / 2;
-        let mid_y = top + (bottom - top) / 2;
+        let bottom = clamp_i32(sel.y as i64 + sel.height.max(1) as i64 - 1);
+        let mid_x = clamp_i32(left as i64 + (right as i64 - left as i64) / 2);
+        let mid_y = clamp_i32(top as i64 + (bottom as i64 - top as i64) / 2);
         match self {
             SelectionHandle::NorthWest => (left, top),
             SelectionHandle::North => (mid_x, top),
@@ -965,7 +1046,7 @@ impl SelectionHandle {
         }
         Self::ALL.into_iter().find(|handle| {
             let (hx, hy) = handle.position(sel);
-            (x - hx).abs() <= tol && (y - hy).abs() <= tol
+            (x as i64 - hx as i64).abs() <= tol as i64 && (y as i64 - hy as i64).abs() <= tol as i64
         })
     }
 
@@ -991,15 +1072,17 @@ impl SelectionHandle {
         canvas_h: u32,
         keep_aspect: bool,
     ) -> Selection {
-        let canvas_w = canvas_w.max(1) as i32;
-        let canvas_h = canvas_h.max(1) as i32;
-        let px = px.clamp(0, canvas_w - 1);
-        let py = py.clamp(0, canvas_h - 1);
+        // i64 edges: a hostile selection origin/size overflowed
+        // the i32 edge arithmetic before any clamping ran.
+        let canvas_w = canvas_w.max(1) as i64;
+        let canvas_h = canvas_h.max(1) as i64;
+        let px = (px as i64).clamp(0, canvas_w - 1);
+        let py = (py as i64).clamp(0, canvas_h - 1);
         // Edges as [left, right) x [top, bottom).
-        let (mut left, mut top) = (sel.x, sel.y);
+        let (mut left, mut top) = (sel.x as i64, sel.y as i64);
         let (mut right, mut bottom) = (
-            sel.x + sel.width.max(1) as i32,
-            sel.y + sel.height.max(1) as i32,
+            sel.x as i64 + sel.width.max(1) as i64,
+            sel.y as i64 + sel.height.max(1) as i64,
         );
         let moves_left = matches!(
             self,
@@ -1042,20 +1125,20 @@ impl SelectionHandle {
             // Room from the anchor corner to the canvas edge
             // in the drag direction caps the uniform scale.
             let avail_w = if moves_left {
-                sel.x + sel.width.max(1) as i32
+                sel.x as i64 + sel.width.max(1) as i64
             } else {
-                canvas_w - sel.x
+                canvas_w - sel.x as i64
             };
             let avail_h = if moves_top {
-                sel.y + sel.height.max(1) as i32
+                sel.y as i64 + sel.height.max(1) as i64
             } else {
-                canvas_h - sel.y
+                canvas_h - sel.y as i64
             };
             factor = factor
                 .min(avail_w.max(1) as f32 / sw)
                 .min(avail_h.max(1) as f32 / sh);
-            let new_w = ((sw * factor).round() as i32).max(1);
-            let new_h = ((sh * factor).round() as i32).max(1);
+            let new_w = ((sw * factor).round() as i64).max(1);
+            let new_h = ((sh * factor).round() as i64).max(1);
             if moves_left {
                 left = right - new_w;
             } else {
@@ -1073,8 +1156,8 @@ impl SelectionHandle {
         let width = (right - left).clamp(1, canvas_w);
         let height = (bottom - top).clamp(1, canvas_h);
         Selection {
-            x: left.clamp(0, canvas_w - width),
-            y: top.clamp(0, canvas_h - height),
+            x: left.clamp(0, canvas_w - width) as i32,
+            y: top.clamp(0, canvas_h - height) as i32,
             width: width as u32,
             height: height as u32,
         }
@@ -1082,6 +1165,21 @@ impl SelectionHandle {
 }
 
 pub const MAX_LAYERS: usize = 24;
+
+/// Retained text objects per layer, matching the project
+/// format's decode cap so a document built through the model
+/// always round-trips through save/reopen.
+pub const MAX_TEXT_OBJECTS_PER_LAYER: usize = 512;
+
+/// Undo/redo snapshots kept per stack, on top of the byte
+/// cap: without it a tiny document's snapshots are so small
+/// the byte cap alone would retain millions of entries.
+pub const MAX_HISTORY_ENTRIES: usize = 256;
+
+/// Layer-name byte cap, matching the project format; a
+/// duplicated layer's name is truncated to fit with its
+/// " copy" suffix instead of growing on every duplicate.
+const MAX_LAYER_NAME_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
@@ -1094,6 +1192,26 @@ pub struct Document {
     /// reused within a document, so a stale selection cannot
     /// silently point at a different object).
     pub next_text_id: u64,
+}
+
+/// Model-level sanity for a retained text object, mirroring
+/// the project decoder and the text entry caps: finite
+/// geometry, bounded text/family, and a glyph raster whose
+/// buffer matches its declared size within canvas limits.
+/// Selection scaling may push `size`/bounds past the editor
+/// range, so those are only required finite and positive.
+fn valid_text_object(obj: &TextObject) -> bool {
+    [obj.x, obj.y, obj.width, obj.height, obj.size]
+        .iter()
+        .all(|v| v.is_finite())
+        && obj.width >= 0.0
+        && obj.height >= 0.0
+        && obj.size > 0.0
+        && obj.text.chars().count() <= 512
+        && obj.family.len() <= 256
+        && (1..=8192).contains(&obj.raster.width)
+        && (1..=8192).contains(&obj.raster.height)
+        && obj.raster.width as u64 * obj.raster.height as u64 == obj.raster.pixels.len() as u64
 }
 
 impl Document {
@@ -1109,6 +1227,18 @@ impl Document {
 
     pub fn new(width: u32, height: u32, background: u32) -> Self {
         Self::from_canvas(Canvas::new(width, height, background), "Background")
+    }
+
+    /// Clamp a stale/hostile `active` index back into range
+    /// (the fields are pub, so callers and decoders can leave
+    /// it past the end). False when there are no layers.
+    fn normalize_active(&mut self) -> bool {
+        if self.layers.is_empty() {
+            self.active = 0;
+            return false;
+        }
+        self.active = self.active.min(self.layers.len() - 1);
+        true
     }
 
     pub fn active_layer(&self) -> &Layer {
@@ -1136,6 +1266,13 @@ impl Document {
             format!("Layer {n}"),
             Canvas::new(self.width, self.height, 0x0000_0000),
         );
+        if !self.normalize_active() {
+            // Empty document (only reachable through the pub
+            // fields): the new layer becomes the document.
+            self.layers.push(layer);
+            self.active = 0;
+            return true;
+        }
         self.active += 1;
         self.layers.insert(self.active, layer);
         true
@@ -1150,6 +1287,11 @@ impl Document {
             return false;
         }
         let layer = Layer::adjustment_layer(self.width, self.height, adjustment);
+        if !self.normalize_active() {
+            self.layers.push(layer);
+            self.active = 0;
+            return true;
+        }
         self.active += 1;
         self.layers.insert(self.active, layer);
         true
@@ -1174,26 +1316,62 @@ impl Document {
     }
 
     pub fn duplicate_active(&mut self) -> bool {
-        if self.layers.len() >= MAX_LAYERS {
+        if self.layers.len() >= MAX_LAYERS || !self.normalize_active() {
             return false;
         }
         let mut copy = self.active_layer().clone();
-        copy.name = format!("{} copy", copy.name);
         // Copied text objects get fresh ids: ids are unique
         // document-wide, so selecting/editing one copy can never
-        // address the other.
-        for obj in &mut copy.text_objects {
-            obj.id = self.next_text_id;
-            self.next_text_id += 1;
+        // address the other. Allocation is all-or-nothing: on
+        // id exhaustion nothing is inserted or renumbered.
+        let Some(ids) = self.allocate_text_ids(copy.text_objects.len()) else {
+            return false;
+        };
+        for (obj, id) in copy.text_objects.iter_mut().zip(ids) {
+            obj.id = id;
         }
+        let mut name = copy.name.clone();
+        while name.len() + " copy".len() > MAX_LAYER_NAME_BYTES {
+            name.pop();
+        }
+        copy.name = format!("{name} copy");
         self.active += 1;
         self.layers.insert(self.active, copy);
         true
     }
 
+    /// Allocate `count` fresh document-unique text ids,
+    /// advancing `next_text_id` past them. Skips ids already in
+    /// use (a stale `next_text_id` must not reissue a live id)
+    /// and refuses, mutating nothing, when the id space is
+    /// exhausted instead of wrapping or overflowing.
+    fn allocate_text_ids(&mut self, count: usize) -> Option<Vec<u64>> {
+        let mut used: Vec<u64> = self
+            .layers
+            .iter()
+            .flat_map(|l| l.text_objects.iter().map(|o| o.id))
+            .collect();
+        let mut candidate = self.next_text_id.max(1);
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            while used.contains(&candidate) {
+                candidate = candidate.checked_add(1)?;
+            }
+            ids.push(candidate);
+            used.push(candidate);
+            // Reserve one past the last id too, so the next
+            // allocation never starts on u64::MAX and wraps.
+            candidate = candidate.checked_add(1)?;
+        }
+        if count > 0 {
+            self.next_text_id = candidate;
+        }
+        Some(ids)
+    }
+
     /// Delete the active layer. The last remaining layer is kept.
     pub fn delete_active(&mut self) -> bool {
-        if self.layers.len() <= 1 {
+        if self.layers.len() <= 1 || !self.normalize_active() {
             return false;
         }
         self.layers.remove(self.active);
@@ -1204,7 +1382,7 @@ impl Document {
     }
 
     pub fn move_active_up(&mut self) -> bool {
-        if self.active + 1 >= self.layers.len() {
+        if !self.normalize_active() || self.active + 1 >= self.layers.len() {
             return false;
         }
         self.layers.swap(self.active, self.active + 1);
@@ -1213,7 +1391,7 @@ impl Document {
     }
 
     pub fn move_active_down(&mut self) -> bool {
-        if self.active == 0 {
+        if !self.normalize_active() || self.active == 0 {
             return false;
         }
         self.layers.swap(self.active, self.active - 1);
@@ -1230,7 +1408,13 @@ impl Document {
     /// the merged pixels). An invisible top layer merges
     /// nothing, so the below layer's text stays editable.
     pub fn merge_down(&mut self) -> bool {
-        if self.active == 0 {
+        if !self.normalize_active() || self.active == 0 {
+            return false;
+        }
+        // Mismatched layer sizes would zip-truncate and then
+        // delete the top layer: refuse without mutating.
+        let (top, below) = (&self.layers[self.active], &self.layers[self.active - 1]);
+        if (top.canvas.width, top.canvas.height) != (below.canvas.width, below.canvas.height) {
             return false;
         }
         // An adjustment cannot be merged into, and merging a
@@ -1347,18 +1531,25 @@ impl Document {
     /// document-unique id. Returns the id, or `None` for a bad
     /// layer index / blank text (blank objects are never kept).
     pub fn add_text_object_to(&mut self, layer: usize, mut obj: TextObject) -> Option<u64> {
-        if layer >= self.layers.len() || obj.is_blank() || self.layers[layer].is_adjustment() {
+        if layer >= self.layers.len()
+            || obj.is_blank()
+            || self.layers[layer].is_adjustment()
+            || self.layers[layer].text_objects.len() >= MAX_TEXT_OBJECTS_PER_LAYER
+            || !valid_text_object(&obj)
+        {
             return None;
         }
-        obj.id = self.next_text_id;
-        self.next_text_id += 1;
-        let id = obj.id;
+        let id = self.allocate_text_ids(1)?.pop()?;
+        obj.id = id;
         self.layers[layer].text_objects.push(obj);
         Some(id)
     }
 
     /// Add a text object to the active layer.
     pub fn add_text_object(&mut self, obj: TextObject) -> Option<u64> {
+        if !self.normalize_active() {
+            return None;
+        }
         self.add_text_object_to(self.active, obj)
     }
 
@@ -1373,7 +1564,7 @@ impl Document {
     /// Replace an object's model + raster in place (re-edit
     /// commit), keeping its id and stacking position.
     pub fn replace_text_object(&mut self, layer: usize, id: u64, mut obj: TextObject) -> bool {
-        if obj.is_blank() {
+        if obj.is_blank() || !valid_text_object(&obj) {
             return false;
         }
         let Some(slot) = self
@@ -1438,15 +1629,23 @@ impl Document {
 
     /// Resize every layer (top-left anchored, like Canvas::resize).
     pub fn resize(&mut self, width: u32, height: u32, background: u32) {
+        // Same 1..=8192 clamp Canvas::new applies, so the
+        // document size, layer canvases and masks stay in
+        // agreement (an unclamped width overflowed the mask
+        // allocation size and desynced every layer).
+        let width = width.clamp(1, 8192);
+        let height = height.clamp(1, 8192);
         for (i, layer) in self.layers.iter_mut().enumerate() {
             let fill = if i == 0 { background } else { 0 };
             if layer.has_mask() {
                 let (ow, oh) = (layer.canvas.width, layer.canvas.height);
                 let old = layer.mask.take().unwrap();
-                let mut mask = vec![255u8; (width * height) as usize];
+                let mut mask = vec![255u8; width as usize * height as usize];
                 for y in 0..height.min(oh) {
                     for x in 0..width.min(ow) {
-                        mask[(y * width + x) as usize] = old[(y * ow + x) as usize];
+                        if let Some(&v) = old.get((y as u64 * ow as u64 + x as u64) as usize) {
+                            mask[(y * width + x) as usize] = v;
+                        }
                     }
                 }
                 layer.mask = Some(mask);
@@ -1532,16 +1731,25 @@ impl Document {
             if layer.has_mask() {
                 let (ow, _) = (layer.canvas.width, layer.canvas.height);
                 let old = layer.mask.take().unwrap();
-                let mut mask = vec![255u8; (clipped.width * clipped.height) as usize];
-                for y in 0..clipped.height {
-                    for x in 0..clipped.width {
-                        mask[(y * clipped.width + x) as usize] = old[((y as i32 + clipped.y) as u32
-                            * ow
-                            + (x as i32 + clipped.x) as u32)
-                            as usize];
+                if clipped.width > 8192 || clipped.height > 8192 {
+                    // Document size disagrees with every real
+                    // canvas; drop the mask rather than allocate
+                    // a hostile clipped area.
+                    layer.mask = None;
+                } else {
+                    let mut mask = vec![255u8; clipped.width as usize * clipped.height as usize];
+                    for y in 0..clipped.height {
+                        for x in 0..clipped.width {
+                            let src = ((y as i64 + clipped.y as i64) * ow as i64
+                                + (x as i64 + clipped.x as i64))
+                                as usize;
+                            if let Some(&v) = old.get(src) {
+                                mask[(y * clipped.width + x) as usize] = v;
+                            }
+                        }
                     }
+                    layer.mask = Some(mask);
                 }
-                layer.mask = Some(mask);
             }
             layer.canvas.crop(clipped);
             for obj in &mut layer.text_objects {
@@ -1556,23 +1764,36 @@ impl Document {
         true
     }
 
+    /// Approximate retained bytes, including per-layer and
+    /// per-text-object overhead and names: counting pixels
+    /// alone let a many-layer tiny document retain far more
+    /// than the history cap suggests. Saturating throughout.
     fn byte_size(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| {
-                l.canvas.pixels.len() * 4
-                    + l.mask.as_ref().map_or(0, |m| m.len())
-                    + l.text_objects
-                        .iter()
-                        .map(|o| o.raster.pixels.len() * 4 + o.text.len() + o.family.len())
-                        .sum::<usize>()
-            })
-            .sum::<usize>()
-            .max(1)
+        let mut total = 64usize;
+        for l in &self.layers {
+            total = total
+                .saturating_add(128)
+                .saturating_add(l.name.len())
+                .saturating_add(l.canvas.pixels.len().saturating_mul(4))
+                .saturating_add(l.mask.as_ref().map_or(0, |m| m.len()));
+            for o in &l.text_objects {
+                total = total
+                    .saturating_add(128)
+                    .saturating_add(o.text.len())
+                    .saturating_add(o.family.len())
+                    .saturating_add(o.raster.pixels.len().saturating_mul(4));
+            }
+        }
+        total.max(1)
     }
 }
 
-/// Bounded undo/redo over whole-document snapshots.
+/// Bounded undo/redo over whole-document snapshots. The byte
+/// cap covers undo and redo combined and each stack is also
+/// entry-capped ([`MAX_HISTORY_ENTRIES`]); oldest snapshots
+/// drop first. One snapshot is always kept even if it alone
+/// exceeds the byte cap, so undo never becomes impossible
+/// merely because the document is large.
 #[derive(Clone, Debug)]
 pub struct DocHistory {
     undo: Vec<Document>,
@@ -1595,10 +1816,30 @@ impl DocHistory {
         }
     }
     fn trim(&mut self) {
-        while self.undo.iter().map(|d| d.byte_size()).sum::<usize>() > self.cap_bytes
-            && self.undo.len() > 1
-        {
+        while self.undo.len() > MAX_HISTORY_ENTRIES {
             self.undo.remove(0);
+        }
+        while self.redo.len() > MAX_HISTORY_ENTRIES {
+            self.redo.remove(0);
+        }
+        // Combined byte cap: prefer dropping the oldest undo
+        // snapshot (farthest past); only when undo is empty
+        // drop the oldest redo entry (farthest future), so the
+        // nearest step in either direction survives longest.
+        loop {
+            let total = self
+                .undo
+                .iter()
+                .chain(self.redo.iter())
+                .fold(0usize, |acc, d| acc.saturating_add(d.byte_size()));
+            if total <= self.cap_bytes || self.undo.len() + self.redo.len() <= 1 {
+                break;
+            }
+            if !self.undo.is_empty() {
+                self.undo.remove(0);
+            } else {
+                self.redo.remove(0);
+            }
         }
     }
     pub fn push(&mut self, current: &Document) {
@@ -1611,6 +1852,7 @@ impl DocHistory {
             Some(prev) => {
                 self.redo.push(current.clone());
                 *current = prev;
+                self.trim();
                 true
             }
             None => false,
@@ -1621,6 +1863,7 @@ impl DocHistory {
             Some(next) => {
                 self.undo.push(current.clone());
                 *current = next;
+                self.trim();
                 true
             }
             None => false,
@@ -1634,6 +1877,9 @@ impl DocHistory {
     }
     pub fn undo_depth(&self) -> usize {
         self.undo.len()
+    }
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
     }
 }
 
@@ -2519,5 +2765,222 @@ mod tests {
             None
         );
         assert_eq!(layer, before);
+    }
+
+    #[test]
+    fn hostile_opacity_and_mask_stamp_never_poison_or_hang() {
+        // NaN/inf opacity is invisible, not backdrop-erasing,
+        // for normal and non-normal blends alike.
+        for opacity in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                blend_layer_pixel(WHITE, RED, opacity, BlendMode::Normal),
+                WHITE
+            );
+            assert_eq!(
+                blend_layer_pixel(WHITE, RED, opacity, BlendMode::Multiply),
+                WHITE
+            );
+        }
+        assert_eq!(blend_layer_pixel(WHITE, RED, 2.0, BlendMode::Normal), RED);
+        let mut doc = Document::new(4, 4, WHITE);
+        doc.add_layer();
+        doc.active_canvas_mut().clear(RED);
+        doc.layers[1].opacity = f32::NAN;
+        assert_eq!(doc.flatten().get(1, 1), Some(WHITE));
+        // NaN stamp: no mutation, no mask created.
+        let layer = doc.active_layer_mut();
+        assert_eq!(layer.paint_mask_stamp(f32::NAN, 1.0, 2.0, 0, 1.0), 0);
+        assert_eq!(layer.paint_mask_stamp(1.0, 1.0, f32::INFINITY, 0, 1.0), 0);
+        assert_eq!(layer.paint_mask_stamp(1.0, 1.0, 2.0, 0, f32::NAN), 0);
+        assert_eq!(layer.paint_mask_stamp(1.0, 1.0, 2.0, 0, 0.0), 0);
+        assert!(!layer.has_mask());
+        // Enormous finite radius is clipped to the canvas and
+        // still covers it; a far-away stamp touches nothing.
+        assert_eq!(layer.paint_mask_stamp(2.0, 2.0, 1e30, 0, 1.0), 16);
+        assert_eq!(layer.mask_at(0, 0), 0);
+        assert_eq!(layer.paint_mask_stamp(1e30, 1e30, 2.0, 255, 1.0), 0);
+    }
+
+    #[test]
+    fn extreme_selection_geometry_does_not_overflow() {
+        let s = Selection::from_corners(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!((s.width, s.height), (u32::MAX, u32::MAX));
+        // Width saturates one pixel short of the full i32
+        // span (2^32 does not fit u32), honestly.
+        assert!(s.contains(i32::MAX - 1, i32::MAX - 1));
+        assert!(!s.contains(i32::MAX, i32::MAX));
+        let clipped = s.clipped(10, 10).unwrap();
+        assert_eq!(
+            (clipped.x, clipped.y, clipped.width, clipped.height),
+            (0, 0, 10, 10)
+        );
+        let edge = Selection {
+            x: i32::MAX - 2,
+            y: 0,
+            width: u32::MAX,
+            height: 4,
+        };
+        assert_eq!(SelectionHandle::SouthEast.position(edge), (i32::MAX, 3));
+        assert_eq!(SelectionHandle::hit_test(edge, i32::MIN, 0, i32::MAX), None);
+        let target =
+            SelectionHandle::SouthEast.drag_target(edge, i32::MAX, i32::MAX, 100, 100, true);
+        assert!(target.x >= 0 && target.x + target.width as i32 <= 100);
+        assert!(target.y >= 0 && target.y + target.height as i32 <= 100);
+        assert!(target.width >= 1 && target.height >= 1);
+    }
+
+    #[test]
+    fn text_object_caps_ids_and_validation() {
+        let mut doc = Document::new(8, 8, WHITE);
+        // Stale next id colliding with a live object is skipped.
+        let first = doc.add_text_object(text_obj(0.0, 0.0, 2.0, 1.0)).unwrap();
+        doc.next_text_id = first;
+        let second = doc.add_text_object(text_obj(0.0, 2.0, 2.0, 1.0)).unwrap();
+        assert_ne!(first, second);
+        // Invalid geometry / oversized text / mismatched raster refuse.
+        let mut bad = text_obj(0.0, 0.0, 2.0, 1.0);
+        bad.x = f32::NAN;
+        assert_eq!(doc.add_text_object(bad), None);
+        let mut bad = text_obj(0.0, 0.0, 2.0, 1.0);
+        bad.text = "x".repeat(513);
+        assert_eq!(doc.add_text_object(bad), None);
+        let mut bad = text_obj(0.0, 0.0, 2.0, 1.0);
+        bad.raster.pixels.pop();
+        assert_eq!(doc.add_text_object(bad), None);
+        assert_eq!(doc.text_object_count(), 2);
+        // Id exhaustion refuses without wrapping or mutating.
+        doc.next_text_id = u64::MAX;
+        assert_eq!(doc.add_text_object(text_obj(0.0, 4.0, 2.0, 1.0)), None);
+        assert_eq!(doc.text_object_count(), 2);
+        assert!(!doc.duplicate_active());
+        assert_eq!(doc.layers.len(), 1);
+        // Per-layer cap.
+        let mut doc = Document::new(8, 8, WHITE);
+        for _ in 0..MAX_TEXT_OBJECTS_PER_LAYER {
+            assert!(doc.add_text_object(text_obj(0.0, 0.0, 2.0, 1.0)).is_some());
+        }
+        assert_eq!(doc.add_text_object(text_obj(0.0, 0.0, 2.0, 1.0)), None);
+        // Duplicate name stays within the project cap and ids
+        // stay unique.
+        let mut doc = Document::new(4, 4, WHITE);
+        doc.layers[0].name = "n".repeat(300);
+        doc.add_text_object(text_obj(0.0, 0.0, 2.0, 1.0)).unwrap();
+        assert!(doc.duplicate_active());
+        assert!(doc.layers[1].name.len() <= MAX_LAYER_NAME_BYTES);
+        assert!(doc.layers[1].name.ends_with(" copy"));
+        assert_ne!(
+            doc.layers[0].text_objects[0].id,
+            doc.layers[1].text_objects[0].id
+        );
+    }
+
+    #[test]
+    fn stale_active_empty_doc_and_merge_mismatch_are_safe() {
+        let mut doc = Document::new(4, 4, WHITE);
+        doc.add_layer();
+        doc.active = usize::MAX;
+        assert!(doc.move_active_down());
+        assert_eq!(doc.active, 0);
+        doc.active = usize::MAX;
+        assert!(doc.delete_active());
+        assert_eq!(doc.layers.len(), 1);
+        // Empty document recovers through add_layer.
+        let mut empty = Document {
+            width: 2,
+            height: 2,
+            layers: Vec::new(),
+            active: usize::MAX,
+            next_text_id: 1,
+        };
+        assert!(!empty.delete_active());
+        assert!(!empty.merge_down());
+        assert!(empty.add_layer());
+        assert_eq!((empty.layers.len(), empty.active), (1, 0));
+        // Mismatched layer sizes refuse merge atomically.
+        let mut doc = Document::new(4, 4, WHITE);
+        doc.add_layer();
+        doc.layers[1].canvas = Canvas::new(2, 2, RED);
+        let before = doc.clone();
+        assert!(!doc.merge_down());
+        assert_eq!(doc, before);
+        // Adjustment layer smaller than the composite: its
+        // mask index past the end counts as unmasked, no panic.
+        let mut doc = Document::new(4, 4, RED);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        doc.layers[1].canvas = Canvas::new(1, 1, 0);
+        doc.layers[1].add_mask(255);
+        assert_eq!(doc.flatten().get(3, 3), Some(0xff00_ffff));
+    }
+
+    #[test]
+    fn resize_clamps_to_canvas_limits_and_keeps_mask() {
+        let mut doc = Document::new(4, 4, WHITE);
+        doc.layers[0].add_mask(255);
+        doc.layers[0].mask.as_mut().unwrap()[0] = 0;
+        doc.resize(0, u32::MAX, WHITE);
+        assert_eq!((doc.width, doc.height), (1, 8192));
+        assert_eq!(
+            (doc.layers[0].canvas.width, doc.layers[0].canvas.height),
+            (1, 8192)
+        );
+        assert!(doc.layers[0].has_mask());
+        assert_eq!(doc.layers[0].mask_at(0, 0), 0);
+        assert_eq!(doc.layers[0].mask_at(0, 8191), 255);
+    }
+
+    #[test]
+    fn history_entry_and_combined_byte_caps_bound_redo_too() {
+        // Entry cap: tiny snapshots cannot accumulate forever.
+        let mut doc = Document::new(1, 1, WHITE);
+        let mut h = DocHistory::new(usize::MAX);
+        for _ in 0..MAX_HISTORY_ENTRIES + 50 {
+            h.push(&doc);
+        }
+        assert_eq!(h.undo_depth(), MAX_HISTORY_ENTRIES);
+        // Combined byte cap across undo+redo: undoing moves
+        // snapshots to redo without growing total retention
+        // past the cap (one snapshot always kept).
+        let mut doc = Document::new(16, 16, WHITE);
+        let snap = doc.byte_size();
+        let mut h = DocHistory::new(snap * 3);
+        for i in 0..10 {
+            doc.active_canvas_mut().clear(0xff00_0000 | i);
+            h.push(&doc);
+        }
+        assert!(h.undo_depth() <= 3, "undo {}", h.undo_depth());
+        while h.undo(&mut doc) {}
+        assert!(h.redo_depth() <= 3, "redo {}", h.redo_depth());
+        assert!(h.can_redo());
+        while h.redo(&mut doc) {}
+        assert!(h.undo_depth() <= 3, "undo {}", h.undo_depth());
+        // Zero cap still keeps exactly one undo step.
+        let mut h = DocHistory::new(0);
+        h.push(&doc);
+        h.push(&doc);
+        assert_eq!(h.undo_depth(), 1);
+        assert!(h.undo(&mut doc));
+        assert_eq!(h.redo_depth(), 1);
+    }
+
+    #[test]
+    fn composite_over_clips_and_tolerates_mismatched_buffers() {
+        let mut canvas = Canvas::new(4, 4, WHITE);
+        let mut obj = text_obj(0.0, 0.0, 2.0, 1.0);
+        obj.raster_origin_x = i32::MAX;
+        obj.raster_origin_y = i32::MIN;
+        assert_eq!(obj.composite_over(&mut canvas), 0);
+        obj.raster_origin_x = 3;
+        obj.raster_origin_y = 3;
+        assert_eq!(obj.composite_over(&mut canvas), 1);
+        assert_eq!(canvas.get(3, 3), Some(RED));
+        // Truncated raster buffer: missing pixels are skipped.
+        obj.raster_origin_x = 0;
+        obj.raster_origin_y = 0;
+        obj.raster.pixels.truncate(1);
+        assert_eq!(obj.composite_over(&mut canvas), 1);
+        // Hostile hit-test geometry.
+        obj.width = f32::INFINITY;
+        assert!(!obj.contains(100.0, 0.0, f32::NAN) || obj.contains(0.5, 0.5, f32::NAN));
+        assert!(!obj.contains(f32::NAN, 0.0, 3.0));
     }
 }

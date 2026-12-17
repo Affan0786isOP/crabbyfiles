@@ -23,10 +23,12 @@ external dependencies, no telemetry):
   `~` escapes on text cells, `=` empty and `<>` non-empty),
   VLOOKUP
   (exact/approximate), MEDIAN, STDEV/STDEVP, VAR/VARP,
-  LARGE/SMALL, HLOOKUP (exact/approximate) and XLOOKUP
-  (exact, next smaller/larger, wildcard, reverse/binary
-  search modes, lazy if-not-found; one-dimensional arrays
-  only, no spill return); cycle detection (`#CYCLE!`), spreadsheet
+  LARGE/SMALL, HLOOKUP (exact/approximate), MATCH
+  (exact with wildcards, approximate largest-<= /
+  smallest->=), INDEX (one- and two-dimensional) and
+  XLOOKUP/XMATCH (exact, next smaller/larger, wildcard,
+  reverse/binary search modes, lazy if-not-found for
+  XLOOKUP; one-dimensional arrays only, no spill return); cycle detection (`#CYCLE!`), spreadsheet
   error codes (incl. `#REF!` literals after deletes), number
   formats (General/0.00/Percent/Currency/thousands),
   merged cells (model + own format + .xlsx `<mergeCells>` and
@@ -84,7 +86,7 @@ external dependencies, no telemetry):
   ranges (.xlsx `<mergeCell>` and .ods spans; invalid/
   overlapping ranges and covered-cell values are reported in
   the warnings, not silently kept), Excel
-  serial dates as ISO text; `_xlfn.XLOOKUP` and
+  serial dates as ISO text; `_xlfn.XLOOKUP`, `_xlfn.XMATCH` and
   `_xlfn.MAXIFS`/`_xlfn.MINIFS` formulas import as live
   functions (other `_xlfn.`/external formulas keep
   cached values with a warning); slide order, shape geometry/fills/
@@ -135,7 +137,7 @@ external dependencies, no telemetry):
   rules), shared strings, deduplicated fonts/fills/number
   formats, column widths, typed cells (number/text/boolean/
   error, apostrophe text preserved), formulas with cached
-  values plus `fullCalcOnLoad` (XLOOKUP and MAXIFS/MINIFS
+  values plus `fullCalcOnLoad` (XLOOKUP, XMATCH and MAXIFS/MINIFS
   written with the `_xlfn.` future-function prefix Excel
   expects; COUNTIFS/SUMIFS/AVERAGEIFS native), and merged ranges as
   `<mergeCells>` after `<sheetData>` (covered cells style-only,
