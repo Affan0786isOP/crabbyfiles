@@ -1,6 +1,6 @@
 //! Crabby Archive — standalone archive manager model for the Crabby
 //! suite. All container/codec work is delegated to `crabby-core`
-//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 readers, ZIP/TAR/gzip/7z
+//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR readers, ZIP/TAR/gzip/7z
 //! writers, zip-slip-safe extraction); this crate is the app layer:
 //! open/list model, selective extraction with preflight path-slip
 //! protection, create-archive spec (format + compression level),
@@ -10,14 +10,16 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5 stored/compressed and RAR4 stored entries (RAR4
-//!   compressed and solid entries list only; RAR5 AES-256
-//!   encrypted stored entries and encrypted headers decrypt
-//!   with a password, RAR4 encryption is detection-only),
+//!   RAR5 stored/compressed and RAR4 stored plus
+//!   unpack-version-29 compressed entries (solid, PPMd-block,
+//!   VM-filter and older-unpack-version entries list only;
+//!   RAR5 AES-256 encrypted stored entries and encrypted
+//!   headers decrypt with a password, RAR4 encryption is
+//!   detection-only),
 //!   including split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
-//!   expected file), split stored and RAR5-compressed entries
+//!   expected file), split stored and compressed entries
 //!   reassemble and decode with CRC verification, and encrypted
 //!   split stored entries decrypt with a password.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA

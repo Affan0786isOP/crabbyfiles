@@ -12,19 +12,19 @@
 //! the window. Extraction overwrites same-named files without
 //! prompting (like `unzip -o`); symlink/device entries are shown but
 //! never created on disk. RAR5 and RAR4 archives browse and extract
-//! stored entries, including split-volume sets: opening any
+//! stored and compressed entries (RAR4 compressed is unpack
+//! version 29 LZSS), including split-volume sets: opening any
 //! `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole set
 //! from beside it (a missing volume is reported by name), and
-//! split stored entries reassemble across volumes;
-//! compressed RAR entries report an honest unsupported error
-//! (the RAR algorithm is unpublished), and encrypted RAR
-//! entries need the Crabby Archive password prompt (this
-//! browser has none). Extraction restores stored modification
-//! times (files as written, explicit directories deepest-first
-//! after children; entries with no stored time untouched);
-//! stamps the platform/filesystem cannot store exactly are
-//! named in the status line, never silently claimed as
-//! restored.
+//! split entries reassemble across volumes; solid, PPMd-block
+//! and VM-filter RAR entries report an honest unsupported
+//! error, and encrypted RAR entries need the Crabby Archive
+//! password prompt (this browser has none). Extraction restores
+//! stored modification times (files as written, explicit
+//! directories deepest-first after children; entries with no
+//! stored time untouched); stamps the platform/filesystem cannot
+//! store exactly are named in the status line, never silently
+//! claimed as restored.
 
 use crate::*;
 use crabby_core::archive::{

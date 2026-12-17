@@ -2,7 +2,9 @@
 //! engine (own platform/render/text/theme crates, no frameworks).
 //!
 //! Open/list/extract/test ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd, 7z
-//! and RAR (stored) via crabby-core; create ZIP/TAR/TAR.GZ/7Z from
+//! and RAR5/RAR4 (stored + compressed; RAR5 AES-256 encrypted
+//! stored decrypts with a password) via crabby-core; create
+//! ZIP/TAR/TAR.GZ/7Z from
 //! a drag-and-drop queue (the Format button cycles all four).
 //! Password-protected entries are detected and flagged; ZIP
 //! password decryption (traditional ZipCrypto and WinZip AES),
