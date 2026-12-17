@@ -1,0 +1,177 @@
+//! Chrome i18n for Crabby Archive (Leap 1 bundle).
+//!
+//! En/Fr/De/Es labels for the toolbar, sort/overwrite/theme
+//! controls and the sample status line. Entry names, format
+//! names, paths and error detail from the model stay verbatim
+//! (never translated). Locale: `--locale`, then
+//! `CRABBY_ARCHIVE_LOCALE`, then `LANG`; unknown = English.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Locale {
+    #[default]
+    En,
+    Fr,
+    De,
+    Es,
+}
+
+impl Locale {
+    pub fn parse(s: &str) -> Option<Self> {
+        let head = s
+            .split(['_', '-', '.'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match head.as_str() {
+            "en" => Some(Self::En),
+            "fr" => Some(Self::Fr),
+            "de" => Some(Self::De),
+            "es" => Some(Self::Es),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        for key in ["CRABBY_ARCHIVE_LOCALE", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if let Some(l) = Self::parse(&v) {
+                    return l;
+                }
+            }
+        }
+        Self::En
+    }
+}
+
+/// One chrome string. Keys are stable ids, not English text, so
+/// a missing translation is a compile-visible table gap.
+pub fn tr(locale: Locale, key: &str) -> &'static str {
+    let (en, fr, de, es) = match key {
+        "extract_all" => ("Extract All", "Tout extraire", "Alle entpacken", "Extraer todo"),
+        "extract_selected" => (
+            "Extract Selected",
+            "Extraire la sélection",
+            "Auswahl entpacken",
+            "Extraer selección",
+        ),
+        "test" => ("Test", "Tester", "Prüfen", "Probar"),
+        "inspect" => ("Inspect", "Inspecter", "Untersuchen", "Inspeccionar"),
+        "format" => ("Format", "Format", "Format", "Formato"),
+        "level" => ("Level", "Niveau", "Stufe", "Nivel"),
+        "create_archive" => (
+            "Create Archive",
+            "Créer l'archive",
+            "Archiv erstellen",
+            "Crear archivo",
+        ),
+        "clear_queue" => (
+            "Clear Queue",
+            "Vider la file",
+            "Warteschlange leeren",
+            "Vaciar cola",
+        ),
+        "theme" => ("Theme", "Thème", "Design", "Tema"),
+        "light" => ("Light", "Clair", "Hell", "Claro"),
+        "dark" => ("Dark", "Sombre", "Dunkel", "Oscuro"),
+        "glass" => ("Glass", "Verre", "Glas", "Cristal"),
+        "sort_archive_order" => (
+            "Archive order",
+            "Ordre de l'archive",
+            "Archivreihenfolge",
+            "Orden del archivo",
+        ),
+        "sort_name" => ("Name", "Nom", "Name", "Nombre"),
+        "sort_largest" => (
+            "Largest first",
+            "Plus grands d'abord",
+            "Größte zuerst",
+            "Mayores primero",
+        ),
+        "sort_smallest" => (
+            "Smallest first",
+            "Plus petits d'abord",
+            "Kleinste zuerst",
+            "Menores primero",
+        ),
+        "sort_newest" => (
+            "Newest first",
+            "Plus récents d'abord",
+            "Neueste zuerst",
+            "Recientes primero",
+        ),
+        "overwrite_skip" => (
+            "Skip existing",
+            "Ignorer les existants",
+            "Vorhandene überspringen",
+            "Omitir existentes",
+        ),
+        "overwrite_replace" => (
+            "Replace existing",
+            "Remplacer les existants",
+            "Vorhandene ersetzen",
+            "Reemplazar existentes",
+        ),
+        "overwrite_fail" => (
+            "Fail if exists",
+            "Échouer si présent",
+            "Bei Vorhandensein abbrechen",
+            "Fallar si existe",
+        ),
+        "sample_status" => (
+            "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.",
+            "Archive d'exemple affichée. Déposez une vraie archive pour l'ouvrir, ou des fichiers pour en créer une.",
+            "Beispielarchiv angezeigt. Echtes Archiv zum Öffnen oder Dateien zum Erstellen ablegen.",
+            "Archivo de ejemplo. Suelte un archivo real para abrirlo, o archivos para crear uno.",
+        ),
+        _ => return "—",
+    };
+    match locale {
+        Locale::En => en,
+        Locale::Fr => fr,
+        Locale::De => de,
+        Locale::Es => es,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEYS: &[&str] = &[
+        "extract_all",
+        "extract_selected",
+        "test",
+        "inspect",
+        "format",
+        "level",
+        "create_archive",
+        "clear_queue",
+        "theme",
+        "light",
+        "dark",
+        "glass",
+        "sort_archive_order",
+        "sort_name",
+        "sort_largest",
+        "sort_smallest",
+        "sort_newest",
+        "overwrite_skip",
+        "overwrite_replace",
+        "overwrite_fail",
+        "sample_status",
+    ];
+
+    #[test]
+    fn catalog_complete_and_locale_parse() {
+        for key in KEYS {
+            for locale in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
+                assert_ne!(tr(locale, key), "—", "{key} missing");
+                assert!(!tr(locale, key).is_empty());
+            }
+        }
+        assert_eq!(Locale::parse("fr_FR.UTF-8"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("de"), Some(Locale::De));
+        assert_eq!(Locale::parse("ja_JP"), None);
+        assert_eq!(tr(Locale::Fr, "extract_all"), "Tout extraire");
+    }
+}

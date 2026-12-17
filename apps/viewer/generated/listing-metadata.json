@@ -65,5 +65,5 @@
   "owner_todo": [
     "Confirm package-id rename crabby-image-viewer -> crabby-viewer, or keep crate id as package id (chief/brand decision)."
   ],
-  "long_description": "Crabby Viewer is a fast photo viewer on the Crabby suite's own pure-Rust engine: gallery and filmstrip browsing, zoom, pan and rotate, animated GIF and WebP playback, an EXIF info panel, slideshow, albums with ratings and tags, and a non-destructive editor whose edits live in sidecars so originals are never modified. It decodes PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, QOI and TGA with its own decoders, applies EXIF orientation, and colour-manages embedded ICC profiles (matrix/TRC and A2B0 LUT) to sRGB. AVIF and HEIC are not decoded; opening one is a named refusal. Not yet released as a standalone download."
+  "long_description": "Crabby Viewer opens photos fast and keeps them honest: gallery and albums over your folders, zoom/pan/rotate, EXIF and ICC colour management (matrix/TRC and A2B0 LUT profiles converted to sRGB), animated GIF/WebP/APNG, multi-page TIFF, QOI/TGA/SVG, non-destructive edits with sidecar undo, slideshow, recents, and Light/Dark/Glass themes. Pure Rust on the Crabby engine, no frameworks, no webview, no telemetry."
 }
