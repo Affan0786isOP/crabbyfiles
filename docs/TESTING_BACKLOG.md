@@ -469,7 +469,7 @@ app, the testing still owed before the app can be called done.
 - [x] Leap-1 (remy/terminal-leap1): manifest hand-written
       long description + generated JSON, chrome i18n
       en/fr/de/es with completeness test and locale-fr trio,
-      terminal.health counts-only verb (catalog 382), agent
+      terminal.health counts-only verb (catalog 393 after Office union), agent
       bidi/zero-width sanitisation — evidenced in PR end gate
 - [ ] Whole-app run leftovers needing real hardware/other
       lanes: chdir-failure/NUL-arg/Drop-wedged-reader fault
