@@ -100,20 +100,19 @@ pub use library::{
     LibraryFinding, ReclaimReport,
 };
 pub use state::{
-    generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id, StoreState,
-    STATE_FILE,
+    generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id,
+    StoreState, STATE_FILE,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
-    accept_fetched_manifest, cached_manifest_epoch, check_remote_updates, check_remote_updates_gated,
-    discard_staged,
-    download_and_stage, download_delta_and_stage, fetch_bytes, fetch_remote_manifest,
-    fetch_remote_signed_manifest, gate_fetched_manifest, install_staged, load_cached_manifest,
-    parse_pubkey_hex, pending_staged, plan_download, remote_config_from_env, require_secure_url,
-    resolve_remote_config, save_cached_manifest, stage_artifact_bytes, uninstall_artifact,
-    CachedManifest, DownloadPlan, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
-    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    accept_fetched_manifest, cached_manifest_epoch, check_remote_updates,
+    check_remote_updates_gated, discard_staged, download_and_stage, download_delta_and_stage,
+    fetch_bytes, fetch_remote_manifest, fetch_remote_signed_manifest, gate_fetched_manifest,
+    install_staged, load_cached_manifest, parse_pubkey_hex, pending_staged, plan_download,
+    remote_config_from_env, require_secure_url, resolve_remote_config, save_cached_manifest,
+    stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, InstalledArtifact,
+    RemoteConfig, RemoteError, StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version
@@ -166,8 +165,7 @@ impl Version {
                 if p.is_empty()
                     || p.split('.').any(|s| {
                         s.is_empty()
-                            || !s.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                             || (s.len() > 1
                                 && s.starts_with('0')
                                 && s.bytes().all(|b| b.is_ascii_digit()))
@@ -1216,8 +1214,9 @@ impl Store {
                 };
             } else if let Some(from) = self.updating_from.get(app_id).cloned() {
                 let target = match &current {
-                    InstallState::Queued { target }
-                    | InstallState::Downloading { target, .. } => Some(target.clone()),
+                    InstallState::Queued { target } | InstallState::Downloading { target, .. } => {
+                        Some(target.clone())
+                    }
                     _ => None,
                 };
                 next = match target {
@@ -1430,10 +1429,7 @@ fn field_ok(s: &str) -> bool {
 /// even inside a signed manifest. Relative paths must stay
 /// relative on every OS: no `..`, backslashes, or drive colon.
 fn artifact_url_ok(url: &str) -> bool {
-    if !field_ok(url)
-        || url.len() > 2048
-        || url.bytes().any(|b| b <= b' ' || b == 0x7f)
-    {
+    if !field_ok(url) || url.len() > 2048 || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return false;
     }
     if let Some(rest) = url.strip_prefix("https://") {
@@ -1442,9 +1438,9 @@ fn artifact_url_ok(url: &str) -> bool {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         return !authority.is_empty()
             && !authority.contains('@')
-            && authority
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+            && authority.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+            });
     }
     if let Some(rest) = url.strip_prefix("http://") {
         // Loopback only, exact host: a prefix check would accept
@@ -1460,13 +1456,9 @@ fn artifact_url_ok(url: &str) -> bool {
         } else {
             authority.split(':').next().unwrap_or("")
         };
-        let port_ok = authority
-            .rsplit(':')
-            .next()
-            .is_none_or(|port| {
-                authority == host
-                    || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-            });
+        let port_ok = authority.rsplit(':').next().is_none_or(|port| {
+            authority == host || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        });
         let loopback = host == "localhost"
             || host == "::1"
             || host
@@ -1679,8 +1671,7 @@ impl Manifest {
                     ));
                 }
             }
-            if e.release_notes.contains(['|', '\n', '\r'])
-                || e.release_notes.chars().count() > 500
+            if e.release_notes.contains(['|', '\n', '\r']) || e.release_notes.chars().count() > 500
             {
                 return invalid(format!(
                     "release notes for {} must be single-line, at most 500 chars",
@@ -2233,9 +2224,9 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
             if newer {
                 app.version = Some(entry.version.clone());
                 app.size_bytes = Some(entry.size_bytes);
-                if app.availability == Availability::Planned {
-                    app.availability = Availability::Available;
-                }
+                // A signed artifact at this version is a real
+                // release, whatever the local preview label said.
+                app.availability = Availability::Available;
                 if let Some(note) = note {
                     if !app.release_notes.iter().any(|n| n.version == note.version) {
                         app.release_notes.insert(0, note);
@@ -2696,9 +2687,24 @@ mod tests {
             .iter()
             .all(|a| a.availability != Availability::Planned && a.installable()));
         for id in [
-            "browser", "mail", "calendar", "notes", "media", "pdf", "archive", "backup",
-            "office", "store", "terminal", "text-editor", "image-viewer", "task-manager",
-            "paint", "calculator", "clock", "clipboard",
+            "browser",
+            "mail",
+            "calendar",
+            "notes",
+            "media",
+            "pdf",
+            "archive",
+            "backup",
+            "office",
+            "store",
+            "terminal",
+            "text-editor",
+            "image-viewer",
+            "task-manager",
+            "paint",
+            "calculator",
+            "clock",
+            "clipboard",
         ] {
             assert!(
                 cat.get(&format!("com.crabbyfiles.{id}")).is_some(),
@@ -2713,7 +2719,7 @@ mod tests {
         assert_eq!(cat.search("terminal", None).len(), 1);
         let office = cat.get("com.crabbyfiles.office").unwrap();
         assert_eq!(office.availability, Availability::Preview);
-        assert!(office.description.contains("Writer"));
+        assert!(office.tagline.contains("Writer"));
         assert_eq!(cat.search("", Some(Category::System)).len(), 4);
         assert!(cat.search("nonexistent-xyz", None).is_empty());
     }

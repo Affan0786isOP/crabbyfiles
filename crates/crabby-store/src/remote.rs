@@ -1121,10 +1121,7 @@ pub fn check_remote_updates_gated(
         .ok()
         .flatten();
     let cache_epoch = cached_manifest_epoch(cache_dir, &config.public_key);
-    let effective_last_seen = [last_seen_epoch, cache_epoch]
-        .into_iter()
-        .flatten()
-        .max();
+    let effective_last_seen = [last_seen_epoch, cache_epoch].into_iter().flatten().max();
     let freshness = gate_fetched_manifest(
         &signed.manifest,
         cached.as_ref().map(|c| &c.manifest),
