@@ -3,10 +3,9 @@
 //! incl. 256/RGB, cursor movement, erase, scroll regions, alternate
 //! screen, OSC title, DECSET 2004 bracketed-paste mode), sixel
 //! graphics (DCS ... q, see `SixelImage`), kitty graphics
-//! (APC _ G, see `kitty_dispatch`), and scrollback. iTerm2
-//! inline images (OSC 1337) are not rendered yet, but their
-//! payloads are consumed as string sequences so they never
-//! print as text. Rendering lives in
+//! (APC _ G, see `kitty_dispatch`), iTerm2 inline images
+//! (OSC 1337 `File=`/`MultipartFile=`, see `iterm2_file`), and
+//! scrollback. Rendering lives in
 //! `views.rs`; this module is the model plus the PTY session.
 //! Std-only; FFI straight to libc/libutil or kernel32 symbols
 //! already in the process. Other platforms (and Windows older
@@ -213,6 +212,24 @@ pub(crate) const MAX_KITTY_DECODED: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_KITTY_IMAGES: usize = 32;
 pub(crate) const MAX_KITTY_CELLS: usize = 1024;
 
+/// iTerm2 OSC 1337 bounds, same spirit: one OSC string is
+/// capped like a DCS/APC string (other OSCs keep the small
+/// 512-byte cap), a multipart transfer's total base64 is
+/// capped like a kitty chunked transfer, and decoded images
+/// share the sixel dimension/pixel caps and the placement
+/// retention budget. Display boxes share the kitty cell cap.
+pub(crate) const MAX_OSC_PAYLOAD: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ITERM2_B64: usize = 16 * 1024 * 1024;
+
+/// An in-progress iTerm2 multipart transfer (`MultipartFile=`
+/// seen, `FileEnd` not yet): the first part's argument string
+/// plus the concatenated base64 payload so far.
+struct Iterm2Chunk {
+    args: Vec<u8>,
+    payload: Vec<u8>,
+    overflow: bool,
+}
+
 /// A transmitted kitty image retained for `a=p` placement.
 /// `number` is the client-chosen `I=` image number, if any;
 /// several images may share a number (newest wins lookups).
@@ -260,6 +277,8 @@ pub(crate) struct TermGrid {
     state: ParseState,
     csi: Vec<u8>,
     osc: Vec<u8>,
+    osc_overflow: bool,
+    iterm2_chunk: Option<Iterm2Chunk>,
     dcs: Vec<u8>,
     dcs_overflow: bool,
     apc: Vec<u8>,
@@ -304,6 +323,8 @@ impl TermGrid {
             state: ParseState::Ground,
             csi: Vec::new(),
             osc: Vec::new(),
+            osc_overflow: false,
+            iterm2_chunk: None,
             dcs: Vec::new(),
             dcs_overflow: false,
             apc: Vec::new(),
@@ -812,17 +833,46 @@ impl TermGrid {
                         self.state = ParseState::Ground;
                     }
                     0x1b => self.state = ParseState::OscEsc,
+                    // CAN / SUB abort the string, discarding it
+                    // (and any multipart transfer it fed).
+                    0x18 | 0x1a => {
+                        self.osc.clear();
+                        self.osc_overflow = false;
+                        self.iterm2_chunk = None;
+                        self.state = ParseState::Ground;
+                    }
                     _ => {
-                        if self.osc.len() < 512 {
+                        // OSC 1337 carries base64 images, so it
+                        // gets the DCS/APC-sized cap; every other
+                        // OSC (titles, hyperlinks, shell marks)
+                        // keeps the small cap. The prefix check
+                        // runs on the bytes buffered so far, so
+                        // a non-1337 string can never grow past
+                        // 512 bytes however it is chunked.
+                        let cap = if self.osc.starts_with(b"1337;")
+                            || b"1337;".starts_with(&self.osc[..])
+                        {
+                            MAX_OSC_PAYLOAD
+                        } else {
+                            512
+                        };
+                        if self.osc.len() < cap {
                             self.osc.push(b);
+                        } else {
+                            self.osc_overflow = true;
                         }
                     }
                 },
                 ParseState::OscEsc => {
                     if b == b'\\' {
                         self.osc_dispatch();
+                        self.state = ParseState::Ground;
+                    } else {
+                        // Aborted by a new escape sequence.
+                        self.osc.clear();
+                        self.osc_overflow = false;
+                        self.esc_byte(b);
                     }
-                    self.state = ParseState::Ground;
                 }
                 ParseState::Dcs => match b {
                     0x1b => self.state = ParseState::DcsEsc,
@@ -905,6 +955,7 @@ impl TermGrid {
             }
             b']' => {
                 self.osc.clear();
+                self.osc_overflow = false;
                 self.state = ParseState::Osc;
             }
             b'P' => {
@@ -1006,7 +1057,20 @@ impl TermGrid {
     }
 
     fn place_image(&mut self, image: SixelImage) {
-        let rows_spanned = image.rows_spanned();
+        self.place_image_sized(image, None, None);
+    }
+
+    /// Place an image at the cursor with an optional display
+    /// cell box (`None` = native pixels, the sixel case; the
+    /// iTerm2 `width=`/`height=` case passes a box). Cursor
+    /// moves to the line below the image, same column.
+    fn place_image_sized(
+        &mut self,
+        image: SixelImage,
+        disp_cols: Option<usize>,
+        disp_rows: Option<usize>,
+    ) {
+        let rows_spanned = disp_rows.unwrap_or_else(|| image.rows_spanned()).max(1);
         let col = self.cursor_x;
         self.images.push(ImagePlacement {
             col,
@@ -1014,8 +1078,8 @@ impl TermGrid {
             image: Arc::new(image),
             image_id: None,
             placement_id: None,
-            disp_cols: None,
-            disp_rows: None,
+            disp_cols,
+            disp_rows,
             offset_x: 0,
             offset_y: 0,
             z: 0,
@@ -1579,12 +1643,97 @@ impl TermGrid {
     }
 
     fn osc_dispatch(&mut self) {
-        let s = String::from_utf8_lossy(&self.osc);
+        let payload = std::mem::take(&mut self.osc);
+        let overflow = std::mem::take(&mut self.osc_overflow);
+        if let Some(rest) = payload.strip_prefix(b"1337;") {
+            if !overflow {
+                self.iterm2_dispatch(rest);
+            } else {
+                // Over-cap part: the whole transfer is dropped,
+                // never a truncated image.
+                self.iterm2_chunk = None;
+            }
+            return;
+        }
+        let s = String::from_utf8_lossy(&payload);
         if let Some((kind, rest)) = s.split_once(';') {
             if matches!(kind, "0" | "1" | "2") {
                 self.title = rest.to_string();
             }
         }
+    }
+
+    /// OSC 1337 (iTerm2) dispatch. Inline images are
+    /// `File=<args>:<base64>`; the multipart form used through
+    /// tmux is `MultipartFile=<args>:<chunk>`, then
+    /// `FilePart=<chunk>`..., then `FileEnd`. Every other
+    /// 1337 verb (CurrentDir, ShellIntegrationVersion, ...)
+    /// is consumed and ignored, as before.
+    fn iterm2_dispatch(&mut self, rest: &[u8]) {
+        if let Some(body) = rest.strip_prefix(b"File=") {
+            self.iterm2_chunk = None;
+            if let Some(colon) = body.iter().position(|&c| c == b':') {
+                self.iterm2_file(&body[..colon], &body[colon + 1..], false);
+            }
+        } else if let Some(body) = rest.strip_prefix(b"MultipartFile=") {
+            // A new multipart transfer replaces any abandoned one.
+            self.iterm2_chunk = match body.iter().position(|&c| c == b':') {
+                Some(colon) => Some(Iterm2Chunk {
+                    args: body[..colon].to_vec(),
+                    payload: body[colon + 1..].to_vec(),
+                    overflow: body.len() - colon - 1 > MAX_ITERM2_B64,
+                }),
+                None => None,
+            };
+        } else if let Some(part) = rest.strip_prefix(b"FilePart=") {
+            if let Some(chunk) = &mut self.iterm2_chunk {
+                if chunk.payload.len() + part.len() > MAX_ITERM2_B64 {
+                    chunk.overflow = true;
+                } else {
+                    chunk.payload.extend_from_slice(part);
+                }
+            }
+        } else if rest == b"FileEnd" {
+            if let Some(chunk) = self.iterm2_chunk.take() {
+                self.iterm2_file(&chunk.args, &chunk.payload, chunk.overflow);
+            }
+        }
+    }
+
+    /// One complete iTerm2 file transfer. Only `inline=1`
+    /// displays; anything else is a download request, which
+    /// terminal output must not turn into a file write, so it
+    /// is consumed and dropped (the `name=` is never used as
+    /// a path). There is no reply channel in the protocol, so
+    /// malformed/oversized/unsupported payloads are dropped
+    /// silently rather than printed.
+    fn iterm2_file(&mut self, args_raw: &[u8], data: &[u8], overflow: bool) {
+        if overflow {
+            return;
+        }
+        let Some(args) = parse_iterm2_args(args_raw) else {
+            return;
+        };
+        if !args.inline {
+            return;
+        }
+        let Some(decoded) = base64_decode(data) else {
+            return;
+        };
+        if decoded.len() > MAX_KITTY_DECODED {
+            return;
+        }
+        if let Some(size) = args.size {
+            if size != decoded.len() {
+                return;
+            }
+        }
+        let Some(image) = decode_raster_capped(&decoded) else {
+            return;
+        };
+        let (disp_cols, disp_rows) =
+            iterm2_disp_cells(&args, &image, self.cols, self.rows, self.cursor_x);
+        self.place_image_sized(image, disp_cols, disp_rows);
     }
 
     /// Plain-text dump of the live screen (tests / debugging).
@@ -2194,6 +2343,312 @@ fn kitty_disp_cells(
         }
         (None, None) => Ok((None, None)),
     }
+}
+
+/// iTerm2 `File=` arguments we honor. `name=`/`type=` are
+/// parsed past and ignored: the name is never used as a path
+/// and the type never overrides format sniffing.
+struct Iterm2Args {
+    inline: bool,
+    size: Option<usize>,
+    width: Option<Iterm2Dim>,
+    height: Option<Iterm2Dim>,
+    preserve_aspect: bool,
+}
+
+/// A `width=`/`height=` value: bare number = cells, `Npx` =
+/// pixels, `N%` = percent of the grid, `auto` = native.
+#[derive(Clone, Copy)]
+enum Iterm2Dim {
+    Cells(f32),
+    Pixels(f32),
+    Percent(f32),
+}
+
+fn parse_iterm2_dim(value: &str) -> Option<Option<Iterm2Dim>> {
+    // Outer None = malformed (refuse the image rather than
+    // guess a size); inner None = `auto`.
+    if value == "auto" {
+        return Some(None);
+    }
+    let (num, dim): (&str, fn(f32) -> Iterm2Dim) = if let Some(n) = value.strip_suffix("px") {
+        (n, Iterm2Dim::Pixels)
+    } else if let Some(n) = value.strip_suffix('%') {
+        (n, Iterm2Dim::Percent)
+    } else {
+        (value, Iterm2Dim::Cells)
+    };
+    let v: f32 = num.parse().ok()?;
+    (v.is_finite() && v > 0.0).then_some(Some(dim(v)))
+}
+
+/// Parse the `;`-separated `key=value` argument string.
+/// `None` on a malformed honored value (bad size/dimension);
+/// unknown keys are ignored for forward compatibility.
+fn parse_iterm2_args(raw: &[u8]) -> Option<Iterm2Args> {
+    let mut args = Iterm2Args {
+        inline: false,
+        size: None,
+        width: None,
+        height: None,
+        preserve_aspect: true,
+    };
+    if raw.is_empty() {
+        return Some(args);
+    }
+    for pair in raw.split(|&c| c == b';') {
+        if pair.is_empty() {
+            continue;
+        }
+        let eq = pair.iter().position(|&c| c == b'=')?;
+        let key = std::str::from_utf8(&pair[..eq]).ok()?;
+        let value = std::str::from_utf8(&pair[eq + 1..]).ok()?;
+        match key {
+            "inline" => args.inline = value == "1",
+            "size" => args.size = Some(value.parse().ok()?),
+            "width" => args.width = parse_iterm2_dim(value)?,
+            "height" => args.height = parse_iterm2_dim(value)?,
+            "preserveAspectRatio" => args.preserve_aspect = value != "0",
+            _ => {}
+        }
+    }
+    Some(args)
+}
+
+/// Display cell box for an iTerm2 image. One dimension given:
+/// the other follows the aspect ratio at the model's cell
+/// metrics. Both given: fit inside the box preserving aspect
+/// (the default), or stretch to it exactly with
+/// `preserveAspectRatio=0`. Neither: native pixels, scaled
+/// down to the columns remaining on the line when wider
+/// (iTerm2 never lets an auto image overflow the pane).
+/// Boxes are clamped to the shared cell cap; the protocol
+/// has no error reply, so clamping beats dropping.
+fn iterm2_disp_cells(
+    args: &Iterm2Args,
+    image: &SixelImage,
+    grid_cols: usize,
+    grid_rows: usize,
+    cursor_x: usize,
+) -> (Option<usize>, Option<usize>) {
+    let cap = |v: f32| (v.ceil() as usize).clamp(1, MAX_KITTY_CELLS);
+    let req_cols = args.width.map(|d| {
+        cap(match d {
+            Iterm2Dim::Cells(n) => n,
+            Iterm2Dim::Pixels(n) => n / CELL_W,
+            Iterm2Dim::Percent(n) => n / 100.0 * grid_cols as f32,
+        })
+    });
+    let req_rows = args.height.map(|d| {
+        cap(match d {
+            Iterm2Dim::Cells(n) => n,
+            Iterm2Dim::Pixels(n) => n / CELL_H,
+            Iterm2Dim::Percent(n) => n / 100.0 * grid_rows as f32,
+        })
+    });
+    let (w, h) = (image.width.max(1) as f32, image.height.max(1) as f32);
+    let rows_for_cols = |cols: usize| cap(cols as f32 * CELL_W * h / w / CELL_H);
+    let cols_for_rows = |rows: usize| cap(rows as f32 * CELL_H * w / h / CELL_W);
+    match (req_cols, req_rows) {
+        (Some(c), Some(r)) if args.preserve_aspect => {
+            // Fit inside the box: shrink whichever dimension
+            // the aspect ratio overflows.
+            if rows_for_cols(c) <= r {
+                (Some(c), Some(rows_for_cols(c)))
+            } else {
+                (Some(cols_for_rows(r).min(c)), Some(r))
+            }
+        }
+        (Some(c), Some(r)) => (Some(c), Some(r)),
+        (Some(c), None) => (Some(c), Some(rows_for_cols(c))),
+        (None, Some(r)) => (Some(cols_for_rows(r)), Some(r)),
+        (None, None) => {
+            let native_cols = cap(w / CELL_W);
+            let avail = grid_cols.saturating_sub(cursor_x).max(1);
+            if native_cols > avail {
+                (Some(avail), Some(rows_for_cols(avail)))
+            } else {
+                (None, None)
+            }
+        }
+    }
+}
+
+/// Dimensions declared in a raster header, when cheaply
+/// parseable, so a hostile header is refused against the
+/// caps *before* a decoder allocates for it (the render
+/// decoders' own ceilings are far above the terminal caps).
+/// `None` = not parseable here; the post-decode cap check in
+/// `decode_raster_capped` still applies.
+fn raster_header_dims(data: &[u8]) -> Option<(usize, usize)> {
+    let be32 = |i: usize| {
+        data.get(i..i + 4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
+    };
+    let le16 = |i: usize| {
+        data.get(i..i + 2)
+            .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
+    };
+    let le32 = |i: usize| {
+        data.get(i..i + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+    };
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // PNG IHDR width/height (BE) after sig+len+"IHDR".
+        return Some((be32(16)?, be32(20)?));
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some((le16(6)?, le16(8)?));
+    }
+    if data.starts_with(b"BM") {
+        // BITMAPCOREHEADER (12) stores u16s; later DIBs i32s
+        // (height may be negative for top-down rows).
+        return match le32(14)? {
+            12 => Some((le16(18)?, le16(20)?)),
+            n if n >= 40 => Some((
+                (le32(18)? as u32 as i32).unsigned_abs() as usize,
+                (le32(22)? as u32 as i32).unsigned_abs() as usize,
+            )),
+            _ => None,
+        };
+    }
+    if data.starts_with(&[0xff, 0xd8]) {
+        // JPEG: walk segments to a Start Of Frame marker
+        // (SOF0-15 except DHT/JPG/DAC: C4, C8, CC).
+        let mut i = 2;
+        while i + 4 <= data.len() {
+            if data[i] != 0xff {
+                return None;
+            }
+            let marker = data[i + 1];
+            if marker == 0xda {
+                return None; // SOS before SOF: corrupt
+            }
+            let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+            if len < 2 || i + 2 + len > data.len() {
+                return None;
+            }
+            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                if len < 7 {
+                    return None;
+                }
+                let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as usize;
+                let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as usize;
+                return Some((w, h));
+            }
+            i += 2 + len;
+        }
+        return None;
+    }
+    if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let read24 = |i: usize| {
+            data.get(i..i + 3)
+                .map(|b| (b[0] as usize) | ((b[1] as usize) << 8) | ((b[2] as usize) << 16))
+        };
+        return match &data[12..16] {
+            b"VP8X" => Some((read24(24)? + 1, read24(27)? + 1)),
+            b"VP8L" if data[20] == 0x2f => Some((
+                1 + (data[21] as usize | ((data[22] as usize & 0x3f) << 8)),
+                1 + ((data[22] as usize >> 6)
+                    | ((data[23] as usize) << 2)
+                    | ((data[24] as usize & 0x0f) << 10)),
+            )),
+            b"VP8 " if data[23..26] == [0x9d, 0x01, 0x2a] => {
+                Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff))
+            }
+            _ => None,
+        };
+    }
+    if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
+        // Netpbm header: magic, width, height (comments and
+        // whitespace between tokens).
+        let mut tokens = Vec::new();
+        let mut i = 2;
+        while tokens.len() < 2 && i < data.len() {
+            match data[i] {
+                b'#' => {
+                    while i < data.len() && data[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                c if c.is_ascii_whitespace() => i += 1,
+                _ => {
+                    let start = i;
+                    while i < data.len() && !data[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    tokens.push(
+                        std::str::from_utf8(&data[start..i])
+                            .ok()?
+                            .parse::<usize>()
+                            .ok()?,
+                    );
+                }
+            }
+        }
+        if tokens.len() == 2 {
+            return Some((tokens[0], tokens[1]));
+        }
+    }
+    None
+}
+
+/// Decode an iTerm2 payload into pixels. Raster formats
+/// only (PNG/JPEG/GIF/WebP/BMP/Netpbm via the render crate's
+/// own decoders; animated images show their first frame) --
+/// deliberately not `render::image::decode_image`, whose
+/// PDF/SVG arms must never run on terminal output. Header
+/// dimensions are capped before decoding and decoded
+/// dimensions after, sharing the sixel caps.
+fn decode_raster_capped(data: &[u8]) -> Option<SixelImage> {
+    if let Some((w, h)) = raster_header_dims(data) {
+        if w == 0
+            || h == 0
+            || w > MAX_SIXEL_W
+            || h > MAX_SIXEL_H
+            || w.checked_mul(h).is_none_or(|px| px > MAX_SIXEL_PIXELS)
+        {
+            return None;
+        }
+    }
+    let img = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        render::image::decode_png(data).ok()?
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        render::jpeg::decode_jpeg(data).ok()?
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        render::gif::decode_gif(data).ok()?
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        render::webp::decode_webp(data).ok()?
+    } else if data.starts_with(b"BM") {
+        render::image::decode_bmp(data).ok()?
+    } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
+        render::image::decode_ppm(data).ok()?
+    } else {
+        return None;
+    };
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0
+        || h == 0
+        || w > MAX_SIXEL_W
+        || h > MAX_SIXEL_H
+        || w.checked_mul(h).is_none_or(|px| px > MAX_SIXEL_PIXELS)
+        || img.pixels.len() != w * h
+    {
+        return None;
+    }
+    let pixels: Vec<Option<Color>> = img
+        .pixels
+        .iter()
+        .map(|&argb| {
+            let c = Color::from_argb_u32(argb);
+            (c.a != 0).then_some(c)
+        })
+        .collect();
+    Some(SixelImage {
+        width: w,
+        height: h,
+        pixels: pixels.into(),
+    })
 }
 
 /// Standard base64 decode (whitespace ignored, padding
@@ -4009,5 +4464,214 @@ mod tests {
                 "TERM=xterm-256color",
             ]
         );
+    }
+
+    /// Binary PPM (P6) fixture: self-describing, no encoder.
+    fn ppm(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for _ in 0..w * h {
+            out.extend_from_slice(&rgb);
+        }
+        out
+    }
+
+    fn iterm2(args: &str, payload: &[u8]) -> Vec<u8> {
+        format!("\x1b]1337;File={args}:{}\x07", b64(payload)).into_bytes()
+    }
+
+    #[test]
+    fn iterm2_inline_image_cursor_and_terminators() {
+        let mut g = TermGrid::new(40, 10);
+        let img = ppm(4, 2, [255, 0, 0]);
+        // BEL-terminated, name/size honored as metadata only.
+        let args = format!("name={};size={};inline=1", b64(b"red.ppm"), img.len());
+        g.feed(&iterm2(&args, &img));
+        assert_eq!(g.image_count(), 1);
+        let vis = g.visible_images(0);
+        assert_eq!((vis[0].row, vis[0].col), (0, 0));
+        assert_eq!((vis[0].image.width, vis[0].image.height), (4, 2));
+        assert_eq!(vis[0].image.pixel(3, 1), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(
+            (vis[0].disp_cols, vis[0].disp_rows),
+            (None, None),
+            "auto = native"
+        );
+        // Cursor moved to the line below the image.
+        g.feed(b"caption");
+        assert_eq!(g.screen_text()[1], "caption");
+        // ST-terminated, split across feeds incl. inside the ST.
+        let mut seq = format!("\x1b]1337;File=inline=1:{}\x1b\\", b64(&img)).into_bytes();
+        let tail = seq.split_off(seq.len() - 1);
+        g.feed(&seq);
+        assert_eq!(g.image_count(), 1, "unterminated OSC not dispatched");
+        g.feed(&tail);
+        assert_eq!(g.image_count(), 2);
+        // No reply is ever generated (protocol has none).
+        assert_eq!(replies(&mut g), "");
+    }
+
+    #[test]
+    fn iterm2_sizing_units_and_aspect() {
+        let img = ppm(100, 50, [0, 255, 0]);
+        let disp = |args: &str, cols: usize, rows: usize| {
+            let mut g = TermGrid::new(cols, rows);
+            g.feed(&iterm2(args, &img));
+            let vis = g.visible_images(0);
+            assert_eq!(vis.len(), 1, "{args}");
+            (vis[0].disp_cols, vis[0].disp_rows, g.cursor_y)
+        };
+        // Cells: width=10 -> rows follow aspect (10*7.8*0.5/17 -> 3).
+        assert_eq!(disp("inline=1;width=10", 40, 20), (Some(10), Some(3), 3));
+        // Percent of grid: 50% of 40 cols = 20, rows 5.
+        assert_eq!(disp("inline=1;width=50%", 40, 20), (Some(20), Some(5), 5));
+        // Pixels: height=34px = 2 rows, cols follow aspect.
+        assert_eq!(disp("inline=1;height=34px", 40, 20), (Some(9), Some(2), 2));
+        // Both + preserveAspectRatio (default): fit inside 10x10.
+        assert_eq!(
+            disp("inline=1;width=10;height=10", 40, 20),
+            (Some(10), Some(3), 3)
+        );
+        // Both + preserveAspectRatio=0: stretch exactly.
+        assert_eq!(
+            disp("inline=1;width=10;height=10;preserveAspectRatio=0", 40, 20),
+            (Some(10), Some(10), 10)
+        );
+        // auto wider than the pane scales down to fit the line:
+        // 100px = 13 native cols > 10-col grid.
+        assert_eq!(
+            disp("inline=1;width=auto;height=auto", 10, 20),
+            (Some(10), Some(3), 3)
+        );
+        // Absurd requests clamp to the shared cell cap.
+        let (c, r, _) = disp(
+            "inline=1;width=99999;height=99999;preserveAspectRatio=0",
+            40,
+            20,
+        );
+        assert_eq!((c, r), (Some(MAX_KITTY_CELLS), Some(MAX_KITTY_CELLS)));
+    }
+
+    #[test]
+    fn iterm2_download_and_malformed_dropped() {
+        let img = ppm(2, 2, [0, 0, 255]);
+        let mut g = TermGrid::new(40, 10);
+        // Downloads (inline absent / 0) never display or write.
+        g.feed(&iterm2(&format!("name={}", b64(b"../../evil.ppm")), &img));
+        g.feed(&iterm2("inline=0", &img));
+        // Malformed: bad base64, size mismatch, bad dimension,
+        // corrupt image bytes, missing colon.
+        g.feed(b"\x1b]1337;File=inline=1:!!!not-base64!!!\x07");
+        g.feed(&iterm2("inline=1;size=999", &img));
+        g.feed(&iterm2("inline=1;width=banana", &img));
+        g.feed(&iterm2("inline=1", b"not an image"));
+        g.feed(b"\x1b]1337;File=inline=1\x07");
+        // PDF/SVG payloads must never reach those decoders.
+        g.feed(&iterm2("inline=1", b"%PDF-1.4 fake"));
+        g.feed(&iterm2(
+            "inline=1",
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+        ));
+        assert_eq!(g.image_count(), 0);
+        assert_eq!(g.screen_text()[0], "", "payloads never print");
+        // A traversal name with inline=1 still just displays.
+        g.feed(&iterm2(
+            &format!("name={};inline=1", b64(b"../../evil.ppm")),
+            &img,
+        ));
+        assert_eq!(g.image_count(), 1);
+    }
+
+    #[test]
+    fn iterm2_multipart_transfer() {
+        let img = ppm(4, 4, [255, 255, 0]);
+        let encoded = b64(&img);
+        let (a, rest) = encoded.split_at(encoded.len() / 3);
+        let (b, c) = rest.split_at(rest.len() / 2);
+        let mut g = TermGrid::new(40, 10);
+        // FilePart with no transfer in progress is ignored.
+        g.feed(format!("\x1b]1337;FilePart={a}\x07").as_bytes());
+        g.feed(b"\x1b]1337;FileEnd\x07");
+        assert_eq!(g.image_count(), 0);
+        g.feed(format!("\x1b]1337;MultipartFile=inline=1;width=8:{a}\x07").as_bytes());
+        g.feed(format!("\x1b]1337;FilePart={b}\x07").as_bytes());
+        assert_eq!(g.image_count(), 0, "not displayed before FileEnd");
+        g.feed(format!("\x1b]1337;FilePart={c}\x07").as_bytes());
+        g.feed(b"\x1b]1337;FileEnd\x07");
+        assert_eq!(g.image_count(), 1);
+        assert_eq!(g.visible_images(0)[0].disp_cols, Some(8));
+        // CAN aborts a part and the whole transfer with it.
+        g.feed(format!("\x1b]1337;MultipartFile=inline=1:{a}\x07").as_bytes());
+        g.feed(b"\x1b]1337;FilePart=AAAA\x18");
+        g.feed(b"\x1b]1337;FileEnd\x07");
+        assert_eq!(g.image_count(), 1, "aborted transfer discarded");
+        g.feed(b"ok");
+        assert!(g.screen_text().join(" ").contains("ok"));
+    }
+
+    #[test]
+    fn iterm2_header_caps_and_osc_limits() {
+        // Header-declared dimensions are refused pre-decode for
+        // every sniffed format (synthetic headers only).
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&4000u32.to_be_bytes());
+        png.extend_from_slice(&4000u32.to_be_bytes());
+        assert_eq!(raster_header_dims(&png), Some((4000, 4000)));
+        assert!(decode_raster_capped(&png).is_none());
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&4000u16.to_le_bytes());
+        gif.extend_from_slice(&4000u16.to_le_bytes());
+        assert_eq!(raster_header_dims(&gif), Some((4000, 4000)));
+        assert!(decode_raster_capped(&gif).is_none());
+        // JPEG APP0 then SOF0 declaring 8000x8000.
+        let mut jpg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16];
+        jpg.extend_from_slice(&[0u8; 14]);
+        jpg.extend_from_slice(&[0xff, 0xc0, 0, 17, 8]);
+        jpg.extend_from_slice(&8000u16.to_be_bytes());
+        jpg.extend_from_slice(&8000u16.to_be_bytes());
+        jpg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(raster_header_dims(&jpg), Some((8000, 8000)));
+        assert!(decode_raster_capped(&jpg).is_none());
+        // WebP VP8X canvas 5000x10.
+        let mut webp = b"RIFF\x1a\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        webp.extend_from_slice(&[0, 0, 0, 0, 0x87, 0x13, 0, 9, 0, 0]);
+        assert_eq!(raster_header_dims(&webp), Some((5000, 10)));
+        assert!(decode_raster_capped(&webp).is_none());
+        // Non-1337 OSC keeps the 512-byte cap (title truncated,
+        // never grown by chunking); 1337 payloads far past 512
+        // bytes arrive whole.
+        let mut g = TermGrid::new(40, 10);
+        let title = format!("\x1b]2;{}\x07", "x".repeat(2000));
+        for chunk in title.as_bytes().chunks(100) {
+            g.feed(chunk);
+        }
+        assert!(g.title.len() <= 512, "title cap {}", g.title.len());
+        let big = ppm(60, 60, [10, 20, 30]);
+        assert!(b64(&big).len() > 512);
+        g.feed(&iterm2("inline=1", &big));
+        assert_eq!(g.image_count(), 1);
+    }
+
+    #[test]
+    fn iterm2_scrolls_alt_screen_and_erase() {
+        let img = ppm(4, 40, [200, 100, 50]); // spans 3 rows native
+        let mut g = TermGrid::new(20, 4);
+        g.feed(&iterm2("inline=1", &img));
+        assert_eq!(g.image_count(), 1);
+        for i in 0..6 {
+            g.feed(format!("line{i}\r\n").as_bytes());
+        }
+        assert!(g.visible_images(0).is_empty(), "scrolled off live screen");
+        assert_eq!(g.visible_images(g.scrollback_len()).len(), 1);
+        g.feed(b"\x1b[3J");
+        assert_eq!(g.image_count(), 0, "ED 3 clears scrollback images");
+        // Alt screen save/restore carries placements like sixel.
+        let mut g2 = TermGrid::new(20, 6);
+        g2.feed(&iterm2("inline=1", &img));
+        g2.feed(b"\x1b[?1049h");
+        assert_eq!(g2.image_count(), 0);
+        g2.feed(b"\x1b[?1049l");
+        assert_eq!(g2.image_count(), 1);
     }
 }
