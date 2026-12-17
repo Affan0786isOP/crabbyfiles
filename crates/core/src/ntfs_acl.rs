@@ -160,6 +160,155 @@ impl RightsPreset {
 }
 
 // ---------------------------------------------------------------------------
+// Special (specific) permissions: the individual rights behind the
+// presets, as Explorer's Advanced Security dialog lists them.
+// ---------------------------------------------------------------------------
+
+/// One individually editable right. File and directory rights share
+/// bit values; only the names differ (and only for the low bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecificRight {
+    pub bit: u32,
+    pub file_name: &'static str,
+    pub dir_name: &'static str,
+}
+
+impl SpecificRight {
+    pub fn name(&self, is_dir: bool) -> &'static str {
+        if is_dir {
+            self.dir_name
+        } else {
+            self.file_name
+        }
+    }
+}
+
+/// Every specific + standard right a DACL ACE may carry, in
+/// Explorer's Advanced Security order. Together they cover
+/// `FILE_SPECIFIC_MASK | STANDARD_MASK` exactly, so any valid
+/// non-generic mask is a subset of these checkboxes.
+pub const SPECIFIC_RIGHTS: [SpecificRight; 14] = [
+    SpecificRight {
+        bit: FILE_EXECUTE,
+        file_name: "Execute file",
+        dir_name: "Traverse folder",
+    },
+    SpecificRight {
+        bit: FILE_READ_DATA,
+        file_name: "Read data",
+        dir_name: "List folder",
+    },
+    SpecificRight {
+        bit: FILE_READ_ATTRIBUTES,
+        file_name: "Read attributes",
+        dir_name: "Read attributes",
+    },
+    SpecificRight {
+        bit: FILE_READ_EA,
+        file_name: "Read extended attributes",
+        dir_name: "Read extended attributes",
+    },
+    SpecificRight {
+        bit: FILE_WRITE_DATA,
+        file_name: "Write data",
+        dir_name: "Create files / write data",
+    },
+    SpecificRight {
+        bit: FILE_APPEND_DATA,
+        file_name: "Append data",
+        dir_name: "Create folders / append data",
+    },
+    SpecificRight {
+        bit: FILE_WRITE_ATTRIBUTES,
+        file_name: "Write attributes",
+        dir_name: "Write attributes",
+    },
+    SpecificRight {
+        bit: FILE_WRITE_EA,
+        file_name: "Write extended attributes",
+        dir_name: "Write extended attributes",
+    },
+    SpecificRight {
+        bit: FILE_DELETE_CHILD,
+        file_name: "Delete subfolders and files (folders)",
+        dir_name: "Delete subfolders and files",
+    },
+    SpecificRight {
+        bit: DELETE,
+        file_name: "Delete",
+        dir_name: "Delete",
+    },
+    SpecificRight {
+        bit: READ_CONTROL,
+        file_name: "Read permissions",
+        dir_name: "Read permissions",
+    },
+    SpecificRight {
+        bit: WRITE_DAC,
+        file_name: "Change permissions",
+        dir_name: "Change permissions",
+    },
+    SpecificRight {
+        bit: WRITE_OWNER,
+        file_name: "Take ownership",
+        dir_name: "Take ownership",
+    },
+    SpecificRight {
+        bit: SYNCHRONIZE,
+        file_name: "Synchronize",
+        dir_name: "Synchronize",
+    },
+];
+
+/// How a stored mask's generic bits map to specific rights, for
+/// display next to the checkboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenericMapping {
+    /// Generic bits present in the stored mask (`GENERIC_*` subset).
+    pub stored_generic: u32,
+    /// The mask with generics expanded to specific rights: what the
+    /// checkboxes show and what access checks effectively use.
+    pub expanded: u32,
+    /// Generic rights whose full specific mapping is contained in
+    /// `expanded` (e.g. a hand-built mask covering all of
+    /// `FILE_GENERIC_READ` reports `GENERIC_READ` here even when the
+    /// stored mask carries no generic bit).
+    pub covered_generic: u32,
+}
+
+pub fn generic_mapping(mask: u32) -> GenericMapping {
+    let expanded = expand_generic(mask);
+    let mut covered_generic = 0;
+    for (generic, specific) in [
+        (GENERIC_ALL, FILE_ALL_ACCESS),
+        (GENERIC_READ, FILE_GENERIC_READ),
+        (GENERIC_WRITE, FILE_GENERIC_WRITE),
+        (GENERIC_EXECUTE, FILE_GENERIC_EXECUTE),
+    ] {
+        if expanded & specific == specific {
+            covered_generic |= generic;
+        }
+    }
+    GenericMapping {
+        stored_generic: mask & GENERIC_MASK,
+        expanded,
+        covered_generic,
+    }
+}
+
+/// Toggle one specific/standard right in a mask. Generic bits are
+/// materialized first (expanded to their specific rights), so the
+/// result never mixes generic and specific bits and the checkbox
+/// the user flipped is exactly the bit that changes. Returns
+/// `None` when `bit` is not a single specific/standard right.
+pub fn toggle_specific_right(mask: u32, bit: u32) -> Option<u32> {
+    if bit.count_ones() != 1 || bit & (FILE_SPECIFIC_MASK | STANDARD_MASK) == 0 {
+        return None;
+    }
+    Some(expand_generic(mask) ^ bit)
+}
+
+// ---------------------------------------------------------------------------
 // ACE inheritance flags (winnt.h).
 // ---------------------------------------------------------------------------
 
@@ -554,6 +703,17 @@ impl Dacl {
                     Some(i),
                 );
             }
+            if entry.kind == AceKind::Allow
+                && entry.sid == Sid::everyone()
+                && expand_generic(entry.rights) & (WRITE_DAC | WRITE_OWNER) != 0
+            {
+                push(
+                    IssueSeverity::Warning,
+                    "everyone-change-permissions",
+                    "Everyone can change permissions or take ownership".into(),
+                    Some(i),
+                );
+            }
             if entry.kind == AceKind::Deny
                 && entry.sid == Sid::everyone()
                 && expand_generic(entry.rights) & FILE_ALL_ACCESS == FILE_ALL_ACCESS
@@ -698,6 +858,22 @@ impl Dacl {
             .iter()
             .position(|e| e.sid == sid && e.kind == kind && e.flags == flags)
             .unwrap_or(index.min(self.entries.len().saturating_sub(1))))
+    }
+
+    /// Toggle one specific right on an explicit entry (the
+    /// special-permissions checkboxes). Inherited entries refuse,
+    /// exactly like every other edit; generic bits in the stored
+    /// mask are materialized by [`toggle_specific_right`].
+    /// Returns the entry's index after re-canonicalization.
+    pub fn toggle_entry_right(&mut self, index: usize, bit: u32) -> Result<usize, AclError> {
+        if toggle_specific_right(0, bit).is_none() {
+            return Err(AclError::Invalid(format!(
+                "{bit:#010x} is not a single specific right"
+            )));
+        }
+        self.update_entry(index, |entry| {
+            entry.rights = toggle_specific_right(entry.rights, bit).expect("bit checked above");
+        })
     }
 
     /// Effective rights for a token carrying `sids` (the user plus
@@ -1728,5 +1904,145 @@ mod tests {
                 Err(AclError::Unsupported)
             ));
         }
+    }
+
+    #[test]
+    fn specific_rights_cover_every_editable_bit() {
+        let mut union = 0u32;
+        for right in SPECIFIC_RIGHTS {
+            assert_eq!(right.bit.count_ones(), 1, "one bit per checkbox");
+            assert_eq!(union & right.bit, 0, "no duplicate checkbox bits");
+            union |= right.bit;
+            assert!(!right.name(true).is_empty() && !right.name(false).is_empty());
+        }
+        assert_eq!(union, FILE_SPECIFIC_MASK | STANDARD_MASK);
+        // File vs directory naming differs where the meaning does.
+        let by_bit = |bit| SPECIFIC_RIGHTS.iter().find(|r| r.bit == bit).unwrap();
+        assert_eq!(by_bit(FILE_READ_DATA).name(true), "List folder");
+        assert_eq!(by_bit(FILE_READ_DATA).name(false), "Read data");
+        assert_eq!(by_bit(FILE_EXECUTE).name(true), "Traverse folder");
+        assert_eq!(by_bit(FILE_EXECUTE).name(false), "Execute file");
+        assert_eq!(by_bit(WRITE_DAC).name(true), by_bit(WRITE_DAC).name(false));
+    }
+
+    #[test]
+    fn toggle_specific_right_materializes_generics() {
+        // Flipping a checkbox on a generic mask expands the generic
+        // bits first: exactly that one specific bit changes.
+        assert_eq!(
+            toggle_specific_right(GENERIC_READ, FILE_READ_DATA),
+            Some(FILE_GENERIC_READ & !FILE_READ_DATA)
+        );
+        assert_eq!(
+            toggle_specific_right(GENERIC_ALL | GENERIC_READ, WRITE_OWNER),
+            Some(FILE_ALL_ACCESS & !WRITE_OWNER)
+        );
+        // Toggling twice restores the expanded mask.
+        let once = toggle_specific_right(FILE_GENERIC_READ, DELETE).unwrap();
+        assert_eq!(toggle_specific_right(once, DELETE), Some(FILE_GENERIC_READ));
+        // Non-specific bits are not checkboxes.
+        for bad in [
+            0,
+            GENERIC_READ,
+            FILE_READ_DATA | FILE_WRITE_DATA,
+            0x0100_0000,
+        ] {
+            assert_eq!(
+                toggle_specific_right(FILE_ALL_ACCESS, bad),
+                None,
+                "{bad:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_mapping_display_facts() {
+        let stored = generic_mapping(GENERIC_READ | DELETE);
+        assert_eq!(stored.stored_generic, GENERIC_READ);
+        assert_eq!(stored.expanded, FILE_GENERIC_READ | DELETE);
+        assert_eq!(stored.covered_generic, GENERIC_READ);
+        // Hand-built specific mask covering generic write reports the
+        // coverage even with no stored generic bit.
+        let built = generic_mapping(FILE_GENERIC_WRITE | FILE_EXECUTE);
+        assert_eq!(built.stored_generic, 0);
+        assert_eq!(built.covered_generic, GENERIC_WRITE);
+        assert_eq!(
+            generic_mapping(FILE_ALL_ACCESS).covered_generic,
+            GENERIC_MASK
+        );
+        assert_eq!(generic_mapping(FILE_READ_DATA).covered_generic, 0);
+        assert_eq!(generic_mapping(0).expanded, 0);
+    }
+
+    #[test]
+    fn custom_masks_round_trip_sddl_and_canonical_order() {
+        // Every single checkbox bit, plus arbitrary custom mixes
+        // (generic+specific, standard-only, near-full), survive an
+        // SDDL round-trip byte-for-byte in mask value.
+        let mut masks: Vec<u32> = SPECIFIC_RIGHTS.iter().map(|r| r.bit).collect();
+        masks.extend([
+            FILE_READ_DATA | FILE_EXECUTE | WRITE_DAC,
+            GENERIC_READ | DELETE,
+            GENERIC_ALL | FILE_READ_DATA,
+            FILE_ALL_ACCESS & !SYNCHRONIZE,
+            READ_CONTROL | SYNCHRONIZE,
+            0x0013_01bf, // Modify, as stored by Explorer
+        ]);
+        for mask in masks {
+            let dacl = Dacl {
+                entries: vec![
+                    entry(Sid::users(), AceKind::Deny, mask, 0),
+                    entry(Sid::administrators(), AceKind::Allow, mask, OBJECT_INHERIT),
+                ],
+                ..Dacl::default()
+            };
+            let parsed = Dacl::from_sddl(&dacl.to_sddl()).unwrap();
+            assert_eq!(parsed, dacl, "mask {mask:#010x} via {}", dacl.to_sddl());
+            assert!(parsed.is_canonical());
+        }
+        // Toggling a custom mask keeps canonical order (deny first)
+        // and the entry stays selected at its index.
+        let mut dacl = Dacl::from_sddl("D:(A;;FR;;;BA)(D;;0x00000021;;;BU)").unwrap();
+        assert!(!dacl.is_canonical());
+        let index = dacl.toggle_entry_right(1, WRITE_DAC).unwrap();
+        assert_eq!(index, 0, "deny re-canonicalized to the front");
+        assert!(dacl.is_canonical());
+        assert_eq!(dacl.entries[0].rights, 0x0004_0021);
+        assert_eq!(Dacl::from_sddl(&dacl.to_sddl()).unwrap(), dacl);
+    }
+
+    #[test]
+    fn toggle_entry_right_refuses_inherited_and_bad_bits() {
+        let mut dacl = Dacl::from_sddl("D:(A;OICI;FA;;;BA)(A;OICIID;FR;;;BU)").unwrap();
+        let before = dacl.clone();
+        assert!(dacl.toggle_entry_right(1, DELETE).is_err(), "inherited");
+        assert!(
+            dacl.toggle_entry_right(0, GENERIC_READ).is_err(),
+            "generic bit"
+        );
+        assert!(dacl.toggle_entry_right(9, DELETE).is_err(), "no such entry");
+        assert_eq!(dacl, before, "refused toggles change nothing");
+        // Unchecking every right is the existing zero-rights error,
+        // so Apply stays blocked rather than storing a no-op ACE.
+        let mut single = Dacl::from_sddl("D:(A;;0x00000001;;;BU)").unwrap();
+        single.toggle_entry_right(0, FILE_READ_DATA).unwrap();
+        assert_eq!(single.entries[0].rights, 0);
+        assert!(single.has_errors(true));
+    }
+
+    #[test]
+    fn everyone_change_permissions_warns() {
+        let dacl = Dacl::from_sddl("D:(A;;0x00040000;;;WD)").unwrap();
+        let issues = dacl.validate(true);
+        assert!(issues.iter().any(
+            |i| i.code == "everyone-change-permissions" && i.severity == IssueSeverity::Warning
+        ));
+        assert!(!dacl.has_errors(true), "warning only, user may proceed");
+        // The same right for Administrators is ordinary Full control.
+        let admins = Dacl::from_sddl("D:(A;;FA;;;BA)").unwrap();
+        assert!(!admins
+            .validate(true)
+            .iter()
+            .any(|i| i.code == "everyone-change-permissions"));
     }
 }

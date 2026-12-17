@@ -1056,7 +1056,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 }
             }
         }
-        "properties-ntfs-acl" => {
+        "properties-ntfs-acl" | "properties-ntfs-acl-special" => {
             // Properties Permissions tab with the NTFS DACL editor
             // surface. On Windows this is the live editor over the
             // item's real DACL; on this Linux VM it renders the
@@ -1078,6 +1078,15 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                     dlg.orig_acl = dlg.acl.clone();
                     dlg.acl_preview = true;
                     dlg.acl_selected = 1;
+                    if scene == "properties-ntfs-acl-special" {
+                        // Special-permissions panel over the
+                        // Authenticated Users Modify entry (custom
+                        // checkboxes, generic covered GR/GW/GX),
+                        // still the labelled disabled sample.
+                        dlg.acl_selected = 2;
+                        dlg.acl_special_open = true;
+                        dlg.acl_special_focus = 11;
+                    }
                 }
             }
             let started = Instant::now();
