@@ -37,7 +37,8 @@ use crate::model::{Attachment, Note, Store};
 use crate::persist::{place_attachment_dest, read_attachment_source, safe_attachment_rel};
 use crate::sync::{
     apply_merge_plan, build_manifest, mint_sync_id, note_content_hash, parse_manifest, plan_merge,
-    serialize_manifest, ApplyReport, MergeAction, SyncError, SyncManifest,
+    serialize_manifest, valid_device_id, valid_sync_id, ApplyReport, MergeAction, SyncError,
+    SyncManifest,
 };
 
 type Result<T> = std::result::Result<T, SyncError>;
@@ -155,13 +156,28 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
         }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
-            ["device", id] => state.device_id = unesc(id)?,
+            ["device", id] => {
+                if !state.device_id.is_empty() {
+                    return Err(err("duplicate device record in sync state"));
+                }
+                let id = unesc(id)?;
+                if !valid_device_id(&id) {
+                    return Err(err("bad device id in sync state"));
+                }
+                state.device_id = id;
+            }
             ["known", local, sync_id] => {
                 if state.known_ids.len() >= MAX_KNOWN_IDS {
                     return Err(err("too many known ids in sync state"));
                 }
                 let local: u64 = local.parse().map_err(|_| err("bad known local id"))?;
-                state.known_ids.insert(local, unesc(sync_id)?);
+                let sync_id = unesc(sync_id)?;
+                if !valid_sync_id(&sync_id) {
+                    return Err(err("bad known sync id in sync state"));
+                }
+                if state.known_ids.insert(local, sync_id).is_some() {
+                    return Err(err("duplicate known local id in sync state"));
+                }
             }
             ["base-begin"] => base_text = Some(String::new()),
             _ => return Err(err(format!("malformed sync-state line: {line:?}"))),
