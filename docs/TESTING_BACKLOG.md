@@ -246,6 +246,14 @@ app, the testing still owed before the app can be called done.
 
 ### Text Editor (Remy)
 
+- [x] Whole-app run (remy/editor-whole): atomic GUI save/save-as
+      + overwrite confirmation, session 0600 wiring, regex
+      find/replace, word wrap, editing commands (sort/join/move
+      lines, case, trim, bracket match), grapheme movement,
+      snippet re-indent, indent detection, agent verbs,
+      highlight/match caching — 185 lib + 11 bin tests,
+      Light/Dark/Glass wrap/palette/regex trios visually
+      verified, gallery 1675 exact
 - [ ] Standard end gate for the completed app
 - [ ] LSP against real language servers (rust-analyzer et al.):
       incremental sync, rename F2, find references, diagnostics
