@@ -695,6 +695,11 @@ fn stream(content: &str) -> String {
 /// Locked frame ON and `/Locked` (the panel must refuse to
 /// toggle it), Print marks OFF with a `/Design` intent
 /// (visible on screen, not toggleable in the View context).
+/// The default configuration's `/Order` nests Base artwork
+/// and a Review subgroup (Annotations, Draft watermark)
+/// under an Artwork heading, lists Locked frame at the top
+/// level, and omits Print marks entirely -- the panel must
+/// append it after the ordered rows.
 /// Each layer draws its own labelled text through
 /// `/OC /name BDC ... EMC` marked content, so extraction,
 /// rendering and the Layers panel toggles can be checked
@@ -739,7 +744,7 @@ pub fn layered_sample_pdf() -> Vec<u8> {
         "EMC\n",
     );
     let objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /BaseState /ON /OFF [8 0 R 10 0 R] /Locked [9 0 R]          /Order [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] >> >> >>"
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /BaseState /ON /OFF [8 0 R 10 0 R] /Locked [9 0 R]          /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >> >> >>"
             .into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]          /Resources << /Font << /F1 5 0 R >> /Properties <<          /OCBase 6 0 R /OCNotes 7 0 R /OCDraft 8 0 R          /OCFrame 9 0 R /OCMarks 10 0 R >> >> /Contents 4 0 R >>"
