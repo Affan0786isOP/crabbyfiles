@@ -247,7 +247,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             )
             | (
                 "notes",
-                "read_note" | "search_notes" | "export_notes" | "list_notes"
+                "read_note"
+                    | "search_notes"
+                    | "export_notes"
+                    | "list_notes"
+                    | "list_revisions"
+                    | "read_revision"
+                    | "diff_revision"
             )
             | ("pdf", "page_text" | "search" | "info")
             | ("archive", "read_entry" | "list" | "test_integrity")
@@ -2018,6 +2024,41 @@ impl SemanticApp for NotesApp {
                     true,
                     &[("id", "integer", true), ("name", "string", true)],
                 ),
+                verb("list_revisions", false, &[("id", "integer", true)]),
+                verb(
+                    "read_revision",
+                    false,
+                    &[("id", "integer", true), ("revision_id", "integer", true)],
+                ),
+                verb(
+                    "diff_revision",
+                    false,
+                    &[("id", "integer", true), ("revision_id", "integer", true)],
+                ),
+                verb(
+                    "snapshot_revision",
+                    true,
+                    &[("id", "integer", true), ("label", "string", false)],
+                ),
+                verb(
+                    "restore_revision",
+                    true,
+                    &[("id", "integer", true), ("revision_id", "integer", true)],
+                ),
+                verb(
+                    "restore_revision_as_new_note",
+                    true,
+                    &[("id", "integer", true), ("revision_id", "integer", true)],
+                ),
+                verb(
+                    "set_revision_pinned",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("revision_id", "integer", true),
+                        ("pinned", "boolean", true),
+                    ],
+                ),
                 destructive("purge_note", &[("id", "integer", true)]),
                 verb(
                     "export_notes",
@@ -2362,6 +2403,160 @@ impl SemanticApp for NotesApp {
                     None => ok_mutated(Json::obj(vec![]), "notebook was not found to snapshot"),
                 }
             }
+            "list_revisions" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_revisions(arg_u64(args, "id")?)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("id", Json::Num(r.id as f64)),
+                            ("note_id", Json::Num(r.note_id as f64)),
+                            ("title", Json::s(&r.title)),
+                            (
+                                "notebook_id",
+                                r.notebook_id
+                                    .map(|i| Json::Num(i as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            ("tags", strs_json(&r.tags)),
+                            ("saved_at", Json::Num(r.saved_at as f64)),
+                            (
+                                "label",
+                                r.label.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                            ("pinned", Json::Bool(r.pinned)),
+                            ("word_count", Json::Num(r.word_count as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("revisions", Json::Arr(items))]))
+            }
+            "read_revision" => {
+                let r = self
+                    .api
+                    .read_revision(arg_u64(args, "id")?, arg_u64(args, "revision_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "revision",
+                    Json::obj(vec![
+                        ("id", Json::Num(r.id as f64)),
+                        ("note_id", Json::Num(r.note_id as f64)),
+                        ("title", Json::s(&r.title)),
+                        ("body", Json::s(&r.body)),
+                        (
+                            "notebook_id",
+                            r.notebook_id
+                                .map(|i| Json::Num(i as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("tags", strs_json(&r.tags)),
+                        ("saved_at", Json::Num(r.saved_at as f64)),
+                        (
+                            "label",
+                            r.label.as_deref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        ("pinned", Json::Bool(r.pinned)),
+                    ]),
+                )]))
+            }
+            "diff_revision" => {
+                let d = self
+                    .api
+                    .diff_revision(arg_u64(args, "id")?, arg_u64(args, "revision_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "diff",
+                    Json::obj(vec![
+                        ("title_changed", Json::Bool(d.title_changed)),
+                        ("added", strs_json(&d.added)),
+                        ("removed", strs_json(&d.removed)),
+                        ("unchanged", Json::Num(d.unchanged as f64)),
+                        ("summary", Json::s(d.summary())),
+                    ]),
+                )]))
+            }
+            "snapshot_revision" => {
+                let id = arg_u64(args, "id")?;
+                let revision_id = self
+                    .api
+                    .snapshot_revision(id, opt_str(args, "label"), confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        (
+                            "revision_id",
+                            revision_id
+                                .map(|i| Json::Num(i as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                    "revision snapshots are pruned by age unless pinned",
+                )
+            }
+            "restore_revision" => {
+                let id = arg_u64(args, "id")?;
+                let revision_id = arg_u64(args, "revision_id")?;
+                self.api
+                    .restore_revision(id, revision_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("revision_id", Json::Num(revision_id as f64)),
+                    ]),
+                    "pre-restore state was snapshotted; restore that revision to undo",
+                )
+            }
+            "restore_revision_as_new_note" => {
+                let id = self
+                    .api
+                    .restore_revision_as_new_note(
+                        arg_u64(args, "id")?,
+                        arg_u64(args, "revision_id")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    format!("Trash note {id} restored from a revision"),
+                    Json::obj(vec![
+                        ("op", Json::s("trash_note")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
+                )
+            }
+            "set_revision_pinned" => {
+                let id = arg_u64(args, "id")?;
+                let revision_id = arg_u64(args, "revision_id")?;
+                let pinned = opt_bool(args, "pinned", true);
+                let previous = self
+                    .api
+                    .store
+                    .revision(revision_id)
+                    .map(|r| r.pinned)
+                    .unwrap_or(!pinned);
+                self.api
+                    .set_revision_pinned(id, revision_id, pinned, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("revision_id", Json::Num(revision_id as f64)),
+                        ("pinned", Json::Bool(pinned)),
+                    ]),
+                    format!("Restore pinned={previous} on revision {revision_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_revision_pinned")),
+                        ("id", Json::Num(id as f64)),
+                        ("revision_id", Json::Num(revision_id as f64)),
+                        ("value", Json::Bool(previous)),
+                    ]),
+                )
+            }
             "purge_note" => Err(unavailable(
                 "notes",
                 action,
@@ -2489,6 +2684,16 @@ impl SemanticApp for NotesApp {
                     .unwrap_or("");
                 self.api
                     .rename_notebook(id, name, true, now)
+                    .map_err(classify)?;
+            }
+            Some("set_revision_pinned") => {
+                let revision_id = token
+                    .payload
+                    .get("revision_id")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                self.api
+                    .set_revision_pinned(id, revision_id, value, true, now)
                     .map_err(classify)?;
             }
             Some("delete_notebook") => {

@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 10 + worker PR #63, 2026-12-17)
+- **Chief integration**: ten round-10 depth branches plus
+  worker PR #63 Terminal find-no-matches/shell-exited/
+  truecolor screenshot states (issue #11, Light/Dark/
+  Glass, +9 PNGs, Terminal 42 to 51; head CI green).
+  Explorer archive-browsing password prompt end to end
+  (+6 archive-password[-error] shots, file-explorer/
+  archive 4 to 10; ZipCrypto/password_prompt moved to
+  core, password scrubbed after one operation); Archive
+  encrypted compressed RAR decrypt-then-unpack (RAR5
+  AES-256/RAR4 AES-128 non-solid), composed chief-side
+  so Explorer prompts for compressed encrypted RAR too;
+  Browser multi-member gzip + FHCRC; Mail IMAP
+  LITERAL+/LITERAL- APPEND; Calendar RRULE BYSETPOS;
+  Notes agent revision-history verbs, wired into the
+  crabby-agent bus; Media SILK normalized-LSF
+  reconstruction + stabilization (interpolation/LPC
+  next); PDF Form XObject text extraction; Backup
+  staged hash-verified atomic restore; Office Sheets
+  XLOOKUP/HLOOKUP with xlsx `_xlfn` round-trip.
+  Gallery 1309 to 1324 PNGs, index recounted refs ==
+  disk. No new dependencies, no telemetry, no
+  real-Windows/Mac/server claim.
+
 ### Integrated (worker PRs #61/#62, 2026-12-17)
 - **Chief integration**: worker PR #61 Clock
   city-no-matches/alarm-snoozed/focus-break and #62 Notes

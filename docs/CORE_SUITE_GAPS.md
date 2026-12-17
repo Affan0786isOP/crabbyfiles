@@ -1350,14 +1350,61 @@ nothing here claims real-Windows/Mac proof.
   Honest limits unchanged: no real Windows/Mac/
   screen-reader proof; Linux VM + CI only.
 
+## Closed 2026-12-17 (chief integration round 10 + worker PR #63)
+
+- Worker PR #63 (head CI green, 1 skipped installer-full):
+  Terminal find-no-matches/shell-exited/truecolor
+  screenshot states (issue #11, Light/Dark/Glass, +9
+  PNGs, Terminal 42 to 51), unioned chief-side with the
+  a11y-focus/iTerm2/scrollback/zoom/profile-missing
+  render paths; unknown render-state names inert.
+- Explorer: archive-browsing password prompt end to end
+  (masked modal, wrong-password retry, cancel; password
+  used for one operation, scrubbed, never retained/
+  logged/persisted). ZipCrypto/password_prompt moved
+  archive -> core so Explorer and Archive share them.
+  +6 file-explorer/archive archive-password[-error]
+  Light/Dark/Glass shots (folder 4 to 10).
+- Archive: encrypted compressed RAR decrypt-then-unpack
+  (RAR5 AES-256 and RAR4 AES-128, non-solid; solid/PPMd/
+  VM-filter still honest refusals). Chief-side compose:
+  core `ArchiveEntry::decryptable` and Explorer's RAR
+  volume-set listing now use `is_decryptable()` instead
+  of stored-only, so compressed encrypted RAR prompts
+  in Explorer too instead of refusing.
+- Browser: multi-member gzip decoding with FHCRC
+  verification. Mail: IMAP LITERAL+/LITERAL-
+  (RFC 7888) non-synchronizing APPEND. Calendar: RRULE
+  BYSETPOS recurrence selection. PDF: text extraction
+  inside Form XObjects (Do) recursively. Backup: staged
+  hash-verified atomic restore landing for legacy plain
+  files. Office: Sheets XLOOKUP/HLOOKUP with xlsx
+  `_xlfn` future-prefix round-trip.
+- Notes: agent revision-history verbs in the crabby-notes
+  facade (list/read/diff/snapshot/restore/
+  restore-as-new/pin, body reads sensitive-gated and
+  audited), wired chief-side into the crabby-agent bus
+  (descriptors, call arms, sensitive classification,
+  undo tokens for pin and restore-as-new).
+- Media: SILK normalized-LSF reconstruction +
+  stabilization (RFC 6716 4.2.7.5.3-4). LSF
+  interpolation and LPC synthesis/excitation remain.
+- Gallery 1309 to 1324 PNGs (+6 Explorer, +9 PR #63);
+  index recounted against disk, refs == PNGs, no
+  missing/stale/duplicate refs. Honest limits unchanged:
+  no real Windows/Mac/server/screen-reader proof; Linux
+  VM + CI only.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
    stages 1-2 parsing landed PR #30/#46: header/LBRR/
    stereo weights/frame type/gains/LSF stage-1+2
    residuals/interpolation/pitch/LTP/LCG seed on libopus
-   NB/MB/WB/Hybrid fixtures; LSF reconstruction,
-   excitation, LPC synthesis still missing), HE-AAC SBR
+   NB/MB/WB/Hybrid fixtures; normalized-LSF
+   reconstruction + stabilization landed round 10;
+   LSF interpolation, excitation, LPC synthesis still
+   missing), HE-AAC SBR
    envelope/noise Huffman decoding, master band-table
    derivation, QMF HF reconstruction and PS (stage-1
    header/grid/dtdf parsing landed PR #48; no HE-AAC
@@ -1385,19 +1432,21 @@ nothing here claims real-Windows/Mac proof.
    indexed-only.) Largest honest-stub surface in the
    suite. (CEA-708 decoding and ALAC synthesis landed;
    see Closed.)
-2. Archive: solid-archive extraction, encrypted
-   compressed RAR extraction (decrypt-then-unpack for
-   RAR4/RAR5), including compressed/encrypted split-volume
-   entries, RAR4 PPMd blocks and VM filters, pre-AES RAR4
-   unpack versions 15/20/26, RAR 7.0
-   algorithm-version-1 entries, BLAKE2sp hash-record
-   verification, an Explorer archive-browsing password
-   prompt, and a real WinRAR-produced encrypted-archive
+2. Archive: solid-archive extraction, including
+   compressed/encrypted split-volume entries, RAR4 PPMd
+   blocks and VM filters, pre-AES RAR4 unpack versions
+   15/20/26, RAR 7.0 algorithm-version-1 entries,
+   BLAKE2sp hash-record verification, and a real
+   WinRAR-produced encrypted-archive
    interop check (stored RAR4/RAR5 landed, split-volume
    stored landed round 3, compressed RAR5 landed round 5,
    RAR5 AES-256 stored/header decryption landed PR #25,
    RAR4 unpack-version-29 compressed and RAR4 AES-128
-   stored/header decryption landed round 6 / PR #36).
+   stored/header decryption landed round 6 / PR #36;
+   encrypted compressed RAR decrypt-then-unpack
+   (RAR5 AES-256/RAR4 AES-128 non-solid) and the
+   Explorer archive-browsing password prompt landed
+   round 10).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
@@ -1439,17 +1488,19 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1309 PNGs after worker
-   PRs #61/#62 (2026-12-17), index counts recounted
-   against disk, all 1309 PNGs referenced in
+6. Screenshot coverage: gallery 1324 PNGs after chief
+   integration round 10 + worker PR #63 (2026-12-17),
+   index counts recounted against disk, all 1324 PNGs
+   referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
    duplicate). Per-app counts: Notes 57, Clock 48,
-   Clipboard 45, Terminal 42, Task Manager 42, Paint 42,
+   Clipboard 45, Terminal 51, Task Manager 42, Paint 42,
    Text Editor 46, Calculator 18, Image Viewer 27,
    Store 24, Browser 80, Calendar 51, Archive 40,
    Backup 33, Office 51, Media 40. New Light/Dark/Glass
-   trios this round: Clock city-no-matches/alarm-snoozed/
-   focus-break, Notes archived/notebook/no-matches.
+   trios this round: Explorer archive-password/
+   archive-password-error, Terminal find-no-matches/
+   shell-exited/truecolor.
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
