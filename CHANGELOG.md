@@ -21,6 +21,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   trios recaptured. Limits: no network sync protocol, sync
   folder not encrypted by the app, screen-reader proof owed.
 
+### Tasks Leap-1 finalization (2026-12-17)
+- **Task Manager i18n depth**: actions, confirmations, column
+  headers, search prompts, startup enable/disable and short
+  status labels now translated En/Fr/De/Es (was tabs/labels
+  only); locale-fr trio recaptured. Longer status sentences,
+  OS errors and the shared suite header remain English.
+- **Manifest**: `apps/tasks/app.toml` finalized — accent
+  confirmed, long copy hand-written in the crate README,
+  honest Windows/macOS/i18n limits recorded.
+
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 362 to 364).
+  Destructive actions remain disabled and never execute.
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
@@ -158,6 +175,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   accessibility_tree. Enable/disable/uninstall privilege
   limits unchanged and honest (sysfs errors surfaced).
 
+### Services whole vertical bundle (2026-12-17)
+- **Services**: offline systemd unit-file enumeration (precedence,
+  masked/enablement links, dependency parsing) with honest Unknown
+  state and unique /proc process matches; dependencies in detail
+  pane, `--detail`, and `services.dependencies`; new agent verbs
+  `services.health`/`services.export` (CSV); preferences
+  persistence; en/fr/de/es labels; Tab focus ring over actions;
+  dependencies/no-matches/failed/offline screenshot states.
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
