@@ -991,7 +991,7 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     let mut reg = opts.build_registry().unwrap();
     reg.set_prompt(Box::new(|_| true));
     // Catalog: available, honest classification, totals unchanged.
-    assert_eq!(reg.descriptors().len(), 352);
+    assert_eq!(reg.descriptors().len(), 369);
     for (id, mutates, sensitive) in [
         ("text_editor.replace_all_regex", true, false),
         ("text_editor.sort_lines", true, false),
