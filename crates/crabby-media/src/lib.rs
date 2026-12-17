@@ -93,6 +93,7 @@ pub mod celt_synth;
 pub mod decoder;
 pub mod demo;
 pub mod flac;
+pub mod h264;
 pub mod library;
 pub mod matroska;
 pub mod mp3;
@@ -139,6 +140,11 @@ pub use celt::{
 };
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
+pub use h264::{
+    parse_annex_b_access_units, parse_avcc, parse_nal_header, parse_pps, parse_slice_header,
+    parse_sps, split_annex_b, split_length_prefixed, AccessUnitInfo, AvccConfig, NalHeader,
+    NalType, Pps, SliceHeader, SliceType, Sps, VuiParams,
+};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{
     codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_subtitle_cues,

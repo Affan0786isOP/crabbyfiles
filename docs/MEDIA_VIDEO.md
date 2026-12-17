@@ -42,9 +42,11 @@ report `Unsupported` naming the codec): H.264, HEVC, VP8,
 VP9, AV1, MPEG-4 Part 2 (DivX/Xvid), MPEG-1/2, Theora,
 VC-1/WMV, ProRes, CineForm, Hap, PNG frames. Inter-frame
 decoding (motion compensation, CABAC, loop filters) is a
-multi-milestone project per codec and is not started; the
-honest next step would be a design doc like
-`docs/OPUS_CELT_DESIGN.md` before any H.264 code.
+multi-milestone project per codec. H.264 stage 1 has landed
+(`crates/crabby-media/src/h264.rs`): Annex B/AVCC NAL
+splitting, `avcC`, SPS/PPS and slice-header parsing verified
+against libx264 High/Baseline fixtures; the macroblock layer
+is the next milestone and no frame is reconstructed yet.
 
 ## Audio tracks in video files
 
