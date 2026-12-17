@@ -1501,9 +1501,12 @@ fn draw_units_tab(
     // Category column.
     let cat_w = 150.0;
     chrome::heading(text, p, "Category", x, cy + 14.0, pal);
+    // Shrink rows so every category stays visible and clickable
+    // as the list grows, instead of clipping the tail.
+    let row_h = ((list_h - 24.0) / CATEGORIES.len() as f32).min(36.0);
     for (i, c) in CATEGORIES.iter().enumerate() {
-        let r = Rect::new(x, cy + 24.0 + i as f32 * 36.0, cat_w, 32.0);
-        if cy + 24.0 + i as f32 * 36.0 + 32.0 > y + h {
+        let r = Rect::new(x, cy + 24.0 + i as f32 * row_h, cat_w, row_h - 4.0);
+        if cy + 24.0 + i as f32 * row_h + row_h - 4.0 > y + h {
             break;
         }
         let style = if i == app.unit_cat {
@@ -3035,6 +3038,16 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
             app.prog_pending = None;
             app.prog_entry.clear();
             app.status = "Programmer mode: hex value with clickable bit grid.".into();
+        }
+        "frequency-units" => {
+            app.tab = 2;
+            if let Some(i) = CATEGORIES.iter().position(|c| c.name == "Frequency") {
+                app.unit_cat = i;
+                app.unit_from = 3; // GHz
+                app.unit_to = 2; // MHz
+                app.unit_value = "2.4".into();
+                app.status = "Frequency conversion.".into();
+            }
         }
         _ => return false,
     }
