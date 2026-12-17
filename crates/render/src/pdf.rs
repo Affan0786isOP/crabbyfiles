@@ -26,7 +26,9 @@
 //!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
 //!
 //! Optional content (layers, §8.11) is evaluated under the catalog
-//! default configuration: hidden `/OC … BDC … EMC` sequences and
+//! default configuration (or a session configuration pushed by
+//! the reader's Layers panel when an alternate `/Configs` entry
+//! is selected): hidden `/OC … BDC … EMC` sequences and
 //! XObjects whose `/OC` entry is hidden paint nothing (state
 //! operators inside still execute, and hidden text still advances).
 //!
@@ -386,8 +388,15 @@ struct OptionalContentState {
     states: HashMap<u32, bool>,
     config_intents: Vec<String>,
     /// Session-only user toggles (Layers panel) by group
-    /// object number, replacing the default state.
+    /// object number, replacing the configured state.
     overrides: HashMap<u32, bool>,
+    /// Session configuration (alternate `/Configs` entry
+    /// selected in the Layers panel): raw ON/OFF state per
+    /// group object, replacing the default configuration's
+    /// states. `None` = default configuration.
+    session_states: Option<HashMap<u32, bool>>,
+    /// `/Intent` names of the session configuration.
+    session_intents: Option<Vec<String>>,
 }
 
 impl Default for OptionalContentState {
@@ -398,19 +407,24 @@ impl Default for OptionalContentState {
             states: HashMap::new(),
             config_intents: vec!["View".to_string()],
             overrides: HashMap::new(),
+            session_states: None,
+            session_intents: None,
         }
     }
 }
 
 impl OptionalContentState {
     fn intent_matches(&self, group_intents: &[String]) -> bool {
-        if self.config_intents.is_empty() {
+        let config_intents = self
+            .session_intents
+            .as_deref()
+            .unwrap_or(&self.config_intents);
+        if config_intents.is_empty() {
             return false;
         }
         group_intents.iter().any(|intent| {
             intent == "All"
-                || self
-                    .config_intents
+                || config_intents
                     .iter()
                     .any(|config| config == "All" || config == intent)
         })
@@ -1227,9 +1241,37 @@ impl PdfDocument {
     }
 
     /// Drop every session visibility override, back to the
-    /// default configuration.
+    /// configured states.
     pub fn clear_optional_content_overrides(&mut self) {
         self.optional_content.overrides.clear();
+    }
+
+    /// Push a session configuration (an alternate
+    /// `/Configs` entry selected in the reader's Layers
+    /// panel): raw ON/OFF `states` per group object plus
+    /// the configuration's `/Intent` names, replacing the
+    /// default configuration's states/intents for rendering
+    /// (membership policies and `/VE` expressions included).
+    /// Session overrides still ride on top. `None` clears
+    /// back to the default configuration. The file is never
+    /// modified; configuration parsing/policy (locked,
+    /// radio groups, `/BaseState`) is the caller's -- the
+    /// extraction-side model owns it.
+    pub fn set_optional_content_session_config(
+        &mut self,
+        states: Option<&[(u32, bool)]>,
+        intents: &[String],
+    ) {
+        match states {
+            Some(states) => {
+                self.optional_content.session_states = Some(states.iter().copied().collect());
+                self.optional_content.session_intents = Some(intents.to_vec());
+            }
+            None => {
+                self.optional_content.session_states = None;
+                self.optional_content.session_intents = None;
+            }
+        }
     }
 
     /// Effective visibility of a registered group right now
@@ -1240,10 +1282,20 @@ impl PdfDocument {
             .groups
             .iter()
             .find(|g| g.object == object)?;
-        Some(match self.optional_content.overrides.get(&object) {
-            Some(on) if self.optional_content.intent_matches(&group.intents) => *on,
-            _ => group.visible,
-        })
+        if !self.optional_content.intent_matches(&group.intents) {
+            // Intent-exempt in this configuration's context:
+            // the group has no effect on screen.
+            return Some(true);
+        }
+        if let Some(on) = self.optional_content.overrides.get(&object) {
+            return Some(*on);
+        }
+        if let Some(states) = &self.optional_content.session_states {
+            if let Some(on) = states.get(&object) {
+                return Some(*on);
+            }
+        }
+        Some(group.visible)
     }
 
     /// Warnings from optional-content parsing/evaluation
@@ -5336,6 +5388,39 @@ mod tests {
             "default restored"
         );
         assert_eq!(px(&img, 120, 792 - 550), (0, 0, 255), "VE blue back");
+
+        // Session configuration (alternate /Configs entry):
+        // raw states flip both layers; the /VE membership
+        // follows. An intent list that exempts both groups
+        // makes them visible regardless of state. Clearing
+        // restores the default configuration exactly.
+        doc.set_optional_content_session_config(
+            Some(&[(6, false), (7, true)]),
+            &["View".to_string()],
+        );
+        assert_eq!(doc.optional_content_visible(6), Some(false));
+        assert_eq!(doc.optional_content_visible(7), Some(true));
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(px(&img, 120, 792 - 670), (255, 0, 0), "session config red");
+        assert_eq!(
+            px(&img, 120, 792 - 610),
+            (255, 255, 255),
+            "session config hides green"
+        );
+        doc.set_optional_content_session_config(
+            Some(&[(6, false), (7, false)]),
+            &["Design".to_string()],
+        );
+        assert_eq!(
+            doc.optional_content_visible(6),
+            Some(true),
+            "intent-exempt under session config"
+        );
+        doc.set_optional_content_session_config(None, &[]);
+        assert_eq!(doc.optional_content_visible(6), Some(true));
+        assert_eq!(doc.optional_content_visible(7), Some(false));
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(px(&img, 120, 792 - 610), (0, 255, 0), "default green back");
     }
 
     #[test]
