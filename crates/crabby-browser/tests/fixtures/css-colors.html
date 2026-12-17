@@ -1,0 +1,60 @@
+<!doctype html>
+<html><head><title>CSS hsl() / hwb() colors</title><style>
+:root {
+  --bg: #f7f3ec; --ink: #223; --card: #ffffff; --edge: #d8d2c4;
+  --muted: #556;
+}
+body { background: var(--bg); color: var(--ink); margin: 0; font-size: 15px; }
+.wrap { max-width: 1020px; margin: 0 auto; padding: 18px 24px; }
+h1 { font-size: 27px; margin: 0 0 4px 0; }
+.lede { color: var(--muted); margin: 0 0 14px 0; }
+.row { background: var(--card); border: 1px solid var(--edge);
+       padding: 10px 14px; margin: 0 0 10px 0; }
+.row .q { font-family: monospace; font-size: 13px; }
+.swatches { margin-top: 8px; }
+.sw { color: #ffffff; font-size: 12px; padding: 10px 12px; margin: 0 0 6px 0; }
+#hsl-red { background: hsl(0, 100%, 50%); }
+#hsl-green { background: hsl(120 100% 25%); }
+#hsl-blue { background: hsl(240deg 100% 50% / 85%); }
+#hsl-turn { background: hsl(0.75turn, 60%, 45%); }
+#hwb-orange { background: hwb(30 0% 0%); }
+#hwb-soft { background: hwb(200 35% 10%); }
+#hwb-gray { background: hwb(200 60% 60%); }
+#rgb-space { background: rgb(46 158 91); }
+#rgb-alpha { background: rgb(120 60 180 / 70%); }
+#status { background: #eef2f8; border: 1px solid #c3d2e6;
+          padding: 12px 16px; color: #24344d; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101826; --ink: #dbe4f0; --card: #16233a;
+          --edge: #2c4468; --muted: #9fb0c4; }
+  #status { background: #16233a; border-color: #2c4468; color: #c9d9f2; }
+}
+</style></head><body><div class="wrap">
+<h1>CSS hsl() / hwb() colors</h1>
+<p class="lede">Functional color notations evaluated by the own engine:
+legacy comma syntax, modern space syntax with slash alpha, hue angle
+units, and the modern space form of rgb(). Each swatch is painted only
+by the expression on it.</p>
+<div class="row"><b>hsl() comma and space forms</b>
+  <div class="swatches">
+  <div class="sw" id="hsl-red">hsl(0, 100%, 50%)</div>
+  <div class="sw" id="hsl-green">hsl(120 100% 25%)</div>
+  <div class="sw" id="hsl-blue">hsl(240deg 100% 50% / 85%)</div>
+  <div class="sw" id="hsl-turn">hsl(0.75turn, 60%, 45%)</div>
+  </div></div>
+<div class="row"><b>hwb() whiteness and blackness</b>
+  <div class="swatches">
+  <div class="sw" id="hwb-orange">hwb(30 0% 0%)</div>
+  <div class="sw" id="hwb-soft">hwb(200 35% 10%)</div>
+  <div class="sw" id="hwb-gray">hwb(200 60% 60%) — gray when w + b reaches 100%</div>
+  </div></div>
+<div class="row"><b>rgb() modern space form</b>
+  <div class="swatches">
+  <div class="sw" id="rgb-space">rgb(46 158 91)</div>
+  <div class="sw" id="rgb-alpha">rgb(120 60 180 / 70%)</div>
+  </div></div>
+<p id="status">lab(), lch(), oklab(), oklch() and color-mix() are not
+evaluated yet and such declarations are dropped, not approximated;
+hsl()/hwb() saturation, lightness, whiteness and blackness require
+percentages, as in browsers.</p>
+</div></body></html>

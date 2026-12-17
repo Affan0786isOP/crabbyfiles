@@ -941,7 +941,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     out
 }
 
-/// Formula text for an XLSX `<f>` element. XLOOKUP and
+/// Formula text for an XLSX `<f>` element. XLOOKUP, XMATCH and
 /// MAXIFS/MINIFS are post-2007 functions, so Excel stores
 /// (and expects) them with the `_xlfn.` future-function
 /// prefix; writing the bare name would show `#NAME?` in
@@ -981,7 +981,7 @@ fn xlsx_formula_text(body: &str) -> String {
                 }
                 let ident: String = chars[start..i].iter().collect();
                 let upper = ident.to_ascii_uppercase();
-                if matches!(upper.as_str(), "XLOOKUP" | "MAXIFS" | "MINIFS")
+                if matches!(upper.as_str(), "XLOOKUP" | "XMATCH" | "MAXIFS" | "MINIFS")
                     && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -4959,6 +4959,11 @@ mod tests {
             "CONCAT(\"XLOOKUP(\",A1)"
         );
         assert_eq!(xlsx_formula_text("MYXLOOKUP(A1)"), "MYXLOOKUP(A1)");
+        assert_eq!(
+            xlsx_formula_text("XMATCH(\"pear\",A1:A3)"),
+            "_xlfn.XMATCH(\"pear\",A1:A3)"
+        );
+        assert_eq!(xlsx_formula_text("MYXMATCH(A1)"), "MYXMATCH(A1)");
 
         let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");
         sheet.set(

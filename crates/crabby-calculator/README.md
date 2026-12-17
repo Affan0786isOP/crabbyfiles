@@ -100,11 +100,22 @@ right; click an entry to reuse its result.
   pairs get numerically computed intersections (markers plus
   a list), including tangential touches where curves kiss
   without crossing; asymptotes break curves instead of
-  drawing through them. Graph functions, visibility, selection and range
+  drawing through them, steep continuous stretches are
+  adaptively subdivided rather than broken, and sampling /
+  table sizes are capped. Roots reject jump discontinuities
+  (a function zero across the range reports none), extrema
+  reject poles, the derivative readout refuses kinks and
+  jumps instead of inventing a slope, and integrals use a
+  magnitude-scaled tolerance with an evaluation budget. Graph functions, visibility, selection and range
   persist in the store file alongside history/memory.
 - Date & Stats: Gregorian date difference/breakdown, add-days,
   fixed-rate loan payment, and dataset statistics (mean,
-  median, mode, quartiles, population/sample stdev).
+  median, mode, quartiles, population/sample stdev,
+  P10/P90/P99 percentiles, 10% trimmed mean, median absolute
+  deviation, standard error of the mean, Spearman rank
+  correlation vs index; the analysis library also has
+  weighted mean, skewness/kurtosis, covariance, histogram,
+  outliers, normal/binomial helpers).
 
 ## Honest limits
 
@@ -167,7 +178,12 @@ right; click an entry to reuse its result.
   future store version is refused by name.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `history` / `memory` reads, `clear_history` / `set_memory`
-  control behind permissions + confirmation, audit trail.
+  control behind permissions + confirmation, bounded audit
+  trail (1024 entries, dropped count, caller text sanitised
+  and capped). Agent expressions are capped at 4 KiB and a
+  recursion depth of 64 counting parenthesis nesting plus
+  unary/power/bare-function chains; conversions and the
+  memory register refuse non-finite values/results.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

@@ -39,8 +39,9 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::analysis::{
-    breakdown_between, geometric_mean, histogram, linear_regression, loan, outliers, parse_dataset,
-    percentile_rank, summarize, z_score, Date,
+    breakdown_between, geometric_mean, histogram, linear_regression, loan,
+    median_absolute_deviation, outliers, parse_dataset, percentile, percentile_rank,
+    spearman_correlation, standard_error_mean, summarize, trimmed_mean, z_score, Date,
 };
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
@@ -2736,6 +2737,48 @@ fn draw_date_stats_tab(
                     }
                 }),
                 (
+                    "P10 / P90 / P99",
+                    format!(
+                        "{} / {} / {}",
+                        percentile(&values, 10.0)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into()),
+                        percentile(&values, 90.0)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into()),
+                        percentile(&values, 99.0)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
+                    "Trimmed mean (10%) / MAD",
+                    format!(
+                        "{} / {}",
+                        trimmed_mean(&values, 0.1)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into()),
+                        median_absolute_deviation(&values)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
+                    "Std error / Spearman vs index",
+                    format!(
+                        "{} / {}",
+                        standard_error_mean(&values)
+                            .map(|v| format_number((v * 1000.0).round() / 1000.0))
+                            .unwrap_or_else(|| "n/a".into()),
+                        spearman_correlation(
+                            &(0..values.len()).map(|i| i as f64).collect::<Vec<_>>(),
+                            &values
+                        )
+                        .map(|v| format_number((v * 1000.0).round() / 1000.0))
+                        .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
                     "Max percentile / z",
                     format!(
                         "{} / {}",
@@ -2751,7 +2794,7 @@ fn draw_date_stats_tab(
             for (label, value) in rows {
                 text.draw(p, label, rx + 18.0, sy, 13.5, pal.muted);
                 text.draw_right(p, &value, rx + col_w - 18.0, sy, 14.5, pal.ink, true);
-                sy += 25.0;
+                sy += 22.0;
                 p.line(
                     Point::new(rx + 18.0, sy - 6.0),
                     Point::new(rx + col_w - 18.0, sy - 6.0),
@@ -3048,6 +3091,12 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
                 app.unit_value = "2.4".into();
                 app.status = "Frequency conversion.".into();
             }
+        }
+        "stats-depth" => {
+            app.tab = 5;
+            app.stats_text = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100".into();
+            app.status =
+                "Statistics: percentiles, trimmed mean, MAD, standard error, Spearman.".into();
         }
         _ => return false,
     }
