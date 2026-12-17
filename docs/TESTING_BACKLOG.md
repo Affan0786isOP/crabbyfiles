@@ -120,7 +120,17 @@ app, the testing still owed before the app can be called done.
 
 ### Store (chief)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (2026-12-17
+      whole-app run: fmt clean for touched crates, one
+      pre-existing crabby-paint fmt diff on main left
+      untouched; `cargo test -p crabby-store` 86 lib + 21 bin
+      passed; `cargo test -p crabby-agent` 89 passed across
+      suites; CLI smoke --once / --write-test-manifest /
+      --check-manifest / --audit-library plus
+      --manifest-url/--manifest-file mutual-exclusion refusal;
+      39 Light/Dark/Glass screenshots under
+      screenshots/apps/store/ visually inspected, gallery
+      refs == disk at 1678; CI result recorded on the PR)
 - [ ] Production signing key + remote catalog server (hard wall:
       no production key/server yet — staged rollout, signed
       security floor, version revocation/yank are model-tested)

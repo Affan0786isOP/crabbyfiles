@@ -331,15 +331,15 @@ impl App {
                 let _ = store.apply(
                     "com.crabbyfiles.task-manager",
                     StoreEvent::UpdateFound {
-                        available: v("0.1.3"),
+                        available: v("0.2.0"),
                     },
                 );
-                store.set_installed("com.crabbyfiles.shell", v("0.1.3"));
-                store.set_installed("com.crabbyfiles.store", v("0.1.0"));
+                store.set_installed("com.crabbyfiles.shell", v("0.2.0"));
+                store.set_installed("com.crabbyfiles.store", v("0.2.0"));
                 let _ = store.apply(
                     "com.crabbyfiles.terminal",
                     StoreEvent::RequestInstall {
-                        target: v("0.1.3"),
+                        target: v("0.2.0"),
                         total_bytes: DEMO_TOTAL,
                     },
                 );
@@ -5117,10 +5117,9 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             app.status =
-                "Keyboard focus on Update Crabby Task Manager. Tab moves, Enter activates.".into();
-            // Warm draw registers controls; Tab to the Task
-            // Manager update button so the ring is visible.
-            app.scroll_rows = 2;
+                "Keyboard focus on Get Crabby Notes. Tab moves, Enter activates.".into();
+            // Warm draw registers controls; Tab to the Notes
+            // action button so the ring is visible.
             draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
             for _ in 0..64 {
                 if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.notes") {
@@ -5128,6 +5127,13 @@ fn main() {
                 }
                 app.handle_key(Key::Tab, Modifiers::NONE);
             }
+        }
+        if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("catalog-scroll") {
+            // Whole-app fixture: category filter plus a scrolled
+            // catalog window with its position label.
+            app.category = Some(Category::Productivity);
+            app.scroll_rows = 1;
+            app.status = "Productivity category, scrolled. Scroll controls show the visible range.".into();
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
