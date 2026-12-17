@@ -2,8 +2,11 @@
 //!
 //! Fold ranges are computed lexically (honest scope, same spirit as
 //! the outline): bracket blocks (`{}`, `[]`, `()`) with strings and
-//! comments skipped, indentation blocks for Python/YAML/plain text,
-//! Markdown heading sections, explicit region markers
+//! comments skipped, comment blocks (consecutive line comments,
+//! `/* … */`, `<!-- … -->`, Python docstrings), HTML/XML tag
+//! blocks, indentation blocks for Python/YAML/plain text,
+//! Markdown heading sections (fenced code excluded), explicit
+//! region markers
 //! (`#region`, `// region`, `<!-- #region -->`, `-- region`, …) and
 //! vim `{{{` / `}}}` fold markers. This is not a parser — a bracket
 //! inside a raw string, a regex literal or a macro can still fool
@@ -30,6 +33,11 @@ pub enum FoldKind {
     Indent,
     Heading,
     Region,
+    /// Consecutive line comments, a block comment, an HTML
+    /// comment, or a Python docstring.
+    Comment,
+    /// HTML/XML element (`<div> … </div>`).
+    Tag,
     /// Vim-style `{{{` … `}}}` marker pair.
     Marker,
 }
@@ -84,6 +92,10 @@ pub fn compute_folds(doc: &Document) -> Vec<FoldRange> {
     let lang = doc.language();
     let mut raw: Vec<(usize, usize, FoldKind)> = Vec::new();
     raw.extend(bracket_folds(&lines, lang));
+    raw.extend(comment_folds(&lines, lang));
+    if lang == Language::Html {
+        raw.extend(tag_folds(&lines));
+    }
     raw.extend(region_folds(&lines));
     raw.extend(marker_folds(&lines));
     if matches!(lang, Language::Python | Language::Yaml | Language::Plain) {
@@ -237,6 +249,185 @@ fn is_char_literal(b: &[u8], i: usize, lang: Language) -> bool {
     }
 }
 
+/// Comment blocks: runs of >= 3 full-line comments, multi-line
+/// `/* … */` / `<!-- … -->` block comments whose opener starts the
+/// (trimmed) line, and Python triple-quoted docstrings. Region
+/// marker lines are excluded from line-comment runs (they open
+/// their own fold), as is a `#!` shebang. The first line stays
+/// visible, so a run must hide at least two lines to be worth a
+/// chevron.
+fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)> {
+    let line_prefix: Option<&str> = match lang {
+        Language::Rust
+        | Language::JavaScript
+        | Language::TypeScript
+        | Language::C
+        | Language::Cpp
+        | Language::Go => Some("//"),
+        Language::Python | Language::Shell | Language::Toml | Language::Yaml => Some("#"),
+        _ => None,
+    };
+    let block: Option<(&str, &str)> = match lang {
+        Language::Rust
+        | Language::JavaScript
+        | Language::TypeScript
+        | Language::C
+        | Language::Cpp
+        | Language::Go
+        | Language::Css => Some(("/*", "*/")),
+        Language::Html | Language::Markdown => Some(("<!--", "-->")),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        let opener: Option<(&str, &str)> = match block {
+            Some((open, close)) if t.starts_with(open) => Some((open, close)),
+            _ if lang == Language::Python && (t.starts_with("\"\"\"") || t.starts_with("'''")) => {
+                Some((&t[..3], &t[..3]))
+            }
+            _ => None,
+        };
+        if let Some((open, close)) = opener {
+            let rest = &t[open.len()..];
+            if !rest.contains(close) {
+                let mut j = i + 1;
+                let mut found = None;
+                while j < lines.len() {
+                    if lines[j].contains(close) {
+                        found = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(close_line) = found {
+                    // Code after the closer on its line stays
+                    // visible: hide only up to the line before.
+                    let after = lines[close_line].split(close).nth(1).unwrap_or("").trim();
+                    let end = if after.is_empty() {
+                        close_line
+                    } else {
+                        close_line.saturating_sub(1)
+                    };
+                    if end > i + 1 {
+                        out.push((i, end, FoldKind::Comment));
+                    }
+                    i = close_line + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(prefix) = line_prefix {
+            let is_comment = |idx: usize| -> bool {
+                let t = lines[idx].trim_start();
+                t.starts_with(prefix)
+                    && !(idx == 0 && t.starts_with("#!"))
+                    && region_keyword(lines[idx]).is_none()
+            };
+            if is_comment(i) {
+                let mut j = i;
+                while j + 1 < lines.len() && is_comment(j + 1) {
+                    j += 1;
+                }
+                if j >= i + 2 {
+                    out.push((i, j, FoldKind::Comment));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// HTML/XML element blocks. Lexical tag scan: quoted attribute
+/// values may contain `>`, void elements and self-closing tags
+/// never open, comments/doctype are skipped, and a mismatched
+/// closer recovers by popping through its matching opener (same
+/// rule as brackets). Tags inside `<script>`/`<style>` strings
+/// can still fool it — honest lexical scope. An element needs at
+/// least two content lines to fold (the closing line itself is
+/// never hidden).
+fn tag_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut in_comment = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if in_comment {
+                if line[i..].starts_with("-->") {
+                    in_comment = false;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            if line[i..].starts_with("<!--") {
+                in_comment = true;
+                i += 4;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < b.len() {
+                match quote {
+                    Some(q) if b[j] == q => quote = None,
+                    Some(_) => {}
+                    None if b[j] == b'"' || b[j] == b'\'' => quote = Some(b[j]),
+                    None if b[j] == b'>' => break,
+                    None => {}
+                }
+                j += 1;
+            }
+            if j >= b.len() {
+                break;
+            }
+            let inner = line[i + 1..j].trim();
+            i = j + 1;
+            if inner.starts_with('!') || inner.starts_with('?') {
+                continue;
+            }
+            let (closing, rest) = match inner.strip_prefix('/') {
+                Some(rest) => (true, rest.trim_start()),
+                None => (false, inner),
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if closing {
+                if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
+                    let start = stack[pos].1;
+                    stack.truncate(pos);
+                    if idx > start + 1 {
+                        out.push((start, idx - 1, FoldKind::Tag));
+                    }
+                }
+            } else if !inner.ends_with('/') && !VOID.contains(&name.as_str()) {
+                stack.push((name, idx));
+            }
+        }
+    }
+    out
+}
+
 /// Indentation blocks: a non-blank line followed by a more-indented
 /// non-blank line folds until indentation returns to its level.
 fn indent_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
@@ -244,7 +435,14 @@ fn indent_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
         if l.trim().is_empty() {
             None
         } else {
-            Some(l.len() - l.trim_start().len())
+            // Visual columns (tab = 4) so tab- and space-indented
+            // siblings compare equal instead of tab counting as 1.
+            Some(
+                l.chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .map(|c| if c == '\t' { 4 } else { 1 })
+                    .sum(),
+            )
         }
     };
     let mut out = Vec::new();
@@ -288,12 +486,38 @@ fn heading_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
             None
         }
     };
+    // Headings inside fenced code blocks are code, not sections.
+    let mut fenced = vec![false; lines.len()];
+    let mut fence: Option<&str> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        match fence {
+            Some(f) => {
+                fenced[i] = true;
+                if t.starts_with(f) {
+                    fence = None;
+                }
+            }
+            None => {
+                for f in ["```", "~~~"] {
+                    if t.starts_with(f) {
+                        fence = Some(f);
+                        fenced[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
+        if fenced[i] {
+            continue;
+        }
         let Some(lv) = level(line) else { continue };
         let mut end = lines.len().saturating_sub(1);
         for (j, other) in lines.iter().enumerate().skip(i + 1) {
-            if level(other).is_some_and(|o| o <= lv) {
+            if !fenced[j] && level(other).is_some_and(|o| o <= lv) {
                 end = j - 1;
                 break;
             }
@@ -987,6 +1211,94 @@ mod tests {
         assert_eq!(st.visible_step(&folds, 5, 4, -99), 0);
         // Hidden matches are countable for find/replace reporting.
         assert_eq!(st.hidden_match_count(&folds, [0, 1, 2, 4]), 2);
+    }
+
+    #[test]
+    fn comment_block_folds() {
+        // Run of >=3 line comments; a 2-run and a trailing comment
+        // do not fold; region markers stay region folds.
+        let d = doc(
+            "a.rs",
+            "// one\n// two\n// three\nfn f() {} // tail\n// short\n// pair\nlet x = 1;\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Comment && f.start_line == 0 && f.end_line == 2));
+        assert_eq!(
+            folds.iter().filter(|f| f.kind == FoldKind::Comment).count(),
+            1
+        );
+        // Block comment, code after the closer stays visible.
+        let d = doc(
+            "a.rs",
+            "/* header\n   more\n   end */\nfn f() {\n    /* inner\n       note\n       more\n    */ let x = 1;\n    x\n}\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Comment && f.start_line == 0 && f.end_line == 2));
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Comment && f.start_line == 4 && f.end_line == 6));
+        // Python docstring + hash run; shebang excluded.
+        let d = doc(
+            "a.py",
+            "#!/usr/bin/env python3\n\"\"\"Module.\n\nDetails.\n\"\"\"\n# a\n# b\n# c\nx = 1\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Comment && f.start_line == 1 && f.end_line == 4));
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Comment && f.start_line == 5 && f.end_line == 7));
+        // HTML comment.
+        let d = doc("a.html", "<!-- nav\n  links\n-->\n<p>x</p>\n");
+        assert!(compute_folds(&d)
+            .iter()
+            .any(|f| f.kind == FoldKind::Comment && f.start_line == 0 && f.end_line == 2));
+    }
+
+    #[test]
+    fn html_tag_folds_nest_and_skip_void() {
+        let d = doc(
+            "a.html",
+            "<!DOCTYPE html>\n<html>\n<body>\n<div class=\"a>b\">\n<p>one</p>\n<img src=\"x.png\">\n<span>\ntext\nmore\n</span>\n</div>\n</body>\n</html>\n",
+        );
+        let folds = compute_folds(&d);
+        let tag = |start: usize| {
+            folds
+                .iter()
+                .find(|f| f.kind == FoldKind::Tag && f.start_line == start)
+        };
+        assert_eq!(tag(1).map(|f| f.end_line), Some(11)); // html
+        assert_eq!(tag(3).map(|f| f.end_line), Some(9)); // div (quoted > ok)
+        assert_eq!(tag(6).map(|f| f.end_line), Some(8)); // span
+        assert!(tag(4).is_none() && tag(5).is_none()); // one-line p, void img
+        assert_eq!(tag(6).map(|f| f.level), Some(3));
+    }
+
+    #[test]
+    fn markdown_fenced_headings_do_not_fold() {
+        let d = doc(
+            "a.md",
+            "# Real\n```\n# not a heading\ncode\n```\nbody\n# Next\ntail\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds.iter().all(|f| f.start_line != 2));
+        let real = folds.iter().find(|f| f.start_line == 0).unwrap();
+        assert_eq!(real.end_line, 5);
+    }
+
+    #[test]
+    fn indent_folds_tab_space_siblings() {
+        // Tab-indented and 4-space lines are the same depth.
+        let d = doc("a.txt", "root\n\tchild\n    sibling\nnext\n");
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Indent && f.start_line == 0 && f.end_line == 2));
     }
 
     #[test]
