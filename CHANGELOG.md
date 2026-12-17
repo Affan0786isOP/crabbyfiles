@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Terminal sixel graphics, 2026-12-16)
+- **Terminal**: sixel graphics end to end in the shared VT
+  grid (standalone Crabby Terminal and the embedded
+  CrabbyFiles pane): DCS parsing with palette definitions
+  (RGB + HLS), raster attributes, repeat introducer, band
+  CR/LF, P2 transparent/opaque background; placements anchor
+  to their line, scroll into scrollback, save/restore with
+  the alternate screen, and erase with ED. Bounded against
+  hostile output (4 MiB DCS payload, 4096x4096 / 2 Mpx per
+  image clipped, 16 placements / 4 Mpx retained). Kitty
+  graphics (APC) and iTerm2 inline images (OSC 1337) are not
+  rendered yet, but their payloads are now consumed as string
+  sequences instead of printing as text (previously any DCS
+  payload printed literally). No capability-probe replies
+  (DA/XTWINOPS) yet. Screenshot QA:
+  `terminal-sixel-{light,dark,glass}.png` (560x192 test
+  pattern through the real DCS path). No new dependencies;
+  evidence is VM/headless only.
+
 ### Added / Fixed (core-suite integration round 2, 2026-12-16)
 - Merged 15 core-suite branches into main: Backup empty-dir
   records + job-list paging; Browser regex named groups /
