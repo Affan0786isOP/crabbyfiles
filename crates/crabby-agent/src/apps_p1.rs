@@ -1741,6 +1741,14 @@ impl SemanticApp for CalendarApp {
                     ],
                 ),
                 verb(
+                    "free_busy",
+                    false,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
+                verb(
                     "search_events",
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
@@ -1843,6 +1851,18 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("occurrences", Json::Arr(items))]))
+            }
+            "free_busy" => {
+                let items: Vec<Json> = self
+                    .api
+                    .free_busy(dt_arg(args, "start_unix")?, dt_arg(args, "end_unix")?)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|(start, end)| {
+                        Json::obj(vec![("start", dt_json(*start)), ("end", dt_json(*end))])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("busy", Json::Arr(items))]))
             }
             "search_events" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -4081,6 +4101,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
+                    // Job management is not wired on the bus yet:
+                    // deny by default until a verb maps onto it.
+                    can_manage_jobs: false,
                     require_confirmation: true,
                 },
             ),

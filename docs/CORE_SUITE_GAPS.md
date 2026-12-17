@@ -21,6 +21,17 @@ nothing here claims real-Windows/Mac proof.
   docs/TESTING_BACKLOG.md): production signing key + remote
   catalog server, real Windows/Mac install proof, real screen
   reader pass, suite-app i18n framework + native speakers.
+## Closed 2026-12-17 (Calendar whole-app run, chief)
+
+- Calendar: RECURRENCE-ID overrides linked to series (no
+  import data loss), ORGANIZER/CATEGORIES/URL/TRANSP/SEQUENCE,
+  CalDAV UID-grouped sync, free/busy + agent action, year
+  view, locale names (en/es/fr/de), full two-page event
+  editor (location/notes/attendees/all-day/timezone/plain
+  recurrence/status; custom rules preserved), calendar
+  management dialog. Still open: VTODO/VJOURNAL, drag
+  move/resize, complex-rule GUI editing, real-server and
+  real-hardware proof (TESTING_BACKLOG Calendar section).
 ## Closed 2026-12-17 (Mail whole-app run, chief)
 
 - Mail: multi-account switching with persisted active

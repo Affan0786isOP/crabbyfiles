@@ -29,7 +29,7 @@
 use crate::planning::{assess_job, last_success_from_history, CatchUpPolicy, DueState};
 use crate::{load_history, run_backup, BackupError, BackupJob, Result, Retention, Schedule};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Grace window separating Due from Overdue for daemon ticks.
@@ -261,11 +261,29 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
     Ok(schedule)
 }
 
+/// Largest jobs file [`load_jobs_file`] will read. The editor,
+/// CLI and agent surfaces all load through here, so a hostile
+/// or runaway file is refused by size instead of being read
+/// into memory whole.
+pub const MAX_JOBS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Load + parse a jobs file. A missing file is an error here
 /// (callers that treat it as optional check existence first);
 /// a malformed file never yields a partial job list.
 pub fn load_jobs_file(path: &Path) -> Result<Vec<BackupJob>> {
-    let text = fs::read_to_string(path)?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_JOBS_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOBS_FILE_BYTES {
+        return crate::invalid(format!(
+            "jobs file {} is larger than {MAX_JOBS_FILE_BYTES} bytes; refusing to load it",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        BackupError::Invalid(format!("jobs file {} is not valid UTF-8", path.display()))
+    })?;
     parse_jobs_file(&text)
 }
 
@@ -334,19 +352,53 @@ pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
+    // create_new with a unique suffix: never follow a planted
+    // symlink at a predictable temp path, and never collide
+    // with a concurrent save from another thread/process.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for _ in 0..16 {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
+    let Some(mut f) = file else {
+        return crate::invalid(format!(
+            "could not create a temp file next to {}",
+            path.display()
+        ));
+    };
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(f);
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
             // Windows rename does not replace an existing file.
-            if path.exists() {
+            if path.is_file() {
                 let _ = fs::remove_file(path);
-                fs::rename(&tmp, path).map_err(|_| e.into())
+                match fs::rename(&tmp, path) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        let _ = fs::remove_file(&tmp);
+                        Err(e.into())
+                    }
+                }
             } else {
                 let _ = fs::remove_file(&tmp);
                 Err(e.into())
@@ -560,6 +612,38 @@ enabled false
         let mut dup = jobs.clone();
         dup.push(jobs[0].clone());
         assert!(serialize_jobs_file(&dup).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_refuses_oversized_and_non_utf8_jobs_files() {
+        let dir = temp_dir("loadcaps");
+        let path = dir.join("jobs.txt");
+        fs::write(&path, vec![b'#'; (MAX_JOBS_FILE_BYTES + 1) as usize]).unwrap();
+        let err = load_jobs_file(&path).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        fs::write(&path, [0xff, 0xfe, b'\n']).unwrap();
+        assert!(load_jobs_file(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_follow_planted_temp_symlink() {
+        let dir = temp_dir("tmplink");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let path = dir.join("jobs.txt");
+        // The old predictable temp name, planted as a symlink.
+        let planted = path.with_extension(format!("tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let jobs = parse_jobs_file(
+            "job docs\nname Docs\nsource /home/user/Documents\ndestination /mnt/backup\n",
+        )
+        .unwrap();
+        save_jobs_file(&path, &jobs).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(load_jobs_file(&path).unwrap(), jobs);
         let _ = fs::remove_dir_all(&dir);
     }
 }
