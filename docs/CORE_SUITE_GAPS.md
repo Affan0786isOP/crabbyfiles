@@ -1033,6 +1033,100 @@ nothing here claims real-Windows/Mac proof.
   (rar5-encrypted-r5, already in main as PR #25) were
   verified equivalent and skipped, not double-applied.
 
+## Closed 2026-12-17 (core-suite round 7)
+
+- PDF: third-party-reader checks of Crabby-written updates
+  (poppler 24.02, Ghostscript 10.02.1, LibreOffice 24.2;
+  bake over sample/object-stream/hybrid/linearized/
+  LibreOffice-producer documents, sign over sample and
+  LibreOffice documents). Three defects found and fixed:
+  bake trailer dropped `/Info`/`/ID` (now carried forward,
+  shared with signing), baked annotations had no `/AP`
+  appearance streams (highlight/underline/strikeout/
+  free-text/note now written), and the signature `/M` date
+  was malformed. Committed fixtures with provenance in
+  `crates/crabby-pdf/tests/fixtures/` (Crabby-baked,
+  Crabby-signed, LibreOffice encrypted R3 with restricted
+  permissions — first encrypted fixture not from
+  Ghostscript), in-repo reopen/decrypt/import/verify
+  tests, repeatable external check script that skips
+  absent tools honestly. Ed25519 CMS still cannot be
+  validated by poppler `pdfsig`/NSS or OpenSSL 3.0 (field,
+  signer, ranges, coverage parse; CMS math via
+  `openssl pkeyutl`); ECDSA/RSA needs a new audited
+  dependency. Acrobat/qpdf corpus still owed (Remaining
+  #3). No UI change, no screenshots.
+- Image Viewer: animated WebP playback (every composited
+  frame, not just the first) via a window-free `anim`
+  module unifying GIF/WebP playback: authored per-frame
+  delays (20 ms floor), loop counts honoured for both
+  formats (GIF NETSCAPE2.0, WebP ANIM; a GIF with no
+  looping extension now plays once per spec), finite
+  animations hold the last frame, `P` pauses/resumes/
+  replays, canvas chip + Info Animation/Frame rows +
+  `--info` summary. Light/Dark/Glass
+  `viewer-anim-*.png` (Image Viewer 21 to 24). Limits:
+  frames fully composited in memory (no streaming), APNG
+  still shows its default image.
+- Calculator: full `SuiteA11y` keyboard/AT-SPI wiring,
+  closing the last core-suite app with no accessibility
+  support — every control on all six tabs registers a
+  spoken name/role/state, Tab/Shift+Tab with visible
+  focus ring, roving arrows, Alt+C Copy, Enter/Space
+  activation, AT-SPI publication on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Audit caught and
+  fixed a real bug: hex digit C was wired as Clear.
+  Light/Dark/Glass `calculator-a11y-focus-*.png`
+  (Calculator 15 to 18). Limits: not verified with a real
+  screen reader; result is part of the expression field
+  name, not a live region.
+- Paint: selection content transforms on the active layer
+  — flip horizontal/vertical, rotate 90° CW/CCW, scale
+  50%/200% about the selection centre (premultiplied-alpha
+  bilinear), arrow-key nudge (1 px, Shift 10 px), Ctrl+A
+  select all, Transform panel in the Select tool.
+  Flips/rotations/moves pixel-exact; a result leaving the
+  canvas is refused with no mutation and no undo step.
+  Light/Dark/Glass `paint-selection-*.png` (Paint 30 to
+  33). Limits: text objects and layer masks not
+  transformed; no free-angle rotate/skew or drag-handle
+  scaling.
+- Store: disk-space preflight before verified download/
+  stage/install — peak-need model (staged + installed
+  copies coexist, +1 MiB margin), real free-space probe
+  (`statvfs` Linux, `GetDiskFreeSpaceExW` Windows; macOS
+  honestly "unchecked"), known shortfall refused
+  pre-download, at staging, and at the install copy with
+  exact needed/free/shortfall numbers; install plan gains
+  a "Check disk space" step. Light/Dark/Glass
+  `store-disk-preflight-*.png` (Store 18 to 21). No
+  production store server/signing key yet, unchanged.
+- Text Editor: opt-in LSP client (pure Rust, no new
+  dependencies) — own bounded JSON + `Content-Length`
+  JSON-RPC framing, initialize advertising only
+  implemented capabilities, didOpen/didChange/didClose/
+  didSave with version tracking, diagnostics squiggles +
+  gutter dots + Problems panel, Ctrl+Space completion,
+  Ctrl+K Ctrl+I hover, F12 go-to-definition; server
+  requests answered honestly (`applyEdit` refused,
+  unknown methods MethodNotFound). Nothing spawns by
+  default (`CRABBY_EDIT_LSP_CMD`, no shell quoting, no
+  bundled server). Verified by unit tests with an
+  in-memory fake server plus a real-process probe against
+  an independent Python fake server; no real language
+  server on the VM, so rust-analyzer interop still owed.
+  Light/Dark/Glass `editor-lsp-*.png` (Text Editor 28 to
+  31). Limits: no incremental sync, rename, references,
+  formatting, code actions, semantic tokens or workspace
+  edits; hover/completion/definition block the UI up to
+  their 3 s timeout.
+- Gallery 1168 to 1183 PNGs (+15 round-7 shots; PDF
+  none); index recounted against disk, all PNGs
+  referenced, sha256 audit finds no new exact duplicates
+  (only the pre-existing media-aac-huffman trio
+  byte-identical to media-aac-synth). No new
+  dependencies, no telemetry, no spending.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1075,10 +1169,15 @@ nothing here claims real-Windows/Mac proof.
    linearized validation and hint-stream
    decoding/validation landed; Ghostscript encrypted
    fixtures and a LibreOffice 24.2 producer fixture are
-   committed — producer corpus partial — but an
-   Acrobat/qpdf producer corpus — AES-256 R6, linearized,
-   hybrid — and third-party-reader checks of Crabby-written
-   updates are still owed).
+   committed — producer corpus partial — and round 7
+   checked Crabby-written bake/sign updates against
+   poppler, Ghostscript and LibreOffice, fixing the bake
+   `/Info`/`/ID` drop, missing annotation `/AP` streams
+   and the malformed signature `/M` date, with committed
+   Crabby-baked/Crabby-signed and LibreOffice encrypted-R3
+   fixtures — but an Acrobat/qpdf producer corpus —
+   AES-256 R6, linearized, hybrid — is still owed: no
+   producer for those exists on the QA VM).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
@@ -1100,8 +1199,9 @@ nothing here claims real-Windows/Mac proof.
    tools/render-scale-screenshots.sh, visually inspected),
    Clock 36, Clipboard 36 (pinned/watch/revealed +
    a11y-focus states), Terminal 36, Task Manager 30,
-   Paint 30, Text Editor 28, Browser 77, Calendar 39,
-   Office 48, Media 40; gallery 1168 PNGs, index counts
+   Paint 33, Text Editor 31, Calculator 18, Image
+   Viewer 24, Store 21, Browser 77, Calendar 39,
+   Office 48, Media 40; gallery 1183 PNGs, index counts
    verified against disk, all PNGs referenced in the
    index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to
