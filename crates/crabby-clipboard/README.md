@@ -26,6 +26,10 @@ Capture/copy go through the platform clipboard
 (`request_clipboard_text` / `set_clipboard_text`). Search
 supports words (AND), `kind:url` and `#pin`. Ctrl+F search,
 Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
+The detail pane previews the selected transform (or its
+refusal for sensitive entries) before Apply adds a new
+entry; Insights shows the kind breakdown, most-copied
+entries and retention with a prune-now action.
 
 ## Privacy and honest limits
 

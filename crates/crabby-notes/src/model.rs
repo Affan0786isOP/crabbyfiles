@@ -878,6 +878,19 @@ pub fn demo_store(now: i64) -> Store {
     s.set_pinned(welcome, true);
     s.add_tag(welcome, "getting-started", now - 3_600);
     s.add_tag(welcome, "demo", now - 3_600);
+    // Seeded revision history for the History panel: a pinned
+    // first draft, then an edit session that added and removed a
+    // scratch line (final body is the original again).
+    if let Some(draft) = s.snapshot_labeled(welcome, "First draft", now - 7_200) {
+        s.set_revision_pinned(draft, true);
+    }
+    let welcome_body = s.note(welcome).unwrap().body.clone();
+    s.set_body(
+        welcome,
+        &format!("{welcome_body}\nScratch line removed before sharing.\n"),
+        now - 5_400,
+    );
+    s.set_body(welcome, &welcome_body, now - 3_600);
     s.add_attachment(
         welcome,
         "welcome-card.png",
@@ -907,7 +920,7 @@ pub fn demo_store(now: i64) -> Store {
 
     let idea = s.create_note(
         "Idea: reading queue (demo)",
-        "# Reading queue\n\nA small list of papers and posts to work through on quiet evenings.\n\n- Local-first sync patterns\n- Markdown as a storage format\n- Keyboard-first note taking\n",
+        "# Reading queue\n\nA small list of papers and posts to work through on quiet evenings.\n\n- Local-first sync patterns\n- Markdown as a storage format\n- Keyboard-first note taking\n\nSee also [[Sync patterns (demo)]] for later.\n",
         Some(ideas),
         now - 172_800,
     );
@@ -1030,6 +1043,13 @@ mod tests {
         assert_eq!(s.count(&View::Archived), 1);
         assert_eq!(s.count(&View::Trash), 1);
         assert_eq!(s.count(&View::Pinned), 1);
+        // History panel seed: pinned first draft + scratch edit.
+        let welcome = s.list(&View::Pinned)[0].id;
+        let revs = s.revisions_for(welcome);
+        assert_eq!(revs.len(), 2);
+        assert!(revs
+            .iter()
+            .any(|r| r.pinned && r.label.as_deref() == Some("First draft")));
     }
 
     #[test]

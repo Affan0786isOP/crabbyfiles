@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clock::dst::{business_overlap, cities_by_offset, next_transition};
 use crabby_clock::model::{
-    Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch, TimerState, TIMER_PRESETS,
-    WORLD_CITIES,
+    search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch, TimerState,
+    TIMER_PRESETS, WORLD_CITIES,
 };
 use crabby_clock::time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
@@ -105,6 +105,9 @@ struct App {
     edit_label: String,
     edit_days: [bool; 7],
     focus_label: bool,
+    /// World-clock city search (name/country substring).
+    city_query: String,
+    city_search_focus: bool,
     // Custom timer
     custom_minutes: i64,
 }
@@ -153,6 +156,8 @@ impl App {
             edit_label: "Alarm".into(),
             edit_days: [false, true, true, true, true, true, false],
             focus_label: false,
+            city_query: String::new(),
+            city_search_focus: false,
             custom_minutes: 5,
         };
         app.last_tick_unix = app.time.now_unix();
@@ -258,6 +263,55 @@ impl App {
         id
     }
 
+    /// Cities matching the search query, in display order.
+    fn visible_cities(&self) -> Vec<(usize, &'static crabby_clock::model::WorldCity)> {
+        let now = self.time.now_unix();
+        let matched: Vec<&'static crabby_clock::model::WorldCity> = search_cities(&self.city_query);
+        let ordered: Vec<&'static crabby_clock::model::WorldCity> = if self.sort_by_offset {
+            cities_by_offset(&matched, now)
+        } else {
+            matched
+        };
+        ordered
+            .into_iter()
+            .map(|c| {
+                (
+                    WORLD_CITIES
+                        .iter()
+                        .position(|x| x.name == c.name)
+                        .unwrap_or(0),
+                    c,
+                )
+            })
+            .collect()
+    }
+
+    /// Enabled alarms by next trigger, soonest first.
+    fn upcoming_alarms(&self) -> Vec<(i64, String)> {
+        let now = self.time.now_unix();
+        let mut out: Vec<(i64, String)> = self
+            .alarms
+            .iter()
+            .filter_map(|a| {
+                a.next_trigger(now, self.offset_min)
+                    .map(|t| (t, a.label.clone()))
+            })
+            .collect();
+        out.sort_by_key(|(t, _)| *t);
+        out
+    }
+
+    fn snooze_ringing(&mut self, minutes: i64) {
+        let now_unix = self.time.now_unix();
+        if let Some(rid) = self.ringing.take() {
+            if let Some(a) = self.alarms.iter_mut().find(|a| a.id == rid) {
+                a.snooze(now_unix, minutes);
+                self.status = format!("Snoozed {} for {minutes} minutes.", a.label);
+            }
+            self.persist();
+        }
+    }
+
     fn persist(&mut self) {
         if let Some(path) = &self.store_path {
             let now_ms = self.time.now_ms();
@@ -309,7 +363,6 @@ impl App {
 
     fn activate(&mut self, id: &str) {
         let now_ms = self.time.now_ms();
-        let now_unix = self.time.now_unix();
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -335,7 +388,24 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("alarm-snooze:") {
+            if let Ok(minutes) = n.parse::<i64>() {
+                self.snooze_ringing(minutes.clamp(1, 120));
+            }
+            return;
+        }
         match id {
+            "city-search" => {
+                self.city_search_focus = true;
+                self.status =
+                    "Type to filter cities by name or country. Enter selects the first match."
+                        .into();
+            }
+            "city-search-clear" => {
+                self.city_query.clear();
+                self.city_search_focus = false;
+                self.status = "City search cleared.".into();
+            }
             "sort-offset" => {
                 self.sort_by_offset = !self.sort_by_offset;
                 self.status = if self.sort_by_offset {
@@ -372,14 +442,7 @@ impl App {
                 self.stopwatch.reset();
                 self.status = "Stopwatch reset.".into();
             }
-            "alarm-snooze" => {
-                if let Some(rid) = self.ringing.take() {
-                    if let Some(a) = self.alarms.iter_mut().find(|a| a.id == rid) {
-                        a.snooze(now_unix, 10);
-                        self.status = format!("Snoozed {} for 10 minutes.", a.label);
-                    }
-                }
-            }
+            "alarm-snooze" => self.snooze_ringing(10),
             "alarm-dismiss" => {
                 if let Some(rid) = self.ringing.take() {
                     if let Some(a) = self.alarms.iter_mut().find(|a| a.id == rid) {
@@ -500,6 +563,9 @@ impl App {
         }
         if id != "edit-label" {
             self.focus_label = false;
+        }
+        if id != "city-search" {
+            self.city_search_focus = false;
         }
     }
 
@@ -698,7 +764,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             .map(|a| a.label.clone())
             .unwrap_or_else(|| "Alarm".into());
         (
-            "Alarm".to_string(),
+            "Alarm — snooze:".to_string(),
             label,
             ("Snooze 10 min", "alarm-snooze"),
             ("Dismiss", "alarm-dismiss"),
@@ -726,7 +792,12 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     } else {
         return;
     };
-    let bw = 520.0f32.min(w - 32.0);
+    let bw = if app.ringing.is_some() {
+        680.0f32
+    } else {
+        520.0
+    }
+    .min(w - 32.0);
     let r = Rect::new((w - bw) / 2.0, h - chrome::status_h() - 92.0, bw, 78.0);
     p.shadow(
         r,
@@ -748,11 +819,23 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         Color::WHITE.with_alpha(200),
     );
     let mut bx = r.x() + bw - 16.0;
-    for (label, id) in [secondary, primary] {
+    // Ringing alarms offer 5/10/30-minute snoozes, not just 10.
+    let snooze_choices: Vec<(&str, &str)> = if app.ringing.is_some() {
+        vec![
+            ("5 min", "alarm-snooze:5"),
+            ("10 min", "alarm-snooze:10"),
+            ("30 min", "alarm-snooze:30"),
+        ]
+    } else {
+        vec![primary]
+    };
+    let mut buttons: Vec<(&str, &str)> = vec![secondary];
+    buttons.extend(snooze_choices);
+    for (label, id) in buttons.into_iter().rev() {
         if label.is_empty() {
             continue;
         }
-        let btn_w = text.width(label, 13.5) + 30.0;
+        let btn_w = text.width(label, 13.5) + 52.0;
         bx -= btn_w;
         let br = Rect::new(bx, r.y() + 22.0, btn_w, 34.0);
         chrome::button(
@@ -760,7 +843,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             p,
             br,
             label,
-            if id == primary.1 {
+            if id == primary.1 || id == "alarm-snooze:10" {
                 Btn::Accent
             } else {
                 Btn::Normal
@@ -1060,28 +1143,91 @@ fn draw_clock_tab(
         12.0,
     );
     app.hits.push(sort_r, "sort-offset");
+    // City search field (filters by name or country).
+    let search_r = Rect::new(
+        wx,
+        y + 28.0,
+        ww - if app.city_query.is_empty() { 0.0 } else { 84.0 },
+        36.0,
+    );
+    p.rounded_rect(search_r, 9.0, pal.field);
+    p.border(
+        search_r,
+        9.0,
+        if app.city_search_focus { 1.8 } else { 1.0 },
+        if app.city_search_focus {
+            CRAB
+        } else {
+            pal.border
+        },
+    );
+    let shown = if app.city_query.is_empty() {
+        "Search cities or countries…".to_string()
+    } else {
+        format!(
+            "{}{}",
+            app.city_query,
+            if app.city_search_focus { "|" } else { "" }
+        )
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.5, search_r.width() - 28.0),
+        search_r.x() + 14.0,
+        search_r.center().y + 4.5,
+        13.5,
+        if app.city_query.is_empty() {
+            pal.faint
+        } else {
+            pal.ink
+        },
+    );
+    app.hits.push(search_r, "city-search");
+    if !app.city_query.is_empty() {
+        let clear_r = Rect::new(search_r.right() + 8.0, y + 28.0, 76.0, 36.0);
+        chrome::button(
+            text,
+            p,
+            clear_r,
+            "Clear",
+            Btn::Normal,
+            pal,
+            clear_r.contains(app.hover),
+            13.0,
+        );
+        app.hits.push(clear_r, "city-search-clear");
+    }
+    let ordered = app.visible_cities();
+    if ordered.is_empty() {
+        text.draw(
+            p,
+            &format!("No cities match {:?}.", app.city_query),
+            wx + 4.0,
+            y + 104.0,
+            14.0,
+            pal.muted,
+        );
+        return;
+    }
     let cols = 2;
-    let rows = (WORLD_CITIES.len() + cols - 1) / cols;
+    let rows = ((ordered.len() + cols - 1) / cols).max(1);
     let gap = 10.0;
     let cw = (ww - gap) / cols as f32;
-    let chh = ((h - 34.0) / rows as f32 - gap).min(74.0);
-    let ordered: Vec<(usize, &crabby_clock::model::WorldCity)> = if app.sort_by_offset {
-        let refs: Vec<&crabby_clock::model::WorldCity> = WORLD_CITIES.iter().collect();
-        cities_by_offset(&refs, now)
-            .into_iter()
-            .map(|c| {
-                (
-                    WORLD_CITIES
-                        .iter()
-                        .position(|x| x.name == c.name)
-                        .unwrap_or(0),
-                    c,
-                )
-            })
-            .collect()
-    } else {
-        WORLD_CITIES.iter().enumerate().collect()
-    };
+    let chh = ((h - 76.0) / rows as f32 - gap).clamp(40.0, 74.0);
+    if !app.city_query.trim().is_empty() {
+        text.draw(
+            p,
+            &format!(
+                "Showing {} of {} cities — Clear to see all.",
+                ordered.len(),
+                WORLD_CITIES.len()
+            ),
+            wx + 4.0,
+            y + 74.0 + rows as f32 * (chh + gap) + 22.0,
+            12.5,
+            pal.muted,
+        );
+    }
     for (slot, (i, city)) in ordered.iter().enumerate() {
         let i = *i;
         let city = *city;
@@ -1089,7 +1235,7 @@ fn draw_clock_tab(
         let row = slot / cols;
         let r = Rect::new(
             wx + col as f32 * (cw + gap),
-            y + 32.0 + row as f32 * (chh + gap),
+            y + 74.0 + row as f32 * (chh + gap),
             cw,
             chh,
         );
@@ -1266,6 +1412,24 @@ fn draw_stopwatch_tab(
                 pal.muted,
                 false,
             );
+            if let (Some((_, _, _, spread)), Some(projected)) = (
+                app.stopwatch.lap_stats(),
+                app.stopwatch.projected_total_ms(10),
+            ) {
+                text.draw_center(
+                    p,
+                    &format!(
+                        "Spread (stdev) {} · Projected 10 laps {} at average pace",
+                        format_duration_ms(spread, true),
+                        format_duration_ms(projected, true)
+                    ),
+                    x + left_w / 2.0,
+                    by + 150.0,
+                    12.5,
+                    pal.faint,
+                    false,
+                );
+            }
         }
     }
 
@@ -1297,8 +1461,18 @@ fn draw_stopwatch_tab(
     let fastest = app.stopwatch.fastest_lap().map(|l| l.index);
     let slowest = app.stopwatch.slowest_lap().map(|l| l.index);
     text.draw(p, "Lap", lx + 20.0, y + 56.0, 12.0, pal.faint);
-    text.draw_right(p, "Split", lx + lw * 0.62, y + 56.0, 12.0, pal.faint, false);
+    text.draw_right(p, "Split", lx + lw * 0.50, y + 56.0, 12.0, pal.faint, false);
+    text.draw_right(
+        p,
+        "Vs fastest",
+        lx + lw * 0.76,
+        y + 56.0,
+        12.0,
+        pal.faint,
+        false,
+    );
     text.draw_right(p, "Total", lx + lw - 20.0, y + 56.0, 12.0, pal.faint, false);
+    let deltas = app.stopwatch.lap_deltas_ms();
     let mut cy = y + 66.0;
     for lap in app.stopwatch.laps.iter().rev() {
         if cy + 36.0 > y + h - 8.0 {
@@ -1327,10 +1501,24 @@ fn draw_stopwatch_tab(
         text.draw_right(
             p,
             &format_duration_ms(lap.lap_ms, true),
-            lx + lw * 0.62,
+            lx + lw * 0.50,
             cy + 23.0,
             14.0,
             pal.ink,
+            false,
+        );
+        let delta = deltas.get(lap.index - 1).copied().unwrap_or(0);
+        text.draw_right(
+            p,
+            &if delta == 0 {
+                "—".to_string()
+            } else {
+                format!("+{}", format_duration_ms(delta, true))
+            },
+            lx + lw * 0.76,
+            cy + 23.0,
+            13.0,
+            if delta == 0 { pal.good } else { pal.muted },
             false,
         );
         text.draw_right(
@@ -1820,7 +2008,7 @@ fn draw_alarms_tab(
             text.draw(p, &label, r.x() + 140.0, r.y() + 76.0, 12.0, CRAB);
         }
         // Toggle switch.
-        let sw = Rect::new(r.x() + list_w - 176.0, r.y() + 26.0, 52.0, 30.0);
+        let sw = Rect::new(r.x() + list_w - 232.0, r.y() + 26.0, 52.0, 30.0);
         p.rounded_rect(sw, 15.0, if alarm.enabled { CRAB } else { pal.chip });
         p.border(sw, 15.0, 1.0, pal.border);
         let knob_x = if alarm.enabled {
@@ -1830,7 +2018,7 @@ fn draw_alarms_tab(
         };
         p.circle(Point::new(knob_x, sw.y() + 15.0), 11.0, Color::WHITE);
         app.hits.push(sw, format!("alarm-toggle:{}", alarm.id));
-        let edit_r = Rect::new(r.x() + list_w - 112.0, r.y() + 24.0, 52.0, 34.0);
+        let edit_r = Rect::new(r.x() + list_w - 172.0, r.y() + 24.0, 72.0, 34.0);
         chrome::button(
             text,
             p,
@@ -1842,12 +2030,12 @@ fn draw_alarms_tab(
             13.0,
         );
         app.hits.push(edit_r, format!("alarm-edit:{}", alarm.id));
-        let del_r = Rect::new(r.x() + list_w - 52.0, r.y() + 24.0, 40.0, 34.0);
+        let del_r = Rect::new(r.x() + list_w - 92.0, r.y() + 24.0, 84.0, 34.0);
         chrome::button(
             text,
             p,
             del_r,
-            "Del",
+            "Delete",
             Btn::Danger,
             pal,
             del_r.contains(app.hover),
@@ -1885,13 +2073,13 @@ fn draw_alarms_tab(
         true,
     );
     for (label, id, dx) in [
-        ("+1 h", "edit-hour-up", -150.0),
-        ("-1 h", "edit-hour-down", -150.0),
-        ("+5 min", "edit-min-up", 86.0),
-        ("-5 min", "edit-min-down", 86.0),
+        ("+1 h", "edit-hour-up", -162.0),
+        ("-1 h", "edit-hour-down", -162.0),
+        ("+5 min", "edit-min-up", 82.0),
+        ("-5 min", "edit-min-down", 82.0),
     ] {
         let dy = if id.ends_with("up") { 52.0 } else { 94.0 };
-        let r = Rect::new(ex + editor_w / 2.0 + dx, y + dy, 64.0, 36.0);
+        let r = Rect::new(ex + editor_w / 2.0 + dx, y + dy, 80.0, 36.0);
         chrome::button(
             text,
             p,
@@ -1940,15 +2128,27 @@ fn draw_alarms_tab(
     for (i, label) in day_labels.iter().enumerate() {
         let r = Rect::new(ex + 18.0 + i as f32 * (dw + 6.0), y + 262.0, dw, 40.0);
         let on = app.edit_days[i];
-        chrome::button(
-            text,
-            p,
+        // Manual button: chrome padding truncates 2-letter labels.
+        p.rounded_rect(
             r,
+            8.0,
+            if on {
+                CRAB
+            } else if r.contains(app.hover) {
+                pal.card_sel
+            } else {
+                pal.key
+            },
+        );
+        p.border(r, 8.0, 1.0, pal.border);
+        text.draw_center(
+            p,
             label,
-            if on { Btn::Accent } else { Btn::Normal },
-            pal,
-            r.contains(app.hover),
+            r.center().x,
+            r.center().y + 4.5,
             13.5,
+            if on { Color::WHITE } else { pal.ink },
+            on,
         );
         app.hits.push(r, format!("edit-day:{i}"));
     }
@@ -1958,6 +2158,50 @@ fn draw_alarms_tab(
         "Repeats on the selected days."
     };
     text.draw(p, repeat_note, ex + 18.0, y + 330.0, 12.5, pal.muted);
+    // Next-up schedule: every enabled alarm by next trigger.
+    {
+        let ny = y + 356.0;
+        if ny + 120.0 < y + h - 104.0 {
+            chrome::heading(text, p, "Next up", ex + 18.0, ny, pal);
+            let upcoming = app.upcoming_alarms();
+            if upcoming.is_empty() {
+                text.draw(
+                    p,
+                    "No enabled alarms.",
+                    ex + 18.0,
+                    ny + 26.0,
+                    12.5,
+                    pal.muted,
+                );
+            }
+            for (i, (when, label)) in upcoming.iter().take(4).enumerate() {
+                let ry = ny + 28.0 + i as f32 * 30.0;
+                let civil = civil_from_unix(*when, app.offset_min);
+                text.draw_bold(
+                    p,
+                    &text.fit(label, 13.0, editor_w - 220.0),
+                    ex + 18.0,
+                    ry,
+                    13.0,
+                    pal.ink,
+                );
+                text.draw_right(
+                    p,
+                    &format!(
+                        "{} {} · in {}",
+                        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][civil.weekday as usize],
+                        format_time(&civil, app.hour12, false),
+                        format_remaining(when - now)
+                    ),
+                    ex + editor_w - 18.0,
+                    ry,
+                    12.0,
+                    pal.muted,
+                    false,
+                );
+            }
+        }
+    }
     let save_r = Rect::new(ex + 18.0, y + h - 104.0, editor_w - 36.0, 44.0);
     chrome::button(
         text,
@@ -2090,7 +2334,10 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
 
 World-clock DST uses current US/EU/AU/NZ rule families, not a
 full timezone database. Alarms ring only while Crabby Clock
-is running.
+is running. Search filters cities; stopwatch laps show the
+gap to the fastest lap; ringing alarms snooze 5/10/30 min.
+Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
+ringing renders those states for screenshots.
 ";
 
 fn main() {
@@ -2137,6 +2384,37 @@ fn main() {
     }
     let text = Text::load();
 
+    if render.is_some() {
+        match std::env::var("CRABBY_CLOCK_RENDER_STATE").as_deref() {
+            Ok("stopwatch") => app.tab = 1,
+            Ok("alarms") => {
+                app.tab = 3;
+                if let Some(first) = app.alarms.first().map(|a| a.id) {
+                    app.activate(&format!("alarm-edit:{first}"));
+                }
+            }
+            Ok("city-search") => {
+                app.tab = 0;
+                app.city_query = "aus".into();
+                app.city_search_focus = true;
+                if let Some((i, _)) = app.visible_cities().first() {
+                    app.selected_city = *i;
+                }
+                app.status =
+                    "City search: name or country substring, Enter selects first match.".into();
+            }
+            Ok("ringing") => {
+                app.tab = 3;
+                app.ringing = app
+                    .alarms
+                    .iter()
+                    .find(|a| a.label.contains("medication"))
+                    .map(|a| a.id);
+                app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
+            }
+            _ => {}
+        }
+    }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);
@@ -2195,7 +2473,14 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if app.focus_label && app.tab == 3 {
+                if app.city_search_focus && app.tab == 0 {
+                    for c in s.chars() {
+                        if !c.is_control() && app.city_query.len() < 32 {
+                            app.city_query.push(c);
+                        }
+                    }
+                    dirty = true;
+                } else if app.focus_label && app.tab == 3 {
                     for c in s.chars() {
                         if !c.is_control() && app.edit_label.len() < 48 {
                             app.edit_label.push(c);
@@ -2208,6 +2493,15 @@ fn main() {
                 key, pressed: true, ..
             }) => {
                 match key {
+                    PKey::Backspace if app.city_search_focus => {
+                        app.city_query.pop();
+                    }
+                    PKey::Enter if app.city_search_focus => {
+                        if let Some((i, _)) = app.visible_cities().first().copied() {
+                            app.activate(&format!("city:{i}"));
+                        }
+                        app.city_search_focus = false;
+                    }
                     PKey::Backspace if app.focus_label => {
                         app.edit_label.pop();
                     }
@@ -2217,16 +2511,19 @@ fn main() {
                     }
                     PKey::Escape => {
                         app.focus_label = false;
+                        app.city_search_focus = false;
                     }
-                    PKey::Space if !app.focus_label => match app.tab {
+                    PKey::Space if !app.focus_label && !app.city_search_focus => match app.tab {
                         1 => app.activate("sw-toggle"),
                         4 => app.activate("focus-toggle"),
                         _ => {}
                     },
-                    PKey::Char(c) if !app.focus_label => match (app.tab, c) {
-                        (1, 'l') | (1, 'L') => app.activate("sw-lap"),
-                        _ => {}
-                    },
+                    PKey::Char(c) if !app.focus_label && !app.city_search_focus => {
+                        match (app.tab, c) {
+                            (1, 'l') | (1, 'L') => app.activate("sw-lap"),
+                            _ => {}
+                        }
+                    }
                     PKey::Tab => {
                         app.tab = (app.tab + 1) % TABS.len();
                     }
@@ -2275,5 +2572,64 @@ mod gui_wiring_tests {
         // Engine DST detail for the selected city resolves.
         let city = &WORLD_CITIES[app.selected_city];
         assert!(next_transition(city, DEMO_NOW_UNIX).is_some());
+    }
+    #[test]
+    fn city_search_filters_and_upcoming_alarms_sort() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.city_query = "aus".into();
+        let names: Vec<&str> = app.visible_cities().iter().map(|(_, c)| c.name).collect();
+        assert!(
+            names.contains(&"Sydney") && names.contains(&"Perth"),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"London"));
+        app.activate("city-search-clear");
+        assert_eq!(app.visible_cities().len(), WORLD_CITIES.len());
+        // Next-up is soonest-first and excludes the disabled alarm.
+        let upcoming = app.upcoming_alarms();
+        assert_eq!(upcoming.len(), 3);
+        assert!(upcoming.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert_eq!(upcoming[0].1, "Take medication");
+    }
+
+    #[test]
+    fn snooze_choices_and_lap_deltas() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        let meds = app
+            .alarms
+            .iter()
+            .find(|a| a.label.contains("medication"))
+            .map(|a| a.id)
+            .unwrap();
+        app.ringing = Some(meds);
+        app.activate("alarm-snooze:30");
+        assert!(app.ringing.is_none());
+        let until = app
+            .alarms
+            .iter()
+            .find(|a| a.id == meds)
+            .unwrap()
+            .snooze_until_unix
+            .unwrap();
+        assert_eq!(until - DEMO_NOW_UNIX, 30 * 60);
+        // Demo laps: deltas are gaps to the fastest lap.
+        let deltas = app.stopwatch.lap_deltas_ms();
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(*deltas.iter().min().unwrap(), 0);
+        assert!(app.stopwatch.projected_total_ms(10).unwrap() > 0);
     }
 }
