@@ -1,22 +1,63 @@
-//! History persistence: strict line-oriented store with atomic
-//! save. Sensitive entries are **never written** (privacy
-//! default, labelled in the UI). The file is plain text with
+//! History persistence: line-oriented store with durable
+//! atomic save and per-line corruption recovery. Sensitive
+//! entries are **never written** (privacy default, labelled
+//! in the UI), and a sensitive-looking entry found in a
+//! hand-edited store is dropped on load rather than
+//! resurrected into memory. The file is plain text with
 //! backslash-escaped entry bodies; point `--store` somewhere
-//! private.
+//! private. On Unix it is created owner-only (`0600`) from
+//! the first byte, fsynced, renamed over the old store, and
+//! the parent directory is fsynced so a crash cannot leave
+//! a torn or vanished history.
 //!
-//! Format (v1):
+//! Format (v2, written now; v1 still loads):
 //! ```text
-//! crabby-clipboard-history 1
-//! entry <id> <created_unix> <pinned 0|1> <copy_count> <escaped text>
+//! crabby-clipboard-history 2
+//! entry <id> <created_unix> <pinned 0|1> <copy_count> <source> <escaped text>
 //! ```
-//! Escapes: `\\`, `\n`, `\r`, `\t`. Kind/sensitivity are
-//! recomputed on load rather than trusted from disk.
+//! v1 lines omit `<source>`; those entries load as
+//! `Source::Captured` (the only thing v1 could record).
+//! Escapes: `\\`, `\n`, `\r`, `\t`, and `\xNN` for other
+//! control characters, so raw ESC/NUL bytes never reach the
+//! file. Kind/sensitivity are recomputed on load rather
+//! than trusted from disk.
+//!
+//! Recovery: a bad header is the only fatal parse error.
+//! Individual corrupt lines (bad fields, bad escapes,
+//! invalid UTF-8, unknown source, empty/oversized text)
+//! are skipped and counted in [`LoadReport`] instead of
+//! losing the whole history, and duplicate ids/texts are
+//! merged by the model. The next save rewrites the store
+//! without the skipped lines, so callers should surface
+//! the report (the GUI does, in its status line). Loads
+//! are bounded ([`MAX_STORE_BYTES`], [`MAX_STORE_ENTRIES`])
+//! so a hostile or runaway file cannot exhaust memory;
+//! pinned entries still bypass the history cap, as before.
 
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::model::{classify, looks_sensitive, Entry, History, Source};
+use crate::model::{classify, looks_sensitive, Entry, History, Source, MAX_ENTRY_BYTES};
 
-pub const HEADER: &str = "crabby-clipboard-history 1";
+/// Header written by current versions.
+pub const HEADER: &str = "crabby-clipboard-history 2";
+/// Header of the previous format; still accepted on load.
+pub const HEADER_V1: &str = "crabby-clipboard-history 1";
+/// Refuse to read a store larger than this. The history cap
+/// (200 unpinned x 256 KiB) plus pinned entries fits well
+/// inside it; anything bigger is not a store we wrote.
+pub const MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
+/// Most entries a single load will consider; further valid
+/// lines are counted as skipped. Pinned entries are exempt
+/// from the history cap, so this is the load-side bound.
+pub const MAX_STORE_ENTRIES: usize = 5_000;
+/// Longest line that can hold a valid entry: every byte of a
+/// max-size entry escaped as `\xNN` (4x) plus field overhead.
+const MAX_LINE_BYTES: usize = 4 * MAX_ENTRY_BYTES + 1024;
+/// Line numbers retained in a [`LoadReport`]; the total is
+/// always exact even when the list is truncated.
+const MAX_REPORTED_SKIPS: usize = 100;
 
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -26,6 +67,9 @@ fn escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
             _ => out.push(c),
         }
     }
@@ -36,23 +80,35 @@ fn unescape(text: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                other => return Err(format!("bad escape \\{}", other.unwrap_or(' '))),
-            }
-        } else {
+        if c != '\\' {
             out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                let byte =
+                    u8::from_str_radix(&hex, 16).map_err(|_| format!("bad escape \\x{hex}"))?;
+                // Only control characters are written this
+                // way; anything else is a corrupt/hand-made
+                // line, not text we should invent.
+                if byte >= 0x20 && byte != 0x7f {
+                    return Err(format!("bad escape \\x{hex}"));
+                }
+                out.push(byte as char);
+            }
+            other => return Err(format!("bad escape \\{}", other.unwrap_or(' '))),
         }
     }
     Ok(out)
 }
 
-/// Serialise, skipping sensitive entries. Returns the text and
-/// how many sensitive entries were withheld.
+/// Serialise as v2, skipping sensitive entries. Returns the
+/// text and how many sensitive entries were withheld.
 pub fn serialize_history(history: &History) -> (String, usize) {
     let mut out = String::from(HEADER);
     out.push('\n');
@@ -63,91 +119,249 @@ pub fn serialize_history(history: &History) -> (String, usize) {
             continue;
         }
         out.push_str(&format!(
-            "entry {} {} {} {} {}\n",
+            "entry {} {} {} {} {} {}\n",
             e.id,
             e.created_unix,
             if e.pinned { 1 } else { 0 },
             e.copy_count,
+            e.source.token(),
             escape(&e.text)
         ));
     }
     (out, withheld)
 }
 
-pub fn deserialize_history(text: &str) -> Result<History, String> {
-    let mut lines = text.lines();
-    match lines.next() {
-        Some(h) if h.trim() == HEADER => {}
-        _ => return Err("not a crabby-clipboard history file (bad header)".into()),
+/// Outcome of a recovering load: the history plus exactly
+/// what was dropped and why, so callers can tell the user
+/// instead of silently discarding lines on the next save.
+#[derive(Clone, Debug)]
+pub struct LoadReport {
+    pub history: History,
+    /// Store format version that was read (1 or 2).
+    pub version: u32,
+    /// Corrupt/invalid lines skipped (exact total).
+    pub skipped_total: usize,
+    /// First [`MAX_REPORTED_SKIPS`] skipped line numbers
+    /// (1-based, header is line 1).
+    pub skipped_lines: Vec<usize>,
+    /// Sensitive-looking entries found in the file and
+    /// dropped rather than loaded.
+    pub sensitive_dropped: usize,
+    /// Entries dropped because their id or exact text was
+    /// already present (pin/copy-count merged).
+    pub duplicates_dropped: usize,
+}
+
+impl LoadReport {
+    /// Anything at all was dropped while loading.
+    pub fn dropped_anything(&self) -> bool {
+        self.skipped_total > 0 || self.sensitive_dropped > 0 || self.duplicates_dropped > 0
     }
-    let mut history = History::default();
-    for (n, line) in lines.enumerate() {
+}
+
+fn parse_entry(line: &str, version: u32) -> Option<Entry> {
+    let fields = if version == 2 { 7 } else { 6 };
+    let mut parts = line.splitn(fields, ' ');
+    if parts.next() != Some("entry") {
+        return None;
+    }
+    let id: u64 = parts.next()?.parse().ok()?;
+    if id == 0 {
+        return None;
+    }
+    let created_unix: i64 = parts.next()?.parse().ok()?;
+    let pinned = match parts.next() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => return None,
+    };
+    let copy_count: u32 = parts.next()?.parse().ok()?;
+    let source = if version == 2 {
+        Source::from_token(parts.next()?)?
+    } else {
+        Source::Captured
+    };
+    let text = unescape(parts.next()?).ok()?;
+    if text.trim().is_empty() || text.len() > MAX_ENTRY_BYTES {
+        return None;
+    }
+    Some(Entry {
+        id,
+        kind: classify(&text),
+        sensitive: looks_sensitive(&text),
+        text,
+        pinned,
+        created_unix,
+        source,
+        copy_count,
+    })
+}
+
+/// Shared recovering parser. Lines arrive as `Option<&str>`:
+/// `None` marks a line that was not valid UTF-8 (only
+/// possible on the byte-oriented file path).
+fn parse_lines<'a, I>(mut lines: I) -> Result<LoadReport, String>
+where
+    I: Iterator<Item = Option<&'a str>>,
+{
+    let header = lines.next().flatten().unwrap_or("");
+    let version = match header.trim().trim_start_matches('\u{feff}').trim() {
+        h if h == HEADER => 2,
+        h if h == HEADER_V1 => 1,
+        _ => return Err("not a crabby-clipboard history file (bad header)".into()),
+    };
+    let mut report = LoadReport {
+        history: History::default(),
+        version,
+        skipped_total: 0,
+        skipped_lines: Vec::new(),
+        sensitive_dropped: 0,
+        duplicates_dropped: 0,
+    };
+    let mut entries: Vec<Entry> = Vec::new();
+    for (index, line) in lines.enumerate() {
+        let line_no = index + 2;
+        let skip = |report: &mut LoadReport| {
+            report.skipped_total += 1;
+            if report.skipped_lines.len() < MAX_REPORTED_SKIPS {
+                report.skipped_lines.push(line_no);
+            }
+        };
+        let Some(line) = line else {
+            skip(&mut report);
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let bad = |what: &str| format!("line {}: bad {what}", n + 2);
-        let mut parts = line.splitn(6, ' ');
-        if parts.next() != Some("entry") {
-            return Err(bad("record"));
+        if line.len() > MAX_LINE_BYTES || entries.len() >= MAX_STORE_ENTRIES {
+            skip(&mut report);
+            continue;
         }
-        let id: u64 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| bad("id"))?;
-        let created: i64 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| bad("timestamp"))?;
-        let pinned = match parts.next() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => return Err(bad("pinned flag")),
-        };
-        let copy_count: u32 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| bad("copy count"))?;
-        let body = parts.next().ok_or_else(|| bad("text"))?;
-        let text = unescape(body).map_err(|e| format!("line {}: {e}", n + 2))?;
-        history.insert_entry(Entry {
-            id,
-            kind: classify(&text),
-            sensitive: looks_sensitive(&text),
-            text,
-            pinned,
-            created_unix: created,
-            source: Source::Captured,
-            copy_count,
-        });
+        match parse_entry(line, version) {
+            Some(entry) if entry.sensitive => {
+                // Never resurrect a secret from disk: the
+                // store should never have contained it.
+                report.sensitive_dropped += 1;
+            }
+            Some(entry) => entries.push(entry),
+            None => skip(&mut report),
+        }
     }
-    Ok(history)
+    report.duplicates_dropped = report.history.load_entries(entries);
+    Ok(report)
 }
 
+/// Parse a store, recovering every readable entry. Only a
+/// bad header (or an oversized input) is an error; corrupt
+/// entry lines are skipped. Use
+/// [`deserialize_history_with_report`] to see what dropped.
+pub fn deserialize_history(text: &str) -> Result<History, String> {
+    Ok(deserialize_history_with_report(text)?.history)
+}
+
+pub fn deserialize_history_with_report(text: &str) -> Result<LoadReport, String> {
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "history store is {} bytes; the limit is {MAX_STORE_BYTES}",
+            text.len()
+        ));
+    }
+    parse_lines(text.lines().map(Some))
+}
+
+/// Durably save: unique temp file in the same directory
+/// (owner-only from creation on Unix), write + fsync,
+/// rename over the store, fsync the directory. A failure
+/// removes the temp file and leaves the old store intact.
+/// Returns how many sensitive entries were withheld.
 pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
     let (text, withheld) = serialize_history(history);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => Path::new(".").to_path_buf(),
+    };
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clipboard".into());
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = |tmp: &Path| -> Result<(), String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The store is plain text: owner-only from the first
+        // byte, not chmodded after the content lands.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options
+            .open(tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    // The store is plain text: owner-only on Unix, set before
-    // the rename so the visible file is never world-readable.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    // Make the rename itself durable. Best-effort: some
+    // filesystems refuse directory fsync, and the store is
+    // already correctly in place either way.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if let Ok(dir) = std::fs::File::open(&parent) {
+            let _ = dir.sync_all();
+        }
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
     Ok(withheld)
 }
 
 pub fn load_history(path: &Path) -> Result<History, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    deserialize_history(&text)
+    Ok(load_history_with_report(path)?.history)
+}
+
+/// Load a store file with recovery. The size bound is
+/// checked from metadata before reading, and lines are
+/// decoded individually so one invalid-UTF-8 line cannot
+/// lose the rest of the history.
+pub fn load_history_with_report(path: &Path) -> Result<LoadReport, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if metadata.len() > MAX_STORE_BYTES {
+        return Err(format!(
+            "history store {} is {} bytes; the limit is {MAX_STORE_BYTES}",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "history store {} grew past the {MAX_STORE_BYTES}-byte limit while reading",
+            path.display()
+        ));
+    }
+    // Split on \n, tolerating \r\n; a trailing line without
+    // a newline (torn final write) still gets its chance.
+    let lines = bytes.split(|b| *b == b'\n').map(|raw| {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        std::str::from_utf8(raw).ok()
+    });
+    parse_lines(lines)
 }
 
 #[cfg(test)]
@@ -155,25 +369,45 @@ mod tests {
     use super::*;
     use crate::model::AddOutcome;
 
+    fn secret() -> String {
+        ["ghp", "_1234567890abcdefghij"].concat()
+    }
+
     #[test]
-    fn roundtrip_and_sensitive_withheld() {
+    fn roundtrip_v2_preserves_source_pin_and_copies() {
         let mut h = History::default();
         h.add("line one\nline two\ttabbed \\ slash", Source::Manual, 100);
         h.add("https://example.com", Source::Captured, 200);
-        h.add("ghp_1234567890abcdefghij", Source::Captured, 300);
-        if let AddOutcome::Added(id) = h.add("pinned note", Source::Manual, 400) {
+        h.add(&secret(), Source::Captured, 300);
+        if let AddOutcome::Added(id) = h.add("pinned note", Source::Agent, 400) {
             h.toggle_pin(id);
+            h.record_copy(id);
+            h.record_copy(id);
         }
         let (text, withheld) = serialize_history(&h);
         assert_eq!(withheld, 1);
+        assert!(text.starts_with(HEADER), "writes v2: {text}");
         assert!(!text.contains("ghp_"), "secret must not reach disk");
-        let back = deserialize_history(&text).unwrap();
+        let report = deserialize_history_with_report(&text).unwrap();
+        assert_eq!(report.version, 2);
+        assert!(!report.dropped_anything(), "{report:?}");
+        let back = report.history;
         assert_eq!(back.entries.len(), 3);
         assert!(back
             .entries
             .iter()
             .any(|e| e.text.contains("line two\ttabbed")));
-        assert_eq!(back.pinned_count(), 1);
+        let pinned = back.entries.iter().find(|e| e.pinned).unwrap();
+        assert_eq!(pinned.source, Source::Agent, "source survives the store");
+        assert_eq!(pinned.copy_count, 2);
+        assert_eq!(
+            back.entries
+                .iter()
+                .find(|e| e.text.contains("line two"))
+                .unwrap()
+                .source,
+            Source::Manual
+        );
         // Defense in depth: an entry whose sensitive flag was
         // lost (legacy/hand-edited) is still withheld, because
         // serialisation re-detects instead of trusting the flag.
@@ -192,7 +426,185 @@ mod tests {
         let (rogue_text, rogue_withheld) = serialize_history(&rogue);
         assert_eq!(rogue_withheld, 1);
         assert!(!rogue_text.contains("1234567890abcdef"));
+    }
+
+    #[test]
+    fn v1_store_still_loads_as_captured() {
+        let text = "crabby-clipboard-history 1\n\
+                    entry 7 100 1 3 pinned old note\n\
+                    entry 9 200 0 0 https://example.com\n";
+        let report = deserialize_history_with_report(text).unwrap();
+        assert_eq!(report.version, 1);
+        assert_eq!(report.history.entries.len(), 2);
+        assert!(report
+            .history
+            .entries
+            .iter()
+            .all(|e| e.source == Source::Captured));
+        assert_eq!(report.history.pinned_count(), 1);
+        // Re-saving upgrades the file to v2.
+        let (upgraded, _) = serialize_history(&report.history);
+        assert!(upgraded.starts_with(HEADER));
+    }
+
+    #[test]
+    fn corrupt_lines_recover_instead_of_losing_history() {
+        let oversized = "x".repeat(MAX_ENTRY_BYTES + 1);
+        let text = format!(
+            "{HEADER}\n\
+             entry 1 100 0 0 manual first good\n\
+             entry x 100 0 0 bad id\n\
+             entry 2 200 0 0 manual bad \\q escape\n\
+             entry 3 300 0 0 nowhere unknown source\n\
+             entry 0 300 0 0 manual zero id\n\
+             entry 4 400 0 0 manual {oversized}\n\
+             entry 5 500 0 0 manual    \n\
+             garbage line\n\
+             \n\
+             entry 6 600 1 2 manual last good\n"
+        );
+        let report = deserialize_history_with_report(&text).unwrap();
+        let texts: Vec<&str> = report
+            .history
+            .entries
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(texts, ["last good", "first good"]);
+        assert_eq!(report.skipped_total, 7);
+        assert_eq!(report.skipped_lines, [3, 4, 5, 6, 7, 8, 9]);
+        assert!(report.dropped_anything());
+        // A bad header is still fatal: it is not our file.
         assert!(deserialize_history("nope").is_err());
-        assert!(deserialize_history("crabby-clipboard-history 1\nentry x 1 0 0 hi").is_err());
+        assert!(deserialize_history("crabby-clipboard-history 99\n").is_err());
+        assert!(deserialize_history("").is_err());
+        // BOM and CRLF from a Windows editor still load.
+        let crlf = format!("\u{feff}{HEADER}\r\nentry 1 100 0 0 manual hi\r\n");
+        assert_eq!(deserialize_history(&crlf).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn duplicates_merge_and_sensitive_on_disk_is_dropped() {
+        let text = format!(
+            "{HEADER}\n\
+             entry 5 500 0 1 captured same text\n\
+             entry 3 300 1 9 manual same text\n\
+             entry 7 700 0 0 captured same id newer\n\
+             entry 7 650 0 0 captured same id older\n\
+             entry 8 800 0 0 captured {}\n\
+             entry 9 900 0 0 captured ordinary\n",
+            secret()
+        );
+        let report = deserialize_history_with_report(&text).unwrap();
+        assert_eq!(report.sensitive_dropped, 1);
+        assert_eq!(report.duplicates_dropped, 2);
+        assert_eq!(report.history.entries.len(), 3);
+        let merged = report
+            .history
+            .entries
+            .iter()
+            .find(|e| e.text == "same text")
+            .unwrap();
+        assert!(merged.pinned, "pin from the dropped duplicate survives");
+        assert_eq!(merged.copy_count, 9);
+        assert!(
+            report.history.entries.iter().all(|e| !e.sensitive),
+            "secret in the file is not resurrected"
+        );
+        // Next id is past every id seen, duplicates included.
+        let mut history = report.history;
+        assert!(matches!(
+            history.add("fresh", Source::Manual, 1000),
+            AddOutcome::Added(id) if id > 9
+        ));
+    }
+
+    #[test]
+    fn control_characters_escape_and_roundtrip() {
+        let mut h = History::default();
+        h.add(
+            "bell\u{7} esc\u{1b}[31m nul\u{0} del\u{7f}",
+            Source::Manual,
+            100,
+        );
+        let (text, _) = serialize_history(&h);
+        assert!(!text.contains('\u{1b}'), "no raw ESC in store: {text:?}");
+        assert!(!text.contains('\u{0}'));
+        assert!(text.contains("\\x1b") && text.contains("\\x00"));
+        let back = deserialize_history(&text).unwrap();
+        assert_eq!(back.entries[0].text, h.entries[0].text);
+        // \x escapes for printable characters are not ours.
+        let forged = format!("{HEADER}\nentry 1 100 0 0 manual \\x41\n");
+        let report = deserialize_history_with_report(&forged).unwrap();
+        assert_eq!(report.skipped_total, 1);
+        assert!(report.history.entries.is_empty());
+    }
+
+    #[test]
+    fn load_bounds_entries_and_reports_truncation() {
+        let mut text = String::from(HEADER);
+        text.push('\n');
+        for i in 0..(MAX_STORE_ENTRIES + 5) {
+            text.push_str(&format!("entry {} {} 0 0 manual note {i}\n", i + 1, i));
+        }
+        let report = deserialize_history_with_report(&text).unwrap();
+        assert_eq!(report.skipped_total, 5, "lines past the entry bound");
+        // History cap still applies to the unpinned survivors.
+        assert_eq!(report.history.entries.len(), crate::model::DEFAULT_CAP);
+    }
+
+    #[test]
+    fn save_load_file_roundtrip_permissions_and_no_temp_left() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-clipboard-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("history.crabby");
+        let mut h = History::default();
+        h.add("manual note", Source::Manual, 100);
+        h.add(&secret(), Source::Captured, 200);
+        assert_eq!(save_history(&h, &path).unwrap(), 1);
+        // Overwrite an existing store in place.
+        h.add("second note", Source::Agent, 300);
+        assert_eq!(save_history(&h, &path).unwrap(), 1);
+        let report = load_history_with_report(&path).unwrap();
+        assert_eq!(report.history.entries.len(), 2);
+        assert_eq!(
+            report
+                .history
+                .entries
+                .iter()
+                .find(|e| e.text == "second note")
+                .unwrap()
+                .source,
+            Source::Agent
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "store is owner-only");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
+
+        // One invalid-UTF-8 line does not lose the rest.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"entry 50 500 0 0 manual \xff\xfe broken\n");
+        bytes.extend_from_slice(b"entry 51 600 0 0 manual after broken\n");
+        std::fs::write(&path, bytes).unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert_eq!(report.skipped_total, 1);
+        assert!(report
+            .history
+            .entries
+            .iter()
+            .any(|e| e.text == "after broken"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

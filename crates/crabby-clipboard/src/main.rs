@@ -40,7 +40,7 @@ use crabby_clipboard::model::{
 };
 use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
-    encode_png_argb, load_history, masked_preview, relative_time, save_history,
+    encode_png_argb, load_history_with_report, masked_preview, relative_time, save_history,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -128,18 +128,50 @@ impl App {
             app.status =
                 "Demo data: seeded entries, including a fake token to show masking.".into();
         } else if let Some(path) = app.store_path.clone() {
-            match load_history(&path) {
-                Ok(mut history) => {
+            match load_history_with_report(&path) {
+                Ok(report) => {
+                    let dropped = report.dropped_anything();
+                    let mut history = report.history;
                     // Retention: 30 days ordinary (sensitive
                     // entries are never stored, so none load).
                     let pruned = history.prune_expired(app.now(), RetentionPolicy::default());
                     app.selected = history.entries.first().map(|e| e.id);
+                    let recovered = history.entries.len();
                     app.history = history;
-                    if pruned > 0 {
+                    // Do not rewrite a store we only partly
+                    // recovered until the user actually changes
+                    // something: the skipped lines stay on disk
+                    // for manual rescue until then.
+                    if pruned > 0 && !dropped {
                         app.persist();
                     }
+                    app.status = if dropped {
+                        // Corrupt lines were skipped, not fatal;
+                        // say so before the next save rewrites
+                        // the store without them.
+                        format!(
+                            "Recovered {recovered} entries from {}; {} unreadable line(s), {} sensitive and {} duplicate entr(ies) dropped.",
+                            path.display(),
+                            report.skipped_total,
+                            report.sensitive_dropped,
+                            report.duplicates_dropped
+                        )
+                    } else {
+                        format!(
+                            "History loaded from {} (sensitive entries are never stored).",
+                            path.display()
+                        )
+                    };
+                }
+                Err(e) if path.exists() => {
+                    // An existing but unreadable store (bad
+                    // header, oversized) must not be silently
+                    // overwritten by the next capture: leave
+                    // the file untouched and disable saving
+                    // for this session.
+                    app.store_path = None;
                     app.status = format!(
-                        "History loaded from {} (sensitive entries are never stored).",
+                        "History store {} could not be read ({e}); it was left untouched and saving is off this session.",
                         path.display()
                     );
                 }
