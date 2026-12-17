@@ -10,6 +10,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::i18n::Locale;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
@@ -44,6 +45,8 @@ impl AppMode {
 pub struct OfficeApp {
     pub kind: ThemeKind,
     pub mode: AppMode,
+    /// UI locale for catalogued chrome strings (en/es/de/fr).
+    pub locale: Locale,
     pub ribbon_tab: usize,
     pub doc: Document,
     pub sheet: Sheet,
@@ -120,9 +123,11 @@ pub struct OfficeApp {
 
 impl OfficeApp {
     pub fn new(kind: ThemeKind, mode: AppMode, demo: bool) -> Self {
+        let locale = Locale::from_env();
         Self {
             kind,
             mode,
+            locale,
             ribbon_tab: 1, // Home
             doc: if demo {
                 Document::demo()
@@ -143,10 +148,9 @@ impl OfficeApp {
             a11y_shared: ui::A11yShared::new(),
             kb_focus: false,
             status: if demo {
-                "Demo data loaded. Click cells, slides and ribbon tools — everything is editable."
-                    .into()
+                locale.t("demo.loaded").into()
             } else {
-                "New document. Start typing.".into()
+                locale.t("new.document").into()
             },
             demo,
             sheet_edit: None,
@@ -620,13 +624,15 @@ impl OfficeApp {
         self.presenting = on;
         self.notes_focus = false;
         self.status = if on {
-            format!(
-                "Presenting slide {} of {}. Arrows, Enter or click advance; Esc exits.",
-                self.deck.current + 1,
-                self.deck.slides.len()
+            self.locale.tf(
+                "presenting",
+                &[
+                    &(self.deck.current + 1).to_string(),
+                    &self.deck.slides.len().to_string(),
+                ],
             )
         } else {
-            "Presenter view closed.".into()
+            self.locale.t("presenter.closed").into()
         };
     }
 
@@ -704,9 +710,9 @@ impl OfficeApp {
     }
     fn subtitle(&self) -> &'static str {
         match self.mode {
-            AppMode::Writer => "Rich text, styles, lists and tables",
-            AppMode::Sheets => "Formulas, ranges and recalculation",
-            AppMode::Slides => "Shapes, charts and speaker notes",
+            AppMode::Writer => self.locale.t("writer.subtitle"),
+            AppMode::Sheets => self.locale.t("sheets.subtitle"),
+            AppMode::Slides => self.locale.t("slides.subtitle"),
         }
     }
 

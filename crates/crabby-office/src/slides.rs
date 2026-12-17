@@ -437,6 +437,14 @@ impl Deck {
         slide
     }
 
+    /// Append a fully built slide (agent facade / importers),
+    /// with the same undo checkpoint as interactive edits.
+    pub fn append_slide(&mut self, slide: Slide) -> usize {
+        self.checkpoint();
+        self.slides.push(slide);
+        self.slides.len() - 1
+    }
+
     pub fn add_slide(&mut self, layout: Layout) -> usize {
         self.checkpoint();
         let slide = self.make_slide(layout, "New slide", "Click to add text");
