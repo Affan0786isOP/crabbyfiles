@@ -9999,6 +9999,10 @@ mod tests {
             flags: Flags::default(),
             attachments: Vec::new(),
             labels: vec![label.to_string()],
+            modseq: None,
+            list_unsubscribe: None,
+            list_unsubscribe_post: false,
+            list_id: None,
         })
     }
 
