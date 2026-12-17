@@ -41,6 +41,31 @@ pub struct CellView {
     pub bold: bool,
 }
 
+/// This machine's hostname, best-effort and cached, for
+/// deciding whether a shell-reported cwd (OSC 7 names its
+/// host) is local or belongs to an SSH remote. `None` when it
+/// cannot be determined; the caller then cannot prove a report
+/// remote and adopts it as before.
+fn local_hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            for var in ["HOSTNAME", "COMPUTERNAME"] {
+                if let Ok(value) = std::env::var(var) {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
 pub struct TabSession {
     pub kind: ProfileKind,
     pub(crate) grid: TermGrid,
@@ -333,12 +358,19 @@ impl TabSession {
                 pty.write(&responses);
             }
         }
-        if let Some(cwd) = &self.shell.cwd {
-            let cwd = PathBuf::from(cwd);
-            if cwd != self.cwd {
-                self.cwd = cwd;
-                if !self.exited {
-                    self.status = format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+        // Adopt the shell-reported cwd only when it was reported
+        // for this machine: an SSH session's OSC 7 names the
+        // remote host, and adopting its path locally would send
+        // session restore / new tabs to a wrong directory.
+        if self.shell.cwd_is_local(local_hostname()) {
+            if let Some(cwd) = &self.shell.cwd {
+                let cwd = PathBuf::from(cwd);
+                if cwd != self.cwd {
+                    self.cwd = cwd;
+                    if !self.exited {
+                        self.status =
+                            format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+                    }
                 }
             }
         }
