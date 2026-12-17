@@ -63,12 +63,21 @@ DEFLATE) is in the crate — no image dependencies.
   pressure from `/proc/pressure/*` when present). Each counter
   source is tracked separately: if one file is unreadable, only
   that half of the Resource Monitor reports unavailable.
-- **Windows**: compiles; kill goes through `taskkill` (`/F` for force).
-  The process/system sampler is not wired yet — the window says so
-  instead of inventing numbers. Network/disk I/O counters likewise
-  show an explicit “not available on this platform yet” state.
+- **Windows**: process/system sampler via
+  `NtQuerySystemInformation`; network counters via IP Helper
+  `GetIfTable2` (64-bit per-interface octets, loopback listed but
+  excluded from totals, disconnected interfaces omitted) and disk
+  counters via `IOCTL_DISK_PERFORMANCE` per `PhysicalDriveN`
+  (exact byte totals, queue depth, busy % from read+write service
+  time). Each source fails independently with its reason shown
+  (e.g. a drive whose counters cannot be read fails the disk
+  half rather than understating the total). Kill goes through
+  `taskkill` (`/F` for force). Implemented and compile-checked
+  for `x86_64-pc-windows-gnu` with synthetic-buffer parser tests;
+  not yet verified on real Windows hardware.
 - **macOS**: compiles with the same honest empty sampler for now,
-  including the same explicit I/O-counters-unavailable state.
+  including the same explicit I/O-counters-unavailable state
+  (network would need `getifaddrs`, disk IOKit statistics).
 
 ## Layout
 
@@ -78,8 +87,10 @@ DEFLATE) is in the crate — no image dependencies.
   process and PNG round-trips through the engine's own decoder.
 - `src/resource.rs` — Resource Monitor model: strict
   `/proc/net/dev` + `/proc/diskstats` parsers (malformed rows drop
-  whole), per-source availability, `Option` rates (unmeasured is
-  `None`, not zero), history ring buffers.
+  whole), the Windows counter mapping, per-source availability
+  with reasons, `Option` rates (unmeasured is `None`, not zero),
+  history ring buffers. The Windows FFI + pure parsers live in
+  the platform crate (`platform::system_io`).
 - `src/main.rs` — the window: Light/Dark/Glass themes from the `ui`
   crate, KPI cards, process table, input.
 

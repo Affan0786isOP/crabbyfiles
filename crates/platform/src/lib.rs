@@ -30,8 +30,12 @@ pub mod process_control;
 // pure bounds-checked parser compiled/tested everywhere, FFI
 // only under cfg(windows), honest refusal elsewhere.
 pub mod process_sampler;
+// Windows system I/O counters (GetIfTable2 network octets,
+// IOCTL_DISK_PERFORMANCE disk bytes): same pure-parser /
+// cfg(windows)-FFI / honest-refusal split.
 pub mod shell;
 pub mod single_instance;
+pub mod system_io;
 pub mod wayland;
 // COM handler logic is compiled on every OS (only the HBITMAP /
 // registry FFI inside is `cfg(windows)`) so vtables, refcounting

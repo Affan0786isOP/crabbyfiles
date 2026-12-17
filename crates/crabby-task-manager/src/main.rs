@@ -15,10 +15,10 @@
 //! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm renders
 //! the armed (first-click) confirmation state; it arms only and
 //! never signals or renices the selected process.
-//! CRABBY_TM_RENDER_STATE=io-unsupported|io-sampling renders the
-//! Resource Monitor's honest no-counters / first-sample states
-//! (the states Windows/macOS and the first refresh show) instead
-//! of this machine's live counters.
+//! CRABBY_TM_RENDER_STATE=io-unsupported|io-unreadable|io-sampling
+//! renders the Resource Monitor's honest no-counters (macOS),
+//! counters-unreadable-with-reason, and first-sample states
+//! instead of this machine's live counters.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -687,9 +687,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         ),
         TabChoice::Resource => app.resources.summary_label(),
     };
+    // Fitted to the space right of the search box: a long
+    // unavailable-reason summary must not draw over the filter.
     text.draw_right(
         &mut p,
-        &count_label,
+        &text.fit(&count_label, 13.0, l.table.right() - s.right() - 16.0),
         l.table.right(),
         s.center().y + 5.0,
         13.0,
@@ -1151,12 +1153,12 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         {
             (
                 "Network / disk I/O counters are not available on this platform yet.",
-                "Linux reads /proc/net/dev and /proc/diskstats; nothing is invented here.",
+                "Linux reads /proc; Windows reads IP Helper + disk counters. Nothing is invented here.",
             )
         } else {
             (
                 "Network / disk I/O counters could not be read on this system.",
-                "The /proc counter files were missing, unreadable, or empty.",
+                "No rates are shown rather than invented zeros.",
             )
         };
         text.draw_center(
@@ -1175,6 +1177,22 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             13.0,
             t.text_faint,
         );
+        // The concrete failure per source (unreadable file, API
+        // error), so "unavailable" is actionable, not a shrug.
+        let mut ry = area.y() + 118.0;
+        for (what, reason) in [("Network", &res.net_reason), ("Disk", &res.disk_reason)] {
+            if let Some(reason) = reason {
+                text.draw_center(
+                    p,
+                    &text.fit(&format!("{what}: {reason}"), 12.0, area.width() - 48.0),
+                    area.center().x,
+                    ry,
+                    12.0,
+                    t.text_faint,
+                );
+                ry += 20.0;
+            }
+        }
         return;
     }
     let half_w = (area.width() - 48.0) / 2.0;
@@ -1183,34 +1201,45 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let dx = nx + half_w + 12.0;
     let ty = area.y() + 42.0 + graph_h + 30.0;
     // One source missing: that half says so; the other half is live.
-    let unavailable_half = |p: &mut Painter, x: f32, what: &str, source: CounterSource| {
-        text.draw(
-            p,
-            &text.fit(&source.unavailable_label(what), 14.0, half_w),
-            x,
-            area.y() + 30.0,
-            14.0,
-            t.text_muted,
-        );
-        p.border(
-            Rect::new(x, area.y() + 42.0, half_w, graph_h),
-            6.0,
-            1.0,
-            t.border.with_alpha(90),
-        );
-        text.draw(
-            p,
-            &text.fit(
-                "No rates are shown rather than invented zeros.",
+    let unavailable_half =
+        |p: &mut Painter, x: f32, what: &str, source: CounterSource, reason: Option<&str>| {
+            text.draw(
+                p,
+                &text.fit(&source.unavailable_label(what), 14.0, half_w),
+                x,
+                area.y() + 30.0,
+                14.0,
+                t.text_muted,
+            );
+            p.border(
+                Rect::new(x, area.y() + 42.0, half_w, graph_h),
+                6.0,
+                1.0,
+                t.border.with_alpha(90),
+            );
+            text.draw(
+                p,
+                &text.fit(
+                    "No rates are shown rather than invented zeros.",
+                    12.0,
+                    half_w - 12.0,
+                ),
+                x + 12.0,
+                area.y() + 42.0 + graph_h / 2.0,
                 12.0,
-                half_w - 12.0,
-            ),
-            x + 12.0,
-            area.y() + 42.0 + graph_h / 2.0,
-            12.0,
-            t.text_faint,
-        );
-    };
+                t.text_faint,
+            );
+            if let Some(reason) = reason {
+                text.draw(
+                    p,
+                    &text.fit(reason, 11.5, half_w - 12.0),
+                    x + 12.0,
+                    area.y() + 42.0 + graph_h / 2.0 + 22.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
+        };
     // ---- Network half ----
     if res.net_source.is_available() {
         let heading = if res.total_rx_bps().is_none() && res.total_tx_bps().is_none() {
@@ -1263,7 +1292,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.circle(
                 Point::new(nx + 5.0, y - 4.0),
                 4.0,
-                if r.name == "lo" { t.text_faint } else { green },
+                if r.loopback { t.text_faint } else { green },
             );
             text.draw(
                 p,
@@ -1286,7 +1315,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw_right(p, &line, nx + half_w, y, 12.5, t.text_muted);
         }
     } else {
-        unavailable_half(p, nx, "Network", res.net_source);
+        unavailable_half(p, nx, "Network", res.net_source, res.net_reason.as_deref());
     }
     // ---- Disk half ----
     if res.disk_source.is_available() {
@@ -1317,14 +1346,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ],
             t.border.with_alpha(90),
         );
-        text.draw(
-            p,
-            "DISKS (whole devices + partitions)",
-            dx,
-            ty,
-            12.0,
-            t.text_muted,
-        );
+        text.draw(p, "DISKS", dx, ty, 12.0, t.text_muted);
         text.draw_right(
             p,
             "read / write \u{b7} busy \u{b7} total",
@@ -1374,7 +1396,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
         }
     } else {
-        unavailable_half(p, dx, "Disk", res.disk_source);
+        unavailable_half(p, dx, "Disk", res.disk_source, res.disk_reason.as_deref());
     }
     text.draw(
         p,
@@ -2003,6 +2025,22 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.res_snap = ResourceSnapshot {
                 net_source: CounterSource::UnsupportedPlatform,
                 disk_source: CounterSource::UnsupportedPlatform,
+                ..Default::default()
+            };
+            app.resources = ResourceTracker::new();
+            app.resources.update(&app.res_snap, 1.0);
+        }
+        Ok("io-unreadable") => {
+            app.tab = TabChoice::Resource;
+            app.res_snap = ResourceSnapshot {
+                net_source: CounterSource::Unreadable,
+                disk_source: CounterSource::Unreadable,
+                net_reason: Some("GetIfTable2 failed: Windows error 8".into()),
+                disk_reason: Some(
+                    "PhysicalDrive1: open failed: Windows error 5 \
+                     (partial disk total not shown)"
+                        .into(),
+                ),
                 ..Default::default()
             };
             app.resources = ResourceTracker::new();
