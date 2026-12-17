@@ -77,6 +77,15 @@ pub struct DocumentInfo {
     pub annotation_count: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub mime: Option<String>,
+    pub size: usize,
+    pub error: Option<String>,
+}
+
 pub struct AgentApi {
     pub document: Document,
     pub view: ViewState,
@@ -231,7 +240,7 @@ impl AgentApi {
                 "Title/pages/annotation count",
                 self.permissions.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             mk(
                 "search",
@@ -282,6 +291,24 @@ impl AgentApi {
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
+            ),
+            mk(
+                "list_attachments",
+                "Embedded-file names/sizes (metadata)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "extract_attachment",
+                "Read one embedded file's bytes (audited)",
+                self.permissions.can_read_text,
+                false,
+                if self.permissions.can_read_text {
+                    "allowed, audited".into()
+                } else {
+                    "permission denied: needs can_read_text".into()
+                },
             ),
             mk(
                 "save_annotations",
@@ -502,6 +529,74 @@ impl AgentApi {
         }
     }
 
+    /// Embedded-file metadata (names, sizes, types).
+    /// Metadata only: no bytes leave through this call.
+    pub fn list_attachments(&self) -> Result<Vec<AttachmentInfo>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the document".into());
+        }
+        Ok(self
+            .document
+            .embedded_files()
+            .iter()
+            .map(|f| AttachmentInfo {
+                name: f.name.clone(),
+                description: f.description.clone(),
+                mime: f.mime.clone(),
+                size: f.data.len(),
+                error: f.error.clone(),
+            })
+            .collect())
+    }
+
+    /// One embedded file's decoded bytes. Content
+    /// disclosure, so it needs `can_read_text` and is
+    /// audited (index + byte count, never the name or
+    /// contents). No file is written; the caller decides
+    /// what to do with the bytes.
+    pub fn extract_attachment(&mut self, index: usize, now: i64) -> Result<Vec<u8>, String> {
+        if !self.permissions.can_read_text {
+            self.log(
+                now,
+                "extract_attachment",
+                "refused: needs can_read_text".into(),
+                false,
+                "no bytes disclosed",
+            );
+            return Err("permission denied: needs can_read_text".into());
+        }
+        let Some(file) = self.document.embedded_files().get(index) else {
+            self.log(
+                now,
+                "extract_attachment",
+                format!("index {index} out of range"),
+                false,
+                "no bytes disclosed",
+            );
+            return Err(format!("attachment {index} out of range"));
+        };
+        if let Some(error) = &file.error {
+            let error = error.clone();
+            self.log(
+                now,
+                "extract_attachment",
+                format!("index {index}: {error}"),
+                false,
+                "no bytes disclosed",
+            );
+            return Err(error);
+        }
+        let data = file.data.clone();
+        self.log(
+            now,
+            "extract_attachment",
+            format!("index {index}, {} bytes", data.len()),
+            true,
+            "bytes disclosed to caller; nothing written",
+        );
+        Ok(data)
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -556,5 +651,31 @@ mod tests {
         assert!(api.remove_annotation(id, false, 204).is_err());
         api.remove_annotation(id, true, 205).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachments_metadata_free_bytes_gated() {
+        let doc = Document::open_bytes(&crate::sample::attachments_sample_pdf()).unwrap();
+        let mut api = AgentApi::new(
+            doc,
+            AnnotationStore::new(),
+            None,
+            AgentPermissions::default(),
+        );
+        let listed = api.list_attachments().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|a| a.error.is_none() && a.size > 0));
+        // Bytes are content: refused without can_read_text.
+        assert!(api.extract_attachment(0, 100).is_err());
+        api.permissions.can_read_text = true;
+        let bytes = api.extract_attachment(0, 101).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(api.extract_attachment(99, 102).is_err());
+        assert_eq!(api.audit().len(), 3);
+        // Audit never carries names or contents.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("notes") && !e.detail.contains("crabs")));
     }
 }

@@ -487,11 +487,11 @@ mod tests {
 
     #[test]
     fn planned_app_cannot_install() {
-        let planned = builtin_catalog()
-            .apps
-            .into_iter()
-            .find(|a| a.availability == Availability::Planned)
-            .unwrap();
+        // No builtin entry is Planned any more (whole suite is
+        // built); construct the roadmap shape directly.
+        let mut planned = entry();
+        planned.availability = Availability::Planned;
+        planned.version = None;
         let plan = build_install_plan(&planned, &InstallState::NotInstalled, None, false);
         assert!(!plan.can_proceed_real && !plan.simulated_only);
         assert_eq!(plan.steps[0].status, PlanStepStatus::Blocked);

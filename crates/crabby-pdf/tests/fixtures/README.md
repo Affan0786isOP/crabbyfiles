@@ -72,6 +72,11 @@ by tests, not producer interop proof.
 
 ## Optional-content (layers) cross-check fixtures
 
+- `crabby-attachments.pdf` — `sample::attachments_sample_pdf()`
+  output: two embedded files (`notes.txt` FlateDecode,
+  `data.csv` raw, one nested in a name-tree `/Kids` subtree).
+  Poppler `pdfdetach -list` agrees (2 files) and
+  `pdfdetach -saveall` extracts byte-identical contents.
 - `crabby-layers.pdf`, `crabby-layers-context.pdf` — the
   generated layered and context-managed-layers samples
   (`sample::layered_sample_pdf` /
