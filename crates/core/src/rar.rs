@@ -126,14 +126,23 @@
 //! sub-allocator whose layout decides model restarts) driven
 //! by RAR's carry-less range decoder, with the escape symbol
 //! dispatching literal-escape, new-block (switching between
-//! PPMd and LZ mid-file), end-of-file, match and run codes; a
-//! VM filter reached through an escape still refuses by name.
+//! PPMd and LZ mid-file), end-of-file, match, run and
+//! VM-filter codes (escape 3 carries the same descriptor
+//! bytes as the LZ symbol, each a PPMd symbol).
 //! LZ-stream VM filters (symbol 257) parse their descriptor
 //! (program list persists across solid entries) and the
-//! standard delta/E8/E8E9/RGB/audio programs run natively,
-//! applied in-stream once their block is written so later
-//! matches copy filtered bytes; Itanium and custom programs
-//! refuse by name, as does a block reaching past the entry.
+//! standard delta/E8/E8E9/RGB/audio/Itanium programs run
+//! natively, applied in-stream once their block is written
+//! so later matches copy filtered bytes; a custom program
+//! runs through a bounded interpreter subset (masked
+//! 256 KiB memory, flags, stack and control flow, in-place
+//! block output, static user global area; the `print`
+//! opcode, dynamic new-block output, oversized blocks and
+//! the instruction cap refuse by name). A filter block lying
+//! wholly in a later solid entry (compressed or stored)
+//! carries over and applies there; a block overlapping an
+//! entry boundary, or never landing in a later solid entry,
+//! refuses by name rather than half-applying.
 //! This follows the behaviour of libarchive's BSD-licensed RAR
 //! reader and Shkarin's/Pavlov's public-domain PPMd variant H;
 //! the UnRAR source was not used. PPMd fixtures are spec-built
@@ -174,9 +183,9 @@
 //! unpack versions (15/20/26) stay `Unsupported` even with the
 //! password. A wrong password on a compressed entry surfaces as
 //! wrong-password-or-corrupt (the decrypted stream fails to
-//! unpack or its CRC fails), except that a non-standard VM
-//! filter inside a correctly decrypted stream still reports
-//! `Unsupported`.
+//! unpack or its CRC fails), except that a VM filter outside
+//! the interpreter subset inside a correctly decrypted
+//! stream still reports `Unsupported`.
 
 //!
 //! Header-detectable refusals (unknown/reserved
@@ -185,15 +194,17 @@
 //! [`RarEntry::unsupported_reason`] before any decoding, in the
 //! list, read, integrity-test and extract paths alike;
 //! VM-filter commands are only detectable inside the packed
-//! stream: standard programs run, Itanium/custom ones refuse
-//! by name when reached and no partial output is returned or
+//! stream: standard programs and the custom interpreter
+//! subset run, anything outside the subset refuses by name
+//! when reached and no partial output is returned or
 //! written. An archive-level solid flag
 //! (RAR5 main header / RAR4 MHD_SOLID) also marks every entry
 //! after the first data entry solid, even if a writer omitted
 //! the per-file solid flag there.
 //!
-//! Honest limits: Itanium/custom VM-filter programs and one
-//! reached through a PPMd escape, RAR4 compressed
+//! Honest limits: VM-filter programs outside the custom
+//! interpreter subset, a filter block overlapping an entry
+//! boundary, RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
 //! 1.5/2.x algorithms) and RAR 7.0 algorithm-version-1 entries
 //! still list with full metadata; reading one
@@ -417,8 +428,9 @@ impl RarEntry {
     /// split-volume vs unsplit entries in both generations.
     /// `None` does not promise the packed stream decodes: a
     /// RAR4 VM-filter command is only visible inside the
-    /// stream (standard programs run; Itanium/custom refuse
-    /// by name at read time), and
+    /// stream (standard programs and the custom interpreter
+    /// subset run; outside the subset refuses by name at read
+    /// time), and
     /// a decryptable encrypted entry still needs its password
     /// (password-required is not unsupported). Stored entries
     /// at recognized old unpack versions have no reason
@@ -631,9 +643,10 @@ impl RarEntry {
     /// True when this entry's bytes can be read: stored, a
     /// RAR5 algorithm-version-0 compressed entry, or a
     /// RAR4 unpack-version-29 compressed entry, solid included
-    /// (its read rebuilds the chain; an Itanium/custom VM
-    /// filter inside such an entry still refuses at read
-    /// time); unencrypted, not a link, and every
+    /// (its read rebuilds the chain; a VM filter outside the
+    /// custom interpreter subset inside such an entry still
+    /// refuses at read time); unencrypted, not a link, and
+    /// every
     /// fragment present (use [`read_rar_entry`] for a
     /// single-volume listing, [`read_rar_entry_volumes`] /
     /// [`RarVolumeSet::read_entry`] for a merged multi-volume
@@ -657,9 +670,10 @@ impl RarEntry {
     /// stored entries unpack version 29+ — the AES generation,
     /// older versions used other ciphers — compressed entries
     /// exactly unpack version 29, the only compressed
-    /// algorithm the reader decodes). An Itanium/custom VM
-    /// filter is only detectable after decryption and refuses
-    /// then. The password-aware readers still verify the
+    /// algorithm the reader decodes). A VM filter outside
+    /// the custom interpreter subset is only detectable after
+    /// decryption and refuses then. The password-aware
+    /// readers still verify the
     /// RAR5 password check value (when present) and the data
     /// CRC before returning bytes.
     pub fn is_decryptable(&self) -> bool {
@@ -2682,10 +2696,14 @@ fn copy_match(
 // codes, distance cache and low-distance repeats. Written from
 // that behaviour, not from UnRAR. Standard VM-filter programs
 // (delta/E8/E8E9/RGB/audio, identified by code fingerprint)
-// run natively, as they do there; Itanium/custom programs
-// refuse by name. PPMd blocks (below) decode through the
-// variant-H context model; only a VM filter reached through
-// a PPMd escape refuses.
+// run natively, as they do there; the Itanium standard
+// program also runs natively (IA-64 bundle branch-offset
+// translation, hand-fixture verified, no WinRAR interop
+// claimed) and a custom program runs through a bounded
+// interpreter subset (published RarVM architecture; outside
+// the subset refuses by name). PPMd blocks (below) decode
+// through the variant-H context model, VM filters included
+// (escape 3).
 
 // ---------- PPMd variant H, stage 1: block header + coder ----------
 //
@@ -4174,6 +4192,10 @@ struct Rar4State {
     /// most recently used program index.
     vm_programs: Vec<VmProgram>,
     vm_last_program: usize,
+    /// VM filters declared in an earlier solid entry whose
+    /// block lies wholly in a later entry, with `start`
+    /// relative to the next entry's first byte.
+    vm_pending: Vec<VmFilter>,
     /// The next entry's stream starts with a block header
     /// (true initially, after a PPMd file, and whenever the
     /// previous LZ file's end marker promised new tables;
@@ -4196,6 +4218,7 @@ impl Default for Rar4State {
             ppmd_escape: 2,
             vm_programs: Vec::new(),
             vm_last_program: 0,
+            vm_pending: Vec::new(),
             need_tables: true,
         }
     }
@@ -4204,25 +4227,36 @@ impl Default for Rar4State {
 /// One RAR4 VM program declared in the stream, identified by
 /// the standard-filter fingerprint (code length in the high
 /// word, CRC-32 of the code bytes in the low word) exactly as
-/// libarchive's BSD RAR reader identifies them. Only the
-/// standard programs WinRAR emits are run, natively; any
-/// other program refuses by name.
-#[derive(Clone, Copy)]
+/// libarchive's BSD RAR reader identifies them. The standard
+/// programs run natively; a custom program's bytecode (after
+/// its XOR checksum byte) and user global area are retained
+/// so the bounded interpreter subset can run it and a reused
+/// program keeps its static state.
+#[derive(Clone)]
 struct VmProgram {
     fingerprint: u64,
     old_block_length: u32,
     usage_count: u32,
+    code: Vec<u8>,
+    global: Vec<u8>,
 }
 
 /// A declared VM filter over this entry's output: `start`/`len`
 /// address the entry's unfiltered bytes (matches keep reading
 /// those; the transform is applied to a copy at the end, in
 /// declaration order, so chained filters see earlier output).
+/// `code`/`global` snapshot the program for the custom
+/// interpreter; `program` indexes the chain's program list so
+/// its static global area can be written back after a run.
+#[derive(Clone)]
 struct VmFilter {
     fingerprint: u64,
     start: usize,
     len: usize,
     registers: [u32; 8],
+    code: Vec<u8>,
+    global: Vec<u8>,
+    program: usize,
 }
 
 const VM_FP_DELTA: u64 = 0x1D_0E06_077D;
@@ -4251,12 +4285,22 @@ fn vm_number(reader: &mut BitReader) -> u32 {
     }
 }
 
-/// Parse one VM-filter descriptor (the bytes after the 257
-/// symbol: a flags byte whose low 3 bits encode the descriptor
-/// length, then that many descriptor bytes, all raw bits in
-/// the LZ stream). `write_pos` is this entry's decoded length
-/// so far; the filter block starts at `write_pos` plus the
-/// descriptor's delta (plus 258 when flag 0x40 is set).
+/// Descriptor length from a VM-filter flags byte's low 3
+/// bits, reading the extended forms through `next_byte`.
+fn vm_descriptor_length(flags: u8, next_byte: &mut dyn FnMut() -> Result<u8>) -> Result<usize> {
+    let length = (flags & 0x07) as usize + 1;
+    Ok(if length == 7 {
+        next_byte()? as usize + 7
+    } else if length == 8 {
+        ((next_byte()? as usize) << 8) | next_byte()? as usize
+    } else {
+        length
+    })
+}
+
+/// Parse one VM-filter descriptor from the LZ stream (symbol
+/// 257: a flags byte whose low 3 bits encode the descriptor
+/// length, then that many descriptor bytes, all raw bits).
 fn parse_vm_filter(
     reader: &mut BitReader,
     write_pos: usize,
@@ -4264,21 +4308,29 @@ fn parse_vm_filter(
     state: &mut Rar4State,
 ) -> Result<VmFilter> {
     let flags = reader.bits(8) as u8;
-    let mut length = (flags & 0x07) as usize + 1;
-    if length == 7 {
-        length = reader.bits(8) as usize + 7;
-    } else if length == 8 {
-        length = ((reader.bits(8) as usize) << 8) | reader.bits(8) as usize;
-    }
+    let length = vm_descriptor_length(flags, &mut || Ok(reader.bits(8) as u8))?;
     if reader.pos + length * 8 > reader.data.len() * 8 {
         return Err(ArchiveError::Invalid("rar4 VM filter descriptor truncated"));
     }
-    let mut bytes = Vec::with_capacity(length);
-    for _ in 0..length {
-        bytes.push(reader.bits(8) as u8);
-    }
+    let bytes: Vec<u8> = (0..length).map(|_| reader.bits(8) as u8).collect();
+    parse_vm_descriptor(flags, &bytes, write_pos, dict_size, state)
+}
+
+/// Parse a VM-filter descriptor body (shared by the LZ symbol
+/// and the PPMd escape, which carry the same flags byte and
+/// descriptor bytes, the latter as PPMd symbols). `write_pos`
+/// is this entry's decoded length so far; the filter block
+/// starts at `write_pos` plus the descriptor's delta (plus
+/// 258 when flag 0x40 is set).
+fn parse_vm_descriptor(
+    flags: u8,
+    bytes: &[u8],
+    write_pos: usize,
+    dict_size: u32,
+    state: &mut Rar4State,
+) -> Result<VmFilter> {
     let mut br = BitReader {
-        data: &bytes,
+        data: bytes,
         pos: 0,
     };
     let total_bits = bytes.len() * 8;
@@ -4304,7 +4356,7 @@ fn parse_vm_filter(
             "rar4 VM filter program number out of range",
         ));
     }
-    let existing = state.vm_programs.get(num).copied();
+    let existing = state.vm_programs.get(num).cloned();
     if let Some(prog) = state.vm_programs.get_mut(num) {
         prog.usage_count += 1;
     }
@@ -4315,7 +4367,7 @@ fn parse_vm_filter(
     let block_length = if flags & 0x20 != 0 {
         vm_number(&mut br)
     } else {
-        existing.map(|p| p.old_block_length).unwrap_or(0)
+        existing.as_ref().map(|p| p.old_block_length).unwrap_or(0)
     };
     if dict_size != 0 && block_length > dict_size {
         return Err(ArchiveError::Invalid(
@@ -4325,7 +4377,7 @@ fn parse_vm_filter(
     let mut registers = [0u32; 8];
     registers[3] = 0x3C000; // system global address
     registers[4] = block_length;
-    registers[5] = existing.map(|p| p.usage_count + 1).unwrap_or(0);
+    registers[5] = existing.as_ref().map(|p| p.usage_count + 1).unwrap_or(0);
     registers[7] = 0x40000; // VM memory size
     if flags & 0x10 != 0 {
         let mask = br.bits(7);
@@ -4335,8 +4387,8 @@ fn parse_vm_filter(
             }
         }
     }
-    let fingerprint = match existing {
-        Some(prog) => prog.fingerprint,
+    let (fingerprint, code) = match &existing {
+        Some(prog) => (prog.fingerprint, prog.code.clone()),
         None => {
             let code_len = vm_number(&mut br) as usize;
             if code_len == 0 || code_len > 0x10000 {
@@ -4357,24 +4409,33 @@ fn parse_vm_filter(
                 fingerprint,
                 old_block_length: block_length,
                 usage_count: 0,
+                code: code[1..].to_vec(),
+                global: Vec::new(),
             });
-            fingerprint
+            (fingerprint, code[1..].to_vec())
         }
     };
     if let Some(prog) = state.vm_programs.get_mut(num) {
         prog.old_block_length = block_length;
     }
+    let mut global = existing
+        .as_ref()
+        .map(|p| p.global.clone())
+        .unwrap_or_default();
     if flags & 0x08 != 0 {
         // User global data: bounded, carried for the program;
-        // the native standard filters do not read it.
+        // the native standard filters do not read it, the
+        // custom interpreter places it after the fixed global
+        // area and keeps it as the program's static state.
         let global_len = vm_number(&mut br) as usize;
         if global_len > 0x2000 - 0x40 {
             return Err(ArchiveError::Invalid(
                 "rar4 VM filter global data too large",
             ));
         }
-        for _ in 0..global_len {
-            br.bits(8);
+        global = (0..global_len).map(|_| br.bits(8) as u8).collect();
+        if let Some(prog) = state.vm_programs.get_mut(num) {
+            prog.global = global.clone();
         }
     }
     if br.pos > total_bits {
@@ -4385,15 +4446,516 @@ fn parse_vm_filter(
         start,
         len: block_length as usize,
         registers,
+        code,
+        global,
+        program: num,
     })
 }
 
-/// Apply one standard VM filter to `out[start..start+len]`,
+/// One decoded custom VM instruction. Operand encoding follows
+/// the published RarVM architecture (rarvmtools documentation):
+/// a register operand is `1` + 3-bit register, an immediate is
+/// `00` + a [`vm_number`], and a memory operand is `01` then
+/// `0` + 3-bit base register (`[reg]`), `11` + number (direct
+/// `[#addr]`), or `10` + 3-bit base register + number
+/// (`[reg+#disp]`). Jump/call targets are prepared-instruction
+/// indices; a target outside the program ends execution, as
+/// does falling off the end or a top-level `ret`.
+#[derive(Clone, Copy)]
+enum VmOperand {
+    Reg(u8),
+    Imm(u32),
+    Mem { base: Option<u8>, disp: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct VmInstr {
+    op: u8,
+    byte: bool,
+    a: Option<VmOperand>,
+    b: Option<VmOperand>,
+}
+
+fn vm_operand(reader: &mut BitReader) -> VmOperand {
+    if reader.bits(1) == 1 {
+        VmOperand::Reg(reader.bits(3) as u8)
+    } else if reader.bits(1) == 0 {
+        VmOperand::Imm(vm_number(reader))
+    } else if reader.bits(1) == 0 {
+        VmOperand::Mem {
+            base: Some(reader.bits(3) as u8),
+            disp: 0,
+        }
+    } else if reader.bits(1) == 1 {
+        VmOperand::Mem {
+            base: None,
+            disp: vm_number(reader),
+        }
+    } else {
+        let base = reader.bits(3) as u8;
+        VmOperand::Mem {
+            base: Some(base),
+            disp: vm_number(reader),
+        }
+    }
+}
+
+/// Decode a custom program's bytecode (after its XOR checksum
+/// byte) into prepared instructions. A trailing partial
+/// instruction (byte padding) is dropped; executing into it
+/// simply ends the program.
+fn vm_decode(code: &[u8]) -> Vec<VmInstr> {
+    // Opcode order: mov cmp add sub jz jnz inc dec jmp xor and
+    // or test js jns jb jbe ja jae push pop call ret not shl
+    // shr sar neg pusha popa pushf popf movzx movsx xchg mul
+    // div adc sbb print.
+    const BYTE_MODE: [bool; 40] = [
+        true, true, true, true, false, false, true, true, false, true, true, true, true, false,
+        false, false, false, false, false, false, false, false, false, true, true, true, true,
+        true, false, false, false, false, false, false, true, true, true, true, true, false,
+    ];
+    const TWO_OP: [bool; 40] = [
+        true, true, true, true, false, false, false, false, false, true, true, true, true, false,
+        false, false, false, false, false, false, false, false, false, false, true, true, true,
+        false, false, false, false, false, true, true, true, true, true, true, true, false,
+    ];
+    const ONE_OP: [bool; 40] = [
+        false, false, false, false, true, true, true, true, true, false, false, false, false, true,
+        true, true, true, true, true, true, true, true, false, true, false, false, false, true,
+        false, false, false, false, false, false, false, false, false, false, false, false,
+    ];
+    let mut reader = BitReader { data: code, pos: 0 };
+    let total_bits = code.len() * 8;
+    let mut instrs = Vec::new();
+    while reader.pos + 4 <= total_bits {
+        let start = reader.pos;
+        // Opcodes 0-7: a 0 bit + 3-bit opcode. Opcodes
+        // 8-39: a 1 bit + 5-bit (opcode - 8).
+        let op = if reader.bits(1) == 0 {
+            reader.bits(3) as u8
+        } else {
+            reader.bits(5) as u8 + 8
+        };
+        let byte = BYTE_MODE[op as usize] && reader.bits(1) == 1;
+        let (a, b) = if TWO_OP[op as usize] {
+            let a = vm_operand(&mut reader);
+            let b = vm_operand(&mut reader);
+            (Some(a), Some(b))
+        } else if ONE_OP[op as usize] {
+            (Some(vm_operand(&mut reader)), None)
+        } else {
+            (None, None)
+        };
+        if reader.pos > total_bits {
+            // Padding decoded as a partial instruction.
+            let _ = start;
+            break;
+        }
+        instrs.push(VmInstr { op, byte, a, b });
+    }
+    instrs
+}
+
+/// Run a custom VM program over the filter block, in place at
+/// VM address 0 of the masked 0x40000-byte address space, with
+/// the user global data at 0x3C040 (after the 0x40-byte fixed
+/// global area) and the stack growing down from r7. This is a
+/// bounded subset, hand-fixture verified with no WinRAR
+/// interop claimed: writing the fixed global area (the
+/// dynamic new-block position/size output convention), the
+/// `print` opcode, a block over 0x3C000 bytes, and execution
+/// past 25,000,000 instructions refuse by name with no partial
+/// output. Returns the user global area after execution, so a
+/// reused program keeps its static state.
+fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8>> {
+    const MEM_SIZE: usize = 0x40000;
+    const GLOBAL: usize = 0x3C000;
+    const USER_GLOBAL: usize = GLOBAL + 0x40;
+    const USER_GLOBAL_LEN: usize = 0x2000 - 0x40;
+    let (start, len) = (filter.start, filter.len);
+    if len > GLOBAL {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM custom program block over 0x3c000 bytes (interpreter subset limit)",
+        ));
+    }
+    if filter.code.is_empty() {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM custom program without retained code",
+        ));
+    }
+    let instrs = vm_decode(&filter.code);
+    let mut mem = vec![0u8; MEM_SIZE];
+    mem[..len].copy_from_slice(&raw[start..start + len]);
+    let global_len = filter.global.len().min(USER_GLOBAL_LEN);
+    mem[USER_GLOBAL..USER_GLOBAL + global_len].copy_from_slice(&filter.global[..global_len]);
+    let mut regs = filter.registers;
+    let (mut zf, mut cf, mut sf) = (false, false, false);
+    let mut ip = 0usize;
+    let mut call_depth = 0usize;
+    let mut executed = 0u32;
+
+    fn addr(regs: &[u32; 8], op: VmOperand) -> usize {
+        match op {
+            VmOperand::Mem { base, disp } => {
+                let base = base.map(|r| regs[r as usize]).unwrap_or(0);
+                (base.wrapping_add(disp) & 0x3_FFFF) as usize
+            }
+            _ => 0,
+        }
+    }
+    fn read(mem: &[u8], regs: &[u32; 8], op: VmOperand, byte: bool) -> u32 {
+        let value = match op {
+            VmOperand::Reg(r) => regs[r as usize],
+            VmOperand::Imm(v) => v,
+            VmOperand::Mem { .. } => {
+                let at = addr(regs, op);
+                if byte {
+                    u32::from(mem[at])
+                } else {
+                    u32::from_le_bytes([
+                        mem[at],
+                        mem[(at + 1) & 0x3_FFFF],
+                        mem[(at + 2) & 0x3_FFFF],
+                        mem[(at + 3) & 0x3_FFFF],
+                    ])
+                }
+            }
+        };
+        if byte {
+            value & 0xFF
+        } else {
+            value
+        }
+    }
+    fn write(
+        mem: &mut [u8],
+        regs: &mut [u32; 8],
+        op: VmOperand,
+        byte: bool,
+        value: u32,
+    ) -> Result<()> {
+        match op {
+            VmOperand::Reg(r) => {
+                if byte {
+                    regs[r as usize] = (regs[r as usize] & !0xFF) | (value & 0xFF);
+                } else {
+                    regs[r as usize] = value;
+                }
+                Ok(())
+            }
+            VmOperand::Imm(_) => Err(ArchiveError::Invalid(
+                "rar4 VM custom program writes an immediate operand",
+            )),
+            VmOperand::Mem { .. } => {
+                let at = addr(regs, op);
+                let count = if byte { 1 } else { 4 };
+                for i in 0..count {
+                    let pos = (at + i) & 0x3_FFFF;
+                    if (GLOBAL..USER_GLOBAL).contains(&pos) {
+                        return Err(ArchiveError::Unsupported(
+                            "rar4 VM custom program dynamic output block (fixed global area write; interpreter subset)",
+                        ));
+                    }
+                    mem[pos] = (value >> (8 * i)) as u8;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    while ip < instrs.len() {
+        executed += 1;
+        if executed > 25_000_000 {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM custom program instruction limit (interpreter subset cap)",
+            ));
+        }
+        let instr = instrs[ip];
+        let byte = instr.byte;
+        let mask: u32 = if byte { 0xFF } else { 0xFFFF_FFFF };
+        let sign: u32 = if byte { 0x80 } else { 0x8000_0000 };
+        let set_zs = |value: u32, zf: &mut bool, sf: &mut bool| {
+            *zf = value & mask == 0;
+            *sf = value & sign != 0;
+        };
+        let mut next = ip + 1;
+        match instr.op {
+            // mov
+            0 => {
+                let value = read(&mem, &regs, instr.b.unwrap(), byte);
+                write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
+            }
+            // cmp / test
+            1 | 12 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let b = read(&mem, &regs, instr.b.unwrap(), byte);
+                if instr.op == 1 {
+                    cf = a < b;
+                    let value = a.wrapping_sub(b) & mask;
+                    set_zs(value, &mut zf, &mut sf);
+                } else {
+                    cf = false;
+                    set_zs(a & b, &mut zf, &mut sf);
+                }
+            }
+            // add / adc / sub / sbb / xor / and / or
+            2 | 37 | 3 | 38 | 9 | 10 | 11 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let b = read(&mem, &regs, instr.b.unwrap(), byte);
+                let value = match instr.op {
+                    2 | 37 => {
+                        let carry = u32::from(instr.op == 37 && cf);
+                        let sum = u64::from(a) + u64::from(b) + u64::from(carry);
+                        cf = sum > u64::from(mask);
+                        sum as u32 & mask
+                    }
+                    3 | 38 => {
+                        let borrow = u32::from(instr.op == 38 && cf);
+                        cf = u64::from(a) < u64::from(b) + u64::from(borrow);
+                        a.wrapping_sub(b).wrapping_sub(borrow) & mask
+                    }
+                    9 => {
+                        cf = false;
+                        a ^ b
+                    }
+                    10 => {
+                        cf = false;
+                        a & b
+                    }
+                    _ => {
+                        cf = false;
+                        a | b
+                    }
+                };
+                set_zs(value, &mut zf, &mut sf);
+                write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
+            }
+            // jz jnz jmp js jns jb jbe ja jae
+            4 | 5 | 8 | 13 | 14 | 15 | 16 | 17 | 18 => {
+                let take = match instr.op {
+                    4 => zf,
+                    5 => !zf,
+                    8 => true,
+                    13 => sf,
+                    14 => !sf,
+                    15 => cf,
+                    16 => cf || zf,
+                    17 => !cf && !zf,
+                    _ => !cf,
+                };
+                if take {
+                    next = read(&mem, &regs, instr.a.unwrap(), false) as usize;
+                }
+            }
+            // inc / dec (carry preserved)
+            6 | 7 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let value = if instr.op == 6 {
+                    a.wrapping_add(1) & mask
+                } else {
+                    a.wrapping_sub(1) & mask
+                };
+                set_zs(value, &mut zf, &mut sf);
+                write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
+            }
+            // push
+            19 => {
+                let value = read(&mem, &regs, instr.a.unwrap(), false);
+                regs[7] = regs[7].wrapping_sub(4);
+                let at = VmOperand::Mem {
+                    base: Some(7),
+                    disp: 0,
+                };
+                write(&mut mem, &mut regs, at, false, value)?;
+            }
+            // pop
+            20 => {
+                let at = VmOperand::Mem {
+                    base: Some(7),
+                    disp: 0,
+                };
+                let value = read(&mem, &regs, at, false);
+                regs[7] = regs[7].wrapping_add(4);
+                write(&mut mem, &mut regs, instr.a.unwrap(), false, value)?;
+            }
+            // call
+            21 => {
+                let target = read(&mem, &regs, instr.a.unwrap(), false) as usize;
+                regs[7] = regs[7].wrapping_sub(4);
+                let at = VmOperand::Mem {
+                    base: Some(7),
+                    disp: 0,
+                };
+                write(&mut mem, &mut regs, at, false, (ip + 1) as u32)?;
+                call_depth += 1;
+                next = target;
+            }
+            // ret
+            22 => {
+                if call_depth == 0 {
+                    break;
+                }
+                call_depth -= 1;
+                let at = VmOperand::Mem {
+                    base: Some(7),
+                    disp: 0,
+                };
+                next = read(&mem, &regs, at, false) as usize;
+                regs[7] = regs[7].wrapping_add(4);
+            }
+            // not / neg
+            23 | 27 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let value = if instr.op == 23 {
+                    !a & mask
+                } else {
+                    cf = a != 0;
+                    a.wrapping_neg() & mask
+                };
+                if instr.op == 27 {
+                    set_zs(value, &mut zf, &mut sf);
+                }
+                write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
+            }
+            // shl / shr / sar
+            24 | 25 | 26 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let count = read(&mem, &regs, instr.b.unwrap(), false) & 31;
+                if count != 0 {
+                    let value = match instr.op {
+                        24 => {
+                            cf = if byte {
+                                count <= 8 && (a >> (8 - count)) & 1 != 0
+                            } else {
+                                (a >> (32 - count)) & 1 != 0
+                            };
+                            (a << count) & mask
+                        }
+                        25 => {
+                            cf = (a >> (count - 1)) & 1 != 0;
+                            (a >> count) & mask
+                        }
+                        _ => {
+                            cf = (a >> (count - 1)) & 1 != 0;
+                            if byte {
+                                ((a as u8 as i8) >> count) as u8 as u32
+                            } else {
+                                ((a as i32) >> count) as u32
+                            }
+                        }
+                    };
+                    set_zs(value, &mut zf, &mut sf);
+                    write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
+                }
+            }
+            // pusha / popa
+            28 => {
+                let saved = regs;
+                for value in saved {
+                    regs[7] = regs[7].wrapping_sub(4);
+                    let at = VmOperand::Mem {
+                        base: Some(7),
+                        disp: 0,
+                    };
+                    write(&mut mem, &mut regs, at, false, value)?;
+                }
+            }
+            29 => {
+                let mut restored = [0u32; 8];
+                for slot in restored.iter_mut().rev() {
+                    let at = VmOperand::Mem {
+                        base: Some(7),
+                        disp: 0,
+                    };
+                    *slot = read(&mem, &regs, at, false);
+                    regs[7] = regs[7].wrapping_add(4);
+                }
+                regs = restored;
+            }
+            // pushf / popf (x86 flag bit positions)
+            30 => {
+                let value = u32::from(cf) | (u32::from(zf) << 6) | (u32::from(sf) << 7);
+                regs[7] = regs[7].wrapping_sub(4);
+                let at = VmOperand::Mem {
+                    base: Some(7),
+                    disp: 0,
+                };
+                write(&mut mem, &mut regs, at, false, value)?;
+            }
+            31 => {
+                let at = VmOperand::Mem {
+                    base: Some(7),
+                    disp: 0,
+                };
+                let value = read(&mem, &regs, at, false);
+                regs[7] = regs[7].wrapping_add(4);
+                cf = value & 1 != 0;
+                zf = value & 0x40 != 0;
+                sf = value & 0x80 != 0;
+            }
+            // movzx / movsx (byte source, dword destination)
+            32 | 33 => {
+                let value = read(&mem, &regs, instr.b.unwrap(), true);
+                let value = if instr.op == 33 {
+                    i32::from(value as u8 as i8) as u32
+                } else {
+                    value
+                };
+                write(&mut mem, &mut regs, instr.a.unwrap(), false, value)?;
+            }
+            // xchg
+            34 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let b = read(&mem, &regs, instr.b.unwrap(), byte);
+                write(&mut mem, &mut regs, instr.a.unwrap(), byte, b)?;
+                write(&mut mem, &mut regs, instr.b.unwrap(), byte, a)?;
+            }
+            // mul / div
+            35 | 36 => {
+                let a = read(&mem, &regs, instr.a.unwrap(), byte);
+                let b = read(&mem, &regs, instr.b.unwrap(), byte);
+                let value = if instr.op == 35 {
+                    let product = u64::from(a) * u64::from(b);
+                    cf = product > u64::from(mask);
+                    product as u32 & mask
+                } else {
+                    if b == 0 {
+                        return Err(ArchiveError::Invalid(
+                            "rar4 VM custom program divides by zero",
+                        ));
+                    }
+                    cf = false;
+                    a / b
+                };
+                set_zs(value, &mut zf, &mut sf);
+                write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
+            }
+            // print
+            39 => {
+                return Err(ArchiveError::Unsupported(
+                    "rar4 VM custom program print opcode (interpreter subset)",
+                ));
+            }
+            _ => {
+                return Err(ArchiveError::Invalid(
+                    "rar4 VM custom program opcode out of range",
+                ));
+            }
+        }
+        ip = next;
+    }
+    out[start..start + len].copy_from_slice(&mem[..len]);
+    Ok(mem[USER_GLOBAL..USER_GLOBAL + USER_GLOBAL_LEN].to_vec())
+}
+
+/// Apply one VM filter to `out[start..start+len]`,
 /// reading the unfiltered `raw` bytes (the same range, before
 /// this filter; chained filters pass the previous output as
-/// both). Delta/E8/E8E9/RGB/audio run natively; Itanium and
-/// custom programs refuse by name.
-fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> {
+/// both). Delta/E8/E8E9/RGB/audio/Itanium run natively; a
+/// custom program runs through the bounded interpreter
+/// subset, whose user global area is returned for write-back
+/// to the program list (standard filters return `None`).
+fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Option<Vec<u8>>> {
     let (start, len) = (filter.start, filter.len);
     match filter.fingerprint {
         VM_FP_DELTA => {
@@ -4412,7 +4974,7 @@ fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> 
                     dest += channels;
                 }
             }
-            Ok(())
+            Ok(None)
         }
         VM_FP_E8 | VM_FP_E8E9 => {
             if len > 0x3C000 || len <= 4 {
@@ -4439,7 +5001,7 @@ fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> 
                     i += 4;
                 }
             }
-            Ok(())
+            Ok(None)
         }
         VM_FP_RGB => {
             let stride = filter.registers[0] as usize;
@@ -4466,10 +5028,9 @@ fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> 
                         };
                         let delta1 = (i32::from(above_next) - i32::from(above)).abs();
                         let delta2 = (i32::from(byte) - i32::from(above)).abs();
-                        let delta3 =
-                            (i32::from(above_next) - i32::from(above) + i32::from(byte)
-                                - i32::from(above))
-                                .abs();
+                        let delta3 = (i32::from(above_next) - i32::from(above) + i32::from(byte)
+                            - i32::from(above))
+                        .abs();
                         if delta1 > delta2 || delta1 > delta3 {
                             byte = if delta2 <= delta3 { above_next } else { above };
                         }
@@ -4488,7 +5049,7 @@ fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> 
                 out[start + i + 2] = out[start + i + 2].wrapping_add(green);
                 i += 3;
             }
-            Ok(())
+            Ok(None)
         }
         VM_FP_AUDIO => {
             let channels = filter.registers[0] as usize;
@@ -4551,15 +5112,93 @@ fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<()> 
                     dest += channels;
                 }
             }
-            Ok(())
+            Ok(None)
         }
-        VM_FP_ITANIUM => Err(ArchiveError::Unsupported(
-            "rar4 VM Itanium filter (standard program recognised; not implemented)",
-        )),
-        _ => Err(ArchiveError::Unsupported(
-            "rar4 VM filter program (only the standard delta/E8/E8E9/RGB/audio programs can be extracted)",
-        )),
+        VM_FP_ITANIUM => {
+            // IA-64 bundle branch translation: each 16-byte
+            // bundle carries a 5-bit template and three 41-bit
+            // instruction slots. Templates 0x10..=0x1F select
+            // which slots may hold a branch (mask table); a
+            // branch slot (type field 5) has a 20-bit target
+            // offset stored absolute in bundle units, converted
+            // back by subtracting the bundle's file position
+            // (register 6, in bytes, shifted to bundles, plus
+            // the bundle index). The standard program stops
+            // 21 bytes before the block end, so a trailing
+            // partial bundle (and the last full bundle of a
+            // short block) passes through untranslated, and it
+            // rejects blocks under 21 bytes or over the VM
+            // memory size. Hand-fixture verified; no WinRAR
+            // interop is claimed.
+            if len < 21 || len > 0x40000 {
+                return Err(ArchiveError::Invalid("rar4 VM Itanium filter parameters"));
+            }
+            out[start..start + len].copy_from_slice(&raw[start..start + len]);
+            const SLOT_MASK: [u8; 16] = [4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0];
+            let file_offset = filter.registers[6] >> 4;
+            let mut bundle_index = 0u32;
+            let mut pos = 0usize;
+            while pos + 21 < len {
+                let at = start + pos;
+                let mut bundle = u128::from_le_bytes(out[at..at + 16].try_into().unwrap());
+                let template = (bundle & 0x1F) as i32 - 0x10;
+                if template >= 0 {
+                    let mask = SLOT_MASK[template as usize];
+                    for slot in 0..3usize {
+                        if mask & (1 << slot) == 0 {
+                            continue;
+                        }
+                        let slot_start = slot * 41 + 5;
+                        let op_type = (bundle >> (slot_start + 37)) & 0xF;
+                        if op_type == 5 {
+                            let offset = ((bundle >> (slot_start + 13)) & 0xF_FFFF) as u32;
+                            let fixed = offset.wrapping_sub(file_offset.wrapping_add(bundle_index))
+                                & 0xF_FFFF;
+                            bundle &= !(0xF_FFFFu128 << (slot_start + 13));
+                            bundle |= u128::from(fixed) << (slot_start + 13);
+                        }
+                    }
+                    out[at..at + 16].copy_from_slice(&bundle.to_le_bytes());
+                }
+                pos += 16;
+                bundle_index += 1;
+            }
+            Ok(None)
+        }
+        _ => run_custom_vm(out, raw, filter).map(Some),
     }
+}
+
+/// Apply pending cross-file VM filters to a stored entry's
+/// bytes: filters whose block is wholly inside run in
+/// declaration order, filters starting at or after the end
+/// carry to the next solid entry, and a block overlapping
+/// the entry boundary refuses (the earlier entry's bytes
+/// must be CRC-verified and returned before a transform
+/// spanning the boundary could run, so it is never
+/// half-applied).
+fn apply_pending_vm_filters(state: &mut Rar4State, plain: &mut [u8]) -> Result<()> {
+    let pending = std::mem::take(&mut state.vm_pending);
+    let mut carry = Vec::new();
+    for mut filter in pending {
+        if filter.start + filter.len <= plain.len() {
+            let raw = plain.to_vec();
+            if let Some(global) = apply_vm_filter(plain, &raw, &filter)? {
+                if let Some(prog) = state.vm_programs.get_mut(filter.program) {
+                    prog.global = global;
+                }
+            }
+        } else if filter.start >= plain.len() {
+            filter.start -= plain.len();
+            carry.push(filter);
+        } else {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block overlaps an entry boundary (starts inside one solid entry, ends in a later one)",
+            ));
+        }
+    }
+    state.vm_pending = carry;
+    Ok(())
 }
 
 /// Decode a RAR4 unpack-version-29 compressed entry's packed
@@ -4643,7 +5282,7 @@ fn decompress_rar4(
             ));
         }
     }
-    let mut vm_filters: Vec<VmFilter> = Vec::new();
+    let mut vm_filters: Vec<VmFilter> = std::mem::take(&mut state.vm_pending);
     let mut dist_cache = state.dist_cache;
     let mut last_len = state.last_len;
     let mut last_dist = state.last_dist;
@@ -4708,9 +5347,13 @@ fn decompress_rar4(
             let raw = out.clone();
             let shifted = VmFilter {
                 start: base + filter.start,
-                ..filter
+                ..filter.clone()
             };
-            apply_vm_filter(&mut out, &raw, &shifted)?;
+            if let Some(global) = apply_vm_filter(&mut out, &raw, &shifted)? {
+                if let Some(prog) = state.vm_programs.get_mut(filter.program) {
+                    prog.global = global;
+                }
+            }
         }
         if tables.is_none() {
             // PPMd block: symbols are bytes, except the escape
@@ -4744,11 +5387,27 @@ fn decompress_rar4(
                         "rar4 compressed stream ends before the unpacked size",
                     ));
                 }
-                // VM filter program carried in the symbol stream.
+                // VM filter program carried in the symbol
+                // stream: the same flags byte and descriptor
+                // bytes as the LZ symbol, each a PPMd symbol
+                // (the model updates on every one).
                 3 => {
-                    return Err(ArchiveError::Unsupported(
-                        "rar4 VM filter in PPMd block (VM filters are not implemented)",
-                    ));
+                    let next_symbol =
+                        |model: &mut PpmdModel, rc: &mut PpmdRangeDecoder| -> Result<u8> {
+                            model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                                "rar4 PPMd VM filter descriptor truncated",
+                            ))
+                        };
+                    let flags = next_symbol(model, rc)?;
+                    let length = vm_descriptor_length(flags, &mut || next_symbol(model, rc))?;
+                    let mut bytes = Vec::with_capacity(length);
+                    for _ in 0..length {
+                        bytes.push(next_symbol(model, rc)?);
+                    }
+                    let write_pos = out.len() - base;
+                    vm_filters.push(parse_vm_descriptor(
+                        flags, &bytes, write_pos, dict_size, state,
+                    )?);
                 }
                 // Match: 3 offset bytes big-endian, then a
                 // length byte; distance offset+2, length+32.
@@ -4947,18 +5606,31 @@ fn decompress_rar4(
     let mut file = out.split_off(base);
     // Filters whose block completed during decode already ran
     // in-stream; any left transform ranges of this entry's
-    // output in declaration order. A range reaching past this
-    // entry (into a later solid file) is refused rather than
-    // half-applied.
-    for filter in &vm_filters {
-        if filter.start + filter.len > file.len() {
+    // output in declaration order. A block lying wholly in a
+    // later solid entry carries over as pending (its start
+    // rebased to that entry); a block overlapping this
+    // entry's end refuses rather than half-applying, since
+    // this entry's bytes are CRC-verified and returned before
+    // the later bytes exist.
+    let mut carry = Vec::new();
+    for mut filter in vm_filters {
+        if filter.start + filter.len <= file.len() {
+            let raw = file.clone();
+            if let Some(global) = apply_vm_filter(&mut file, &raw, &filter)? {
+                if let Some(prog) = state.vm_programs.get_mut(filter.program) {
+                    prog.global = global;
+                }
+            }
+        } else if filter.start >= file.len() {
+            filter.start -= file.len();
+            carry.push(filter);
+        } else {
             return Err(ArchiveError::Unsupported(
-                "rar4 VM filter block extends past the entry",
+                "rar4 VM filter block overlaps an entry boundary (starts inside one solid entry, ends in a later one)",
             ));
         }
-        let raw = file.clone();
-        apply_vm_filter(&mut file, &raw, filter)?;
     }
+    state.vm_pending = carry;
     Ok(file)
 }
 
@@ -5031,6 +5703,11 @@ fn decode_entry_with_chain(
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
     }
     if !entry.solid {
+        if !chain.rar4.vm_pending.is_empty() {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block never lands in a later solid entry",
+            ));
+        }
         *chain = SolidChain::default();
     }
     // Header-detectable refusals a password cannot help with
@@ -5113,7 +5790,7 @@ fn decode_entry_with_chain(
                 ));
             }
             let decrypted = rar4_decrypt(password, &salt, &bytes)?;
-            let plain = if entry.method == 0 {
+            let mut plain = if entry.method == 0 {
                 let mut plain = decrypted;
                 plain.truncate(entry.size as usize);
                 plain
@@ -5138,6 +5815,9 @@ fn decode_entry_with_chain(
                     other => other,
                 })?
             };
+            if entry.method == 0 {
+                apply_pending_vm_filters(&mut chain.rar4, &mut plain)?;
+            }
             if let Some(expected) = entry.data_crc32 {
                 if crc32(&plain) != expected {
                     // No password-check value in RAR4: a CRC
@@ -5265,7 +5945,7 @@ fn decode_entry_with_chain(
     // Non-final split fragments hash their packed bytes; verify
     // before decoding so a corrupt volume is named as such.
     verify_packed_fragments(entry, &bytes, None)?;
-    let bytes = if entry.method == 0 {
+    let mut bytes = if entry.method == 0 {
         if !entry.unknown_size && bytes.len() as u64 != entry.size {
             return Err(ArchiveError::Invalid(
                 "rar stored entry packed/unpacked size mismatch",
@@ -5294,6 +5974,9 @@ fn decode_entry_with_chain(
             &mut chain.rar4,
         )?
     };
+    if entry.method == 0 && !entry.is_rar5 {
+        apply_pending_vm_filters(&mut chain.rar4, &mut bytes)?;
+    }
     if let Some(expected) = entry.data_crc32 {
         let actual = crc32(&bytes);
         if actual != expected {
@@ -5305,6 +5988,15 @@ fn decode_entry_with_chain(
     }
     chain.absorb(entry, &bytes);
     Ok(bytes)
+}
+
+/// Index of the last entry carrying file data (directories
+/// and links contribute nothing to a solid chain).
+fn last_data_entry(entries: &[RarEntry]) -> usize {
+    entries
+        .iter()
+        .rposition(|entry| !entry.is_dir && entry.link_target.is_none())
+        .unwrap_or(0)
 }
 
 /// Read `entries[index]` with its solid context: decode from
@@ -5356,6 +6048,11 @@ fn read_entry_in_context(
             continue;
         }
         result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+    }
+    if index == last_data_entry(entries) && !chain.rar4.vm_pending.is_empty() {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM filter block never lands in a later solid entry",
+        ));
     }
     Ok(result)
 }
@@ -5432,6 +6129,12 @@ impl RarReadSession {
                 }
             }
         }
+        if index == last_data_entry(entries) && !self.chain.rar4.vm_pending.is_empty() {
+            self.reset();
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block never lands in a later solid entry",
+            ));
+        }
         self.decoded_through = Some(index);
         self.last = Some((index, result.clone()));
         Ok(result)
@@ -5487,7 +6190,25 @@ pub fn read_rar_entry_with_password(
         ))?;
         return read_entry_in_context(&[data], &entries, index, password);
     }
-    decode_entry_with_chain(&[data], entry, password, &mut SolidChain::default())
+    let mut chain = SolidChain::default();
+    let result = decode_entry_with_chain(&[data], entry, password, &mut chain)?;
+    if !chain.rar4.vm_pending.is_empty() {
+        // A cross-file filter block is pending: fine only
+        // when a later solid entry in this archive can land
+        // it.
+        let lands = parse_entries(data, password)
+            .ok()
+            .and_then(|entries| {
+                find_entry_index(&entries, entry).map(|index| index < last_data_entry(&entries))
+            })
+            .unwrap_or(false);
+        if !lands {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block never lands in a later solid entry",
+            ));
+        }
+    }
+    Ok(result)
 }
 
 /// List and read the entry at `index` in one call, with an
@@ -5534,7 +6255,22 @@ pub fn read_rar_entry_volumes_with_password(
         ))?;
         return read_entry_in_context(volumes, &entries, index, password);
     }
-    decode_entry_with_chain(volumes, entry, password, &mut SolidChain::default())
+    let mut chain = SolidChain::default();
+    let result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+    if !chain.rar4.vm_pending.is_empty() {
+        let lands = list_rar_volumes_with_password(volumes, password)
+            .ok()
+            .and_then(|entries| {
+                find_entry_index(&entries, entry).map(|index| index < last_data_entry(&entries))
+            })
+            .unwrap_or(false);
+        if !lands {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block never lands in a later solid entry",
+            ));
+        }
+    }
+    Ok(result)
 }
 
 /// Merge per-volume fragment listings into logical entries,
@@ -9712,9 +10448,14 @@ mod tests {
     }
 
     /// Descriptor bytes for a VM filter declaring a fresh
-    /// custom program (2 code bytes, XOR checksum valid) over
-    /// a 1-byte block at the current position.
-    fn vm_descriptor_custom() -> Vec<u8> {
+    /// program (bytecode after its XOR checksum byte is
+    /// `code`) over a `block_len`-byte block at the current
+    /// position, resetting the program list.
+    fn vm_descriptor_program(code: &[u8], block_len: u32) -> Vec<u8> {
+        vm_descriptor_program_at(code, block_len, 0)
+    }
+
+    fn vm_descriptor_program_at(code: &[u8], block_len: u32, start_delta: u32) -> Vec<u8> {
         fn number(w: &mut BitWriter, v: u32) {
             if v < 16 {
                 w.bits(0, 2);
@@ -9729,19 +10470,101 @@ mod tests {
         }
         let mut desc = BitWriter::default();
         number(&mut desc, 0); // reset program list
-        number(&mut desc, 0); // block start delta
-        number(&mut desc, 1); // block length
-        number(&mut desc, 2); // code length
-        desc.bits(0, 8); // XOR checksum byte
-        desc.bits(0, 8); // code byte
+        number(&mut desc, start_delta);
+        number(&mut desc, block_len);
+        number(&mut desc, code.len() as u32 + 1); // code length
+        desc.bits(u32::from(code.iter().fold(0u8, |a, b| a ^ b)), 8); // XOR checksum
+        for byte in code {
+            desc.bits(u32::from(*byte), 8);
+        }
         while desc.nbits % 8 != 0 {
             desc.bits(0, 1);
         }
         // Flags: program number + block length present, low
-        // bits encode descriptor length - 1.
-        let mut out = vec![0x80 | 0x20 | (desc.bytes.len() - 1) as u8];
+        // bits encode the descriptor length (directly up to
+        // 6, then the 7/8 extended forms).
+        let len = desc.bytes.len();
+        let mut out = if len <= 6 {
+            vec![0x80 | 0x20 | (len - 1) as u8]
+        } else if len <= 262 {
+            vec![0x80 | 0x20 | 6, (len - 7) as u8]
+        } else {
+            vec![0x80 | 0x20 | 7, (len >> 8) as u8, len as u8]
+        };
         out.extend_from_slice(&desc.bytes);
         out
+    }
+
+    /// Descriptor for a custom program outside the
+    /// interpreter subset: a lone `print` opcode (39), which
+    /// must refuse by name.
+    fn vm_descriptor_custom() -> Vec<u8> {
+        // print: 1 flag bit + 5-bit (39 + 24), padded.
+        vm_descriptor_program(&[0b1111_1100], 1)
+    }
+
+    /// Hand-assemble a custom VM program (see `vm_decode` for
+    /// the encoding): opcode/byte-mode/operand emitters.
+    struct VmAsm(BitWriter);
+    impl VmAsm {
+        fn op(&mut self, op: u32, byte: bool) {
+            if op < 8 {
+                self.0.bits(0, 1);
+                self.0.bits(op, 3);
+            } else {
+                self.0.bits(1, 1);
+                self.0.bits(op + 24, 5);
+            }
+            const BYTE_MODE: [u32; 20] = [
+                0, 1, 2, 3, 6, 7, 9, 10, 11, 12, 23, 24, 25, 26, 27, 34, 35, 36, 37, 38,
+            ];
+            if BYTE_MODE.contains(&op) {
+                self.0.bits(u32::from(byte), 1);
+            }
+        }
+        fn number(&mut self, v: u32) {
+            if v < 16 {
+                self.0.bits(0, 2);
+                self.0.bits(v, 4);
+            } else if v < 256 {
+                self.0.bits(1, 2);
+                self.0.bits(v, 8);
+            } else if v < 65536 {
+                self.0.bits(2, 2);
+                self.0.bits(v, 16);
+            } else {
+                self.0.bits(3, 2);
+                self.0.bits(v, 32);
+            }
+        }
+        fn reg(&mut self, r: u32) {
+            self.0.bits(1, 1);
+            self.0.bits(r, 3);
+        }
+        fn imm(&mut self, v: u32) {
+            self.0.bits(0b00, 2);
+            self.number(v);
+        }
+        fn mem_reg(&mut self, r: u32) {
+            self.0.bits(0b01, 2);
+            self.0.bits(0, 1);
+            self.0.bits(r, 3);
+        }
+        fn mem_direct(&mut self, addr: u32) {
+            self.0.bits(0b01, 2);
+            self.0.bits(0b11, 2);
+            self.number(addr);
+        }
+        fn mem_base_disp(&mut self, r: u32, disp: u32) {
+            self.0.bits(0b01, 2);
+            self.0.bits(0b10, 2);
+            self.0.bits(r, 3);
+            self.number(disp);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.0.align();
+            self.0.bytes
+        }
     }
 
     #[test]
@@ -9751,6 +10574,9 @@ mod tests {
             start: 0,
             len: 0,
             registers,
+            code: Vec::new(),
+            global: Vec::new(),
+            program: 0,
         };
         // Delta, 2 channels: grouped source de-interleaves
         // with a running subtraction per channel.
@@ -9796,12 +10622,537 @@ mod tests {
         f.len = 2;
         apply_vm_filter(&mut out, &raw, &f).unwrap();
         assert_eq!(out, [246, 226]);
-        // Itanium / custom refuse by name.
-        for (fp, name) in [(VM_FP_ITANIUM, "Itanium"), (0x1234, "only the standard")] {
-            let mut f = filter(fp, [0; 8]);
-            f.len = 4;
-            assert_unsupported(apply_vm_filter(&mut [0u8; 4], &[0u8; 4], &f), name);
+        // Itanium: hand-built IA-64 bundles. Template 0x16
+        // (mask 7) lets all three slots branch; a slot with
+        // type field 5 has its 20-bit offset reduced by the
+        // bundle's file position (r6 >> 4, plus bundle index),
+        // other slots and templates below 0x10 pass through.
+        let bundle = |template: u128, slots: [(u128, u128); 3]| {
+            let mut bits = template;
+            for (slot, (op_type, offset)) in slots.iter().enumerate() {
+                let slot_start = slot * 41 + 5;
+                bits |= op_type << (slot_start + 37);
+                bits |= offset << (slot_start + 13);
+            }
+            bits.to_le_bytes()
+        };
+        let offset_of = |bytes: &[u8], slot: usize| {
+            let bits = u128::from_le_bytes(bytes.try_into().unwrap());
+            ((bits >> (slot * 41 + 5 + 13)) & 0xF_FFFF) as u32
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&bundle(0x16, [(5, 100), (4, 100), (5, 0)]));
+        raw.extend_from_slice(&bundle(0x16, [(5, 100), (5, 100), (5, 100)]));
+        raw.extend_from_slice(&bundle(0x02, [(5, 100), (5, 100), (5, 100)]));
+        let mut out = vec![0u8; 48];
+        let mut f = filter(VM_FP_ITANIUM, [0, 0, 0, 0, 48, 0, 0x20, 0]);
+        f.len = 48;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        // Bundle 0: file position 2; branch slots convert,
+        // the type-4 slot does not, offset 0 wraps.
+        assert_eq!(offset_of(&out[0..16], 0), 98);
+        assert_eq!(offset_of(&out[0..16], 1), 100);
+        assert_eq!(offset_of(&out[0..16], 2), 0xF_FFFE);
+        // Bundle 1: file position 3.
+        assert_eq!(offset_of(&out[16..32], 0), 97);
+        assert_eq!(offset_of(&out[16..32], 2), 97);
+        // Bundle 2 is within 21 bytes of the end: untouched,
+        // as is a template below 0x10 anywhere.
+        assert_eq!(&out[32..48], &raw[32..48]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&bundle(0x02, [(5, 100), (5, 100), (5, 100)]));
+        raw.extend_from_slice(&[0u8; 16]);
+        let mut out = vec![0u8; 32];
+        let mut f = filter(VM_FP_ITANIUM, [0; 8]);
+        f.len = 32;
+        apply_vm_filter(&mut out, &raw, &f).unwrap();
+        assert_eq!(out, raw);
+        // Blocks under 21 bytes are invalid parameters.
+        let mut f = filter(VM_FP_ITANIUM, [0; 8]);
+        f.len = 20;
+        assert!(matches!(
+            apply_vm_filter(&mut [0u8; 20], &[0u8; 20], &f),
+            Err(ArchiveError::Invalid(_))
+        ));
+        // A custom program with no retained code refuses by
+        // name (the interpreter itself is tested below).
+        let mut f = filter(0x1234, [0; 8]);
+        f.len = 4;
+        assert_unsupported(
+            apply_vm_filter(&mut [0u8; 4], &[0u8; 4], &f),
+            "without retained code",
+        );
+    }
+
+    #[test]
+    fn rar4_vm_custom_program_interpreter() {
+        let run = |code: Vec<u8>, raw: &[u8], global: Vec<u8>| {
+            let filter = VmFilter {
+                fingerprint: 0x1234,
+                start: 0,
+                len: raw.len(),
+                registers: [0, 0, 0, 0x3C000, raw.len() as u32, 0, 0, 0x40000],
+                code,
+                global,
+                program: 0,
+            };
+            let mut out = vec![0u8; raw.len()];
+            let global = apply_vm_filter(&mut out, raw, &filter).unwrap();
+            (out, global.unwrap())
+        };
+        // Loop over the block: xor each byte with 0x5A.
+        //   mov r0,#0 / loop: xorb [r0],#0x5A / inc r0 /
+        //   cmp r0,r4 / jnz loop / ret
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.reg(0);
+        asm.imm(0);
+        asm.op(9, true);
+        asm.mem_reg(0);
+        asm.imm(0x5A);
+        asm.op(6, false);
+        asm.reg(0);
+        asm.op(1, false);
+        asm.reg(0);
+        asm.reg(4);
+        asm.op(5, false);
+        asm.imm(1);
+        asm.op(22, false);
+        let (out, _) = run(asm.finish(), &[0, 1, 2, 0xFF], Vec::new());
+        assert_eq!(out, [0x5A, 0x5B, 0x58, 0xA5]);
+
+        // Static user global counter, base+disp and direct
+        // memory, byte store, call/ret:
+        //   mov r0,[r3+#64] / inc r0 / mov [r3+#64],r0 /
+        //   movb [#4],r0 / call sub / ret /
+        //   sub: addb [#0],#7 / ret
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.reg(0);
+        asm.mem_base_disp(3, 64);
+        asm.op(6, false);
+        asm.reg(0);
+        asm.op(0, false);
+        asm.mem_base_disp(3, 64);
+        asm.reg(0);
+        asm.op(0, true);
+        asm.mem_direct(4);
+        asm.reg(0);
+        asm.op(21, false);
+        asm.imm(6);
+        asm.op(22, false);
+        asm.op(2, true);
+        asm.mem_direct(0);
+        asm.imm(7);
+        asm.op(22, false);
+        let (out, global) = run(asm.finish(), &[0u8; 8], vec![41, 0, 0, 0]);
+        assert_eq!(out, [7, 0, 0, 0, 42, 0, 0, 0]);
+        assert_eq!(global[0], 42);
+
+        // Outside the subset, refusals name the feature and
+        // write nothing: print, and a fixed-global-area
+        // (dynamic output) write.
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(39, false);
+        let filter = VmFilter {
+            fingerprint: 0x1234,
+            start: 0,
+            len: 1,
+            registers: [0, 0, 0, 0x3C000, 1, 0, 0, 0x40000],
+            code: asm.finish(),
+            global: Vec::new(),
+            program: 0,
+        };
+        assert_unsupported(
+            apply_vm_filter(&mut [9u8; 1], &[9u8; 1], &filter),
+            "print opcode",
+        );
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.mem_direct(0x3C000);
+        asm.imm(1);
+        let filter = VmFilter {
+            code: asm.finish(),
+            ..filter
+        };
+        let mut out = [9u8; 1];
+        assert_unsupported(
+            apply_vm_filter(&mut out, &[9u8; 1], &filter),
+            "dynamic output",
+        );
+        assert_eq!(out, [9]);
+
+        // Archive level: a hand-assembled custom program in
+        // the LZ stream transforms the following byte.
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(9, true); // xorb [r0],#0x5A with r0 = 0
+        asm.mem_reg(0);
+        asm.imm(0x5A);
+        asm.op(22, false);
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b00, 2); // literal 'a'
+        writer.bits(0b10, 2); // VM filter command
+        for byte in vm_descriptor_program(&asm.finish(), 1) {
+            writer.bits(u32::from(byte), 8);
         }
+        writer.bits(0b00, 2); // literal 'a', filtered to ';'
+        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"a;");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"a;");
+    }
+
+    /// Test-only PPMd encoder mirroring `decode_symbol`'s
+    /// context walk, so escape-3 fixtures can be spec-built
+    /// in-tree (no WinRAR interop claimed): a carry-less
+    /// range encoder plus symbol selection in place of the
+    /// decoder's threshold search, with identical model
+    /// updates.
+    struct PpmdTestEncoder {
+        model: PpmdModel,
+        low: u64,
+        range: u32,
+        cache: u8,
+        cache_size: u64,
+        out: Vec<u8>,
+    }
+    impl PpmdTestEncoder {
+        fn new() -> Self {
+            Self {
+                model: PpmdModel::new(1 << 20, 4),
+                low: 0,
+                range: 0xFFFF_FFFF,
+                cache: 0,
+                cache_size: 0,
+                out: Vec::new(),
+            }
+        }
+        fn shift_low(&mut self) {
+            if self.cache_size == 0 {
+                // RAR's decoder loads the code register from
+                // the first stream bytes, so no leading cache
+                // byte is emitted.
+                self.cache = (self.low >> 24) as u8;
+                self.cache_size = 1;
+                self.low = (self.low & 0x00FF_FFFF) << 8;
+                return;
+            }
+            if self.low < 0xFF00_0000 || self.low >> 32 != 0 {
+                let carry = (self.low >> 32) as u8;
+                self.out.push(self.cache.wrapping_add(carry));
+                for _ in 1..self.cache_size {
+                    self.out.push(0xFFu8.wrapping_add(carry));
+                }
+                self.cache = (self.low >> 24) as u8;
+                self.cache_size = 0;
+            }
+            self.cache_size += 1;
+            self.low = (self.low & 0x00FF_FFFF) << 8;
+        }
+        fn normalize(&mut self) {
+            // Mirror the decoder's carry-less renormalisation:
+            // shift only while the interval's top byte is
+            // settled, clamping a narrow unsettled range to
+            // the next 0x8000 boundary first.
+            loop {
+                let low = self.low as u32;
+                if low ^ low.wrapping_add(self.range) < 1 << 24 {
+                    // Top byte settled: shift it out.
+                } else if self.range < 0x8000 {
+                    self.range = low.wrapping_neg() & 0x7FFF;
+                } else {
+                    return;
+                }
+                self.range <<= 8;
+                self.shift_low();
+            }
+        }
+        fn encode(&mut self, start: u32, size: u32, total: u32) {
+            self.range /= total;
+            self.low += u64::from(start) * u64::from(self.range);
+            self.range *= size;
+            self.normalize();
+        }
+        fn encode_bit(&mut self, prob0: u32, bit: bool) {
+            let bound = (self.range >> 14) * prob0;
+            if bit {
+                self.low += u64::from(bound);
+                self.range -= bound;
+            } else {
+                self.range = bound;
+            }
+            self.normalize();
+        }
+        fn symbol(&mut self, symbol: u8) {
+            let mut masked = [false; 256];
+            let mut num_masked;
+            if self.model.num_stats(self.model.min_context) != 1 {
+                let context = self.model.min_context;
+                let num_stats = self.model.num_stats(context);
+                let summ = self.model.summ_freq(context);
+                let stats = self.model.stats(context);
+                let mut start = 0;
+                let mut found = None;
+                for i in 0..num_stats {
+                    let state = stats + i * 6;
+                    let freq = self.model.freq(state);
+                    if self.model.symbol(state) == symbol {
+                        found = Some((state, start, freq, i));
+                        break;
+                    }
+                    start += freq;
+                }
+                match found {
+                    Some((state, start, freq, 0)) => {
+                        self.encode(start, freq, summ);
+                        self.model.found_state = state;
+                        self.model.update1_0();
+                        return;
+                    }
+                    Some((state, start, freq, _)) => {
+                        self.encode(start, freq, summ);
+                        self.model.prev_success = 0;
+                        self.model.found_state = state;
+                        self.model.update1();
+                        return;
+                    }
+                    None => {
+                        self.encode(start, summ - start, summ);
+                        self.model.prev_success = 0;
+                        for i in 0..num_stats {
+                            masked[self.model.symbol(stats + i * 6) as usize] = true;
+                        }
+                        num_masked = num_stats;
+                    }
+                }
+            } else {
+                let context = self.model.min_context;
+                let one = context + 2;
+                let freq = self.model.freq(one);
+                self.model.hi_bits_flag = u32::from(
+                    self.model.hb2flag[self.model.symbol(self.model.found_state) as usize],
+                );
+                let suffix = self.model.suffix(context);
+                let suffix_stats = if suffix == 0 {
+                    256
+                } else {
+                    self.model.num_stats(suffix)
+                };
+                let column = self.model.prev_success as usize
+                    + self.model.ns2bsindx[(suffix_stats - 1) as usize] as usize
+                    + self.model.hi_bits_flag as usize
+                    + 2 * self.model.hb2flag[self.model.symbol(one) as usize] as usize
+                    + ((self.model.run_length >> 26) & 0x20) as usize;
+                let prob = self.model.bin_summ[(freq - 1) as usize][column];
+                if self.model.symbol(one) == symbol {
+                    self.encode_bit(u32::from(prob), false);
+                    self.model.bin_summ[(freq - 1) as usize][column] =
+                        ppmd_bin_prob_update(prob, false);
+                    self.model.found_state = one;
+                    self.model.update_bin();
+                    return;
+                }
+                self.encode_bit(u32::from(prob), true);
+                let prob = ppmd_bin_prob_update(prob, true);
+                self.model.bin_summ[(freq - 1) as usize][column] = prob;
+                self.model.init_esc = u32::from(PPMD_EXP_ESCAPE[(prob >> 10) as usize]);
+                masked[self.model.symbol(one) as usize] = true;
+                self.model.prev_success = 0;
+                num_masked = 1;
+            }
+            loop {
+                loop {
+                    self.model.order_fall += 1;
+                    assert_ne!(self.model.suffix(self.model.min_context), 0);
+                    self.model.min_context = self.model.suffix(self.model.min_context);
+                    if self.model.num_stats(self.model.min_context) != num_masked {
+                        break;
+                    }
+                }
+                let context = self.model.min_context;
+                let num_stats = self.model.num_stats(context);
+                let (see, esc_freq) = self.model.make_esc_freq(num_masked);
+                let stats = self.model.stats(context);
+                let mut sum = 0;
+                for i in 0..num_stats {
+                    let state = stats + i * 6;
+                    if !masked[self.model.symbol(state) as usize] {
+                        sum += self.model.freq(state);
+                    }
+                }
+                let mut start = 0;
+                let mut found = None;
+                for i in 0..num_stats {
+                    let state = stats + i * 6;
+                    if masked[self.model.symbol(state) as usize] {
+                        continue;
+                    }
+                    let freq = self.model.freq(state);
+                    if self.model.symbol(state) == symbol {
+                        found = Some((state, start, freq));
+                        break;
+                    }
+                    start += freq;
+                }
+                match found {
+                    Some((state, start, freq)) => {
+                        self.encode(start, freq, sum + esc_freq);
+                        match see {
+                            Some((row, index)) => self.model.see[row][index].update(),
+                            None => self.model.dummy_see.update(),
+                        }
+                        self.model.found_state = state;
+                        self.model.update2();
+                        return;
+                    }
+                    None => {
+                        self.encode(sum, esc_freq, sum + esc_freq);
+                        match see {
+                            Some((row, index)) => {
+                                self.model.see[row][index].summ = self.model.see[row][index]
+                                    .summ
+                                    .wrapping_add((sum + esc_freq) as u16);
+                            }
+                            None => {
+                                self.model.dummy_see.summ = self
+                                    .model
+                                    .dummy_see
+                                    .summ
+                                    .wrapping_add((sum + esc_freq) as u16);
+                            }
+                        }
+                        for i in 0..num_stats {
+                            masked[self.model.symbol(stats + i * 6) as usize] = true;
+                        }
+                        num_masked = num_stats;
+                    }
+                }
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            for _ in 0..5 {
+                self.shift_low();
+            }
+            self.out
+        }
+    }
+
+    #[test]
+    fn rar4_vm_ppmd_and_cross_file_filters() {
+        // Custom xor program used by every fixture below:
+        // xorb [r0],#0x5A / ret, over a 1-byte block.
+        let xor_code = {
+            let mut asm = VmAsm(BitWriter::default());
+            asm.op(9, true);
+            asm.mem_reg(0);
+            asm.imm(0x5A);
+            asm.op(22, false);
+            asm.finish()
+        };
+        // PPMd escape 3: 'a', escape+3+descriptor, 'a'
+        // (filtered to ';'), escape+2 EOF. Spec-built with
+        // the test encoder above; header a3 00 is a reset
+        // block, order 4, 1 MiB, escape byte 2.
+        let mut encoder = PpmdTestEncoder::new();
+        encoder.symbol(b'a');
+        encoder.symbol(2);
+        encoder.symbol(3);
+        for byte in vm_descriptor_program(&xor_code, 1) {
+            encoder.symbol(byte);
+        }
+        encoder.symbol(b'a');
+        encoder.symbol(2);
+        encoder.symbol(2);
+        let mut packed = vec![0xA3, 0x00];
+        packed.extend_from_slice(&encoder.finish());
+        packed.extend_from_slice(&[0u8; 8]); // range-coder flush padding
+        assert_eq!(decompress_rar4_fresh(&packed, 2, 0).unwrap(), b"a;");
+
+        // Cross-file: the first solid entry declares the
+        // filter over the byte after its own end; the block
+        // lands at the start of the second solid entry.
+        let first = {
+            let mut writer = rar4_minimal_lz_block();
+            writer.bits(0b00, 2); // literal 'a'
+            writer.bits(0b10, 2); // VM filter, block at offset 2
+            for byte in vm_descriptor_program_at(&xor_code, 1, 1) {
+                writer.bits(u32::from(byte), 8);
+            }
+            writer.bits(0b00, 2); // literal 'a'
+            writer.bits(0b01, 2); // end of block
+            writer.bits(0, 1); // end of file
+            writer.bits(1, 1); // new tables next file
+            writer.bytes
+        };
+        let second = {
+            let mut writer = rar4_minimal_lz_block();
+            writer.bits(0b00, 2); // literal 'a', filtered to ';'
+            writer.bits(0b01, 2);
+            writer.bits(0, 1);
+            writer.bits(1, 1);
+            writer.bytes
+        };
+        let mut spec2 = rar4_compressed_spec(b"second.txt", &second, b";");
+        spec2.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"first.txt", &first, b"aa")),
+            rar4_file(&spec2),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"aa");
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b";");
+
+        // The block can also land in a stored solid entry.
+        let mut stored = rar4_stored(b"second.txt", b"a");
+        stored.flags = LHD_SOLID;
+        stored.crc_override = Some(crc32(b";"));
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"first.txt", &first, b"aa")),
+            rar4_file(&stored),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b";");
+
+        // A block overlapping the entry boundary refuses by
+        // name and extraction writes nothing.
+        let overlap = {
+            let mut writer = rar4_minimal_lz_block();
+            writer.bits(0b10, 2); // VM filter at offset 0, len 2
+            for byte in vm_descriptor_program(&xor_code, 2) {
+                writer.bits(u32::from(byte), 8);
+            }
+            writer.bits(0b00, 2); // literal 'a' (file is 1 byte)
+            writer.bits(0b01, 2);
+            writer.bits(0, 1);
+            writer.bits(1, 1);
+            writer.bytes
+        };
+        let mut spec2 = rar4_compressed_spec(b"second.txt", &second, b"a");
+        spec2.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"first.txt", &overlap, b"a")),
+            rar4_file(&spec2),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "overlaps an entry boundary",
+        );
+        assert_extract_writes_nothing(&data, "rar4-vm-overlap", "overlaps an entry boundary");
+
+        // A pending block with no later solid entry refuses
+        // at the end of the archive, writing nothing.
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"first.txt",
+            &first,
+            b"aa",
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "never lands in a later solid entry",
+        );
+        assert_extract_writes_nothing(&data, "rar4-vm-pending", "never lands");
     }
 
     #[test]
@@ -9843,8 +11194,8 @@ mod tests {
             rar4_file(&spec),
         ]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
-        assert_extract_writes_nothing(&data, "rar4-vm", "rar4 VM filter");
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "print opcode");
+        assert_extract_writes_nothing(&data, "rar4-vm", "print opcode");
 
         // A PPMd empty entry carrying its escape EOF marker
         // (order 2, 1 MiB) decodes to empty; a bare PPMd flag
@@ -10268,12 +11619,11 @@ mod tests {
             plain
         );
 
-        // Escape-3 VM filter refuses by name, no partial output.
+        // Escape-3 VM filter with a truncated descriptor
+        // stream errors, no partial output (a well-formed
+        // PPMd-carried descriptor is tested above).
         let packed = hex_bytes("a30061030a7c879700");
-        assert_unsupported(
-            decompress_rar4_fresh(&packed, 10, 0),
-            "rar4 VM filter in PPMd block",
-        );
+        assert!(decompress_rar4_fresh(&packed, 10, 0).is_err());
 
         // EOF before the unpacked size, a non-reset first block
         // (no model to continue), and a truncated range stream
