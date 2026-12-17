@@ -245,6 +245,16 @@ app, the testing still owed before the app can be called done.
       transition boundaries; focus/timer survival across restart
       and system sleep
 - [ ] Notification delivery on real Windows/Mac/Linux
+- [ ] Whole-app run (remy/clock-whole) owed at end gate: expanded
+      world catalogue + Israel DST + solar sunrise/sunset vs
+      known almanac values; accent/alias city search; i18n
+      strings (en/es/de/fr/pt) + locale date/hour defaults;
+      agent stopwatch/focus-skip/configure/timer-extend/world
+      search actions (gate-before-lookup, audit); repeating
+      timers + focus daily totals + locale/seconds prefs through
+      store v5 (v2-v4 load, future-version refusal); custom timer
+      label/duration text input; Light/Dark/Glass trios for new
+      states, visually verified; gallery recount exact
 
 ### Clipboard (Remy)
 

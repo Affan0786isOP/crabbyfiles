@@ -17,6 +17,7 @@ pub mod agent;
 pub mod dst;
 pub mod model;
 pub mod persist;
+pub mod solar;
 pub use crabby_suite_ui::png;
 pub mod time;
 
@@ -26,7 +27,8 @@ pub use dst::{
     next_transition, resolve_local, rule_for_city, DstRule, LocalResolution,
 };
 pub use model::{
-    day_part, missed_alarms, parse_duration, pinned_first, relative_day_label, search_cities,
+    day_part, fold_search_text, missed_alarms, parse_duration, pinned_first, relative_day_label,
+    search_cities,
     Alarm, CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch, TimerState,
     WorldCity, TIMER_PRESETS, WORLD_CITIES,
 };
@@ -36,6 +38,7 @@ pub use persist::{
     ClockPrefs, Store, MAX_STORE_BYTES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use solar::{format_sun_minute, sun_times, sun_times_at, SunTimes};
 pub use time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
     format_remaining, format_time, parse_hhmm, unix_from_civil, Civil, OffsetSource,

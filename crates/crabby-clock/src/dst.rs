@@ -33,9 +33,23 @@
 //!   standard to third Sunday of February 00:00 daylight
 //!   for the 2015..=2017 seasons, first Sunday of November
 //!   start for 2018, abolished after February 2019.
-//! - Honolulu, Johannesburg, Dubai, Mumbai, Singapore,
-//!   Perth, Tokyo and Seoul use no DST rule (none has
-//!   observed DST since 2010; Perth's trial ended in 2009).
+//! - Israel (Jerusalem): Friday before the last Sunday of
+//!   March 02:00 standard to last Sunday of October 02:00
+//!   daylight, the fixed dates in law since 2013.
+//! - Chile (Santiago): first Saturday of September 24:00
+//!   standard to first Saturday of April 24:00 daylight,
+//!   seasons starting 2020+ (the 2022 start was delayed a
+//!   week by decree; that one-off is not modelled).
+//! - Cuba (Havana): second Sunday of March 00:00 standard
+//!   to first Sunday of November 01:00 daylight, modelled
+//!   from 2024 (2022-23 stayed on daylight time by decree).
+//! - Every other listed city uses no DST rule: either its
+//!   jurisdiction does not observe DST (Phoenix, Regina,
+//!   Brisbane, Perth, Honolulu, Johannesburg, Dubai,
+//!   Mumbai, Singapore, Tokyo, Seoul, ...) or abolished it
+//!   before the catalogue era (Montevideo, Suva, Apia).
+//!   Zones whose rules are decree-driven or in flux
+//!   (Casablanca, Nuuk, Asuncion, Kyiv) are not listed.
 //!
 //! Instants before a family's modelled era (see
 //! [`is_dst_checked`]) are outside coverage: the legacy
@@ -59,18 +73,26 @@ pub enum DstRule {
     Egypt,
     Mexico,
     Brazil,
+    Israel,
+    Chile,
+    Cuba,
 }
 
 /// The rule family for a world-clock city, by name.
 pub fn rule_for_city(city: &WorldCity) -> DstRule {
     match city.name {
-        "Anchorage" | "Los Angeles" | "Denver" | "Chicago" | "New York" | "Toronto" => DstRule::Us,
-        "London" | "Berlin" | "Paris" => DstRule::Eu,
+        "Anchorage" | "Los Angeles" | "Vancouver" | "Denver" | "Edmonton" | "Chicago"
+        | "Winnipeg" | "New York" | "Toronto" | "Halifax" | "St. John's" => DstRule::Us,
+        "Azores" | "London" | "Dublin" | "Lisbon" | "Berlin" | "Paris" | "Madrid" | "Rome"
+        | "Amsterdam" | "Stockholm" | "Warsaw" | "Athens" | "Helsinki" => DstRule::Eu,
         "Cairo" => DstRule::Egypt,
-        "Sydney" => DstRule::Australia,
-        "Auckland" => DstRule::NewZealand,
+        "Sydney" | "Hobart" | "Adelaide" => DstRule::Australia,
+        "Auckland" | "Wellington" => DstRule::NewZealand,
         "Mexico City" => DstRule::Mexico,
         "Sao Paulo" => DstRule::Brazil,
+        "Jerusalem" => DstRule::Israel,
+        "Santiago" => DstRule::Chile,
+        "Havana" => DstRule::Cuba,
         _ => DstRule::None,
     }
 }
@@ -206,6 +228,39 @@ fn season(rule: DstRule, std_min: i32, year: i64) -> Option<(i64, i64)> {
                 None
             }
         }
+        DstRule::Israel => {
+            if year >= 2013 {
+                // Friday before the last Sunday of March.
+                let friday = last_weekday(year, 3, 0) - 2;
+                Some((
+                    local_unix(year, 3, friday, 2, std_min),
+                    local_unix(year, 10, last_weekday(year, 10, 0), 2, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Chile => {
+            if year >= 2020 {
+                // First Saturday 24:00 = Sunday 00:00 wall time.
+                Some((
+                    local_unix(year, 9, nth_weekday(year, 9, 6, 1) + 1, 0, std_min),
+                    local_unix(year + 1, 4, nth_weekday(year + 1, 4, 6, 1) + 1, 0, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
+        DstRule::Cuba => {
+            if year >= 2024 {
+                Some((
+                    local_unix(year, 3, nth_weekday(year, 3, 0, 2), 0, std_min),
+                    local_unix(year, 11, nth_weekday(year, 11, 0, 1), 1, dst_min),
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -243,6 +298,11 @@ fn coverage_start(rule: DstRule, std_min: i32) -> i64 {
         }
         DstRule::Egypt => jan1(2015),
         DstRule::Mexico => jan1(1996),
+        DstRule::Israel => jan1(2013),
+        DstRule::Cuba => jan1(2024),
+        DstRule::Chile => season(rule, std_min, 2020)
+            .map(|(start, _)| start)
+            .unwrap_or(i64::MAX),
     }
 }
 
@@ -934,5 +994,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!((a, b), (utc(2026, 3, 8, 13), utc(2026, 3, 8, 17)));
+    }
+    #[test]
+    fn israel_chile_cuba_rules() {
+        // Jerusalem 2026: DST Fri 27 Mar 02:00 IST (00:00Z)
+        // to Sun 25 Oct 02:00 IDT (23:00Z 24 Oct).
+        let j = city("Jerusalem");
+        assert_eq!(effective_offset(j, utc(2026, 3, 26, 12)), (120, false));
+        assert_eq!(effective_offset(j, utc(2026, 3, 27, 1)), (180, true));
+        assert_eq!(effective_offset(j, utc(2026, 10, 24, 12)), (180, true));
+        assert_eq!(effective_offset(j, utc(2026, 10, 25, 12)), (120, false));
+        // Santiago 2026: DST from Sun 6 Sep 00:00 -04 (04:00Z),
+        // ends Sun 5 Apr 2026 00:00 -03 (03:00Z) for the
+        // 2025 season; modelled seasons start 2020.
+        let st = city("Santiago");
+        assert_eq!(effective_offset(st, utc(2026, 1, 15, 12)), (-180, true));
+        assert_eq!(effective_offset(st, utc(2026, 6, 15, 12)), (-240, false));
+        assert_eq!(effective_offset(st, utc(2026, 9, 7, 12)), (-180, true));
+        // Havana 2026: DST Sun 8 Mar 00:00 -05 to Sun 1 Nov
+        // 01:00 -04.
+        let h = city("Havana");
+        assert_eq!(effective_offset(h, utc(2026, 1, 15, 12)), (-300, false));
+        assert_eq!(effective_offset(h, utc(2026, 6, 15, 12)), (-240, true));
+        assert_eq!(effective_offset(h, utc(2026, 11, 2, 12)), (-300, false));
+    }
+
+    #[test]
+    fn expanded_catalogue_rules() {
+        // No-DST jurisdictions inside DST countries stay put
+        // in July while neighbours spring forward.
+        for (name, off) in [
+            ("Phoenix", -420),
+            ("Regina", -360),
+            ("Brisbane", 600),
+            ("Perth", 480),
+        ] {
+            assert_eq!(effective_offset(city(name), utc(2026, 7, 15, 12)), (off, false), "{name} july");
+            assert_eq!(effective_offset(city(name), utc(2026, 1, 15, 12)), (off, false), "{name} jan");
+        }
+        // Denver (same standard offset as Phoenix) does move.
+        assert_eq!(effective_offset(city("Denver"), utc(2026, 7, 15, 12)), (-360, true));
+        // Adelaide half-hour DST; Hobart like Sydney.
+        assert_eq!(effective_offset(city("Adelaide"), utc(2026, 1, 15, 12)), (630, true));
+        assert_eq!(effective_offset(city("Adelaide"), utc(2026, 6, 15, 12)), (570, false));
+        assert_eq!(effective_offset(city("Hobart"), utc(2026, 1, 15, 12)), (660, true));
+        // St. John's half-hour US/Canada rule.
+        assert_eq!(effective_offset(city("St. John's"), utc(2026, 1, 15, 12)), (-210, false));
+        assert_eq!(effective_offset(city("St. John's"), utc(2026, 7, 15, 12)), (-150, true));
+        // EU family incl. Azores (-1/+0) and Athens (+2/+3).
+        assert_eq!(effective_offset(city("Azores"), utc(2026, 7, 15, 12)), (0, true));
+        assert_eq!(effective_offset(city("Athens"), utc(2026, 7, 15, 12)), (180, true));
+        assert_eq!(effective_offset(city("Dublin"), utc(2026, 1, 15, 12)), (0, false));
+        // Wellington follows Auckland.
+        assert_eq!(effective_offset(city("Wellington"), utc(2026, 1, 15, 12)), (780, true));
+        // Istanbul permanent +3, Moscow +3, Tehran +3:30 fixed.
+        assert_eq!(effective_offset(city("Istanbul"), utc(2026, 7, 15, 12)), (180, false));
+        assert_eq!(effective_offset(city("Tehran"), utc(2026, 7, 15, 12)), (210, false));
     }
 }

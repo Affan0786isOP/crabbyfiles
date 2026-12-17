@@ -286,7 +286,10 @@ impl App {
             offset_min,
             offset_source,
             hour12: true,
-            selected_city: 9,
+            selected_city: WORLD_CITIES
+                .iter()
+                .position(|c| c.name == "London")
+                .unwrap_or(0),
             sort_by_offset: false,
             pinned_cities: Vec::new(),
             stopwatch: Stopwatch::new(),
