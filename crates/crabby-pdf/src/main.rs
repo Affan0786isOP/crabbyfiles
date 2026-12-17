@@ -5415,14 +5415,14 @@ mod gui_wiring_tests {
 
         // Right cycles to Review only (draft shows), Right
         // wraps to the default, Left wraps back.
-        handle_key(&mut app, Key::Right, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
         assert_eq!(app.doc.optional_content().selected_configuration(), 2);
         assert!(app.doc.page_text(0).contains("Draft layer secret"));
-        handle_key(&mut app, Key::Right, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
         assert_eq!(app.doc.optional_content().selected_configuration(), 0);
         assert!(app.doc.page_text(0).contains("Annotation layer"));
         assert_eq!(app.view.page, 0, "Left/Right switch configs, never page");
-        handle_key(&mut app, Key::Left, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Left, false, false, false, 1280.0, 800.0);
         assert_eq!(app.doc.optional_content().selected_configuration(), 2);
 
         // Reset button returns to the default configuration.
