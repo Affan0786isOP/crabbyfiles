@@ -95,7 +95,23 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   running processes and scrollback cannot survive a restart
   and are not claimed to. Older session files without a
   `font-size` line restore at the default 13pt; out-of-range
-  or non-finite sizes are clamped/defaulted.
+  or non-finite sizes are clamped/defaulted. The split pane's
+  title is saved too (optional seventh field, only when
+  non-empty, so older builds still read the common file).
+  Restore is capped (1 MiB file, 128 tabs, 256-char titles,
+  4 KiB cwds — every tab respawns a shell), control
+  characters are stripped from restored titles, duplicated
+  `active`/`font-size`/`split` records are first-wins, and a
+  BOM is tolerated. `SessionState::save_to`/`load_from` are
+  the hardened file API: atomic temp+rename save (0600 on
+  Unix, since the file lists directories and titles; an
+  empty tab set refuses without touching the file) and a
+  size-capped load with distinct UTF-8/oversize errors. The
+  GUI still writes via `serialize` + `fs::write` and reads
+  with `read_to_string` + `parse` (main.rs wiring to
+  `save_to`/`load_from` is the follow-up); the caps and
+  sanitizing above apply either way. Non-UTF-8 Unix cwds
+  round-trip via `\xNN` byte escapes.
 - **Split panes** (two panes max, honest scope): `Split right` /
   `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
   pane is its own PTY session in the active tab's profile. Click a
