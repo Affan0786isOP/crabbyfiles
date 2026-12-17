@@ -127,13 +127,27 @@ app, the testing still owed before the app can be called done.
 ### Backup (chief)
 
 - [ ] Standard end gate for the completed app
+- [x] Whole-app run (release/backup-wholeapp) end gate
+      2026-12-17: `cargo test -p crabby-backup` 107 lib + 14
+      bin passed (editor CRUD/delete token, i18n catalog,
+      progress/cancel, agent can_manage_jobs, GUI editor +
+      async), `cargo check -p crabby-agent` passed, CLI
+      smoke in temp dir (add/list/run/verify/disable/
+      delete-plan). Destructive paths confirmation-gated,
+      temp dirs only.
+- [x] Editor/progress screenshots Light/Dark/Glass
+      (editor-new/editor-edit/editor-error/progress + main
+      trio recaptured), visually inspected (fixed history
+      overflow, footer overlap, EN retention label), gallery
+      1675 to 1687, Backup 42 to 54, refs == disk
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff
 - [ ] Signed manifests / daemon / cloud destination if
       implemented; interrupted-backup resume
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
-      points, extended attributes)
+      points, extended attributes); real screen reader pass
+      for editor text fields; RTL layout mirroring
 
 ### Office (chief)
 

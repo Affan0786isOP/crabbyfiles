@@ -181,6 +181,23 @@ temp directories:
   signature: a writer who rewrites every manifest defeats it.
 - **History log** — append-only `history.log` per job (backup /
   failed / verified / restored / pruned).
+- **Job editor backend** (`src/editor.rs`) — validated job
+  drafts (name/sources/destination/schedule/retention/excludes/
+  enabled) with atomic jobs-file create/update/enable-disable.
+  Editing preserves the job id so snapshots stay attached;
+  deleting a job is plan-first with a confirmation token and
+  removes only the jobs-file entry, never snapshot data. A
+  malformed existing jobs file is never clobbered.
+- **Progress + cancellation** — `run_backup_with_progress`
+  reports Scanning/Ingesting/WritingManifest/Done with file and
+  byte counts; the callback returning `false` cancels between
+  files, removes the `.partial-` folder, records the failure in
+  history, and leaves written chunks for plan-first GC.
+- **i18n** (`src/i18n.rs`) — message catalog (en/es/de/fr) over
+  foundation locale fallback + CLDR plurals for the window
+  chrome, editor and status lines; `$CRABBY_BACKUP_LOCALE`,
+  else `$LANG`, else English. RTL locales are detected but the
+  layout is not yet mirrored.
 - **Retention pruning** — pure decision function plus an apply step
   that only removes manifest-bearing snapshot folders directly under
   the job's `snapshots/` directory (empty directories inside go
@@ -213,6 +230,18 @@ crabby-backup --add-job Documents --source ~/Documents --destination /media/back
 crabby-backup --daemon-once ~/.config/crabby/backup-jobs.txt  # host scheduler tick
 ```
 
+**New job / Edit job / Enable-Disable** open an in-window
+editor (name, sources separated by `;`, destination, excludes,
+schedule text with a Cycle-kind button, retention, enabled;
+inline validation errors; two-step delete that removes the
+job only, snapshots stay on disk). Creating a job from demo
+mode writes the real jobs file and switches to real jobs.
+Backups run on a worker thread with a progress bar and Cancel
+button; cancellation keeps no snapshot. The editor is fully
+keyboard/AT reachable (Tab order, text fields publish
+name/value, AT SetText replaces a field; caret is
+end-of-field only, no selection model yet).
+
 The job list shows three jobs at a time and pages/scrolls past
 them: Previous/Next buttons with a `4-6 of 7`-style range label
 and scrollbar, mouse wheel over the list, Up/Down, PageUp/PageDown
@@ -229,6 +258,13 @@ line and demo mode is labeled; it is never silently ignored.
 ```sh
 cargo run -p crabby-backup -- --theme light
 cargo run -p crabby-backup -- --render out.png
+# render states: CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
+# restore-empty|verified|restored|restore-conflict|jobs-error|
+# editor-new|editor-edit|editor-error|backup-progress|a11y-focus
+crabby-backup --list-jobs
+crabby-backup --enable-job <id>   # or --disable-job <id>
+crabby-backup --delete-job-plan <id>   # then --delete-job <id>:<token>
+crabby-backup --verify-job <id>   # latest snapshot, exit 1 if unhealthy
 # screenshot QA past page one: CRABBY_BACKUP_RENDER_JOB=4 (index)
 cargo run -p crabby-backup -- --once
 cargo test -p crabby-backup
@@ -239,12 +275,15 @@ cargo test -p crabby-backup
 - No OS scheduler registration or installed service: a host
   (shell service, cron, Task Scheduler) must call
   `--daemon-once` periodically. Schedule times are UTC.
-- No in-window job editor or folder picker yet: jobs are created
-  with `--add-job` or by editing the jobs file. Exclude patterns
+- No folder picker yet: editor paths are typed (or set via AT
+  SetText); `--add-job` and editing the jobs file still work.
+  Exclude patterns
   are one list for all of a job's sources (no per-source lists)
   and match case-sensitively on every platform.
-- No compression, network destinations, or progress/cancel UI.
-  Backups run synchronously on the UI thread. A snapshot folder
+- No compression or network destinations. Progress/cancel
+  exists (worker thread + footer bar); cancellation is checked
+  between files, so one huge file ingests to completion first.
+  A snapshot folder
   alone is not self-contained: move/copy the whole `<job-id>/`
   folder including `chunks/`, or chunked files verify as missing.
   Chunk existence is trusted by size at ingest; Verify re-hashes
@@ -274,7 +313,10 @@ cargo test -p crabby-backup
 
 `src/agent.rs` is a semantic agent facade (suite pattern):
 default read-only jobs/snapshots/history/verify/restore-plan;
-backup/restore/prune control with confirmation. Restore is
+backup/restore/prune control with confirmation, plus
+create/update/enable/delete job behind a separate
+`can_manage_jobs` grant (deny-by-default on the agent bus,
+not wired there yet; delete removes no snapshot data). Restore is
 two-step (plan is stored inside the facade, executed once,
 never agent-fabricated), `Overwrite` restore needs a separate
 `can_overwrite` grant, and retention pruning needs a separate

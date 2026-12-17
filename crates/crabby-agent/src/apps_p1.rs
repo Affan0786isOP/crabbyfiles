@@ -4101,6 +4101,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
+                    // Job management is not wired on the bus yet:
+                    // deny by default until a verb maps onto it.
+                    can_manage_jobs: false,
                     require_confirmation: true,
                 },
             ),
