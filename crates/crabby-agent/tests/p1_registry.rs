@@ -230,8 +230,8 @@ fn every_facade_action_registered_exactly_once() {
     }
     let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
-    // 114 catalog verbs (whole-app rounds added Mail/PDF/
-    // Archive/Media/Browser verbs) + 3 extras.
+    // Catalog verbs (incl. store.revoked_installed) + extras
+    // (incl. archive.probe); count exact after whole-app landing.
     assert_eq!(actual.len(), 117);
 }
 

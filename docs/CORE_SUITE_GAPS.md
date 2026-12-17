@@ -32,6 +32,19 @@ nothing here claims real-Windows/Mac proof.
   1675 to 1693 refs == disk. Still open: real-site pass,
   screen-reader proof, mirrored RTL chrome, service-worker
   wiring, WOFF2 Brotli, real Windows/Mac proof.
+## Closed 2026-12-17 (Store whole-app run, chief)
+
+- Store: catalog completed (19 core apps + Shell/Widgets,
+  scrolling grid/list, category filter, multi-token search);
+  strict version/manifest/state/marker parsing; exact-size
+  download caps, streaming verify, symlink-component refusal,
+  expired-cache recovery; agent permission/channel/merge/
+  expiry fixes plus `store.revoked_installed`; GUI
+  single-operation gate and truthful cancel; CLI expiry/
+  channel gates. Still open (hard walls, in
+  docs/TESTING_BACKLOG.md): production signing key + remote
+  catalog server, real Windows/Mac install proof, real screen
+  reader pass, suite-app i18n framework + native speakers.
 ## Closed 2026-12-17 (Calendar whole-app run, chief)
 
 - Calendar: RECURRENCE-ID overrides linked to series (no

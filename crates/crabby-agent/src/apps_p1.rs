@@ -4128,6 +4128,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
+                    // Job management is not wired on the bus yet:
+                    // deny by default until a verb maps onto it.
+                    can_manage_jobs: false,
                     require_confirmation: true,
                 },
             ),
@@ -4528,6 +4531,7 @@ impl SemanticApp for StoreApp {
                 verb("search", false, &[("query", "string", false)]),
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
+                verb("revoked_installed", false, &[]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -4644,6 +4648,29 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("offers", Json::Arr(items))]))
+            }
+            "revoked_installed" => {
+                let items: Vec<Json> = self
+                    .api
+                    .revoked_installed()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("app_id", Json::s(&r.app_id)),
+                            ("installed", Json::s(r.installed.to_string())),
+                            ("reason", Json::s(&r.reason)),
+                            (
+                                "replacement",
+                                r.replacement
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("revoked", Json::Arr(items))]))
             }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);

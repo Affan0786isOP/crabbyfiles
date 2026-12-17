@@ -83,7 +83,8 @@ impl DeltaHeader {
     /// Bytes saved versus downloading the full target (negative
     /// when the delta is bigger, which creation should prevent).
     pub fn savings_bytes(&self) -> i64 {
-        self.target_len as i64 - self.delta_len as i64
+        (self.target_len.min(i64::MAX as u64) as i64)
+            .saturating_sub(self.delta_len.min(i64::MAX as usize) as i64)
     }
     pub fn worthwhile(&self) -> bool {
         is_worthwhile(self.delta_len as u64, self.target_len)
@@ -142,7 +143,15 @@ enum Op {
 /// applies cleanly to `base`; callers should still check
 /// [`is_worthwhile`] before publishing it in a manifest.
 pub fn create_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
-    create_delta_with_block_size(base, target, DEFAULT_BLOCK_SIZE)
+    // Adaptive window: indexing every offset of a 512 MiB base at
+    // 4 KiB blocks is a huge index for a marginal size win. Grow
+    // the block so the index stays bounded; small artifacts keep
+    // the fine-grained default.
+    let mut block = DEFAULT_BLOCK_SIZE;
+    while base.len() / block > 262_144 && block < (1 << 20) {
+        block *= 2;
+    }
+    create_delta_with_block_size(base, target, block)
 }
 
 pub fn create_delta_with_block_size(base: &[u8], target: &[u8], block_size: usize) -> Vec<u8> {
@@ -308,6 +317,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
                 if len == 0 {
                     return invalid("zero-length copy op");
                 }
+                if offset > MAX_ARTIFACT_BYTES || len > MAX_ARTIFACT_BYTES {
+                    return invalid("copy op outside base");
+                }
                 let (offset, len) = (offset as usize, len as usize);
                 let end = offset
                     .checked_add(len)
@@ -319,7 +331,11 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
                 out.extend_from_slice(&base[offset..end]);
             }
             OP_LITERAL => {
-                let len = read_u64(delta, &mut at)? as usize;
+                let len = read_u64(delta, &mut at)?;
+                if len > MAX_ARTIFACT_BYTES {
+                    return invalid("literal op overruns target");
+                }
+                let len = len as usize;
                 if len == 0 {
                     return invalid("zero-length literal op");
                 }
