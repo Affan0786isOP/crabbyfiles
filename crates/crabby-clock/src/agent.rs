@@ -4,10 +4,29 @@
 //! confirmation for state-changing control actions, and an
 //! audit entry for every control attempt, allowed or refused.
 //!
+//! The permission/confirmation gate runs before any id lookup,
+//! so a refused caller cannot probe which alarm/timer ids
+//! exist. Read denials are not audited (the read methods take
+//! `&self` for host compatibility); a host bus audit covers
+//! calls. The audit trail is bounded: refusal spam cannot grow
+//! memory without limit, and `audit_dropped` lets a host detect
+//! that the head of the trail is incomplete.
+//!
 //! Library facade only, not a network service; see README.
 
 use crate::dst::effective_offset;
-use crate::model::{Alarm, CountdownTimer, FocusSession, WORLD_CITIES};
+use crate::model::{Alarm, CountdownTimer, FocusSession, TimerState, WORLD_CITIES};
+
+pub const MAX_ALARMS: usize = 200;
+pub const MAX_TIMERS: usize = 200;
+pub const MAX_LABEL_CHARS: usize = 200;
+pub const MAX_TIMER_MS: i64 = 7 * 24 * 3600 * 1000;
+/// Snooze bound; 0 clears an existing snooze.
+pub const MAX_SNOOZE_MINUTES: i64 = 180;
+pub const MAX_AUDIT_ENTRIES: usize = 1024;
+/// Real UTC offsets run -12:00..=+14:00; anything wider is a
+/// caller bug and would poison every trigger computation.
+const MAX_OFFSET_MIN: i32 = 14 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -52,6 +71,42 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
+    audit_dropped: u64,
+}
+
+/// Validate and normalise an agent-supplied label. The store
+/// is line-oriented and trims labels on save, so a blank,
+/// control-character or overlong label would silently change
+/// (or inject records) across a save/load roundtrip; refuse it
+/// here instead, with a distinct reason per failure.
+fn clean_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("label must not be empty".into());
+    }
+    if label.chars().any(|c| c.is_control()) {
+        return Err("label must not contain control characters".into());
+    }
+    if label.chars().count() > MAX_LABEL_CHARS {
+        return Err(format!("label too long (cap {MAX_LABEL_CHARS} chars)"));
+    }
+    Ok(label.to_string())
+}
+
+/// Bounded label rendering for audit details: a pre-existing
+/// alarm/timer label (not agent-created, so never validated)
+/// must not make audit entries arbitrarily large.
+fn audit_label(label: &str) -> String {
+    if label.chars().count() <= 80 {
+        format!("{label:?}")
+    } else {
+        let head: String = label.chars().take(80).collect();
+        format!("{head:?}...")
+    }
+}
+
+fn days_bits(days: &[bool; 7]) -> String {
+    days.iter().map(|d| if *d { '1' } else { '0' }).collect()
 }
 
 impl AgentApi {
@@ -61,25 +116,32 @@ impl AgentApi {
         offset_min: i32,
         permissions: AgentPermissions,
     ) -> Self {
+        // Saturating: an existing u64::MAX id must not overflow
+        // (panic in debug, wrap to a colliding id in release).
         let next_id = alarms
             .iter()
             .map(|a| a.id)
             .chain(timers.iter().map(|t| t.id))
             .max()
             .unwrap_or(0)
-            + 1;
+            .saturating_add(1);
         Self {
             alarms,
             timers,
             focus: FocusSession::default(),
-            offset_min,
+            offset_min: offset_min.clamp(-MAX_OFFSET_MIN, MAX_OFFSET_MIN),
             permissions,
             next_id,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped += 1;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -89,25 +151,57 @@ impl AgentApi {
         });
     }
 
-    pub fn list_alarms(&self) -> Result<&[Alarm], String> {
+    /// Log a refusal and return it as the error.
+    fn refuse<T>(&mut self, now: i64, action: &str, reason: String) -> Result<T, String> {
+        self.log(
+            now,
+            action,
+            format!("refused: {reason}"),
+            false,
+            "no state changed",
+        );
+        Err(reason)
+    }
+
+    /// Allocate an id not already in use (the host may have
+    /// pushed entries directly since construction). `None`
+    /// when the id space is exhausted; u64::MAX is never
+    /// issued, so `next_id` itself can never wrap.
+    fn alloc_id(&mut self) -> Option<u64> {
+        while self.next_id < u64::MAX
+            && (self.alarms.iter().any(|a| a.id == self.next_id)
+                || self.timers.iter().any(|t| t.id == self.next_id))
+        {
+            self.next_id += 1;
+        }
+        if self.next_id >= u64::MAX {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        Some(id)
+    }
+
+    fn read_gate(&self) -> Result<(), String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the clock".into());
         }
+        Ok(())
+    }
+
+    pub fn list_alarms(&self) -> Result<&[Alarm], String> {
+        self.read_gate()?;
         Ok(&self.alarms)
     }
 
     pub fn list_timers(&self) -> Result<&[CountdownTimer], String> {
-        if !self.permissions.can_read {
-            return Err("permission denied: agent may not read the clock".into());
-        }
+        self.read_gate()?;
         Ok(&self.timers)
     }
 
     /// Next alarm trigger (Unix seconds) across enabled alarms.
     pub fn next_alarm(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
-        if !self.permissions.can_read {
-            return Err("permission denied: agent may not read the clock".into());
-        }
+        self.read_gate()?;
         Ok(self
             .alarms
             .iter()
@@ -118,9 +212,7 @@ impl AgentApi {
     /// World-clock cities with the offset/DST in force at `now_unix`
     /// (current rule families, not a full tz database).
     pub fn world_clock(&self, now_unix: i64) -> Result<Vec<(&'static str, i32, bool)>, String> {
-        if !self.permissions.can_read {
-            return Err("permission denied: agent may not read the clock".into());
-        }
+        self.read_gate()?;
         Ok(WORLD_CITIES
             .iter()
             .map(|city| {
@@ -131,100 +223,103 @@ impl AgentApi {
     }
 
     pub fn focus_state(&self) -> Result<&FocusSession, String> {
-        if !self.permissions.can_read {
-            return Err("permission denied: agent may not read the clock".into());
-        }
+        self.read_gate()?;
         Ok(&self.focus)
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
-        let read_reason = if self.permissions.can_read {
-            "allowed".to_string()
-        } else {
-            "permission denied: agent may not read".to_string()
+        let read = |name, description| ActionInfo {
+            name,
+            description,
+            allowed: self.permissions.can_read,
+            requires_confirmation: false,
+            reason: if self.permissions.can_read {
+                "allowed".into()
+            } else {
+                "permission denied: agent may not read".into()
+            },
         };
-        let control_reason = if !self.permissions.can_control {
-            "permission denied: agent has read-only access".to_string()
-        } else if self.permissions.require_confirmation {
-            "allowed with explicit confirmation".to_string()
-        } else {
-            "allowed".to_string()
+        let control = |name, description| ActionInfo {
+            name,
+            description,
+            allowed: self.permissions.can_control,
+            // Confirmation only applies to an action the caller
+            // may actually perform; a read-only caller is simply
+            // denied, not "denied but confirmable".
+            requires_confirmation: self.permissions.can_control
+                && self.permissions.require_confirmation,
+            reason: if !self.permissions.can_control {
+                "permission denied: agent has read-only access".into()
+            } else if self.permissions.require_confirmation {
+                "allowed with explicit confirmation".into()
+            } else {
+                "allowed".into()
+            },
         };
         vec![
-            ActionInfo {
-                name: "list_alarms",
-                description: "List alarms with schedule and enabled state",
-                allowed: self.permissions.can_read,
-                requires_confirmation: false,
-                reason: read_reason.clone(),
-            },
-            ActionInfo {
-                name: "next_alarm",
-                description: "Next alarm trigger time",
-                allowed: self.permissions.can_read,
-                requires_confirmation: false,
-                reason: read_reason.clone(),
-            },
-            ActionInfo {
-                name: "world_clock",
-                description: "World-clock cities with effective offset and DST flag",
-                allowed: self.permissions.can_read,
-                requires_confirmation: false,
-                reason: read_reason.clone(),
-            },
-            ActionInfo {
-                name: "add_alarm",
-                description: "Create an alarm (label, HH:MM, repeat days)",
-                allowed: self.permissions.can_control,
-                requires_confirmation: self.permissions.require_confirmation,
-                reason: control_reason.clone(),
-            },
-            ActionInfo {
-                name: "set_alarm_enabled",
-                description: "Enable or disable an alarm by id",
-                allowed: self.permissions.can_control,
-                requires_confirmation: self.permissions.require_confirmation,
-                reason: control_reason.clone(),
-            },
-            ActionInfo {
-                name: "delete_alarm",
-                description: "Delete an alarm by id",
-                allowed: self.permissions.can_control,
-                requires_confirmation: self.permissions.require_confirmation,
-                reason: control_reason.clone(),
-            },
-            ActionInfo {
-                name: "add_timer",
-                description: "Create a countdown timer (label, duration)",
-                allowed: self.permissions.can_control,
-                requires_confirmation: self.permissions.require_confirmation,
-                reason: control_reason,
-            },
+            read("list_alarms", "List alarms with schedule and enabled state"),
+            read("list_timers", "List countdown timers with state"),
+            read("next_alarm", "Next alarm trigger time"),
+            read(
+                "world_clock",
+                "World-clock cities with effective offset and DST flag",
+            ),
+            read("focus_state", "Focus session phase and state"),
+            control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
+            control(
+                "update_alarm",
+                "Change an alarm's label, time and repeat days by id (keeps enabled/snooze)",
+            ),
+            control("set_alarm_enabled", "Enable or disable an alarm by id"),
+            control(
+                "snooze_alarm",
+                "Snooze an enabled alarm by minutes (0 clears the snooze)",
+            ),
+            control("delete_alarm", "Delete an alarm by id"),
+            control("add_timer", "Create a countdown timer (label, duration)"),
+            control("start_timer", "Start or resume a countdown timer by id"),
+            control("pause_timer", "Pause a running countdown timer by id"),
+            control("reset_timer", "Reset a countdown timer to idle by id"),
+            control("delete_timer", "Delete a countdown timer by id"),
+            control("start_focus", "Start or resume the focus phase"),
+            control("pause_focus", "Pause the running focus phase"),
+            control("reset_focus", "Reset the focus set (lifetime totals kept)"),
         ]
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
         if !self.permissions.can_control {
-            self.log(
+            return self.refuse(
                 now,
                 action,
-                "refused: read-only".into(),
-                false,
-                "no state changed",
+                "permission denied: agent has read-only access".into(),
             );
-            return Err("permission denied: agent has read-only access".into());
         }
         if self.permissions.require_confirmation && !confirmed {
-            self.log(
-                now,
-                action,
-                "refused: confirmation required".into(),
-                false,
-                "no state changed",
-            );
-            return Err("confirmation required for this action".into());
+            return self.refuse(now, action, "confirmation required for this action".into());
         }
         Ok(())
+    }
+
+    fn validate_alarm_fields(
+        &mut self,
+        action: &str,
+        label: &str,
+        hour: u32,
+        minute: u32,
+        now: i64,
+    ) -> Result<String, String> {
+        if hour > 23 || minute > 59 {
+            return self.refuse(
+                now,
+                action,
+                format!("invalid alarm time {hour:02}:{minute:02}"),
+            );
+        }
+        match clean_label(label) {
+            Ok(label) => Ok(label),
+            Err(reason) => self.refuse(now, action, reason),
+        }
     }
 
     pub fn add_alarm(
@@ -237,39 +332,76 @@ impl AgentApi {
         now: i64,
     ) -> Result<u64, String> {
         self.gate("add_alarm", confirmed, now)?;
-        if hour > 23 || minute > 59 {
-            self.log(
+        let label = self.validate_alarm_fields("add_alarm", label, hour, minute, now)?;
+        if self.alarms.len() >= MAX_ALARMS {
+            return self.refuse(
                 now,
                 "add_alarm",
-                format!("bad time {hour}:{minute}"),
-                false,
-                "no state changed",
+                format!("too many alarms (cap {MAX_ALARMS})"),
             );
-            return Err(format!("invalid alarm time {hour:02}:{minute:02}"));
         }
-        if label.chars().count() > 200 || self.alarms.len() >= 200 {
-            self.log(
-                now,
-                "add_alarm",
-                "label too long or alarm cap".into(),
-                false,
-                "no state changed",
-            );
-            return Err("alarm label too long or too many alarms (cap 200)".into());
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut alarm = Alarm::new(id, label, hour, minute);
+        let Some(id) = self.alloc_id() else {
+            return self.refuse(now, "add_alarm", "alarm/timer id space exhausted".into());
+        };
+        let mut alarm = Alarm::new(id, &label, hour, minute);
         alarm.days = days;
         self.alarms.push(alarm);
         self.log(
             now,
             "add_alarm",
-            format!("alarm {id} {label:?} {hour:02}:{minute:02}"),
+            format!(
+                "alarm {id} {} {hour:02}:{minute:02} days {}",
+                audit_label(&label),
+                days_bits(&days)
+            ),
             true,
             &format!("delete alarm {id} to undo"),
         );
         Ok(id)
+    }
+
+    /// Change label/time/days in place, preserving the id,
+    /// enabled state and any snooze (delete + recreate would
+    /// lose all three).
+    pub fn update_alarm(
+        &mut self,
+        id: u64,
+        label: &str,
+        hour: u32,
+        minute: u32,
+        days: [bool; 7],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("update_alarm", confirmed, now)?;
+        let label = self.validate_alarm_fields("update_alarm", label, hour, minute, now)?;
+        match self.alarms.iter_mut().find(|a| a.id == id) {
+            Some(a) => {
+                let before = format!(
+                    "{} {} days {}",
+                    audit_label(&a.label),
+                    a.time_label(),
+                    days_bits(&a.days)
+                );
+                a.label = label.clone();
+                a.hour = hour;
+                a.minute = minute;
+                a.days = days;
+                self.log(
+                    now,
+                    "update_alarm",
+                    format!(
+                        "alarm {id} {before} -> {} {hour:02}:{minute:02} days {}",
+                        audit_label(&label),
+                        days_bits(&days)
+                    ),
+                    true,
+                    &format!("update alarm {id} back to {before} to undo"),
+                );
+                Ok(())
+            }
+            None => self.refuse(now, "update_alarm", format!("no alarm with id {id}")),
+        }
     }
 
     pub fn set_alarm_enabled(
@@ -293,17 +425,54 @@ impl AgentApi {
                 );
                 Ok(())
             }
-            None => {
-                self.log(
-                    now,
-                    "set_alarm_enabled",
-                    format!("no alarm {id}"),
-                    false,
-                    "no state changed",
-                );
-                Err(format!("no alarm with id {id}"))
-            }
+            None => self.refuse(now, "set_alarm_enabled", format!("no alarm with id {id}")),
         }
+    }
+
+    /// Snooze an enabled alarm for `minutes` from `now`
+    /// (1..=180); 0 clears an existing snooze. A disabled
+    /// alarm cannot be snoozed: it would never ring, so the
+    /// snooze would be a silent no-op.
+    pub fn snooze_alarm(
+        &mut self,
+        id: u64,
+        minutes: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("snooze_alarm", confirmed, now)?;
+        if !(0..=MAX_SNOOZE_MINUTES).contains(&minutes) {
+            return self.refuse(
+                now,
+                "snooze_alarm",
+                format!("snooze minutes must be 0..={MAX_SNOOZE_MINUTES} (0 clears)"),
+            );
+        }
+        let Some(pos) = self.alarms.iter().position(|a| a.id == id) else {
+            return self.refuse(now, "snooze_alarm", format!("no alarm with id {id}"));
+        };
+        if minutes > 0 && !self.alarms[pos].enabled {
+            return self.refuse(
+                now,
+                "snooze_alarm",
+                format!("alarm {id} is disabled and cannot be snoozed"),
+            );
+        }
+        let before = self.alarms[pos].snooze_until_unix;
+        if minutes == 0 {
+            self.alarms[pos].snooze_until_unix = None;
+        } else {
+            self.alarms[pos].snooze(now, minutes);
+        }
+        let after = self.alarms[pos].snooze_until_unix;
+        self.log(
+            now,
+            "snooze_alarm",
+            format!("alarm {id} snooze {before:?} -> {after:?}"),
+            true,
+            &format!("snooze alarm {id} for 0 minutes to clear"),
+        );
+        Ok(())
     }
 
     pub fn delete_alarm(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
@@ -311,29 +480,25 @@ impl AgentApi {
         match self.alarms.iter().position(|a| a.id == id) {
             Some(pos) => {
                 let removed = self.alarms.remove(pos);
+                // Full schedule in the detail: the audit entry
+                // alone must be enough to recreate the alarm.
                 self.log(
                     now,
                     "delete_alarm",
                     format!(
-                        "deleted alarm {id} {:?} {}",
-                        removed.label,
-                        removed.time_label()
+                        "deleted alarm {id} {} {} days {} enabled {} snooze {:?}",
+                        audit_label(&removed.label),
+                        removed.time_label(),
+                        days_bits(&removed.days),
+                        removed.enabled,
+                        removed.snooze_until_unix
                     ),
                     true,
-                    "recreate the alarm with add_alarm to undo",
+                    "recreate the alarm with add_alarm (new id) to undo",
                 );
                 Ok(())
             }
-            None => {
-                self.log(
-                    now,
-                    "delete_alarm",
-                    format!("no alarm {id}"),
-                    false,
-                    "no state changed",
-                );
-                Err(format!("no alarm with id {id}"))
-            }
+            None => self.refuse(now, "delete_alarm", format!("no alarm with id {id}")),
         }
     }
 
@@ -347,38 +512,218 @@ impl AgentApi {
         self.gate("add_timer", confirmed, now)?;
         // Cap at 7 days: an unbounded duration/label/count is a
         // memory and UI-spam vector once a bus exposes this.
-        if duration_ms <= 0
-            || duration_ms > 7 * 24 * 3600 * 1000
-            || label.chars().count() > 200
-            || self.timers.len() >= 200
-        {
-            self.log(
+        if !(1..=MAX_TIMER_MS).contains(&duration_ms) {
+            return self.refuse(now, "add_timer", "timer duration must be 1ms..=7d".into());
+        }
+        let label = match clean_label(label) {
+            Ok(label) => label,
+            Err(reason) => return self.refuse(now, "add_timer", reason),
+        };
+        if self.timers.len() >= MAX_TIMERS {
+            return self.refuse(
                 now,
                 "add_timer",
-                "duration/label/count out of bounds".into(),
-                false,
-                "no state changed",
-            );
-            return Err(
-                "timer duration must be 1ms..=7d, label <=200 chars, cap 200 timers".into(),
+                format!("too many timers (cap {MAX_TIMERS})"),
             );
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let Some(id) = self.alloc_id() else {
+            return self.refuse(now, "add_timer", "alarm/timer id space exhausted".into());
+        };
         self.timers
-            .push(CountdownTimer::new(id, label, duration_ms));
+            .push(CountdownTimer::new(id, &label, duration_ms));
         self.log(
             now,
             "add_timer",
-            format!("timer {id} {label:?} {duration_ms} ms"),
+            format!("timer {id} {} {duration_ms} ms", audit_label(&label)),
             true,
-            "timers are session state; remove it in the GUI to undo",
+            &format!("delete timer {id} to undo"),
         );
         Ok(id)
     }
 
+    /// Timer/focus control takes `now` in Unix seconds like
+    /// the rest of the facade; the model works in ms, so
+    /// starts/pauses land on a whole-second boundary.
+    fn timer_mut(
+        &mut self,
+        action: &str,
+        id: u64,
+        now: i64,
+    ) -> Result<&mut CountdownTimer, String> {
+        if self.timers.iter().any(|t| t.id == id) {
+            Ok(self.timers.iter_mut().find(|t| t.id == id).unwrap())
+        } else {
+            self.refuse(now, action, format!("no timer with id {id}"))
+        }
+    }
+
+    pub fn start_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("start_timer", confirmed, now)?;
+        let now_ms = now.saturating_mul(1000);
+        // Check state before mutating so the refusal is audited
+        // without holding a borrow across the log call.
+        match self.timers.iter().find(|t| t.id == id) {
+            None => return self.refuse(now, "start_timer", format!("no timer with id {id}")),
+            Some(t) if t.state == TimerState::Running => {
+                return self.refuse(now, "start_timer", format!("timer {id} is already running"));
+            }
+            Some(_) => {}
+        }
+        let timer = self.timer_mut("start_timer", id, now)?;
+        let before = timer.state;
+        timer.start(now_ms);
+        let remaining = timer.remaining_ms(now_ms);
+        self.log(
+            now,
+            "start_timer",
+            format!("timer {id} {before:?} -> Running, {remaining} ms remaining"),
+            true,
+            &format!("pause or reset timer {id} to undo"),
+        );
+        Ok(())
+    }
+
+    pub fn pause_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("pause_timer", confirmed, now)?;
+        let now_ms = now.saturating_mul(1000);
+        match self.timers.iter().find(|t| t.id == id) {
+            None => return self.refuse(now, "pause_timer", format!("no timer with id {id}")),
+            Some(t) if t.state != TimerState::Running => {
+                let state = t.state;
+                return self.refuse(
+                    now,
+                    "pause_timer",
+                    format!("timer {id} is not running ({state:?})"),
+                );
+            }
+            Some(_) => {}
+        }
+        let timer = self.timer_mut("pause_timer", id, now)?;
+        timer.pause(now_ms);
+        let remaining = timer.remaining_ms(now_ms);
+        self.log(
+            now,
+            "pause_timer",
+            format!("timer {id} Running -> Paused, {remaining} ms remaining"),
+            true,
+            &format!("start timer {id} to resume"),
+        );
+        Ok(())
+    }
+
+    pub fn reset_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("reset_timer", confirmed, now)?;
+        if !self.timers.iter().any(|t| t.id == id) {
+            return self.refuse(now, "reset_timer", format!("no timer with id {id}"));
+        }
+        let timer = self.timer_mut("reset_timer", id, now)?;
+        let before = timer.state;
+        timer.reset();
+        self.log(
+            now,
+            "reset_timer",
+            format!("timer {id} {before:?} -> Idle"),
+            true,
+            "reset is not undoable; start the timer to run it again",
+        );
+        Ok(())
+    }
+
+    pub fn delete_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("delete_timer", confirmed, now)?;
+        match self.timers.iter().position(|t| t.id == id) {
+            Some(pos) => {
+                let removed = self.timers.remove(pos);
+                self.log(
+                    now,
+                    "delete_timer",
+                    format!(
+                        "deleted timer {id} {} {} ms state {:?}",
+                        audit_label(&removed.label),
+                        removed.duration_ms,
+                        removed.state
+                    ),
+                    true,
+                    "recreate the timer with add_timer (new id, idle) to undo",
+                );
+                Ok(())
+            }
+            None => self.refuse(now, "delete_timer", format!("no timer with id {id}")),
+        }
+    }
+
+    pub fn start_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("start_focus", confirmed, now)?;
+        if self.focus.state == TimerState::Running {
+            return self.refuse(now, "start_focus", "focus phase is already running".into());
+        }
+        let before = self.focus.state;
+        self.focus.start(now.saturating_mul(1000));
+        self.log(
+            now,
+            "start_focus",
+            format!("focus {:?} {before:?} -> Running", self.focus.phase),
+            true,
+            "pause_focus to undo",
+        );
+        Ok(())
+    }
+
+    pub fn pause_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("pause_focus", confirmed, now)?;
+        if self.focus.state != TimerState::Running {
+            let state = self.focus.state;
+            return self.refuse(
+                now,
+                "pause_focus",
+                format!("focus phase is not running ({state:?})"),
+            );
+        }
+        let now_ms = now.saturating_mul(1000);
+        self.focus.pause(now_ms);
+        let remaining = self.focus.remaining_ms(now_ms);
+        self.log(
+            now,
+            "pause_focus",
+            format!(
+                "focus {:?} Running -> Paused, {remaining} ms remaining",
+                self.focus.phase
+            ),
+            true,
+            "start_focus to resume",
+        );
+        Ok(())
+    }
+
+    pub fn reset_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("reset_focus", confirmed, now)?;
+        let before = (
+            self.focus.phase,
+            self.focus.state,
+            self.focus.completed_in_set,
+        );
+        self.focus.reset_set();
+        self.log(
+            now,
+            "reset_focus",
+            format!(
+                "focus {:?} {:?} completed_in_set {} -> fresh set (lifetime totals kept)",
+                before.0, before.1, before.2
+            ),
+            true,
+            "reset is not undoable",
+        );
+        Ok(())
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
+    }
+
+    /// Audit entries dropped from the head of the bounded
+    /// trail; non-zero means the trail is incomplete.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped
     }
 }
 
@@ -390,6 +735,14 @@ mod tests {
         let mut a = Alarm::new(1, "Wake", 7, 30);
         a.days = [false, true, true, true, true, true, false];
         AgentApi::new(vec![a], vec![], -300, perms)
+    }
+
+    fn control() -> AgentPermissions {
+        AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        }
     }
 
     #[test]
@@ -406,12 +759,7 @@ mod tests {
 
     #[test]
     fn control_flow_with_confirmation_and_audit() {
-        let perms = AgentPermissions {
-            can_read: true,
-            can_control: true,
-            require_confirmation: true,
-        };
-        let mut api = demo_api(perms);
+        let mut api = demo_api(control());
         let now = 1_797_372_330;
         assert!(api.add_alarm("Gym", 18, 0, [false; 7], false, now).is_err());
         let id = api.add_alarm("Gym", 18, 0, [false; 7], true, now).unwrap();
@@ -426,5 +774,225 @@ mod tests {
         // Every attempt audited, refusals included.
         assert_eq!(api.audit().len(), 7);
         assert!(api.audit().iter().filter(|e| e.ok).count() >= 4);
+    }
+
+    #[test]
+    fn actions_cover_every_method_and_permission_matrix() {
+        // Read-only: nothing control is allowed or confirmable.
+        let api = demo_api(AgentPermissions::default());
+        let actions = api.actions();
+        let names: Vec<_> = actions.iter().map(|a| a.name).collect();
+        for expected in [
+            "list_alarms",
+            "list_timers",
+            "next_alarm",
+            "world_clock",
+            "focus_state",
+            "add_alarm",
+            "update_alarm",
+            "set_alarm_enabled",
+            "snooze_alarm",
+            "delete_alarm",
+            "add_timer",
+            "start_timer",
+            "pause_timer",
+            "reset_timer",
+            "delete_timer",
+            "start_focus",
+            "pause_focus",
+            "reset_focus",
+        ] {
+            assert!(names.contains(&expected), "missing action {expected}");
+        }
+        for a in &actions {
+            if a.name.starts_with("list_")
+                || ["next_alarm", "world_clock", "focus_state"].contains(&a.name)
+            {
+                assert!(a.allowed && !a.requires_confirmation, "{a:?}");
+            } else {
+                assert!(!a.allowed && !a.requires_confirmation, "{a:?}");
+            }
+        }
+        // Control without confirmation: allowed, not confirmable.
+        let api = demo_api(AgentPermissions {
+            can_read: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        for a in api.actions() {
+            if a.name == "add_alarm" {
+                assert!(a.allowed && !a.requires_confirmation);
+            }
+            if a.name == "list_alarms" {
+                assert!(!a.allowed);
+            }
+        }
+        // Control with confirmation.
+        let api = demo_api(control());
+        let add = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "add_alarm")
+            .unwrap();
+        assert!(add.allowed && add.requires_confirmation);
+    }
+
+    #[test]
+    fn label_validation_trims_and_refuses_unroundtrippable() {
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        let id = api
+            .add_alarm("  Gym  ", 18, 0, [false; 7], true, now)
+            .unwrap();
+        assert_eq!(api.alarms.iter().find(|a| a.id == id).unwrap().label, "Gym");
+        for bad in ["", "   ", "a\nb", "a\rb", "a\tb", "a\u{7}b"] {
+            let err = api
+                .add_alarm(bad, 18, 0, [false; 7], true, now)
+                .unwrap_err();
+            assert!(err.contains("label"), "{bad:?} -> {err}");
+            assert!(api.add_timer(bad, 60_000, true, now).is_err());
+        }
+        let long = "x".repeat(MAX_LABEL_CHARS + 1);
+        assert!(api
+            .add_alarm(&long, 18, 0, [false; 7], true, now)
+            .unwrap_err()
+            .contains("too long"));
+        // Distinct reasons, all audited, nothing created.
+        assert_eq!(api.alarms.len(), 2);
+        assert!(api.timers.is_empty());
+        assert!(api.audit().iter().filter(|e| !e.ok).count() >= 13);
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_with_dropped_count() {
+        let mut api = demo_api(AgentPermissions::default());
+        let now = 1_797_372_330;
+        for _ in 0..(MAX_AUDIT_ENTRIES + 25) {
+            assert!(api.add_alarm("Gym", 18, 0, [false; 7], true, now).is_err());
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 25);
+    }
+
+    #[test]
+    fn id_exhaustion_and_host_pushed_ids_never_collide() {
+        let now = 1_797_372_330;
+        // Existing u64::MAX id: construction must not overflow,
+        // and allocation refuses instead of wrapping.
+        let mut api = AgentApi::new(
+            vec![Alarm::new(u64::MAX, "Edge", 7, 0)],
+            vec![],
+            0,
+            control(),
+        );
+        assert!(api
+            .add_alarm("Gym", 18, 0, [false; 7], true, now)
+            .unwrap_err()
+            .contains("exhausted"));
+        assert_eq!(api.alarms.len(), 1);
+        // Host pushes an entry directly after construction,
+        // taking the id the facade would have issued next.
+        let mut api = demo_api(control());
+        api.timers.push(CountdownTimer::new(2, "Host", 60_000));
+        let id = api.add_alarm("Gym", 18, 0, [false; 7], true, now).unwrap();
+        assert_eq!(id, 3);
+    }
+
+    #[test]
+    fn timer_lifecycle_and_invalid_transitions() {
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        let id = api.add_timer("Tea", 180_000, true, now).unwrap();
+        assert_eq!(api.timers[0].state, TimerState::Idle);
+        assert!(api.pause_timer(id, true, now).is_err());
+        api.start_timer(id, true, now).unwrap();
+        assert_eq!(api.timers[0].state, TimerState::Running);
+        assert!(api.start_timer(id, true, now).is_err());
+        api.pause_timer(id, true, now + 60).unwrap();
+        assert_eq!(api.timers[0].remaining_ms((now + 60) * 1000), 120_000);
+        api.start_timer(id, true, now + 120).unwrap();
+        assert_eq!(api.timers[0].remaining_ms((now + 120) * 1000), 120_000);
+        api.reset_timer(id, true, now).unwrap();
+        assert_eq!(api.timers[0].state, TimerState::Idle);
+        api.delete_timer(id, true, now).unwrap();
+        assert!(api.timers.is_empty());
+        assert!(api.delete_timer(id, true, now).is_err());
+        // Gate runs before id lookup: a read-only caller cannot
+        // distinguish existing from missing timer ids.
+        let mut ro = demo_api(AgentPermissions::default());
+        let missing = ro.start_timer(999, true, now).unwrap_err();
+        assert!(missing.contains("read-only"), "{missing}");
+    }
+
+    #[test]
+    fn focus_lifecycle() {
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        assert!(api.pause_focus(true, now).is_err());
+        api.start_focus(true, now).unwrap();
+        assert_eq!(api.focus.state, TimerState::Running);
+        assert!(api.start_focus(true, now).is_err());
+        api.pause_focus(true, now + 300).unwrap();
+        assert_eq!(api.focus.remaining_ms((now + 300) * 1000), 20 * 60_000);
+        api.reset_focus(true, now).unwrap();
+        assert_eq!(api.focus.state, TimerState::Idle);
+        assert_eq!(api.focus.completed_in_set, 0);
+    }
+
+    #[test]
+    fn snooze_bounds_disabled_and_clear() {
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        api.snooze_alarm(1, 10, true, now).unwrap();
+        assert_eq!(api.alarms[0].snooze_until_unix, Some(now + 600));
+        assert_eq!(api.next_alarm(now).unwrap(), Some((1, now + 600)));
+        api.snooze_alarm(1, 0, true, now).unwrap();
+        assert_eq!(api.alarms[0].snooze_until_unix, None);
+        assert!(api
+            .snooze_alarm(1, MAX_SNOOZE_MINUTES + 1, true, now)
+            .is_err());
+        assert!(api.snooze_alarm(1, -5, true, now).is_err());
+        api.set_alarm_enabled(1, false, true, now).unwrap();
+        assert!(api
+            .snooze_alarm(1, 10, true, now)
+            .unwrap_err()
+            .contains("disabled"));
+        assert_eq!(api.alarms[0].snooze_until_unix, None);
+    }
+
+    #[test]
+    fn update_alarm_preserves_enabled_and_snooze() {
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        api.snooze_alarm(1, 10, true, now).unwrap();
+        api.update_alarm(1, "Wake later", 8, 15, [true; 7], true, now)
+            .unwrap();
+        let a = &api.alarms[0];
+        assert_eq!(
+            (a.id, a.label.as_str(), a.hour, a.minute),
+            (1, "Wake later", 8, 15)
+        );
+        assert!(a.enabled);
+        assert_eq!(a.snooze_until_unix, Some(now + 600));
+        assert!(api
+            .update_alarm(999, "X", 8, 0, [false; 7], true, now)
+            .is_err());
+        assert!(api
+            .update_alarm(1, "bad\nlabel", 8, 0, [false; 7], true, now)
+            .is_err());
+        assert_eq!(api.alarms[0].label, "Wake later");
+    }
+
+    #[test]
+    fn offset_clamped_and_delete_audit_recreates_schedule() {
+        let api = AgentApi::new(vec![], vec![], 100_000, control());
+        assert_eq!(api.offset_min, MAX_OFFSET_MIN);
+        let mut api = demo_api(control());
+        let now = 1_797_372_330;
+        api.delete_alarm(1, true, now).unwrap();
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(detail.contains("days 0111110"), "{detail}");
+        assert!(detail.contains("enabled true"), "{detail}");
+        assert!(detail.contains("07:30"), "{detail}");
     }
 }
