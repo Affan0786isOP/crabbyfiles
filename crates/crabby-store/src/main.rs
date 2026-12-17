@@ -218,6 +218,11 @@ struct App {
     /// so one offer is deferred and one is offered. Policy
     /// buttons refuse in this mode and nothing persists.
     rollout_demo: bool,
+    /// Explicit `--view security` demo fixture: test-signed
+    /// manifest with a security floor the installed build is
+    /// below, plus pin/hold/rollout deferral it overrides.
+    /// Policy buttons refuse; nothing persists.
+    security_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -394,6 +399,7 @@ impl App {
             audit_demo: false,
             policy_demo: false,
             rollout_demo: false,
+            security_demo: false,
             state,
             persisted,
             state_blocked,
@@ -454,7 +460,7 @@ impl App {
     }
 
     fn policy_guard(&mut self) -> bool {
-        if self.policy_demo || self.rollout_demo {
+        if self.policy_demo || self.rollout_demo || self.security_demo {
             self.status =
                 "Demo policy preview (in-memory only): policy changes are disabled here and nothing was persisted"
                     .into();
@@ -1755,6 +1761,7 @@ impl App {
                 url: "https://example.invalid/crabbyfiles-0.1.3-demo.zip".into(),
                 release_notes: "Demo rollback entry from the test manifest".into(),
                 deltas: Vec::new(),
+                security_floor: None,
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -1811,6 +1818,7 @@ impl App {
                 url: "https://example.invalid/crabbyfiles-0.1.4-demo.zip".into(),
                 release_notes: "Demo update entry from the test manifest".into(),
                 deltas: Vec::new(),
+                security_floor: None,
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -1857,6 +1865,7 @@ impl App {
                 url: format!("https://example.invalid/{app_id}-{version}-demo.zip"),
                 release_notes: "Demo entry from the test manifest".into(),
                 deltas: Vec::new(),
+                security_floor: None,
             }
         };
         let manifest = Manifest {
@@ -1914,6 +1923,7 @@ impl App {
                 url: format!("https://example.invalid/{app_id}-{version}-demo.zip"),
                 release_notes: "Demo entry from the test manifest".into(),
                 deltas: Vec::new(),
+                security_floor: None,
             }
         };
         let manifest = Manifest {
@@ -1936,6 +1946,66 @@ impl App {
         self.channel_dialog = true;
         self.status =
             "Demo staged-rollout preview (test-signed manifest, in-memory only): policy changes are disabled in preview and persist nothing"
+                .into();
+    }
+
+    /// Explicit demo fixture (`--view security`, for screenshot
+    /// QA): Files v0.1.2 is pinned, all updates are held, and
+    /// this device (bucket 69) is outside the 65% wave, yet the
+    /// test-signed manifest's v0.1.3 security floor for Files
+    /// makes its v0.1.4 update a required security update.
+    /// Task Manager has no floor, so the hold still defers it.
+    /// `security_demo` makes policy buttons refuse; nothing
+    /// persists.
+    fn seed_security_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.2"), 100);
+        state.record_install("com.crabbyfiles.task-manager", v("0.1.2"), 100);
+        state.set_pin("com.crabbyfiles.files", v("0.1.2"));
+        state.hold_updates(now_unix(), 7);
+        state.device_id = Some("demo-device-0001".into());
+        self.state = state;
+        self.persisted = false;
+        self.state_blocked = false;
+        self.security_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.2"));
+        self.store
+            .set_installed("com.crabbyfiles.task-manager", v("0.1.2"));
+        let entry = |app_id: &str, version: &str, floor: Option<&str>| {
+            let artifact = format!("{app_id}-{version}-demo-artifact");
+            ManifestEntry {
+                app_id: app_id.into(),
+                version: v(version),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(artifact.as_bytes())),
+                url: format!("https://example.invalid/{app_id}-{version}-demo.zip"),
+                release_notes: "Demo entry from the test manifest".into(),
+                deltas: Vec::new(),
+                security_floor: floor.map(v),
+            }
+        };
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: Some(65),
+            entries: vec![
+                entry("com.crabbyfiles.files", "0.1.4", Some("0.1.3")),
+                entry("com.crabbyfiles.task-manager", "0.1.3", None),
+            ],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        signed
+            .verify(&pubkey)
+            .expect("demo manifest verifies against the test key");
+        self.remote_manifest = Some(signed.manifest);
+        self.selected = "com.crabbyfiles.files".to_string();
+        self.view = View::Updates;
+        self.channel_dialog = true;
+        self.status =
+            "Demo security-floor preview (test-signed manifest, in-memory only): policy changes are disabled in preview and persist nothing"
                 .into();
     }
 
@@ -2199,7 +2269,7 @@ impl App {
                 if days == 1 { "" } else { "s" }
             ));
         }
-        if self.policy_demo || self.rollout_demo {
+        if self.policy_demo || self.rollout_demo || self.security_demo {
             lines.push(
                 "Preview/demo: policy changes are disabled here; nothing will be persisted.".into(),
             );
@@ -3718,7 +3788,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --audit-library [--home <dir>] [--reclaim]
@@ -3782,6 +3852,7 @@ fn demo_manifest() -> Manifest {
             url: "artifacts/crabbyfiles-0.1.4-demo.zip".into(),
             release_notes: "Demo entry from the test manifest".into(),
             deltas: Vec::new(),
+            security_floor: None,
         }],
     }
 }
@@ -3873,14 +3944,23 @@ fn print_offers(offers: &[UpdateOffer]) {
             ),
             None => String::new(),
         };
+        let floor_note = if o.below_security_floor() {
+            format!(
+                " [security update required: installed build is below the v{} floor]",
+                o.security_floor.as_ref().expect("below floor")
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "update: {} v{} -> v{} ({}) {}{}",
+            "update: {} v{} -> v{} ({}) {}{}{}",
             o.app_id,
             o.installed,
             o.available,
             format_bytes(o.download_size_bytes()),
             o.release_notes,
-            delta_note
+            delta_note,
+            floor_note
         );
     }
 }
@@ -4408,6 +4488,7 @@ fn main() {
                     Some("audit") => View::Library,
                     Some("policy") => View::Updates,
                     Some("rollout") => View::Updates,
+                    Some("security") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -4465,20 +4546,7 @@ fn main() {
                             manifest.effective_rollout_percent()
                         );
                         let installed = installed_set(&args).unwrap_or_default();
-                        let offers = check_updates(&installed, &manifest);
-                        if offers.is_empty() {
-                            println!("no updates for installed apps");
-                        }
-                        for o in offers {
-                            println!(
-                                "update: {} v{} -> v{} ({}) {}",
-                                o.app_id,
-                                o.installed,
-                                o.available,
-                                format_bytes(o.size_bytes),
-                                o.release_notes
-                            );
-                        }
+                        print_offers(&check_updates(&installed, &manifest));
                     }
                     Err(e) => {
                         eprintln!("crabby-store: {e}");
@@ -4524,6 +4592,11 @@ fn main() {
         // Labeled demo fixture only; policy buttons refuse and
         // nothing persists (see `seed_rollout_demo`).
         app.seed_rollout_demo();
+    }
+    if args.iter().any(|a| a == "security") {
+        // Labeled demo fixture only; policy buttons refuse and
+        // nothing persists (see `seed_security_demo`).
+        app.seed_security_demo();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -4743,6 +4816,7 @@ mod gui_wiring_tests {
             size_bytes: 1,
             release_notes: String::new(),
             delta_size_bytes: None,
+            security_floor: None,
         };
         let offers = vec![
             offer("com.crabbyfiles.files", "0.1.3", "0.1.4"),
@@ -4877,6 +4951,55 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn security_demo_offers_below_floor_despite_pin_hold_wave() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-security-demo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_security_demo();
+        let lines = app.channel_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("com.crabbyfiles.files v0.1.4")
+                    && l.contains("Security update required")
+                    && l.contains("below the v0.1.3 floor")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("com.crabbyfiles.task-manager v0.1.3")
+                    && l.contains("Updates held")),
+            "{lines:?}"
+        );
+        let manifest = app.remote_manifest.clone().unwrap();
+        let offers = check_updates(
+            &[
+                (
+                    "com.crabbyfiles.files".into(),
+                    Version::parse("0.1.2").unwrap(),
+                ),
+                (
+                    "com.crabbyfiles.task-manager".into(),
+                    Version::parse("0.1.2").unwrap(),
+                ),
+            ],
+            &manifest,
+        );
+        let (offered, held) = app.policy_filtered_offers(&manifest, &offers, now_unix());
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].app_id, "com.crabbyfiles.files");
+        assert!(offered[0].below_security_floor());
+        assert_eq!(held.len(), 1);
+        assert!(matches!(held[0].1, OfferDecision::Held { .. }));
+        app.clear_policy();
+        assert!(app.status.contains("disabled"), "{}", app.status);
+        assert!(!state_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rollout_wave_generates_and_persists_device_id_once() {
         let dir =
             std::env::temp_dir().join(format!("crabby-store-rollout-id-{}", std::process::id()));
@@ -4900,6 +5023,7 @@ mod gui_wiring_tests {
             size_bytes: 1,
             release_notes: String::new(),
             delta_size_bytes: None,
+            security_floor: None,
         }];
         let _ = app.policy_filtered_offers(&manifest, &offers, 1_000);
         let first = load_state(&dir).unwrap().unwrap().device_id.unwrap();
@@ -4949,6 +5073,7 @@ mod gui_wiring_tests {
                 url,
                 release_notes: "fixture".into(),
                 deltas: Vec::new(),
+                security_floor: None,
             }],
         });
         app
@@ -5256,6 +5381,7 @@ mod gui_wiring_tests {
             url: "artifacts/x.bin".into(),
             release_notes: String::new(),
             deltas: Vec::new(),
+            security_floor: None,
         };
         for (version, bytes) in [("0.1.3", &b"old"[..]), ("0.1.4", &b"new!"[..])] {
             let e = mk(version, bytes);

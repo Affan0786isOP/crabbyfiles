@@ -826,6 +826,7 @@ pub fn download_delta_and_stage(
         url: delta_entry.url.clone(),
         release_notes: String::new(),
         deltas: Vec::new(),
+        security_floor: None,
     };
     let mut prog = DownloadProgress::new(delta_entry.size_bytes);
     if !progress(prog) {
@@ -1058,6 +1059,7 @@ mod tests {
             url,
             release_notes: "fixture".into(),
             deltas: Vec::new(),
+            security_floor: None,
         }
     }
 

@@ -146,7 +146,19 @@ impl AgentApi {
 
     /// Why an *update* to `app_id` under `manifest` is deferred
     /// by the staged-rollout wave, if it is.
-    fn rollout_deferral(&self, manifest: &Manifest, app_id: &str) -> Option<String> {
+    fn rollout_deferral(
+        &self,
+        manifest: &Manifest,
+        app_id: &str,
+        installed: Option<&crate::Version>,
+    ) -> Option<String> {
+        // Below the signed security floor the wave does not
+        // defer, matching GUI offer evaluation.
+        if let (Some(installed), Some(entry)) = (installed, manifest.entry(app_id)) {
+            if entry.below_security_floor(installed) {
+                return None;
+            }
+        }
         let wave = manifest.effective_rollout_percent();
         if wave >= 100 {
             return None;
@@ -221,7 +233,10 @@ impl AgentApi {
         // applies: deferred apps are not offered yet.
         Ok(check_updates(&installed, manifest)
             .into_iter()
-            .filter(|o| self.rollout_deferral(manifest, &o.app_id).is_none())
+            .filter(|o| {
+                self.rollout_deferral(manifest, &o.app_id, Some(&o.installed))
+                    .is_none()
+            })
             .collect())
     }
 
@@ -468,7 +483,10 @@ impl AgentApi {
             .collect();
         let offers: Vec<UpdateOffer> = check_updates(&installed, &manifest)
             .into_iter()
-            .filter(|o| self.rollout_deferral(&manifest, &o.app_id).is_none())
+            .filter(|o| {
+                self.rollout_deferral(&manifest, &o.app_id, Some(&o.installed))
+                    .is_none()
+            })
             .collect();
         let known: Vec<String> = self.catalog.apps.iter().map(|a| a.id.clone()).collect();
         apply_update_offers(&mut self.store, &offers, &known);
@@ -530,7 +548,7 @@ impl AgentApi {
             // as the GUI's offer evaluation. Fresh installs (no
             // installed version) are not wave-gated.
             let manifest = self.verified_manifest.as_ref().expect("checked above");
-            if let Some(reason) = self.rollout_deferral(manifest, app_id) {
+            if let Some(reason) = self.rollout_deferral(manifest, app_id, Some(&installed)) {
                 return Err(refuse(self, format!("refused: {reason}")));
             }
         }
@@ -643,6 +661,7 @@ mod tests {
                 url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
                 release_notes: "Bug fixes".into(),
                 deltas: Vec::new(),
+                security_floor: None,
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -736,6 +755,7 @@ mod tests {
                     url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.3.zip".into(),
                     release_notes: "Older build, same stamp".into(),
                     deltas: Vec::new(),
+                    security_floor: None,
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -756,6 +776,57 @@ mod tests {
             .is_err());
         api.uninstall("com.crabbyfiles.files", true, 1_797_379_200 + 209)
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn below_security_floor_agent_update_bypasses_rollout_wave() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-agent-floor-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let now = 1_797_379_200 + 90_000;
+        // Installed v0.1.4 is below the signed v0.1.5 floor and
+        // this device (bucket 69) is outside the 65% wave: the
+        // security update is still offered and installable.
+        // No device id at all also does not defer it.
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-17T00:00:00Z".into(),
+            rollout_percent: Some(65),
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: Version::parse("0.1.6").unwrap(),
+                size_bytes: ARTIFACT.len() as u64,
+                sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.6.zip".into(),
+                release_notes: "Security".into(),
+                deltas: Vec::new(),
+                security_floor: Some(Version::parse("0.1.5").unwrap()),
+            }],
+        };
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        let path = dir.join("manifest-floor.txt");
+        std::fs::write(&path, signed.to_text()).unwrap();
+        for device in [Some("demo-device-0001"), None] {
+            let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+            if let Some(id) = device {
+                api = api.with_device_id(id);
+            }
+            api.store
+                .set_installed("com.crabbyfiles.files", Version::parse("0.1.4").unwrap());
+            api.load_manifest(&path, true, now).unwrap();
+            let offers = api.update_offers().unwrap();
+            assert_eq!(offers.len(), 1, "device {device:?}");
+            assert!(offers[0].below_security_floor());
+            api.install("com.crabbyfiles.files", ARTIFACT, true, now + 1)
+                .unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -794,6 +865,7 @@ mod tests {
                     url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.5.zip".into(),
                     release_notes: "Staged".into(),
                     deltas: Vec::new(),
+                    security_floor: None,
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();

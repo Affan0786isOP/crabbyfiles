@@ -784,6 +784,7 @@ mod tests {
             url: "artifacts/x.bin".into(),
             release_notes: String::new(),
             deltas: Vec::new(),
+            security_floor: None,
         }
     }
 
