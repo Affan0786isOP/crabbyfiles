@@ -44,7 +44,11 @@
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
 //! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
-//! (chunked RGBA + a=p re-placement) through the APC path.
+//! (chunked RGBA + a=p re-placement) through the APC path;
+//! CRABBY_TERMINAL_SCROLLBACK=1 seeds numbered output scrolled
+//! back into history; CRABBY_TERMINAL_ZOOM=1 seeds 20pt font
+//! zoom; CRABBY_TERMINAL_PROFILE_MISSING=1 opens and activates
+//! a PowerShell tab (explanatory where pwsh is not installed).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1969,6 +1973,60 @@ fn main() {
             "Kitty image rendered in the grid \u{b7} scrolls with scrollback \u{b7} iTerm2 OSC 1337 consumed, not rendered yet"
                 .into(),
         );
+        app.blink_on = true;
+    }
+    if std::env::var_os("CRABBY_TERMINAL_SCROLLBACK").is_some() {
+        // Screenshot QA: numbered output fed through the real
+        // grid path, then scrolled back with the same scroll_by
+        // the wheel/Shift+PageUp handlers use, so the scrollbar
+        // thumb and "lines back" badge render for real.
+        let warm = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < warm {
+            app.poll_all((cols, rows), None);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if let Some(tab) = app.tabs.active_mut() {
+            let mut feed = String::from("\x1b[2J\x1b[H$ seq 1 80\r\n");
+            for n in 1..=80 {
+                feed += &format!("line {n:02} of 80 - scrollback history\r\n");
+            }
+            feed += "$ ";
+            tab.feed_output(feed.as_bytes());
+            tab.scroll_by(24);
+        }
+        app.notice = Some(
+            "Scrolled back into history \u{b7} Shift+PageDown returns \u{b7} Ctrl+Shift+F finds in scrollback"
+                .into(),
+        );
+        app.blink_on = true;
+    }
+    if std::env::var_os("CRABBY_TERMINAL_ZOOM").is_some() {
+        // Screenshot QA: 20pt font zoom through the same clamp
+        // the Ctrl+= handler uses, with its exact status notice.
+        let warm = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < warm {
+            app.poll_all((cols, rows), None);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        app.font_size = clamp_font_size(20.0);
+        if let Some(tab) = app.tabs.active_mut() {
+            tab.feed_output(
+                b"\x1b[2J\x1b[H$ cargo test\r\n\x1b[1;32mtest result: ok\x1b[0m. 262 passed; 0 failed\r\nzoomed grid, same real PTY\r\n$ ",
+            );
+        }
+        app.notice = Some(format!(
+            "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
+            app.font_size
+        ));
+        app.blink_on = true;
+    }
+    if std::env::var_os("CRABBY_TERMINAL_PROFILE_MISSING").is_some() {
+        // Screenshot QA: a PowerShell tab through the real
+        // profile-resolution path — explanatory (not silently
+        // substituted) where pwsh is not installed.
+        app.open_tab(ProfileKind::PowerShell, cols, rows);
+        let last = app.tabs.len() - 1;
+        app.tabs.activate(last);
         app.blink_on = true;
     }
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {

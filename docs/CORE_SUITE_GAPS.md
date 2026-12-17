@@ -992,6 +992,7 @@ nothing here claims real-Windows/Mac proof.
    tools/render-scale-screenshots.sh, visually inspected;
    fixed Notes markdown spacing/card/button clipping at
    scale), Clock 36, Clipboard 24, Terminal 27, Task
+   scale), Clock 27, Clipboard 24, Terminal 36, Task
    Manager 21, Paint 21, Text Editor 19 after round 4 +
    Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
    counts verified against disk, all PNGs referenced in
