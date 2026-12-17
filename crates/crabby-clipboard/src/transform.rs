@@ -384,15 +384,25 @@ fn slugify(text: &str) -> String {
     words(text).join("-").to_lowercase()
 }
 
+/// ASCII-case-insensitive search on raw bytes. Tag syntax is
+/// ASCII, so this avoids lowercasing the whole text (whose byte
+/// length can change, e.g. 'İ' grows and 'K' shrinks when
+/// lowercased, misaligning offsets into the original text and
+/// potentially slicing on a non-char-boundary).
+fn find_ci(haystack: &[u8], needle: &str) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn strip_html(text: &str) -> String {
-    let lower = text.to_lowercase();
     let mut raw = String::with_capacity(text.len());
     let mut i = 0usize;
     let bytes = text.as_bytes();
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if lower[i..].starts_with("<!--") {
-                match lower[i + 4..].find("-->") {
+            if text[i..].starts_with("<!--") {
+                match find_ci(&bytes[i + 4..], "-->") {
                     Some(end) => {
                         i += 4 + end + 3;
                         continue;
@@ -418,19 +428,23 @@ fn strip_html(text: &str) -> String {
                 raw.push_str(&text[i..]);
                 break;
             }
-            let tag = lower[i + 1..j].trim_start().to_string();
+            // i + 1 and j sit on ASCII '<' / '>' boundaries;
+            // ASCII-lowercasing preserves byte length.
+            let tag = text[i + 1..j].trim_start().to_ascii_lowercase();
             i = j + 1;
             // Drop script/style bodies entirely.
             for name in ["script", "style"] {
                 if tag == name
                     || tag.starts_with(&format!("{name} "))
                     || tag.starts_with(&format!("{name}\t"))
+                    || tag.starts_with(&format!("{name}\n"))
+                    || tag.starts_with(&format!("{name}/"))
                 {
                     let close = format!("</{name}");
-                    match lower[i..].find(&close) {
+                    match find_ci(&bytes[i..], &close) {
                         Some(end) => {
                             i += end;
-                            if let Some(gt) = lower[i..].find('>') {
+                            if let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') {
                                 i += gt + 1;
                             } else {
                                 i = bytes.len();
@@ -1506,6 +1520,26 @@ mod tests {
             )
             .unwrap(),
             "Hi&lt;"
+        );
+        // Regression: non-ASCII text whose lowercase form
+        // changes byte length ('İ' U+0130 grows 2->3 bytes,
+        // 'K' U+212A shrinks 3->1) before a tag must not
+        // misalign tag scanning or panic on a slice boundary.
+        assert_eq!(
+            apply_text(
+                "\u{130}stanbul \u{212a} <b>bold</b><SCRIPT>evil()</SCRIPT> done",
+                Transform::StripHtml
+            )
+            .unwrap(),
+            "\u{130}stanbul \u{212a} bold done"
+        );
+        assert_eq!(
+            apply_text(
+                "\u{212a}<STYLE type=\"text/css\">p{}</STYLE>\u{130}<!-- gone -->ok",
+                Transform::StripHtml
+            )
+            .unwrap(),
+            "\u{212a}\u{130}ok"
         );
     }
 
