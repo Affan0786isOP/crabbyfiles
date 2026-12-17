@@ -36,9 +36,9 @@ use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Fil
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
-    apply_orientation, blit_fit, blit_transformed, decode_still, fit_scale, format_name,
-    human_bytes, parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, tiff_info,
-    Rotation, ViewTransform,
+    apply_orientation, blit_fit, blit_transformed, decode_still, decode_still_page,
+    decode_tiff_page, fit_scale, format_name, human_bytes, parse_exif_fields, parse_orientation,
+    scan_gallery, synthetic_photo, tiff_info, tiff_page_info, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -169,6 +169,12 @@ struct App {
     items: Vec<Item>,
     index: usize,
     image: Option<Image>,
+    /// Multi-page TIFF state for the current item: zero-based
+    /// page shown and total pages (0/1 = not a multi-page TIFF).
+    /// `[` / `]` change page; moving to another item resets to
+    /// page 0.
+    tiff_page: usize,
+    tiff_pages: usize,
     anim: Option<Player>,
     anim_last_tick: Instant,
     fields: Vec<(String, String)>,
@@ -235,6 +241,8 @@ impl App {
             items: Vec::new(),
             index: 0,
             image: None,
+            tiff_page: 0,
+            tiff_pages: 0,
             anim: None,
             anim_last_tick: Instant::now(),
             fields: Vec::new(),
@@ -353,7 +361,17 @@ impl App {
     }
 
     fn load_current(&mut self) {
+        self.tiff_page = 0;
+        self.load_current_page();
+    }
+
+    /// Load the current item at `self.tiff_page` (page 0 for
+    /// everything except multi-page TIFF). Page changes reuse
+    /// this so geometry, Info rows and the canvas chip always
+    /// describe the page actually shown.
+    fn load_current_page(&mut self) {
         self.image = None;
+        self.tiff_pages = 0;
         self.anim = None;
         self.fields.clear();
         self.error = None;
@@ -386,12 +404,16 @@ impl App {
         let Some(path) = &item.path else { return };
         // Non-destructive edits persist in a sidecar next to the
         // original; loading never modifies the photo itself.
+        // Edit sidecars describe page 0; applying them to a
+        // later TIFF page would silently edit the wrong image.
         let sidecar = format!("{}.crabbyedit", path.display());
-        if let Ok(text) = std::fs::read_to_string(&sidecar) {
-            if let Some(stack) = EditStack::from_sidecar(&text) {
-                if !stack.is_identity() {
-                    self.history = EditHistory::new(stack);
-                    self.status = "Edits loaded from sidecar".into();
+        if self.tiff_page == 0 {
+            if let Ok(text) = std::fs::read_to_string(&sidecar) {
+                if let Some(stack) = EditStack::from_sidecar(&text) {
+                    if !stack.is_identity() {
+                        self.history = EditHistory::new(stack);
+                        self.status = "Edits loaded from sidecar".into();
+                    }
                 }
             }
         }
@@ -408,12 +430,13 @@ impl App {
             ("Format".to_string(), format_name(&data).to_string()),
             ("File size".to_string(), human_bytes(data.len() as u64)),
         ];
-        if let Ok(info) = tiff_info(&data) {
+        if let Ok(info) = tiff_page_info(&data, self.tiff_page) {
+            self.tiff_pages = info.pages;
             head.push(("TIFF".to_string(), info.summary()));
             if info.pages > 1 {
                 head.push((
                     "Pages".to_string(),
-                    format!("1 of {} (first page shown)", info.pages),
+                    format!("{} of {} \u{b7} [ ] change page", info.page + 1, info.pages),
                 ));
             }
         }
@@ -428,21 +451,25 @@ impl App {
         // its authored delay and loop count (P pauses/replays).
         // Still or undecodable files fall through to decode_still,
         // which surfaces the real error.
-        if let Some(anim) = decode_animation(&data) {
-            self.status = anim.summary();
-            self.image = Some(anim.frames[0].image.clone());
-            self.anim = Some(Player::new(anim));
-            self.anim_last_tick = Instant::now();
-            return;
+        if self.tiff_page == 0 {
+            if let Some(anim) = decode_animation(&data) {
+                self.status = anim.summary();
+                self.image = Some(anim.frames[0].image.clone());
+                self.anim = Some(Player::new(anim));
+                self.anim_last_tick = Instant::now();
+                return;
+            }
         }
-        match decode_still(&data) {
+        match decode_still_page(&data, self.tiff_page) {
             Ok(img) => {
                 // Honour EXIF orientation: cameras store the
                 // sensor frame + a tag, so without this most
                 // portrait phone photos display sideways. The
                 // file is never rewritten.
+                // EXIF orientation lives in IFD0, so it is only
+                // honoured on page 0; later pages show as stored.
                 let img = match parse_orientation(&data) {
-                    Some(o) if o != 1 => apply_orientation(img, o),
+                    Some(o) if o != 1 && self.tiff_page == 0 => apply_orientation(img, o),
                     _ => img,
                 };
                 self.image = Some(img);
@@ -470,6 +497,34 @@ impl App {
         let next = (self.index as i32 + delta).rem_euclid(n) as usize;
         self.goto(next);
         self.slide_deadline = Instant::now() + Duration::from_secs(3);
+    }
+
+    /// Move within a multi-page TIFF. Clamps at both ends (a
+    /// document does not wrap) and says so in the status.
+    fn set_tiff_page(&mut self, delta: i32) {
+        if self.tiff_pages < 2 {
+            return;
+        }
+        let last = (self.tiff_pages - 1) as i32;
+        let next = (self.tiff_page as i32 + delta).clamp(0, last) as usize;
+        if next == self.tiff_page {
+            self.status = if delta < 0 {
+                format!("TIFF page 1 of {} (first page)", self.tiff_pages)
+            } else {
+                format!(
+                    "TIFF page {} of {} (last page)",
+                    self.tiff_pages, self.tiff_pages
+                )
+            };
+            return;
+        }
+        self.tiff_page = next;
+        self.load_current_page();
+        self.status = format!(
+            "TIFF page {} of {} \u{b7} [ and ] change page",
+            self.tiff_page + 1,
+            self.tiff_pages
+        );
     }
 
     fn thumb(&mut self, i: usize) -> Option<&Image> {
@@ -1390,6 +1445,25 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 Color::rgb(0xf2, 0xc6, 0x4c)
             },
         );
+        text.draw(
+            p,
+            &label,
+            chip.x() + 26.0,
+            chip.center().y + 4.5,
+            12.0,
+            Color::WHITE.with_alpha(225),
+        );
+    } else if app.tiff_pages > 1 {
+        // Multi-page TIFF chip, same slot/style as animation.
+        let label = format!(
+            "TIFF \u{b7} page {} of {} \u{b7} [ ]",
+            app.tiff_page + 1,
+            app.tiff_pages
+        );
+        let cw = text.width(&label, 12.0) + 28.0;
+        let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
+        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(165));
+        p.circle(Point::new(chip.x() + 15.0, chip.center().y), 4.0, ACCENT);
         text.draw(
             p,
             &label,
@@ -3117,6 +3191,8 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
                     app.status = player.chip_label();
                 }
             }
+            '[' => app.set_tiff_page(-1),
+            ']' => app.set_tiff_page(1),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
             'f' if app.edit_open => {
@@ -3191,7 +3267,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -3199,6 +3275,84 @@ fn parse_args() -> Args {
         }
     }
     args
+}
+
+/// Synthetic 3-page RGB TIFF (labelled demo pages) so the
+/// `tiff-pages` screenshot state and the GUI-wiring test run
+/// the real multi-page decoder, not a mock. Page 2 is portrait,
+/// like a scanned document page between two landscape photos.
+fn demo_multipage_tiff() -> Vec<u8> {
+    let pages: Vec<Image> = vec![
+        synthetic_photo(0, 1200, 800),
+        synthetic_photo(2, 1000, 1400),
+        synthetic_photo(3, 1200, 800),
+    ];
+    let strips: Vec<Vec<u8>> = pages
+        .iter()
+        .map(|img| {
+            let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
+            for px in &img.pixels {
+                rgb.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+            }
+            rgb
+        })
+        .collect();
+    // Per page: 9-entry IFD (114 B) + external BitsPerSample
+    // (6 B) + strip. All offsets absolute, computed up front.
+    const IFD_LEN: usize = 2 + 9 * 12 + 4;
+    let mut ifd_at = Vec::new();
+    let mut strip_at = Vec::new();
+    let mut cursor = 8usize;
+    for strip in &strips {
+        ifd_at.push(cursor);
+        cursor += IFD_LEN + 6;
+        strip_at.push(cursor);
+        cursor += strip.len() + (strip.len() % 2);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend(b"II");
+    out.extend(42u16.to_le_bytes());
+    out.extend(8u32.to_le_bytes());
+    for (i, img) in pages.iter().enumerate() {
+        assert_eq!(out.len(), ifd_at[i]);
+        let bits_at = (ifd_at[i] + IFD_LEN) as u32;
+        // (tag, type, count, 4-byte field)
+        let short = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let mut tags: Vec<(u16, u16, u32, [u8; 4])> = vec![
+            (256, 4, 1, img.width.to_le_bytes()),
+            (257, 4, 1, img.height.to_le_bytes()),
+            (258, 3, 3, bits_at.to_le_bytes()),
+            (259, 3, 1, short(1)),
+            (262, 3, 1, short(2)),
+            (273, 4, 1, (strip_at[i] as u32).to_le_bytes()),
+            (277, 3, 1, short(3)),
+            (278, 4, 1, img.height.to_le_bytes()),
+            (279, 4, 1, (strips[i].len() as u32).to_le_bytes()),
+        ];
+        tags.sort_by_key(|t| t.0);
+        out.extend((tags.len() as u16).to_le_bytes());
+        for (tag, typ, count, field) in tags {
+            out.extend(tag.to_le_bytes());
+            out.extend(typ.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(field);
+        }
+        let next = ifd_at.get(i + 1).copied().unwrap_or(0) as u32;
+        out.extend(next.to_le_bytes());
+        for _ in 0..3 {
+            out.extend(8u16.to_le_bytes());
+        }
+        assert_eq!(out.len(), strip_at[i]);
+        out.extend(&strips[i]);
+        if strips[i].len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+    out
 }
 
 fn main() {
@@ -3215,9 +3369,24 @@ fn main() {
                     human_bytes(data.len() as u64)
                 );
                 if let Ok(info) = tiff_info(&data) {
-                    println!("TIFF: {}", info.summary());
                     if info.pages > 1 {
-                        println!("Pages: {} (first page shown)", info.pages);
+                        for page in 0..info.pages {
+                            match tiff_page_info(&data, page) {
+                                Ok(p) => println!(
+                                    "TIFF page {}/{}: {} \u{b7} {} x {} px",
+                                    page + 1,
+                                    info.pages,
+                                    p.summary(),
+                                    p.width,
+                                    p.height
+                                ),
+                                Err(e) => {
+                                    println!("TIFF page {}/{}: {e}", page + 1, info.pages)
+                                }
+                            }
+                        }
+                    } else {
+                        println!("TIFF: {}", info.summary());
                     }
                 }
                 match decode_still(&data) {
@@ -3350,6 +3519,37 @@ fn main() {
             app.status = "Demo animation (synthetic frames) \u{b7} P pauses".into();
             app.anim = Some(player);
             app.info = true;
+        }
+        "tiff-pages" if app.tiff_pages > 1 => {
+            // A real multi-page TIFF was opened: show its page 2.
+            app.set_tiff_page(1);
+            app.info = true;
+        }
+        "tiff-pages" => {
+            // Real multi-page decode of labelled synthetic pages;
+            // shows page 2 (portrait) with chip + Info rows.
+            let data = demo_multipage_tiff();
+            if let (Ok(info), Ok(img)) = (tiff_page_info(&data, 1), decode_tiff_page(&data, 1)) {
+                if let Some(item) = app.items.get_mut(app.index) {
+                    item.name = "scan-pages.tiff".into();
+                }
+                app.tiff_page = 1;
+                app.tiff_pages = info.pages;
+                app.fields = vec![
+                    ("Format".into(), "TIFF".into()),
+                    ("File size".into(), human_bytes(data.len() as u64)),
+                    ("TIFF".into(), info.summary()),
+                    (
+                        "Pages".into(),
+                        format!("2 of {} \u{b7} [ ] change page", info.pages),
+                    ),
+                ];
+                app.image = Some(img);
+                app.status =
+                    "Demo multi-page TIFF (synthetic pages) \u{b7} page 2 of 3 \u{b7} [ and ] change page"
+                        .into();
+                app.info = true;
+            }
         }
         "exif" | "info" => app.info = true,
         "zoom" => {
@@ -3673,6 +3873,43 @@ mod gui_wiring_tests {
             Rect::new(0.0, 0.0, 900.0, 700.0),
         );
         assert!(app.history.current().adj.exposure_ev > before);
+    }
+
+    #[test]
+    fn tiff_page_keys_drive_real_multipage_file() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-tiff-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan-pages.tiff");
+        std::fs::write(&path, demo_multipage_tiff()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_paths(vec![path], 0);
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        assert_eq!((app.tiff_page, app.tiff_pages), (0, 3));
+        assert_eq!(
+            app.image.as_ref().map(|i| (i.width, i.height)),
+            Some((1200, 800))
+        );
+        key(&mut app, Key::Char(']'), false, area);
+        assert_eq!(app.tiff_page, 1);
+        assert_eq!(
+            app.image.as_ref().map(|i| (i.width, i.height)),
+            Some((1000, 1400)),
+            "page 2 is the portrait page"
+        );
+        assert!(app
+            .fields
+            .iter()
+            .any(|(k, v)| k == "Pages" && v.starts_with("2 of 3")));
+        assert!(app.status.contains("page 2 of 3"));
+        // Clamp at the last page instead of wrapping.
+        key(&mut app, Key::Char(']'), false, area);
+        key(&mut app, Key::Char(']'), false, area);
+        assert_eq!(app.tiff_page, 2);
+        assert!(app.status.contains("last page"));
+        key(&mut app, Key::Char('['), false, area);
+        assert_eq!(app.tiff_page, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
