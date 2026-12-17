@@ -322,6 +322,7 @@ mod tests {
             modified_unix: None,
             method: "Deflate".into(),
             encryption: Encryption::No,
+            decryptable: false,
             is_link: false,
             crc32: None,
             solid: false,
