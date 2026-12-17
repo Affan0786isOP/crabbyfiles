@@ -216,26 +216,66 @@ pub fn register_live_suite(
         ClockApp::new(alarms, Vec::new(), 0).with_store(paths.clock.clone()),
     ));
 
-    let history = load_or_fresh(
-        &paths.clipboard,
-        "clipboard",
-        || crabby_clipboard::History::new(200),
-        crabby_clipboard::load_history,
-    )?;
-    report.loaded.push((
-        "clipboard".into(),
-        format!(
-            "{} entr(ies) from {}",
-            history.entries.len(),
-            paths.clipboard.display()
-        ),
-    ));
+    // Clipboard store v2 recovers per line; only a bad header
+    // (or an oversized store) is fatal. Mirror the GUI there:
+    // start with an empty session history and disable saving
+    // so the unreadable file is left untouched for manual
+    // rescue, instead of refusing to start the whole host
+    // (load_or_fresh) or overwriting it on the first mutation.
+    let (history, clipboard_store) = if paths.clipboard.exists() {
+        match crabby_clipboard::load_history_with_report(&paths.clipboard) {
+            Ok(loaded) => {
+                let dropped = if loaded.dropped_anything() {
+                    format!(
+                        " ({} unreadable line(s), {} sensitive, {} duplicate entr(ies) dropped)",
+                        loaded.skipped_total,
+                        loaded.sensitive_dropped,
+                        loaded.duplicates_dropped
+                    )
+                } else {
+                    String::new()
+                };
+                report.loaded.push((
+                    "clipboard".into(),
+                    format!(
+                        "{} entr(ies) from {}{dropped}",
+                        loaded.history.entries.len(),
+                        paths.clipboard.display()
+                    ),
+                ));
+                (loaded.history, Some(paths.clipboard.clone()))
+            }
+            Err(e) => {
+                report.loaded.push((
+                    "clipboard".into(),
+                    format!(
+                        "store {} could not be read ({e}); left untouched, \
+                         saving off this session, history starts empty",
+                        paths.clipboard.display()
+                    ),
+                ));
+                (crabby_clipboard::History::new(200), None)
+            }
+        }
+    } else {
+        report.loaded.push((
+            "clipboard".into(),
+            format!("0 entr(ies) from {}", paths.clipboard.display()),
+        ));
+        (
+            crabby_clipboard::History::new(200),
+            Some(paths.clipboard.clone()),
+        )
+    };
     let shared_clipboard = std::sync::Arc::new(std::sync::Mutex::new(history));
-    registry.register(Box::new(
+    let clipboard_app =
         ClipboardApp::new(crabby_clipboard::History::new(200), false)
-            .with_store(paths.clipboard.clone())
-            .with_shared(shared_clipboard.clone()),
-    ));
+            .with_shared(shared_clipboard.clone());
+    let clipboard_app = match &clipboard_store {
+        Some(store) => clipboard_app.with_store(store.clone()),
+        None => clipboard_app,
+    };
+    registry.register(Box::new(clipboard_app));
 
     registry.register(Box::new(PaintApp::new(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
@@ -243,7 +283,7 @@ pub fn register_live_suite(
     )));
     let mut ttev = options.ttev.clone();
     ttev.clipboard = Some(shared_clipboard);
-    ttev.clipboard_store = Some(paths.clipboard.clone());
+    ttev.clipboard_store = clipboard_store;
     crate::ttev::register_ttev(registry, &ttev);
 
     // P1 apps: browser/mail/calendar/notes live, the rest as
@@ -1021,5 +1061,34 @@ mod tests {
         undo(&mut r, &memory);
         let value = call(&mut r, "calculator.memory", Json::obj(vec![]));
         assert_eq!(value.get("value"), Some(&Json::Null), "{value:?}");
+    }
+
+    #[test]
+    fn live_clipboard_bad_header_store_left_untouched_saving_off() {
+        // Store v2: a bad header is the only fatal load error.
+        // The host must still start (empty session history) and
+        // must not overwrite the unreadable file on mutation.
+        let dir = temp_dir("clipboard-bad-header");
+        let store = dir.join("clipboard-history.txt");
+        std::fs::write(&store, "not a crabby store\nentry junk\n").unwrap();
+        let opts = live_options(&dir);
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        let entries = call(&mut registry, "clipboard.list", Json::obj(vec![]));
+        assert!(
+            !entries.to_string_compact().contains("junk"),
+            "{entries:?}"
+        );
+        call(
+            &mut registry,
+            "clipboard.add",
+            Json::obj(vec![("text", Json::s("session only entry"))]),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            "not a crabby store\nentry junk\n",
+            "unreadable store must be left untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

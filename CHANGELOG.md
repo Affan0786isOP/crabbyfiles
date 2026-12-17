@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 9 + worker PRs #59/#60, 2026-12-17)
+- **Chief integration**: worker PR #59 Text Editor
+  replace/markdown/close-confirm and #60 Task Manager
+  sort-memory/force-kill-confirm/no-selection screenshot
+  states (issue #11; head CI green), plus round-9 depth
+  branches: Terminal iTerm2 OSC 1337 inline images
+  (File + multipart, downloads never written to disk),
+  Image Viewer APNG playback (dispose/blend compositing),
+  Calculator multi-argument functions
+  (min/max/gcd/lcm/hypot/ncr/npr/atan2/logb/nthroot/pow),
+  Clipboard store v2 with per-line corruption recovery
+  and durable save, Paint selection transforms carrying
+  layer mask + enclosed text, Task Manager macOS libproc
+  process sampler (compile-checked for apple targets,
+  never run on a Mac), Text Editor LSP document/range
+  formatting (Shift+Alt+F). Agent host clipboard load now
+  mirrors the GUI on a fatal-header store: empty session
+  history, saving off, file left untouched. Gallery 1264
+  to 1291 PNGs, index verified refs == disk. No new
+  dependencies, no telemetry, no real-Windows/Mac claim.
+
 ### Added (Task Manager screenshot states, issue #11, PR #60)
 - **Task Manager**: sort-memory, force-kill-confirm (armed
   only, never signals) and no-selection guard states added

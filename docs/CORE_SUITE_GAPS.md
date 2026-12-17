@@ -1281,6 +1281,59 @@ nothing here claims real-Windows/Mac proof.
   disk. Honest limits unchanged: no real screen-reader,
   Windows or Mac verification; CI + Linux VM only.
 
+## Closed 2026-12-17 (chief integration round 9 + worker PRs #59/#60)
+
+- Worker PRs (CI green on head, 1 skipped installer-full
+  each): #59 Text Editor replace/markdown/close-confirm
+  screenshot states and #60 Task Manager sort-memory/
+  force-kill-confirm/no-selection screenshot states
+  (issue #11, Light/Dark/Glass, +9 PNGs each).
+- Terminal: iTerm2 OSC 1337 inline images (File= and
+  multipart FilePart/FileEnd) on the shared sixel/kitty
+  placement model; downloads consumed, never written to
+  disk; raster-only decoding, PDF/SVG refused; caps on
+  OSC string/multipart size. +3 terminal-iterm2-* shots.
+- Image Viewer: APNG playback (acTL/fcTL/fdAT, dispose
+  none/background/previous, blend source/over, loop count
+  and delays honoured, CRC/sequence validation, frame/
+  pixel caps with still-image fallthrough). Closes the
+  round-7 "APNG shows default image" limit. +3
+  viewer-apng-* shots.
+- Calculator: multi-argument functions (min/max/gcd/lcm/
+  hypot/ncr/npr/atan2/logb/nthroot/pow) with comma
+  arguments coexisting with thousands grouping, typed
+  arity/domain errors, overflow instead of infinity.
+  No keypad/layout change, no screenshots.
+- Clipboard: store v2 (entry source recorded, v1 still
+  loads) with per-line corruption recovery + LoadReport,
+  sensitive entries dropped on load, durable atomic save
+  (0600, fsync, rename, dir fsync). Only a bad header or
+  oversized store is fatal; GUI and agent host both leave
+  such a file untouched with saving off for the session
+  (agent `load_or_fresh` fatal-header fallback fixed
+  chief-side in this round). No screenshots.
+- Paint: selection transforms (flip/rotate/scale/nudge)
+  now carry the layer mask and fully-enclosed text
+  objects atomically; partly-enclosed text stays put;
+  refused transforms mutate nothing. No screenshots.
+- Task Manager: macOS libproc process sampler
+  (proc_listpids/proc_pidinfo, host_processor_info,
+  vm_statistics64, xsw_usage; pure parsers unit-tested on
+  every OS, Mach timebase conversion for CPU time).
+  Compile-checked for apple targets, never run on a Mac;
+  per-process disk I/O and full cmdline stay unavailable
+  there. No screenshots.
+- Text Editor: LSP document + range formatting
+  (Shift+Alt+F), capability-gated (static + dynamic
+  registration), strict atomic TextEdit application as
+  one undo step. +3 editor-format-* shots. No real
+  language server was available; fake-server tests only.
+- Gallery 1264 to 1291 PNGs (+18 worker, +9 round 9);
+  index recounted against disk, refs == PNGs, no
+  missing/stale/duplicate refs. Honest limits unchanged:
+  no real Windows/Mac/screen-reader proof; Linux VM + CI
+  only, macOS sampler compile-checked only.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1382,23 +1435,23 @@ nothing here claims real-Windows/Mac proof.
    + IOKit IOBlockStorageDriver disk statistics landed on
    agent/macos-io-counters, compile-checked apple-darwin,
    parsers unit-tested with synthetic buffers, never run
-   on a Mac; macOS process sampler still unsupported).
-6. Screenshot coverage: gallery 1264 PNGs after chief
-   integration of worker PRs #49-58 (2026-12-17), index
-   counts recounted against disk, all 1264 PNGs referenced
-   in screenshots/README.md (21 previously unindexed
-   round-8 shots added by the integrator). Per-app counts:
-   Notes 48, Clock 39, Clipboard 45, Terminal 39, Task
-   Manager 33, Paint 42, Text Editor 34, Calculator 18,
-   Image Viewer 24, Store 24, Browser 80, Calendar 51,
+   on a Mac; macOS libproc process sampler landed round 9,
+   compile-checked for apple targets and parser-unit-tested,
+   never run on a Mac, so real-Mac proof is still owed).
+6. Screenshot coverage: gallery 1291 PNGs after chief
+   integration round 9 + worker PRs #59/#60 (2026-12-17),
+   index counts recounted against disk, all 1291 PNGs
+   referenced in screenshots/README.md (refs == disk,
+   0 missing/stale/duplicate). Per-app counts:
+   Notes 48, Clock 39, Clipboard 45, Terminal 42, Task
+   Manager 42, Paint 42, Text Editor 46, Calculator 18,
+   Image Viewer 27, Store 24, Browser 80, Calendar 51,
    Archive 40, Backup 33, Office 51, Media 40. New
-   Light/Dark/Glass trios this round: Calendar/Archive/
-   Backup a11y-focus, Backup restore-plan/restore-empty/
-   verified, Calendar day/agenda/search, Archive
-   filtered/multi-select/no-matches, Clipboard
-   no-matches/manual-entry/color-detail, Paint
-   layers/selection/picker. Scale refresh of other
-   surfaces still owed.
+   Light/Dark/Glass trios this round: Text Editor
+   replace/markdown/close-confirm + LSP format, Task
+   Manager sort-memory/force-kill-confirm/no-selection,
+   Terminal iTerm2 inline images, Image Viewer APNG.
+   Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.
