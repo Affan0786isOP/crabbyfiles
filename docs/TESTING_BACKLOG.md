@@ -502,12 +502,6 @@ app, the testing still owed before the app can be called done.
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
 
-- [ ] Notifications bundle: concurrent posters to shared
-      store (locking), GUI reload under --serve-dbus + --post
-      load, D-Bus Notify from real apps (notify-send, Firefox),
-      Windows toast/macOS UNUserNotificationCenter transport,
-      AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
-      screenshot trio visual QA
 ## Device Manager bundle (2026-12-17)
 - [ ] Real Bluetooth adapter + driver-version sysfs proof on
       hardware with hci devices (VM may expose none)
