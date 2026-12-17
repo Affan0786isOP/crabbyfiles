@@ -4,7 +4,7 @@
 //! Library scan, tags, search, playlists, queue, shuffle/repeat,
 //! seek and subtitle selection are real model code (see the
 //! library crate). Audio decoding is real (WAV incl. ADPCM, AIFF,
-//! FLAC, Ogg Vorbis/FLAC, MPEG Layers I/II/III; pure Rust) with
+//! FLAC, Ogg Vorbis/FLAC, MPEG Layers I/II/III, ALAC; pure Rust) with
 //! ALSA-direct / player-pipe / decode-only output. Video files
 //! (AVI, MP4/MOV) demux with a frame index; Motion JPEG and raw
 //! frames render in the video panel at the transport position
@@ -20,8 +20,9 @@
 //! the library, the video panel and `--probe`, and their
 //! embedded text-subtitle cues (`tx3g`/`text`/`wvtt`/`stpp`)
 //! extract from the sample tables into the same cue overlay;
-//! AAC/ALAC synthesis and inter-frame video decoding stay
-//! named stubs (ALAC frames index from the sample tables).
+//! AAC synthesis and inter-frame video decoding stay
+//! named stubs; ALAC synthesizes PCM from its indexed
+//! sample-table frames.
 //! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
