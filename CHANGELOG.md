@@ -7,6 +7,37 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Media: H.264 stage-1+2 structure + CAVLC macroblock parsing)
+- **H.264**: new `h264` module — Annex B and AVCC
+  length-prefixed NAL splitting, `avcC` parsing, RBSP
+  unescaping, bounded Exp-Golomb reader, SPS (profile/level,
+  chroma/bit depth, POC/frame-number config, cropped display
+  size, VUI timing/SAR/signal), PPS (CAVLC/CABAC, slice
+  groups, weighted prediction, QP, transform-8x8 extension)
+  and slice headers through QP/deblocking controls
+  (reference-list modification, prediction weights, MMCO),
+  plus Annex B access-unit grouping. Stage 2 adds the CAVLC
+  macroblock layer for I slices (`parse_cavlc_i_slice`):
+  mb_type (I_NxN / I_16x16 / I_PCM), resolved Intra_4x4
+  modes, intra chroma mode, coded block pattern,
+  mb_qp_delta tracking and CAVLC residual coefficient levels
+  in scan order (luma, Intra16x16 DC/AC, chroma DC/AC),
+  consuming slice data exactly to the RBSP trailing stop
+  bit. CABAC and P/B/SP/SI macroblock layers, field/MBAFF,
+  slice groups, non-4:2:0 chroma and Intra_8x8 report
+  `Unsupported` naming the feature. Verified against
+  FFmpeg/libx264 High (CABAC, B-frames) and Constrained
+  Baseline (CAVLC) fixtures cross-checked with ffprobe and
+  FFmpeg `-debug mb_type`/`-debug qp` (exact macroblock
+  type/QP sequences and coefficient counts pinned), plus an
+  all-intra two-slices-per-picture Baseline fixture;
+  truncation/mutation sweeps never panic. Honest limit: no
+  picture reconstruction (prediction, inverse
+  transform/quantisation, motion compensation, loop filter
+  all missing) — H.264 remains indexed-only, frames still
+  report `Unsupported`. No UI change, no screenshots, no
+  new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
