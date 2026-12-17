@@ -12,9 +12,10 @@
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored/compressed and RAR4 stored plus
 //!   unpack-version-29 compressed entries, solid chains and
-//!   PPMd blocks included (standard VM delta/E8/E8E9/RGB/audio
-//!   filters run natively; Itanium/custom VM programs
-//!   and older unpack versions list only), RAR5 AES-256 and
+//!   PPMd blocks included (standard VM delta/E8/E8E9/RGB/audio/
+//!   Itanium filters run natively and custom VM programs run
+//!   through a bounded interpreter subset; older unpack
+//!   versions list only), RAR5 AES-256 and
 //!   RAR4 AES-128 encrypted entries (stored or compressed,
 //!   solid included, decrypt-then-unpack) and encrypted
 //!   headers decrypt with a password,
