@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office whole-app run (chief, 2026-12-17)
+- **Office completed as one app run**: multi-tab Save now
+  writes the whole workbook (`.crabworkbook`, reopenable;
+  single-sheet keeps `.crabsheet`), Writer Replace-all GUI
+  (Ctrl+H), Slides presenter view (F5, notes hidden),
+  SuiteA11y keyboard focus/semantics/AT commands over every
+  control (Tab focus, Ctrl+Tab app cycle, high-contrast
+  palette), deny-by-default typed agent facade with audit log
+  (no file/network action), and an en/es/de/fr chrome i18n
+  catalog with English fallback. Honest limits in
+  `crates/crabby-office/GAPS.md`; owed real-hardware/screen-
+  reader checks in `docs/TESTING_BACKLOG.md`.
+
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator
   percentiles/trimmed mean/MAD/SEM/Spearman) and #113
