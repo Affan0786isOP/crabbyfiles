@@ -1428,7 +1428,7 @@ pub fn attachments_sample_pdf() -> Vec<u8> {
         // 7: nested name-tree kid holding the CSV entry.
         b"<< /Names [(data.csv) 11 0 R] /Limits [(data.csv) (data.csv)] >>".to_vec(),
         // 8: EmbeddedFiles name tree root.
-        b"<< /Kids [7 0 R] /Names [(notes.txt) 9 0 R] >>".to_vec(),
+        b"<< /Kids [7 0 R] /Names [(notes.txt) 9 0 R (inline.txt) << /Type /Filespec /F (inline.txt) /Desc (Inline filespec) /EF << /F 13 0 R >> >>] >>".to_vec(),
         // 9: notes.txt filespec.
         b"<< /Type /Filespec /F (notes.txt) /UF (notes.txt) /Desc (Release notes) /EF << /F 10 0 R /UF 10 0 R >> >>".to_vec(),
     ];
@@ -1454,6 +1454,12 @@ pub fn attachments_sample_pdf() -> Vec<u8> {
     ef2.extend_from_slice(csv);
     ef2.extend_from_slice(b"\nendstream");
     objects.push(ef2);
+    // 13: inline filespec EF stream (raw).
+    let inline: &[u8] = b"inline attachment\n";
+    let mut ef3 = format!("<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} /Params << /Size {} >> >>\nstream\n", inline.len(), inline.len()).into_bytes();
+    ef3.extend_from_slice(inline);
+    ef3.extend_from_slice(b"\nendstream");
+    objects.push(ef3);
 
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();

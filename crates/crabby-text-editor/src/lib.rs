@@ -709,6 +709,10 @@ pub struct Document {
     pub folds: FoldState,
     pub scroll_line: usize,
     pub scroll_col: usize,
+    /// Wrap mode: first displayed segment of `scroll_line`, so
+    /// a line wrapping taller than the viewport can scroll its
+    /// later rows into view. Transient (not in the session).
+    pub scroll_seg: usize,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_edit: EditKind,
@@ -733,6 +737,7 @@ impl Document {
             folds: FoldState::new(),
             scroll_line: 0,
             scroll_col: 0,
+            scroll_seg: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: EditKind::Other,
@@ -761,6 +766,7 @@ impl Document {
             folds: FoldState::new(),
             scroll_line: 0,
             scroll_col: 0,
+            scroll_seg: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: EditKind::Other,
@@ -1643,10 +1649,21 @@ impl Document {
         if matches.is_empty() {
             return 0;
         }
-        self.snapshot(EditKind::Other);
-        for &(s, e) in matches.iter().rev() {
-            self.text.replace_range(s..e, replacement);
+        // Single forward pass building the output: replacing
+        // range-by-range would memmove the tail per match,
+        // O(matches x doc).
+        let mut out = String::with_capacity(
+            self.text.len() + matches.len().saturating_mul(replacement.len()),
+        );
+        let mut last = 0;
+        for &(s, e) in &matches {
+            out.push_str(&self.text[last..s]);
+            out.push_str(replacement);
+            last = e;
         }
+        out.push_str(&self.text[last..]);
+        self.snapshot(EditKind::Other);
+        self.text = out;
         self.cursor = clamp_boundary(&self.text, self.cursor);
         self.anchor = self.cursor;
         self.dirty = true;
@@ -1728,16 +1745,21 @@ impl Document {
     /// when that group exists, else one digit + literal, as in
     /// JS), `${name}` / `${1}`, `$$` a literal dollar, `` $` ``
     /// the text before the match and `$'` the text after it.
-    /// A `$` that starts none of these stays literal; a group
-    /// that did not participate expands to nothing.
+    /// A `$` that starts none of these stays literal — that
+    /// includes `$9` when the pattern has fewer than 9 groups
+    /// (JS semantics: a price like `$9.99` must not lose its
+    /// `$9`); a group that exists but did not participate
+    /// expands to nothing. `chars` is the document as chars,
+    /// built once by the caller: rebuilding it per match made
+    /// replace-all O(matches x doc).
     fn expand_replacement(
         &self,
         replacement: &str,
         range: (usize, usize),
         m: &snippet_regex::Match,
         re: &snippet_regex::Regex,
+        chars: &[char],
     ) -> Result<String, String> {
-        let chars: Vec<char> = self.text.chars().collect();
         let group_text = |idx: usize| -> String {
             match m.groups.get(idx) {
                 Some(Some((a, b))) => chars[*a..*b].iter().collect(),
@@ -1786,7 +1808,15 @@ impl Document {
                         out.push_str("${");
                         out.push_str(&name);
                     } else if let Ok(idx) = name.parse::<usize>() {
-                        out.push_str(&group_text(idx));
+                        if idx != 0 && idx > re.group_count() {
+                            // No such group: literal, like $9
+                            // with fewer than 9 groups.
+                            out.push_str("${");
+                            out.push_str(&name);
+                            out.push('}');
+                        } else {
+                            out.push_str(&group_text(idx));
+                        }
                     } else if let Some(idx) = re.group_index(&name) {
                         out.push_str(&group_text(idx));
                     }
@@ -1795,19 +1825,27 @@ impl Document {
                 }
                 Some(d) if d.is_ascii_digit() => {
                     let first = it.next().unwrap().to_digit(10).unwrap() as usize;
-                    let two = match it.peek() {
-                        Some(d2) if d2.is_ascii_digit() => {
-                            let cand = first * 10 + d2.to_digit(10).unwrap() as usize;
-                            if cand <= re.group_count() {
-                                it.next();
-                                Some(cand)
-                            } else {
-                                None
+                    if first != 0 && first > re.group_count() {
+                        // No such group: `$` + digit stay
+                        // literal and no second digit is
+                        // consumed ($99 stays $99, JS-style).
+                        out.push('$');
+                        out.push(char::from_digit(first as u32, 10).unwrap());
+                    } else {
+                        let two = match it.peek() {
+                            Some(d2) if d2.is_ascii_digit() => {
+                                let cand = first * 10 + d2.to_digit(10).unwrap() as usize;
+                                if cand <= re.group_count() {
+                                    it.next();
+                                    Some(cand)
+                                } else {
+                                    None
+                                }
                             }
-                        }
-                        _ => None,
-                    };
-                    out.push_str(&group_text(two.unwrap_or(first)));
+                            _ => None,
+                        };
+                        out.push_str(&group_text(two.unwrap_or(first)));
+                    }
                 }
                 _ => out.push('$'),
             }
@@ -1864,7 +1902,8 @@ impl Document {
                 .is_some());
         };
         let re = Self::compile_find_regex(pattern, case_sensitive)?;
-        let expanded = self.expand_replacement(replacement, *range, m, &re)?;
+        let chars: Vec<char> = self.text.chars().collect();
+        let expanded = self.expand_replacement(replacement, *range, m, &re, &chars)?;
         self.snapshot(EditKind::Other);
         self.text.replace_range(a..b, &expanded);
         self.cursor = a + expanded.len();
@@ -1888,20 +1927,31 @@ impl Document {
             return Ok(0);
         }
         let re = Self::compile_find_regex(pattern, case_sensitive)?;
+        // Document chars built once for all expansions, and
+        // the result built in one forward pass: per-match
+        // char rebuilds plus per-match tail memmoves made
+        // this O(matches x doc).
+        let chars: Vec<char> = self.text.chars().collect();
         let mut expanded = Vec::with_capacity(matches.len());
         let mut total = 0usize;
         for (range, m) in &matches {
-            let e = self.expand_replacement(replacement, *range, m, &re)?;
+            let e = self.expand_replacement(replacement, *range, m, &re, &chars)?;
             total += e.len();
             if total > 16 * 1_048_576 {
                 return Err("replacement expansion over 16 MiB in total".into());
             }
             expanded.push(e);
         }
-        self.snapshot(EditKind::Other);
-        for ((range, _), e) in matches.iter().zip(expanded.iter()).rev() {
-            self.text.replace_range(range.0..range.1, e);
+        let mut out = String::with_capacity(self.text.len().saturating_add(total));
+        let mut last = 0;
+        for ((range, _), e) in matches.iter().zip(expanded.iter()) {
+            out.push_str(&self.text[last..range.0]);
+            out.push_str(e);
+            last = range.1;
         }
+        out.push_str(&self.text[last..]);
+        self.snapshot(EditKind::Other);
+        self.text = out;
         self.cursor = clamp_boundary(&self.text, self.cursor);
         self.anchor = self.cursor;
         self.dirty = true;
@@ -2742,11 +2792,53 @@ mod tests {
         let mut d = doc("ab");
         d.replace_all_regex("(a)(b)", "$12", true).unwrap();
         assert_eq!(d.text, "a2", "no group 12: $1 + literal 2");
+        // Nonexistent group stays literal (JS): $9 with only
+        // two groups must not be eaten, and no second digit
+        // is consumed. A group that exists but did not
+        // participate still expands to nothing (above).
+        for (repl, want) in [
+            ("$9", "$9"),
+            ("$99", "$99"),
+            ("$3x", "$3x"),
+            ("cost $9.99", "cost $9.99"),
+            ("${9}", "${9}"),
+            ("$2$9$1", "b$9a"),
+        ] {
+            let mut d = doc("ab");
+            d.replace_all_regex("(a)(b)", repl, true).unwrap();
+            assert_eq!(d.text, want, "replacement {repl:?}");
+        }
         // Error changes nothing.
         let mut d = doc("abc");
         assert!(d.replace_all_regex("(?=a)", "x", true).is_err());
         assert_eq!(d.text, "abc");
         assert!(!d.dirty);
+    }
+
+    #[test]
+    fn replace_all_many_matches_single_pass() {
+        // Large match count: correctness across the whole
+        // document (the old per-match rebuild/memmove shape
+        // was O(matches x doc); this pins the result the
+        // single-pass build must produce, incl. empty-match
+        // adjacency and one-undo).
+        let mut d = doc(&"ab ".repeat(20_000));
+        let n = d.replace_all_regex("(a)(b)", "$2$1", true).unwrap();
+        assert_eq!(n, 20_000);
+        assert_eq!(d.text, "ba ".repeat(20_000));
+        assert!(d.undo());
+        assert_eq!(d.text, "ab ".repeat(20_000));
+        // Empty matches at every position.
+        let mut d = doc(&"x".repeat(5_000));
+        let n = d.replace_all_regex("y*", "-", true).unwrap();
+        assert_eq!(n, 5_001);
+        assert_eq!(d.text, "-x".repeat(5_000) + "-");
+        // Plain replace-all, many matches.
+        let mut d = doc(&"foo bar ".repeat(20_000));
+        assert_eq!(d.replace_all("foo", "bazqux", true, true), 20_000);
+        assert_eq!(d.text, "bazqux bar ".repeat(20_000));
+        assert!(d.undo());
+        assert_eq!(d.text, "foo bar ".repeat(20_000));
     }
 
     #[test]

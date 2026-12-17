@@ -2,10 +2,10 @@
 //! with wrap-around, case and whole-word options, snippets for
 //! the results list, and on-page match rectangles derived
 //! from the positioned extraction runs (`match_rects`).
-//! Rectangles are proportional within a run (run width is an
-//! estimate, so x/width are approximate to a glyph or two);
-//! a match split across two runs gets no rectangle, though
-//! it still counts as a hit and navigation jumps to its page.
+//! Rectangles use glyph-weighted spans scaled to each run's
+//! measured width (approximate to a glyph on proportional
+//! fonts); phrases split across adjacent same-line runs get
+//! one rectangle per run portion.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -152,6 +152,35 @@ pub struct MatchRect {
 /// `find_all` (trimmed query, case/whole-word options) but
 /// is per-run: a phrase split across runs is a hit in
 /// `find_all` yet has no rectangle here.
+
+fn char_weight(c: char) -> f32 {
+    match c {
+        ' ' => 0.55,
+        'i' | 'l' | 'j' | '|' | '.' | ',' | ':' | ';' | '\'' | '!' => 0.45,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' => 1.45,
+        c if c.is_uppercase() => 1.15,
+        c if (c as u32) > 0x2e7f => 1.6,
+        _ => 1.0,
+    }
+}
+/// Weighted x offset/width of chars [start,start+len) in a run,
+/// scaled so weights sum to the run's measured width. Closer
+/// than uniform char width on proportional fonts.
+fn weighted_span(text: &[char], run_w: f32, start: usize, len: usize) -> (f32, f32) {
+    let total: f32 = text.iter().map(|&c| char_weight(c)).sum();
+    if total <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let unit = run_w / total;
+    let x: f32 = text[..start].iter().map(|&c| char_weight(c)).sum::<f32>() * unit;
+    let w: f32 = text[start..start + len]
+        .iter()
+        .map(|&c| char_weight(c))
+        .sum::<f32>()
+        * unit;
+    (x, w)
+}
+
 pub fn match_rects(
     page_runs: &[Vec<crate::extract::TextRun>],
     page_heights: &[f32],
@@ -168,29 +197,97 @@ pub fn match_rects(
         let Some(&page_h) = page_heights.get(page) else {
             continue;
         };
-        for run in runs {
-            let hay: Vec<char> = normalize(&run.text, options).chars().collect();
-            if needle.len() > hay.len() || hay.is_empty() {
+        if !page_h.is_finite() {
+            continue;
+        }
+        // Group adjacent same-line runs so phrases split across
+        // runs still get rectangles (one per run portion).
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (idx, run) in runs.iter().enumerate() {
+            let join = groups
+                .last()
+                .and_then(|g: &Vec<usize>| g.last())
+                .map(|&prev| {
+                    let p = &runs[prev];
+                    (p.y - run.y).abs() < 1.0
+                        && run.x >= p.x + p.width - 1.0
+                        && run.x - (p.x + p.width) < run.font_size.max(1.0) * 2.0
+                })
+                .unwrap_or(false);
+            if join {
+                groups.last_mut().unwrap().push(idx);
+            } else {
+                groups.push(vec![idx]);
+            }
+        }
+        for group in groups {
+            // Concatenated text + per-char (run, local index) map.
+            let mut text: Vec<char> = Vec::new();
+            let mut map: Vec<(usize, usize)> = Vec::new();
+            for (gi, &ri) in group.iter().enumerate() {
+                let run = &runs[ri];
+                if gi > 0 {
+                    let prev = &runs[group[gi - 1]];
+                    let gap = run.x - (prev.x + prev.width);
+                    if gap > run.font_size * 0.2
+                        && text.last().map(|c| !c.is_whitespace()).unwrap_or(false)
+                        && !run.text.starts_with(char::is_whitespace)
+                    {
+                        text.push(' ');
+                        map.push((group[gi - 1], prev.text.chars().count()));
+                    }
+                }
+                for (li, c) in run.text.chars().enumerate() {
+                    text.push(c);
+                    map.push((ri, li));
+                }
+            }
+            let hay: Vec<char> = normalize(&text.iter().collect::<String>(), options)
+                .chars()
+                .collect();
+            if needle.len() > hay.len() || hay.len() != text.len() {
                 continue;
             }
-            let run_w = if run.width > 0.0 {
-                run.width
-            } else {
-                run.font_size * 0.5 * hay.len() as f32
-            };
-            let char_w = run_w / hay.len() as f32;
             let mut i = 0;
             while i + needle.len() <= hay.len() {
                 if hay[i..i + needle.len()] == needle[..]
                     && (!options.whole_word || is_whole_word(&hay, i, needle.len()))
                 {
-                    out.push(MatchRect {
-                        page,
-                        x: run.x + char_w * i as f32,
-                        y: page_h - run.y - run.font_size * 0.85,
-                        w: char_w * needle.len() as f32,
-                        h: run.font_size * 1.15,
-                    });
+                    // Emit one rect per contiguous run portion.
+                    let mut j = i;
+                    while j < i + needle.len() {
+                        let (ri, li) = map[j];
+                        let mut k = j;
+                        while k < i + needle.len() && map[k].0 == ri {
+                            k += 1;
+                        }
+                        let run = &runs[ri];
+                        if ![run.x, run.y, run.width, run.font_size]
+                            .iter()
+                            .all(|v| v.is_finite())
+                        {
+                            j = k;
+                            continue;
+                        }
+                        let run_chars: Vec<char> = run.text.chars().collect();
+                        let run_w = if run.width > 0.0 {
+                            run.width
+                        } else {
+                            run.font_size * 0.5 * run_chars.len() as f32
+                        };
+                        let local_len = (k - j).min(run_chars.len().saturating_sub(li));
+                        if local_len > 0 {
+                            let (dx, w) = weighted_span(&run_chars, run_w, li, local_len);
+                            out.push(MatchRect {
+                                page,
+                                x: run.x + dx,
+                                y: page_h - run.y - run.font_size * 0.85,
+                                w,
+                                h: run.font_size * 1.15,
+                            });
+                        }
+                        j = k;
+                    }
                     i += needle.len().max(1);
                     continue;
                 }
@@ -351,5 +448,58 @@ mod tests {
     #[test]
     fn empty_query_no_hits() {
         assert!(find_all(&pages(), "  ", SearchOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn match_rects_across_runs_weighted() {
+        let runs = vec![vec![
+            crate::extract::TextRun {
+                text: "hello ".into(),
+                x: 10.0,
+                y: 700.0,
+                width: 30.0,
+                font_size: 10.0,
+            },
+            crate::extract::TextRun {
+                text: "world".into(),
+                x: 42.0,
+                y: 700.0,
+                width: 28.0,
+                font_size: 10.0,
+            },
+        ]];
+        let rects = match_rects(&runs, &[792.0], "hello world", SearchOptions::default());
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        assert!((rects[1].x - 42.0).abs() < 0.01);
+        // Weighted: 'i' narrower than 'm' at same run width.
+        let runs2 = vec![vec![crate::extract::TextRun {
+            text: "im".into(),
+            x: 0.0,
+            y: 700.0,
+            width: 20.0,
+            font_size: 10.0,
+        }]];
+        let r = match_rects(&runs2, &[792.0], "i", SearchOptions::default());
+        assert!(r[0].w < 10.0, "{r:?}");
+    }
+
+    #[test]
+    fn match_rects_skip_non_finite_geometry() {
+        let runs = vec![vec![crate::extract::TextRun {
+            text: "hello".into(),
+            x: f32::NAN,
+            y: 700.0,
+            width: 30.0,
+            font_size: 10.0,
+        }]];
+        assert!(match_rects(&runs, &[792.0], "hello", SearchOptions::default()).is_empty());
+        let runs = vec![vec![crate::extract::TextRun {
+            text: "hello".into(),
+            x: 10.0,
+            y: 700.0,
+            width: f32::INFINITY,
+            font_size: 10.0,
+        }]];
+        assert!(match_rects(&runs, &[f32::NAN], "hello", SearchOptions::default()).is_empty());
     }
 }

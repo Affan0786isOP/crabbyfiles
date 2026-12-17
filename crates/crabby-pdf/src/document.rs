@@ -1444,7 +1444,7 @@ mod tests {
     fn embedded_files_from_name_tree() {
         let doc = Document::open_bytes(&crate::sample::attachments_sample_pdf()).unwrap();
         let files = doc.embedded_files();
-        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(files.len(), 3, "{files:?}");
         let notes = files.iter().find(|f| f.name == "notes.txt").unwrap();
         assert_eq!(notes.description.as_deref(), Some("Release notes"));
         assert_eq!(notes.mime.as_deref(), Some("text/plain"));
@@ -1455,6 +1455,9 @@ mod tests {
         let csv = files.iter().find(|f| f.name == "data.csv").unwrap();
         assert_eq!(csv.mime.as_deref(), Some("text/csv"));
         assert_eq!(csv.data, b"item,count\ncrabs,3\n");
+        let inline = files.iter().find(|f| f.name == "inline.txt").unwrap();
+        assert_eq!(inline.data, b"inline attachment\n");
+        assert!(inline.error.is_none());
         // Plain sample has none.
         assert!(Document::sample().embedded_files().is_empty());
     }

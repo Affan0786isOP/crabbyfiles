@@ -272,7 +272,8 @@ fn scan_inner(
 /// Embedded files from catalog `/Names /EmbeddedFiles`.
 /// Name-tree `/Kids` are walked depth-first with cycle and
 /// count caps; `/Names` pairs are (key, filespec ref).
-/// Inline filespecs and non-Flate EF filters are reported
+/// Inline filespecs (dict value in the name tree) resolve
+/// like referenced ones; non-Flate EF filters are reported
 /// per-file in `error`, never silently dropped or faked.
 fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<EmbeddedFile> {
     const MAX_FILES: usize = 256;
@@ -283,12 +284,12 @@ fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<Embedded
     let Some(tree) = subdict(&names, "EmbeddedFiles", objects) else {
         return Vec::new();
     };
-    let mut pairs: Vec<(String, u32)> = Vec::new();
+    let mut pairs: Vec<(String, Option<u32>, Option<String>)> = Vec::new();
     fn walk(
         dict: &str,
         objects: &HashMap<u32, Object>,
         visited: &mut HashSet<u32>,
-        pairs: &mut Vec<(String, u32)>,
+        pairs: &mut Vec<(String, Option<u32>, Option<String>)>,
         depth: usize,
     ) {
         if depth > 16 || pairs.len() >= 256 {
@@ -309,14 +310,31 @@ fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<Embedded
     pairs.truncate(MAX_FILES);
     pairs
         .into_iter()
-        .map(|(key, spec_ref)| {
+        .map(|(key, spec_ref, inline)| {
             let mut file = EmbeddedFile {
                 name: key.clone(),
                 ..EmbeddedFile::default()
             };
-            let Some(spec) = objects.get(&spec_ref) else {
-                file.error = Some("filespec object missing".into());
-                return file;
+            let spec_owned;
+            let spec = match (&inline, spec_ref) {
+                (Some(dict), _) => {
+                    spec_owned = Object {
+                        dict: dict.clone(),
+                        stream: None,
+                    };
+                    &spec_owned
+                }
+                (None, Some(r)) => match objects.get(&r) {
+                    Some(o) => o,
+                    None => {
+                        file.error = Some("filespec object missing".into());
+                        return file;
+                    }
+                },
+                (None, None) => {
+                    file.error = Some("filespec missing".into());
+                    return file;
+                }
             };
             file.name = dict_string(&spec.dict, "UF")
                 .or_else(|| dict_string(&spec.dict, "F"))
@@ -426,9 +444,8 @@ fn array_text(dict: &str, key: &str) -> Option<String> {
 }
 
 /// Name-tree `/Names` pairs: alternating string keys and
-/// filespec refs. Non-ref values are skipped honestly
-/// (inline filespecs are not resolved).
-fn name_tree_pairs(arr: &str) -> Vec<(String, u32)> {
+/// filespec refs or inline filespec dicts.
+fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
     let bytes: Vec<u8> = arr.chars().map(|c| c as u32 as u8).collect();
     let mut pairs = Vec::new();
     let mut i = 0;
@@ -448,10 +465,51 @@ fn name_tree_pairs(arr: &str) -> Vec<(String, u32)> {
                     break;
                 }
             }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                // Inline filespec dict: balanced << >> scan.
+                let mut depth = 0usize;
+                let mut j = i;
+                while j + 1 < bytes.len() {
+                    match (bytes[j], bytes[j + 1]) {
+                        (b'(', _) => {
+                            let (_, used) = read_literal(&bytes, j + 1);
+                            j += 1 + used;
+                            continue;
+                        }
+                        (b'<', b'<') => {
+                            depth += 1;
+                            j += 2;
+                        }
+                        (b'>', b'>') => {
+                            depth -= 1;
+                            j += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if let Some(key) = pending_key.take() {
+                    // Only a balanced, closed dict resolves; a
+                    // truncated `<<` is reported missing rather
+                    // than slicing out of bounds. Slice by chars:
+                    // `bytes` is one entry per char, so byte
+                    // indices into `arr` diverge on non-ASCII.
+                    let inline = if depth == 0 && j >= i + 4 {
+                        let chars: Vec<char> = arr.chars().collect();
+                        Some(chars[i + 2..j - 2].iter().collect())
+                    } else {
+                        None
+                    };
+                    pairs.push((key, None, inline));
+                }
+                i = j.max(i + 2);
+            }
             b'0'..=b'9' => {
                 if let Some((num, used)) = parse_ref_len(&arr[i..]) {
                     if let Some(key) = pending_key.take() {
-                        pairs.push((key, num));
+                        pairs.push((key, Some(num), None));
                     }
                     i += used;
                 } else {
@@ -2738,6 +2796,24 @@ fn enter_form(
 mod tests {
     use super::*;
     use crate::sample::sample_pdf;
+
+    #[test]
+    fn name_tree_truncated_inline_filespec_no_panic() {
+        let pairs = name_tree_pairs("(a.txt) <<");
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].2.is_none(), "{pairs:?}");
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)");
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].2.is_none(), "{pairs:?}");
+    }
+
+    #[test]
+    fn name_tree_inline_filespec_non_ascii() {
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)>>");
+        assert_eq!(pairs.len(), 1);
+        let inline = pairs[0].2.as_deref().unwrap();
+        assert!(inline.contains("caf\u{e9}.txt"), "{inline}");
+    }
 
     #[test]
     fn refs_may_butt_against_delimiters() {
