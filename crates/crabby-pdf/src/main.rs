@@ -38,11 +38,18 @@
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
 //! CRABBY_PDF_THEME=light|dark|glass;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
-//! password-protected (prompt), linearized, or layered
-//! (optional-content) sample instead of the plain one;
+//! password-protected (prompt), linearized, layered
+//! (optional-content), or context-managed-layers sample
+//! instead of the plain one;
+//! CRABBY_PDF_LAYER_ZOOM=<factor> sets the Zoom /AS context
+//! (and view zoom) through the real panel path;
+//! CRABBY_PDF_LAYER_LANG=<tag> selects the Language /AS
+//! locale through the real panel path;
+//! CRABBY_PDF_LAYER_USER=<name> or <Ind|Title|Org>:<name>
+//! selects the User /AS identity through the real path;
 //! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
 //! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
 //! sample with the Layers tab up and the draft layer toggled
@@ -784,6 +791,149 @@ impl App {
         }
     }
 
+    /// Refresh everything derived from layer visibility
+    /// after a context change that flipped a group.
+    fn refresh_layer_context(&mut self) {
+        self.page_cache = None;
+        self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+        if self.search_open {
+            self.run_search();
+        }
+    }
+
+    /// Report the effective view scale as the Zoom /AS
+    /// context, so zoom-managed layers follow the reader's
+    /// actual zoom (toolbar, keys and fit modes alike).
+    fn sync_layer_zoom(&mut self, w: f32, h: f32) {
+        if !self.doc.optional_content().has_zoom_applications() {
+            return;
+        }
+        let canvas = canvas_rect(w, h);
+        let (pw, ph) = self.doc.page_size(self.view.page).unwrap_or((612.0, 792.0));
+        let eff = self
+            .view
+            .effective_scale(canvas.width(), canvas.height(), pw, ph, 56.0);
+        if self.doc.set_layer_zoom(eff as f64) {
+            self.refresh_layer_context();
+            self.status = format!(
+                "Zoom {}%: zoom-managed layers re-evaluated ({} visible)",
+                (eff * 100.0).round() as i32,
+                self.doc
+                    .optional_content()
+                    .groups()
+                    .iter()
+                    .filter(|g| self.doc.optional_content().effective_visible(g))
+                    .count()
+            );
+        }
+    }
+
+    /// Layers-panel zoom input: cycle the view zoom through
+    /// preset levels (the same Custom zoom the toolbar
+    /// ladder uses), re-evaluating zoom-managed layers.
+    fn cycle_layer_zoom(&mut self) {
+        const PRESETS: [f64; 8] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+        let current = self.doc.optional_content().usage_context().zoom;
+        let next = PRESETS
+            .iter()
+            .copied()
+            .find(|preset| *preset > current + 0.01)
+            .unwrap_or(PRESETS[0]);
+        self.set_layer_zoom_preset(next);
+    }
+
+    fn set_layer_zoom_preset(&mut self, zoom: f64) {
+        self.view.zoom = ZoomMode::Custom(zoom as f32);
+        self.view.scroll_x = 0.0;
+        self.view.scroll_y = 0.0;
+        let changed = self.doc.set_layer_zoom(zoom);
+        if changed {
+            self.refresh_layer_context();
+        }
+        self.status = format!(
+            "Zoom {}%{}",
+            (zoom * 100.0).round() as i64,
+            if changed {
+                ": zoom-managed layers re-evaluated"
+            } else {
+                ""
+            }
+        );
+    }
+
+    /// Layers-panel locale input: cycle document default ->
+    /// each language the document names -> default.
+    fn cycle_layer_language(&mut self) {
+        let langs = self.doc.optional_content().available_languages();
+        if langs.is_empty() {
+            return;
+        }
+        let current = self.doc.optional_content().usage_context().language;
+        let next = match &current {
+            None => Some(langs[0].clone()),
+            Some(tag) => langs
+                .iter()
+                .position(|l| l.eq_ignore_ascii_case(tag))
+                .and_then(|i| langs.get(i + 1).cloned()),
+        };
+        self.set_layer_language(next.as_deref());
+    }
+
+    fn set_layer_language(&mut self, language: Option<&str>) {
+        let changed = self.doc.set_layer_language(language);
+        if changed {
+            self.refresh_layer_context();
+        }
+        self.status = format!(
+            "Layer language: {}{}",
+            language.unwrap_or("document default"),
+            if changed {
+                " (language-managed layers re-evaluated)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    /// Layers-panel identity input: cycle no identity ->
+    /// each identity the document names -> none.
+    fn cycle_layer_user(&mut self) {
+        let users = self.doc.optional_content().available_users();
+        if users.is_empty() {
+            return;
+        }
+        let current = self.doc.optional_content().usage_context().user;
+        let next = match &current {
+            None => users.first().cloned(),
+            Some(user) => users
+                .iter()
+                .position(|u| {
+                    u.user_type == user.user_type && u.name.eq_ignore_ascii_case(&user.name)
+                })
+                .and_then(|i| users.get(i + 1).cloned()),
+        };
+        self.set_layer_user(next);
+    }
+
+    fn set_layer_user(&mut self, user: Option<crabby_pdf::LayerUser>) {
+        let label = user
+            .as_ref()
+            .map(|u| u.display())
+            .unwrap_or_else(|| "none".into());
+        let changed = self.doc.set_layer_user(user);
+        if changed {
+            self.refresh_layer_context();
+        }
+        self.status = format!(
+            "Layer user: {label}{}",
+            if changed {
+                " (user-managed layers re-evaluated)"
+            } else {
+                ""
+            }
+        );
+    }
+
     /// Switch the layer configuration (default or an
     /// alternate `/Configs` entry) through the document
     /// model and refresh everything derived from visibility.
@@ -1052,6 +1202,78 @@ fn layer_config_block_h(app: &App) -> f32 {
     }
 }
 
+/// Which runtime-context control a Layers-panel row is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayerContextKind {
+    Zoom,
+    Language,
+    User,
+}
+
+struct LayerContextRow {
+    rect: Rect,
+    kind: LayerContextKind,
+    label: String,
+    value: String,
+}
+
+/// Runtime-context controls above the layer rows, present
+/// only when the selected configuration actually carries
+/// that kind of `/AS` application: clicking cycles the
+/// value. Shared by drawing, pointer and semantics.
+fn layer_context_rows(app: &App) -> Vec<LayerContextRow> {
+    let oc = app.doc.optional_content();
+    let top = toolbar_h() + 50.0;
+    // Below the "AUTOMATIC (DOCUMENT-MANAGED)" label.
+    let mut y = top + 48.0 + layer_config_block_h(app) - app.sidebar_scroll;
+    let mut rows = Vec::new();
+    if oc.has_zoom_applications() {
+        rows.push(LayerContextRow {
+            rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            kind: LayerContextKind::Zoom,
+            label: "Zoom".into(),
+            value: format!("{}%", (oc.usage_context().zoom * 100.0).round() as i64),
+        });
+        y += 32.0;
+    }
+    if oc.has_language_applications() {
+        rows.push(LayerContextRow {
+            rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            kind: LayerContextKind::Language,
+            label: "Language".into(),
+            value: oc
+                .usage_context()
+                .language
+                .unwrap_or_else(|| "Default".into()),
+        });
+        y += 32.0;
+    }
+    if oc.has_user_applications() {
+        rows.push(LayerContextRow {
+            rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            kind: LayerContextKind::User,
+            label: "User".into(),
+            value: oc
+                .usage_context()
+                .user
+                .map(|u| u.display())
+                .unwrap_or_else(|| "None".into()),
+        });
+        y += 32.0;
+    }
+    let _ = y;
+    rows
+}
+
+fn layer_context_block_h(app: &App) -> f32 {
+    let rows = layer_context_rows(app).len();
+    if rows == 0 {
+        0.0
+    } else {
+        18.0 + rows as f32 * 32.0 + 2.0
+    }
+}
+
 /// Stable identity of an /Order heading within one
 /// configuration's display tree.
 fn layer_heading_key(depth: usize, path: &[String], label: &str) -> String {
@@ -1068,7 +1290,8 @@ fn layer_heading_key(depth: usize, path: &[String], label: &str) -> String {
 fn layer_rows(app: &App) -> Vec<LayerRow> {
     let oc = app.doc.optional_content();
     let top = toolbar_h() + 50.0;
-    let mut y = top + 30.0 + layer_config_block_h(app) - app.sidebar_scroll;
+    let mut y =
+        top + 30.0 + layer_config_block_h(app) + layer_context_block_h(app) - app.sidebar_scroll;
     let mut rows = Vec::new();
     let display = oc.display_rows();
     // Depth of a collapsed heading whose descendants are
@@ -1178,6 +1401,36 @@ fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
             (rect, format!("layer-config-{index}"), meta)
         })
         .collect();
+    out.extend(layer_context_rows(app).into_iter().map(|row| {
+        let (id, label) = match row.kind {
+            LayerContextKind::Zoom => (
+                "layer-context-zoom",
+                format!(
+                    "Zoom for zoom-managed layers, currently {}; activate to change zoom",
+                    row.value
+                ),
+            ),
+            LayerContextKind::Language => (
+                "layer-context-language",
+                format!(
+                    "Language for language-managed layers, currently {}; activate to change locale",
+                    row.value
+                ),
+            ),
+            LayerContextKind::User => (
+                "layer-context-user",
+                format!(
+                    "User identity for user-managed layers, currently {}; activate to change identity",
+                    row.value
+                ),
+            ),
+        };
+        (
+            row.rect,
+            id.into(),
+            suite::HitMeta::button(label).group("Layer context"),
+        )
+    }));
     out.extend(
         layer_rows(app)
             .into_iter()
@@ -2021,6 +2274,52 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             rect.y() + 19.0,
                             13.0,
                             if *selected { t.text } else { t.text_muted },
+                        );
+                    }
+                }
+                let context_rows = layer_context_rows(app);
+                if !context_rows.is_empty() {
+                    text.draw(
+                        p,
+                        "AUTOMATIC (DOCUMENT-MANAGED)",
+                        16.0,
+                        top + 44.0 + layer_config_block_h(app) - app.sidebar_scroll,
+                        11.0,
+                        t.text_muted,
+                    );
+                    for row in &context_rows {
+                        suite::list_row(
+                            p,
+                            row.rect,
+                            &suite::palette(t.kind),
+                            row.rect.contains(app.hover),
+                            false,
+                        );
+                        text.draw(
+                            p,
+                            &row.label,
+                            row.rect.x() + 12.0,
+                            row.rect.y() + 19.0,
+                            13.0,
+                            t.text,
+                        );
+                        let value = text.fit(&row.value, 13.0, row.rect.width() - 110.0);
+                        let vw = text.width(&value, 13.0);
+                        text.draw(
+                            p,
+                            &value,
+                            row.rect.right() - 28.0 - vw,
+                            row.rect.y() + 19.0,
+                            13.0,
+                            t.text_muted,
+                        );
+                        text.draw(
+                            p,
+                            ">",
+                            row.rect.right() - 20.0,
+                            row.rect.y() + 19.0,
+                            13.0,
+                            t.text_faint,
                         );
                     }
                 }
@@ -2996,6 +3295,7 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
         Action::Print => app.dialog = Dialog::Print,
         Action::ThemeCycle => app.cycle_theme(),
     }
+    app.sync_layer_zoom(w, h);
 }
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
@@ -3220,7 +3520,13 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
             // keyboard/AT see, never a parallel geometry.
             for (rect, id, _meta) in layer_semantics(app) {
                 if rect.contains(pt) {
-                    if id == "layer-reset" {
+                    if id == "layer-context-zoom" {
+                        app.cycle_layer_zoom();
+                    } else if id == "layer-context-language" {
+                        app.cycle_layer_language();
+                    } else if id == "layer-context-user" {
+                        app.cycle_layer_user();
+                    } else if id == "layer-reset" {
                         app.reset_layers();
                     } else if let Some(position) = id
                         .strip_prefix("layer-heading-")
@@ -3414,6 +3720,10 @@ fn main() {
                 "layers-sample.pdf",
                 crabby_pdf::sample::layered_sample_pdf(),
             )),
+            Ok("context") => Some((
+                "context-sample.pdf",
+                crabby_pdf::sample::context_sample_pdf(),
+            )),
             _ => None,
         };
         if let Some((name, bytes)) = sample {
@@ -3538,6 +3848,54 @@ fn main() {
                 app.toggle_layer_heading(&key, &label);
             }
         }
+    }
+    if let Ok(zoom) = std::env::var("CRABBY_PDF_LAYER_ZOOM") {
+        // Screenshot QA: set the Zoom /AS context through
+        // the real panel preset path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        if let Ok(zoom) = zoom.parse::<f64>() {
+            app.set_layer_zoom_preset(zoom);
+        }
+    }
+    if let Ok(lang) = std::env::var("CRABBY_PDF_LAYER_LANG") {
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        app.set_layer_language(Some(lang.trim()));
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYER_USER") {
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        let (user_type, name) = match want.split_once(':') {
+            Some((kind, name)) => (
+                match kind.trim() {
+                    "Title" => crabby_pdf::LayerUserType::Title,
+                    "Org" => crabby_pdf::LayerUserType::Organization,
+                    _ => crabby_pdf::LayerUserType::Individual,
+                },
+                name.trim().to_string(),
+            ),
+            None => (
+                crabby_pdf::LayerUserType::Individual,
+                want.trim().to_string(),
+            ),
+        };
+        app.set_layer_user(Some(crabby_pdf::LayerUser { user_type, name }));
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
         if let Ok(n) = page.parse::<usize>() {
@@ -3827,7 +4185,10 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             Key::Char(c) if c.eq_ignore_ascii_case(&'y') => app.redo_annotations(),
             Key::Char('+') | Key::Char('=') => handle_action(app, Action::ZoomIn, w, h),
             Key::Char('-') => handle_action(app, Action::ZoomOut, w, h),
-            Key::Char('0') => app.view.zoom = ZoomMode::ActualSize,
+            Key::Char('0') => {
+                app.view.zoom = ZoomMode::ActualSize;
+                app.sync_layer_zoom(w, h);
+            }
             _ => {}
         }
         return;
@@ -4179,6 +4540,73 @@ mod gui_wiring_tests {
         );
         handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
         assert!(app.prompt.is_none());
+    }
+
+    #[test]
+    fn layers_context_zoom_row_cycles_and_syncs_view_zoom() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        let rows = layer_context_rows(&app);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].label, "Zoom");
+        assert_eq!(rows[0].value, "100%");
+        assert_eq!(rows[1].label, "Language");
+        assert_eq!(rows[1].value, "Default");
+        assert_eq!(rows[2].label, "User");
+        assert_eq!(rows[2].value, "None");
+        assert!(!app.doc.page_text(0).contains("Zoom detail"));
+        let sem = layer_semantics(&app);
+        assert!(sem.iter().any(|(_, id, meta)| {
+            id == "layer-context-zoom" && meta.label.contains("currently 100%")
+        }));
+        // Clicking the row cycles presets: 100 -> 125 -> 150,
+        // where the detail layer appears.
+        let rect = rows[0].rect;
+        sidebar_click(&mut app, rect.center(), 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().zoom, 1.25);
+        assert!(!app.doc.page_text(0).contains("Zoom detail"));
+        sidebar_click(&mut app, rect.center(), 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().zoom, 1.5);
+        assert!(app.doc.page_text(0).contains("Zoom detail"));
+        assert_eq!(app.view.zoom, ZoomMode::Custom(1.5));
+        // Toolbar zoom-out syncs the context back below the
+        // range and the layer hides again.
+        handle_action(&mut app, Action::ZoomOut, 1280.0, 800.0);
+        assert!(app.doc.optional_content().usage_context().zoom < 1.5);
+        assert!(!app.doc.page_text(0).contains("Zoom detail"));
+        // Language row cycles Default -> fr -> Default.
+        let lang_rect = layer_context_rows(&app)[1].rect;
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .language
+                .as_deref(),
+            Some("fr")
+        );
+        assert!(app.doc.page_text(0).contains("French layer"));
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().language, None);
+        assert!(!app.doc.page_text(0).contains("French layer"));
+        // User row cycles None -> Ada -> Grace -> None.
+        let user_rect = layer_context_rows(&app)[2].rect;
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        assert!(app.doc.page_text(0).contains("Reviewer layer"));
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .user
+                .map(|u| u.display()),
+            Some("Ada Lovelace (Ind)".into())
+        );
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        assert!(app.doc.page_text(0).contains("Reviewer layer"));
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().user, None);
+        assert!(!app.doc.page_text(0).contains("Reviewer layer"));
     }
 
     #[test]

@@ -45,9 +45,37 @@
 //! a missing property-list name or a reference to a deleted
 //! object is ignored (visible), as the specification requires
 //! for null/deleted OCMD entries; `/AS` categories other
-//! than View (Zoom/Language/User/…) and Print/Export events
-//! are not applied to on-screen extraction/rendering and are
-//! warned about. Print and Export `/AS` applications are
+//! than View/Zoom/Language/User and Print/Export events
+//! are not applied to
+//! on-screen extraction/rendering and are warned about. A
+//! Zoom category application (ISO 32000 Table 101) sets each
+//! listed group ON exactly when the reader's current zoom
+//! factor lies in the group's `/Usage /Zoom` range
+//! (`/min` inclusive, `/max` exclusive, either bound
+//! optional); the reader supplies the factor through
+//! [`OptionalContent::set_usage_zoom`] (100% until the UI
+//! reports otherwise), so zooming re-evaluates the groups
+//! the document marked zoom-managed. Applications apply in
+//! `/AS` array order, categories in `/Category` order, so a
+//! later recommendation wins over an earlier one. A
+//! Language category application (Table 102) sets each
+//! listed group ON when its `/Usage /Language /Lang` tag
+//! matches the reader's selected locale (case-insensitive,
+//! primary-subtag aware: `fr` matches `fr-CA` and vice
+//! versa); with no locale selected, `/Preferred true`
+//! groups show (the document's preferred language) and the
+//! rest hide. The locale is reader state supplied through
+//! [`OptionalContent::set_usage_language`]; the panel offers
+//! exactly the tags the document names. A User category
+//! application (Table 103) sets each listed group ON when
+//! the reader's selected identity matches the group's
+//! `/Usage /User` entry: `/Type` (`/Ind` individual,
+//! `/Title` job title, `/Org` organization) must match
+//! when present, and the identity name must be one of the
+//! `/Name` strings (case-insensitive, trimmed); with no
+//! identity selected, user-managed groups hide. The panel
+//! offers exactly the identities the document names
+//! ([`OptionalContent::set_usage_user`]). Print and Export `/AS` applications are
 //! precomputed per configuration and applied only on the
 //! print/export paths ([`OptionalContent::event_states`],
 //! [`OptionalContent::with_event_applied`]): a Print event
@@ -237,6 +265,139 @@ impl LayerEvent {
     }
 }
 
+/// Runtime context `/AS` usage applications are evaluated
+/// against: the reader's current zoom factor (1.0 = 100%)
+/// and selected locale tag (`None` = document default).
+/// Session-only; never written back to the file.
+/// `/Usage /User /Type`: what the identity name denotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerUserType {
+    /// `/Ind`: an individual person.
+    Individual,
+    /// `/Title`: a job title / role.
+    Title,
+    /// `/Org`: an organization.
+    Organization,
+}
+
+impl LayerUserType {
+    pub fn name(&self) -> &'static str {
+        match self {
+            LayerUserType::Individual => "Ind",
+            LayerUserType::Title => "Title",
+            LayerUserType::Organization => "Org",
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            LayerUserType::Individual => "individual",
+            LayerUserType::Title => "title",
+            LayerUserType::Organization => "organization",
+        }
+    }
+}
+
+/// A reader identity for User `/AS` applications.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerUser {
+    pub user_type: LayerUserType,
+    pub name: String,
+}
+
+impl LayerUser {
+    pub fn display(&self) -> String {
+        format!("{} ({})", self.name, self.user_type.name())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerUsageContext {
+    pub zoom: f64,
+    pub language: Option<String>,
+    pub user: Option<LayerUser>,
+}
+
+impl Default for LayerUsageContext {
+    fn default() -> Self {
+        LayerUsageContext {
+            zoom: 1.0,
+            language: None,
+            user: None,
+        }
+    }
+}
+
+/// Language-tag match: case-insensitive, `_` treated as
+/// `-`, and a primary tag matches its regional variants in
+/// either direction (`fr` ~ `fr-CA`).
+fn language_matches(rule: &str, selected: &str) -> bool {
+    let norm = |tag: &str| tag.trim().replace('_', "-").to_lowercase();
+    let (rule, selected) = (norm(rule), norm(selected));
+    rule == selected
+        || selected
+            .strip_prefix(&rule)
+            .is_some_and(|rest| rest.starts_with('-'))
+        || rule
+            .strip_prefix(&selected)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// One `/AS` `/Category` recommendation for one group,
+/// parsed from the group's `/Usage` dictionary.
+#[derive(Clone, Debug, PartialEq)]
+enum UsageRule {
+    /// View/Print/Export state recommendation.
+    State(bool),
+    /// Zoom range: ON when `min <= zoom < max`; an absent
+    /// bound is unbounded on that side.
+    Zoom { min: Option<f64>, max: Option<f64> },
+    /// Language tag + document-preferred flag.
+    Language { lang: String, preferred: bool },
+    /// User identity match: type (when the document names
+    /// one) plus any of the listed names.
+    User {
+        user_type: Option<LayerUserType>,
+        names: Vec<String>,
+    },
+}
+
+impl UsageRule {
+    fn evaluate(&self, context: &LayerUsageContext) -> bool {
+        match self {
+            UsageRule::State(on) => *on,
+            UsageRule::Zoom { min, max } => {
+                min.is_none_or(|min| context.zoom >= min)
+                    && max.is_none_or(|max| context.zoom < max)
+            }
+            UsageRule::Language { lang, preferred } => match &context.language {
+                Some(selected) => language_matches(lang, selected),
+                None => *preferred,
+            },
+            UsageRule::User { user_type, names } => match &context.user {
+                Some(user) => {
+                    user_type.is_none_or(|t| t == user.user_type)
+                        && names
+                            .iter()
+                            .any(|name| name.trim().eq_ignore_ascii_case(user.name.trim()))
+                }
+                None => false,
+            },
+        }
+    }
+}
+
+/// One parsed `/AS` usage application: its event plus, per
+/// `/Category` in listed order, the recommendation for each
+/// listed group that carries that usage entry. Evaluated
+/// against the runtime context whenever the event occurs
+/// (View on open/zoom/configuration change, Print/Export on
+/// those output paths).
+#[derive(Clone, Debug)]
+struct UsageApplication {
+    event: LayerEvent,
+    categories: Vec<Vec<(u32, UsageRule)>>,
+}
+
 /// `/BaseState` of a configuration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BaseState {
@@ -250,9 +411,11 @@ enum BaseState {
 /// A parsed configuration, ready to apply: everything that
 /// differs between configurations, precomputed at parse
 /// time so switching needs no object resolver. `exceptions`
-/// is the merged `/ON` + `/OFF` + View-`/AS` result;
-/// `/RBGroups` exclusivity is applied over the merged
-/// states at selection time (it depends on `/BaseState`).
+/// is the merged `/ON` + `/OFF` result; `/AS` applications
+/// are kept ordered and evaluated against the runtime
+/// context at apply time; `/RBGroups` exclusivity is
+/// applied over the merged states at selection time (it
+/// depends on `/BaseState`).
 #[derive(Clone, Debug)]
 struct ConfigState {
     name: String,
@@ -261,11 +424,9 @@ struct ConfigState {
     intents: Vec<String>,
     base: BaseState,
     exceptions: HashMap<u32, bool>,
-    /// Print-event `/AS` result, merged over the viewing
-    /// states only on the print path.
-    print_exceptions: HashMap<u32, bool>,
-    /// Export-event `/AS` result, likewise for export.
-    export_exceptions: HashMap<u32, bool>,
+    /// Ordered `/AS` usage applications for this
+    /// configuration (all events).
+    usage_apps: Vec<UsageApplication>,
     locked: HashSet<u32>,
     rb_groups: Vec<Vec<u32>>,
     display_rows: Vec<LayerDisplayRow>,
@@ -300,6 +461,12 @@ pub struct OptionalContent {
     /// Layers panel rows in `/Order` display order (headings
     /// plus every registered group exactly once).
     display_rows: Vec<LayerDisplayRow>,
+    /// Runtime context for `/AS` evaluation.
+    usage_context: LayerUsageContext,
+    /// States in effect before the selected configuration
+    /// was applied, so a context change can recompute an
+    /// `/BaseState /Unchanged` configuration exactly.
+    applied_current: HashMap<u32, bool>,
     warnings: RefCell<Vec<String>>,
 }
 
@@ -316,6 +483,7 @@ pub(crate) enum Value {
     Array(Vec<Value>),
     Dict(Vec<(String, Value)>),
     Ref(u32),
+    Number(f64),
     Other,
 }
 
@@ -329,6 +497,12 @@ impl Value {
     fn as_name(&self) -> Option<&str> {
         match self {
             Value::Name(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn as_number(&self) -> Option<f64> {
+        match self {
+            Value::Number(n) => Some(*n),
             _ => None,
         }
     }
@@ -488,6 +662,11 @@ impl Parser<'_> {
                         }
                     }
                     self.pos = save;
+                }
+                if let Ok(num) = tok.parse::<f64>() {
+                    if num.is_finite() {
+                        return Some(Value::Number(num));
+                    }
                 }
                 Some(Value::Other)
             }
@@ -660,21 +839,172 @@ impl OptionalContent {
     /// them. View returns the viewing states; Print/Export
     /// ignore session view toggles (see module docs).
     pub fn event_states(&self, event: LayerEvent) -> Vec<(u32, bool)> {
-        let exceptions = self.configs.get(self.selected_config).map(|c| match event {
-            LayerEvent::View => None,
-            LayerEvent::Print => Some(&c.print_exceptions),
-            LayerEvent::Export => Some(&c.export_exceptions),
-        });
+        let mut states: HashMap<u32, bool> = self.groups.iter().map(|g| (g.object, g.on)).collect();
+        if event != LayerEvent::View {
+            if let Some(config) = self.configs.get(self.selected_config) {
+                for app in config.usage_apps.iter().filter(|a| a.event == event) {
+                    for category in &app.categories {
+                        for (object, rule) in category {
+                            states.insert(*object, rule.evaluate(&self.usage_context));
+                        }
+                    }
+                }
+            }
+        }
         self.groups
             .iter()
-            .map(|g| {
-                let on = exceptions
-                    .flatten()
-                    .and_then(|e| e.get(&g.object).copied())
-                    .unwrap_or(g.on);
-                (g.object, on)
-            })
+            .map(|g| (g.object, states.get(&g.object).copied().unwrap_or(g.on)))
             .collect()
+    }
+
+    /// The runtime context `/AS` applications evaluate
+    /// against right now.
+    pub fn usage_context(&self) -> LayerUsageContext {
+        self.usage_context.clone()
+    }
+
+    /// True when the selected configuration carries a Zoom
+    /// `/AS` application (the Layers panel shows its zoom
+    /// control only then).
+    pub fn has_zoom_applications(&self) -> bool {
+        self.configs.get(self.selected_config).is_some_and(|c| {
+            c.usage_apps.iter().any(|app| {
+                app.categories
+                    .iter()
+                    .flatten()
+                    .any(|(_, rule)| matches!(rule, UsageRule::Zoom { .. }))
+            })
+        })
+    }
+
+    /// Report the reader's current zoom factor (1.0 =
+    /// 100%) and re-evaluate Zoom `/AS` applications.
+    /// Returns true when any group's ON/OFF state changed
+    /// (extraction/rendering must refresh). A non-finite or
+    /// non-positive factor is ignored.
+    pub fn set_usage_zoom(&mut self, zoom: f64) -> bool {
+        if !zoom.is_finite() || zoom <= 0.0 || (zoom - self.usage_context.zoom).abs() < 1e-9 {
+            return false;
+        }
+        self.usage_context.zoom = zoom;
+        self.recompute_context()
+    }
+
+    /// True when the selected configuration carries a
+    /// Language `/AS` application.
+    pub fn has_language_applications(&self) -> bool {
+        self.configs.get(self.selected_config).is_some_and(|c| {
+            c.usage_apps.iter().any(|app| {
+                app.categories
+                    .iter()
+                    .flatten()
+                    .any(|(_, rule)| matches!(rule, UsageRule::Language { .. }))
+            })
+        })
+    }
+
+    /// Language tags the selected configuration's Language
+    /// applications name, in first-seen order: the locale
+    /// choices the panel offers.
+    pub fn available_languages(&self) -> Vec<String> {
+        let mut langs: Vec<String> = Vec::new();
+        if let Some(config) = self.configs.get(self.selected_config) {
+            for app in &config.usage_apps {
+                for (_, rule) in app.categories.iter().flatten() {
+                    if let UsageRule::Language { lang, .. } = rule {
+                        if !langs.iter().any(|l| l.eq_ignore_ascii_case(lang)) {
+                            langs.push(lang.clone());
+                        }
+                    }
+                }
+            }
+        }
+        langs
+    }
+
+    /// Select the reader locale for Language `/AS`
+    /// applications (`None`/empty = document default, where
+    /// `/Preferred` groups show). Returns true when any
+    /// group's ON/OFF state changed.
+    pub fn set_usage_language(&mut self, language: Option<&str>) -> bool {
+        let language = language
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_string);
+        if language == self.usage_context.language {
+            return false;
+        }
+        self.usage_context.language = language;
+        self.recompute_context()
+    }
+
+    /// True when the selected configuration carries a User
+    /// `/AS` application.
+    pub fn has_user_applications(&self) -> bool {
+        self.configs.get(self.selected_config).is_some_and(|c| {
+            c.usage_apps.iter().any(|app| {
+                app.categories
+                    .iter()
+                    .flatten()
+                    .any(|(_, rule)| matches!(rule, UsageRule::User { .. }))
+            })
+        })
+    }
+
+    /// Identities the selected configuration's User
+    /// applications name, in first-seen order: the choices
+    /// the panel offers. A rule without `/Type` offers its
+    /// names as individuals.
+    pub fn available_users(&self) -> Vec<LayerUser> {
+        let mut users: Vec<LayerUser> = Vec::new();
+        if let Some(config) = self.configs.get(self.selected_config) {
+            for app in &config.usage_apps {
+                for (_, rule) in app.categories.iter().flatten() {
+                    if let UsageRule::User { user_type, names } = rule {
+                        for name in names {
+                            let user = LayerUser {
+                                user_type: user_type.unwrap_or(LayerUserType::Individual),
+                                name: name.clone(),
+                            };
+                            if !users.iter().any(|u| {
+                                u.user_type == user.user_type
+                                    && u.name.eq_ignore_ascii_case(&user.name)
+                            }) {
+                                users.push(user);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        users
+    }
+
+    /// Select the reader identity for User `/AS`
+    /// applications (`None` = no identity; user-managed
+    /// groups hide). Returns true when a state changed.
+    pub fn set_usage_user(&mut self, user: Option<LayerUser>) -> bool {
+        let user = user.and_then(|mut user| {
+            user.name = user.name.trim().to_string();
+            (!user.name.is_empty()).then_some(user)
+        });
+        if user == self.usage_context.user {
+            return false;
+        }
+        self.usage_context.user = user;
+        self.recompute_context()
+    }
+
+    /// Re-apply the selected configuration under the
+    /// current runtime context; true when a state flipped.
+    fn recompute_context(&mut self) -> bool {
+        if self.configs.is_empty() {
+            return false;
+        }
+        let before: Vec<bool> = self.groups.iter().map(|g| g.on).collect();
+        let current = self.applied_current.clone();
+        self.apply_configuration(self.selected_config, &current);
+        self.groups.iter().map(|g| g.on).collect::<Vec<_>>() != before
     }
 
     /// True when `event` would change any group's state
@@ -1023,21 +1353,15 @@ impl OptionalContent {
                 ));
             }
         }
-        // /AS usage applications: View merges over the
-        // /ON//OFF exceptions; Print/Export are precomputed
-        // for their output paths only.
-        let mut print_exceptions: HashMap<u32, bool> = HashMap::new();
-        let mut export_exceptions: HashMap<u32, bool> = HashMap::new();
+        // /AS usage applications stay ordered; View ones
+        // merge over /ON//OFF at apply time, Print/Export
+        // ones only on their output paths.
+        let mut usage_apps = Vec::new();
         if let Some(Value::Array(apps)) = dict_get(config, "AS") {
             for app in apps {
-                self.apply_usage_application(
-                    app,
-                    group_dicts,
-                    &mut exceptions,
-                    &mut print_exceptions,
-                    &mut export_exceptions,
-                    resolve,
-                );
+                if let Some(parsed) = self.parse_usage_application(app, group_dicts, resolve) {
+                    usage_apps.push(parsed);
+                }
             }
         }
         let locked: HashSet<u32> = self
@@ -1068,8 +1392,7 @@ impl OptionalContent {
             intents,
             base,
             exceptions,
-            print_exceptions,
-            export_exceptions,
+            usage_apps,
             locked,
             rb_groups,
             display_rows,
@@ -1084,6 +1407,7 @@ impl OptionalContent {
             return;
         };
         self.selected_config = index;
+        self.applied_current = current.clone();
         self.config_intents = config.intents.clone();
         self.rb_groups = config.rb_groups.clone();
         self.display_rows = config.display_rows.clone();
@@ -1102,6 +1426,19 @@ impl OptionalContent {
                 )
             })
             .collect();
+        // View-event /AS applications, in array order,
+        // categories in listed order: later wins.
+        for app in config
+            .usage_apps
+            .iter()
+            .filter(|a| a.event == LayerEvent::View)
+        {
+            for category in &app.categories {
+                for (object, rule) in category {
+                    on_state.insert(*object, rule.evaluate(&self.usage_context));
+                }
+            }
+        }
         // /RBGroups radio-button exclusivity: first ON
         // member wins.
         for members in &config.rb_groups {
@@ -1350,18 +1687,20 @@ impl OptionalContent {
         })
     }
 
-    fn apply_usage_application(
+    /// Parse one `/AS` usage application into ordered
+    /// per-category recommendations. Categories evaluated:
+    /// the event's own state category (View/Print/Export),
+    /// Zoom, Language and User; anything else is warned
+    /// about and skipped.
+    fn parse_usage_application(
         &self,
         app: &Value,
         group_dicts: &[(u32, Vec<(String, Value)>)],
-        view_state: &mut HashMap<u32, bool>,
-        print_state: &mut HashMap<u32, bool>,
-        export_state: &mut HashMap<u32, bool>,
         resolve: &ObjectResolver<'_>,
-    ) {
+    ) -> Option<UsageApplication> {
         let Some(app) = self.resolve_dict(app, resolve) else {
             self.warn("/AS usage application is not a readable dictionary; ignored".into());
-            return;
+            return None;
         };
         let event = match dict_get(&app, "Event").and_then(Value::as_name) {
             Some("View") => LayerEvent::View,
@@ -1374,71 +1713,219 @@ impl OptionalContent {
                         .map(|n| format!("/{n}"))
                         .unwrap_or_else(|| "(missing)".into())
                 ));
-                return;
+                return None;
             }
         };
         let categories = match dict_get(&app, "Category") {
             Some(value) => name_list(value, resolve).unwrap_or_default(),
             None => Vec::new(),
         };
-        for category in &categories {
-            if category != event.name() {
-                self.warn(format!(
-                    "/AS {} application category /{category} is not evaluated \
-                     (only /{} usage recommendations are applied)",
-                    event.name(),
-                    event.name()
-                ));
-            }
-        }
-        if !categories.iter().any(|c| c == event.name()) {
-            return;
-        }
         let Some(Value::Array(members)) = dict_get(&app, "OCGs") else {
             self.warn(format!(
                 "/AS {} application lists no /OCGs; no groups automatically managed",
                 event.name()
             ));
-            return;
+            return None;
         };
-        let (usage_key, state_key) = event.usage_keys();
-        let target = match event {
-            LayerEvent::View => view_state,
-            LayerEvent::Print => print_state,
-            LayerEvent::Export => export_state,
-        };
-        for member in members {
-            let Value::Ref(num) = member else { continue };
-            let Some((_, group)) = group_dicts.iter().find(|(n, _)| n == num) else {
+        let mut parsed_categories = Vec::new();
+        for category in &categories {
+            if category != event.name()
+                && category != "Zoom"
+                && category != "Language"
+                && category != "User"
+            {
                 self.warn(format!(
-                    "/AS {} application lists unregistered group {num} 0 R",
+                    "/AS {} application category /{category} is not evaluated \
+                     (only /{}, /Zoom, /Language and /User usage recommendations are applied)",
+                    event.name(),
                     event.name()
                 ));
                 continue;
-            };
-            let state = dict_get(group, "Usage")
-                .and_then(|usage| self.resolve_dict(usage, resolve))
-                .and_then(|usage| {
-                    dict_get(&usage, usage_key).and_then(|u| self.resolve_dict(u, resolve))
-                })
-                .and_then(|u| {
-                    dict_get(&u, state_key)
+            }
+            let mut rules = Vec::new();
+            for member in members {
+                let Value::Ref(num) = member else { continue };
+                let Some((_, group)) = group_dicts.iter().find(|(n, _)| n == num) else {
+                    self.warn(format!(
+                        "/AS {} application lists unregistered group {num} 0 R",
+                        event.name()
+                    ));
+                    continue;
+                };
+                let usage = dict_get(group, "Usage")
+                    .and_then(|usage| self.resolve_dict(usage, resolve))
+                    .and_then(|usage| {
+                        dict_get(&usage, category).and_then(|u| self.resolve_dict(u, resolve))
+                    });
+                let Some(usage) = usage else { continue };
+                if category == "Zoom" {
+                    if let Some(rule) = self.zoom_rule(*num, &usage, resolve) {
+                        rules.push((*num, rule));
+                    }
+                } else if category == "Language" {
+                    if let Some(rule) = self.language_rule(*num, &usage, resolve) {
+                        rules.push((*num, rule));
+                    }
+                } else if category == "User" {
+                    if let Some(rule) = self.user_rule(*num, &usage, resolve) {
+                        rules.push((*num, rule));
+                    }
+                } else {
+                    let (_, state_key) = event.usage_keys();
+                    let state = dict_get(&usage, state_key)
                         .and_then(Value::as_name)
-                        .map(str::to_string)
-                });
-            match state.as_deref() {
-                Some("ON") => {
-                    target.insert(*num, true);
+                        .map(str::to_string);
+                    match state.as_deref() {
+                        Some("ON") => rules.push((*num, UsageRule::State(true))),
+                        Some("OFF") => rules.push((*num, UsageRule::State(false))),
+                        Some(other) => self.warn(format!(
+                            "group {num} 0 R /Usage /{category} /{state_key} /{other} is not ON/OFF; ignored"
+                        )),
+                        None => {}
+                    }
                 }
-                Some("OFF") => {
-                    target.insert(*num, false);
-                }
-                Some(other) => self.warn(format!(
-                    "group {num} 0 R /Usage /{usage_key} /{state_key} /{other} is not ON/OFF; ignored"
-                )),
-                None => {}
+            }
+            parsed_categories.push(rules);
+        }
+        (!parsed_categories.is_empty()).then_some(UsageApplication {
+            event,
+            categories: parsed_categories,
+        })
+    }
+
+    /// A group's `/Usage /Zoom` range. Bounds are zoom
+    /// factors (1.0 = 100%); `/min` defaults to 0 and
+    /// `/max` to infinity when absent. Malformed bounds
+    /// (non-number, negative, non-finite, or an empty
+    /// `min >= max` range) are warned about and the rule
+    /// dropped, leaving the group unmanaged by zoom.
+    fn zoom_rule(
+        &self,
+        num: u32,
+        usage: &[(String, Value)],
+        resolve: &ObjectResolver<'_>,
+    ) -> Option<UsageRule> {
+        let bound = |key: &str| -> Option<Option<f64>> {
+            match dict_get(usage, key) {
+                None => Some(None),
+                Some(value) => match self.resolve_value(value, resolve).as_number() {
+                    Some(n) if n >= 0.0 => Some(Some(n)),
+                    _ => {
+                        self.warn(format!(
+                            "group {num} 0 R /Usage /Zoom /{key} is not a non-negative number; \
+                             zoom management ignored for this group"
+                        ));
+                        None
+                    }
+                },
+            }
+        };
+        let min = bound("min")?;
+        let max = bound("max")?;
+        if let (Some(min), Some(max)) = (min, max) {
+            if min >= max {
+                self.warn(format!(
+                    "group {num} 0 R /Usage /Zoom range {min}..{max} is empty; \
+                     zoom management ignored for this group"
+                ));
+                return None;
             }
         }
+        Some(UsageRule::Zoom { min, max })
+    }
+
+    /// A group's `/Usage /Language` entry: `/Lang` tag
+    /// (required, non-empty string) and `/Preferred` flag
+    /// (default false). Malformed entries are warned about
+    /// and the rule dropped.
+    fn language_rule(
+        &self,
+        num: u32,
+        usage: &[(String, Value)],
+        resolve: &ObjectResolver<'_>,
+    ) -> Option<UsageRule> {
+        let lang = match dict_get(usage, "Lang") {
+            Some(value) => match self.resolve_value(value, resolve) {
+                Value::Str(bytes) => decode_pdf_string(&bytes).trim().to_string(),
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+        if lang.is_empty() {
+            self.warn(format!(
+                "group {num} 0 R /Usage /Language has no /Lang tag; \
+                 language management ignored for this group"
+            ));
+            return None;
+        }
+        let preferred = match dict_get(usage, "Preferred") {
+            None => false,
+            Some(value) => match self.resolve_value(value, resolve) {
+                Value::Bool(flag) => flag,
+                _ => {
+                    self.warn(format!(
+                        "group {num} 0 R /Usage /Language /Preferred is not a boolean; \
+                         assuming false"
+                    ));
+                    false
+                }
+            },
+        };
+        Some(UsageRule::Language { lang, preferred })
+    }
+
+    /// A group's `/Usage /User` entry: `/Type` name
+    /// (`/Ind`, `/Title`, `/Org`; absent = any type) and
+    /// `/Name` (array of strings, or a single string).
+    /// Malformed entries are warned about and dropped.
+    fn user_rule(
+        &self,
+        num: u32,
+        usage: &[(String, Value)],
+        resolve: &ObjectResolver<'_>,
+    ) -> Option<UsageRule> {
+        let user_type = match dict_get(usage, "Type") {
+            None => None,
+            Some(value) => match self.resolve_value(value, resolve).as_name() {
+                Some("Ind") => Some(LayerUserType::Individual),
+                Some("Title") => Some(LayerUserType::Title),
+                Some("Org") => Some(LayerUserType::Organization),
+                other => {
+                    self.warn(format!(
+                        "group {num} 0 R /Usage /User /Type {} is not /Ind, /Title or /Org; \
+                         user management ignored for this group",
+                        other
+                            .map(|n| format!("/{n}"))
+                            .unwrap_or_else(|| "(malformed)".into())
+                    ));
+                    return None;
+                }
+            },
+        };
+        let mut names: Vec<String> = Vec::new();
+        match dict_get(usage, "Name") {
+            Some(value) => match self.resolve_value(value, resolve) {
+                Value::Str(bytes) => names.push(decode_pdf_string(&bytes)),
+                Value::Array(items) => {
+                    for item in &items {
+                        if let Value::Str(bytes) = self.resolve_value(item, resolve) {
+                            names.push(decode_pdf_string(&bytes));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            None => {}
+        }
+        names.retain(|name| !name.trim().is_empty());
+        if names.is_empty() {
+            self.warn(format!(
+                "group {num} 0 R /Usage /User lists no /Name; \
+                 user management ignored for this group"
+            ));
+            return None;
+        }
+        Some(UsageRule::User { user_type, names })
     }
 
     /// Reference list under `key` (array of refs, or a single
@@ -1956,10 +2443,18 @@ mod tests {
         let visible: Vec<bool> = oc.groups().iter().map(|g| g.visible).collect();
         assert_eq!(visible, [false, true, false]);
         let warnings = oc.warnings();
-        assert!(warnings.iter().any(|w| w.contains("/Zoom")), "{warnings:?}");
+        // Zoom is evaluated now; this group carries no
+        // /Usage /Zoom entry, so nothing warns.
+        assert!(
+            !warnings.iter().any(|w| w.contains("/Zoom")),
+            "{warnings:?}"
+        );
         // Print applications are applied on the print path
         // now, not warned about on screen.
-        assert!(!warnings.iter().any(|w| w.contains("Print")), "{warnings:?}");
+        assert!(
+            !warnings.iter().any(|w| w.contains("Print")),
+            "{warnings:?}"
+        );
         assert!(
             warnings.iter().any(|w| w.contains("radio-button")),
             "{warnings:?}"
@@ -2112,6 +2607,185 @@ mod tests {
         );
         assert_eq!(oc.configurations()[0].creator.as_deref(), Some("Acme"));
         assert_eq!(oc.configurations()[2].creator, None);
+    }
+
+    #[test]
+    fn zoom_as_range_boundaries_and_ordering() {
+        let objects = [
+            (
+                6,
+                "<< /Type /OCG /Name (Detail) /Usage << /Zoom << /min 1.5 /max 4 >> >> >>",
+            ),
+            (
+                7,
+                "<< /Type /OCG /Name (Overview) /Usage << /Zoom << /max 1.5 >> >> >>",
+            ),
+            (
+                8,
+                "<< /Type /OCG /Name (Bad) /Usage << /Zoom << /min 3 /max 2 >> >> >>",
+            ),
+            (
+                9,
+                "<< /Type /OCG /Name (Both) /Usage << /View << /ViewState /OFF >> \
+                   /Zoom << /min 2 >> >> >>",
+            ),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R] \
+                       /D << /BaseState /ON \
+                       /AS [<< /Event /View /Category [/Zoom] /OCGs [6 0 R 7 0 R 8 0 R] >> \
+                            << /Event /View /Category [/View /Zoom] /OCGs [9 0 R] >>] >> >> >>";
+        let mut oc = model(&objects, catalog);
+        let on = |oc: &OptionalContent| oc.groups().iter().map(|g| g.on).collect::<Vec<_>>();
+        assert!(oc.has_zoom_applications());
+        // Default context is 100%: detail hidden, overview
+        // shown, malformed range unmanaged (stays ON), the
+        // later Zoom category wins over ViewState OFF only
+        // once zoom reaches its range.
+        assert_eq!(on(&oc), [false, true, true, false]);
+        assert!(
+            oc.warnings().iter().any(|w| w.contains("range 3..2")),
+            "{:?}",
+            oc.warnings()
+        );
+        // /min is inclusive.
+        assert!(oc.set_usage_zoom(1.5));
+        assert_eq!(on(&oc), [true, false, true, false]);
+        assert!(!oc.set_usage_zoom(1.5), "same factor, no change");
+        assert!(!oc.set_usage_zoom(f64::NAN));
+        assert!(!oc.set_usage_zoom(0.0));
+        assert!(oc.set_usage_zoom(2.0));
+        assert_eq!(on(&oc), [true, false, true, true]);
+        // /max is exclusive.
+        assert!(oc.set_usage_zoom(4.0));
+        assert_eq!(on(&oc), [false, false, true, true]);
+        // Session toggles ride on top of zoom state.
+        assert!(oc.set_override(6, Some(true)));
+        assert!(oc.effective_visible(&oc.groups()[0]));
+        assert!(oc.set_usage_zoom(1.0));
+        assert_eq!(on(&oc), [false, true, true, false]);
+        assert!(
+            oc.effective_visible(&oc.groups()[0]),
+            "toggle survives zoom re-evaluation"
+        );
+    }
+
+    #[test]
+    fn language_as_preferred_matching_and_choices() {
+        let objects = [
+            (
+                6,
+                "<< /Type /OCG /Name (English) /Usage << /Language << /Lang (en) /Preferred true >> >> >>",
+            ),
+            (
+                7,
+                "<< /Type /OCG /Name (French) /Usage << /Language << /Lang (fr) /Preferred false >> >> >>",
+            ),
+            (
+                8,
+                "<< /Type /OCG /Name (Quebec) /Usage << /Language << /Lang (fr-CA) >> >> >>",
+            ),
+            (
+                9,
+                "<< /Type /OCG /Name (Bad) /Usage << /Language << /Preferred true >> >> >>",
+            ),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R] \
+                       /D << /BaseState /ON \
+                       /AS [<< /Event /View /Category [/Language] \
+                               /OCGs [6 0 R 7 0 R 8 0 R 9 0 R] >>] >> >> >>";
+        let mut oc = model(&objects, catalog);
+        let on = |oc: &OptionalContent| oc.groups().iter().map(|g| g.on).collect::<Vec<_>>();
+        assert!(oc.has_language_applications());
+        assert_eq!(oc.available_languages(), ["en", "fr", "fr-CA"]);
+        // No locale: preferred (English) shows, others hide;
+        // the malformed entry is unmanaged and stays ON.
+        assert_eq!(on(&oc), [true, false, false, true]);
+        assert!(
+            oc.warnings().iter().any(|w| w.contains("no /Lang")),
+            "{:?}",
+            oc.warnings()
+        );
+        // fr matches fr and fr-CA (primary subtag).
+        assert!(oc.set_usage_language(Some("FR")));
+        assert_eq!(on(&oc), [false, true, true, true]);
+        assert!(!oc.set_usage_language(Some("FR")), "unchanged");
+        // A regional selection matches the primary rule too.
+        assert!(oc.set_usage_language(Some("en_US")));
+        assert_eq!(on(&oc), [true, false, false, true]);
+        // Unknown locale hides every managed language;
+        // clearing restores the preferred default.
+        assert!(oc.set_usage_language(Some("de")));
+        assert_eq!(on(&oc), [false, false, false, true]);
+        assert!(oc.set_usage_language(None));
+        assert_eq!(on(&oc), [true, false, false, true]);
+        assert!(!oc.set_usage_language(Some("  ")), "empty = default");
+    }
+
+    #[test]
+    fn user_as_type_name_matching_and_choices() {
+        let objects = [
+            (
+                6,
+                "<< /Type /OCG /Name (Reviewer) /Usage << /User << /Type /Ind \
+                   /Name [(Ada Lovelace) (Grace Hopper)] >> >> >>",
+            ),
+            (
+                7,
+                "<< /Type /OCG /Name (Managers) /Usage << /User << /Type /Title \
+                   /Name (Engineering Manager) >> >> >>",
+            ),
+            (
+                8,
+                "<< /Type /OCG /Name (AnyType) /Usage << /User << /Name [(Crabby)] >> >> >>",
+            ),
+            (
+                9,
+                "<< /Type /OCG /Name (Bad) /Usage << /User << /Type /Robot /Name [(R2)] >> >> >>",
+            ),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R] \
+                       /D << /BaseState /ON \
+                       /AS [<< /Event /View /Category [/User] \
+                               /OCGs [6 0 R 7 0 R 8 0 R 9 0 R] >>] >> >> >>";
+        let mut oc = model(&objects, catalog);
+        let on = |oc: &OptionalContent| oc.groups().iter().map(|g| g.on).collect::<Vec<_>>();
+        assert!(oc.has_user_applications());
+        let users: Vec<String> = oc.available_users().iter().map(|u| u.display()).collect();
+        assert_eq!(
+            users,
+            [
+                "Ada Lovelace (Ind)",
+                "Grace Hopper (Ind)",
+                "Engineering Manager (Title)",
+                "Crabby (Ind)"
+            ]
+        );
+        // No identity: managed groups hide; malformed /Type
+        // is unmanaged and stays ON.
+        assert_eq!(on(&oc), [false, false, false, true]);
+        assert!(
+            oc.warnings().iter().any(|w| w.contains("/Robot")),
+            "{:?}",
+            oc.warnings()
+        );
+        let user = |t, name: &str| {
+            Some(LayerUser {
+                user_type: t,
+                name: name.into(),
+            })
+        };
+        // Name match is case-insensitive; type must match.
+        assert!(oc.set_usage_user(user(LayerUserType::Individual, " grace hopper ")));
+        assert_eq!(on(&oc), [true, false, false, true]);
+        assert!(oc.set_usage_user(user(LayerUserType::Title, "Grace Hopper")));
+        assert_eq!(on(&oc), [false, false, false, true]);
+        assert!(oc.set_usage_user(user(LayerUserType::Title, "Engineering Manager")));
+        assert_eq!(on(&oc), [false, true, false, true]);
+        // A typeless rule matches any identity type.
+        assert!(oc.set_usage_user(user(LayerUserType::Organization, "Crabby")));
+        assert_eq!(on(&oc), [false, false, true, true]);
+        assert!(oc.set_usage_user(None));
+        assert_eq!(on(&oc), [false, false, false, true]);
     }
 
     #[test]
