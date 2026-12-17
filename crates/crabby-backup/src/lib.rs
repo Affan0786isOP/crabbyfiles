@@ -4344,14 +4344,19 @@ mod tests {
                 .unwrap()
                 .kind
         };
-        assert_eq!(
-            kind_of("0-documents/a.txt"),
-            RestoreActionKind::Skip,
+        // Identical content: Skip, or Metadata when filesystem mtime
+        // granularity makes the recorded mtime differ (Windows).
+        assert!(
+            matches!(
+                kind_of("0-documents/a.txt"),
+                RestoreActionKind::Skip | RestoreActionKind::Metadata
+            ),
             "identical"
         );
         assert_eq!(kind_of("0-documents/sub/b.txt"), RestoreActionKind::Rename);
         let done = execute_restore(&plan).unwrap();
-        assert_eq!((done.renamed, done.skipped), (1, 1));
+        assert_eq!(done.renamed, 1);
+        assert_eq!(done.skipped + done.metadata_updated, 1);
         assert_eq!(
             fs::read_to_string(target.join("0-documents/sub/b.txt")).unwrap(),
             "local edits",
