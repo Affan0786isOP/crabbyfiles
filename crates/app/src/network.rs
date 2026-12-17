@@ -3617,6 +3617,9 @@ mod tests {
         std::fs::create_dir(local.join("sub")).unwrap();
         std::fs::write(local.join("sub/b.txt"), b"beta").unwrap();
         std::fs::create_dir(local.join("empty")).unwrap();
+        // A backslash in a filename is only possible on unix; on Windows
+        // it is a path separator and the file cannot be created.
+        #[cfg(unix)]
         std::fs::write(local.join("back\\slash.txt"), b"x").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(local.join("a.txt"), local.join("link.txt")).unwrap();
@@ -3644,6 +3647,7 @@ mod tests {
         assert!(fake.nodes.contains_key("Photos/empty"));
         let errors = report.errors.join("\n");
         assert!(errors.contains("Photos/sub/b.txt"), "{errors}");
+        #[cfg(unix)]
         assert!(errors.contains("back\\slash.txt"), "{errors}");
         #[cfg(unix)]
         assert!(errors.contains("link.txt"), "{errors}");
