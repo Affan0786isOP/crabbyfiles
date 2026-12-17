@@ -1700,7 +1700,11 @@ fn main() {
                     return 1 + (x * 8 / w).min(7);
                 }
                 if y < 112 {
-                    return if (x / 28 + y / 28).is_multiple_of(2) { 9 } else { 10 };
+                    return if (x / 28 + y / 28).is_multiple_of(2) {
+                        9
+                    } else {
+                        10
+                    };
                 }
                 let (cx, cy, r) = (w / 2, 152, 34);
                 let d2 = (x as isize - cx as isize).pow(2) + (y as isize - cy as isize).pow(2);
