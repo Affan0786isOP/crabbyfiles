@@ -1968,44 +1968,27 @@ impl SemanticApp for ClipboardApp {
         "clipboard"
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
-        vec![
-            desc_sensitive(
-                "clipboard",
-                "list",
-                "List/search history (sensitive entries masked)",
-                schema(&[("query", "string", false)]),
-            ),
-            desc_sensitive(
-                "clipboard",
-                "get",
-                "Read one entry; sensitive needs the host's sensitive grant",
-                schema(&[("id", "integer", true)]),
-            ),
-            desc(
-                "clipboard",
-                "add",
-                "Add an entry to history",
-                true,
-                false,
-                schema(&[("text", "string", true)]),
-            ),
-            desc(
-                "clipboard",
-                "delete",
-                "Delete an entry by id",
-                true,
-                true,
-                schema(&[("id", "integer", true)]),
-            ),
-            desc(
-                "clipboard",
-                "clear_unpinned",
-                "Clear all unpinned entries",
-                true,
-                true,
-                schema(&[]),
-            ),
-        ]
+        let catalog = self
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| (a.name, a.description, a.requires_confirmation))
+            .collect();
+        facade_descriptors(
+            "clipboard",
+            catalog,
+            &[
+                fv("list", false, &[("query", "string", false)]),
+                fv("get", false, &[("id", "integer", true)]),
+                fv("add", true, &[("text", "string", true)]),
+                fv("delete", true, &[("id", "integer", true)]),
+                fv("clear_unpinned", true, &[]),
+            ],
+            // Clipboard contents are personal data: listing /
+            // reading them must not be a `readonly` capability.
+            &["list", "get"],
+            &|_| None,
+        )
     }
     fn call(
         &mut self,
@@ -2200,48 +2183,85 @@ impl SemanticApp for PaintApp {
         "paint"
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
-        vec![
-            desc(
-                "paint",
-                "info",
-                "Canvas size and undo state",
-                false,
-                false,
-                schema(&[]),
-            ),
-            desc(
-                "paint",
-                "pick",
-                "Read one pixel colour (ARGB integer)",
-                false,
-                false,
-                schema(&[("x", "integer", true), ("y", "integer", true)]),
-            ),
-            desc(
-                "paint",
-                "export",
-                "Export PNG/BMP inside the host-granted export root; never overwrites",
-                true,
-                true,
-                schema(&[("path", "string", true)]),
-            ),
-            desc(
-                "paint",
-                "clear",
-                "Clear the canvas to a colour (ARGB integer, undoable)",
-                true,
-                true,
-                schema(&[("color", "integer", true)]),
-            ),
-            desc(
-                "paint",
-                "apply_filter",
-                "invert|grayscale|blur|flip-horizontal|flip-vertical|rotate-90 (undoable)",
-                true,
-                true,
-                schema(&[("name", "string", true)]),
-            ),
-        ]
+        let catalog = self
+            .api
+            .actions()
+            .into_iter()
+            .map(|a| (a.name, a.description, a.requires_confirmation))
+            .collect();
+        facade_descriptors(
+            "paint",
+            catalog,
+            &[
+                fv("info", false, &[]),
+                fv("pick", false, &[("x", "integer", true), ("y", "integer", true)]),
+                fv("export", true, &[("path", "string", true)]),
+                fv("clear", true, &[("color", "integer", true)]),
+                fv("undo", true, &[]),
+                fv("redo", true, &[]),
+                fv(
+                    "draw_rect",
+                    true,
+                    &[
+                        ("x0", "integer", true),
+                        ("y0", "integer", true),
+                        ("x1", "integer", true),
+                        ("y1", "integer", true),
+                        ("color", "integer", true),
+                        ("filled", "boolean", false),
+                    ],
+                ),
+                fv(
+                    "draw_line",
+                    true,
+                    &[
+                        ("x0", "integer", true),
+                        ("y0", "integer", true),
+                        ("x1", "integer", true),
+                        ("y1", "integer", true),
+                        ("color", "integer", true),
+                        ("width", "number", false),
+                    ],
+                ),
+                fv(
+                    "flood_fill",
+                    true,
+                    &[
+                        ("x", "integer", true),
+                        ("y", "integer", true),
+                        ("color", "integer", true),
+                        ("tolerance", "integer", false),
+                    ],
+                ),
+                fv(
+                    "resize",
+                    true,
+                    &[
+                        ("width", "integer", true),
+                        ("height", "integer", true),
+                        ("centre", "boolean", false),
+                        ("background", "integer", false),
+                    ],
+                ),
+                fv("apply_filter", true, &[("name", "string", true)]),
+            ],
+            &[],
+            &|name| match name {
+                "export" => Some(
+                    "(inside the host-granted export root only; never overwrites)",
+                ),
+                "draw_rect" => Some("(filled defaults to true; color is ARGB)"),
+                "draw_line" => Some("(width defaults to 1; color is ARGB)"),
+                "flood_fill" => Some("(tolerance defaults to 0; color is ARGB)"),
+                "resize" => {
+                    Some("(centre defaults to false, background to white ARGB)")
+                }
+                "apply_filter" => Some(
+                    "(invert|grayscale|sepia|blur|sharpen|flip-horizontal|flip-vertical|rotate-90|rotate-90-ccw)",
+                ),
+                _ => None,
+            },
+        )
     }
     fn call(
         &mut self,
@@ -2262,18 +2282,8 @@ impl SemanticApp for PaintApp {
                 ])))
             }
             "pick" => {
-                let x =
-                    args.get("x")
-                        .and_then(Json::as_i64)
-                        .ok_or_else(|| BusError::InvalidInput {
-                            reason: "missing integer argument \"x\"".into(),
-                        })? as i32;
-                let y =
-                    args.get("y")
-                        .and_then(Json::as_i64)
-                        .ok_or_else(|| BusError::InvalidInput {
-                            reason: "missing integer argument \"y\"".into(),
-                        })? as i32;
+                let x = arg_i32(args, "x")?;
+                let y = arg_i32(args, "y")?;
                 let color = self.api.pick(x, y).map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "color",
@@ -2336,7 +2346,7 @@ impl SemanticApp for PaintApp {
                 ))
             }
             "clear" => {
-                let color = arg_u64(args, "color")? as u32;
+                let color = arg_color(args, "color")?;
                 self.api.clear(color, confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("color", Json::Num(color as f64))]),
@@ -2361,20 +2371,174 @@ impl SemanticApp for PaintApp {
                     None,
                 ))
             }
+            "undo" | "redo" => {
+                // Facade verbs, gated + audited there; the bus
+                // undo token for an undo is a redo and vice versa.
+                if action == "undo" {
+                    self.api.undo(confirmed, now).map_err(classify)?;
+                } else {
+                    self.api.redo(confirmed, now).map_err(classify)?;
+                }
+                let info = self.api.info().map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("width", Json::Num(info.width as f64)),
+                        ("height", Json::Num(info.height as f64)),
+                        ("can_undo", Json::Bool(info.can_undo)),
+                        ("can_redo", Json::Bool(info.can_redo)),
+                    ]),
+                    Some(UndoToken {
+                        description: if action == "undo" {
+                            "Redo the undone canvas change".into()
+                        } else {
+                            "Undo the redone canvas change".into()
+                        },
+                        payload: Json::obj(vec![(
+                            "op",
+                            Json::s(if action == "undo" {
+                                "canvas_redo"
+                            } else {
+                                "canvas_undo"
+                            }),
+                        )]),
+                    }),
+                    None,
+                ))
+            }
+            "draw_rect" => {
+                self.api
+                    .draw_rect(
+                        arg_i32(args, "x0")?,
+                        arg_i32(args, "y0")?,
+                        arg_i32(args, "x1")?,
+                        arg_i32(args, "y1")?,
+                        arg_color(args, "color")?,
+                        opt_bool(args, "filled", true),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("drawn", Json::s("rect"))]),
+                    Some(UndoToken {
+                        description: "Restore canvas before draw_rect".into(),
+                        payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
+                    }),
+                    None,
+                ))
+            }
+            "draw_line" => {
+                let width = match args.get("width") {
+                    None | Some(Json::Null) => 1.0f32,
+                    Some(v) => v.as_f64().ok_or_else(|| BusError::InvalidInput {
+                        reason: "width must be a number".into(),
+                    })? as f32,
+                };
+                self.api
+                    .draw_line(
+                        arg_i32(args, "x0")?,
+                        arg_i32(args, "y0")?,
+                        arg_i32(args, "x1")?,
+                        arg_i32(args, "y1")?,
+                        width,
+                        arg_color(args, "color")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("drawn", Json::s("line"))]),
+                    Some(UndoToken {
+                        description: "Restore canvas before draw_line".into(),
+                        payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
+                    }),
+                    None,
+                ))
+            }
+            "flood_fill" => {
+                let tolerance = opt_u64(args, "tolerance").unwrap_or(0);
+                let tolerance =
+                    u8::try_from(tolerance).map_err(|_| BusError::InvalidInput {
+                        reason: "tolerance must be 0..=255".into(),
+                    })?;
+                let changed = self
+                    .api
+                    .flood_fill(
+                        arg_i32(args, "x")?,
+                        arg_i32(args, "y")?,
+                        arg_color(args, "color")?,
+                        tolerance,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                // A no-op fill pushes no facade undo step, so
+                // no bus token either (it would undo an earlier
+                // change instead).
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("changed", Json::Num(changed as f64))]),
+                    (changed > 0).then(|| UndoToken {
+                        description: "Restore canvas before flood_fill".into(),
+                        payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
+                    }),
+                    (changed == 0)
+                        .then(|| "fill changed no pixels; nothing to undo".to_string()),
+                ))
+            }
+            "resize" => {
+                let width = u32::try_from(arg_u64(args, "width")?).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "width out of range".into(),
+                    }
+                })?;
+                let height = u32::try_from(arg_u64(args, "height")?).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "height out of range".into(),
+                    }
+                })?;
+                self.api
+                    .resize(
+                        width,
+                        height,
+                        opt_bool(args, "centre", false),
+                        opt_color(args, "background", 0xFFFF_FFFF)?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("width", Json::Num(width as f64)),
+                        ("height", Json::Num(height as f64)),
+                    ]),
+                    Some(UndoToken {
+                        description: "Restore canvas before resize".into(),
+                        payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
+                    }),
+                    None,
+                ))
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("paint.{other}"),
             }),
         }
     }
-    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        if token.payload.get("op").and_then(Json::as_str) == Some("canvas_undo")
-            && self.api.history.undo(&mut self.api.canvas)
-        {
-            return Ok(Json::obj(vec![("canvas_restored", Json::Bool(true))]));
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        // Through the facade (gate + audit), never the public
+        // history/canvas fields directly.
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("canvas_undo") => {
+                self.api.host_undo(now).map_err(classify)?;
+                Ok(Json::obj(vec![("canvas_restored", Json::Bool(true))]))
+            }
+            Some("canvas_redo") => {
+                self.api.redo(true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("canvas_redone", Json::Bool(true))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown paint undo token".into(),
+            }),
         }
-        Err(BusError::Failed {
-            reason: "canvas undo unavailable".into(),
-        })
     }
 }
 
