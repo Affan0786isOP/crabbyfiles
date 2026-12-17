@@ -3323,14 +3323,19 @@ pub fn index_aac_frames(data: &[u8]) -> Result<AacFrameIndex> {
 /// unit through the same raw-data-block path as ADTS
 /// playback (Huffman spectral decoding, M/S + PNS +
 /// intensity + TNS tools, IMDCT filterbank with overlap
-/// state carried across frames). Explicit HE-AAC (SBR
-/// wrapper over an AAC-LC core at half the output rate)
-/// routes through core decode plus SBR synthesis
-/// (2048 output samples per access unit; absent or
-/// unusable SBR payloads conceal as low-band
-/// upsampling). HE-AAC v2 (PS), multichannel,
-/// program-config-defined and Main/SSR/LTP/ER tracks
-/// stay indexed-only: duration and
+/// state carried across frames). Explicit HE-AAC (audio
+/// object type 5, LC core, extension rate exactly twice
+/// the core rate, mono/stereo) routes through the same
+/// SBR HF generator as implicit ADTS HE-AAC: 2048
+/// output-rate samples per access unit, with malformed
+/// or missing SBR payloads concealed exactly as in
+/// [`crate::aac::AacDecoder`] and the failure recorded
+/// in [`Mp4AacDecoder::sbr_error`]. Explicit HE-AAC v2
+/// (object type 29, Parametric Stereo) is detected and
+/// named unsupported: PS stereo reconstruction is not
+/// wired to the bitstream yet, so no second channel is
+/// faked. Multichannel, program-config-defined and
+/// Main/SSR/LTP/ER tracks stay indexed-only: duration and
 /// seek are real and `read_frames` names the missing
 /// stage instead of emitting silence. Coded samples are
 /// reported as-is; edit-list/gapless priming trimming is
@@ -3348,10 +3353,9 @@ pub struct Mp4AacDecoder {
     position_sample: u64,
     filterbanks: Vec<crate::aac_synth::AacFilterbank>,
     tools_state: crate::aac_spectral::AacToolsState,
-    /// Per-channel SBR synthesizers (explicit-SBR route).
-    sbr_synths: Vec<crate::aac_sbr::SbrSynthesizer>,
-    sbr_header: Option<crate::aac_sbr::SbrHeader>,
-    sbr_prev: Vec<Option<crate::aac_sbr::SbrPrevChannel>>,
+    sbr_generators: Vec<crate::aac_sbr::SbrHfGenerator>,
+    last_sbr: Option<crate::aac_sbr::SbrDecoded>,
+    sbr_error: Option<String>,
 }
 
 impl Mp4AacDecoder {
@@ -3373,12 +3377,35 @@ impl Mp4AacDecoder {
                 .map(|_| crate::aac_synth::AacFilterbank::new())
                 .collect(),
             tools_state: crate::aac_spectral::AacToolsState::new(),
-            sbr_synths: (0..channels)
-                .map(|c| crate::aac_sbr::SbrSynthesizer::new(0x5eed + c as u32))
+            sbr_generators: (0..channels)
+                .map(|_| crate::aac_sbr::SbrHfGenerator::new())
                 .collect(),
-            sbr_header: None,
-            sbr_prev: vec![None; channels],
+            last_sbr: None,
+            sbr_error: None,
         })
+    }
+    /// True for explicit HE-AAC (SBR wrapper over an LC
+    /// core at exactly half the extension rate): output
+    /// is 2048 samples per access unit at the extension
+    /// rate. HE-AAC v2 (PS) is not SBR-routed; see
+    /// `synthesis_gap`.
+    pub fn is_sbr(&self) -> bool {
+        let c = self.index.config();
+        c.audio_object_type == 5
+            && c.core_audio_object_type == Some(2)
+            && c.extension_sampling_frequency == Some(c.sampling_frequency.saturating_mul(2))
+            && matches!(c.channels, Some(1) | Some(2))
+    }
+    /// Most recent concealed SBR failure, when one occurred.
+    pub fn sbr_error(&self) -> Option<&str> {
+        self.sbr_error.as_deref()
+    }
+    fn rate_factor(&self) -> u64 {
+        if self.is_sbr() {
+            2
+        } else {
+            1
+        }
     }
     pub fn index(&self) -> &AacFrameIndex {
         &self.index
@@ -3410,32 +3437,33 @@ impl Mp4AacDecoder {
     fn synthesis_gap(&self) -> Option<String> {
         let config = self.index.config();
         if config.audio_object_type == 29 {
-            return Some(format!(
-                "MP4/M4A HE-AAC v2 playback is not implemented yet: \
-                 Parametric Stereo (PS) over a {} Hz mono core to {} Hz \
-                 stereo is not decoded (access units are indexed for \
-                 duration/seek; explicit SBR without PS is wired)",
-                config.sampling_frequency,
-                config.output_sampling_frequency()
-            ));
+            return Some(
+                "MP4/M4A HE-AAC v2 Parametric Stereo playback is not \
+                 implemented yet (access units are indexed for \
+                 duration/seek; explicit SBR is wired, PS stereo \
+                 reconstruction is not, so no second channel is faked)"
+                    .into(),
+            );
         }
-        if config.audio_object_type == 5 && !self.explicit_sbr() {
+        if config.audio_object_type == 5 && !self.is_sbr() {
             return Some(format!(
                 "MP4/M4A HE-AAC playback is not implemented for this \
-                 configuration yet (core object type {:?}, {} -> {:?} Hz, \
-                 {:?} channels; explicit SBR over an AAC-LC core at half \
-                 the output rate, mono/stereo, is wired)",
-                config.core_audio_object_type,
+                 configuration (access units are indexed for \
+                 duration/seek; explicit SBR synthesis needs an LC \
+                 core, mono/stereo, and an extension rate exactly \
+                 twice the {} Hz core rate, got core type {:?}, \
+                 channels {:?}, extension rate {:?})",
                 config.sampling_frequency,
-                config.extension_sampling_frequency,
-                config.channels
+                config.core_audio_object_type,
+                config.channels,
+                config.extension_sampling_frequency
             ));
         }
-        if config.audio_object_type != 2 && !self.explicit_sbr() {
+        if config.audio_object_type != 2 && !self.is_sbr() {
             return Some(format!(
                 "MP4/M4A {} playback is not implemented yet (access units are \
                  indexed for duration/seek; AAC-LC and explicit HE-AAC \
-                 SBR synthesis are wired, other profiles stay indexed-only)",
+                 SBR synthesis are wired, Main/SSR/LTP stay indexed-only)",
                 config.codec_label()
             ));
         }
@@ -3531,64 +3559,67 @@ impl Mp4AacDecoder {
                 .ok_or_else(|| DecodeError::Invalid("AAC filterbank rejected spectrum".into()))?;
             frame_pcm.push(pcm);
         }
-        let frame_pcm: Vec<Vec<f32>> = if self.explicit_sbr() {
-            // Explicit SBR: decode the extension payload
-            // (concealing as low-band upsampling when it is
-            // absent or unusable) and synthesize 2048
-            // output samples per channel.
-            let ext_rate = self.index.config().output_sampling_frequency();
-            let decoded = block.sbr_payloads.first().and_then(|span| {
-                crate::aac_sbr::decode_sbr_extension_data(
-                    payload,
-                    span.start_bit,
-                    span.bit_len,
-                    span.id_aac,
-                    span.crc,
-                    self.sbr_header,
-                    ext_rate,
-                    &self.sbr_prev,
-                )
-                .ok()
-            });
-            if let Some(decoded) = &decoded {
-                self.sbr_header = Some(decoded.header);
-                for (c, data) in decoded.channels.iter().enumerate() {
-                    if c < self.sbr_prev.len() {
-                        if let (Some(env), Some(noise)) = (data.envelopes.last(), data.noise.last())
-                        {
-                            self.sbr_prev[c] = Some(crate::aac_sbr::SbrPrevChannel {
-                                envelope: env.clone(),
-                                envelope_freq_res: decoded.extension.channels[c]
-                                    .freq_res
-                                    .last()
-                                    .copied()
-                                    .unwrap_or(true),
-                                noise: noise.clone(),
-                            });
+        let mut interleaved: Vec<f32> = Vec::with_capacity(2048 * channels);
+        if self.is_sbr() {
+            if block.sbr.iter().any(|d| d.extension_id == Some(2)) {
+                return Err(DecodeError::Unsupported(
+                    "MP4/M4A HE-AAC v2 Parametric Stereo playback is not \
+                     implemented yet (explicit SBR is wired, PS stereo \
+                     reconstruction is not)"
+                        .into(),
+                ));
+            }
+            if let Some(err) = &block.sbr_error {
+                self.sbr_error = Some(err.clone());
+            }
+            let decoded = block.sbr.last().cloned().or_else(|| self.last_sbr.clone());
+            if let Some(d) = block.sbr.last() {
+                self.last_sbr = Some(d.clone());
+            }
+            let mut out_pcm: Vec<Vec<f32>> = Vec::with_capacity(channels);
+            for c in 0..channels {
+                let generated = decoded.as_ref().and_then(|d| {
+                    if d.channels.len() != channels {
+                        self.sbr_error = Some(format!(
+                            "MP4 AAC SBR payload has {} channels, core has {channels}",
+                            d.channels.len()
+                        ));
+                        return None;
+                    }
+                    match self.sbr_generators[c].process_frame(&frame_pcm[c], d, c) {
+                        Ok(frame) => Some(frame.pcm),
+                        Err(e) => {
+                            self.sbr_error = Some(e.to_string());
+                            None
                         }
                     }
+                });
+                out_pcm.push(generated.unwrap_or_else(|| {
+                    // Concealment, as in ADTS HE-AAC: linear
+                    // interpolation keeps rate/duration exact.
+                    if self.sbr_error.is_none() {
+                        self.sbr_error = Some("MP4 AAC access unit carries no SBR payload".into());
+                    }
+                    let core = &frame_pcm[c];
+                    let mut up = Vec::with_capacity(2048);
+                    for i in 0..1024 {
+                        up.push(core[i]);
+                        let next = if i + 1 < 1024 { core[i + 1] } else { core[i] };
+                        up.push(0.5 * (core[i] + next));
+                    }
+                    up
+                }));
+            }
+            for i in 0..2048 {
+                for c in 0..channels {
+                    interleaved.push(out_pcm[c][i]);
                 }
             }
-            frame_pcm
-                .iter()
-                .enumerate()
-                .map(|(c, core)| {
-                    let frame_data = decoded
-                        .as_ref()
-                        .and_then(|d| crate::aac_sbr::sbr_frame_data(d, c).ok());
-                    self.sbr_synths[c]
-                        .process(core, frame_data.as_ref())
-                        .to_vec()
-                })
-                .collect()
         } else {
-            frame_pcm.iter().map(|pcm| pcm.to_vec()).collect()
-        };
-        let samples = frame_pcm.first().map(|p| p.len()).unwrap_or(0);
-        let mut interleaved: Vec<f32> = Vec::with_capacity(samples * channels);
-        for i in 0..samples {
-            for c in 0..channels {
-                interleaved.push(frame_pcm[c][i]);
+            for i in 0..1024 {
+                for c in 0..channels {
+                    interleaved.push(frame_pcm[c][i]);
+                }
             }
         }
         self.pending = interleaved;
@@ -3606,33 +3637,32 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
         self.index.format()
     }
     fn total_frames(&self) -> Option<u64> {
-        // Output samples: explicit SBR doubles the coded
-        // core count.
-        Some(self.index.total_samples() * if self.explicit_sbr() { 2 } else { 1 })
+        // Output-rate samples: explicit SBR doubles the
+        // coded core count, matching format()'s rate.
+        Some(self.index.total_samples() * self.rate_factor())
     }
     fn position_frames(&self) -> u64 {
         self.position_sample
     }
     fn seek_frame(&mut self, frame: u64) -> crate::decoder::DecodeResult<()> {
-        let scale = if self.explicit_sbr() { 2 } else { 1 };
-        if frame >= self.index.total_samples() * scale {
+        // `frame` is in output-rate samples; index cues
+        // are in coded core samples.
+        let factor = self.rate_factor();
+        if frame >= self.index.total_samples() * factor {
             self.next_frame = self.index.frames().len();
             self.pending.clear();
             self.pending_pos = 0;
-            self.position_sample = self.index.total_samples() * scale;
+            self.position_sample = self.index.total_samples() * factor;
             return Ok(());
         }
-        let cue = self.index.cue_for_sample(frame / scale);
+        let cue = self.index.cue_for_sample(frame / factor);
         for fb in &mut self.filterbanks {
             fb.reset();
         }
-        for synth in &mut self.sbr_synths {
-            synth.reset();
+        for gen in &mut self.sbr_generators {
+            *gen = crate::aac_sbr::SbrHfGenerator::new();
         }
-        self.sbr_header = None;
-        for prev in &mut self.sbr_prev {
-            *prev = None;
-        }
+        self.last_sbr = None;
         self.tools_state.reset();
         self.pending.clear();
         self.pending_pos = 0;
@@ -3643,19 +3673,17 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
         // generator, reset here).
         self.next_frame = cue.frame_index.saturating_sub(1);
         if cue.frame_index > 0 && self.synthesis_gap().is_none() {
-            // Priming is best-effort: a corrupt priming
-            // frame must not fail the seek itself; the
-            // landing frame still decodes (or errors) on
-            // read.
-            if self.decode_next_frame().is_err() {
-                self.next_frame = cue.frame_index;
-            }
+            self.decode_next_frame()?;
+            // Priming after a reset may conceal (no SBR
+            // header/prev state); that is seek mechanics,
+            // not a stream failure to report.
+            self.sbr_error = None;
             self.pending.clear();
             self.pending_pos = 0;
         } else {
             self.next_frame = cue.frame_index;
         }
-        self.position_sample = cue.sample * scale;
+        self.position_sample = cue.sample * factor;
         Ok(())
     }
     fn read_frames(
@@ -7426,14 +7454,254 @@ mod tests {
         }
     }
 
+    /// Spec-built M4A carrying real access-unit payloads
+    /// in one chunk at the core timescale (explicit-SBR
+    /// routing test; payloads are the synthetic silent
+    /// SCE + SBR fill form used by the ADTS HE-AAC test).
+    fn m4a_aac_payloads(asc: &[u8], core_rate: u32, payloads: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = payloads.concat();
+        let sizes: Vec<u32> = payloads.iter().map(|f| f.len() as u32).collect();
+        let build = |offset: u32| {
+            let dsi = descriptor(0x05, asc);
+            let mut decoder_config = vec![0x40, 0x15];
+            decoder_config.extend_from_slice(&[0, 0x10, 0]);
+            decoder_config.extend_from_slice(&128_000u32.to_be_bytes());
+            decoder_config.extend_from_slice(&64_000u32.to_be_bytes());
+            decoder_config.extend_from_slice(&dsi);
+            let mut es = vec![0, 1, 0];
+            es.extend_from_slice(&descriptor(0x04, &decoder_config));
+            let esds = full_bx(b"esds", 0, 0, &descriptor(0x03, &es));
+            let mut entry_body = vec![0u8; 28];
+            entry_body[16..18].copy_from_slice(&1u16.to_be_bytes());
+            entry_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+            entry_body[24..28].copy_from_slice(&(core_rate << 16).to_be_bytes());
+            entry_body.extend_from_slice(&esds);
+            let mut ftyp_body = b"M4A ".to_vec();
+            ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"M4A mp42isom");
+            let audio_trak = trak(
+                tkhd(1, 70, 0, 0),
+                mdhd(core_rate, 1024 * payloads.len() as u32, "eng"),
+                hdlr(b"soun", "SoundHandler"),
+                vec![
+                    stsd(bx(b"mp4a", &entry_body)),
+                    stts(&[(payloads.len() as u32, 1024)]),
+                    stsc_runs(&[(1, payloads.len() as u32, 1)]),
+                    stsz_list(&sizes),
+                    stco_list(&[offset]),
+                ],
+            );
+            let moov = bx(b"moov", &[mvhd(1000, 70), audio_trak].concat());
+            [bx(b"ftyp", &ftyp_body), moov, bx(b"mdat", &payload)].concat()
+        };
+        let first = build(0);
+        let offset = (first.len() - payload.len()) as u32;
+        build(offset)
+    }
+
+    #[derive(Default)]
+    struct Mp4HeWriter {
+        bits: Vec<bool>,
+    }
+    impl Mp4HeWriter {
+        fn put(&mut self, value: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.bits.push(value & (1 << i) != 0);
+            }
+        }
+        fn flag(&mut self, b: bool) {
+            self.put(b as u32, 1);
+        }
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
+            for (i, &bit) in self.bits.iter().enumerate() {
+                if bit {
+                    out[i / 8] |= 1 << (7 - (i % 8));
+                }
+            }
+            out
+        }
+        /// Silent mono SCE + SBR fill (header on frame 0,
+        /// time-delta envelopes after), optionally with a
+        /// PS extension container. Mirrors the ADTS
+        /// synthetic HE-AAC fixture in `aac.rs`.
+        fn access_unit(with_header: bool, ps: bool) -> Vec<u8> {
+            let mut w = Mp4HeWriter::default();
+            w.put(0, 3); // SCE
+            w.put(0, 4);
+            w.put(100, 8);
+            w.flag(false);
+            w.put(0, 2);
+            w.flag(true);
+            w.put(0, 6);
+            w.flag(false);
+            w.flag(false);
+            w.flag(false);
+            w.flag(false);
+            let mut payload = Mp4HeWriter::default();
+            payload.flag(with_header);
+            if with_header {
+                payload.flag(false);
+                payload.put(4, 4);
+                payload.put(8, 4);
+                payload.put(0, 3);
+                payload.put(0, 2);
+                payload.flag(false);
+                payload.flag(false);
+            }
+            payload.flag(false); // data_extra
+            payload.put(0, 2); // FIXFIX
+            payload.put(1, 2); // num_env=2
+            payload.flag(true);
+            payload.flag(!with_header);
+            payload.flag(false);
+            payload.flag(false);
+            payload.flag(false);
+            for _ in 0..3 {
+                payload.put(2, 2);
+            }
+            for env in 0..2 {
+                if env == 0 && !with_header {
+                    for _ in 0..16 {
+                        payload.put(0, 2);
+                    }
+                } else {
+                    payload.put(0, 7);
+                    for _ in 0..15 {
+                        payload.put(0, 2);
+                    }
+                }
+            }
+            for _ in 0..2 {
+                payload.put(0, 5);
+                payload.put(0, 1);
+                payload.put(0, 1);
+            }
+            payload.flag(true);
+            payload.flag(true);
+            for _ in 0..15 {
+                payload.flag(false);
+            }
+            if ps {
+                payload.flag(true);
+                payload.put(1, 4);
+                payload.put(2, 2);
+                payload.put(0, 6);
+            } else {
+                payload.flag(false);
+            }
+            let count = (4 + payload.bits.len()).div_ceil(8);
+            w.put(6, 3);
+            if count < 15 {
+                w.put(count as u32, 4);
+            } else {
+                w.put(15, 4);
+                w.put((count - 14) as u32, 8);
+            }
+            w.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
+            for &bit in &payload.bits {
+                w.flag(bit);
+            }
+            for _ in 0..(count * 8 - 4 - payload.bits.len()) {
+                w.flag(false);
+            }
+            w.put(7, 3);
+            w.bytes()
+        }
+    }
+
+    #[test]
+    fn mp4_explicit_sbr_routes_and_ps_is_named() {
+        use crate::decoder::Decoder as _;
+        // Explicit HE-AAC mono: AOT 5, core 22050 Hz LC,
+        // extension 44100 Hz. Synthetic access units only
+        // (no HE-AAC encoder fixture); routing, rate,
+        // totals, seek and generated HF are what is proven.
+        let frames: Vec<Vec<u8>> = (0..6)
+            .map(|i| Mp4HeWriter::access_unit(i == 0, false))
+            .collect();
+        let data = m4a_aac_payloads(&[0x2B, 0x8A, 0x08, 0x00], 22_050, &frames);
+        let mut dec = Mp4AacDecoder::new(data).unwrap();
+        assert!(dec.is_sbr());
+        assert_eq!(dec.codec_name(), "HE-AAC");
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 1);
+        assert_eq!(dec.total_frames(), Some(6 * 2048));
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 1000).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 6 * 2048);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        let rms =
+            (pcm.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!(rms > 0.05, "explicit SBR HF RMS {rms}");
+        assert!(dec.sbr_error().is_none(), "{:?}", dec.sbr_error());
+        dec.seek_frame(3 * 2048 + 17).unwrap();
+        assert_eq!(dec.position_frames(), 3 * 2048);
+        let mut tail = Vec::new();
+        assert_eq!(dec.read_frames(&mut tail, 2048).unwrap(), 2048);
+        dec.seek_frame(u64::MAX).unwrap();
+        assert_eq!(dec.position_frames(), 6 * 2048);
+
+        // Explicit HE-AAC v2 (AOT 29): PS named, not faked.
+        let data = m4a_aac_payloads(&[0xEB, 0x8A, 0x08, 0x00], 22_050, &frames);
+        let mut dec = Mp4AacDecoder::new(data).unwrap();
+        assert!(!dec.is_sbr());
+        assert_eq!(dec.codec_name(), "HE-AAC v2");
+        assert!(!dec.decodable());
+        let reason = dec.unsupported_reason().unwrap();
+        assert!(reason.contains("Parametric Stereo"), "{reason}");
+        let mut out = Vec::new();
+        assert!(matches!(
+            dec.read_frames(&mut out, 16),
+            Err(crate::decoder::DecodeError::Unsupported(_))
+        ));
+        assert!(out.is_empty());
+
+        // PS extension data inside an explicit-SBR stream
+        // is likewise named at decode time.
+        let ps_frames: Vec<Vec<u8>> = (0..2)
+            .map(|i| Mp4HeWriter::access_unit(i == 0, true))
+            .collect();
+        let data = m4a_aac_payloads(&[0x2B, 0x8A, 0x08, 0x00], 22_050, &ps_frames);
+        let mut dec = Mp4AacDecoder::new(data).unwrap();
+        let mut out = Vec::new();
+        match dec.read_frames(&mut out, 2048) {
+            Err(crate::decoder::DecodeError::Unsupported(m)) => {
+                assert!(m.contains("Parametric Stereo"), "{m}")
+            }
+            other => panic!("expected PS Unsupported, got {other:?}"),
+        }
+
+        // Stereo explicit SBR (22050 -> 44100) routes too:
+        // output-rate totals from config alone (payloads
+        // here are filler, so no read is attempted).
+        let dec = Mp4AacDecoder::new(m4a_aac_file(0x40, &[0x2B, 0x92, 0x08])).unwrap();
+        assert!(dec.is_sbr());
+        assert_eq!(dec.format().channels, 2);
+        assert_eq!(dec.total_frames(), Some(3 * 2048));
+        assert!(dec.decodable());
+
+        // SBR wrapper whose extension rate is not twice
+        // the core rate (44100 -> 44100) stays indexed-only
+        // with the configuration named.
+        let mut dec = Mp4AacDecoder::new(m4a_aac_file(0x40, &[0x2A, 0x12, 0x08, 0x00])).unwrap();
+        assert!(!dec.is_sbr());
+        assert!(!dec.decodable());
+        let reason = dec.unsupported_reason().unwrap();
+        assert!(reason.contains("exactly"), "{reason}");
+        assert_eq!(dec.total_frames(), Some(3072));
+        dec.seek_frame(1024 + 17).unwrap();
+        assert_eq!(dec.position_frames(), 1024);
+    }
+
     #[test]
     fn mp4_aac_non_lc_and_multichannel_stay_indexed_only() {
         use crate::decoder::Decoder as _;
         // (ASC, codec label, reason fragment): AAC Main
         // (AOT 1), AAC-LC 5.1 (config 6). Explicit HE-AAC
-        // routes to synthesis (next test).
+        // routes now; see mp4_explicit_sbr_routes_and_ps_is_named.
         for (asc, label, fragment) in [
-            (&[0xEB, 0x8A, 0x08][..], "HE-AAC v2", "Parametric Stereo"),
             (&[0x0A, 0x10][..], "AAC Main", "AAC Main"),
             (&[0x12, 0x30][..], "AAC LC", "6-channel"),
         ] {
