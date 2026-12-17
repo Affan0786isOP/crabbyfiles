@@ -113,8 +113,18 @@ MCP/network transport). Default grant is read-only tab
 metadata; document bodies and in-document search need the
 separate `can_read_body` grant (audited with counts only —
 audit details never carry body text, queries or
-replacements). Editing is in-memory and undoable under
-`can_control`; writing to disk needs the separate `can_save`
-grant plus explicit confirmation on every call, and save-as
-never overwrites another existing file. No delete/rename/
-run/format verbs — see `actions()` for the full catalog.
+replacements, and the trail is capped with a dropped-entry
+count). Editing is in-memory and undoable under
+`can_control`; `replace_all` additionally needs
+`can_read_body`, since its match count would otherwise be a
+content oracle. Writing to disk needs the separate
+`can_save` grant plus explicit confirmation on every call:
+saves are atomic (temp file + rename, previous file intact
+on failure), save-as never overwrites another existing file
+(including through a dangling symlink), a save that would
+write unrepresentable characters as `?` is refused, and
+`rename_file` renames within the file's own directory only.
+`format_document` is a conservative whitespace formatter.
+Tabs, queries, inserts and document growth are capped.
+There is no delete/run/settings verb — see `actions()` for
+the full catalog.
