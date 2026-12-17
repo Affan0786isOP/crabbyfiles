@@ -22,6 +22,9 @@ dependencies. It does not depend on the file-explorer app crate.
   (per-core: 100% is one fully busy core), RSS memory, thread count
   and total CPU time. CPU/memory cells get a heat tint. Updates every
   second; sorting is stable so rows don't jitter.
+- **Startup** — login autostart apps with enabled/disabled state,
+  source and command. No startup-impact figure: boot impact is
+  not measured, and an invented Low/Medium/High would be a guess.
 - **Resource Monitor** — network down/up and disk read/write rates
   with 60-sample history graphs, per-interface and per-disk rows
   (rate, busy %, cumulative kernel totals, error/drop counts).
@@ -57,13 +60,18 @@ DEFLATE) is in the crate — no image dependencies.
 
 ## Platform status
 
-- **Linux**: full sampler reading `/proc` directly (stat, status,
+- **Linux**: Startup reads the XDG autostart directories
+  (`~/.config/autostart` shadowing `/etc/xdg/autostart`);
+  Enable/Disable writes the user override (`Hidden=true/false`),
+  never edits a system file. Full sampler reading `/proc` directly (stat, status,
   cmdline, meminfo, loadavg, uptime; usernames from `/etc/passwd`;
   network from `/proc/net/dev`, disk from `/proc/diskstats`, stall
   pressure from `/proc/pressure/*` when present). Each counter
   source is tracked separately: if one file is unreadable, only
   that half of the Resource Monitor reports unavailable.
-- **Windows**: process/system sampler via
+- **Windows**: no Startup backend yet (Run keys / Startup
+  folder); the tab says so instead of showing an empty list.
+  Process/system sampler via
   `NtQuerySystemInformation`; network counters via IP Helper
   `GetIfTable2` (64-bit per-interface octets, loopback listed but
   excluded from totals, disconnected interfaces omitted) and disk
@@ -75,7 +83,17 @@ DEFLATE) is in the crate — no image dependencies.
   `taskkill` (`/F` for force). Implemented and compile-checked
   for `x86_64-pc-windows-gnu` with synthetic-buffer parser tests;
   not yet verified on real Windows hardware.
-- **macOS**: process sampler via libproc (`proc_listpids` +
+- **macOS**: Startup reads LaunchAgents
+  (`~/Library/LaunchAgents`, `/Library/LaunchAgents`,
+  `/System/Library/LaunchAgents`) with a pure XML-plist parser;
+  trigger keys (`RunAtLoad`, `KeepAlive`, intervals, calendar,
+  watch paths) are reported as written and an agent with no
+  trigger is labelled on-demand. Only the user's own agents
+  toggle (the `Disabled` key rewritten in place, atomically);
+  system agents are read-only here, duplicate labels are both
+  listed, and binary/malformed plists are counted as skipped.
+  LaunchDaemons and Login Items are not shown. Process sampler
+  via libproc (`proc_listpids` +
   `proc_pidinfo` `PROC_PIDTASKALLINFO`, executable path from
   `proc_pidpath`, usernames from `getpwuid_r`; CPU times are Mach
   ticks converted with `mach_timebase_info`, so Apple Silicon is
@@ -100,6 +118,10 @@ DEFLATE) is in the crate — no image dependencies.
   with history, sort/filter, guarded kill, formatting, CLI parsing,
   PNG encoder. Unit-tested, including a real SIGTERM of a child
   process and PNG round-trips through the engine's own decoder.
+- `src/startup.rs` — Startup tab backend: XDG `.desktop`
+  parsing/shadowing/override writes, macOS LaunchAgent XML-plist
+  parsing (depth/element-capped, entities/CDATA) and `Disabled`
+  rewriting, honest unsupported/skipped reporting.
 - `src/resource.rs` — Resource Monitor model: strict
   `/proc/net/dev` + `/proc/diskstats` parsers (malformed rows drop
   whole), the Windows counter mapping, per-source availability

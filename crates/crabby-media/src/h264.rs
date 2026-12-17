@@ -34,12 +34,24 @@
 //!   residual coefficient levels in scan order (luma,
 //!   Intra16x16 DC/AC, chroma DC/AC), ending exactly at
 //!   the RBSP trailing stop bit.
+//! - Stage 3: the CAVLC macroblock layer of P slices
+//!   (`parse_cavlc_slice`): mb_skip_run, P mb_type
+//!   (P_L0_16x16 / 16x8 / 8x16 / P_8x8 / P_8x8ref0) with
+//!   sub_mb_type, ref_idx_l0 (te(v)), mvd_l0 per partition
+//!   and sub-partition, intra-in-P macroblocks (I_NxN /
+//!   I_16x16 / I_PCM at P mb_type 5 / 6..29 / 30), the
+//!   inter coded-block-pattern mapping, mb_qp_delta
+//!   tracking (skipped macroblocks carry the previous QP),
+//!   and the same CAVLC residual machinery as I slices,
+//!   ending exactly at the RBSP trailing stop bit.
 //!
 //! What is not: no picture is reconstructed — intra/inter
 //! prediction, inverse transform/quantisation, motion
-//! compensation and the loop filter are not done, CABAC
-//! and P/B/SP/SI macroblock layers report `Unsupported`
-//! naming the feature, and H.264 stays indexed-only in
+//! compensation and the loop filter are not done (motion
+//! vectors are reported as signalled mvd_l0 differences,
+//! not resolved against predictors), CABAC and B/SP/SI
+//! macroblock layers report `Unsupported` naming the
+//! feature, and H.264 stays indexed-only in
 //! [`crate::video`] (`decodable` false, frames report
 //! `Unsupported` naming the codec). This module is the
 //! verified structural foundation a decoder would build on,
@@ -1251,7 +1263,7 @@ pub fn parse_annex_b_access_units(data: &[u8]) -> DecodeResult<Vec<AccessUnitInf
     Ok(units)
 }
 
-// ---- Stage 2: CAVLC macroblock layer for I slices ----
+// ---- Stages 2+3: CAVLC macroblock layer for I/P slices ----
 //
 // Syntax follows H.264 §7.3.4/§7.3.5 (slice_data /
 // macroblock_layer / mb_pred / residual) and the CAVLC
@@ -1263,11 +1275,13 @@ pub fn parse_annex_b_access_units(data: &[u8]) -> DecodeResult<Vec<AccessUnitInf
 // reference-implementation table was copied).
 //
 // Scope, honestly: CAVLC (entropy_coding_mode_flag == 0)
-// I slices only, frame pictures, one slice group, chroma
-// 4:2:0 or monochrome. CABAC slices, P/B/SP/SI slices,
+// I and P slices only, frame pictures, one slice group,
+// chroma 4:2:0 or monochrome, and PPS
+// transform_8x8_mode_flag != 1 (the 8x8-transform CAVLC
+// residual is not parsed). CABAC slices, B/SP/SI slices,
 // field/MBAFF pictures, slice groups, 4:2:2/4:4:4 chroma
-// and transform_size_8x8_flag == 1 macroblocks report
-// `Unsupported` naming the feature. Coefficient levels are
+// and 8x8-transform streams report `Unsupported` naming
+// the feature. Coefficient levels are
 // recovered in scan order; prediction, inverse transform /
 // quantisation, reconstruction and the loop filter are not
 // done, so no picture is produced and H.264 stays
@@ -1277,6 +1291,14 @@ pub fn parse_annex_b_access_units(data: &[u8]) -> DecodeResult<Vec<AccessUnitInf
 const CBP_INTRA: [u32; 48] = [
     47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28,
     35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
+];
+
+/// Table 9-4, Inter column: codeNum -> coded_block_pattern
+/// (P macroblocks whose MbPartPredMode is Pred_L0; intra
+/// macroblocks in a P slice use the Intra column above).
+const CBP_INTER: [u32; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
 /// Table 9-5 coeff_token VLCs, indexed
@@ -1744,14 +1766,68 @@ pub enum IntraMbKind {
     Pcm,
 }
 
-/// One parsed macroblock of a CAVLC I slice. Residual
+/// Inter macroblock partition shape in a P slice
+/// (Table 7-10, mb_type 0..=4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterMbKind {
+    /// P_L0_16x16 (mb_type 0): one partition.
+    L0_16x16,
+    /// P_L0_L0_16x8 (mb_type 1): two partitions.
+    L0_16x8,
+    /// P_L0_L0_8x16 (mb_type 2): two partitions.
+    L0_8x16,
+    /// P_8x8 (mb_type 3): four partitions, each with a
+    /// sub_mb_type; ref_idx_l0 signalled per partition
+    /// when more than one reference is active.
+    L0_8x8,
+    /// P_8x8ref0 (mb_type 4): as P_8x8, but every
+    /// partition's ref_idx_l0 is implicitly 0 and is not
+    /// signalled.
+    L0_8x8Ref0,
+}
+
+/// Macroblock kind in a CAVLC I or P slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacroblockKind {
+    /// P_Skip: covered by mb_skip_run; no mb_type, no
+    /// residual, QP carried from the previous macroblock.
+    Skipped,
+    Inter(InterMbKind),
+    Intra(IntraMbKind),
+}
+
+/// One inter partition of a P macroblock: its reference
+/// index and the signalled motion-vector differences
+/// (mvd_l0, quarter-pel units) per sub-partition. The
+/// motion vectors themselves are not resolved against
+/// their predictors — no picture is reconstructed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MbPartition {
+    pub ref_idx_l0: u32,
+    /// sub_mb_type (Table 7-13: 0 = P_L0_8x8, 1 = 8x4,
+    /// 2 = 4x8, 3 = 4x4) for P_8x8 / P_8x8ref0
+    /// partitions; `None` for 16x16 / 16x8 / 8x16.
+    pub sub_mb_type: Option<u32>,
+    /// mvd_l0 (x, y) per sub-partition, in syntax order:
+    /// one entry except 8x4/4x8 sub-partitions (two) and
+    /// 4x4 sub-partitions (four).
+    pub mvd_l0: Vec<(i32, i32)>,
+}
+
+/// One parsed macroblock of a CAVLC I or P slice. Residual
 /// blocks are `None` where the coded block pattern says
 /// the block carries no coefficients.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MacroblockInfo {
     pub addr: u32,
-    pub mb_type: u32,
-    pub kind: IntraMbKind,
+    /// Signalled mb_type; `None` for a skipped macroblock
+    /// (mb_skip_run carries no per-macroblock type).
+    pub mb_type: Option<u32>,
+    pub kind: MacroblockKind,
+    /// Inter partitions (empty for intra and skipped
+    /// macroblocks): 1 / 2 / 2 / 4 / 4 entries for
+    /// P_L0_16x16 / 16x8 / 8x16 / P_8x8 / P_8x8ref0.
+    pub partitions: Vec<MbPartition>,
     /// Resolved Intra_4x4 prediction modes by
     /// luma4x4BlkIdx (`None` unless I_NxN).
     pub intra4x4_modes: [Option<u8>; 16],
@@ -1795,19 +1871,28 @@ impl MacroblockInfo {
     }
 }
 
-/// A CAVLC I slice with its macroblock layer parsed.
+/// A CAVLC I or P slice with its macroblock layer parsed.
 /// `end_bit` is the RBSP bit position of the trailing
 /// stop bit: parsing consumed the slice data exactly.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CavlcISlice {
+pub struct CavlcSlice {
     pub header: SliceHeader,
     pub macroblocks: Vec<MacroblockInfo>,
     pub end_bit: usize,
 }
 
-impl CavlcISlice {
+/// Stage-2 name for [`CavlcSlice`].
+pub type CavlcISlice = CavlcSlice;
+
+impl CavlcSlice {
     pub fn nonzero_coeffs(&self) -> u32 {
         self.macroblocks.iter().map(|m| m.nonzero_coeffs()).sum()
+    }
+    pub fn skipped_macroblocks(&self) -> u32 {
+        self.macroblocks
+            .iter()
+            .filter(|m| m.kind == MacroblockKind::Skipped)
+            .count() as u32
     }
 }
 
@@ -1815,7 +1900,7 @@ impl CavlcISlice {
 /// (§9.2.1) and Intra_4x4 mode prediction.
 #[derive(Clone)]
 struct MbNeighbourState {
-    kind: IntraMbKind,
+    kind: MacroblockKind,
     cbp_luma: u32,
     cbp_chroma: u32,
     /// TotalCoeff per luma block (AC count for I_16x16).
@@ -1825,7 +1910,7 @@ struct MbNeighbourState {
 }
 
 impl MbNeighbourState {
-    fn new(kind: IntraMbKind, cbp: u32) -> Self {
+    fn new(kind: MacroblockKind, cbp: u32) -> Self {
         Self {
             kind,
             cbp_luma: cbp & 0xf,
@@ -1882,7 +1967,7 @@ impl SliceNeighbours<'_> {
         let Some(st) = self.mb_state(bx.div_euclid(4), by.div_euclid(4)) else {
             return (false, 0);
         };
-        if st.kind == IntraMbKind::Pcm {
+        if st.kind == MacroblockKind::Intra(IntraMbKind::Pcm) {
             return (true, 16);
         }
         let idx = luma_block_idx(bx.rem_euclid(4), by.rem_euclid(4));
@@ -1901,7 +1986,7 @@ impl SliceNeighbours<'_> {
         let Some(st) = self.mb_state(bx.div_euclid(2), by.div_euclid(2)) else {
             return (false, 0);
         };
-        if st.kind == IntraMbKind::Pcm {
+        if st.kind == MacroblockKind::Intra(IntraMbKind::Pcm) {
             return (true, 16);
         }
         if st.cbp_chroma != 2 {
@@ -1939,18 +2024,143 @@ impl SliceNeighbours<'_> {
     /// block is I_NxN (mode prediction, §8.3.1.1).
     fn intra4x4_mode(&self, bx: i32, by: i32) -> Option<u8> {
         let st = self.mb_state(bx.div_euclid(4), by.div_euclid(4))?;
-        if st.kind != IntraMbKind::NxN {
+        if st.kind != MacroblockKind::Intra(IntraMbKind::NxN) {
             return None;
         }
         st.intra4x4_modes[luma_block_idx(bx.rem_euclid(4), by.rem_euclid(4))]
     }
 }
 
-/// Parse the macroblock layer of a CAVLC I slice NAL
-/// (types 1/5 with slice_type I, entropy mode CAVLC).
-/// See the stage-2 scope note above for what reports
+/// ref_idx_l0 te(v) (§9.1.2): with two active references
+/// the code is a single inverted bit (0 -> ref 1, 1 -> ref
+/// 0); with more, it is ue(v) bounded by the active count.
+/// Only called when more than one reference is active.
+fn parse_ref_idx_l0(r: &mut BitReader, num_active: u32) -> DecodeResult<u32> {
+    if num_active == 2 {
+        return Ok(1 - r.bit()?);
+    }
+    let v = r.ue()?;
+    if v >= num_active {
+        return Err(invalid(format!(
+            "ref_idx_l0 {v} with only {num_active} active references"
+        )));
+    }
+    Ok(v)
+}
+
+fn parse_mvd_l0(r: &mut BitReader) -> DecodeResult<(i32, i32)> {
+    let x = r.se()?;
+    let y = r.se()?;
+    if x.abs() > 8192 || y.abs() > 8192 {
+        return Err(invalid(format!("mvd_l0 ({x}, {y}) implausible")));
+    }
+    Ok((x, y))
+}
+
+/// Residual blocks of one macroblock, as returned by
+/// `parse_residual`: (Intra16x16 DC, luma, chroma DC,
+/// chroma AC).
+type ResidualBlocks = (
+    Option<CavlcBlock>,
+    Vec<Option<CavlcBlock>>,
+    [Option<CavlcBlock>; 2],
+    [[Option<CavlcBlock>; 4]; 2],
+);
+
+/// residual() (§7.3.5.3) for a non-PCM macroblock whose
+/// coded block pattern is already in `state`: luma blocks
+/// per CodedBlockPatternLuma quadrant (Intra16x16 DC + AC
+/// when `intra16`), then chroma DC/AC per
+/// CodedBlockPatternChroma. Updates `state`'s TotalCoeff
+/// counts for neighbour nC derivation.
+#[allow(clippy::too_many_arguments)]
+fn parse_residual(
+    r: &mut BitReader,
+    sps: &Sps,
+    width_mbs: u32,
+    states: &[Option<MbNeighbourState>],
+    addr: u32,
+    state: &mut MbNeighbourState,
+    intra16: bool,
+) -> DecodeResult<ResidualBlocks> {
+    let mbx = (addr % width_mbs) as i32;
+    let mby = (addr / width_mbs) as i32;
+    let mut intra16_dc = None;
+    let mut luma_blocks: Vec<Option<CavlcBlock>> = vec![None; 16];
+    if intra16 {
+        let nc = SliceNeighbours {
+            width_mbs,
+            states,
+            current_addr: addr,
+            current: state,
+        }
+        .nc_luma(mbx, mby, 0);
+        intra16_dc = Some(parse_cavlc_block(r, 16, Some(nc))?);
+        if state.cbp_luma == 15 {
+            for idx in 0..16 {
+                let nc = SliceNeighbours {
+                    width_mbs,
+                    states,
+                    current_addr: addr,
+                    current: state,
+                }
+                .nc_luma(mbx, mby, idx);
+                let block = parse_cavlc_block(r, 15, Some(nc))?;
+                state.luma_n[idx] = block.total_coeff as u8;
+                luma_blocks[idx] = Some(block);
+            }
+        }
+    } else {
+        for idx in 0..16 {
+            let (x, y) = luma_block_xy(idx);
+            let quadrant = (y / 2) * 2 + (x / 2);
+            if state.cbp_luma & (1 << quadrant) == 0 {
+                continue;
+            }
+            let nc = SliceNeighbours {
+                width_mbs,
+                states,
+                current_addr: addr,
+                current: state,
+            }
+            .nc_luma(mbx, mby, idx);
+            let block = parse_cavlc_block(r, 16, Some(nc))?;
+            state.luma_n[idx] = block.total_coeff as u8;
+            luma_blocks[idx] = Some(block);
+        }
+    }
+    let mut chroma_dc: [Option<CavlcBlock>; 2] = [None, None];
+    let mut chroma_ac: [[Option<CavlcBlock>; 4]; 2] =
+        [[None, None, None, None], [None, None, None, None]];
+    if sps.chroma_format_idc == 1 && state.cbp_chroma > 0 {
+        for comp in 0..2 {
+            chroma_dc[comp] = Some(parse_cavlc_block(r, 4, None)?);
+        }
+        if state.cbp_chroma == 2 {
+            for comp in 0..2 {
+                for idx in 0..4 {
+                    let nc = SliceNeighbours {
+                        width_mbs,
+                        states,
+                        current_addr: addr,
+                        current: state,
+                    }
+                    .nc_chroma(comp, mbx, mby, idx);
+                    let block = parse_cavlc_block(r, 15, Some(nc))?;
+                    state.chroma_n[comp][idx] = block.total_coeff as u8;
+                    chroma_ac[comp][idx] = Some(block);
+                }
+            }
+        }
+    }
+    Ok((intra16_dc, luma_blocks, chroma_dc, chroma_ac))
+}
+
+/// Parse the macroblock layer of a CAVLC I or P slice NAL
+/// (types 1/5 with slice_type I or P, entropy mode CAVLC).
+/// See the stage-2+3 scope note above for what reports
 /// `Unsupported` instead.
-pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult<CavlcISlice> {
+pub fn parse_cavlc_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult<CavlcSlice> {
     let header = parse_slice_header(nal, spss, ppss)?;
     let pps = ppss
         .iter()
@@ -1965,11 +2175,20 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             "CABAC slice data (entropy_coding_mode_flag = 1)",
         ));
     }
-    if header.slice_type != SliceType::I {
+    if !matches!(header.slice_type, SliceType::I | SliceType::P) {
         return Err(unsupported(format!(
-            "{} slice macroblock layer (only I slices are parsed)",
+            "{} slice macroblock layer (only I and P slices are parsed)",
             header.slice_type.label()
         )));
+    }
+    if pps.transform_8x8_mode == Some(true) {
+        // The 8x8-transform CAVLC residual (and the exact
+        // transform_size_8x8_flag syntax around it) is not
+        // parsed yet; refuse the whole slice by name
+        // rather than desync on the first 8x8 macroblock.
+        return Err(unsupported(
+            "transform_8x8_mode_flag = 1 (8x8 transform) CAVLC macroblock layer",
+        ));
     }
     if pps.num_slice_groups > 1 {
         return Err(unsupported("slice groups (FMO)"));
@@ -1986,6 +2205,7 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             sps.chroma_format_idc
         )));
     }
+    let is_p = header.slice_type == SliceType::P;
     let width_mbs = sps.width_mbs;
     let total_mbs = width_mbs * sps.height_map_units;
     if header.first_mb_in_slice >= total_mbs {
@@ -2005,18 +2225,96 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
     let mut macroblocks = Vec::new();
     let mut addr = header.first_mb_in_slice;
     // slice_data(): macroblocks until no RBSP data remains
-    // before the trailing stop bit.
+    // before the trailing stop bit. In a P slice each
+    // coded macroblock is preceded by mb_skip_run, the
+    // count of skipped macroblocks before it; a run that
+    // reaches the end of the picture (or the end of the
+    // slice data) has no coded macroblock after it
+    // (§7.3.4).
     while r.pos < last_set {
+        if is_p {
+            let skip_run = r.ue()?;
+            if skip_run > total_mbs.saturating_sub(addr) {
+                return Err(invalid(format!(
+                    "mb_skip_run {skip_run} runs past end of picture at macroblock {addr}"
+                )));
+            }
+            for _ in 0..skip_run {
+                let state = MbNeighbourState::new(MacroblockKind::Skipped, 0);
+                macroblocks.push(MacroblockInfo {
+                    addr,
+                    mb_type: None,
+                    kind: MacroblockKind::Skipped,
+                    partitions: Vec::new(),
+                    intra4x4_modes: [None; 16],
+                    intra_chroma_pred_mode: None,
+                    coded_block_pattern: 0,
+                    qp,
+                    intra16_dc: None,
+                    luma_blocks: vec![None; 16],
+                    chroma_dc: [None, None],
+                    chroma_ac: [[None, None, None, None], [None, None, None, None]],
+                    pcm_samples: Vec::new(),
+                });
+                states[addr as usize] = Some(state);
+                addr += 1;
+            }
+            if addr >= total_mbs || r.pos >= last_set {
+                continue;
+            }
+        }
         if addr >= total_mbs {
             return Err(invalid("slice data has more macroblocks than the picture"));
         }
         let mbx = (addr % width_mbs) as i32;
         let mby = (addr / width_mbs) as i32;
         let mb_type = r.ue()?;
-        if mb_type > 25 {
-            return Err(invalid(format!("I slice mb_type {mb_type}")));
-        }
-        if mb_type == 25 {
+        // Resolve mb_type to a kind (Tables 7-8 / 7-10).
+        // Intra16x16 types carry their coded block pattern;
+        // other non-PCM types signal it after mb_pred.
+        let (kind, cbp_from_type): (MacroblockKind, Option<u32>) = if is_p {
+            match mb_type {
+                0 => (MacroblockKind::Inter(InterMbKind::L0_16x16), None),
+                1 => (MacroblockKind::Inter(InterMbKind::L0_16x8), None),
+                2 => (MacroblockKind::Inter(InterMbKind::L0_8x16), None),
+                3 => (MacroblockKind::Inter(InterMbKind::L0_8x8), None),
+                4 => (MacroblockKind::Inter(InterMbKind::L0_8x8Ref0), None),
+                5 => (MacroblockKind::Intra(IntraMbKind::NxN), None),
+                6..=29 => {
+                    let idx = mb_type - 6;
+                    let group = idx / 4;
+                    let cbp = (group % 3) * 16 + if group >= 3 { 15 } else { 0 };
+                    (
+                        MacroblockKind::Intra(IntraMbKind::SixteenBySixteen((idx % 4) as u8)),
+                        Some(cbp),
+                    )
+                }
+                30 => (MacroblockKind::Intra(IntraMbKind::Pcm), None),
+                other => return Err(invalid(format!("P slice mb_type {other}"))),
+            }
+        } else {
+            match mb_type {
+                0 => (MacroblockKind::Intra(IntraMbKind::NxN), None),
+                1..=24 => {
+                    // Table 7-8: groups of four prediction
+                    // modes; groups 0..3 carry
+                    // CodedBlockPatternChroma 0/1/2 with
+                    // CodedBlockPatternLuma = 0, groups
+                    // 3..6 repeat the chroma values with
+                    // luma = 15.
+                    let idx = mb_type - 1;
+                    let group = idx / 4;
+                    let cbp = (group % 3) * 16 + if group >= 3 { 15 } else { 0 };
+                    (
+                        MacroblockKind::Intra(IntraMbKind::SixteenBySixteen((idx % 4) as u8)),
+                        Some(cbp),
+                    )
+                }
+                25 => (MacroblockKind::Intra(IntraMbKind::Pcm), None),
+                other => return Err(invalid(format!("I slice mb_type {other}"))),
+            }
+        };
+        if kind == MacroblockKind::Intra(IntraMbKind::Pcm) {
             // I_PCM: byte-align, then raw samples.
             while r.pos % 8 != 0 {
                 if r.bit()? != 0 {
@@ -2032,13 +2330,14 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
                     samples.push(r.bits(sps.bit_depth_chroma)? as u16);
                 }
             }
-            let mut state = MbNeighbourState::new(IntraMbKind::Pcm, 47);
+            let mut state = MbNeighbourState::new(kind, 47);
             state.luma_n = [16; 16];
             state.chroma_n = [[16; 4]; 2];
             macroblocks.push(MacroblockInfo {
                 addr,
-                mb_type,
-                kind: IntraMbKind::Pcm,
+                mb_type: Some(mb_type),
+                kind,
+                partitions: Vec::new(),
                 intra4x4_modes: [None; 16],
                 intra_chroma_pred_mode: None,
                 coded_block_pattern: 47,
@@ -2053,70 +2352,116 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             addr += 1;
             continue;
         }
-        let (kind, cbp_from_type) = if mb_type == 0 {
-            (IntraMbKind::NxN, None)
-        } else {
-            // Table 7-8: groups of four prediction modes;
-            // groups 0..3 carry CodedBlockPatternChroma
-            // 0/1/2 with CodedBlockPatternLuma = 0, groups
-            // 3..6 repeat the chroma values with luma = 15.
-            let idx = mb_type - 1;
-            let group = idx / 4;
-            let cbp = (group % 3) * 16 + if group >= 3 { 15 } else { 0 };
-            (IntraMbKind::SixteenBySixteen((idx % 4) as u8), Some(cbp))
-        };
-        // mb_pred() for intra macroblocks. The CBP is not
-        // known yet for I_NxN, but neighbour state for mode
+        // mb_pred(). The CBP is not known yet except for
+        // Intra16x16, but neighbour state for mode
         // prediction only needs modes; fill cbp in below
         // before residual parsing reads it.
         let mut state = MbNeighbourState::new(kind, cbp_from_type.unwrap_or(0));
-        if kind == IntraMbKind::NxN {
-            if pps.transform_8x8_mode == Some(true) && r.flag()? {
-                return Err(unsupported(
-                    "transform_size_8x8_flag = 1 (Intra_8x8) macroblock",
-                ));
-            }
-            for idx in 0..16 {
-                let (x, y) = luma_block_xy(idx);
-                let (bx, by) = (mbx * 4 + x, mby * 4 + y);
-                let neighbours = SliceNeighbours {
-                    width_mbs,
-                    states: &states,
-                    current_addr: addr,
-                    current: &state,
-                };
-                let predicted = match (
-                    neighbours.intra4x4_mode(bx - 1, by),
-                    neighbours.intra4x4_mode(bx, by - 1),
-                ) {
-                    (Some(a), Some(b)) => a.min(b),
-                    _ => 2, // DC when a neighbour is unavailable
-                };
-                let mode = if r.flag()? {
-                    predicted
-                } else {
-                    let rem = r.bits(3)? as u8;
-                    if rem < predicted {
-                        rem
+        let mut partitions: Vec<MbPartition> = Vec::new();
+        let mut intra_chroma_pred_mode = None;
+        match kind {
+            MacroblockKind::Intra(IntraMbKind::NxN) => {
+                for idx in 0..16 {
+                    let (x, y) = luma_block_xy(idx);
+                    let (bx, by) = (mbx * 4 + x, mby * 4 + y);
+                    let neighbours = SliceNeighbours {
+                        width_mbs,
+                        states: &states,
+                        current_addr: addr,
+                        current: &state,
+                    };
+                    let predicted = match (
+                        neighbours.intra4x4_mode(bx - 1, by),
+                        neighbours.intra4x4_mode(bx, by - 1),
+                    ) {
+                        (Some(a), Some(b)) => a.min(b),
+                        _ => 2, // DC when a neighbour is unavailable
+                    };
+                    let mode = if r.flag()? {
+                        predicted
                     } else {
-                        rem + 1
+                        let rem = r.bits(3)? as u8;
+                        if rem < predicted {
+                            rem
+                        } else {
+                            rem + 1
+                        }
+                    };
+                    if mode > 8 {
+                        return Err(invalid(format!("Intra_4x4 prediction mode {mode}")));
                     }
-                };
-                if mode > 8 {
-                    return Err(invalid(format!("Intra_4x4 prediction mode {mode}")));
+                    state.intra4x4_modes[idx] = Some(mode);
                 }
-                state.intra4x4_modes[idx] = Some(mode);
+            }
+            MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_)) => {}
+            MacroblockKind::Inter(inter) => {
+                let num_ref = header.num_ref_idx_l0_active;
+                match inter {
+                    InterMbKind::L0_16x16 | InterMbKind::L0_16x8 | InterMbKind::L0_8x16 => {
+                        let num_parts = if inter == InterMbKind::L0_16x16 { 1 } else { 2 };
+                        let mut refs = vec![0u32; num_parts];
+                        if num_ref > 1 {
+                            for part in refs.iter_mut() {
+                                *part = parse_ref_idx_l0(&mut r, num_ref)?;
+                            }
+                        }
+                        for &ref_idx_l0 in &refs {
+                            partitions.push(MbPartition {
+                                ref_idx_l0,
+                                sub_mb_type: None,
+                                mvd_l0: vec![parse_mvd_l0(&mut r)?],
+                            });
+                        }
+                    }
+                    InterMbKind::L0_8x8 | InterMbKind::L0_8x8Ref0 => {
+                        // sub_mb_pred(): all sub_mb_types,
+                        // then ref_idx_l0 per partition
+                        // (unless P_8x8ref0), then mvd_l0
+                        // per partition/sub-partition.
+                        let mut sub_types = [0u32; 4];
+                        for sub in sub_types.iter_mut() {
+                            *sub = r.ue()?;
+                            if *sub > 3 {
+                                return Err(invalid(format!("P sub_mb_type {sub}")));
+                            }
+                        }
+                        let mut refs = [0u32; 4];
+                        if inter == InterMbKind::L0_8x8 && num_ref > 1 {
+                            for part in refs.iter_mut() {
+                                *part = parse_ref_idx_l0(&mut r, num_ref)?;
+                            }
+                        }
+                        for (i, &sub) in sub_types.iter().enumerate() {
+                            // Table 7-13 NumSubMbPart.
+                            let num_sub = match sub {
+                                0 => 1,
+                                1 | 2 => 2,
+                                _ => 4,
+                            };
+                            let mut mvd_l0 = Vec::with_capacity(num_sub);
+                            for _ in 0..num_sub {
+                                mvd_l0.push(parse_mvd_l0(&mut r)?);
+                            }
+                            partitions.push(MbPartition {
+                                ref_idx_l0: refs[i],
+                                sub_mb_type: Some(sub),
+                                mvd_l0,
+                            });
+                        }
+                    }
+                }
+            }
+            MacroblockKind::Skipped | MacroblockKind::Intra(IntraMbKind::Pcm) => {
+                unreachable!("skipped and PCM macroblocks handled above")
             }
         }
-        let intra_chroma_pred_mode = if sps.chroma_format_idc != 0 {
+        if matches!(kind, MacroblockKind::Intra(_)) && sps.chroma_format_idc != 0 {
             let mode = r.ue()?;
             if mode > 3 {
                 return Err(invalid(format!("intra_chroma_pred_mode {mode}")));
             }
-            Some(mode)
-        } else {
-            None
-        };
+            intra_chroma_pred_mode = Some(mode);
+        }
         let cbp = match cbp_from_type {
             Some(cbp) => cbp,
             None => {
@@ -2124,7 +2469,14 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
                 if code > 47 {
                     return Err(invalid(format!("coded_block_pattern codeNum {code}")));
                 }
-                CBP_INTRA[code as usize]
+                // Table 9-4 column follows MbPartPredMode:
+                // intra macroblocks (either slice type) use
+                // the Intra column, inter the Inter column.
+                if matches!(kind, MacroblockKind::Intra(_)) {
+                    CBP_INTRA[code as usize]
+                } else {
+                    CBP_INTER[code as usize]
+                }
             }
         };
         state.cbp_luma = cbp & 0xf;
@@ -2132,89 +2484,25 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
         if sps.chroma_format_idc == 0 && state.cbp_chroma != 0 {
             return Err(invalid("chroma CBP in a monochrome picture"));
         }
+        let intra16 = matches!(
+            kind,
+            MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_))
+        );
         // residual(): mb_qp_delta precedes the blocks when
         // any residual is present or the macroblock is
         // Intra_16x16.
-        if state.cbp_luma > 0
-            || state.cbp_chroma > 0
-            || matches!(kind, IntraMbKind::SixteenBySixteen(_))
-        {
+        if state.cbp_luma > 0 || state.cbp_chroma > 0 || intra16 {
             let delta = r.se()?;
             let modulus = 52 + qp_bd_offset;
             qp = (qp + delta + modulus).rem_euclid(modulus);
         }
-        let mut intra16_dc = None;
-        let mut luma_blocks: Vec<Option<CavlcBlock>> = vec![None; 16];
-        if matches!(kind, IntraMbKind::SixteenBySixteen(_)) {
-            let nc = SliceNeighbours {
-                width_mbs,
-                states: &states,
-                current_addr: addr,
-                current: &state,
-            }
-            .nc_luma(mbx, mby, 0);
-            intra16_dc = Some(parse_cavlc_block(&mut r, 16, Some(nc))?);
-            if state.cbp_luma == 15 {
-                for idx in 0..16 {
-                    let nc = SliceNeighbours {
-                        width_mbs,
-                        states: &states,
-                        current_addr: addr,
-                        current: &state,
-                    }
-                    .nc_luma(mbx, mby, idx);
-                    let block = parse_cavlc_block(&mut r, 15, Some(nc))?;
-                    state.luma_n[idx] = block.total_coeff as u8;
-                    luma_blocks[idx] = Some(block);
-                }
-            }
-        } else {
-            for idx in 0..16 {
-                let (x, y) = luma_block_xy(idx);
-                let quadrant = (y / 2) * 2 + (x / 2);
-                if state.cbp_luma & (1 << quadrant) == 0 {
-                    continue;
-                }
-                let nc = SliceNeighbours {
-                    width_mbs,
-                    states: &states,
-                    current_addr: addr,
-                    current: &state,
-                }
-                .nc_luma(mbx, mby, idx);
-                let block = parse_cavlc_block(&mut r, 16, Some(nc))?;
-                state.luma_n[idx] = block.total_coeff as u8;
-                luma_blocks[idx] = Some(block);
-            }
-        }
-        let mut chroma_dc: [Option<CavlcBlock>; 2] = [None, None];
-        let mut chroma_ac: [[Option<CavlcBlock>; 4]; 2] =
-            [[None, None, None, None], [None, None, None, None]];
-        if sps.chroma_format_idc == 1 && state.cbp_chroma > 0 {
-            for comp in 0..2 {
-                chroma_dc[comp] = Some(parse_cavlc_block(&mut r, 4, None)?);
-            }
-            if state.cbp_chroma == 2 {
-                for comp in 0..2 {
-                    for idx in 0..4 {
-                        let nc = SliceNeighbours {
-                            width_mbs,
-                            states: &states,
-                            current_addr: addr,
-                            current: &state,
-                        }
-                        .nc_chroma(comp, mbx, mby, idx);
-                        let block = parse_cavlc_block(&mut r, 15, Some(nc))?;
-                        state.chroma_n[comp][idx] = block.total_coeff as u8;
-                        chroma_ac[comp][idx] = Some(block);
-                    }
-                }
-            }
-        }
+        let (intra16_dc, luma_blocks, chroma_dc, chroma_ac) =
+            parse_residual(&mut r, sps, width_mbs, &states, addr, &mut state, intra16)?;
         macroblocks.push(MacroblockInfo {
             addr,
-            mb_type,
+            mb_type: Some(mb_type),
             kind,
+            partitions,
             intra4x4_modes: state.intra4x4_modes,
             intra_chroma_pred_mode,
             coded_block_pattern: cbp,
@@ -2229,7 +2517,10 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
         addr += 1;
     }
     if macroblocks.is_empty() {
-        return Err(invalid("I slice carries no macroblocks"));
+        return Err(invalid(format!(
+            "{} slice carries no macroblocks",
+            header.slice_type.label()
+        )));
     }
     if r.pos != last_set {
         return Err(invalid(format!(
@@ -2237,11 +2528,25 @@ pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             r.pos
         )));
     }
-    Ok(CavlcISlice {
+    Ok(CavlcSlice {
         header,
         macroblocks,
         end_bit: r.pos,
     })
+}
+
+/// Parse the macroblock layer of a CAVLC I slice NAL.
+/// A P slice reports `Unsupported` naming the slice type;
+/// use [`parse_cavlc_slice`] for I and P slices.
+pub fn parse_cavlc_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult<CavlcISlice> {
+    let header = parse_slice_header(nal, spss, ppss)?;
+    if header.slice_type != SliceType::I {
+        return Err(unsupported(format!(
+            "{} slice macroblock layer (only I slices are parsed by parse_cavlc_i_slice)",
+            header.slice_type.label()
+        )));
+    }
+    parse_cavlc_slice(nal, spss, ppss)
 }
 
 #[cfg(test)]
@@ -2267,6 +2572,16 @@ mod tests {
     // frames, all pict_type I; trace_headers first_mb /
     // slice_type cross-checked.
     const INTRA_MP4: &[u8] = include_bytes!("../tests/fixtures/tone-h264-baseline-intra.mp4");
+    // tone-h264-main-cavlc.mp4: FFmpeg 8.1.2 libx264,
+    // testsrc2 128x96, 10 fps, 5 frames (I P P P P),
+    // -coder 0 (CAVLC) with 8x8dct=0:bframes=0:keyint=250:
+    // scenecut=0:ref=3:partitions=all, which x264 signals
+    // as Main profile (no High-only tools in use). P slices
+    // carry 1/3/4/4 active L0 references, P_8x8 and
+    // P_8x8ref0 macroblocks, all four sub_mb_types, and
+    // intra-in-P macroblocks. ffprobe pict_types and
+    // trace_headers slice_type / num_ref_idx cross-checked.
+    const MAIN_CAVLC_MP4: &[u8] = include_bytes!("../tests/fixtures/tone-h264-main-cavlc.mp4");
 
     /// Extract the avcC record and sample payloads from an MP4
     /// fixture with a minimal box walk (test-only; the real
@@ -2520,7 +2835,11 @@ mod tests {
         // Exact macroblock types and QPs, cross-checked
         // against FFmpeg `-debug mb_type` / `-debug qp`
         // for this fixture's first frame.
-        let types: Vec<u32> = slice.macroblocks.iter().map(|m| m.mb_type).collect();
+        let types: Vec<u32> = slice
+            .macroblocks
+            .iter()
+            .map(|m| m.mb_type.expect("I slice macroblock type"))
+            .collect();
         assert_eq!(
             types,
             vec![
@@ -2548,7 +2867,7 @@ mod tests {
         for (i, mb) in slice.macroblocks.iter().enumerate() {
             assert_eq!(mb.addr, i as u32);
             assert!((0..=51).contains(&mb.qp), "qp {}", mb.qp);
-            if mb.kind == IntraMbKind::NxN {
+            if mb.kind == MacroblockKind::Intra(IntraMbKind::NxN) {
                 assert!(mb.intra4x4_modes.iter().all(|m| matches!(m, Some(0..=8))));
             }
             // Coefficient counts in each block match its
@@ -2569,6 +2888,278 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err}").contains("P slice"), "{err}");
+    }
+
+    fn mb_grid(slice: &CavlcSlice, width_mbs: usize) -> String {
+        let mut out = String::new();
+        for (i, mb) in slice.macroblocks.iter().enumerate() {
+            let ch = match mb.kind {
+                MacroblockKind::Skipped => 'S',
+                MacroblockKind::Inter(InterMbKind::L0_16x16) => '>',
+                MacroblockKind::Inter(InterMbKind::L0_16x8) => '-',
+                MacroblockKind::Inter(InterMbKind::L0_8x16) => '|',
+                MacroblockKind::Inter(InterMbKind::L0_8x8) => '+',
+                // FFmpeg -debug mb_type prints '+' for both
+                // P_8x8 and P_8x8ref0; '*' distinguishes the
+                // ref0 form here.
+                MacroblockKind::Inter(InterMbKind::L0_8x8Ref0) => '*',
+                MacroblockKind::Intra(IntraMbKind::NxN) => 'i',
+                MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_)) => 'I',
+                MacroblockKind::Intra(IntraMbKind::Pcm) => 'P',
+            };
+            out.push_str(&format!("{}{ch} ", mb.qp));
+            if i % width_mbs == width_mbs - 1 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cavlc_p_slices_baseline_exact_consumption() {
+        let (sps, pps, samples) = fixture_params(BASE_MP4);
+        // Samples 1, 2, 4 are P slices (96x80 = 6x5
+        // macroblocks). QP/kind grids cross-checked against
+        // FFmpeg 8.1.2 `-debug mb_type` and `-debug qp`
+        // (run separately; the combined print shifts some
+        // kind characters) and trace_headers slice_type /
+        // num_ref_idx_l0_active (1, 2, 1 active references).
+        let expected: [(usize, u32, u32, u32, usize, &str); 3] = [
+            (
+                1,
+                1,
+                8,
+                897,
+                5528,
+                "28> 28> 28S 28S 28* 28> \n\
+                 26* 23- 25* 23* 23* 27* \n\
+                 27S 27S 30> 28* 28- 28- \n\
+                 28S 25| 25S 28- 28| 30* \n\
+                 30S 25| 25S 23> 25| 25> \n",
+            ),
+            (
+                2,
+                2,
+                5,
+                1030,
+                6327,
+                "28> 28> 28S 28> 28- 28- \n\
+                 26- 23- 25i 21* 23* 27- \n\
+                 27S 27S 31> 29- 27* 30- \n\
+                 26- 26S 26> 26> 28* 30> \n\
+                 26> 26S 26> 24| 24| 24> \n",
+            ),
+            (
+                4,
+                1,
+                5,
+                781,
+                4961,
+                "30> 30S 30S 30S 30* 30> \n\
+                 28- 24* 24* 24* 24> 28* \n\
+                 28> 30> 30- 30* 30* 30> \n\
+                 30> 30S 30> 30* 30| 30| \n\
+                 28| 28S 28- 28> 28> 30* \n",
+            ),
+        ];
+        for (sample_idx, refs, skipped, coeffs, end_bit, grid) in expected {
+            let slice = parse_cavlc_slice(
+                &samples[sample_idx][0],
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            )
+            .unwrap();
+            assert_eq!(slice.header.slice_type, SliceType::P);
+            assert_eq!(slice.header.num_ref_idx_l0_active, refs);
+            assert_eq!(slice.macroblocks.len(), 30);
+            assert_eq!(slice.skipped_macroblocks(), skipped);
+            assert_eq!(slice.nonzero_coeffs(), coeffs);
+            assert_eq!(slice.end_bit, end_bit);
+            assert_eq!(mb_grid(&slice, 6), grid, "sample {sample_idx}");
+            for mb in &slice.macroblocks {
+                assert!((0..=51).contains(&mb.qp), "qp {}", mb.qp);
+                match mb.kind {
+                    MacroblockKind::Skipped => {
+                        assert_eq!(mb.mb_type, None);
+                        assert!(mb.partitions.is_empty());
+                        assert_eq!(mb.coded_block_pattern, 0);
+                        assert_eq!(mb.nonzero_coeffs(), 0);
+                    }
+                    MacroblockKind::Inter(_) => {
+                        assert!(matches!(mb.mb_type, Some(0..=4)));
+                        for part in &mb.partitions {
+                            assert!(part.ref_idx_l0 < refs);
+                            assert!(!part.mvd_l0.is_empty());
+                        }
+                    }
+                    MacroblockKind::Intra(_) => assert!(mb.partitions.is_empty()),
+                }
+                for block in mb.luma_blocks.iter().flatten() {
+                    assert_eq!(
+                        block.coeffs.iter().filter(|c| **c != 0).count() as u32,
+                        block.total_coeff
+                    );
+                }
+            }
+        }
+        // Sample 2 has two active references: ref_idx_l0 is
+        // the te(v) single inverted bit, and both values
+        // occur. It also carries the fixture's one
+        // intra-in-P macroblock (I_NxN at addr 8, mb_type 5).
+        let slice = parse_cavlc_slice(
+            &samples[2][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap();
+        let ref_values: Vec<u32> = slice
+            .macroblocks
+            .iter()
+            .flat_map(|m| m.partitions.iter().map(|p| p.ref_idx_l0))
+            .collect();
+        assert!(ref_values.contains(&0) && ref_values.contains(&1));
+        let intra = &slice.macroblocks[8];
+        assert_eq!(intra.mb_type, Some(5));
+        assert_eq!(intra.kind, MacroblockKind::Intra(IntraMbKind::NxN));
+        assert!(intra
+            .intra4x4_modes
+            .iter()
+            .all(|m| matches!(m, Some(0..=8))));
+    }
+
+    #[test]
+    fn cavlc_p_slices_main_partitions_and_refs() {
+        let (sps, pps, samples) = fixture_params(MAIN_CAVLC_MP4);
+        assert_eq!(sps.profile_label(), "Main");
+        assert!(!pps.entropy_coding_mode_cabac);
+        assert_ne!(pps.transform_8x8_mode, Some(true));
+        assert_eq!(samples.len(), 5);
+        // (active L0 refs, skipped, nonzero coeffs, end bit)
+        // per P sample; exact RBSP consumption is enforced
+        // by parse_cavlc_slice itself.
+        let expected = [
+            (1u32, 21u32, 839u32, 5717usize),
+            (3, 19, 738, 5602),
+            (4, 18, 702, 5117),
+            (4, 14, 730, 5206),
+        ];
+        let mut sub_types_seen = [false; 4];
+        let mut max_ref = 0u32;
+        let mut kinds_seen: Vec<MacroblockKind> = Vec::new();
+        for (i, (refs, skipped, coeffs, end_bit)) in expected.iter().enumerate() {
+            let slice = parse_cavlc_slice(
+                &samples[i + 1][0],
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            )
+            .unwrap();
+            assert_eq!(slice.header.slice_type, SliceType::P);
+            assert_eq!(slice.header.num_ref_idx_l0_active, *refs);
+            assert_eq!(slice.macroblocks.len(), 48, "128x96 = 8x6 macroblocks");
+            assert_eq!(slice.skipped_macroblocks(), *skipped);
+            assert_eq!(slice.nonzero_coeffs(), *coeffs);
+            assert_eq!(slice.end_bit, *end_bit);
+            for mb in &slice.macroblocks {
+                if !kinds_seen.contains(&mb.kind) {
+                    kinds_seen.push(mb.kind);
+                }
+                let expected_parts = match mb.kind {
+                    MacroblockKind::Inter(InterMbKind::L0_16x16) => 1,
+                    MacroblockKind::Inter(InterMbKind::L0_16x8 | InterMbKind::L0_8x16) => 2,
+                    MacroblockKind::Inter(InterMbKind::L0_8x8 | InterMbKind::L0_8x8Ref0) => 4,
+                    _ => 0,
+                };
+                assert_eq!(mb.partitions.len(), expected_parts);
+                for part in &mb.partitions {
+                    assert!(part.ref_idx_l0 < *refs);
+                    max_ref = max_ref.max(part.ref_idx_l0);
+                    if let Some(sub) = part.sub_mb_type {
+                        sub_types_seen[sub as usize] = true;
+                        // Table 7-13 NumSubMbPart.
+                        let num_sub = match sub {
+                            0 => 1,
+                            1 | 2 => 2,
+                            _ => 4,
+                        };
+                        assert_eq!(part.mvd_l0.len(), num_sub);
+                    } else {
+                        assert_eq!(part.mvd_l0.len(), 1);
+                    }
+                }
+                if mb.kind == MacroblockKind::Inter(InterMbKind::L0_8x8Ref0) {
+                    assert!(mb.partitions.iter().all(|p| p.ref_idx_l0 == 0));
+                }
+            }
+        }
+        // partitions=all: every sub_mb_type occurs, ref_idx
+        // reaches 3 with four active references (ue(v) te
+        // path), and both P_8x8 forms plus intra-in-P
+        // macroblocks occur.
+        assert_eq!(sub_types_seen, [true; 4]);
+        assert_eq!(max_ref, 3);
+        assert!(kinds_seen.contains(&MacroblockKind::Inter(InterMbKind::L0_8x8)));
+        assert!(kinds_seen.contains(&MacroblockKind::Inter(InterMbKind::L0_8x8Ref0)));
+        assert!(kinds_seen.contains(&MacroblockKind::Intra(IntraMbKind::NxN)));
+        assert!(kinds_seen
+            .iter()
+            .any(|k| matches!(k, MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_)))));
+        // The I slice parses through the same entry point.
+        let idr = parse_cavlc_slice(
+            &samples[0][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap();
+        assert_eq!(idr.header.slice_type, SliceType::I);
+        assert_eq!(idr.macroblocks.len(), 48);
+        assert_eq!(idr.nonzero_coeffs(), 2919);
+    }
+
+    #[test]
+    fn cavlc_slice_refuses_cabac_and_b_by_name() {
+        // High fixture is CABAC with B slices; entropy mode
+        // is named first. B/SP/SI CAVLC macroblock layers
+        // are likewise Unsupported (no CAVLC B fixture is
+        // pinned; the refusal is by slice type in
+        // parse_cavlc_slice).
+        let (sps, pps, samples) = fixture_params(HIGH_MP4);
+        let b_header = parse_slice_header(
+            &samples[2][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap();
+        assert_eq!(b_header.slice_type, SliceType::B);
+        let err = parse_cavlc_slice(
+            &samples[2][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("CABAC"), "{err}");
+    }
+
+    #[test]
+    fn cavlc_p_slice_corrupt_inputs_refuse_not_panic() {
+        let (sps, pps, samples) = fixture_params(BASE_MP4);
+        let nal = &samples[1][0];
+        for cut in 0..nal.len() {
+            let _ = parse_cavlc_slice(
+                &nal[..cut],
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            );
+        }
+        let mut mutated = nal.clone();
+        for i in (0..mutated.len()).step_by(13) {
+            mutated[i] ^= 0xff;
+            let _ = parse_cavlc_slice(
+                &mutated,
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            );
+            mutated[i] ^= 0xff;
+        }
     }
 
     #[test]

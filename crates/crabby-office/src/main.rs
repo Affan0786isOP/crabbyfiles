@@ -287,6 +287,26 @@ fn main() {
         app.sheet.selected = at(3, 10);
         app.paste_selection();
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("ifs") {
+        // Screenshot QA: multi-criteria IFS aggregates over the
+        // demo budget, SUMIFS selected so the formula bar shows
+        // the value-range-first argument order.
+        app.mode = AppMode::Sheets;
+        let at = crabby_office::sheet::CellAddr::new;
+        app.sheet.set(at(0, 9), "Lines qty>=10, price>=95");
+        app.sheet
+            .set(at(1, 9), "=COUNTIFS(B2:B7,\">=10\",C2:C7,\">=95\")");
+        app.sheet.set(at(0, 10), "SUMIFS those lines");
+        app.sheet
+            .set(at(1, 10), "=SUMIFS(D2:D7,B2:B7,\">=10\",C2:C7,\">=95\")");
+        app.sheet.set(at(0, 11), "MAXIFS S* lines");
+        app.sheet.set(at(1, 11), "=MAXIFS(D2:D7,A2:A7,\"S*\")");
+        app.sheet.set(at(0, 12), "MINIFS qty<10");
+        app.sheet.set(at(1, 12), "=MINIFS(D2:D7,B2:B7,\"<10\")");
+        app.sheet.selected = at(1, 10);
+        app.status =
+            "COUNTIFS/SUMIFS/AVERAGEIFS/MAXIFS/MINIFS: every criteria pair must match.".into();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");

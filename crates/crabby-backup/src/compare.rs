@@ -148,6 +148,7 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
             Some(old)
                 if old.sha256_hex != f.sha256_hex
                     || old.size != f.size
+                    || old.hardlink_of != f.hardlink_of
                     || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
             {
                 diff.changed.push(f.rel_path.clone());
@@ -263,6 +264,9 @@ pub struct RestoreEstimate {
     pub skipped_identical_or_existing: usize,
     /// Identical-byte files needing only mode/mtime re-applied.
     pub metadata_only: usize,
+    /// Secondary paths landing (or re-linking) as hard links
+    /// to their restored primary; they write no content bytes.
+    pub hardlinks_to_create: usize,
     pub conflicts: usize,
     /// Recorded empty directories the plan would create.
     pub empty_dirs_to_create: usize,
@@ -293,6 +297,9 @@ impl RestoreEstimate {
         }
         if self.metadata_only > 0 {
             s += &format!(", {} metadata-only", self.metadata_only);
+        }
+        if self.hardlinks_to_create > 0 {
+            s += &format!(", {} hard link(s)", self.hardlinks_to_create);
         }
         if self.skipped_identical_or_existing > 0 {
             s += &format!(", {} skipped", self.skipped_identical_or_existing);
@@ -341,19 +348,35 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
         ..Default::default()
     };
     for a in &plan.actions {
+        // A secondary whose primary is in the plan lands as a
+        // hard link and writes no content bytes; filtered out
+        // of a selective plan, it copies and counts in full.
+        let linked = plan.hardlink_primary(a).is_some();
+        if linked
+            && matches!(
+                a.kind,
+                RestoreActionKind::Copy
+                    | RestoreActionKind::Overwrite
+                    | RestoreActionKind::Rename
+                    | RestoreActionKind::Metadata
+            )
+        {
+            est.hardlinks_to_create += 1;
+        }
+        let bytes = if linked { 0 } else { a.size };
         match a.kind {
             RestoreActionKind::Copy => {
                 est.files_to_write += 1;
-                est.bytes_to_write += a.size;
+                est.bytes_to_write += bytes;
             }
             RestoreActionKind::Overwrite => {
                 est.files_to_write += 1;
-                est.bytes_to_write += a.size;
+                est.bytes_to_write += bytes;
                 est.overwrites += 1;
             }
             RestoreActionKind::Rename => {
                 est.files_to_write += 1;
-                est.bytes_to_write += a.size;
+                est.bytes_to_write += bytes;
                 est.renamed += 1;
             }
             RestoreActionKind::Skip => est.skipped_identical_or_existing += 1,
@@ -464,6 +487,7 @@ mod tests {
                     sha256_hex: hash.to_string(),
                     chunks: Vec::new(),
                     mode: None,
+                    hardlink_of: None,
                 })
                 .collect(),
         }

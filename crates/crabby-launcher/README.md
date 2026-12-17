@@ -69,10 +69,20 @@ menu), Tab cycles sections, F1/F2/F3 switch Start style.
   application directories; `.desktop` parsing with field-code
   removal, `NoDisplay`/`Hidden` handling, category mapping
   and `Terminal=true` support.
-- **Windows discovery** (`discover`): Start Menu program
-  folders from `APPDATA` / `ProgramData`. `.url` shortcuts
-  and exported `.shortcut` fixtures are parsed for their
-  target; binary `.lnk` files are listed by name.
+- **Windows discovery** (`discover` + `lnk`): Start Menu
+  program folders from `APPDATA` / `ProgramData`. `.url`
+  shortcuts and exported `.shortcut` fixtures are parsed for
+  their target, and binary `.lnk` files are parsed with a
+  pure-Rust Shell Link parser (header/CLSID validation,
+  LinkInfo local/network target, StringData relative path /
+  working directory / arguments / icon location, Unicode and
+  ANSI forms; every offset bounds-checked, sizes capped,
+  malformed files refused rather than guessed). Parsed
+  entries show their real target in the detail strip and are
+  launchable only when the shell-free spawner can run it
+  directly (a local `.exe`/`.com`, environment variables
+  expanded, relative paths resolved against the shortcut's
+  folder, working directory honoured via `current_dir`).
 
 Discovered entries never shadow a suite app of the same name.
 
@@ -89,9 +99,18 @@ mode launches are dry runs that show the exact argv.
 
 ## Honest limits
 
-- Binary `.lnk` shortcut targets are **not parsed yet**:
-  those entries are listed for discovery, marked not
-  launchable, and say why in the detail strip.
+- Binary `.lnk` targets **are parsed**, but only plain local
+  programs launch from here. Document/folder, batch and
+  installer targets, network-share targets, protocol targets,
+  `RunAsUser` (elevation) shortcuts, advertised MSI
+  (`HasDarwinID`) shortcuts and targets with unset environment
+  variables are shown with their parsed target and the reason
+  they are not spawned. ID-list-only shortcuts (no stored
+  path) and malformed/oversized `.lnk` files are listed by
+  name only. ANSI shortcut strings are decoded as
+  Windows-1252 (the file does not record its code page), and
+  ExtraData blocks are not decoded; the icon location is
+  shown as text, not loaded as the app's icon.
 - URL shortcuts open through the OS URL handler; the
   launcher does not spawn them directly.
 - Discovered-app icons are category-tinted glyphs (or an
@@ -106,6 +125,8 @@ mode launches are dry runs that show the exact argv.
   frequent, ranked multi-token search.
 - `discover` — `.desktop` and Start Menu parsing/discovery,
   demo fixtures parsed through the real parsers.
+- `lnk` — defensive pure-Rust Shell Link (`.lnk`) binary
+  parser; synthetic fixtures are built byte by byte in tests.
 - `launch` — shell-free launch plans and executor.
 - `persist` — Start style + pins + usage store, atomic save.
 - `agent` — semantic facade: list/search/pinned/recent/
