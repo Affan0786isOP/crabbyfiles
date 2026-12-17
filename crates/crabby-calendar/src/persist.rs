@@ -275,6 +275,37 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             escape(&event.location),
             escape(&event.description),
         ));
+        // Series identity / override link / extra ICS fields as
+        // sub-records, emitted only when non-default so plain
+        // events keep the original v1 shape exactly.
+        if event.uid() != event.id {
+            out.push_str(&format!("uid\t{}\t{}\n", escape(&event.id), escape(event.uid())));
+        }
+        if let Some(rid) = event.recurrence_id {
+            out.push_str(&format!(
+                "recurrence-id\t{}\t{}\t{}\t{}\t{}\n",
+                escape(&event.id),
+                rid.epoch_seconds_as_utc(),
+                tz_kind_name(event.recurrence_id_timezone.kind),
+                event.recurrence_id_timezone.offset_minutes,
+                escape(&event.recurrence_id_timezone.id),
+            ));
+        }
+        if !event.organizer.is_empty() {
+            out.push_str(&format!("organizer\t{}\t{}\n", escape(&event.id), escape(&event.organizer)));
+        }
+        for category in &event.categories {
+            out.push_str(&format!("category\t{}\t{}\n", escape(&event.id), escape(category)));
+        }
+        if !event.url.is_empty() {
+            out.push_str(&format!("url\t{}\t{}\n", escape(&event.id), escape(&event.url)));
+        }
+        if !event.busy {
+            out.push_str(&format!("transp\t{}\tTRANSPARENT\n", escape(&event.id)));
+        }
+        if event.sequence > 0 {
+            out.push_str(&format!("sequence\t{}\t{}\n", escape(&event.id), event.sequence));
+        }
         if let Some(rule) = &event.recurrence {
             out.push_str(&format!(
                 "rrule\t{}\t{}\n",
@@ -557,7 +588,76 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     rdates: Vec::new(),
                     reminders: Vec::new(),
                     attendees: Vec::new(),
+                    uid: String::new(),
+                    recurrence_id: None,
+                    recurrence_id_timezone: TimeZone::floating(),
+                    organizer: String::new(),
+                    categories: Vec::new(),
+                    url: String::new(),
+                    busy: true,
+                    sequence: 0,
                 });
+            }
+            "uid" | "organizer" | "category" | "url" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let value = unescape(fields[2]).map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                match fields[0] {
+                    "uid" => event.uid = value,
+                    "organizer" => event.organizer = value,
+                    "category" => event.categories.push(value),
+                    _ => event.url = value,
+                }
+            }
+            "recurrence-id" if fields.len() == 6 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], "recurrence-id").map_err(&at)?;
+                let kind = match fields[3] {
+                    "utc" => TzKind::Utc,
+                    "fixed" => TzKind::FixedOffset,
+                    "floating" => TzKind::Floating,
+                    "named-resolved" => TzKind::NamedResolved,
+                    "vtimezone" => TzKind::VTimeZoneDefined,
+                    "named" => TimeZone::named(unescape(fields[5]).map_err(&at)?).kind,
+                    other => {
+                        return Err(at(fmt_err(format!(
+                            "bad recurrence-id timezone kind {other:?}"
+                        ))))
+                    }
+                };
+                let offset_minutes =
+                    parse_i64(fields[4], "recurrence-id timezone offset").map_err(&at)?;
+                if !(-24 * 60..=24 * 60).contains(&offset_minutes) {
+                    return Err(at(fmt_err(format!(
+                        "recurrence-id timezone offset out of range: {offset_minutes}"
+                    ))));
+                }
+                let zone = stored_timezone(
+                    unescape(fields[5]).map_err(&at)?,
+                    offset_minutes as i32,
+                    kind,
+                    &definitions,
+                )
+                .map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                event.recurrence_id = Some(when);
+                event.recurrence_id_timezone = zone;
+            }
+            "transp" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                event.busy = match fields[2] {
+                    "OPAQUE" => true,
+                    "TRANSPARENT" => false,
+                    other => return Err(at(fmt_err(format!("bad transp {other:?}")))),
+                };
+            }
+            "sequence" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let n: u32 = fields[2]
+                    .parse()
+                    .map_err(|_| at(fmt_err(format!("bad sequence {:?}", fields[2]))))?;
+                store.events.iter_mut().find(|e| e.id == id).unwrap().sequence = n;
             }
             "rrule" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;

@@ -46,7 +46,7 @@ pub use caldav::{
     ServerUrl, SyncAction,
 };
 pub use caldav_sync::{
-    event_content_hash, parse_http_response, sync_once as caldav_sync_once, CalDavResponse,
+    event_content_hash, events_content_hash, parse_http_response, sync_once as caldav_sync_once, CalDavResponse,
     CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
 };
 pub use datetime::{
