@@ -42,7 +42,11 @@ entries and retention with a prune-now action.
   store file is plain text (owner-only `0600` on Unix);
   point `--store` somewhere private. A sensitive-looking
   entry found in a hand-edited store is dropped on load,
-  never resurrected.
+  never resurrected. Every save also refreshes a last-good
+  backup beside the store (`<store>.bak`, same protections,
+  sensitive entries withheld from both); deleting the store
+  to erase history means deleting the backup too, while an
+  in-app clear empties both.
 - No background watcher service: Capture is on-demand and
   Watch polls only while the window is open, so copies made
   while the app is closed are not recorded.
@@ -62,9 +66,15 @@ entries and retention with a prune-now action.
   fsync, rename, directory fsync), per-line corruption
   recovery with a `LoadReport` instead of losing the whole
   history, bounded loads, sensitive entries withheld on
-  save and dropped on load. An existing store that cannot
-  be read at all is left untouched with saving disabled
-  for the session rather than overwritten.
+  save and dropped on load. Each save also writes a
+  last-good backup (`<store>.bak`); a primary that is
+  missing, oversized or fatally corrupt (bad header) loads
+  from that backup with the recovery reported in the
+  status line and saving left on, while a primary that
+  parses at all always wins as the newer file. Only when
+  neither file can be read is the store left untouched
+  with saving disabled for the session rather than
+  overwritten.
 - `agent` — semantic facade: masked list/search, audited
   sensitive reads, add/delete/clear behind permissions +
   confirmation.

@@ -131,6 +131,7 @@ impl App {
             match load_history_with_report(&path) {
                 Ok(report) => {
                     let dropped = report.dropped_anything();
+                    let recovered_from_backup = report.recovered_from_backup;
                     let mut history = report.history;
                     // Retention: 30 days ordinary (sensitive
                     // entries are never stored, so none load).
@@ -140,12 +141,22 @@ impl App {
                     app.history = history;
                     // Do not rewrite a store we only partly
                     // recovered until the user actually changes
-                    // something: the skipped lines stay on disk
-                    // for manual rescue until then.
-                    if pruned > 0 && !dropped {
+                    // something: the skipped lines (or the
+                    // corrupt primary a backup replaced) stay
+                    // on disk for manual rescue until then.
+                    if pruned > 0 && !dropped && !recovered_from_backup {
                         app.persist();
                     }
-                    app.status = if dropped {
+                    app.status = if recovered_from_backup {
+                        // The primary store was unreadable as a
+                        // whole; the last-good backup supplied
+                        // the history and saving stays on. The
+                        // next change rewrites both files.
+                        format!(
+                            "Primary store {} could not be read; recovered {recovered} entries from its backup. Saving stays on; the next change rewrites both.",
+                            path.display()
+                        )
+                    } else if dropped {
                         // Corrupt lines were skipped, not fatal;
                         // say so before the next save rewrites
                         // the store without them.
@@ -164,10 +175,11 @@ impl App {
                     };
                 }
                 Err(e) if path.exists() => {
-                    // An existing but unreadable store (bad
-                    // header, oversized) must not be silently
+                    // An existing store neither the primary
+                    // nor its backup could read (bad header,
+                    // oversized) must not be silently
                     // overwritten by the next capture: leave
-                    // the file untouched and disable saving
+                    // the files untouched and disable saving
                     // for this session.
                     app.store_path = None;
                     app.status = format!(
@@ -2168,7 +2180,8 @@ Usage: crabby-clipboard [--theme light|dark|glass] [--demo]
                    (sensitive entries are never written;
                    env CRABBY_CLIPBOARD_STORE works too)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (demo data; env CRABBY_CLIPBOARD_RENDER too)
+                   (demo data unless --store is given, which
+                   renders that store; env CRABBY_CLIPBOARD_RENDER too)
   --help           This text
 
 Capture now reads the clipboard once; Watch polls while the
@@ -2281,7 +2294,11 @@ fn main() {
         .render
         .clone()
         .or_else(|| std::env::var("CRABBY_CLIPBOARD_RENDER").ok());
-    let demo = args.demo || render.is_some();
+    // Rendering defaults to labelled demo data, but an
+    // explicit --store renders that store's real state
+    // (including backup recovery), which is how the
+    // recovery status is screenshot-verified.
+    let demo = args.demo || (render.is_some() && args.store.is_none());
     let store = if demo {
         None
     } else {

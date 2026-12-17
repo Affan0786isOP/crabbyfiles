@@ -22,7 +22,14 @@
 //! file. Kind/sensitivity are recomputed on load rather
 //! than trusted from disk.
 //!
-//! Recovery: a bad header is the only fatal parse error.
+//! Recovery: a bad header is the only fatal parse error for
+//! a single file. Every save also writes the same serialised
+//! history to a last-good backup (`<store>.bak`, same atomic
+//! owner-only write, sensitive entries withheld from both),
+//! and a load whose primary file is missing, oversized or
+//! fatally corrupt falls back to that backup instead of
+//! starting empty. A primary that parses at all always wins
+//! over the backup, even with skipped lines: it is newer.
 //! Individual corrupt lines (bad fields, bad escapes,
 //! invalid UTF-8, unknown source, empty/oversized text)
 //! are skipped and counted in [`LoadReport`] instead of
@@ -35,7 +42,7 @@
 //! pinned entries still bypass the history cap, as before.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::{classify, looks_sensitive, Entry, History, Source, MAX_ENTRY_BYTES};
@@ -150,6 +157,15 @@ pub struct LoadReport {
     /// Entries dropped because their id or exact text was
     /// already present (pin/copy-count merged).
     pub duplicates_dropped: usize,
+    /// The primary store could not be read at all and this
+    /// history came from its last-good backup instead. The
+    /// corrupt primary was left untouched; the next save
+    /// rewrites both files.
+    pub recovered_from_backup: bool,
+    /// Why the primary store failed, when
+    /// `recovered_from_backup` is set. Contains the path and
+    /// the failure kind only, never store contents.
+    pub primary_error: Option<String>,
 }
 
 impl LoadReport {
@@ -217,6 +233,8 @@ where
         skipped_lines: Vec::new(),
         sensitive_dropped: 0,
         duplicates_dropped: 0,
+        recovered_from_backup: false,
+        primary_error: None,
     };
     let mut entries: Vec<Entry> = Vec::new();
     for (index, line) in lines.enumerate() {
@@ -270,13 +288,46 @@ pub fn deserialize_history_with_report(text: &str) -> Result<LoadReport, String>
     parse_lines(text.lines().map(Some))
 }
 
+/// The last-good backup kept beside a store: the store's
+/// full file name with `.bak` appended, so `history.crabby`
+/// backs up to `history.crabby.bak` (never replacing an
+/// extension another file might own). Deleting a store to
+/// erase history means deleting this file too; an in-app
+/// clear empties both.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
 /// Durably save: unique temp file in the same directory
 /// (owner-only from creation on Unix), write + fsync,
-/// rename over the store, fsync the directory. A failure
-/// removes the temp file and leaves the old store intact.
-/// Returns how many sensitive entries were withheld.
+/// rename over the store, fsync the directory, then the
+/// same write to the last-good backup ([`backup_path`]).
+/// The primary is written first, so it is never older than
+/// the backup; if the backup write fails the error says so
+/// explicitly (the primary did save, the recovery copy is
+/// stale, and the next save refreshes it). A failure of the
+/// primary write removes the temp file and leaves both old
+/// files intact. Returns how many sensitive entries were
+/// withheld from both files.
 pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
     let (text, withheld) = serialize_history(history);
+    write_store_file(path, &text)?;
+    let backup = backup_path(path);
+    write_store_file(&backup, &text).map_err(|e| {
+        format!(
+            "primary store {} saved, but its backup {} could not be updated ({e}); \
+             the recovery copy is stale until the next save",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    Ok(withheld)
+}
+
+/// One durable atomic file write; see [`save_history`].
+fn write_store_file(path: &Path, text: &str) -> Result<(), String> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => Path::new(".").to_path_buf(),
@@ -327,7 +378,7 @@ pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
             let _ = dir.sync_all();
         }
     }
-    Ok(withheld)
+    Ok(())
 }
 
 pub fn load_history(path: &Path) -> Result<History, String> {
@@ -337,8 +388,27 @@ pub fn load_history(path: &Path) -> Result<History, String> {
 /// Load a store file with recovery. The size bound is
 /// checked from metadata before reading, and lines are
 /// decoded individually so one invalid-UTF-8 line cannot
-/// lose the rest of the history.
+/// lose the rest of the history. If the primary file cannot
+/// be read at all (missing, oversized, bad header, I/O
+/// error), its last-good backup ([`backup_path`]) is tried
+/// and the report is marked `recovered_from_backup`; the
+/// primary is left exactly as found. Only when the backup
+/// also fails is the primary's error returned.
 pub fn load_history_with_report(path: &Path) -> Result<LoadReport, String> {
+    match load_one_store(path) {
+        Ok(report) => Ok(report),
+        Err(primary_error) => match load_one_store(&backup_path(path)) {
+            Ok(mut report) => {
+                report.recovered_from_backup = true;
+                report.primary_error = Some(primary_error);
+                Ok(report)
+            }
+            Err(_) => Err(primary_error),
+        },
+    }
+}
+
+fn load_one_store(path: &Path) -> Result<LoadReport, String> {
     let metadata =
         std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if metadata.len() > MAX_STORE_BYTES {
@@ -606,5 +676,175 @@ mod tests {
             .iter()
             .any(|e| e.text == "after broken"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_store(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-clipboard-{name}-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("history.crabby")
+    }
+
+    #[test]
+    fn backup_path_appends_instead_of_replacing_extension() {
+        assert_eq!(
+            backup_path(Path::new("/tmp/a/history.crabby")),
+            Path::new("/tmp/a/history.crabby.bak")
+        );
+        assert_eq!(backup_path(Path::new("history")), Path::new("history.bak"));
+        assert_eq!(
+            backup_path(Path::new("my.history.v2")),
+            Path::new("my.history.v2.bak")
+        );
+    }
+
+    #[test]
+    fn save_writes_identical_backup_without_sensitive_entries() {
+        let path = temp_store("backup-save");
+        let mut h = History::default();
+        h.add("ordinary note", Source::Manual, 100);
+        h.add(&secret(), Source::Captured, 200);
+        assert_eq!(save_history(&h, &path).unwrap(), 1);
+        let backup = backup_path(&path);
+        let primary_text = std::fs::read_to_string(&path).unwrap();
+        let backup_text = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(primary_text, backup_text, "backup mirrors the save");
+        assert!(
+            !backup_text.contains("ghp_"),
+            "secret must not reach the backup either"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "backup is owner-only");
+        }
+        let report = load_history_with_report(&path).unwrap();
+        assert!(!report.recovered_from_backup);
+        assert_eq!(report.primary_error, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn fatally_corrupt_or_missing_primary_recovers_from_backup() {
+        let path = temp_store("backup-recover");
+        let mut h = History::default();
+        h.add("kept note", Source::Manual, 100);
+        h.add("https://example.com", Source::Captured, 200);
+        save_history(&h, &path).unwrap();
+
+        // Bad header: previously fatal, saving off all session.
+        std::fs::write(&path, "not a store at all\n").unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert!(report.recovered_from_backup);
+        assert!(
+            report
+                .primary_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("bad header"),
+            "primary failure is reported, without contents: {:?}",
+            report.primary_error
+        );
+        assert_eq!(report.history.entries.len(), 2);
+        // Loading never rewrites the corrupt primary.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "not a store at all\n"
+        );
+        // The next save heals both files.
+        save_history(&report.history, &path).unwrap();
+        let healed = load_history_with_report(&path).unwrap();
+        assert!(!healed.recovered_from_backup);
+        assert_eq!(healed.history.entries.len(), 2);
+
+        // Missing primary (deleted, disk hiccup): backup serves.
+        std::fs::remove_file(&path).unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert!(report.recovered_from_backup);
+        assert_eq!(report.history.entries.len(), 2);
+
+        // Oversized primary: rejected from metadata, backup serves.
+        let big = std::fs::File::create(&path).unwrap();
+        big.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(big);
+        let report = load_history_with_report(&path).unwrap();
+        assert!(report.recovered_from_backup);
+        assert_eq!(report.history.entries.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn parseable_primary_wins_over_backup_and_both_bad_is_an_error() {
+        let path = temp_store("backup-preference");
+        let mut h = History::default();
+        h.add("older backup note", Source::Manual, 100);
+        save_history(&h, &path).unwrap();
+        // Primary is newer and parses, with one corrupt line:
+        // per-line recovery applies, the backup is not consulted.
+        std::fs::write(
+            &path,
+            format!("{HEADER}\nentry 9 900 0 0 manual newer note\ngarbage\n"),
+        )
+        .unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert!(!report.recovered_from_backup);
+        assert_eq!(report.skipped_total, 1);
+        assert_eq!(report.history.entries[0].text, "newer note");
+
+        // Both unreadable: the primary's error is returned and
+        // neither file is touched, so the GUI can disable
+        // saving instead of overwriting the evidence.
+        std::fs::write(&path, "primary junk\n").unwrap();
+        std::fs::write(backup_path(&path), "backup junk\n").unwrap();
+        let err = load_history_with_report(&path).unwrap_err();
+        assert!(err.contains("bad header"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "primary junk\n");
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            "backup junk\n"
+        );
+
+        // Neither file exists: still an error, as before, so
+        // callers can tell "no store yet" from an empty one.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        assert!(load_history_with_report(&path).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn backup_failure_is_reported_but_primary_saved_and_clear_empties_both() {
+        let path = temp_store("backup-failure");
+        let mut h = History::default();
+        h.add("first note", Source::Manual, 100);
+        save_history(&h, &path).unwrap();
+
+        // A directory where the backup belongs makes its
+        // atomic rename fail.
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        std::fs::create_dir(backup_path(&path)).unwrap();
+        h.add("second note", Source::Manual, 200);
+        let err = save_history(&h, &path).unwrap_err();
+        assert!(err.contains("primary store"), "{err}");
+        assert!(err.contains("recovery copy is stale"), "{err}");
+        // The primary really did save the newer history.
+        let report = load_history_with_report(&path).unwrap();
+        assert!(!report.recovered_from_backup);
+        assert_eq!(report.history.entries.len(), 2);
+
+        // Once the obstruction is gone, saving an emptied
+        // history empties the backup too: an in-app clear
+        // cannot be resurrected from the recovery copy.
+        std::fs::remove_dir(backup_path(&path)).unwrap();
+        save_history(&History::default(), &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert!(report.recovered_from_backup);
+        assert!(report.history.entries.is_empty(), "clear emptied both");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
