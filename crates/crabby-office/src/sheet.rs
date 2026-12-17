@@ -2247,7 +2247,8 @@ impl Sheet {
         if sheets.is_empty() {
             return Err("workbook has no sheets".into());
         }
-        Ok((sheets, active.min(sheets.len() - 1)))
+        let active = active.min(sheets.len() - 1);
+        Ok((sheets, active))
     }
 
     /// Seeded demo budget (labelled DEMO DATA in the UI).

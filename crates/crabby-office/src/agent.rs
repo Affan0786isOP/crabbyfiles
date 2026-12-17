@@ -185,7 +185,10 @@ impl OfficeAgent {
             OfficeAction::WriterAppendParagraph { text } => {
                 bounded(text)?;
                 models.doc.append_para(Paragraph::new(text.clone()));
-                Ok(format!("appended paragraph; {} words", models.doc.word_count()))
+                Ok(format!(
+                    "appended paragraph; {} words",
+                    models.doc.word_count()
+                ))
             }
             OfficeAction::WriterReplaceAll {
                 needle,
@@ -233,7 +236,12 @@ impl OfficeAgent {
                     .get_mut(*sheet)
                     .ok_or_else(|| format!("no sheet {sheet}"))?;
                 sh.set(addr, input.clone());
-                Ok(format!("{}!{} = {}", sh.name, addr.name(), sh.display(addr)))
+                Ok(format!(
+                    "{}!{} = {}",
+                    sh.name,
+                    addr.name(),
+                    sh.display(addr)
+                ))
             }
             OfficeAction::SlidesSummary => Ok(format!(
                 "{}: {} slide(s): {}",
@@ -258,9 +266,7 @@ impl OfficeAgent {
             OfficeAction::SlideAdd { title, body } => {
                 bounded(title)?;
                 bounded(body)?;
-                let slide = models
-                    .deck
-                    .make_slide(Layout::TitleContent, title, body);
+                let slide = models.deck.make_slide(Layout::TitleContent, title, body);
                 models.deck.append_slide(slide);
                 Ok(format!("{} slide(s)", models.deck.slides.len()))
             }

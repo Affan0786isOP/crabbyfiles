@@ -53,7 +53,7 @@ impl Locale {
     /// Catalog lookup with English fallback. Unknown keys return
     /// the key itself so a missing string is visible in QA, not
     /// blank.
-    pub fn t<'a>(self, key: &'a str) -> &'a str {
+    pub fn t(self, key: &str) -> &str {
         let row = CATALOG.iter().find(|(k, ..)| *k == key);
         match row {
             Some((_, en, es, de, fr)) => match self {
@@ -157,7 +157,10 @@ mod tests {
         assert_eq!(Locale::from_tag("xx_YY"), Locale::En);
         assert_eq!(Locale::from_tag(""), Locale::En);
         for (key, en, es, de, fr) in CATALOG {
-            assert!(!en.is_empty() && !es.is_empty() && !de.is_empty() && !fr.is_empty(), "{key}");
+            assert!(
+                !en.is_empty() && !es.is_empty() && !de.is_empty() && !fr.is_empty(),
+                "{key}"
+            );
             for locale in [Locale::En, Locale::Es, Locale::De, Locale::Fr] {
                 assert_ne!(locale.t(key), *key, "{key} untranslated in {locale:?}");
             }

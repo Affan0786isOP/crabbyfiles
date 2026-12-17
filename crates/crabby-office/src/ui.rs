@@ -10,8 +10,8 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-use crate::i18n::Locale;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
+use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
@@ -237,7 +237,14 @@ impl OfficeApp {
             .unwrap_or_default();
         if matches!(
             ext.as_str(),
-            "crabdoc" | "crabsheet" | "crabworkbook" | "crabdeck" | "md" | "markdown" | "txt" | "csv"
+            "crabdoc"
+                | "crabsheet"
+                | "crabworkbook"
+                | "crabdeck"
+                | "md"
+                | "markdown"
+                | "txt"
+                | "csv"
         ) {
             return self.open_text_format(path, &name, &ext);
         }
@@ -587,8 +594,7 @@ impl OfficeApp {
     /// Enter in the Replace prompt: advance to the replacement
     /// field, then run replace-all (one undo step in the model).
     pub fn confirm_replace(&mut self) {
-        let Some((needle, replacement, editing_replacement)) = self.replace_prompt.clone()
-        else {
+        let Some((needle, replacement, editing_replacement)) = self.replace_prompt.clone() else {
             return;
         };
         if !editing_replacement {
@@ -729,13 +735,18 @@ impl OfficeApp {
     /// status line names the focused control for sighted
     /// keyboard users too).
     pub fn a11y_tab(&mut self, shift: bool) -> bool {
-        let outcome = self
-            .a11y
-            .handle_key(if shift { A11yKey::ShiftTab } else { A11yKey::Tab });
+        let outcome = self.a11y.handle_key(if shift {
+            A11yKey::ShiftTab
+        } else {
+            A11yKey::Tab
+        });
         if let A11yKeyOutcome::Focused(id) = outcome {
             self.kb_focus = true;
             if let Some((_, _, meta)) = self.hits.entries().find(|(_, hid, _)| *hid == id) {
-                self.status = format!("Focused: {}. Enter activates, Esc returns to editing.", meta.label);
+                self.status = format!(
+                    "Focused: {}. Enter activates, Esc returns to editing.",
+                    meta.label
+                );
             }
             true
         } else {
@@ -1999,7 +2010,10 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Proofing",
-                buttons: vec![b("act:find", "Find", "find"), b("act:replace", "Replace", "find")],
+                buttons: vec![
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
+                ],
             },
         ],
         (AppMode::Writer, _) => vec![
@@ -2019,7 +2033,11 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Review",
-                buttons: vec![b("act:find", "Find", "find"), b("act:replace", "Replace", "find"), b("act:undo", "Undo", "undo")],
+                buttons: vec![
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
+                    b("act:undo", "Undo", "undo"),
+                ],
             },
         ],
         (AppMode::Sheets, 1) => vec![
@@ -2633,8 +2651,14 @@ fn draw_ribbon(
             13.0,
             if active { Color::WHITE } else { pal.ink },
         );
-        app.hits
-            .push(r, format!("app:{}", mode.name().to_lowercase()));
+        app.hits.push_semantic(
+            r,
+            format!("app:{}", mode.name().to_lowercase()),
+            HitMeta::button(format!("{} app", mode.name()))
+                .role(ui::Role::Tab)
+                .selected(active)
+                .group("Office apps"),
+        );
         x += bw + 8.0;
     }
 
@@ -3864,7 +3888,8 @@ fn draw_sheets(
             pal.ink,
             true,
         );
-        app.hits.push_semantic(add, "act:sheet-add", HitMeta::button("Add worksheet"));
+        app.hits
+            .push_semantic(add, "act:sheet-add", HitMeta::button("Add worksheet"));
     }
 
     // Inspector: chart + stats + functions.
@@ -4364,7 +4389,11 @@ fn draw_slides(
                 HitMeta::button(if shape.text.trim().is_empty() {
                     format!("{} shape", shape.kind.name())
                 } else {
-                    format!("{} shape: {}", shape.kind.name(), shape.text.lines().next().unwrap_or(""))
+                    format!(
+                        "{} shape: {}",
+                        shape.kind.name(),
+                        shape.text.lines().next().unwrap_or("")
+                    )
                 })
                 .selected(Some(shape.id) == app.selected_shape)
                 .group("Slide shapes"),
@@ -4614,7 +4643,13 @@ fn draw_presenter(app: &mut OfficeApp, text: &Text, p: &mut Painter, area: Rect,
         slide_w,
         slide_h,
     );
-    p.shadow(canvas, 12.0, Point::new(0.0, 5.0), 16.0, Color::BLACK.with_alpha(52));
+    p.shadow(
+        canvas,
+        12.0,
+        Point::new(0.0, 5.0),
+        16.0,
+        Color::BLACK.with_alpha(52),
+    );
     if let Some(slide) = app.deck.slide().cloned() {
         draw_slide_canvas(text, p, &slide, canvas, pal, false);
     }
@@ -4625,7 +4660,11 @@ fn draw_presenter(app: &mut OfficeApp, text: &Text, p: &mut Painter, area: Rect,
             "Slide {} of {}: {}. Activate for next slide",
             app.deck.current + 1,
             app.deck.slides.len(),
-            app.deck.slides.get(app.deck.current).map(|sl| sl.title()).unwrap_or_default()
+            app.deck
+                .slides
+                .get(app.deck.current)
+                .map(|sl| sl.title())
+                .unwrap_or_default()
         )),
     );
     let bar = Rect::new(area.x(), area.bottom() - bar_h, area.width(), bar_h);
@@ -4636,7 +4675,15 @@ fn draw_presenter(app: &mut OfficeApp, text: &Text, p: &mut Painter, area: Rect,
         app.deck.current + 1,
         app.deck.slides.len()
     );
-    text.draw_center(p, &label, bar.center().x, bar.center().y + 4.5, 13.0, pal.ink, true);
+    text.draw_center(
+        p,
+        &label,
+        bar.center().x,
+        bar.center().y + 4.5,
+        13.0,
+        pal.ink,
+        true,
+    );
     for (id, text_label, bx) in [
         ("act:present-prev", "Previous", bar.x() + 12.0),
         ("act:present-next", "Next", bar.center().x + 90.0),
@@ -4647,7 +4694,15 @@ fn draw_presenter(app: &mut OfficeApp, text: &Text, p: &mut Painter, area: Rect,
             p.rounded_rect(r, 8.0, pal.hover);
         }
         p.border(r, 8.0, 1.0, pal.border);
-        text.draw_center(p, text_label, r.center().x, r.center().y + 4.5, 12.5, pal.ink, false);
+        text.draw_center(
+            p,
+            text_label,
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            pal.ink,
+            false,
+        );
         app.hits.push_semantic(r, id, HitMeta::button(text_label));
     }
 }
@@ -4730,7 +4785,14 @@ fn draw_open_overlay(
                 .to_string()
         };
         for (i, line) in text.wrap(&msg, 12.5, inner_w, 3).iter().enumerate() {
-            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+            text.draw(
+                p,
+                line,
+                x,
+                card.y() + 58.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
         }
         let shown = if editing { &replacement } else { &needle };
         let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
@@ -4741,7 +4803,11 @@ fn draw_open_overlay(
             "prompt-field",
             HitMeta::button("Prompt text field").role(ui::Role::TextField),
         );
-        let placeholder = if editing { "Replacement text" } else { "Text to find" };
+        let placeholder = if editing {
+            "Replacement text"
+        } else {
+            "Text to find"
+        };
         text.draw(
             p,
             &text.fit(
@@ -5031,7 +5097,12 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
     app.hits.push_semantic(
-        Rect::new(16.0, h - chrome::status_h(), (w - 32.0).max(80.0), chrome::status_h()),
+        Rect::new(
+            16.0,
+            h - chrome::status_h(),
+            (w - 32.0).max(80.0),
+            chrome::status_h(),
+        ),
         "status",
         HitMeta::button(format!("Status: {status}"))
             .role(ui::Role::StatusBar)
@@ -5139,8 +5210,7 @@ mod tests {
         let (name, _) = app.save_payload();
         assert!(name.ends_with(".crabsheet"), "{name}");
         app.add_sheet();
-        app.sheet
-            .set(CellAddr::parse("A1").unwrap(), "second tab");
+        app.sheet.set(CellAddr::parse("A1").unwrap(), "second tab");
         let (name, payload) = app.save_payload();
         assert!(name.ends_with(".crabworkbook"), "{name}");
         let (sheets, active) = Sheet::workbook_from_own_format(&payload).unwrap();
