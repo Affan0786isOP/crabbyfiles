@@ -2016,6 +2016,56 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    if args.fstab {
+        for e in read_fstab() {
+            println!(
+                "{} {} {} {} dump={} pass={}",
+                e.spec,
+                e.mount_point,
+                e.fs_type,
+                e.options.join(","),
+                e.dump,
+                e.pass
+            );
+        }
+        return;
+    }
+    if let Some(path) = &args.table_for {
+        match probe_partition_table(path) {
+            Ok(t) => {
+                println!(
+                    "{} table{} header_crc={:?} entries_crc={:?}",
+                    t.kind,
+                    t.disk_guid
+                        .as_ref()
+                        .map(|g| format!(" {g}"))
+                        .unwrap_or_default(),
+                    t.header_crc_ok,
+                    t.entries_crc_ok
+                );
+                for w in &t.warnings {
+                    println!("warning: {w}");
+                }
+                for p in &t.partitions {
+                    println!(
+                        "#{} {} {} LBA {}..{} ({} sectors){}",
+                        p.index,
+                        p.type_name,
+                        p.name,
+                        p.first_lba,
+                        p.last_lba,
+                        p.sectors(),
+                        if p.bootable { " bootable" } else { "" }
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-diskmgr: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.once || args.json || args.actions_for.is_some() {
         let mgr = DiskManager::new();
         if args.json {
@@ -2034,6 +2084,10 @@ fn main() {
         return;
     }
 
+    let mut prefs = DiskPrefs::load();
+    if let Some(loc) = &args.locale {
+        prefs.locale = loc.clone();
+    }
     let choice = args
         .theme
         .or_else(|| {
@@ -2041,8 +2095,25 @@ fn main() {
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
+        .or_else(|| parse_theme(&prefs.theme))
         .unwrap_or(ThemeChoice::Glass);
+    prefs.theme = match choice {
+        ThemeChoice::Light => "light",
+        ThemeChoice::Dark => "dark",
+        ThemeChoice::Glass => "glass",
+    }
+    .into();
     let mut app = App::new(theme_from(choice));
+    if let Some(sel) = &prefs.selected_disk {
+        if app.mgr.snapshot.disks.iter().any(|d| &d.name == sel) {
+            app.select_disk(sel);
+        }
+    }
+    prefs.selected_disk = app.selected_disk.clone();
+    // Headless renders stay hermetic: never mutate real prefs.
+    if args.render.is_none() && std::env::var_os("CRABBY_DISKMGR_RENDER").is_none() {
+        let _ = prefs.save();
+    }
     let text = Text::load();
 
     if let Some(path) = args
