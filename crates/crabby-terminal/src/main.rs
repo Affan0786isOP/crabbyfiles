@@ -92,7 +92,7 @@ use crabby_terminal::selection::{
     paste_submits, word_range, CellPos, PaneId, Selection, SelectionMode,
 };
 use crabby_terminal::session::TabSession;
-use crabby_terminal::tabs::TabSet;
+use crabby_terminal::tabs::{sanitize_tab_title, TabSet, MAX_TABS};
 use crabby_terminal::{CELL_H, FONT_SIZE};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -209,74 +209,6 @@ fn status_h() -> f32 {
 }
 const BODY_BG: Color = Color::rgb(13, 17, 23);
 const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
-
-/// Hard cap on tabs (each is a live PTY). Mirrors the
-/// `MAX_TABS` cap in tabs.rs (PR #155, not yet in this base):
-/// main enforces it *before* spawning, so a refused tab never
-/// creates a PTY that is then silently dropped. At union,
-/// keep this pre-spawn check + notice and #155's
-/// `try_push`/`is_full` as the model-layer backstop.
-const MAX_TABS: usize = 64;
-/// Display cap for OSC titles in chrome/a11y/window title.
-const MAX_TAB_TITLE_CHARS: usize = 128;
-
-/// Sanitize a program-supplied OSC title for display.
-/// Standalone copy of the tabs.rs `sanitize_tab_title`
-/// contract (PR #155, not in this base — at union, delete
-/// this and call the library function): strips C0/C1/DEL
-/// controls, bidi overrides/isolates, zero-width and
-/// directional marks and BOM, collapses whitespace, caps at
-/// 128 chars with an ellipsis (exact-cap titles unmarked,
-/// char-boundary safe); empty falls back to the cleaned
-/// `fallback`, then to "Terminal".
-fn sanitize_tab_title(title: &str, fallback: &str) -> String {
-    fn clean(raw: &str) -> String {
-        let mut out = String::new();
-        let mut pending_space = false;
-        for ch in raw.chars() {
-            let stripped = ch.is_control()
-                || matches!(
-                    ch,
-                    '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                );
-            if stripped {
-                continue;
-            }
-            if ch.is_whitespace() {
-                pending_space = !out.is_empty();
-                continue;
-            }
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(ch);
-        }
-        out
-    }
-    let cleaned = clean(title);
-    let cleaned = if cleaned.is_empty() {
-        clean(fallback)
-    } else {
-        cleaned
-    };
-    if cleaned.is_empty() {
-        return "Terminal".to_string();
-    }
-    if cleaned.chars().count() > MAX_TAB_TITLE_CHARS {
-        let mut capped: String = cleaned.chars().take(MAX_TAB_TITLE_CHARS - 1).collect();
-        capped.push('…');
-        capped
-    } else {
-        cleaned
-    }
-}
 
 /// The title chrome shows for a tab: OSC title sanitized at
 /// the display boundary, profile label as fallback. Every
@@ -2890,32 +2822,66 @@ fn click(
     true
 }
 
+const USAGE: &str = "Crabby Terminal \u{2014} tabbed PowerShell/bash on the Crabby engine\n\
+Usage: crabby-terminal [--profile powershell|bash] [--cwd DIR] [DIR]\n\
+       crabby-terminal --import-profiles FILE\n\
+       crabby-terminal --help | --version\n\
+Session persistence: on by default (per-OS config dir);\n\
+CRABBY_TERMINAL_SESSION=<path> relocates it, =off disables it.";
+
 fn parse_args() -> (ProfileKind, PathBuf) {
     let mut profile = ProfileKind::default_for(Os::current());
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let mut positional: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
+    let fail = |msg: String| -> ! {
+        eprintln!("crabby-terminal: {msg}\n{USAGE}");
+        std::process::exit(2);
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!(
-                    "Crabby Terminal — tabbed PowerShell/bash on the Crabby engine\n\
-                     Usage: crabby-terminal [--profile powershell|bash] [--cwd DIR]"
-                );
+                println!("{USAGE}");
                 std::process::exit(0);
             }
-            "--profile" => {
+            "--version" | "-V" => {
+                println!("crabby-terminal {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--profile" => match args.next() {
+                Some(v) => match ProfileKind::parse(&v) {
+                    Some(kind) => profile = kind,
+                    None => fail(format!(
+                        "unknown profile {v:?} (expected powershell or bash)"
+                    )),
+                },
+                None => fail("--profile needs a value (powershell or bash)".into()),
+            },
+            "--cwd" => match args.next() {
+                Some(v) => cwd = PathBuf::from(v),
+                None => fail("--cwd needs a directory".into()),
+            },
+            "--" => {
                 if let Some(v) = args.next() {
-                    profile = ProfileKind::parse(&v).unwrap_or(profile);
+                    if positional.is_some() {
+                        fail("only one directory argument is accepted".into());
+                    }
+                    positional = Some(PathBuf::from(v));
                 }
             }
-            "--cwd" => {
-                if let Some(v) = args.next() {
-                    cwd = PathBuf::from(v);
-                }
+            other if other.starts_with('-') && other.len() > 1 => {
+                fail(format!("unknown option {other:?}"));
             }
-            other if !other.starts_with('-') => cwd = PathBuf::from(other),
-            _ => {}
+            other => {
+                if positional.is_some() {
+                    fail("only one directory argument is accepted".into());
+                }
+                positional = Some(PathBuf::from(other));
+            }
         }
+    }
+    if let Some(dir) = positional {
+        cwd = dir;
     }
     if !cwd.is_dir() {
         cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -2923,29 +2889,79 @@ fn parse_args() -> (ProfileKind, PathBuf) {
     (profile, cwd)
 }
 
+/// Strip controls/bidi/zero-width from imported-profile text
+/// before printing: the report goes to the user's terminal,
+/// and a hostile config must not inject escape sequences
+/// into it.
+fn cli_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+            {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn import_profiles_cli(path: &str) -> i32 {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        eprintln!("cannot read {path}");
-        return 1;
+    use std::io::Read;
+    // Bounded read: the config is untrusted input; refuse a
+    // non-regular or oversized file instead of reading it
+    // whole (a FIFO would block forever).
+    let content = (|| -> Result<String, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{path} is not a regular file"));
+        }
+        let cap = crabby_terminal::profile_import::MAX_IMPORT_BYTES;
+        let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(cap as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read {path}: {e}"))?;
+        if bytes.len() > cap {
+            return Err(format!("{path} is larger than {cap} bytes"));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{path} is not valid UTF-8"))
+    })();
+    let content = match content {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}", cli_safe(&e));
+            return 1;
+        }
     };
     let report = crabby_terminal::profile_import::import_any(path, &content);
     for p in &report.profiles {
         println!(
             "{} [{}]: {}{}",
-            p.name,
+            cli_safe(&p.name),
             p.source,
-            p.command.join(" "),
+            cli_safe(&p.command.join(" ")),
             p.cwd
                 .as_ref()
-                .map(|c| format!("  (cwd {c})"))
+                .map(|c| format!("  (cwd {})", cli_safe(c)))
                 .unwrap_or_default()
         );
     }
     if let Some(d) = &report.default_profile {
-        println!("default profile: {d}");
+        println!("default profile: {}", cli_safe(d));
     }
     for skipped in &report.skipped {
-        println!("skipped: {skipped}");
+        println!("skipped: {}", cli_safe(skipped));
     }
     println!(
         "{} profile(s) importable, {} skipped",
