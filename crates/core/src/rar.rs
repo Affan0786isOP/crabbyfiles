@@ -136,13 +136,19 @@
 //! so later matches copy filtered bytes; a custom program
 //! runs through a bounded interpreter subset (masked
 //! 256 KiB memory, flags, stack and control flow, in-place
-//! block output, static user global area; the `print`
-//! opcode, dynamic new-block output, oversized blocks and
-//! the instruction cap refuse by name). A filter block lying
+//! block output or a dynamic new block selected through the
+//! fixed global area, static user global area, and the
+//! operand-less `print` opcode as a no-op debug instruction
+//! with no host output; oversized blocks and the instruction
+//! cap refuse by name). A filter block lying
 //! wholly in a later solid entry (compressed or stored)
-//! carries over and applies there; a block overlapping an
-//! entry boundary, or never landing in a later solid entry,
-//! refuses by name rather than half-applying.
+//! carries over and applies there; a block overlapping one
+//! entry boundary buffers the earlier entry provisionally,
+//! decodes ahead into the next solid entry to complete the
+//! block, and only then CRC-verifies/returns/writes it. A
+//! block spanning multiple boundaries, or never landing in
+//! a later solid entry, refuses by name rather than
+//! half-applying.
 //! This follows the behaviour of libarchive's BSD-licensed RAR
 //! reader and Shkarin's/Pavlov's public-domain PPMd variant H;
 //! the UnRAR source was not used. PPMd fixtures are spec-built
@@ -203,8 +209,8 @@
 //! the per-file solid flag there.
 //!
 //! Honest limits: VM-filter programs outside the custom
-//! interpreter subset, a filter block overlapping an entry
-//! boundary, RAR4 compressed
+//! interpreter subset, a filter block spanning multiple
+//! entry boundaries, RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
 //! 1.5/2.x algorithms) and RAR 7.0 algorithm-version-1 entries
 //! still list with full metadata; reading one
@@ -4196,6 +4202,16 @@ struct Rar4State {
     /// block lies wholly in a later entry, with `start`
     /// relative to the next entry's first byte.
     vm_pending: Vec<VmFilter>,
+    /// A VM filter whose block starts in the previous solid
+    /// entry and ends in the next one. The previous entry is
+    /// buffered provisionally until the next entry supplies
+    /// the rest of the block; only then is it CRC-verified
+    /// and returned/written.
+    vm_overlap: Option<VmOverlap>,
+    /// Previous entries finalized by an overlap resolution
+    /// during the current entry, awaiting collection by the
+    /// read-context/session layer that buffered them.
+    vm_resolved: Vec<VmResolved>,
     /// The next entry's stream starts with a block header
     /// (true initially, after a PPMd file, and whenever the
     /// previous LZ file's end marker promised new tables;
@@ -4219,6 +4235,8 @@ impl Default for Rar4State {
             vm_programs: Vec::new(),
             vm_last_program: 0,
             vm_pending: Vec::new(),
+            vm_overlap: None,
+            vm_resolved: Vec::new(),
             need_tables: true,
         }
     }
@@ -4257,6 +4275,32 @@ struct VmFilter {
     code: Vec<u8>,
     global: Vec<u8>,
     program: usize,
+}
+
+/// A boundary-overlapping VM filter plus the provisional
+/// previous entry it will finalize. `prefix_len` is how many
+/// bytes of that entry lie inside the filter block; the rest
+/// of the block is the next entry's first bytes. Verification
+/// metadata is filled in by the entry decoder, which defers
+/// the previous entry's CRC/hash check until resolution.
+struct VmOverlap {
+    filter: VmFilter,
+    entry_bytes: Vec<u8>,
+    prefix_len: usize,
+    data_crc32: Option<u32>,
+    blake2sp: Option<[u8; 32]>,
+    encrypted: bool,
+}
+
+/// A previous entry finalized by resolving a [`VmOverlap`]
+/// during the next entry.
+struct VmResolved {
+    bytes: Vec<u8>,
+    filter_start: usize,
+    prefix_len: usize,
+    data_crc32: Option<u32>,
+    blake2sp: Option<[u8; 32]>,
+    encrypted: bool,
 }
 
 const VM_FP_DELTA: u64 = 0x1D_0E06_077D;
@@ -4559,15 +4603,19 @@ fn vm_decode(code: &[u8]) -> Vec<VmInstr> {
 /// Run a custom VM program over the filter block, in place at
 /// VM address 0 of the masked 0x40000-byte address space, with
 /// the user global data at 0x3C040 (after the 0x40-byte fixed
-/// global area) and the stack growing down from r7. This is a
-/// bounded subset, hand-fixture verified with no WinRAR
-/// interop claimed: writing the fixed global area (the
-/// dynamic new-block position/size output convention), the
+/// global area) and the stack growing down from r7. The fixed
+/// global area starts with the dynamic-output convention's
+/// new-block position (offset 0, initially 0) and size
+/// (offset 4, initially the declared block length); a program
+/// may relocate and/or resize its output anywhere in VM
+/// memory, and the selected block replaces the declared block
+/// in the output stream. This is a bounded subset,
+/// hand-fixture verified with no WinRAR interop claimed: the
 /// `print` opcode, a block over 0x3C000 bytes, and execution
 /// past 25,000,000 instructions refuse by name with no partial
 /// output. Returns the user global area after execution, so a
 /// reused program keeps its static state.
-fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8>> {
+fn run_custom_vm(out: &mut Vec<u8>, raw: &[u8], filter: &VmFilter) -> Result<Vec<u8>> {
     const MEM_SIZE: usize = 0x40000;
     const GLOBAL: usize = 0x3C000;
     const USER_GLOBAL: usize = GLOBAL + 0x40;
@@ -4586,6 +4634,7 @@ fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8
     let instrs = vm_decode(&filter.code);
     let mut mem = vec![0u8; MEM_SIZE];
     mem[..len].copy_from_slice(&raw[start..start + len]);
+    mem[GLOBAL + 4..GLOBAL + 8].copy_from_slice(&(len as u32).to_le_bytes());
     let global_len = filter.global.len().min(USER_GLOBAL_LEN);
     mem[USER_GLOBAL..USER_GLOBAL + global_len].copy_from_slice(&filter.global[..global_len]);
     let mut regs = filter.registers;
@@ -4651,11 +4700,6 @@ fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8
                 let count = if byte { 1 } else { 4 };
                 for i in 0..count {
                     let pos = (at + i) & 0x3_FFFF;
-                    if (GLOBAL..USER_GLOBAL).contains(&pos) {
-                        return Err(ArchiveError::Unsupported(
-                            "rar4 VM custom program dynamic output block (fixed global area write; interpreter subset)",
-                        ));
-                    }
                     mem[pos] = (value >> (8 * i)) as u8;
                 }
                 Ok(())
@@ -4930,12 +4974,12 @@ fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8
                 set_zs(value, &mut zf, &mut sf);
                 write(&mut mem, &mut regs, instr.a.unwrap(), byte, value)?;
             }
-            // print
-            39 => {
-                return Err(ArchiveError::Unsupported(
-                    "rar4 VM custom program print opcode (interpreter subset)",
-                ));
-            }
+            // print: operand-less debug instruction. The
+            // published architecture gives it no effect on
+            // registers, flags, memory or filter output, and
+            // archive-controlled host output would be unsafe;
+            // execute it as a no-op (still instruction-capped).
+            39 => {}
             _ => {
                 return Err(ArchiveError::Invalid(
                     "rar4 VM custom program opcode out of range",
@@ -4944,7 +4988,16 @@ fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8
         }
         ip = next;
     }
-    out[start..start + len].copy_from_slice(&mem[..len]);
+    let new_pos =
+        (u32::from_le_bytes(mem[GLOBAL..GLOBAL + 4].try_into().unwrap()) & 0x3_FFFF) as usize;
+    let new_size = u32::from_le_bytes(mem[GLOBAL + 4..GLOBAL + 8].try_into().unwrap()) as usize;
+    if new_size > MEM_SIZE || new_pos > MEM_SIZE - new_size {
+        return Err(ArchiveError::Invalid(
+            "rar4 VM custom program dynamic output block out of range",
+        ));
+    }
+    let replacement = mem[new_pos..new_pos + new_size].to_vec();
+    out.splice(start..start + len, replacement);
     Ok(mem[USER_GLOBAL..USER_GLOBAL + USER_GLOBAL_LEN].to_vec())
 }
 
@@ -4955,7 +5008,7 @@ fn run_custom_vm(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Vec<u8
 /// custom program runs through the bounded interpreter
 /// subset, whose user global area is returned for write-back
 /// to the program list (standard filters return `None`).
-fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Option<Vec<u8>>> {
+fn apply_vm_filter(out: &mut Vec<u8>, raw: &[u8], filter: &VmFilter) -> Result<Option<Vec<u8>>> {
     let (start, len) = (filter.start, filter.len);
     match filter.fingerprint {
         VM_FP_DELTA => {
@@ -5169,32 +5222,105 @@ fn apply_vm_filter(out: &mut [u8], raw: &[u8], filter: &VmFilter) -> Result<Opti
     }
 }
 
+/// After a dynamic-output filter changed the stream length,
+/// later filters declared after its input block address the
+/// shifted output; filters overlapping the block keep their
+/// declared coordinates.
+fn shift_vm_filters(filters: &mut [VmFilter], applied: &VmFilter, delta: isize) {
+    if delta == 0 {
+        return;
+    }
+    for filter in filters {
+        if filter.start >= applied.start + applied.len {
+            filter.start = (filter.start as isize + delta).max(0) as usize;
+        }
+    }
+}
+
 /// Apply pending cross-file VM filters to a stored entry's
 /// bytes: filters whose block is wholly inside run in
 /// declaration order, filters starting at or after the end
 /// carry to the next solid entry, and a block overlapping
-/// the entry boundary refuses (the earlier entry's bytes
-/// must be CRC-verified and returned before a transform
-/// spanning the boundary could run, so it is never
-/// half-applied).
-fn apply_pending_vm_filters(state: &mut Rar4State, plain: &mut [u8]) -> Result<()> {
-    let pending = std::mem::take(&mut state.vm_pending);
+/// this entry's end buffers this entry provisionally until
+/// the next solid entry completes it.
+fn apply_pending_vm_filters(state: &mut Rar4State, plain: &mut Vec<u8>) -> Result<()> {
+    if let Some(overlap) = state.vm_overlap.take() {
+        let mut combined = overlap.entry_bytes[overlap.filter.start..].to_vec();
+        combined.extend_from_slice(plain);
+        if overlap.filter.len > combined.len() {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block overlaps multiple entry boundaries",
+            ));
+        }
+        let before = combined.len();
+        let raw = combined.clone();
+        let filter = VmFilter {
+            start: 0,
+            ..overlap.filter.clone()
+        };
+        if let Some(global) = apply_vm_filter(&mut combined, &raw, &filter)? {
+            if let Some(prog) = state.vm_programs.get_mut(filter.program) {
+                prog.global = global;
+            }
+        }
+        if combined.len() < overlap.prefix_len {
+            return Err(ArchiveError::Invalid(
+                "rar4 VM filter dynamic output does not fill the previous entry",
+            ));
+        }
+        let delta = combined.len() as isize - before as isize;
+        let suffix_len = overlap.filter.len - overlap.prefix_len;
+        for pending in &mut state.vm_pending {
+            if pending.start >= suffix_len {
+                pending.start = (pending.start as isize + delta).max(0) as usize;
+            }
+        }
+        let mut resolved = overlap.entry_bytes[..overlap.filter.start].to_vec();
+        resolved.extend_from_slice(&combined[..overlap.prefix_len]);
+        *plain = combined.split_off(overlap.prefix_len);
+        state.vm_resolved.push(VmResolved {
+            bytes: resolved,
+            filter_start: overlap.filter.start,
+            prefix_len: overlap.prefix_len,
+            data_crc32: overlap.data_crc32,
+            blake2sp: overlap.blake2sp,
+            encrypted: overlap.encrypted,
+        });
+    }
+    let mut pending = std::mem::take(&mut state.vm_pending);
     let mut carry = Vec::new();
-    for mut filter in pending {
+    while !pending.is_empty() {
+        let mut filter = pending.remove(0);
         if filter.start + filter.len <= plain.len() {
+            let before = plain.len();
             let raw = plain.to_vec();
             if let Some(global) = apply_vm_filter(plain, &raw, &filter)? {
                 if let Some(prog) = state.vm_programs.get_mut(filter.program) {
                     prog.global = global;
                 }
             }
+            shift_vm_filters(
+                &mut pending,
+                &filter,
+                plain.len() as isize - before as isize,
+            );
         } else if filter.start >= plain.len() {
             filter.start -= plain.len();
             carry.push(filter);
         } else {
-            return Err(ArchiveError::Unsupported(
-                "rar4 VM filter block overlaps an entry boundary (starts inside one solid entry, ends in a later one)",
-            ));
+            if state.vm_overlap.is_some() || !pending.is_empty() {
+                return Err(ArchiveError::Unsupported(
+                    "rar4 multiple VM filters at an entry boundary",
+                ));
+            }
+            state.vm_overlap = Some(VmOverlap {
+                prefix_len: plain.len() - filter.start,
+                entry_bytes: plain.clone(),
+                filter,
+                data_crc32: None,
+                blake2sp: None,
+                encrypted: false,
+            });
         }
     }
     state.vm_pending = carry;
@@ -5219,6 +5345,11 @@ fn decompress_rar4(
     window: &[u8],
     state: &mut Rar4State,
 ) -> Result<Vec<u8>> {
+    if expected == 0 && state.vm_overlap.is_some() {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM filter block overlaps multiple entry boundaries",
+        ));
+    }
     if expected == 0 && !(state.need_tables && packed.first().is_some_and(|byte| byte & 0x80 != 0))
     {
         // An LZ end marker or padding for an empty file is
@@ -5228,8 +5359,8 @@ fn decompress_rar4(
         // bits, not a block flag.) Chain state is untouched.
         return Ok(Vec::new());
     }
-    let base = window.len();
     let total_bits = packed.len() * 8;
+    let base = std::cell::Cell::new(window.len());
     let mut out: Vec<u8> = window.to_vec();
     let mut reader = BitReader {
         data: packed,
@@ -5283,14 +5414,34 @@ fn decompress_rar4(
         }
     }
     let mut vm_filters: Vec<VmFilter> = std::mem::take(&mut state.vm_pending);
+    let mut overlap = state.vm_overlap.take();
+    let mut overlap_applied = false;
+    if let Some(overlap) = &overlap {
+        if overlap.prefix_len > window.len() {
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block overlaps an entry boundary outside the dictionary window",
+            ));
+        }
+    }
     let mut dist_cache = state.dist_cache;
     let mut last_len = state.last_len;
     let mut last_dist = state.last_dist;
     let mut last_low_offset = state.last_low_offset;
     let mut low_offset_repeats = state.low_offset_repeats;
 
+    // A declared filter may shrink its input block, so the
+    // decoded stream may temporarily exceed the final size by
+    // the lengths of filters starting inside this entry.
+    let vm_allowance = std::cell::Cell::new(
+        vm_filters
+            .iter()
+            .filter(|f| (f.start as u64) < expected)
+            .map(|f| f.len as u64)
+            .sum::<u64>()
+            + overlap.as_ref().map(|o| o.filter.len as u64).unwrap_or(0),
+    );
     let check_room = |out: &Vec<u8>, add: usize| -> Result<()> {
-        if out.len() as u64 + add as u64 > base as u64 + expected {
+        if (out.len() - base.get()) as u64 + add as u64 > expected + vm_allowance.get() {
             return Err(ArchiveError::Invalid(
                 "rar4 decoded data exceeds the unpacked size",
             ));
@@ -5335,18 +5486,61 @@ fn decompress_rar4(
         state.need_tables = true;
         return Ok(Vec::new());
     }
-    while ((out.len() - base) as u64) < expected {
+    loop {
         // Apply each declared VM filter as soon as its block
         // is fully written, so later matches copy filtered
         // bytes exactly as the encoder's dictionary held them.
+        // A dynamic-output filter may expand the stream to (or
+        // shrink it below) the final size; only then decide
+        // whether another symbol is needed.
+        if !overlap_applied {
+            if let Some(pending) = &overlap {
+                let decoded = out.len() - base.get();
+                if pending.prefix_len + decoded >= pending.filter.len {
+                    let before = out.len();
+                    let segment_start = base.get() - pending.prefix_len;
+                    let raw = out.clone();
+                    let shifted = VmFilter {
+                        start: segment_start,
+                        ..pending.filter.clone()
+                    };
+                    if let Some(global) = apply_vm_filter(&mut out, &raw, &shifted)? {
+                        if let Some(prog) = state.vm_programs.get_mut(pending.filter.program) {
+                            prog.global = global;
+                        }
+                    }
+                    let delta = out.len() as isize - before as isize;
+                    // The previous entry's final length is
+                    // fixed: its last `prefix_len` bytes are
+                    // the first bytes after the filter segment,
+                    // however dynamic output resized the block.
+                    base.set(segment_start + pending.prefix_len);
+                    let suffix_len = pending.filter.len - pending.prefix_len;
+                    for filter in &mut vm_filters {
+                        if filter.start >= suffix_len {
+                            filter.start = (filter.start as isize + delta).max(0) as usize;
+                        }
+                    }
+                    overlap_applied = true;
+                    vm_allowance.set(
+                        vm_filters
+                            .iter()
+                            .filter(|f| (f.start as u64) < expected)
+                            .map(|f| f.len as u64)
+                            .sum(),
+                    );
+                }
+            }
+        }
         while vm_filters
             .first()
-            .is_some_and(|f| f.start + f.len <= out.len() - base)
+            .is_some_and(|f| f.start + f.len <= out.len() - base.get())
         {
             let filter = vm_filters.remove(0);
+            let before = out.len();
             let raw = out.clone();
             let shifted = VmFilter {
-                start: base + filter.start,
+                start: base.get() + filter.start,
                 ..filter.clone()
             };
             if let Some(global) = apply_vm_filter(&mut out, &raw, &shifted)? {
@@ -5354,6 +5548,21 @@ fn decompress_rar4(
                     prog.global = global;
                 }
             }
+            shift_vm_filters(
+                &mut vm_filters,
+                &filter,
+                out.len() as isize - before as isize,
+            );
+            vm_allowance.set(
+                vm_filters
+                    .iter()
+                    .filter(|f| (f.start as u64) < expected)
+                    .map(|f| f.len as u64)
+                    .sum(),
+            );
+        }
+        if ((out.len() - base.get()) as u64) >= expected {
+            break;
         }
         if tables.is_none() {
             // PPMd block: symbols are bytes, except the escape
@@ -5404,10 +5613,17 @@ fn decompress_rar4(
                     for _ in 0..length {
                         bytes.push(next_symbol(model, rc)?);
                     }
-                    let write_pos = out.len() - base;
+                    let write_pos = out.len() - base.get();
                     vm_filters.push(parse_vm_descriptor(
                         flags, &bytes, write_pos, dict_size, state,
                     )?);
+                    vm_allowance.set(
+                        vm_filters
+                            .iter()
+                            .filter(|f| (f.start as u64) < expected)
+                            .map(|f| f.len as u64)
+                            .sum(),
+                    );
                 }
                 // Match: 3 offset bytes big-endian, then a
                 // length byte; distance offset+2, length+32.
@@ -5469,8 +5685,15 @@ fn decompress_rar4(
                 set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
             }
             257 => {
-                let write_pos = out.len() - base;
+                let write_pos = out.len() - base.get();
                 vm_filters.push(parse_vm_filter(&mut reader, write_pos, dict_size, state)?);
+                vm_allowance.set(
+                    vm_filters
+                        .iter()
+                        .filter(|f| (f.start as u64) < expected)
+                        .map(|f| f.len as u64)
+                        .sum(),
+                );
             }
             258 => {
                 // Repeat the last match; with no last match the
@@ -5603,7 +5826,30 @@ fn decompress_rar4(
     state.last_dist = last_dist;
     state.last_low_offset = last_low_offset;
     state.low_offset_repeats = low_offset_repeats;
-    let mut file = out.split_off(base);
+    if overlap.is_some() && !overlap_applied {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM filter block overlaps multiple entry boundaries",
+        ));
+    }
+    let mut file = out.split_off(base.get());
+    if let Some(pending) = overlap.take() {
+        let segment_start = base.get() - pending.prefix_len;
+        if out.len() < segment_start + pending.prefix_len {
+            return Err(ArchiveError::Invalid(
+                "rar4 VM filter dynamic output does not fill the previous entry",
+            ));
+        }
+        let mut resolved = pending.entry_bytes[..pending.filter.start].to_vec();
+        resolved.extend_from_slice(&out[segment_start..segment_start + pending.prefix_len]);
+        state.vm_resolved.push(VmResolved {
+            bytes: resolved,
+            filter_start: pending.filter.start,
+            prefix_len: pending.prefix_len,
+            data_crc32: pending.data_crc32,
+            blake2sp: pending.blake2sp,
+            encrypted: pending.encrypted,
+        });
+    }
     // Filters whose block completed during decode already ran
     // in-stream; any left transform ranges of this entry's
     // output in declaration order. A block lying wholly in a
@@ -5613,24 +5859,46 @@ fn decompress_rar4(
     // this entry's bytes are CRC-verified and returned before
     // the later bytes exist.
     let mut carry = Vec::new();
-    for mut filter in vm_filters {
+    while !vm_filters.is_empty() {
+        let mut filter = vm_filters.remove(0);
         if filter.start + filter.len <= file.len() {
+            let before = file.len();
             let raw = file.clone();
             if let Some(global) = apply_vm_filter(&mut file, &raw, &filter)? {
                 if let Some(prog) = state.vm_programs.get_mut(filter.program) {
                     prog.global = global;
                 }
             }
+            shift_vm_filters(
+                &mut vm_filters,
+                &filter,
+                file.len() as isize - before as isize,
+            );
         } else if filter.start >= file.len() {
             filter.start -= file.len();
             carry.push(filter);
         } else {
-            return Err(ArchiveError::Unsupported(
-                "rar4 VM filter block overlaps an entry boundary (starts inside one solid entry, ends in a later one)",
-            ));
+            if state.vm_overlap.is_some() || !vm_filters.is_empty() {
+                return Err(ArchiveError::Unsupported(
+                    "rar4 multiple VM filters at an entry boundary",
+                ));
+            }
+            state.vm_overlap = Some(VmOverlap {
+                prefix_len: file.len() - filter.start,
+                entry_bytes: file.clone(),
+                filter,
+                data_crc32: None,
+                blake2sp: None,
+                encrypted: false,
+            });
         }
     }
     state.vm_pending = carry;
+    if file.len() as u64 != expected {
+        return Err(ArchiveError::Invalid(
+            "rar4 decoded data size does not match the unpacked size",
+        ));
+    }
     Ok(file)
 }
 
@@ -5682,14 +5950,64 @@ impl SolidChain {
     }
 }
 
-/// Shared read path over an entry's fragments, decoding against
-/// (and updating) the solid `chain`; callers reading a solid
-/// entry first decode the entries before it in archive order
-/// through the same chain (see [`read_entry_in_context`]),
-/// while a non-solid entry resets the chain and reads
-/// standalone. `volumes` is the
-/// byte slice of each volume in set order (a single-element slice
-/// for a plain archive).
+/// Fill in verification metadata for a newly buffered
+/// boundary-overlapping entry, deferring its CRC/hash check
+/// until the next entry resolves it. Returns whether this
+/// entry is provisional.
+fn defer_vm_overlap(chain: &mut SolidChain, entry: &RarEntry) -> bool {
+    if let Some(overlap) = &mut chain.rar4.vm_overlap {
+        overlap.data_crc32 = entry.data_crc32;
+        overlap.blake2sp = entry.blake2sp;
+        overlap.encrypted = entry.encrypted;
+        true
+    } else {
+        false
+    }
+}
+
+/// Verify entries finalized by an overlap resolution during
+/// the current entry and patch the dictionary window's
+/// provisional tail with their final bytes. The resolved
+/// bytes stay queued for the context/session layer.
+fn verify_vm_resolved(chain: &mut SolidChain) -> Result<()> {
+    for resolved in &chain.rar4.vm_resolved {
+        if let Some(expected) = resolved.data_crc32 {
+            let actual = crc32(&resolved.bytes);
+            if actual != expected {
+                if resolved.encrypted {
+                    return Err(ArchiveError::Invalid(
+                        "wrong password or corrupt encrypted rar4 entry",
+                    ));
+                }
+                return Err(ArchiveError::CrcMismatch { expected, actual });
+            }
+        }
+        if let Some(expected) = &resolved.blake2sp {
+            verify_blake2sp(&resolved.bytes, expected, None).map_err(|e| {
+                if resolved.encrypted {
+                    ArchiveError::Invalid("wrong password or corrupt encrypted rar4 entry")
+                } else {
+                    e
+                }
+            })?;
+        }
+        if chain.window.len() >= resolved.prefix_len {
+            let start = chain.window.len() - resolved.prefix_len;
+            chain.window[start..].copy_from_slice(&resolved.bytes[resolved.filter_start..]);
+        }
+    }
+    Ok(())
+}
+
+/// Shared read path over an entry's fragments, decoding
+/// against (and updating) the solid `chain`; callers reading
+/// a solid entry first decode the entries before it in
+/// archive order through the same chain (see
+/// [`read_entry_in_context`]), while a non-solid entry resets
+/// the chain and reads standalone. `volumes` is the byte
+/// slice of each volume in set order (a single-element slice
+/// for a plain archive). The entry is absorbed into the
+/// chain window only after its CRC/hash verifies.
 fn decode_entry_with_chain(
     volumes: &[&[u8]],
     entry: &RarEntry,
@@ -5703,12 +6021,17 @@ fn decode_entry_with_chain(
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
     }
     if !entry.solid {
-        if !chain.rar4.vm_pending.is_empty() {
+        if !chain.rar4.vm_pending.is_empty() || chain.rar4.vm_overlap.is_some() {
             return Err(ArchiveError::Unsupported(
                 "rar4 VM filter block never lands in a later solid entry",
             ));
         }
         *chain = SolidChain::default();
+    }
+    if entry.is_rar5 && chain.rar4.vm_overlap.is_some() {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM filter block overlaps an entry boundary before a RAR5 entry",
+        ));
     }
     // Header-detectable refusals a password cannot help with
     // (unknown method/version, malformed/pre-AES/saltless
@@ -5817,15 +6140,24 @@ fn decode_entry_with_chain(
             };
             if entry.method == 0 {
                 apply_pending_vm_filters(&mut chain.rar4, &mut plain)?;
-            }
-            if let Some(expected) = entry.data_crc32 {
-                if crc32(&plain) != expected {
-                    // No password-check value in RAR4: a CRC
-                    // failure after decryption is a wrong
-                    // password or corruption, never data.
+                if plain.len() as u64 != entry.size {
                     return Err(ArchiveError::Invalid(
-                        "wrong password or corrupt encrypted rar4 entry",
+                        "rar4 stored entry size does not match the unpacked size after VM filters",
                     ));
+                }
+            }
+            verify_vm_resolved(chain)?;
+            let deferred = defer_vm_overlap(chain, entry);
+            if !deferred {
+                if let Some(expected) = entry.data_crc32 {
+                    if crc32(&plain) != expected {
+                        // No password-check value in RAR4: a CRC
+                        // failure after decryption is a wrong
+                        // password or corruption, never data.
+                        return Err(ArchiveError::Invalid(
+                            "wrong password or corrupt encrypted rar4 entry",
+                        ));
+                    }
                 }
             }
             chain.absorb(entry, &plain);
@@ -5976,15 +6308,24 @@ fn decode_entry_with_chain(
     };
     if entry.method == 0 && !entry.is_rar5 {
         apply_pending_vm_filters(&mut chain.rar4, &mut bytes)?;
-    }
-    if let Some(expected) = entry.data_crc32 {
-        let actual = crc32(&bytes);
-        if actual != expected {
-            return Err(ArchiveError::CrcMismatch { expected, actual });
+        if !entry.unknown_size && bytes.len() as u64 != entry.size {
+            return Err(ArchiveError::Invalid(
+                "rar4 stored entry size does not match the unpacked size after VM filters",
+            ));
         }
     }
-    if let Some(expected) = &entry.blake2sp {
-        verify_blake2sp(&bytes, expected, None)?;
+    verify_vm_resolved(chain)?;
+    let deferred = defer_vm_overlap(chain, entry);
+    if !deferred {
+        if let Some(expected) = entry.data_crc32 {
+            let actual = crc32(&bytes);
+            if actual != expected {
+                return Err(ArchiveError::CrcMismatch { expected, actual });
+            }
+        }
+        if let Some(expected) = &entry.blake2sp {
+            verify_blake2sp(&bytes, expected, None)?;
+        }
     }
     chain.absorb(entry, &bytes);
     Ok(bytes)
@@ -6042,19 +6383,48 @@ fn read_entry_in_context(
         index
     };
     let mut chain = SolidChain::default();
-    let mut result = Vec::new();
-    for entry in &entries[start..=index] {
-        if entry.is_dir || entry.link_target.is_some() {
+    let mut results: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut previous_data = None;
+    let mut i = start;
+    // Decode through the target, and one entry further when
+    // a VM filter block overlaps the target's end: the target
+    // is buffered provisionally until that entry completes
+    // the block and its CRC verifies.
+    while i < entries.len() && (i <= index || chain.rar4.vm_overlap.is_some()) {
+        let entry = &entries[i];
+        if i != index && (entry.is_dir || entry.link_target.is_some()) {
+            i += 1;
             continue;
         }
-        result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+        let bytes = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+        for resolved in chain.rar4.vm_resolved.drain(..) {
+            if let Some(previous) = previous_data {
+                if let Some(slot) = results.iter_mut().find(|(at, _)| *at == previous) {
+                    slot.1 = resolved.bytes;
+                } else {
+                    results.push((previous, resolved.bytes));
+                }
+            }
+        }
+        results.push((i, bytes));
+        previous_data = Some(i);
+        i += 1;
+    }
+    if chain.rar4.vm_overlap.is_some() {
+        return Err(ArchiveError::Unsupported(
+            "rar4 VM filter block overlaps an entry boundary with no later solid entry",
+        ));
     }
     if index == last_data_entry(entries) && !chain.rar4.vm_pending.is_empty() {
         return Err(ArchiveError::Unsupported(
             "rar4 VM filter block never lands in a later solid entry",
         ));
     }
-    Ok(result)
+    Ok(results
+        .into_iter()
+        .find(|(at, _)| *at == index)
+        .map(|(_, bytes)| bytes)
+        .unwrap_or_default())
 }
 
 /// Read session over one entry list: the solid chain state
@@ -6071,7 +6441,11 @@ fn read_entry_in_context(
 struct RarReadSession {
     chain: SolidChain,
     decoded_through: Option<usize>,
-    last: Option<(usize, Vec<u8>)>,
+    last_data: Option<usize>,
+    /// Finalized bytes for the most recent reads, including
+    /// an entry decoded ahead to resolve a boundary-overlap
+    /// filter in its predecessor.
+    cache: Vec<(usize, Vec<u8>)>,
     password_fingerprint: Option<[u8; 32]>,
 }
 
@@ -6092,11 +6466,10 @@ impl RarReadSession {
             self.reset();
             self.password_fingerprint = fingerprint;
         }
-        if let Some((at, bytes)) = &self.last {
-            if *at == index {
-                return Ok(bytes.clone());
-            }
+        if let Some((_, bytes)) = self.cache.iter().find(|(at, _)| *at == index) {
+            return Ok(bytes.clone());
         }
+        self.cache.retain(|(at, _)| *at >= index);
         let target = &entries[index];
         let start = if !target.solid {
             // Non-solid reads reset the chain in
@@ -6109,6 +6482,8 @@ impl RarReadSession {
             through + 1
         } else {
             self.chain = SolidChain::default();
+            self.cache.clear();
+            self.last_data = None;
             (0..=index)
                 .rev()
                 .find(|&i| {
@@ -6116,18 +6491,39 @@ impl RarReadSession {
                 })
                 .unwrap_or(0)
         };
-        let mut result = Vec::new();
-        for (i, entry) in entries.iter().enumerate().take(index + 1).skip(start) {
+        let mut i = start;
+        while i < entries.len() && (i <= index || self.chain.rar4.vm_overlap.is_some()) {
+            let entry = &entries[i];
             if i != index && (entry.is_dir || entry.link_target.is_some()) {
+                i += 1;
                 continue;
             }
-            match decode_entry_with_chain(volumes, entry, password, &mut self.chain) {
-                Ok(bytes) => result = bytes,
+            let bytes = match decode_entry_with_chain(volumes, entry, password, &mut self.chain) {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     self.reset();
                     return Err(err);
                 }
+            };
+            for resolved in self.chain.rar4.vm_resolved.drain(..) {
+                if let Some(previous) = self.last_data {
+                    if let Some(slot) = self.cache.iter_mut().find(|(at, _)| *at == previous) {
+                        slot.1 = resolved.bytes;
+                    } else {
+                        self.cache.push((previous, resolved.bytes));
+                    }
+                }
             }
+            self.cache.push((i, bytes));
+            self.last_data = Some(i);
+            self.decoded_through = Some(i);
+            i += 1;
+        }
+        if self.chain.rar4.vm_overlap.is_some() {
+            self.reset();
+            return Err(ArchiveError::Unsupported(
+                "rar4 VM filter block overlaps an entry boundary with no later solid entry",
+            ));
         }
         if index == last_data_entry(entries) && !self.chain.rar4.vm_pending.is_empty() {
             self.reset();
@@ -6135,9 +6531,12 @@ impl RarReadSession {
                 "rar4 VM filter block never lands in a later solid entry",
             ));
         }
-        self.decoded_through = Some(index);
-        self.last = Some((index, result.clone()));
-        Ok(result)
+        Ok(self
+            .cache
+            .iter()
+            .find(|(at, _)| *at == index)
+            .map(|(_, bytes)| bytes.clone())
+            .unwrap_or_default())
     }
 }
 
@@ -6192,6 +6591,15 @@ pub fn read_rar_entry_with_password(
     }
     let mut chain = SolidChain::default();
     let result = decode_entry_with_chain(&[data], entry, password, &mut chain)?;
+    if chain.rar4.vm_overlap.is_some() {
+        // The entry is provisional until the next solid entry
+        // completes the overlapping filter block.
+        let entries = parse_entries(data, password)?;
+        let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
+            "rar4 VM filter block overlaps an entry boundary with no later solid entry",
+        ))?;
+        return read_entry_in_context(&[data], &entries, index, password);
+    }
     if !chain.rar4.vm_pending.is_empty() {
         // A cross-file filter block is pending: fine only
         // when a later solid entry in this archive can land
@@ -6257,6 +6665,13 @@ pub fn read_rar_entry_volumes_with_password(
     }
     let mut chain = SolidChain::default();
     let result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+    if chain.rar4.vm_overlap.is_some() {
+        let entries = list_rar_volumes_with_password(volumes, password)?;
+        let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
+            "rar4 VM filter block overlaps an entry boundary with no later solid entry",
+        ))?;
+        return read_entry_in_context(volumes, &entries, index, password);
+    }
     if !chain.rar4.vm_pending.is_empty() {
         let lands = list_rar_volumes_with_password(volumes, password)
             .ok()
@@ -10125,13 +10540,13 @@ mod tests {
             Err(ArchiveError::Invalid(_))
         ));
 
-        // VM filter symbol with a custom program descriptor:
-        // honest Unsupported naming the program kind.
+        // VM filter symbol with a custom print-only program:
+        // print is a no-op and the byte passes through.
         let table = rar4_table_lengths();
         let mut w = BitWriter::default();
         rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
         w.code(&rar4_main_lengths(), 257);
-        for byte in vm_descriptor_custom() {
+        for byte in vm_descriptor_print() {
             w.bits(u32::from(byte), 8);
         }
         w.code(&rar4_main_lengths(), usize::from(b'f'));
@@ -10142,14 +10557,11 @@ mod tests {
             b"f",
         ))]);
         let entries = list_rar(&data).unwrap();
-        assert!(matches!(
-            read_rar_entry(&data, &entries[0]),
-            Err(ArchiveError::Unsupported(_))
-        ));
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"f");
         let dest = std::env::temp_dir().join(format!("crabby-rar4-filt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
-        assert!(extract_rar(&data, &dest).is_err());
-        assert!(!dest.join("filt.bin").exists());
+        extract_rar(&data, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("filt.bin")).unwrap(), b"f");
         let _ = fs::remove_dir_all(&dest);
 
         // Garbage, truncated and size-lying streams are Invalid,
@@ -10495,10 +10907,9 @@ mod tests {
         out
     }
 
-    /// Descriptor for a custom program outside the
-    /// interpreter subset: a lone `print` opcode (39), which
-    /// must refuse by name.
-    fn vm_descriptor_custom() -> Vec<u8> {
+    /// Descriptor for a custom program consisting of a lone
+    /// `print` opcode (39), executed as a no-op.
+    fn vm_descriptor_print() -> Vec<u8> {
         // print: 1 flag bit + 5-bit (39 + 24), padded.
         vm_descriptor_program(&[0b1111_1100], 1)
     }
@@ -10581,11 +10992,11 @@ mod tests {
         // Delta, 2 channels: grouped source de-interleaves
         // with a running subtraction per channel.
         let raw = [10u8, 5, 20, 7];
-        let mut out = [0u8; 4];
+        let mut out = vec![0u8; 4];
         let mut f = filter(VM_FP_DELTA, [2, 0, 0, 0, 4, 0, 0, 0]);
         f.len = 4;
         apply_vm_filter(&mut out, &raw, &f).unwrap();
-        assert_eq!(out, [246, 236, 241, 229]);
+        assert_eq!(out, vec![246, 236, 241, 229]);
         // E8: stored absolute address converts back relative
         // to the call position; a negative stored address
         // gains the file size.
@@ -10607,21 +11018,21 @@ mod tests {
         // into red/blue; expected values hand-derived from
         // the predictor.
         let raw = [10u8, 20, 30, 40, 1, 2, 3, 4, 5, 6, 7, 8];
-        let mut out = [0u8; 12];
+        let mut out = vec![0u8; 12];
         let mut f = filter(VM_FP_RGB, [6, 0, 0, 0, 12, 0, 0, 0]);
         f.len = 12;
         apply_vm_filter(&mut out, &raw, &f).unwrap();
         assert_eq!(
             out,
-            [245, 255, 250, 223, 253, 242, 190, 250, 232, 146, 246, 220]
+            vec![245, 255, 250, 223, 253, 242, 190, 250, 232, 146, 246, 220]
         );
         // Audio, one channel: predictor starts at zero.
         let raw = [10u8, 20];
-        let mut out = [0u8; 2];
+        let mut out = vec![0u8; 2];
         let mut f = filter(VM_FP_AUDIO, [1, 0, 0, 0, 2, 0, 0, 0]);
         f.len = 2;
         apply_vm_filter(&mut out, &raw, &f).unwrap();
-        assert_eq!(out, [246, 226]);
+        assert_eq!(out, vec![246, 226]);
         // Itanium: hand-built IA-64 bundles. Template 0x16
         // (mask 7) lets all three slots branch; a slot with
         // type field 5 has its 20-bit offset reduced by the
@@ -10671,7 +11082,7 @@ mod tests {
         let mut f = filter(VM_FP_ITANIUM, [0; 8]);
         f.len = 20;
         assert!(matches!(
-            apply_vm_filter(&mut [0u8; 20], &[0u8; 20], &f),
+            apply_vm_filter(&mut vec![0u8; 20], &[0u8; 20], &f),
             Err(ArchiveError::Invalid(_))
         ));
         // A custom program with no retained code refuses by
@@ -10679,7 +11090,7 @@ mod tests {
         let mut f = filter(0x1234, [0; 8]);
         f.len = 4;
         assert_unsupported(
-            apply_vm_filter(&mut [0u8; 4], &[0u8; 4], &f),
+            apply_vm_filter(&mut vec![0u8; 4], &[0u8; 4], &f),
             "without retained code",
         );
     }
@@ -10749,38 +11160,87 @@ mod tests {
         assert_eq!(out, [7, 0, 0, 0, 42, 0, 0, 0]);
         assert_eq!(global[0], 42);
 
-        // Outside the subset, refusals name the feature and
-        // write nothing: print, and a fixed-global-area
-        // (dynamic output) write.
+        // `print` is an operand-less no-op: it preserves
+        // registers and flags, emits no host output, and
+        // execution continues with the transform.
+        //   mov r0,#0 / cmp r0,#0 / print / jz ok /
+        //   movb [#0],#0x78 / ok: xorb [r0],#0x5A / print / ret
         let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.reg(0);
+        asm.imm(0);
+        asm.op(1, false);
+        asm.reg(0);
+        asm.imm(0);
         asm.op(39, false);
+        asm.op(4, false);
+        asm.imm(5);
+        asm.op(0, true);
+        asm.mem_direct(0);
+        asm.imm(0x78);
+        asm.op(9, true);
+        asm.mem_reg(0);
+        asm.imm(0x5A);
+        asm.op(39, false);
+        asm.op(22, false);
+        let (out, _) = run(asm.finish(), b"a", Vec::new());
+        assert_eq!(out, b";");
         let filter = VmFilter {
             fingerprint: 0x1234,
             start: 0,
             len: 1,
             registers: [0, 0, 0, 0x3C000, 1, 0, 0, 0x40000],
-            code: asm.finish(),
+            code: Vec::new(),
             global: Vec::new(),
             program: 0,
         };
-        assert_unsupported(
-            apply_vm_filter(&mut [9u8; 1], &[9u8; 1], &filter),
-            "print opcode",
-        );
+        // Dynamic output: relocate the new block to 0x1000
+        // and expand a 1-byte input block to "xyz" through
+        // the fixed global position/size slots.
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.mem_direct(0x1000);
+        asm.imm(0x007A_7978);
+        asm.op(0, false);
+        asm.mem_direct(0x3C000);
+        asm.imm(0x1000);
+        asm.op(0, false);
+        asm.mem_direct(0x3C004);
+        asm.imm(3);
+        asm.op(22, false);
+        let (out, _) = run(asm.finish(), b"a", Vec::new());
+        assert_eq!(out, b"xyz");
+        // Dynamic output can also shrink in place: the
+        // position slot defaults to 0, only the size changes.
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.mem_direct(0x3C004);
+        asm.imm(2);
+        asm.op(22, false);
+        let (out, _) = run(asm.finish(), b"abcd", Vec::new());
+        assert_eq!(out, b"ab");
+        // An out-of-range dynamic block is invalid and
+        // writes nothing.
         let mut asm = VmAsm(BitWriter::default());
         asm.op(0, false);
         asm.mem_direct(0x3C000);
-        asm.imm(1);
+        asm.imm(0x3_FFFE);
+        asm.op(0, false);
+        asm.mem_direct(0x3C004);
+        asm.imm(4);
+        asm.op(22, false);
         let filter = VmFilter {
             code: asm.finish(),
             ..filter
         };
-        let mut out = [9u8; 1];
-        assert_unsupported(
+        let mut out = vec![9u8; 1];
+        assert!(matches!(
             apply_vm_filter(&mut out, &[9u8; 1], &filter),
-            "dynamic output",
-        );
-        assert_eq!(out, [9]);
+            Err(ArchiveError::Invalid(
+                "rar4 VM custom program dynamic output block out of range"
+            ))
+        ));
+        assert_eq!(out, vec![9]);
 
         // Archive level: a hand-assembled custom program in
         // the LZ stream transforms the following byte.
@@ -10800,6 +11260,52 @@ mod tests {
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"a;");
+
+        // Archive-level dynamic expansion: a 1-byte block
+        // becomes "xyz", reaching the unpacked size with no
+        // further symbols.
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.mem_direct(0x1000);
+        asm.imm(0x007A_7978);
+        asm.op(0, false);
+        asm.mem_direct(0x3C000);
+        asm.imm(0x1000);
+        asm.op(0, false);
+        asm.mem_direct(0x3C004);
+        asm.imm(3);
+        asm.op(22, false);
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b00, 2); // literal 'a'
+        writer.bits(0b10, 2); // VM filter over the next byte
+        for byte in vm_descriptor_program(&asm.finish(), 1) {
+            writer.bits(u32::from(byte), 8);
+        }
+        writer.bits(0b00, 2); // literal 'a', replaced by "xyz"
+        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"axyz");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"axyz");
+
+        // Archive-level dynamic shrink: a 2-byte block
+        // becomes 1 byte, then decoding continues.
+        let mut asm = VmAsm(BitWriter::default());
+        asm.op(0, false);
+        asm.mem_direct(0x3C004);
+        asm.imm(1);
+        asm.op(22, false);
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b10, 2); // VM filter over the first 2 bytes
+        for byte in vm_descriptor_program(&asm.finish(), 2) {
+            writer.bits(u32::from(byte), 8);
+        }
+        writer.bits(0b00, 2);
+        writer.bits(0b00, 2);
+        writer.bits(0b00, 2);
+        let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"aa");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"aa");
     }
 
     /// Test-only PPMd encoder mirroring `decode_symbol`'s
@@ -11113,8 +11619,11 @@ mod tests {
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b";");
 
-        // A block overlapping the entry boundary refuses by
-        // name and extraction writes nothing.
+        // A block overlapping the entry boundary buffers the
+        // first entry provisionally, decodes ahead into the
+        // second to complete the block, then CRC-verifies and
+        // returns the finalized first entry. The xor program
+        // transforms only the block's first byte.
         let overlap = {
             let mut writer = rar4_minimal_lz_block();
             writer.bits(0b10, 2); // VM filter at offset 0, len 2
@@ -11130,15 +11639,80 @@ mod tests {
         let mut spec2 = rar4_compressed_spec(b"second.txt", &second, b"a");
         spec2.flags |= LHD_SOLID;
         let data = rar4_archive(&[
-            rar4_file(&rar4_compressed_spec(b"first.txt", &overlap, b"a")),
+            rar4_file(&rar4_compressed_spec(b"first.txt", &overlap, b";")),
             rar4_file(&spec2),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b";");
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b"a");
+        // Through a read session, reading the first entry
+        // decodes ahead and caches the second.
+        let set =
+            RarVolumeSet::from_single_volume("overlap.rar".into(), data.clone(), None).unwrap();
+        assert_eq!(set.read_entry(0).unwrap(), b";");
+        assert_eq!(set.read_entry(1).unwrap(), b"a");
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar-vm-overlap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar(&data, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("first.txt")).unwrap(), b";");
+        assert_eq!(fs::read(dest.join("second.txt")).unwrap(), b"a");
+        let _ = fs::remove_dir_all(&dest);
+
+        // The overlapping block can also land in a stored
+        // solid entry.
+        let mut stored = rar4_stored(b"second.txt", b"a");
+        stored.flags = LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"first.txt", &overlap, b";")),
+            rar4_file(&stored),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b";");
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b"a");
+
+        // With no later solid entry, the overlapping block
+        // refuses by name and extraction writes nothing.
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"first.txt",
+            &overlap,
+            b";",
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "overlaps an entry boundary with no later solid entry",
+        );
+        assert_extract_writes_nothing(&data, "rar4-vm-overlap", "overlaps an entry boundary");
+
+        // A block spanning multiple entry boundaries refuses
+        // precisely rather than buffering indefinitely.
+        let overlap3 = {
+            let mut writer = rar4_minimal_lz_block();
+            writer.bits(0b10, 2); // VM filter at offset 0, len 3
+            for byte in vm_descriptor_program(&xor_code, 3) {
+                writer.bits(u32::from(byte), 8);
+            }
+            writer.bits(0b00, 2);
+            writer.bits(0b01, 2);
+            writer.bits(0, 1);
+            writer.bits(1, 1);
+            writer.bytes
+        };
+        let mut spec2 = rar4_compressed_spec(b"second.txt", &second, b"a");
+        spec2.flags |= LHD_SOLID;
+        let mut spec3 = rar4_compressed_spec(b"third.txt", &second, b"a");
+        spec3.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"first.txt", &overlap3, b";")),
+            rar4_file(&spec2),
+            rar4_file(&spec3),
         ]);
         let entries = list_rar(&data).unwrap();
         assert_unsupported(
             read_rar_entry(&data, &entries[0]),
-            "overlaps an entry boundary",
+            "overlaps multiple entry boundaries",
         );
-        assert_extract_writes_nothing(&data, "rar4-vm-overlap", "overlaps an entry boundary");
 
         // A pending block with no later solid entry refuses
         // at the end of the archive, writing nothing.
@@ -11179,12 +11753,12 @@ mod tests {
 
         // VM-filter command after a literal, carrying a
         // well-formed descriptor for a custom (non-standard)
-        // program: refused by name, the literal is never
-        // returned as partial output.
+        // print-only program: `print` is a no-op, so the
+        // filtered byte passes through unchanged.
         let mut writer = rar4_minimal_lz_block();
         writer.bits(0b00, 2); // literal 'a'
         writer.bits(0b10, 2); // VM filter command
-        for byte in vm_descriptor_custom() {
+        for byte in vm_descriptor_print() {
             writer.bits(u32::from(byte), 8);
         }
         writer.bits(0b00, 2); // literal 'a'
@@ -11194,8 +11768,7 @@ mod tests {
             rar4_file(&spec),
         ]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "print opcode");
-        assert_extract_writes_nothing(&data, "rar4-vm", "print opcode");
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b"aa");
 
         // A PPMd empty entry carrying its escape EOF marker
         // (order 2, 1 MiB) decodes to empty; a bare PPMd flag
