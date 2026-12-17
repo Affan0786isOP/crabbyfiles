@@ -64,6 +64,8 @@
 //!   crabby-shell settings list [category] | get <id> |
 //!     set <id> <value> [--confirm] |
 //!     reset [id|category:Name] [--confirm] | --json
+//!   crabby-shell settings export [path] | import <path> [--confirm] |
+//!     history [n] | reset-all [--confirm] | applets [query]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -81,6 +83,7 @@ use crabby_shell::settings::{
     self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
     Snapshot,
 };
+use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_registry;
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
@@ -799,6 +802,15 @@ impl Shell {
         action: Action,
         choice_value: Option<String>,
     ) {
+        // Control Panel applets activate (deep-link / sibling
+        // launch / honest refusal); they never store a
+        // "requested" override like other extension buttons.
+        if action == Action::Press {
+            if let Some(applet_id) = row.id.strip_prefix("ext.control_applets.") {
+                self.activate_control_applet(applet_id, &row.label);
+                return;
+            }
+        }
         self.pending_confirm = Some(PendingConfirm {
             id: row.id.clone(),
             action,
@@ -807,6 +819,47 @@ impl Shell {
             reset_category: None,
             ext_row: Some(row.clone()),
         });
+    }
+
+    fn activate_control_applet(&mut self, applet_id: &str, label: &str) {
+        // Record recent/favourites state for every activation
+        // attempt that resolves to a real plan.
+        let activation = settings_bundle::activate_applet(applet_id);
+        if !matches!(activation, AppletActivation::Unavailable(_)) {
+            let cfg = settings::load_config_file();
+            let mut state = settings_bundle::load_applet_state(&cfg);
+            if state.record_launch(applet_id).is_ok() {
+                let _ = settings::write_config_merged(
+                    &settings_bundle::applet_state_config(&state),
+                );
+            }
+            let _ = settings_bundle::record_history(
+                &format!("ext.control_applets.{applet_id}"),
+                "opened",
+            );
+        }
+        self.status = match activation {
+            AppletActivation::OpenCategory(cat) => {
+                self.category = cat;
+                self.settings_query.clear();
+                self.settings_scroll = 0;
+                format!("{label}: {}", settings_bundle::category_label(cat, Lang::from_id(&self.settings.language)))
+            }
+            AppletActivation::LaunchSibling { program, args } => {
+                let exec = if args.is_empty() {
+                    program.clone()
+                } else {
+                    format!("{program} {}", args.join(" "))
+                };
+                self.launch(label, &exec);
+                format!("Opening {label} ({program})")
+            }
+            AppletActivation::Collection { filter } => {
+                self.settings_query = filter.to_string();
+                format!("{label}: showing {filter}")
+            }
+            AppletActivation::Unavailable(why) => why,
+        };
     }
 
     /// Open a deep-link: switch category, clear search, scroll the
@@ -4964,10 +5017,11 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     p.rounded_rect(lay.search, 10.0, pal.card);
     p.border(lay.search, 10.0, 1.0, pal.border);
     let searching = !shell.settings_query.trim().is_empty();
+    let lang = Lang::from_id(&shell.settings.language);
     let q = if searching {
         shell.settings_query.as_str()
     } else {
-        "Search settings..."
+        settings_bundle::chrome(Chrome::SearchPlaceholder, lang)
     };
     os::draw_tray_glyph(
         p,
@@ -4986,12 +5040,16 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     );
     let count = if searching {
         format!(
-            "{} result{}",
+            "{} {}",
             rows.len(),
-            if rows.len() == 1 { "" } else { "s" }
+            settings_bundle::chrome(Chrome::Results, lang)
         )
     } else {
-        format!("{} settings", rows.len())
+        format!(
+            "{} {}",
+            rows.len(),
+            settings_bundle::chrome(Chrome::SettingsCount, lang)
+        )
     };
     text.draw(
         p,
@@ -5004,7 +5062,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     if rows.is_empty() {
         text.draw(
             p,
-            "No settings match your search.",
+            settings_bundle::chrome(Chrome::NoResults, lang),
             lay.detail_x + 16.0,
             lay.search.bottom() + 44.0,
             15.0,
@@ -5064,7 +5122,11 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         let label_size = if compact { 13.0 } else { 14.5 };
         text.draw(
             p,
-            cat.label(),
+            &text.fit(
+                settings_bundle::category_label(*cat, lang),
+                label_size,
+                r.width() - 50.0,
+            ),
             r.x() + 42.0,
             r.center().y + label_size * 0.36,
             label_size,
@@ -6531,6 +6593,152 @@ fn settings_cli(args: &[String]) -> i32 {
                 2
             }
         },
+        Some("export") => {
+            let text = settings_bundle::export_text(&settings::load_config_file());
+            match args.get(1) {
+                Some(path) => match std::fs::write(path, &text) {
+                    Ok(()) => {
+                        println!(
+                            "{}",
+                            settings_bundle::chrome(
+                                Chrome::ExportDone,
+                                Lang::from_id(&api.settings.language)
+                            )
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("could not write export: {e}");
+                        1
+                    }
+                },
+                None => {
+                    print!("{text}");
+                    0
+                }
+            }
+        }
+        Some("import") => match args.get(1) {
+            Some(path) => {
+                let text = match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("could not read import: {e}");
+                        return 1;
+                    }
+                };
+                let current = settings::load_config_file();
+                match settings_bundle::import_preview(&current, &text) {
+                    Ok(preview) => {
+                        println!(
+                            "import preview: {} changed, {} unchanged, {} refused (sensitive)",
+                            preview.changed.len(),
+                            preview.unchanged,
+                            preview.refused.len()
+                        );
+                        for k in &preview.changed {
+                            println!("  change {k}");
+                        }
+                        for k in &preview.refused {
+                            println!("  refuse {k}");
+                        }
+                        if !confirmed {
+                            println!("re-run with --confirm to apply");
+                            return 0;
+                        }
+                        match settings_bundle::import_apply(&current, &text) {
+                            Ok((merged, applied)) => {
+                                match settings::write_config_document(&merged) {
+                                    Ok(()) => {
+                                        let _ = settings_bundle::record_history(
+                                            "settings.import",
+                                            &format!("{} keys", applied.changed.len()),
+                                        );
+                                        println!(
+                                            "imported {} setting(s)",
+                                            applied.changed.len()
+                                        );
+                                        0
+                                    }
+                                    Err(e) => {
+                                        eprintln!("could not save settings: {e}");
+                                        1
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("{e}");
+                                1
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                }
+            }
+            None => {
+                eprintln!("usage: crabby-shell settings import <path> [--confirm]");
+                2
+            }
+        },
+        Some("history") => {
+            let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(20);
+            for e in settings_bundle::recent_history(n.min(200)) {
+                println!("{}\t{}\t{}", e.unix_secs, e.id, e.value);
+            }
+            0
+        }
+        Some("reset-all") => {
+            if !confirmed {
+                println!("reset-all clears every category and extension override; re-run with --confirm");
+                return 0;
+            }
+            let mut cfg = settings::load_config_file();
+            let ext = settings_bundle::reset_ext_overrides(&mut cfg);
+            match settings::write_config_document(&cfg)
+                .and_then(|()| api.reset(None, true).map_err(std::io::Error::other))
+                .and_then(|_| api.settings.save())
+            {
+                Ok(()) => {
+                    let _ = settings_bundle::record_history(
+                        "settings.reset_all",
+                        &format!("{ext} ext overrides cleared"),
+                    );
+                    println!("all settings reset ({ext} extension override(s) cleared)");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("could not reset settings: {e}");
+                    1
+                }
+            }
+        }
+        Some("applets") => {
+            let query = args.get(1).copied().unwrap_or("");
+            let state = settings_bundle::load_applet_state(&settings::load_config_file());
+            for a in crabby_shell::settings_control_applets::icon_view() {
+                if !query.is_empty()
+                    && !settings_bundle::fold(a.name).contains(&settings_bundle::fold(query))
+                    && !a.id.contains(query)
+                {
+                    continue;
+                }
+                println!(
+                    "{}\t{}\t{}{}",
+                    a.id,
+                    a.name,
+                    a.status.label(),
+                    if state.favourites.contains(a.id) {
+                        "\tfavourite"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            0
+        }
         Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
             Ok(status) => match api.settings.save() {
                 Ok(()) => {
@@ -6549,7 +6757,7 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         _ => {
             eprintln!(
-                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | pages | search <query> | --json"
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | reset-all [--confirm] | applets [query] | pages | search <query> | --json"
             );
             2
         }

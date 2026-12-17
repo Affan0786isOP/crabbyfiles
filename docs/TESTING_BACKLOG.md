@@ -455,6 +455,21 @@ app, the testing still owed before the app can be called done.
       typed-phrase destructive confirmation for agent actions
 - [ ] Backend rule-reorder apply design (analysis-only today)
 
+## Settings / Control Panel bundle (2026-12-17, chief)
+
+- [ ] End gate: fmt, crabby-shell + crabby-agent + foundation
+      tests, workspace check, Light/Dark/Glass screenshots
+      (i18n-es sidebar, search, control-panel applets), gallery
+      recount exact
+- [ ] Real Windows/Mac/Linux: applet sibling launches, deep-link
+      category switches, export/import round-trip on a real
+      profile, history file permissions
+- [ ] Per-module row-body i18n beyond category/chrome labels
+      (es/fr/de/pt landed; hi/ja/ar/ru/zh/ko/it/nl/pl/tr/uk/id
+      catalogues still owed, English fallback today)
+- [ ] Screen-reader pass (Orca/UIA/VoiceOver) over Settings
+      sidebar/search/applet rows; keyboard-only applet activation
+
 ## Shared platform (chief lane, shared duty)
 
 - [ ] Full workspace test suite + gallery recount at each
