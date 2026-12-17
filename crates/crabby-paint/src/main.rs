@@ -4195,7 +4195,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -4401,6 +4401,37 @@ fn main() {
         app.status =
             "IME composing: preedit underlined, clause highlighted, candidates below; commit inserts, Esc cancels composition."
                 .into();
+    }
+    if args.view == "gradient" {
+        // Radial gradient applied through the same
+        // gradient_fill path a Gradient-tool drag commits,
+        // primary to secondary colour over the sky.
+        app.tool = Tool::Gradient;
+        app.gradient_radial = true;
+        app.color = 0xfff7_c948;
+        app.color2 = 0xff1d_4e89;
+        let sel = Selection::from_corners(84, 176, 452, 348);
+        gradient_fill(
+            app.doc.active_canvas_mut(),
+            Some(sel),
+            &[(0.0, app.color), (1.0, app.color2)],
+            GradientKind::Radial,
+        );
+        app.refresh();
+        app.status = "Radial gradient: drag a box; click Gradient again for linear.".into();
+    }
+    if args.view == "shapes" {
+        // Filled shape tools through the same canvas shape
+        // primitives a drag commits, Fill shapes on.
+        app.tool = Tool::Star;
+        app.fill_shapes = true;
+        let c = app.doc.active_canvas_mut();
+        c.rounded_rect_shape(84, 196, 224, 292, 3.0, 0xff2a_9d8f, true);
+        c.ellipse_shape(256, 196, 396, 292, 3.0, 0xff6d_4c9f, true);
+        c.triangle_shape(428, 196, 568, 292, 3.0, 0xffe0_6f2a, true);
+        c.star_shape(600, 196, 720, 292, 3.0, 0xffc9_2a4a, true);
+        app.refresh();
+        app.status = "Star drawn on Highlights.".into();
     }
     if let Some(open) = &args.open {
         app.path = open.clone();
