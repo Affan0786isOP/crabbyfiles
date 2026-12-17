@@ -51,7 +51,7 @@ const MAX_CLOCK_ENTRIES: usize = 1_024;
 const MAX_ATTACHMENT_HASHES: usize = 1_000;
 const MAX_SYNC_ID_BYTES: usize = 256;
 const MAX_DEVICE_ID_BYTES: usize = 256;
-const MAX_REMOTE_TITLE_BYTES: usize = 8_192;
+const MAX_REMOTE_TITLE_BYTES: usize = 4_096; // = persist short-field cap, so an applied note always reloads
 const MAX_REMOTE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_TAGS: usize = 256;
 const MAX_REMOTE_TAG_BYTES: usize = 4_096;
@@ -79,7 +79,9 @@ fn valid_sync_id(id: &str) -> bool {
 fn valid_device_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_DEVICE_ID_BYTES
-        && !id.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+        && !id
+            .chars()
+            .any(|c| ((c as u32) < 0x20 && c != '\t') || c as u32 == 0x7f)
 }
 
 fn valid_sha256_hex(s: &str) -> bool {
@@ -196,7 +198,13 @@ pub fn mint_sync_id(device_id: &str, local_id: u64) -> String {
             }
         })
         .collect();
-    format!("{}-{local_id}", clean.trim_matches('-'))
+    let clean = clean.trim_matches('-');
+    let clean = if clean.is_empty() { "device" } else { clean };
+    // Keep the minted id inside valid_sync_id's grammar/length
+    // even for a hostile/overlong device id.
+    let budget = MAX_SYNC_ID_BYTES.saturating_sub(1 + local_id.to_string().len());
+    let clean: String = clean.chars().take(budget).collect();
+    format!("{}-{local_id}", clean.trim_end_matches('-'))
 }
 
 /// Build a manifest from the store. `known_ids` maps local note id
@@ -240,11 +248,19 @@ pub fn build_manifest(
                 updated_at: note.updated_at,
                 deleted: false,
                 clock,
-                attachment_hashes: note
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.sha256_hex.clone())
-                    .collect(),
+                attachment_hashes: {
+                    // A note may legitimately carry two copies of
+                    // the same file; the manifest lists each blob
+                    // hash once (parse rejects duplicates).
+                    let mut hashes: Vec<String> = note
+                        .attachments
+                        .iter()
+                        .filter_map(|a| a.sha256_hex.clone())
+                        .collect();
+                    hashes.sort();
+                    hashes.dedup();
+                    hashes
+                },
             },
         );
     }
@@ -666,13 +682,17 @@ fn notebook_by_name(store: &mut Store, name: Option<&String>) -> Option<u64> {
 }
 
 /// Validate a fetched remote note before it touches the local
-/// store. Remote content is untrusted input: field sizes, tag
-/// and attachment counts, attachment paths/hashes/sizes are all
-/// checked, and a bad note is a skipped action with a reason.
+/// store. Remote content is untrusted input: field sizes and
+/// tag/attachment counts are checked, and a bad note is a
+/// skipped action with a reason. Individual unsafe attachment
+/// records (traversal path, bad hash/mime/name, oversized) are
+/// stripped rather than skipping the whole note — the note
+/// still pulls (transport reports the file missing), and no
+/// record that persist would reject on reload enters the store.
 fn validate_remote_note(
     remote: &Note,
     notebook_name: Option<&String>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Note, String> {
     if remote.title.len() > MAX_REMOTE_TITLE_BYTES {
         return Err("remote title too large".into());
     }
@@ -690,51 +710,44 @@ fn validate_remote_note(
     if remote.attachments.len() > MAX_REMOTE_ATTACHMENTS {
         return Err("too many remote attachments".into());
     }
-    for att in &remote.attachments {
-        if att.size_bytes > MAX_REMOTE_ATTACHMENT_SIZE {
-            return Err("remote attachment size too large".into());
-        }
-        if att
-            .sha256_hex
-            .as_deref()
-            .is_some_and(|h| !valid_sha256_hex(h))
-        {
-            return Err("bad remote attachment sha256".into());
-        }
-        if att.mime.len() > 128
-            || !att
+    let mut sanitized = remote.clone();
+    sanitized.attachments.retain(|att| {
+        att.size_bytes <= MAX_REMOTE_ATTACHMENT_SIZE
+            && att.sha256_hex.as_deref().is_none_or(valid_sha256_hex)
+            && att.mime.len() <= 128
+            && att
                 .mime
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-/".contains(&c))
-            || !att.mime.contains('/')
-        {
-            return Err("bad remote attachment mime".into());
-        }
-        if att.file_name.is_empty()
-            || att.file_name.len() > MAX_REMOTE_TAG_BYTES
-            || att.file_name == "."
-            || att.file_name == ".."
-            || att
+            && att
+                .mime
+                .split_once('/')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+            && !att.file_name.is_empty()
+            && att.file_name.len() <= MAX_REMOTE_TAG_BYTES
+            && att.file_name != "."
+            && att.file_name != ".."
+            && !att
                 .file_name
                 .chars()
-                .any(|c| c == '/' || c == '\\' || (c as u32) < 0x20)
-        {
-            return Err("bad remote attachment file name".into());
-        }
-        let rel = &att.relative_path;
-        if rel.is_empty()
-            || rel.len() > MAX_REMOTE_TAG_BYTES
-            || rel.starts_with('/')
-            || rel.starts_with('\\')
-            || rel.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
-            || rel
+                .any(|c| c == '/' || c == '\\' || (c as u32) < 0x20 || c as u32 == 0x7f)
+            && !att.relative_path.is_empty()
+            && att.relative_path.len() <= MAX_REMOTE_TAG_BYTES
+            && !att.relative_path.starts_with('/')
+            && !att.relative_path.starts_with('\\')
+            && !(att.relative_path.len() >= 2
+                && att.relative_path.as_bytes()[1] == b':'
+                && att.relative_path.as_bytes()[0].is_ascii_alphabetic())
+            && !att
+                .relative_path
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+            && att
+                .relative_path
                 .split(['/', '\\'])
-                .any(|part| part.is_empty() || part == "." || part == "..")
-        {
-            return Err("unsafe remote attachment relative path".into());
-        }
-    }
-    Ok(())
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+    });
+    Ok(sanitized)
 }
 
 /// Replace a note's attachments with the remote records,
@@ -828,10 +841,14 @@ pub fn apply_merge_plan(
                         .push((sync_id.clone(), "remote blob not supplied".into()));
                     continue;
                 };
-                if let Err(reason) = validate_remote_note(remote, remote_notebooks.get(sync_id)) {
-                    report.skipped.push((sync_id.clone(), reason));
-                    continue;
-                }
+                let remote = match validate_remote_note(remote, remote_notebooks.get(sync_id)) {
+                    Ok(note) => note,
+                    Err(reason) => {
+                        report.skipped.push((sync_id.clone(), reason));
+                        continue;
+                    }
+                };
+                let remote = &remote;
                 match local_of(known_ids, sync_id, store) {
                     Some(local_id) => {
                         store.snapshot_revision(local_id, now);
@@ -883,10 +900,14 @@ pub fn apply_merge_plan(
                         .push((sync_id.clone(), "remote blob not supplied".into()));
                     continue;
                 };
-                if let Err(reason) = validate_remote_note(remote, remote_notebooks.get(sync_id)) {
-                    report.skipped.push((sync_id.clone(), reason));
-                    continue;
-                }
+                let remote = match validate_remote_note(remote, remote_notebooks.get(sync_id)) {
+                    Ok(note) => note,
+                    Err(reason) => {
+                        report.skipped.push((sync_id.clone(), reason));
+                        continue;
+                    }
+                };
+                let remote = &remote;
                 // Idempotent re-apply: the same Conflict plan
                 // applied twice must not insert a second copy.
                 // An existing conflict copy for this sync_id with
@@ -1165,6 +1186,35 @@ mod tests {
     }
 
     #[test]
+    fn manifest_roundtrips_duplicate_attachment_content_and_minted_ids() {
+        // Two copies of the same file: build_manifest dedupes the
+        // hash list so parse_manifest accepts its own output.
+        let mut store = Store::new();
+        let id = store.create_note("N", "body", None, 100);
+        let hash = "b".repeat(64);
+        store.add_attachment(id, "a.png", 3, Some(hash.clone()), "attachments/a.png", 100);
+        store.add_attachment(id, "b.png", 3, Some(hash), "attachments/b.png", 100);
+        let m = build_manifest(&store, "laptop", &BTreeMap::new(), None, 200);
+        let parsed = parse_manifest(&serialize_manifest(&m)).unwrap();
+        assert_eq!(
+            parsed
+                .records
+                .values()
+                .next()
+                .unwrap()
+                .attachment_hashes
+                .len(),
+            1
+        );
+        // Minted ids always satisfy the grammar, even for symbol-
+        // only or overlong device ids.
+        for device in ["!!!", "", &"x".repeat(500), "-a-"] {
+            let minted = mint_sync_id(device, 42);
+            assert!(valid_sync_id(&minted), "minted {minted:?} for {device:?}");
+        }
+    }
+
+    #[test]
     fn clock_increment_and_tombstone_retention_saturate() {
         let mut store = Store::new();
         let id = store.create_note("N", "body", None, 100);
@@ -1246,8 +1296,9 @@ mod tests {
         assert_eq!(ids.len(), total);
         assert!(!ids.contains(&local));
 
-        // Unsafe remote attachment path / oversized body: skipped
-        // with a reason, local note untouched.
+        // Unsafe remote attachment path: note pulls with the
+        // unsafe record stripped (never registered, store stays
+        // reloadable); oversized body still skips whole-note.
         let mut evil_store = Store::new();
         let e = evil_store.create_note("Trip", "evil", None, 200);
         evil_store.add_attachment(e, "x.png", 3, None, "../escape.png", 200);
@@ -1261,8 +1312,8 @@ mod tests {
             &BTreeMap::new(),
             500,
         );
-        assert_eq!(report.skipped.len(), 1);
-        assert!(report.pulled.is_empty());
-        assert_eq!(store.note(local).unwrap().body, "local");
+        assert_eq!(report.pulled.len(), 1);
+        assert_eq!(store.note(local).unwrap().body, "evil");
+        assert!(store.note(local).unwrap().attachments.is_empty());
     }
 }

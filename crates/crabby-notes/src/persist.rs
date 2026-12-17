@@ -1102,6 +1102,25 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
     tags.sort();
     tags.dedup();
     tags.truncate(MAX_TAGS_PER_RECORD);
+    // Short fields are capped at deserialize time; truncate on
+    // import (char-boundary safe) so an imported note can always
+    // be saved and reloaded instead of bricking the store.
+    fn trunc_bytes(mut s: String, max: usize) -> String {
+        if s.len() > max {
+            let mut end = max;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+        }
+        s
+    }
+    let title = trunc_bytes(title, MAX_SHORT_FIELD_BYTES);
+    let notebook_name = notebook_name.map(|n| trunc_bytes(n, MAX_SHORT_FIELD_BYTES));
+    let tags: Vec<String> = tags
+        .into_iter()
+        .map(|t| trunc_bytes(t, MAX_SHORT_FIELD_BYTES))
+        .collect();
     ImportedNote {
         title,
         body: body.to_string(),
@@ -1145,9 +1164,12 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
         }
         let file_name = att
             .relative_path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&att.relative_path);
+        if !valid_file_name(file_name) {
+            continue;
+        }
         if let Some(att_id) =
             store.add_attachment(id, file_name, att.size_bytes, None, &att.relative_path, now)
         {
@@ -2372,6 +2394,20 @@ mod tests {
         assert!(report2.attachments_copied.is_empty());
         assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_long_title_truncates_and_store_reloads() {
+        let long = "t".repeat(MAX_SHORT_FIELD_BYTES + 500);
+        let imported = parse_imported_markdown(&format!("# {long}\n\nbody\n"), "fallback");
+        assert!(imported.title.len() <= MAX_SHORT_FIELD_BYTES);
+        let mut store = Store::new();
+        import_into(&mut store, imported, 100);
+        let text = serialize_store(&store);
+        assert!(
+            deserialize_store(&text).is_ok(),
+            "imported store must reload"
+        );
     }
 
     #[test]
