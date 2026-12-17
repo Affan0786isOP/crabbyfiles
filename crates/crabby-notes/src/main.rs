@@ -49,8 +49,8 @@ use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
     outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
-    rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
-    Store, View,
+    restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
+    Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -993,6 +993,34 @@ impl App {
                     self.panel = Some(Panel::Links);
                 }
             }
+            Some("restore-links") => {
+                // Real restore on the demo store: snapshot the
+                // groceries note, rename it (the Welcome link
+                // follows), then restore the snapshot through the
+                // History panel action — the title and the inbound
+                // link come back, and the status report is genuine.
+                let groceries = self
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.title == "Weekend groceries (demo)")
+                    .map(|n| n.id);
+                if let Some(id) = groceries {
+                    let now = now_unix();
+                    if let Some(rev) = self.store.snapshot_labeled(id, "Before rename", now) {
+                        let _ = rename_note(&mut self.store, id, "Weekend market list (demo)", now);
+                        self.selected = Some(id);
+                        self.buf_note = None;
+                        self.sync_buffers();
+                        self.panel = Some(Panel::History);
+                        self.panel_action(&format!("rev-restore:{rev}"));
+                        self.selected = Some(id);
+                        self.buf_note = None;
+                        self.sync_buffers();
+                        self.panel = Some(Panel::History);
+                    }
+                }
+            }
             Some("library") => {
                 self.panel = Some(Panel::Library);
                 self.status = "Library totals, attachment audit and markdown export.".into();
@@ -1184,11 +1212,26 @@ impl App {
                         if let (Ok(rev_id), Some(note_id)) = (n.parse::<Id>(), self.selected) {
                             match action {
                                 "restore" => {
-                                    if self.store.restore_revision(note_id, rev_id, now) {
+                                    // Shared with the agent facade: a
+                                    // restored title rewrites inbound
+                                    // [[wiki links]] and the status
+                                    // line reports what happened.
+                                    if let Some(report) = restore_revision_rewriting_links(
+                                        &mut self.store,
+                                        note_id,
+                                        rev_id,
+                                        now,
+                                    ) {
+                                        // The restore already handled
+                                        // the title change; reset the
+                                        // rename baseline so the buffer
+                                        // sync does not re-run the
+                                        // rename rewrite or clobber the
+                                        // restore report.
+                                        self.title_baseline =
+                                            Some((note_id, report.links.new_title.clone()));
                                         self.buf_note = None;
-                                        self.after_change(
-                                            "Revision restored (pre-restore state snapshotted).",
-                                        );
+                                        self.after_change(report.summary());
                                         self.selected = Some(note_id);
                                         self.buf_note = None;
                                         self.sync_buffers();
@@ -3882,7 +3925,7 @@ markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
-Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|
+Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
 library|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
@@ -4309,6 +4352,78 @@ mod gui_wiring_tests {
         app.selected = Some(note_id);
         app.panel_action(&format!("rev-pin:{pinned}"));
         assert!(!app.store.revision(pinned).unwrap().pinned);
+    }
+
+    #[test]
+    fn history_panel_restore_rewrites_inbound_links() {
+        let mut app = demo_app();
+        let groceries = app
+            .store
+            .notes
+            .iter()
+            .find(|n| n.title == "Weekend groceries (demo)")
+            .map(|n| n.id)
+            .unwrap();
+        // Snapshot under the original title, then rename through
+        // the title-edit path so the Welcome link follows.
+        let rev = app
+            .store
+            .snapshot_labeled(groceries, "Before rename", now_unix())
+            .unwrap();
+        app.selected = Some(groceries);
+        app.sync_buffers();
+        app.focus = Focus::Title;
+        app.title_buf.reset("Weekend market list (demo)", false);
+        app.commit_buffers();
+        app.confirm_field();
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+
+        // Restoring the snapshot from the History panel brings
+        // the title back and rewrites the inbound link with it,
+        // reported in the status line (not clobbered by the
+        // rename-finish path during buffer sync).
+        app.panel_action("panel:history");
+        app.panel_action(&format!("rev-restore:{rev}"));
+        assert_eq!(
+            app.store.note(groceries).unwrap().title,
+            "Weekend groceries (demo)"
+        );
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        assert!(!app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+        assert!(
+            app.status
+                .contains("updated 1 link in 1 note to the restored title"),
+            "status: {}",
+            app.status
+        );
+        assert_eq!(app.title_buf.text(), "Weekend groceries (demo)");
+        // A later autosave tick does not re-run a rename rewrite
+        // or clobber the restore report.
+        app.autosave_tick();
+        assert!(
+            app.status
+                .contains("updated 1 link in 1 note to the restored title"),
+            "status: {}",
+            app.status
+        );
+        // The pre-restore (renamed) state is in History to undo.
+        assert!(app
+            .store
+            .revisions_for(groceries)
+            .iter()
+            .any(|r| r.title == "Weekend market list (demo)"));
     }
 
     #[test]

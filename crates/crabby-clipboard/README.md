@@ -75,7 +75,13 @@ entries and retention with a prune-now action.
   parses at all always wins as the newer file. Only when
   neither file can be read is the store left untouched
   with saving disabled for the session rather than
-  overwritten.
+  overwritten. Both loaders (GUI and agent host) go
+  through `load_history_for_session`, which classifies
+  Fresh (neither file exists) / Loaded (incl. backup
+  recovery) / Unreadable (something exists, neither copy
+  readable, saving off) so no host can start empty with
+  saving on over a store it never read — including a
+  corrupt backup whose primary is gone.
 - `transform` — pure text transforms applied as new entries
   (original kept); sensitive entries are refused outright,
   so a transformed secret is never produced or persisted.

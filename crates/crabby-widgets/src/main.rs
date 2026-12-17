@@ -11,7 +11,10 @@
 //!                  [--view board|add|configure|confirm]
 //!   crabby-widgets --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_WIDGETS_THEME / _RENDER / _STORE /
-//! _NOTES_STORE / _CLOCK_STORE / _CALENDAR_ICS. Without
+//! _NOTES_STORE / _CLOCK_STORE / _CALENDAR_ICS. With --render,
+//! CRABBY_WIDGETS_RENDER_STATE=empty|calendar-next-month|
+//! configure-notes drives the frozen demo board into those
+//! screenshot states (see `apply_render_state`). Without
 //! --store the board persists in the Crabby config directory
 //! (see `persist::default_store_path`); sibling suite files
 //! are read-only and only when a path is given.
@@ -1209,6 +1212,60 @@ fn draw_confirm_dialog(
     app.hits.push(cancel_r, "dialog-close");
 }
 
+/// Drive the frozen demo board into a named screenshot state.
+/// Unknown names leave the demo untouched. Each state goes
+/// through the same fields/actions the window uses, so the
+/// render cannot show a state the app cannot reach. The
+/// board / edit / add / weather-configure / remove-confirm
+/// states already have gallery shots under `shell/widgets`;
+/// these are the uncovered ones.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
+        Some("empty") => {
+            // Remove every widget through the model, the same
+            // path the remove confirmation ends in.
+            let ids: Vec<u64> = app.board.widgets.iter().map(|w| w.id).collect();
+            for id in ids {
+                let _ = app.board.remove(id);
+            }
+            app.selected = None;
+            app.dialog = Dialog::None;
+            app.focus = None;
+            app.edit_mode = false;
+            app.status = "The board is empty. Add widget places your first widget.".into();
+        }
+        Some("calendar-next-month") => {
+            if let Some(id) = app
+                .board
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::Calendar)
+                .map(|w| w.id)
+            {
+                app.activate(&format!("cal-next:{id}"));
+            }
+            app.status = "Calendar showing next month; Today returns to the current month.".into();
+        }
+        Some("configure-notes") => {
+            if let Some(id) = app
+                .board
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::Notes)
+                .map(|w| w.id)
+            {
+                app.open_configure(id);
+                // A typed-but-not-added to-do, focused, as a
+                // user mid-entry would leave it.
+                app.focus = Some(Field::Todo);
+                app.type_text("Review the widget gallery");
+            }
+            app.status = "Configuring Notes and to-do: note, to-dos and card title.".into();
+        }
+        _ => {}
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -1346,7 +1403,10 @@ Usage: crabby-widgets [--theme light|dark|glass] [--demo]
   --view <name>    Start on board, the add picker, a configure
                    dialog, or a remove confirmation (QA)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (demo state; env CRABBY_WIDGETS_RENDER too)
+                   (demo state; env CRABBY_WIDGETS_RENDER too;
+                   env CRABBY_WIDGETS_RENDER_STATE=empty|
+                   calendar-next-month|configure-notes renders
+                   those states for screenshots)
   --help           This text
 
 Honest limits: weather and media have no provider/session
@@ -1458,6 +1518,12 @@ fn main() {
             }
         }
         _ => {}
+    }
+    if render.is_some() {
+        apply_render_state(
+            &mut app,
+            std::env::var("CRABBY_WIDGETS_RENDER_STATE").ok().as_deref(),
+        );
     }
     let text = Text::load();
 
@@ -1573,4 +1639,79 @@ fn main() {
         }
     }
     app.persist();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabby_widgets::suite_data::SuitePaths;
+
+    fn demo() -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+            SuitePaths::default(),
+        )
+    }
+
+    #[test]
+    fn render_state_empty_removes_every_widget() {
+        let mut app = demo();
+        assert_eq!(app.board.widgets.len(), WidgetKind::ALL.len());
+        apply_render_state(&mut app, Some("empty"));
+        assert!(app.board.widgets.is_empty());
+        assert!(app.board.layout(BOARD_COLUMNS).is_empty());
+        assert_eq!(app.selected, None);
+        assert!(app.dialog == Dialog::None);
+        assert!(!app.edit_mode);
+    }
+
+    #[test]
+    fn render_state_calendar_next_month_navigates_and_selects() {
+        let mut app = demo();
+        apply_render_state(&mut app, Some("calendar-next-month"));
+        assert_eq!(app.calendar_month_offset, 1);
+        let selected = app.selected.expect("calendar selected");
+        assert_eq!(
+            app.board.get(selected).map(|w| w.kind),
+            Some(WidgetKind::Calendar)
+        );
+        // Today returns through the real activation path.
+        app.activate(&format!("cal-today:{selected}"));
+        assert_eq!(app.calendar_month_offset, 0);
+    }
+
+    #[test]
+    fn render_state_configure_notes_opens_dialog_with_typed_todo() {
+        let mut app = demo();
+        apply_render_state(&mut app, Some("configure-notes"));
+        let Dialog::Configure(id) = app.dialog else {
+            panic!("configure dialog open");
+        };
+        assert_eq!(app.board.get(id).map(|w| w.kind), Some(WidgetKind::Notes));
+        assert!(app.focus == Some(Field::Todo));
+        assert_eq!(app.draft_todo, "Review the widget gallery");
+        // The seeded demo to-dos are in the draft, unsaved.
+        assert_eq!(app.draft.todos.len(), 3);
+        // Saving keeps the typed to-do (real save path).
+        app.save_draft();
+        let notes = app.board.get(id).expect("notes widget");
+        assert_eq!(notes.config.todos.len(), 4);
+        assert_eq!(notes.config.todos[3].text, "Review the widget gallery");
+    }
+
+    #[test]
+    fn render_state_unknown_leaves_demo_untouched() {
+        let mut app = demo();
+        let before = app.board.widgets.len();
+        apply_render_state(&mut app, Some("nope"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.board.widgets.len(), before);
+        assert_eq!(app.calendar_month_offset, 0);
+        assert!(app.dialog == Dialog::None);
+    }
 }
