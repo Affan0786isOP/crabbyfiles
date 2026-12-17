@@ -12,6 +12,18 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (Terminal screenshot states, 2026-12-17)
+- **Terminal**: three new QA render states with Light/Dark/
+  Glass screenshots (27 to 36, gallery 1090 to 1099):
+  `CRABBY_TERMINAL_SCROLLBACK=1` (numbered output scrolled
+  24 lines back, badge + scrollbar), `CRABBY_TERMINAL_ZOOM=1`
+  (20pt font zoom through the real clamp + status notice),
+  and `CRABBY_TERMINAL_PROFILE_MISSING=1` (PowerShell tab
+  through real profile resolution; explanatory where pwsh is
+  not installed, never silently substituted). Screenshot
+  states only; no behaviour change beyond render-state
+  plumbing, no new dependencies.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
