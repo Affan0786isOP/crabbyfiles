@@ -45,7 +45,19 @@ pub fn serialize_alarms(alarms: &[Alarm]) -> String {
     out
 }
 
+const MAX_ALARMS: usize = 1_000;
+const MAX_TIMERS: usize = 1_000;
+const MAX_PINS: usize = 100;
+const MAX_LAPS: usize = 10_000;
+const MAX_LABEL_CHARS: usize = 256;
+const MAX_TIMER_MS: i64 = 30 * 86_400_000;
+const MAX_STOPWATCH_MS: i64 = 366 * 86_400_000;
+const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
+    if text.len() > MAX_STORE_BYTES {
+        return Err("alarms file is too large".into());
+    }
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
@@ -84,6 +96,15 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
             _ => return Err(parse("enabled flag")),
         };
         let label = parts.next().unwrap_or("Alarm").to_string();
+        if label.chars().count() > MAX_LABEL_CHARS {
+            return Err(parse("label (too long)"));
+        }
+        if alarms.iter().any(|a: &Alarm| a.id == id) {
+            return Err(parse("duplicate alarm id"));
+        }
+        if alarms.len() >= MAX_ALARMS {
+            return Err(parse("too many alarms"));
+        }
         alarms.push(Alarm {
             id,
             label,
@@ -306,6 +327,9 @@ pub fn serialize_store(
 /// closed. Unknown or malformed records are errors naming the
 /// line, never guesses.
 pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
+    if text.len() > MAX_STORE_BYTES {
+        return Err("store file is too large".into());
+    }
     let mut lines = text.lines();
     let header = lines.next().map(str::trim).unwrap_or("");
     if header == HEADER {
@@ -327,6 +351,9 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             .join("\n")
     );
     store.alarms = deserialize_alarms(&alarm_text)?;
+    let mut seen_seen = false;
+    let mut seen_prefs = false;
+    let mut seen_focus = false;
     let mut sw_accumulated: Option<i64> = None;
     let mut sw_started: Option<i64> = None;
     let mut laps: Vec<Lap> = Vec::new();
@@ -349,6 +376,26 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 .map_err(|_| parse("timer remaining"))?;
             let ends: i64 = next("timer end")?.parse().map_err(|_| parse("timer end"))?;
             let label = parts.next().unwrap_or("Timer").to_string();
+            if !(1..=MAX_TIMER_MS).contains(&duration)
+                || !(0..=duration).contains(&remaining)
+                || ends < -1
+                || label.chars().count() > MAX_LABEL_CHARS
+                || store.timers.iter().any(|t| t.id == id)
+                || store.timers.len() >= MAX_TIMERS
+            {
+                return Err(parse("timer record (inconsistent or duplicate)"));
+            }
+            // State/remaining/end must agree, as the writer emits
+            // them; a corrupt combination is refused, not repaired.
+            let consistent = match state {
+                TimerState::Idle => remaining == duration && ends == -1,
+                TimerState::Running => ends >= 0,
+                TimerState::Paused => ends == -1,
+                TimerState::Finished => remaining == 0 && ends == -1,
+            };
+            if !consistent {
+                return Err(parse("timer state/remaining/end"));
+            }
             store.timers.push(CountdownTimer::restore(
                 id,
                 label,
@@ -359,12 +406,28 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 now_ms,
             ));
         } else if let Some(rest) = line.strip_prefix("seen ") {
-            store.last_seen_unix = rest.trim().parse().map_err(|_| parse("seen timestamp"))?;
+            if seen_seen {
+                return Err(parse("duplicate seen record"));
+            }
+            seen_seen = true;
+            store.last_seen_unix = rest
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| parse("seen timestamp"))?;
         } else if let Some(rest) = line.strip_prefix("prefs ") {
+            if seen_prefs {
+                return Err(parse("duplicate prefs record"));
+            }
+            seen_prefs = true;
             store.prefs = parse_prefs(rest).ok_or_else(|| parse("prefs record"))?;
         } else if let Some(rest) = line.strip_prefix("pin ") {
             let name = rest.trim().to_string();
-            if name.is_empty() {
+            if name.is_empty()
+                || name.chars().count() > MAX_LABEL_CHARS
+                || store.pinned_cities.len() >= MAX_PINS
+            {
                 return Err(parse("pin record"));
             }
             if !store.pinned_cities.contains(&name) {
@@ -383,8 +446,14 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if parts.next().is_some() {
                 return Err(parse("snooze record"));
             }
+            if until < 0 {
+                return Err(parse("snooze time"));
+            }
             match store.alarms.iter_mut().find(|a| a.id == id) {
-                Some(alarm) => alarm.snooze_until_unix = Some(until),
+                Some(alarm) if alarm.snooze_until_unix.is_none() => {
+                    alarm.snooze_until_unix = Some(until)
+                }
+                Some(_) => return Err(parse("duplicate snooze record")),
                 None => return Err(parse("snooze for unknown alarm")),
             }
         } else if let Some(rest) = line.strip_prefix("stopwatch ") {
@@ -392,12 +461,12 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let accumulated: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| *v >= 0)
+                .filter(|v| (0..=MAX_STOPWATCH_MS).contains(v))
                 .ok_or_else(|| parse("stopwatch accumulated"))?;
             let started: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| *v >= -1)
+                .filter(|v| *v >= -1 && *v <= now_ms.saturating_add(86_400_000))
                 .ok_or_else(|| parse("stopwatch start"))?;
             if parts.next().is_some() || sw_accumulated.is_some() {
                 return Err(parse("stopwatch record"));
@@ -423,7 +492,11 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             // Laps must be internally consistent: each total is
             // the previous total plus this lap, and positive.
             let prev_total = laps.last().map(|l: &Lap| l.total_ms).unwrap_or(0);
-            if lap_ms <= 0 || total_ms != prev_total + lap_ms {
+            if lap_ms <= 0
+                || total_ms > MAX_STOPWATCH_MS
+                || laps.len() >= MAX_LAPS
+                || prev_total.checked_add(lap_ms) != Some(total_ms)
+            {
                 return Err(parse("lap totals"));
             }
             laps.push(Lap {
@@ -432,6 +505,10 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 total_ms,
             });
         } else if let Some(rest) = line.strip_prefix("focus ") {
+            if seen_focus {
+                return Err(parse("duplicate focus record"));
+            }
+            seen_focus = true;
             let parts: Vec<&str> = rest.split_whitespace().collect();
             // v4 appends remaining-ms and ends-at-ms; the 9-field
             // v2/v3 record carries no run state and restores Idle,
@@ -446,21 +523,24 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let completed_in_set = num(5, "completed in set")?;
             let completed_total = num(6, "completed total")?;
             let focused_ms_total = num(7, "focused total")?;
-            if !(1..=12).contains(&cycles)
+            let focus_mins = num(0, "focus minutes")?;
+            let short_mins = num(1, "short break")?;
+            let long_mins = num(2, "long break")?;
+            if !(1..=240).contains(&focus_mins)
+                || !(1..=120).contains(&short_mins)
+                || !(1..=180).contains(&long_mins)
+                || !(1..=12).contains(&cycles)
                 || completed_in_set < 0
                 || completed_in_set >= cycles
                 || completed_total < 0
+                || completed_total > u32::MAX as i64
                 || focused_ms_total < 0
+                || focused_ms_total as i128 > completed_total as i128 * 240 * 60_000
             {
                 return Err(parse("focus totals"));
             }
             let state = state_from_key(parts[8]).ok_or_else(|| parse("focus state"))?;
-            let mut f = FocusSession::new(
-                num(0, "focus minutes")?,
-                num(1, "short break")?,
-                num(2, "long break")?,
-                cycles as u32,
-            );
+            let mut f = FocusSession::new(focus_mins, short_mins, long_mins, cycles as u32);
             f.phase = FocusPhase::from_key(parts[4]).ok_or_else(|| parse("focus phase"))?;
             f.completed_in_set = completed_in_set as u32;
             f.completed_total = completed_total as u32;
@@ -468,7 +548,14 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if parts.len() == 11 {
                 let remaining = num(9, "focus remaining")?;
                 let ends = num(10, "focus end")?;
-                if remaining < 0 || ends < -1 {
+                let phase_ms = f.phase_duration_ms();
+                let consistent = match state {
+                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
+                    TimerState::Paused => ends == -1 && remaining <= phase_ms,
+                    TimerState::Idle => ends == -1 && remaining == phase_ms,
+                    TimerState::Finished => ends == -1 && remaining == 0,
+                };
+                if remaining < 0 || ends < -1 || !consistent {
                     return Err(parse("focus remaining/end"));
                 }
                 store.focus_finished_while_closed =
@@ -494,13 +581,26 @@ fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
         Some((fields, selected)) => (fields, selected.trim()),
         None => (rest, ""),
     };
+    if selected.chars().count() > MAX_LABEL_CHARS {
+        return None;
+    }
     let mut prefs = ClockPrefs::default();
+    let mut seen_keys: Vec<&str> = Vec::new();
     for field in fields.split_whitespace() {
         let (key, value) = field.split_once('=')?;
+        if seen_keys.contains(&key) {
+            return None;
+        }
+        seen_keys.push(key);
         match key {
             "hour12" => prefs.hour12 = parse_flag(value)?,
             "sort" => prefs.sort_by_offset = parse_flag(value)?,
-            "custom" => prefs.custom_minutes = value.parse::<i64>().ok()?.clamp(1, 24 * 60),
+            "custom" => {
+                prefs.custom_minutes = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| (1..=24 * 60).contains(v))?
+            }
             _ => return None,
         }
     }
@@ -554,6 +654,14 @@ pub fn save_store(
 }
 
 pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_STORE_BYTES as u64 {
+            return Err(format!(
+                "{} is too large to be a clock store",
+                path.display()
+            ));
+        }
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     deserialize_store(&text, now_ms)
@@ -726,5 +834,40 @@ mod store_tests {
         ] {
             assert!(deserialize_store(bad, 0).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn corrupt_records_are_refused_not_repaired() {
+        for bad in [
+            // duplicate ids / records
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nalarm 1 08:30 0000000 1 B\n",
+            "crabby-clock-store 4\ntimer 1 60000 idle 60000 -1 A\ntimer 1 60000 idle 60000 -1 B\n",
+            "crabby-clock-store 4\nseen 1\nseen 2\n",
+            "crabby-clock-store 4\nseen -1\n",
+            "crabby-clock-store 4\nprefs hour12=1 hour12=0 sort=0 custom=5 selected=\n",
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=0 selected=\n",
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=99999 selected=\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1\n",
+            // timer state/remaining/end inconsistencies + bounds
+            "crabby-clock-store 4\ntimer 1 60000 running 60000 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 60000 paused 60001 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 60000 finished 1 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 -5 idle 0 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 999999999999 idle 999999999999 -1 A\n",
+            // focus ranges/totals/consistency (no silent clamping)
+            "crabby-clock-store 4\nfocus 999 5 15 4 focus 0 0 0 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 999999999 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 9999999999 0 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 paused 9999999 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 running 1000 -1\n",
+            // snooze / stopwatch corruption
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nsnooze 1 -5\n",
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nsnooze 1 100\nsnooze 1 200\n",
+            "crabby-clock-store 4\nstopwatch 999999999999 -1\n",
+            "crabby-clock-store 4\nstopwatch 0 -1\nlap 9223372036854775807 9223372036854775807\n",
+        ] {
+            assert!(deserialize_store(bad, 1_000_000).is_err(), "{bad:?}");
+        }
+        assert!(deserialize_alarms(&"x".repeat(MAX_STORE_BYTES + 1)).is_err());
     }
 }
