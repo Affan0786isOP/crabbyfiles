@@ -7,9 +7,11 @@
 //! against live (non-trashed) notes. Duplicate titles are
 //! reported as ambiguous instead of silently picking one. Links
 //! inside fenced code blocks and inline code spans are not links.
-//! Nothing here rewrites note bodies: renaming a note does not yet
-//! rewrite inbound `[[...]]` text (the unresolved report is how
-//! that breakage surfaces until rename-rewrite lands).
+//! Renaming a note rewrites inbound `[[...]]` targets in live
+//! (including archived) notes via [`rename_note`]; the rewrite is
+//! skipped, and reported, when the old title is ambiguous or the
+//! new title cannot be written as a link target, and trashed
+//! notes are left untouched (their links do not resolve).
 
 use crate::model::{Id, Note, Store};
 use std::collections::BTreeMap;
@@ -22,6 +24,8 @@ pub struct WikiLink {
     pub heading: Option<String>,
     /// Byte offset of `[[` in the body.
     pub offset: usize,
+    /// Byte length of the whole `[[...]]` span in the body.
+    pub len: usize,
 }
 
 impl WikiLink {
@@ -112,6 +116,7 @@ fn parse_line(line: &str, base: usize, out: &mut Vec<WikiLink>) {
                             alias: alias.filter(|a| !a.is_empty()),
                             heading: heading.filter(|h| !h.is_empty()),
                             offset: base + i,
+                            len: end_rel + 4,
                         });
                     }
                     i += 2 + end_rel + 2;
@@ -355,6 +360,215 @@ pub fn has_links(store: &Store, note: &Note) -> bool {
     !parse_wiki_links(&note.body).is_empty() || !backlinks(store, note.id).is_empty()
 }
 
+/// Why a rename did not rewrite inbound links. The title change
+/// itself still happens; only the link maintenance is skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameSkip {
+    /// Another live note shares the old title, so inbound links
+    /// cannot honestly be attributed to the renamed note.
+    AmbiguousOldTitle,
+    /// The new title is empty (displayed as "Untitled note"),
+    /// which no `[[...]]` target can name.
+    EmptyNewTitle,
+    /// The new title contains `[`, `]`, `|`, `#` or a control
+    /// character, so it cannot be written as a link target.
+    UnsafeNewTitle,
+}
+
+impl RenameSkip {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            RenameSkip::AmbiguousOldTitle => {
+                "another note shares the old title, so inbound links were left as written"
+            }
+            RenameSkip::EmptyNewTitle => "the new title is empty, so inbound links were left as written",
+            RenameSkip::UnsafeNewTitle => {
+                "the new title cannot be written as a [[link]] target, so inbound links were left as written"
+            }
+        }
+    }
+}
+
+/// Outcome of [`rename_note`] / [`rewrite_inbound_links`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameReport {
+    pub old_title: String,
+    pub new_title: String,
+    /// Individual `[[...]]` targets rewritten.
+    pub links_rewritten: usize,
+    /// Notes whose bodies were rewritten, in store order.
+    pub notes_touched: Vec<Id>,
+    /// Set when link rewriting was skipped (title still changed).
+    pub skipped: Option<RenameSkip>,
+}
+
+impl RenameReport {
+    /// One-line status for the GUI / agent audit log.
+    pub fn summary(&self) -> String {
+        if let Some(skip) = self.skipped {
+            return format!("Renamed to {:?} — {}.", self.new_title, skip.describe());
+        }
+        match (self.links_rewritten, self.notes_touched.len()) {
+            (0, _) => format!("Renamed to {:?}.", self.new_title),
+            (1, 1) => format!(
+                "Renamed to {:?} — updated 1 link in 1 note.",
+                self.new_title
+            ),
+            (links, 1) => format!(
+                "Renamed to {:?} — updated {links} links in 1 note.",
+                self.new_title
+            ),
+            (links, notes) => format!(
+                "Renamed to {:?} — updated {links} links in {notes} notes.",
+                self.new_title
+            ),
+        }
+    }
+}
+
+/// Can `title` be written as a `[[...]]` target and parse back as
+/// exactly that target?
+fn link_safe_title(title: &str) -> bool {
+    !title.is_empty()
+        && !title
+            .chars()
+            .any(|c| matches!(c, '[' | ']' | '|' | '#') || c.is_control())
+}
+
+/// Rewrite every parsed wiki link in `body` whose target matches
+/// `old_title` (exact, case-insensitive) to `new_title`, returning
+/// the new body and how many links changed. Only the target text
+/// is replaced: alias, heading and the author's inner whitespace
+/// are preserved verbatim, and links in fenced/inline code are
+/// not links and stay untouched. A no-op (empty/unchanged titles,
+/// or no matching link) returns the body unchanged with count 0.
+pub fn rewrite_link_target(body: &str, old_title: &str, new_title: &str) -> (String, usize) {
+    let old_key = title_key(old_title);
+    let new_title = new_title.trim();
+    if old_key.is_empty() || new_title.is_empty() || old_title.trim() == new_title {
+        return (body.to_string(), 0);
+    }
+    let links: Vec<WikiLink> = parse_wiki_links(body)
+        .into_iter()
+        .filter(|l| title_key(&l.target) == old_key)
+        .collect();
+    if links.is_empty() {
+        return (body.to_string(), 0);
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    for link in &links {
+        // Inner text between the brackets; the trimmed target is a
+        // contiguous span at its start (before any `#`/`|` suffix).
+        let inner_start = link.offset + 2;
+        let inner = &body[inner_start..link.offset + link.len - 2];
+        let lead = inner.len() - inner.trim_start().len();
+        let target_start = inner_start + lead;
+        let target_end = target_start + link.target.len();
+        debug_assert_eq!(&body[target_start..target_end], link.target.as_str());
+        out.push_str(&body[cursor..target_start]);
+        out.push_str(new_title);
+        cursor = target_end;
+    }
+    out.push_str(&body[cursor..]);
+    (out, links.len())
+}
+
+/// Rewrite inbound links to `note_id` from `old_title` to
+/// `new_title` across every live (non-trashed) note, including
+/// the renamed note's own self-links and archived notes. Each
+/// touched note is snapshotted first, so the rewrite is undoable
+/// from its revision history; `updated_at` is deliberately not
+/// bumped, because link maintenance is not a user edit and must
+/// not reorder the note list. Does not change any title — see
+/// [`rename_note`] for the atomic operation. Returns `None` only
+/// when the note does not exist.
+pub fn rewrite_inbound_links(
+    store: &mut Store,
+    note_id: Id,
+    old_title: &str,
+    new_title: &str,
+    now: i64,
+) -> Option<RenameReport> {
+    store.note(note_id)?;
+    let old_title = old_title.trim().to_string();
+    let new_title = new_title.trim().to_string();
+    let mut report = RenameReport {
+        old_title: old_title.clone(),
+        new_title: new_title.clone(),
+        links_rewritten: 0,
+        notes_touched: Vec::new(),
+        skipped: None,
+    };
+    if old_title == new_title {
+        return Some(report);
+    }
+    if new_title.is_empty() {
+        report.skipped = Some(RenameSkip::EmptyNewTitle);
+        return Some(report);
+    }
+    if !link_safe_title(&new_title) {
+        report.skipped = Some(RenameSkip::UnsafeNewTitle);
+        return Some(report);
+    }
+    // Ambiguity is judged on the old title as it stood before the
+    // rename: if another live note still carries it, inbound
+    // links may belong to that note and must not be stolen. The
+    // renamed note itself may already carry the new title (the
+    // GUI commits keystrokes before the rename is finished), so
+    // only *other* notes count.
+    let old_key = title_key(&old_title);
+    let ambiguous = store
+        .notes
+        .iter()
+        .any(|n| n.id != note_id && !n.trashed && title_key(n.display_title()) == old_key);
+    if ambiguous {
+        report.skipped = Some(RenameSkip::AmbiguousOldTitle);
+        return Some(report);
+    }
+    let ids: Vec<Id> = store
+        .notes
+        .iter()
+        .filter(|n| !n.trashed)
+        .map(|n| n.id)
+        .collect();
+    for id in ids {
+        let Some(note) = store.note(id) else { continue };
+        let (body, count) = rewrite_link_target(&note.body, &old_title, &new_title);
+        if count == 0 {
+            continue;
+        }
+        store.snapshot_revision(id, now);
+        if let Some(note) = store.note_mut(id) {
+            note.body = body;
+        }
+        report.links_rewritten += count;
+        report.notes_touched.push(id);
+    }
+    Some(report)
+}
+
+/// Rename a note and rewrite inbound `[[old title]]` links to the
+/// new title in one operation. The renamed note is snapshotted
+/// before the change (via the usual edit-session coalescing in
+/// `set_title`), each rewritten note is snapshotted too, and the
+/// report says exactly what happened — including when rewriting
+/// was skipped and why. Returns `None` for a missing note.
+pub fn rename_note(
+    store: &mut Store,
+    note_id: Id,
+    new_title: &str,
+    now: i64,
+) -> Option<RenameReport> {
+    let old_title = store.note(note_id)?.title.clone();
+    // Rewrite first, while the old title is still the note's own:
+    // ambiguity checks and target matching see the pre-rename
+    // store, exactly as the links were written against it.
+    let report = rewrite_inbound_links(store, note_id, &old_title, new_title, now)?;
+    store.set_title(note_id, new_title, now);
+    Some(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +639,100 @@ mod tests {
         assert_eq!(resolve_title(&s, "Beta"), Resolution::Resolved(beta));
         s.trash(beta, 600);
         assert_eq!(resolve_title(&s, "Beta"), Resolution::Unresolved);
+    }
+
+    #[test]
+    fn rewrite_preserves_alias_heading_whitespace_and_code() {
+        let body = "See [[Beta]] and [[ beta |the beta note]] plus [[Beta#Details]].\n\
+                    ```\n[[Beta]] in a fence\n```\nInline `[[Beta]]` code, [[Betamax]] other.\n";
+        let (out, count) = rewrite_link_target(body, "Beta", "Gamma Ray");
+        assert_eq!(count, 3);
+        assert_eq!(
+            out,
+            "See [[Gamma Ray]] and [[ Gamma Ray |the beta note]] plus [[Gamma Ray#Details]].\n\
+             ```\n[[Beta]] in a fence\n```\nInline `[[Beta]]` code, [[Betamax]] other.\n"
+        );
+        // No-ops return the body untouched.
+        assert_eq!(rewrite_link_target(body, "Beta", "Beta"), (body.into(), 0));
+        assert_eq!(rewrite_link_target(body, "", "X"), (body.into(), 0));
+        assert_eq!(rewrite_link_target(body, "Beta", "  "), (body.into(), 0));
+        assert_eq!(rewrite_link_target(body, "Missing", "X"), (body.into(), 0));
+    }
+
+    #[test]
+    fn rename_rewrites_inbound_self_and_archived_but_not_trashed() {
+        let (mut s, alpha, beta, gamma) = seeded();
+        // Self-link on the renamed note, an archived linker, and a
+        // trashed linker.
+        s.set_body(beta, "Self [[Beta]]; back to [[alpha#Details]].", 250);
+        let archived = s.create_note("Old", "See [[Beta]].", None, 260);
+        s.set_archived(archived, true, 260);
+        let trashed = s.create_note("Gone", "See [[Beta]].", None, 270);
+        s.trash(trashed, 270);
+        let alpha_updated = s.note(alpha).unwrap().updated_at;
+
+        let report = rename_note(&mut s, beta, "Beta Renamed", 1_000).unwrap();
+        assert_eq!(report.skipped, None);
+        assert_eq!(report.links_rewritten, 4, "alpha x2, self, archived");
+        assert_eq!(report.notes_touched, vec![alpha, beta, archived]);
+        assert_eq!(s.note(beta).unwrap().title, "Beta Renamed");
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta Renamed]]"));
+        assert!(s
+            .note(alpha)
+            .unwrap()
+            .body
+            .contains("[[Beta Renamed|the beta note]]"));
+        assert!(s.note(beta).unwrap().body.contains("[[Beta Renamed]]"));
+        assert!(s.note(archived).unwrap().body.contains("[[Beta Renamed]]"));
+        assert!(
+            s.note(trashed).unwrap().body.contains("[[Beta]]"),
+            "trashed notes are left untouched"
+        );
+        assert_eq!(
+            s.note(alpha).unwrap().updated_at,
+            alpha_updated,
+            "link maintenance does not bump updated_at"
+        );
+        // The graph still resolves under the new title, and every
+        // touched note kept a pre-rewrite revision to undo from.
+        assert_eq!(backlinks(&s, beta).len(), 2, "alpha + archived");
+        assert!(broken_links(&s).iter().all(|(t, _, _)| t == "Missing Note"));
+        for id in [alpha, beta, archived] {
+            assert!(
+                s.revisions_for(id)
+                    .iter()
+                    .any(|r| r.body.contains("[[Beta]]") || r.title == "Beta"),
+                "pre-rename revision kept for note {id}"
+            );
+        }
+        assert_eq!(s.note(gamma).unwrap().body, "No links here.");
+        assert!(rename_note(&mut s, 999_999, "Nope", 1_000).is_none());
+    }
+
+    #[test]
+    fn rename_skips_rewrite_when_ambiguous_empty_or_unsafe() {
+        let (mut s, alpha, beta, _) = seeded();
+        let dupe = s.create_note("beta", "duplicate title", None, 400);
+        let report = rename_note(&mut s, beta, "Beta Two", 1_000).unwrap();
+        assert_eq!(report.skipped, Some(RenameSkip::AmbiguousOldTitle));
+        assert_eq!(report.links_rewritten, 0);
+        assert_eq!(
+            s.note(beta).unwrap().title,
+            "Beta Two",
+            "title still changes"
+        );
+        assert!(s.note(alpha).unwrap().body.contains("[[Beta]]"));
+
+        s.trash(dupe, 1_100);
+        let report = rename_note(&mut s, beta, "  ", 1_200).unwrap();
+        assert_eq!(report.skipped, Some(RenameSkip::EmptyNewTitle));
+        let report = rename_note(&mut s, beta, "Has [brackets]", 1_300).unwrap();
+        assert_eq!(report.skipped, Some(RenameSkip::UnsafeNewTitle));
+        assert!(report.summary().contains("left as written"));
+        // Same-title rename is a clean no-op.
+        let report = rename_note(&mut s, beta, "Has [brackets]", 1_400).unwrap();
+        assert_eq!(report.skipped, None);
+        assert_eq!(report.links_rewritten, 0);
     }
 
     #[test]

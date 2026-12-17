@@ -96,8 +96,16 @@ not an image or emoji.
 - `links` — `[[Title]]`/`[[Title|alias]]`/`[[Title#Heading]]` wiki
   links (code spans/fences excluded), backlinks, broken/ambiguous
   link report, orphans, tag co-occurrence, related notes; editor
-  footer strip shows the link summary. Renaming a note does not yet
-  rewrite inbound link text (broken links surface in the report).
+  footer strip shows the link summary. Renaming a note rewrites
+  inbound link targets in live (incl. archived) notes, preserving
+  alias/heading/whitespace and leaving code untouched; each
+  rewritten note is snapshotted first and `updated_at` is not
+  bumped. The rewrite is skipped and reported when the old title
+  is ambiguous or the new title is empty / cannot be a link
+  target (`[ ] | #`); trashed notes are left as written. In the
+  GUI the rewrite runs once when title editing finishes (Enter,
+  click/Tab away, selection change, Ctrl+S), never per keystroke;
+  agent `update_note` renames the same way and audits the count.
 
 ## Agent API
 
@@ -114,10 +122,10 @@ exists.
 
 ## Not yet (honest stubs)
 
-- Revision history is core + persistence only: no history panel
-  in the GUI and no agent history/restore verbs yet (restoring
-  is a content overwrite, so it needs the same permission +
-  confirmation design as other control verbs first).
+- No agent history/restore verbs yet (restoring is a content
+  overwrite, so it needs the same permission + confirmation
+  design as other control verbs first). The GUI History panel
+  covers restore / restore-as-copy / pin / snapshot.
 
 ## Tests
 
