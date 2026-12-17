@@ -13,10 +13,13 @@ cargo run -p crabby-text-editor -- [FILE...]
 ```
 
 - **Outline sidebar** (toolbar `Outline`, Ctrl+Shift+O): lexical
-  symbol list — functions/types/impls (Rust), def/class (Python),
-  function/class/interface/arrow consts (JS/TS), Go funcs/types,
-  C/C++ types, shell functions, Markdown headings, TOML/YAML/JSON
-  sections, CSS selectors. Kind badge + line number per row,
+  symbol list — functions/types/impls/statics (Rust), def/class/
+  constants (Python), function/class/interface/type/arrow consts
+  and class methods (JS/TS), Go funcs/types/consts/vars, C/C++
+  functions and types, shell functions, Markdown headings
+  (fenced code excluded), TOML/YAML/JSON sections, CSS
+  selectors/@-rules, HTML headings and id landmarks. Comment
+  lines never outline. Kind badge + line number per row,
   current symbol highlighted, click to jump, wheel scrolls.
   Line-shape based, not a parser — labelled as such in the UI.
 - **Minimap strip**: whole-file density bars (code/comment/heading
@@ -33,9 +36,13 @@ cargo run -p crabby-text-editor -- [FILE...]
   bar shows the cursor count.
 - **Code folding** (`src/folding.rs`): bracket blocks (`{}`,
   `[]`, `()`; strings/comments skipped, mismatched closers
-  recover), Python/YAML/plain-text indentation, Markdown
-  headings, region markers (`#region`, `// region`,
-  `<!-- #region -->`, `-- region`, …) and vim `{{{`/`}}}` markers.
+  recover), comment blocks (runs of 3+ line comments, `/* … */`,
+  `<!-- … -->`, Python docstrings), HTML/XML tag blocks (void
+  elements skipped, quoted attributes honoured),
+  Python/YAML/plain-text indentation (tab = 4 columns),
+  Markdown headings (fenced code excluded), region markers
+  (`#region`, `// region`, `<!-- #region -->`, `-- region`, …)
+  and vim `{{{`/`}}}` markers.
   Ctrl+Shift+[ folds at the caret, Ctrl+Shift+] unfolds,
   Ctrl+Alt+[ / ] fold/unfold all, Ctrl+K chord (Ctrl+0 fold all,
   Ctrl+J unfold all, Ctrl+1–5 fold level, Ctrl+[ / ] recursive),
