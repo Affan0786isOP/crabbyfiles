@@ -58,9 +58,21 @@ right; click an entry to reuse its result.
   real screen reader.
 - Multi-argument functions by typing/paste (also in graphing
   expressions and the agent API): variadic `min`/`max`/`gcd`/
-  `lcm`/`hypot`, and two-argument `ncr`/`npr`/`atan2` (angle
-  mode honoured)/`logb(x, base)`/`nthroot(x, n)` (negative x
-  needs an odd integer index)/`pow`. Inside these calls a comma
+  `lcm`/`hypot`/`sum`/`mean`/`avg`/`product`/`median`,
+  two-argument `ncr`/`npr`/`atan2` (angle mode honoured)/
+  `logb(x, base)`/`nthroot(x, n)` (negative x needs an odd
+  integer index)/`pow`, and `clamp(x, lo, hi)`. Aggregates are
+  overflow-safe where the true result is in range
+  (`mean(1e308,1e308)` is `1e308`); intermediate overflow
+  elsewhere is a typed error, never laundered back into range
+  by an enclosing call (`min(10^400,5)` errors).
+- Single-argument depth by typing/paste: reciprocal trig
+  `sec`/`csc`/`cot` and inverses `asec`/`acsc`/`acot` (angle
+  mode honoured, poles are domain errors), reciprocal
+  hyperbolic `sech`/`csch`/`coth`, `log10`, `exp2`, `expm1`,
+  `log1p` (small-argument precision), and `deg`/`rad` angle
+  conversion independent of the angle mode. Constants `pi`,
+  `e`, `tau`, `phi`, `egamma`. Inside these calls a comma
   separates arguments, so thousands grouping is not recognised
   there (`min(1,234)` is 1; write `min(1234, 5)`); everywhere
   else commas still group thousands (`1,234+1`, `sqrt(1,234)`).
