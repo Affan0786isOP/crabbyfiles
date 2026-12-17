@@ -2,12 +2,19 @@
 //! (own platform/render/text/theme crates, no frameworks, no new
 //! dependencies). Live CPU (total + per-core + history graph), memory
 //! and swap, and a sortable/searchable process table with guarded
-//! End task (SIGTERM) / Force kill (SIGKILL).
+//! End task (SIGTERM) / Force kill (SIGKILL), Suspend/Resume
+//! (SIGSTOP/SIGCONT on Unix, NtSuspendProcess/NtResumeProcess on
+//! Windows) and Priority +/- (nice on Unix, priority class on
+//! Windows). Every process-changing button is two-step:
+//! first click arms, second click on the same button confirms.
 //!
 //!   crabby-task-manager [--theme light|dark|glass] [--tab processes|performance|resource]
 //!   crabby-task-manager --render out.png   (headless screenshot)
 //!   crabby-task-manager --once             (text table, then exit)
 //! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
+//! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm renders
+//! the armed (first-click) confirmation state; it arms only and
+//! never signals or renices the selected process.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -123,6 +130,28 @@ impl Text {
 }
 
 // ---------- app state ----------
+
+/// A process-changing action armed by a first click, executed
+/// only by a second click on the same button for the same pid
+/// (Escape or selecting another process disarms). Suspend and
+/// priority changes are reversible, but suspending the wrong
+/// process can stall everything waiting on it, so they share
+/// End task's confirmation gate on every platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmAction {
+    Kill(KillSignal),
+    /// Suspend if `stopped` is false, resume if true; the state
+    /// is captured at arm time so a process that changed state
+    /// in between is re-armed, not toggled blindly.
+    SuspendToggle {
+        stopped: bool,
+    },
+    /// Priority step direction (true = raise priority).
+    PriorityStep {
+        raise: bool,
+    },
+}
+
 struct App {
     theme: Theme,
     snap: SystemSnapshot,
@@ -135,7 +164,7 @@ struct App {
     scroll: usize, // first visible row index (in filtered list)
     hover: Point,
     status: String,
-    confirm: Option<(u32, KillSignal)>,
+    confirm: Option<(u32, ConfirmAction)>,
     last_refresh: Instant,
     tab: TabChoice,
     resources: ResourceTracker,
@@ -230,7 +259,7 @@ impl App {
             self.confirm = None;
             return;
         }
-        if self.confirm == Some((pid, signal)) {
+        if self.confirm == Some((pid, ConfirmAction::Kill(signal))) {
             self.confirm = None;
             self.status = match kill_process(pid, signal) {
                 Ok(m) => m,
@@ -240,67 +269,103 @@ impl App {
             std::thread::sleep(Duration::from_millis(150));
             self.refresh(1.0);
         } else {
-            self.confirm = Some((pid, signal));
+            self.confirm = Some((pid, ConfirmAction::Kill(signal)));
             let name = self
                 .selected_row()
                 .map(|r| r.proc.name.clone())
                 .unwrap_or_default();
             self.status = format!(
                 "End {name} (pid {pid}) with {}? Click again to confirm.",
-                signal.label()
+                signal.platform_label()
             );
         }
     }
 
-    /// Suspend (SIGSTOP) or resume (SIGCONT) the selection,
-    /// depending on its current state. No confirmation: both
-    /// are reversible, unlike End task.
-    fn toggle_suspend(&mut self) {
+    /// Suspend or resume the selection, depending on its
+    /// current state (SIGSTOP/SIGCONT on Unix,
+    /// NtSuspendProcess/NtResumeProcess on Windows).
+    /// Confirmation-gated like End task: first click arms,
+    /// second click on the same button executes.
+    fn request_suspend_toggle(&mut self) {
         let Some(row) = self.selected_row() else {
             self.status = "Select a process first".into();
             return;
         };
-        let (pid, stopped) = (row.proc.pid, matches!(row.proc.state, 'T' | 't'));
-        let signal = if stopped {
-            KillSignal::Cont
+        let (pid, name, stopped) = (
+            row.proc.pid,
+            row.proc.name.clone(),
+            matches!(row.proc.state, 'T' | 't'),
+        );
+        if let Err(e) = kill_guard(pid, std::process::id()) {
+            self.status = e;
+            self.confirm = None;
+            return;
+        }
+        let action = ConfirmAction::SuspendToggle { stopped };
+        if self.confirm == Some((pid, action)) {
+            self.confirm = None;
+            let signal = if stopped {
+                KillSignal::Cont
+            } else {
+                KillSignal::Stop
+            };
+            self.status = match kill_process(pid, signal) {
+                Ok(_) => format!(
+                    "{} {name} (pid {pid}).",
+                    if stopped { "Resumed" } else { "Suspended" }
+                ),
+                Err(e) => e,
+            };
+            self.refresh(1.0);
         } else {
-            KillSignal::Stop
-        };
-        self.status = match kill_process(pid, signal) {
-            Ok(_) => format!(
-                "{} pid {pid}.",
-                if stopped { "Resumed" } else { "Suspended" }
-            ),
-            Err(e) => e,
-        };
-        self.refresh(1.0);
+            self.confirm = Some((pid, action));
+            self.status = if stopped {
+                format!("Resume {name} (pid {pid})? Click Resume again to confirm.")
+            } else {
+                format!("Suspend {name} (pid {pid})? Click Suspend again to confirm.")
+            };
+        }
     }
 
-    /// Step the selection's nice value by `delta` (negative
-    /// raises priority). The OS enforces privilege; failures
-    /// are reported, never hidden.
-    fn step_priority(&mut self, delta: i32) {
-        let Some(pid) = self.selected else {
+    /// Step the selection's priority up or down (nice -/+ 5 on
+    /// Unix, one priority class on Windows; see
+    /// `priority_step_preview`). Confirmation-gated like End
+    /// task; the armed prompt names the exact target. The OS
+    /// enforces privilege; failures are reported, never hidden.
+    fn request_priority_step(&mut self, raise: bool) {
+        let Some(row) = self.selected_row() else {
             self.status = "Select a process first".into();
             return;
         };
-        let Some(current) = process_nice(pid) else {
-            self.status = format!("Priority of pid {pid} is unavailable on this platform.");
-            return;
-        };
-        let target = (current + delta).clamp(-20, 19);
-        if target == current {
-            self.status = format!("pid {pid} is already at nice {current}.");
+        let (pid, name) = (row.proc.pid, row.proc.name.clone());
+        if let Err(e) = kill_guard(pid, std::process::id()) {
+            self.status = e;
+            self.confirm = None;
             return;
         }
-        self.status = match set_priority(pid, target) {
-            Ok(_) => format!(
-                "pid {pid} priority {} (nice {current} -> {target}).",
-                priority_label(target)
-            ),
-            Err(e) => e,
-        };
-        self.refresh(1.0);
+        let action = ConfirmAction::PriorityStep { raise };
+        if self.confirm == Some((pid, action)) {
+            self.confirm = None;
+            self.status = match step_process_priority(pid, raise) {
+                Ok(m) => m,
+                Err(e) => e,
+            };
+            self.refresh(1.0);
+            return;
+        }
+        match priority_step_preview(pid, raise) {
+            Ok((current, target)) => {
+                self.confirm = Some((pid, action));
+                self.status = format!(
+                    "{name} priority {current} -> {target}? Click {} again to confirm.",
+                    if raise { "Priority +" } else { "Priority -" }
+                );
+            }
+            Err(e) => {
+                self.confirm = None;
+                self.status = e;
+            }
+        }
     }
 
     fn set_sort(&mut self, key: SortKey) {
@@ -1476,9 +1541,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let f = l.footer;
     // Selected process detail line.
+    let priority_label = app.selected.and_then(process_priority_label);
+    let priority_seg = priority_label
+        .as_ref()
+        .map(|label| format!("  ·  priority {label}"))
+        .unwrap_or_default();
     let detail = match app.selected_row() {
         Some(r) => format!(
-            "{}  ·  pid {} (parent {})  ·  {}  ·  {} {}  ·  {} {}  ·  {} RSS{}{}  ·  {}",
+            "{}  ·  pid {} (parent {})  ·  {}  ·  {} {}  ·  {} {}  ·  {} RSS{}{}{}  ·  {}",
             r.proc.name,
             r.proc.pid,
             r.proc.ppid,
@@ -1505,6 +1575,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 ),
                 _ => format!("  ·  io/fds unavailable"),
             },
+            priority_seg,
             r.proc.cmdline
         ),
         None => "Select a process to see its command line. CPU % is per-core: 100% is one fully busy core.".into(),
@@ -1519,7 +1590,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Status / hint line (left of the buttons).
     let hint = if app.status.is_empty() {
-        "F6 tabs · type to search · F5 refresh · buttons act on the selection".to_string()
+        "F6 tabs · type to search · F5 refresh · buttons ask first".to_string()
     } else {
         app.status.clone()
     };
@@ -1538,12 +1609,13 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     let has_sel = app.selected.is_some();
     // Suspend/Resume + priority steppers (reversible actions,
-    // neutral styling; End/Force stay danger).
+    // neutral styling; End/Force stay danger). All four are
+    // confirmation-gated: an armed button says so.
     let stopped = app
         .selected_row()
         .map(|r| matches!(r.proc.state, 'T' | 't'))
         .unwrap_or(false);
-    let nice = app.selected.and_then(process_nice);
+    let priority_known = priority_label.is_some();
     let neutral = |p: &mut Painter, r: Rect, label: &str, enabled: bool| {
         p.rounded_rect(
             r,
@@ -1564,16 +1636,54 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if enabled { t.text } else { t.text_faint },
         );
     };
+    let suspend_armed = matches!(app.confirm, Some((_, ConfirmAction::SuspendToggle { .. })));
+    let prio_down_armed = matches!(
+        app.confirm,
+        Some((_, ConfirmAction::PriorityStep { raise: false }))
+    );
+    let prio_up_armed = matches!(
+        app.confirm,
+        Some((_, ConfirmAction::PriorityStep { raise: true }))
+    );
     neutral(
         p,
         l.suspend_btn,
-        if stopped { "Resume" } else { "Suspend" },
+        match (stopped, suspend_armed) {
+            (true, true) => "Confirm resume?",
+            (true, false) => "Resume",
+            (false, true) => "Confirm suspend?",
+            (false, false) => "Suspend",
+        },
         has_sel,
     );
-    neutral(p, l.prio_down_btn, "Priority -", has_sel && nice.is_some());
-    neutral(p, l.prio_up_btn, "Priority +", has_sel && nice.is_some());
-    let end_armed = matches!(app.confirm, Some((_, KillSignal::Term)));
-    let force_armed = matches!(app.confirm, Some((_, KillSignal::Kill)));
+    neutral(
+        p,
+        l.prio_down_btn,
+        if prio_down_armed {
+            "Confirm -?"
+        } else {
+            "Priority -"
+        },
+        has_sel && priority_known,
+    );
+    neutral(
+        p,
+        l.prio_up_btn,
+        if prio_up_armed {
+            "Confirm +?"
+        } else {
+            "Priority +"
+        },
+        has_sel && priority_known,
+    );
+    let end_armed = matches!(
+        app.confirm,
+        Some((_, ConfirmAction::Kill(KillSignal::Term)))
+    );
+    let force_armed = matches!(
+        app.confirm,
+        Some((_, ConfirmAction::Kill(KillSignal::Kill)))
+    );
     // End task (filled danger).
     let eb = l.end_btn;
     p.rounded_rect(
@@ -1663,15 +1773,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if l.suspend_btn.contains(pt) {
-        app.toggle_suspend();
+        app.request_suspend_toggle();
         return;
     }
     if l.prio_down_btn.contains(pt) {
-        app.step_priority(5);
+        app.request_priority_step(false);
         return;
     }
     if l.prio_up_btn.contains(pt) {
-        app.step_priority(-5);
+        app.request_priority_step(true);
         return;
     }
     if l.end_btn.contains(pt) {
@@ -1773,6 +1883,28 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         if let Some(top) = app.visible().first() {
             app.selected = Some(top.proc.pid);
         }
+    }
+    // Screenshot coverage for the confirmation gate: arm (never
+    // execute) a suspend/priority action on the first eligible
+    // process so the armed button + prompt are what renders.
+    match std::env::var("CRABBY_TM_RENDER_STATE").as_deref() {
+        Ok(state @ ("suspend-confirm" | "priority-confirm")) => {
+            let eligible = app
+                .visible()
+                .iter()
+                .map(|r| (r.proc.pid, r.proc.ppid))
+                .find(|(pid, ppid)| *pid > 1 && *ppid > 0 && *pid != std::process::id())
+                .map(|(pid, _)| pid);
+            if let Some(pid) = eligible {
+                app.select(pid);
+                if state == "suspend-confirm" {
+                    app.request_suspend_toggle();
+                } else {
+                    app.request_priority_step(true);
+                }
+            }
+        }
+        _ => {}
     }
     let (w, h) = (1180u32, 760u32);
     let mut fb = Framebuffer::new(w, h);

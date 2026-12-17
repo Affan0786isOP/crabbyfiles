@@ -22,6 +22,10 @@ pub mod dbus_client;
 pub mod dnd;
 pub mod ime;
 pub mod layer_shell;
+// Windows process controls (suspend/resume, priority class, I/O
+// counters): pure model compiled everywhere, Win32/NT FFI only
+// under cfg(windows), honest refusal elsewhere.
+pub mod process_control;
 pub mod shell;
 pub mod single_instance;
 pub mod wayland;
