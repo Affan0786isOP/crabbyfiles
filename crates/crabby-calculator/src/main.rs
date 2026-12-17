@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::analysis::{
-    breakdown_between, geometric_mean, histogram, linear_regression, loan,
+    breakdown_between, business_days_between, geometric_mean, histogram, linear_regression, loan,
     median_absolute_deviation, outliers, parse_dataset, percentile, percentile_rank,
     spearman_correlation, standard_error_mean, summarize, trimmed_mean, z_score, Date,
 };
@@ -49,12 +49,12 @@ use crabby_calculator::graph::{
     analysis_summary, find_intersections, intersection_summary, sample_visible, trace_selected,
     GraphFunction, GraphState, Intersection, MAX_GRAPH_FUNCTIONS,
 };
-use crabby_calculator::persist::{load_with_graph_into, save_with_graph};
-use crabby_calculator::{encode_png_argb, Calculator, Key};
+use crabby_calculator::persist::{load_full_into, resolve_store, save_full, UiState};
+use crabby_calculator::{encode_png_argb, Calculator, Key, Lang};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::ThemeKind;
+use ui::{LiveRegion, ThemeKind};
 
 const TABS: [&str; 6] = [
     "Standard",
@@ -90,6 +90,14 @@ fn bounded_error(e: &str) -> String {
 /// input is an error the caller surfaces; the previous
 /// expression stays untouched.
 fn cleaned_expression(text: &str) -> Result<(String, bool), String> {
+    // Measure the raw input: sanitize() truncates to the cap,
+    // so checking only its output would let over-cap paste
+    // through silently truncated into a different calculation.
+    if text.trim().chars().count() > MAX_EXPRESSION_CHARS {
+        return Err(format!(
+            "expression is over the {MAX_EXPRESSION_CHARS}-character limit; nothing was changed"
+        ));
+    }
     let cleaned = crabby_calculator::calc::sanitize(text);
     if cleaned.is_empty() {
         return Err("no usable expression in that text".into());
@@ -164,6 +172,7 @@ fn validate_stats_text(text: &str) -> Result<String, String> {
 
 struct App {
     kind: ThemeKind,
+    lang: Lang,
     calc: Calculator,
     tab: usize,
     hover: Point,
@@ -179,6 +188,7 @@ struct App {
     /// Typing or clicking clears it, restoring Enter=evaluate.
     kb_focus: bool,
     status: String,
+    last_announced: String,
     demo: bool,
     store_path: Option<PathBuf>,
     pending_copy: Option<String>,
@@ -214,9 +224,23 @@ impl App {
         Self::with_store(kind, demo, None)
     }
 
+    #[cfg(test)]
     fn with_store(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
+        Self::with_store_lang(kind, demo, store_path, Lang::En, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_store_lang(
+        kind: ThemeKind,
+        demo: bool,
+        store_path: Option<PathBuf>,
+        lang: Lang,
+        lang_explicit: bool,
+        theme_explicit: bool,
+    ) -> Self {
         let mut app = Self {
             kind,
+            lang,
             calc: if demo {
                 Calculator::demo()
             } else {
@@ -229,11 +253,12 @@ impl App {
             a11y_shared: ui::A11yShared::new(),
             kb_focus: false,
             status: if demo {
-                "Demo data: seeded history and memory. Type or click to calculate.".into()
+                lang.tr("status.demo").into()
             } else {
-                "Type an expression or use the keypad. Enter evaluates.".into()
+                lang.tr("status.ready").into()
             },
             demo,
+            last_announced: String::new(),
             pending_copy: None,
             want_paste: false,
             unit_cat: 0,
@@ -262,9 +287,11 @@ impl App {
             store_path,
         };
         if !demo {
-            if let Some(path) = &app.store_path {
-                match load_with_graph_into(&mut app.calc, &mut app.graph, path) {
+            if let Some(path) = app.store_path.clone() {
+                let mut ui = UiState::default();
+                match load_full_into(&mut app.calc, &mut app.graph, &mut ui, &path) {
                     Ok(()) => {
+                        app.apply_ui_state(&ui, lang_explicit, theme_explicit);
                         app.status = format!(
                             "History, memory and graph loaded from {}. Enter evaluates.",
                             path.display()
@@ -283,9 +310,7 @@ impl App {
                             );
                             app.store_path = None;
                         } else {
-                            app.status =
-                                "Type an expression or use the keypad. History will be saved."
-                                    .into();
+                            app.status = lang.tr("status.ready_saved").into();
                         }
                     }
                 }
@@ -294,12 +319,117 @@ impl App {
         app
     }
 
+    /// Restore persisted GUI session state. Explicit
+    /// `--lang`/`--theme`/env choices win over the store;
+    /// out-of-range unit indices fall back to defaults rather
+    /// than pointing outside the category table.
+    fn apply_ui_state(&mut self, ui: &UiState, lang_explicit: bool, theme_explicit: bool) {
+        if let Some(tab) = ui.tab {
+            self.tab = tab;
+        }
+        if !theme_explicit {
+            if let Some(theme) = &ui.theme {
+                if let Some(kind) = chrome::theme_from_str(theme) {
+                    self.kind = kind;
+                }
+            }
+        }
+        if !lang_explicit {
+            if let Some(lang) = &ui.lang {
+                self.lang = Lang::from_tag(lang);
+            }
+        }
+        if let Some((cat, from, to, value)) = &ui.unit {
+            if let Some(category) = CATEGORIES.get(*cat) {
+                if *from < category.units.len() && *to < category.units.len() {
+                    self.unit_cat = *cat;
+                    self.unit_from = *from;
+                    self.unit_to = *to;
+                    self.unit_value = value.clone();
+                }
+            }
+        }
+        if let Some((base, bits, value)) = &ui.prog {
+            self.prog_base = match base.as_str() {
+                "bin" => Base::Bin,
+                "oct" => Base::Oct,
+                "dec" => Base::Dec,
+                _ => Base::Hex,
+            };
+            self.prog_word = match bits {
+                8 => WordSize::Bits8,
+                16 => WordSize::Bits16,
+                64 => WordSize::Bits64,
+                _ => WordSize::Bits32,
+            };
+            self.prog_value = *value & self.prog_word.mask();
+        }
+        if let Some(stats) = &ui.stats {
+            self.stats_text = stats.clone();
+        }
+        if let Some(((ay, am, ad), (by, bm, bd), add)) = &ui.date {
+            if let (Some(a), Some(b)) = (
+                Date::new(*ay as i64, *am, *ad),
+                Date::new(*by as i64, *bm, *bd),
+            ) {
+                self.date_a = a;
+                self.date_b = b;
+                self.add_days = *add;
+            }
+        }
+        if let Some((principal, rate, years)) = &ui.loan {
+            self.loan_principal = *principal;
+            self.loan_rate = *rate;
+            self.loan_years = *years;
+        }
+    }
+
+    fn ui_state(&self) -> UiState {
+        UiState {
+            tab: Some(self.tab),
+            theme: Some(
+                match self.kind {
+                    ThemeKind::Light => "light",
+                    ThemeKind::Dark => "dark",
+                    ThemeKind::Glass => "glass",
+                }
+                .to_string(),
+            ),
+            lang: Some(self.lang.code().to_string()),
+            unit: Some((
+                self.unit_cat,
+                self.unit_from,
+                self.unit_to,
+                self.unit_value.clone(),
+            )),
+            prog: Some((
+                match self.prog_base {
+                    Base::Bin => "bin",
+                    Base::Oct => "oct",
+                    Base::Dec => "dec",
+                    Base::Hex => "hex",
+                }
+                .to_string(),
+                self.prog_word.bits(),
+                self.prog_value,
+            )),
+            stats: Some(self.stats_text.clone()),
+            date: Some((
+                (self.date_a.year as i32, self.date_a.month, self.date_a.day),
+                (self.date_b.year as i32, self.date_b.month, self.date_b.day),
+                self.add_days,
+            )),
+            loan: Some((self.loan_principal, self.loan_rate, self.loan_years)),
+        }
+    }
+
     fn persist(&mut self) {
         if self.demo {
             return;
         }
         if let Some(path) = &self.store_path {
-            if let Err(e) = save_with_graph(&self.calc, Some(&self.graph), path) {
+            let ui = self.ui_state();
+            if let Err(e) = save_full(&self.calc, Some(&self.graph), Some(&ui), path) {
                 self.status = format!("Could not save history: {}", bounded_error(&e));
             }
         }
@@ -954,6 +1084,13 @@ impl App {
                 "NOT" => BitOp::Not,
                 "<<" => BitOp::Shl,
                 ">>" => BitOp::Shr,
+                ">>>" => BitOp::Sar,
+                "ROL" => BitOp::Rol,
+                "ROR" => BitOp::Ror,
+                "NAND" => BitOp::Nand,
+                "NOR" => BitOp::Nor,
+                "XNOR" => BitOp::Xnor,
+                "SWAP" | "BSWAP" => BitOp::ByteSwap,
                 _ => return,
             };
             self.prog_op(op);
@@ -1185,6 +1322,27 @@ impl App {
 
 // ---------- drawing ----------
 
+/// Politeness for a status line: failures interrupt, results
+/// and confirmations queue politely.
+fn announcement_for(status: &str) -> LiveRegion {
+    let lower = status.to_ascii_lowercase();
+    if [
+        "error",
+        "refused",
+        "could not",
+        "invalid",
+        "undefined",
+        "division by zero",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        LiveRegion::Assertive
+    } else {
+        LiveRegion::Polite
+    }
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     // Accessibility settings (high contrast, reduced
     // transparency) resolve through the shared surface.
@@ -1199,7 +1357,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Calculator",
-        "Standard, scientific, units, programmer, graphing and more",
+        app.lang.tr("app.subtitle"),
         app.kind,
         &pal,
         &mut app.hits,
@@ -1209,19 +1367,27 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let main_x = 16.0;
     let main_w = w - hist_w - if hist_w > 0.0 { 44.0 } else { 32.0 };
     let tabs_y = chrome::title_h() + 12.0;
+    let tabs: [&str; 6] = [
+        app.lang.tr("tab.standard"),
+        app.lang.tr("tab.scientific"),
+        app.lang.tr("tab.units"),
+        app.lang.tr("tab.programmer"),
+        app.lang.tr("tab.graphing"),
+        app.lang.tr("tab.date_stats"),
+    ];
     chrome::tab_strip(
         text,
         &mut p,
         main_x,
         tabs_y,
-        &TABS,
+        &tabs,
         app.tab,
         &pal,
         app.hover,
         &mut app.hits,
     );
     if app.demo {
-        let label = "DEMO DATA";
+        let label = app.lang.tr("demo.label");
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(main_x + main_w - cw, tabs_y + 6.0, cw, 22.0);
         p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
@@ -1274,11 +1440,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     let right = match app.tab {
-        2 => "No currency conversion (needs live rates)",
-        3 => "Click bits to toggle them",
-        4 => "Graphing: 4 functions, radians, intersections marked",
-        5 => "Gregorian calendar dates",
-        _ => "Ctrl+C copy result  ·  Ctrl+V paste expression",
+        2 => app.lang.tr("hint.no_currency"),
+        3 => app.lang.tr("hint.bits"),
+        4 => app.lang.tr("hint.graph"),
+        5 => app.lang.tr("hint.dates"),
+        _ => app.lang.tr("hint.copy_paste"),
     };
     chrome::draw_statusbar(
         text,
@@ -1298,10 +1464,24 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             chrome::status_h(),
         ),
         "status",
-        HitMeta::button(format!("Status: {}", app.status))
+        HitMeta::button(format!("{}: {}", app.lang.tr("status.prefix"), app.status))
             .role(ui::Role::StatusBar)
             .disabled(true),
     );
+    // Live region: every status change is announced once
+    // (assertive for errors/refusals, polite otherwise), so a
+    // screen-reader user hears results and failures without
+    // hunting for the status bar. The shared publish path
+    // drains announcements to AT (cross-lane note in PR).
+    if app.status != app.last_announced {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        app.a11y
+            .announce(app.status.clone(), announcement_for(&app.status), at_ms);
+        app.last_announced = app.status.clone();
+    }
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, then paint the focus ring on top.
     app.a11y.sync_hits(&app.hits);
@@ -1320,38 +1500,38 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 /// Spoken name for a keypad key id: symbols and abbreviations
 /// are announced as words ("Divide", "Memory recall"), never
 /// as raw ids.
-fn key_label(id: &str, angle_label: &str) -> String {
+fn key_label(id: &str, angle_label: &str, lang: Lang) -> String {
     match id {
         "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => id.to_string(),
-        "dot" => "Decimal point".into(),
-        "add" => "Add".into(),
-        "sub" => "Subtract".into(),
-        "mul" => "Multiply".into(),
-        "div" => "Divide".into(),
+        "dot" => lang.tr("key.decimal").into(),
+        "add" => lang.tr("key.add").into(),
+        "sub" => lang.tr("key.subtract").into(),
+        "mul" => lang.tr("key.multiply").into(),
+        "div" => lang.tr("key.divide").into(),
         "mod" => "Modulo".into(),
         "pow" => "Power".into(),
-        "lp" => "Open parenthesis".into(),
-        "rp" => "Close parenthesis".into(),
-        "pct" => "Percent".into(),
-        "fact" => "Factorial".into(),
-        "neg" => "Negate".into(),
-        "recip" => "Reciprocal".into(),
-        "sq" => "Square".into(),
-        "eq" => "Equals".into(),
-        "clear" => "Clear".into(),
-        "ce" => "Clear entry".into(),
-        "back" => "Delete last token".into(),
-        "mc" => "Memory clear".into(),
-        "mr" => "Memory recall".into(),
-        "madd" => "Memory add".into(),
-        "msub" => "Memory subtract".into(),
-        "ms" => "Memory store".into(),
+        "lp" => lang.tr("key.open_paren").into(),
+        "rp" => lang.tr("key.close_paren").into(),
+        "pct" => lang.tr("key.percent").into(),
+        "fact" => lang.tr("key.factorial").into(),
+        "neg" => lang.tr("key.negate").into(),
+        "recip" => lang.tr("key.reciprocal").into(),
+        "sq" => lang.tr("key.square").into(),
+        "eq" => lang.tr("key.equals").into(),
+        "clear" => lang.tr("key.clear").into(),
+        "ce" => lang.tr("key.clear_entry").into(),
+        "back" => lang.tr("key.backspace").into(),
+        "mc" => lang.tr("key.memory_clear").into(),
+        "mr" => lang.tr("key.memory_recall").into(),
+        "madd" => lang.tr("key.memory_add").into(),
+        "msub" => lang.tr("key.memory_subtract").into(),
+        "ms" => lang.tr("key.memory_store").into(),
         "angle" => format!(
             "Angle mode {}",
             if angle_label == "RAD" {
-                "radians"
+                lang.tr("angle.radians")
             } else {
-                "degrees"
+                lang.tr("angle.degrees")
             }
         ),
         "pi" => "Pi".into(),
@@ -1419,9 +1599,12 @@ fn draw_display(
     // Result, sized down when long.
     let display = app.calc.display();
     let mut size = 44.0;
-    while size > 20.0 && text.width(&display, size) > w - 36.0 {
+    // Leave room for the Copy button at lower left; long
+    // error text shrinks and fits instead of overlapping it.
+    while size > 16.0 && text.width(&display, size) > w - 140.0 {
         size -= 2.0;
     }
+    let display = text.fit(&display, size, w - 140.0);
     let ink = if app.calc.error().is_some() {
         pal.danger
     } else {
@@ -1611,7 +1794,7 @@ fn draw_keypad_tab(
         app.hits.push_semantic(
             r,
             format!("key:{id}"),
-            HitMeta::button(key_label(id, app.calc.angle.label()))
+            HitMeta::button(key_label(id, app.calc.angle.label(), app.lang))
                 .group("Memory")
                 .disabled(disabled),
         );
@@ -1644,7 +1827,7 @@ fn draw_keypad_tab(
             app.hits.push_semantic(
                 r,
                 format!("key:{id}"),
-                HitMeta::button(key_label(id, app.calc.angle.label()))
+                HitMeta::button(key_label(id, app.calc.angle.label(), app.lang))
                     .group("Multi-argument functions")
                     .disabled(disabled),
             );
@@ -1686,7 +1869,8 @@ fn draw_keypad_tab(
                 r.contains(app.hover),
                 if digit { 20.0 } else { 15.0 },
             );
-            let mut meta = HitMeta::button(key_label(id, app.calc.angle.label())).group("Keypad");
+            let mut meta =
+                HitMeta::button(key_label(id, app.calc.angle.label(), app.lang)).group("Keypad");
             if id == "angle" {
                 meta = meta
                     .role(ui::Role::ToggleButton)
@@ -1823,17 +2007,23 @@ fn draw_units_tab(
         chrome::heading(
             text,
             p,
-            if which == "from" { "From" } else { "To" },
+            if which == "from" {
+                app.lang.tr("units.from")
+            } else {
+                app.lang.tr("units.to")
+            },
             lx,
             cy + 14.0,
             pal,
         );
+        // Shrink rows so every unit stays visible as lists grow.
+        let unit_row_h = ((list_h - 24.0) / cat.units.len() as f32).min(36.0);
         for (i, unit) in cat.units.iter().enumerate() {
-            let ry = cy + 24.0 + i as f32 * 36.0;
-            if ry + 32.0 > y + h {
+            let ry = cy + 24.0 + i as f32 * unit_row_h;
+            if ry + unit_row_h - 4.0 > y + h {
                 break;
             }
-            let r = Rect::new(lx, ry, list_w, 32.0);
+            let r = Rect::new(lx, ry, list_w, unit_row_h - 4.0);
             let style = if i == sel { Btn::Selected } else { Btn::Ghost };
             let label = format!("{}  {}", unit.name, unit.symbol);
             chrome::button(text, p, r, &label, style, pal, r.contains(app.hover), 13.0);
@@ -1854,7 +2044,7 @@ fn draw_units_tab(
     }
     // Digit pad.
     let pad_x = x + w - pad_w;
-    chrome::heading(text, p, "Value", pad_x, cy + 14.0, pal);
+    chrome::heading(text, p, app.lang.tr("units.value"), pad_x, cy + 14.0, pal);
     let keys: [[&str; 3]; 5] = [
         ["7", "8", "9"],
         ["4", "5", "6"],
@@ -1984,7 +2174,7 @@ fn draw_prog_tab(
         WordSize::Bits32,
         WordSize::Bits64,
     ] {
-        let r = Rect::new(cx, cy, 74.0, 32.0);
+        let r = Rect::new(cx, cy, 66.0, 32.0);
         let style = if word == app.prog_word {
             Btn::Selected
         } else {
@@ -1998,7 +2188,7 @@ fn draw_prog_tab(
             style,
             pal,
             r.contains(app.hover),
-            13.0,
+            12.0,
         );
         app.hits.push_semantic(
             r,
@@ -2009,18 +2199,34 @@ fn draw_prog_tab(
                 .selected(word == app.prog_word)
                 .checked(word == app.prog_word),
         );
-        cx += 82.0;
+        cx += 72.0;
     }
     cx += 10.0;
-    for op in [
+    let ops_x = cx;
+    for (i, op) in [
         BitOp::And,
         BitOp::Or,
         BitOp::Xor,
         BitOp::Not,
         BitOp::Shl,
         BitOp::Shr,
-    ] {
-        let r = Rect::new(cx, cy, 58.0, 32.0);
+        BitOp::Sar,
+        BitOp::Rol,
+        BitOp::Ror,
+        BitOp::Nand,
+        BitOp::Nor,
+        BitOp::Xnor,
+        BitOp::ByteSwap,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let op = *op;
+        if i == 7 {
+            cx = ops_x;
+            cy += 40.0;
+        }
+        let r = Rect::new(cx, cy, 68.0, 32.0);
         let pending = app.prog_pending.map(|(_, o)| o) == Some(op);
         chrome::button(
             text,
@@ -2030,7 +2236,7 @@ fn draw_prog_tab(
             if pending { Btn::Accent } else { Btn::Normal },
             pal,
             r.contains(app.hover),
-            13.0,
+            12.0,
         );
         app.hits.push_semantic(
             r,
@@ -2043,13 +2249,20 @@ fn draw_prog_tab(
                     BitOp::Not => "Bitwise NOT",
                     BitOp::Shl => "Shift left",
                     BitOp::Shr => "Shift right",
+                    BitOp::Sar => "Arithmetic shift right",
+                    BitOp::Rol => "Rotate left",
+                    BitOp::Ror => "Rotate right",
+                    BitOp::Nand => "Bitwise NAND",
+                    BitOp::Nor => "Bitwise NOR",
+                    BitOp::Xnor => "Bitwise XNOR",
+                    BitOp::ByteSwap => "Swap byte order",
                 }
                 .to_string(),
             )
             .group("Bitwise operations")
             .selected(pending),
         );
-        cx += 66.0;
+        cx += 74.0;
     }
     cy += 44.0;
 
@@ -2327,8 +2540,13 @@ fn draw_graph_tab(
         field,
         "graph-field",
         HitMeta::button(format!(
-            "Function {} expression in x, radians",
-            GraphFunction::label(sel)
+            "Function {} expression in x, radians: {}",
+            GraphFunction::label(sel),
+            if app.graph.selected_expr().is_empty() {
+                "(empty)"
+            } else {
+                app.graph.selected_expr()
+            }
         ))
         .role(ui::Role::TextField),
     );
@@ -2828,7 +3046,20 @@ fn draw_date_stats_tab(
         13.5,
         pal.muted,
     );
-    cy += 76.0;
+    let (iso_y, iso_w, _) = app.date_a.iso_week();
+    text.draw(
+        p,
+        &format!(
+            "{} business days (Mon-Fri)  ·  From is ISO {iso_y}-W{iso_w:02}, day {}",
+            format_number(business_days_between(app.date_a, app.date_b) as f64),
+            app.date_a.day_of_year()
+        ),
+        x + 18.0,
+        cy + 74.0,
+        13.0,
+        pal.muted,
+    );
+    cy += 98.0;
     // Add days.
     text.draw(p, "From + days:", x + 18.0, cy + 20.0, 13.0, pal.muted);
     let mut bx = x + 118.0;
@@ -2893,27 +3124,51 @@ fn draw_date_stats_tab(
         }
         cy += 40.0;
     }
-    if let Some(l) = loan(app.loan_principal, app.loan_rate, app.loan_years * 12) {
-        text.draw_bold(
-            p,
-            &format!("${:.2} / month", l.monthly_payment),
-            x + 18.0,
-            cy + 24.0,
-            20.0,
-            CRAB,
-        );
-        text.draw(
-            p,
-            &format!(
-                "Total ${}  ·  interest ${}",
-                format_number((l.total_paid * 100.0).round() / 100.0),
-                format_number((l.total_interest * 100.0).round() / 100.0)
-            ),
-            x + 18.0,
-            cy + 48.0,
-            13.0,
-            pal.muted,
-        );
+    match loan(app.loan_principal, app.loan_rate, app.loan_years * 12) {
+        Some(l) => {
+            text.draw_bold(
+                p,
+                &format!("${:.2} / month", l.monthly_payment),
+                x + 18.0,
+                cy + 24.0,
+                20.0,
+                CRAB,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "Total ${}  ·  interest ${}",
+                    format_number((l.total_paid * 100.0).round() / 100.0),
+                    format_number((l.total_interest * 100.0).round() / 100.0)
+                ),
+                x + 18.0,
+                cy + 48.0,
+                13.0,
+                pal.muted,
+            );
+            app.hits.push_semantic(
+                Rect::new(x + 18.0, cy, col_w - 36.0, 56.0),
+                "loan-result",
+                HitMeta::button(format!(
+                    "Loan payment ${:.2} per month, total ${}, interest ${}",
+                    l.monthly_payment,
+                    format_number((l.total_paid * 100.0).round() / 100.0),
+                    format_number((l.total_interest * 100.0).round() / 100.0)
+                ))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+            );
+        }
+        None => {
+            text.draw(
+                p,
+                "Loan terms out of range (check principal, rate, years).",
+                x + 18.0,
+                cy + 24.0,
+                13.5,
+                pal.muted,
+            );
+        }
     }
 
     // ---- right: statistics ----
@@ -2942,7 +3197,15 @@ fn draw_date_stats_tab(
     app.hits.push_semantic(
         field,
         "stats-field",
-        HitMeta::button("Dataset, comma or space separated numbers").role(ui::Role::TextField),
+        HitMeta::button(format!(
+            "Dataset, comma or space separated numbers: {}",
+            if app.stats_text.is_empty() {
+                "(empty)"
+            } else {
+                &app.stats_text
+            }
+        ))
+        .role(ui::Role::TextField),
     );
     let mut px = rx + 18.0;
     for (label, data) in [
@@ -3024,7 +3287,8 @@ fn draw_date_stats_tab(
                             format_number((r.slope * 1000.0).round() / 1000.0),
                             if r.intercept < 0.0 { "-" } else { "+" },
                             format_number((r.intercept.abs() * 1000.0).round() / 1000.0),
-                            format_number((r.r * 1000.0).round() / 1000.0)
+                            r.r.map(|v| format_number((v * 1000.0).round() / 1000.0))
+                                .unwrap_or_else(|| "n/a (constant)".into())
                         ),
                         None => "n/a".into(),
                     }
@@ -3155,29 +3419,37 @@ fn draw_history(
 ) {
     let r = Rect::new(x, y, w, h);
     chrome::card(p, r, pal, glass);
-    chrome::heading(text, p, "History", x + 16.0, y + 28.0, pal);
+    chrome::heading(
+        text,
+        p,
+        app.lang.tr("history.title"),
+        x + 16.0,
+        y + 28.0,
+        pal,
+    );
     if !app.calc.history.is_empty() {
-        let clear_r = Rect::new(x + w - 82.0, y + 12.0, 66.0, 26.0);
+        // Width follows the localized label (Borrar/Löschen
+        // are wider than Clear).
+        let clear_w = (text.width(app.lang.tr("key.clear"), 12.5) + 44.0).max(66.0);
+        let clear_r = Rect::new(x + w - 16.0 - clear_w, y + 12.0, clear_w, 26.0);
         chrome::button(
             text,
             p,
             clear_r,
-            "Clear",
+            app.lang.tr("key.clear"),
             Btn::Ghost,
             pal,
             clear_r.contains(app.hover),
             12.5,
         );
-        app.hits
-            .push_semantic(clear_r, "hist-clear", HitMeta::button("Clear history"));
+        app.hits.push_semantic(
+            clear_r,
+            "hist-clear",
+            HitMeta::button(app.lang.tr("history.clear")),
+        );
     }
     if app.calc.history.is_empty() {
-        let lines = text.wrap(
-            "No calculations yet. Results you evaluate will appear here; click one to reuse it.",
-            13.0,
-            w - 32.0,
-            4,
-        );
+        let lines = text.wrap(app.lang.tr("history.empty"), 13.0, w - 32.0, 4);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
                 p,
@@ -3226,6 +3498,7 @@ struct Args {
     help: bool,
     tab: Option<usize>,
     store: Option<PathBuf>,
+    lang: Option<Lang>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -3240,6 +3513,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         help: false,
         tab: None,
         store: None,
+        lang: None,
     };
     let mut it = args;
     while let Some(arg) = it.next() {
@@ -3272,6 +3546,10 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--lang" => {
+                let v = value(&mut it, "--lang")?;
+                a.lang = Some(Lang::from_tag(&v));
+            }
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
@@ -3300,10 +3578,14 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CALCULATOR_THEME works too)
   --demo           Seeded history/memory, labelled DEMO DATA
-  --store <path>   Persist history, memory, angle and graph
-                   (env CRABBY_CALCULATOR_STORE too; demo and
-                   render modes never write the store)
+  --store <path>   Persist history, memory, angle, graph and
+                   GUI state (default: per-OS config dir;
+                   env CRABBY_CALCULATOR_STORE relocates,
+                   =off disables; demo/render never write)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
+  --lang <tag>     UI language en|es|fr|de (region tags ok;
+                   env CRABBY_CALCULATOR_LANG / CRABBY_LANG /
+                   LC_ALL / LANG; other languages use English)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
   --help           This text
@@ -3401,6 +3683,22 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
             app.status =
                 "Statistics: percentiles, trimmed mean, MAD, standard error, Spearman.".into();
         }
+        "i18n-es" => {
+            app.lang = Lang::Es;
+            app.tab = 2;
+            app.status = Lang::Es.tr("status.ready").into();
+        }
+        "error" => {
+            app.tab = 1;
+            app.calc.set_expression("sqrt(-1)");
+            app.evaluate();
+        }
+        "empty-history" => {
+            app.tab = 0;
+            app.calc.history.clear();
+            app.calc.set_memory(None);
+            app.status = app.lang.tr("status.ready").into();
+        }
         _ => return false,
     }
     true
@@ -3434,23 +3732,55 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_CALCULATOR_RENDER").ok())
         .filter(|v| !v.is_empty());
     let demo = args.demo || render.is_some();
+    // Persistence is on by default (per-OS config dir);
+    // --store relocates, CRABBY_CALCULATOR_STORE=off disables,
+    // demo/render never touch the real file.
     let store = if demo {
         None
     } else {
-        args.store.clone().or_else(|| {
-            std::env::var_os("CRABBY_CALCULATOR_STORE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        resolve_store(
+            args.store.clone(),
+            std::env::var("CRABBY_CALCULATOR_STORE").ok(),
+            |name| std::env::var(name).ok(),
+        )
     };
-    let mut app = App::with_store(kind, demo, store);
+    let lang_explicit = args.lang.is_some()
+        || [
+            "CRABBY_CALCULATOR_LANG",
+            "CRABBY_LANG",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "LANG",
+        ]
+        .iter()
+        .any(|v| {
+            std::env::var(v)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        });
+    let lang = args
+        .lang
+        .unwrap_or_else(|| Lang::from_env(|name| std::env::var(name).ok()));
+    let theme_explicit = args.theme.is_some()
+        || std::env::var("CRABBY_CALCULATOR_THEME")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+    let mut app = App::with_store_lang(kind, demo, store, lang, lang_explicit, theme_explicit);
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
     let text = Text::load();
 
-    if let Ok(state) = std::env::var("CRABBY_CALCULATOR_RENDER_STATE") {
-        apply_render_state(&mut app, &state);
+    // Render states are screenshot fixtures: never mutate an
+    // interactive session from a leaked env var, and never
+    // silently produce a default screenshot for a typo.
+    if render.is_some() {
+        if let Ok(state) = std::env::var("CRABBY_CALCULATOR_RENDER_STATE") {
+            if !state.is_empty() && !apply_render_state(&mut app, &state) {
+                eprintln!("crabby-calculator: unknown CRABBY_CALCULATOR_RENDER_STATE {state:?}");
+                std::process::exit(2);
+            }
+        }
     }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
@@ -3513,7 +3843,10 @@ fn main() {
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(120)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                app.persist();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -4265,5 +4598,26 @@ mod hardening_tests {
         app.unit_value = "5".into();
         app.type_text("-");
         assert_eq!(app.unit_value, "-5");
+    }
+    #[test]
+    fn status_announcements_politeness_and_once() {
+        assert_eq!(announcement_for("= 42"), LiveRegion::Polite);
+        assert_eq!(
+            announcement_for("Error: division by zero"),
+            LiveRegion::Assertive
+        );
+        assert_eq!(
+            announcement_for("Paste refused: too long."),
+            LiveRegion::Assertive
+        );
+        // Draw announces a changed status exactly once.
+        let mut app = app();
+        app.status = "= 42".into();
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        assert_eq!(app.last_announced, "= 42");
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        assert_eq!(app.last_announced, "= 42");
     }
 }

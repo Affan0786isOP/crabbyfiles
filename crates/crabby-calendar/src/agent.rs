@@ -187,6 +187,28 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Merged busy intervals in `[start, end)` (visible
+    /// calendars, TRANSPARENT/cancelled excluded). Read-only,
+    /// same window cap as occurrences; titles are not exposed.
+    pub fn free_busy(
+        &self,
+        start: DateTime,
+        end: DateTime,
+    ) -> Result<Vec<(DateTime, DateTime)>, String> {
+        self.read_gate()?;
+        if end < start {
+            return Err("end is before start".into());
+        }
+        if start.seconds_until(end) > MAX_WINDOW_DAYS * 86_400 {
+            return Err(format!(
+                "window wider than {MAX_WINDOW_DAYS} days; query in slices"
+            ));
+        }
+        let mut out = self.store.free_busy(start, end);
+        out.truncate(MAX_RESULTS);
+        Ok(out)
+    }
+
     /// Search event series by title/location/calendar name.
     /// Descriptions are matched only with `can_read_details`
     /// (and then the search is audited), so search cannot be
@@ -229,7 +251,9 @@ impl AgentApi {
         hits.sort_by(|a, b| {
             let ka = a.next_occurrence(from).map(|o| o.start);
             let kb = b.next_occurrence(from).map(|o| o.start);
-            ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+            (ka.is_none(), ka)
+                .cmp(&(kb.is_none(), kb))
+                .then_with(|| a.title.cmp(&b.title))
         });
         hits.truncate(MAX_RESULTS);
         let out: Vec<EventSummary> = hits.iter().map(|e| Self::summary(e)).collect();
@@ -460,6 +484,13 @@ impl AgentApi {
             info(
                 "occurrences_between",
                 "Occurrences in a window (max 366 days)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "free_busy",
+                "Merged busy intervals in a window (max 366 days, no titles)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -796,7 +827,14 @@ impl AgentApi {
             );
             return Err(format!("no event with id {id}"));
         };
-        self.store.remove_event(id);
+        // Deleting a master deletes its overrides too; deleting
+        // an override component deletes only that component.
+        let removed = if event.is_override() {
+            self.store.remove_event(id);
+            1
+        } else {
+            self.store.remove_series(event.uid())
+        };
         let recurrence = event
             .recurrence
             .as_ref()
@@ -806,7 +844,7 @@ impl AgentApi {
             now,
             "delete_event",
             format!(
-                "deleted event {id} {:?} on {} {}..{}{}",
+                "deleted event {id} {:?} on {} {}..{}{} ({removed} component(s))",
                 event.title,
                 event.calendar_id,
                 event.start.iso(),
@@ -1071,7 +1109,14 @@ mod tests {
             .iter()
             .all(|e| !e.detail.contains("sam@example.com")));
         // No attendees -> refused; missing grants -> refused.
-        let bare = api.store.events[1].id.clone();
+        let bare = api
+            .store
+            .events
+            .iter()
+            .find(|e| e.attendees.is_empty())
+            .unwrap()
+            .id
+            .clone();
         assert!(api
             .send_invitation(&bare, at(2026, 12, 15, 0, 0), true, now)
             .is_err());

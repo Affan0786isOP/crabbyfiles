@@ -118,15 +118,40 @@ pub fn resolve(
         })
 }
 
-/// Real probe: absolute paths must be files; bare names are searched
-/// on `PATH` (with `.exe` already in the candidate on Windows).
+/// Real probe: paths must be executable files; bare names are
+/// searched in the absolute entries of `PATH` only (with
+/// `.exe` already in the candidate on Windows). Empty or
+/// relative PATH entries are skipped: they would let the
+/// current directory choose the shell binary. The spawn path
+/// applies the same rule, so probe and exec cannot disagree
+/// about which binary a bare name means.
 pub fn program_exists(program: &str) -> bool {
+    fn executable(path: &std::path::Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
     let path = std::path::Path::new(program);
     if path.is_absolute() || program.contains(['/', '\\']) {
-        return path.is_file();
+        return executable(path);
     }
     std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .filter(|d| d.is_absolute())
+                .any(|d| executable(&d.join(program)))
+        })
         .unwrap_or(false)
 }
 

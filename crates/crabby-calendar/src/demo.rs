@@ -84,10 +84,28 @@ pub fn demo_store(focus: Date) -> CalendarStore {
     r.until = Some(at(first.add_months_clamped(1).add_days(-1), 23, 59));
     standup.recurrence = Some(r);
     standup.description = "Daily sync: yesterday, today, blockers.".into();
+    standup.organizer = "lead@example.com".into();
+    standup.categories = vec!["Work".into(), "Team".into()];
+    standup.attendees = vec!["sam@example.com".into(), "lee@example.com".into()];
+    // One moved occurrence as a RECURRENCE-ID override, the way
+    // Google/Outlook exceptions arrive.
+    let override_start = standup_start.add_days(9); // Wednesday next week
+    standup.exdates = vec![at(override_start, 9, 30)];
+    let mut moved = standup.clone();
+    moved.id = "demo-standup-override".into();
+    moved.uid = "demo-standup".into();
+    moved.recurrence = None;
+    moved.exdates.clear();
+    moved.recurrence_id = Some(at(override_start, 9, 30));
+    moved.recurrence_id_timezone = moved.timezone.clone();
+    moved.title = "Team standup (moved)".into();
+    moved.start = at(override_start, 11, 0);
+    moved.end = at(override_start, 11, 15);
     store.add_event(standup);
+    store.add_event(moved);
 
     // Focus-day events so day/week views and reminders have content.
-    store.add_event(ev(
+    let mut design = ev(
         "demo-design-review",
         "work",
         "Design review",
@@ -95,7 +113,12 @@ pub fn demo_store(focus: Date) -> CalendarStore {
         at(focus, 11, 0),
         "Studio B",
         Some(15),
-    ));
+    );
+    design.description = "Review the new calendar editor and year view.".into();
+    design.attendees = vec!["sam@example.com".into()];
+    design.categories = vec!["Design".into()];
+    design.url = "https://example.com/design-review".into();
+    store.add_event(design);
     let mut focus_block = ev(
         "demo-focus",
         "work",

@@ -52,7 +52,7 @@
 //!   edits land in tabs, unsaved, never written silently),
 //!   Shift+Alt+F format selection/document. See
 //!   lsp.rs for the exact protocol subset; no server is bundled.
-//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm
+//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex
 //!     demo screenshot states (issue #11)
 
 use std::cell::RefCell;
@@ -165,6 +165,123 @@ enum Focus {
     Path,
     Goto,
     Rename,
+    Palette,
+}
+
+/// One command-palette entry (Ctrl+Shift+P). The palette is
+/// the discoverable home for commands without toolbar buttons;
+/// every entry runs the same code path as its keybinding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    SaveAll,
+    ToggleWrap,
+    ToggleRegex,
+    SortAsc,
+    SortDesc,
+    JoinLines,
+    MoveLinesUp,
+    MoveLinesDown,
+    UpperCase,
+    LowerCase,
+    TitleCase,
+    TrimTrailing,
+    FinalNewline,
+    BracketMatch,
+    IndentInfo,
+    FoldAll,
+    UnfoldAll,
+    DeleteLine,
+    DuplicateLine,
+    ToggleComment,
+    Outline,
+    Theme,
+    Find,
+    Replace,
+    GotoLine,
+}
+
+const COMMANDS: &[(Command, &str, &str)] = &[
+    (Command::SaveAll, "Save all files", "Ctrl+Alt+S"),
+    (Command::ToggleWrap, "Toggle word wrap", "Alt+Z"),
+    (Command::ToggleRegex, "Toggle regex find", "find bar .*"),
+    (
+        Command::SortAsc,
+        "Sort lines ascending",
+        "selection or document",
+    ),
+    (
+        Command::SortDesc,
+        "Sort lines descending",
+        "selection or document",
+    ),
+    (Command::JoinLines, "Join lines", ""),
+    (Command::MoveLinesUp, "Move lines up", "Ctrl+Shift+Up"),
+    (Command::MoveLinesDown, "Move lines down", "Ctrl+Shift+Down"),
+    (
+        Command::UpperCase,
+        "Transform to uppercase",
+        "selection or word",
+    ),
+    (
+        Command::LowerCase,
+        "Transform to lowercase",
+        "selection or word",
+    ),
+    (
+        Command::TitleCase,
+        "Transform to title case",
+        "selection or word",
+    ),
+    (
+        Command::TrimTrailing,
+        "Trim trailing whitespace",
+        "selection or document",
+    ),
+    (Command::FinalNewline, "Ensure final newline", ""),
+    (
+        Command::BracketMatch,
+        "Go to matching bracket",
+        "Ctrl+Shift+\\",
+    ),
+    (Command::IndentInfo, "Show detected indentation", ""),
+    (Command::FoldAll, "Fold all blocks", "Ctrl+Alt+["),
+    (Command::UnfoldAll, "Unfold all blocks", "Ctrl+Alt+]"),
+    (Command::DeleteLine, "Delete line", "Ctrl+Shift+K"),
+    (Command::DuplicateLine, "Duplicate line", "Ctrl+D"),
+    (Command::ToggleComment, "Toggle comment", "Ctrl+/"),
+    (Command::Outline, "Toggle outline", "Ctrl+Shift+O"),
+    (Command::Theme, "Cycle theme", "Light/Dark/Glass"),
+    (Command::Find, "Find", "Ctrl+F"),
+    (Command::Replace, "Replace", "Ctrl+H"),
+    (Command::GotoLine, "Go to line", "Ctrl+G"),
+];
+
+/// Palette filter: case-insensitive subsequence match over
+/// the command name; empty query lists everything in declared
+/// order.
+fn palette_matches(query: &str) -> Vec<usize> {
+    let q: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, name, _))| {
+            if q.is_empty() {
+                return true;
+            }
+            let mut qi = 0;
+            for c in name.to_lowercase().chars() {
+                if qi < q.len() && c == q[qi] {
+                    qi += 1;
+                }
+            }
+            qi == q.len()
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,9 +308,11 @@ enum Action {
     ReplaceAll,
     ToggleCase,
     ToggleWord,
+    ToggleRegex,
     CloseFind,
     Goto,
     Outline,
+    Wrap,
 }
 
 /// One row of the references panel: the server location plus
@@ -315,6 +434,7 @@ struct App {
     replace_text: String,
     case_sensitive: bool,
     whole_word: bool,
+    regex_find: bool,
     path_mode: Option<PathMode>,
     path_text: String,
     goto_open: bool,
@@ -322,9 +442,16 @@ struct App {
     status: String,
     font_size: f32,
     pending_close: Option<usize>,
+    /// Save-as target that already exists: first Enter arms
+    /// this, second Enter on the same path overwrites.
+    pending_overwrite: Option<PathBuf>,
     pending_quit: bool,
     dragging: bool,
     outline_open: bool,
+    wrap: bool,
+    /// Last computed wrap width in columns (draw/ensure_visible
+    /// refresh it; key movement uses it between frames).
+    wrap_cols: usize,
     outline_scroll: usize,
     minimap_drag: bool,
     /// Collapsed folds remembered per file path (most recent
@@ -370,6 +497,16 @@ struct App {
     /// F2 rename prompt (modal card), Esc cancels.
     rename: Option<RenamePrompt>,
     rename_text: String,
+    palette_query: String,
+    palette_selected: usize,
+    /// Render caches keyed by text hash: highlight spans,
+    /// find matches and outline count are recomputed only
+    /// when the text (or query/flags/language) changes, not
+    /// every frame — the large-file path.
+    highlight_cache: RefCell<Option<(u64, Language, Vec<Vec<crabby_text_editor::Span>>)>>,
+    matches_cache: RefCell<Option<(u64, String, bool, bool, bool, Vec<(usize, usize)>)>>,
+    outline_cache: RefCell<Option<(u64, usize)>>,
+    bracket_cache: RefCell<Option<(u64, usize, Option<usize>)>>,
 }
 
 impl App {
@@ -385,6 +522,7 @@ impl App {
             replace_text: String::new(),
             case_sensitive: false,
             whole_word: false,
+            regex_find: false,
             path_mode: None,
             path_text: String::new(),
             goto_open: false,
@@ -392,9 +530,12 @@ impl App {
             status: "Ready".into(),
             font_size: 14.0,
             pending_close: None,
+            pending_overwrite: None,
             pending_quit: false,
             dragging: false,
             outline_open: true,
+            wrap: false,
+            wrap_cols: 80,
             outline_scroll: 0,
             minimap_drag: false,
             file_folds: Vec::new(),
@@ -420,6 +561,12 @@ impl App {
             lsp_refs: None,
             rename: None,
             rename_text: String::new(),
+            palette_query: String::new(),
+            palette_selected: 0,
+            highlight_cache: RefCell::new(None),
+            matches_cache: RefCell::new(None),
+            outline_cache: RefCell::new(None),
+            bracket_cache: RefCell::new(None),
         }
     }
 
@@ -488,6 +635,7 @@ impl App {
             theme: self.theme_choice(),
             font_size: self.font_size,
             outline_open: self.outline_open,
+            wrap: self.wrap,
             tabs: self
                 .editor
                 .tabs
@@ -534,6 +682,7 @@ impl App {
                 replace: self.replace_text.clone(),
                 case_sensitive: self.case_sensitive,
                 whole_word: self.whole_word,
+                regex: self.regex_find,
                 // Current match = the selection sitting exactly
                 // on a match (find_next's anchor=start,
                 // cursor=end convention); anything else is not
@@ -541,7 +690,7 @@ impl App {
                 current_match_start: {
                     let doc = self.editor.doc();
                     let selection = doc.selection();
-                    doc.find_all(&self.find_query, self.case_sensitive, self.whole_word)
+                    self.matches()
                         .iter()
                         .find(|&&m| m == selection)
                         .map(|&(start, _)| start)
@@ -550,21 +699,16 @@ impl App {
         }
     }
 
-    /// Write the session file atomically (tmp + rename) so a
-    /// crash mid-write cannot corrupt the recovery copy.
+    /// Write the session file via `SessionState::save_to`:
+    /// atomic create_new tmp + rename, owner-only (0600) on
+    /// Unix, so a crash mid-write cannot corrupt the recovery
+    /// copy and other local users cannot read unsaved buffers.
     fn save_session(&mut self) {
         let Some(path) = self.session_path.clone() else {
             return;
         };
         self.last_session_save = Instant::now();
-        let text = self.snapshot_session().serialize();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("txt.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = self.snapshot_session().save_to(&path);
     }
 
     /// Restore settings/recent, and (when `restore_tabs`) the tab
@@ -580,6 +724,7 @@ impl App {
         self.dark = kind != ThemeKind::Light;
         self.font_size = state.font_size;
         self.outline_open = state.outline_open;
+        self.wrap = state.wrap;
         self.recent = state.recent.clone();
         self.file_folds = state.file_folds.clone();
         // Find-bar settings restore always, like theme/font;
@@ -590,6 +735,7 @@ impl App {
         self.replace_text = state.find.replace.clone();
         self.case_sensitive = state.find.case_sensitive;
         self.whole_word = state.find.whole_word;
+        self.regex_find = state.find.regex;
         self.focus = Focus::Editor;
         if !restore_tabs || state.tabs.is_empty() {
             return "Ready".into();
@@ -761,13 +907,87 @@ impl App {
         (self.font_size * 1.45).round()
     }
 
+    fn text_hash(&self) -> u64 {
+        // FNV-1a over the active document; collisions only
+        // cost a stale frame of highlights, and length is
+        // mixed in to make that vanishingly unlikely.
+        let text = &self.editor.doc().text;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ text.len() as u64;
+        for &b in text.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
     fn matches(&self) -> Vec<(usize, usize)> {
         if !self.find_open || self.find_query.is_empty() {
             return Vec::new();
         }
-        self.editor
-            .doc()
-            .find_all(&self.find_query, self.case_sensitive, self.whole_word)
+        let key = (
+            self.text_hash(),
+            self.find_query.clone(),
+            self.case_sensitive,
+            self.whole_word,
+            self.regex_find,
+        );
+        if let Some((h, q, cs, ww, rx, cached)) = &*self.matches_cache.borrow() {
+            if (*h, q, *cs, *ww, *rx) == (key.0, &key.1, key.2, key.3, key.4) {
+                return cached.clone();
+            }
+        }
+        let found = if self.regex_find {
+            // Invalid pattern: no highlights; do_find surfaces
+            // the error in the status bar.
+            self.editor
+                .doc()
+                .find_all_regex(&self.find_query, self.case_sensitive)
+                .unwrap_or_default()
+        } else {
+            self.editor
+                .doc()
+                .find_all(&self.find_query, self.case_sensitive, self.whole_word)
+        };
+        *self.matches_cache.borrow_mut() = Some((key.0, key.1, key.2, key.3, key.4, found.clone()));
+        found
+    }
+
+    fn highlight_cached(&self) -> Vec<Vec<crabby_text_editor::Span>> {
+        let doc = self.editor.doc();
+        let key = (self.text_hash(), doc.language());
+        if let Some((h, lang, cached)) = &*self.highlight_cache.borrow() {
+            if (*h, *lang) == key {
+                return cached.clone();
+            }
+        }
+        let spans = highlight(&doc.text, doc.language());
+        *self.highlight_cache.borrow_mut() = Some((key.0, key.1, spans.clone()));
+        spans
+    }
+
+    fn matching_bracket_cached(&self) -> Option<usize> {
+        let doc = self.editor.doc();
+        let key = (self.text_hash(), doc.cursor);
+        if let Some((h, cursor, cached)) = *self.bracket_cache.borrow() {
+            if (h, cursor) == key {
+                return cached;
+            }
+        }
+        let found = doc.matching_bracket();
+        *self.bracket_cache.borrow_mut() = Some((key.0, key.1, found));
+        found
+    }
+
+    fn outline_count_cached(&self) -> usize {
+        let hash = self.text_hash();
+        if let Some((h, count)) = *self.outline_cache.borrow() {
+            if h == hash {
+                return count;
+            }
+        }
+        let count = self.editor.doc().outline().len();
+        *self.outline_cache.borrow_mut() = Some((hash, count));
+        count
     }
 
     fn do_find(&mut self, forward: bool) {
@@ -779,7 +999,18 @@ impl App {
             self.case_sensitive,
             self.whole_word,
         );
-        match self.editor.doc_mut().find_next(&q, cs, ww, forward) {
+        let found = if self.regex_find {
+            match self.editor.doc_mut().find_next_regex(&q, cs, forward) {
+                Ok(found) => found,
+                Err(e) => {
+                    self.status = format!("Regex: {e}");
+                    return;
+                }
+            }
+        } else {
+            self.editor.doc_mut().find_next(&q, cs, ww, forward)
+        };
+        match found {
             Some((i, total)) => {
                 // A match inside a folded block unfolds its
                 // ancestors so the match is actually visible; say
@@ -787,12 +1018,14 @@ impl App {
                 let opened = self.reveal_caret();
                 let doc = self.editor.doc();
                 let folds = compute_folds(doc);
-                let hidden = doc.folds.hidden_match_count(
-                    &folds,
+                let all = if self.regex_find {
+                    doc.find_all_regex(&q, cs).unwrap_or_default()
+                } else {
                     doc.find_all(&q, cs, ww)
-                        .iter()
-                        .map(|&(ms, _)| doc.line_col(ms).0),
-                );
+                };
+                let hidden = doc
+                    .folds
+                    .hidden_match_count(&folds, all.iter().map(|&(ms, _)| doc.line_col(ms).0));
                 self.status = format!("Match {} of {total}", i + 1);
                 if opened > 0 {
                     self.status.push_str(&format!(
@@ -815,7 +1048,7 @@ impl App {
             Some(path) => {
                 let (path, (bytes, lossy), enc_label) =
                     (path.clone(), doc.to_bytes(), doc.encoding.label());
-                match std::fs::write(&path, bytes) {
+                match crabby_text_editor::save::write_atomic(&path, &bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
                         let entries = self.editor.doc().folds.collapsed_entries();
@@ -850,6 +1083,47 @@ impl App {
         }
     }
 
+    /// Save every dirty tab that has a path (Ctrl+Alt+S /
+    /// palette). Untitled dirty tabs are counted, not silently
+    /// given invented filenames; failures are named.
+    fn save_all(&mut self) {
+        let mut saved = 0usize;
+        let mut untitled = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for idx in 0..self.editor.tabs.len() {
+            if !self.editor.tabs[idx].dirty {
+                continue;
+            }
+            let Some(path) = self.editor.tabs[idx].path.clone() else {
+                untitled += 1;
+                continue;
+            };
+            let (bytes, _lossy) = self.editor.tabs[idx].to_bytes();
+            match crabby_text_editor::save::write_atomic(&path, &bytes) {
+                Ok(()) => {
+                    self.editor.tabs[idx].mark_saved(path.clone());
+                    self.stamp_file(&path);
+                    self.note_recent(path.clone());
+                    self.external_warned.remove(&path);
+                    saved += 1;
+                }
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
+            }
+        }
+        self.status = if !failed.is_empty() {
+            format!("Save all: {saved} saved, failed: {}", failed.join("; "))
+        } else if untitled > 0 {
+            format!("Save all: {saved} saved, {untitled} untitled still unsaved")
+        } else if saved == 0 {
+            "Save all: nothing to save".into()
+        } else {
+            format!(
+                "Save all: {saved} file{} saved",
+                if saved == 1 { "" } else { "s" }
+            )
+        };
+    }
+
     fn submit_path(&mut self) {
         let raw = self.path_text.trim().to_string();
         let mode = self.path_mode.take();
@@ -878,13 +1152,43 @@ impl App {
                 Err(e) => self.status = e,
             },
             Some(PathMode::SaveAs) => {
-                let (bytes, _lossy) = self.editor.doc().to_bytes();
-                match std::fs::write(&path, bytes) {
+                // Never silently clobber an existing file that
+                // is not this tab's own path (dangling symlinks
+                // count as existing): first Enter arms the
+                // confirmation and keeps the card open, second
+                // Enter on the same path overwrites atomically.
+                let own = self.editor.doc().path.as_deref() == Some(path.as_path());
+                if !own
+                    && std::fs::symlink_metadata(&path).is_ok()
+                    && self.pending_overwrite.as_deref() != Some(path.as_path())
+                {
+                    self.pending_overwrite = Some(path.clone());
+                    self.path_mode = Some(PathMode::SaveAs);
+                    self.focus = Focus::Path;
+                    self.status = format!(
+                        "{} already exists \u{2014} Enter again to overwrite, Esc to cancel",
+                        path.display()
+                    );
+                    return;
+                }
+                self.pending_overwrite = None;
+                let (bytes, lossy) = self.editor.doc().to_bytes();
+                let enc_label = self.editor.doc().encoding.label();
+                match crabby_text_editor::save::write_atomic(&path, &bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
                         self.stamp_file(&path);
                         self.note_recent(path.clone());
-                        self.status = format!("Saved {}", path.display());
+                        self.external_warned.remove(&path);
+                        self.status = if lossy > 0 {
+                            format!(
+                                "Saved {} ({lossy} characters not representable in {}, written as ?)",
+                                path.display(),
+                                enc_label
+                            )
+                        } else {
+                            format!("Saved {}", path.display())
+                        };
                     }
                     Err(e) => self.status = format!("Save failed: {e}"),
                 }
@@ -973,6 +1277,14 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("palette:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(&(command, _, _)) = COMMANDS.get(i) {
+                    self.run_command(command);
+                }
+            }
+            return;
+        }
         if let Some(n) = id.strip_prefix("refs:") {
             if let Ok(i) = n.parse::<usize>() {
                 self.lsp_refs_jump(i);
@@ -990,6 +1302,7 @@ impl App {
             "act:duplicate" => self.run_action(Action::Duplicate),
             "act:goto" => self.run_action(Action::Goto),
             "act:outline" => self.run_action(Action::Outline),
+            "act:wrap" => self.run_action(Action::Wrap),
             "act:font-down" => self.run_action(Action::FontDown),
             "act:font-up" => self.run_action(Action::FontUp),
             "act:theme" => self.run_action(Action::Theme),
@@ -999,6 +1312,7 @@ impl App {
             "act:replace-all" => self.run_action(Action::ReplaceAll),
             "act:toggle-case" => self.run_action(Action::ToggleCase),
             "act:toggle-word" => self.run_action(Action::ToggleWord),
+            "act:toggle-regex" => self.run_action(Action::ToggleRegex),
             "act:close-find" => self.run_action(Action::CloseFind),
             "editor-surface" | "minimap" => {
                 self.focus = Focus::Editor;
@@ -1168,6 +1482,121 @@ impl App {
         true
     }
 
+    fn open_palette(&mut self) {
+        self.palette_query = String::new();
+        self.palette_selected = 0;
+        self.focus = Focus::Palette;
+        self.status = "Command palette — type to filter, Enter to run, Esc to cancel".into();
+    }
+
+    fn run_command(&mut self, command: Command) {
+        use crabby_text_editor::CaseTransform;
+        self.focus = Focus::Editor;
+        match command {
+            Command::SaveAll => self.save_all(),
+            Command::ToggleWrap => self.run_action(Action::Wrap),
+            Command::ToggleRegex => {
+                self.find_open = true;
+                self.run_action(Action::ToggleRegex);
+                self.focus = Focus::Find;
+            }
+            Command::SortAsc => {
+                self.status = if self.editor.doc_mut().sort_lines(false) {
+                    "Sorted lines ascending".into()
+                } else {
+                    "Nothing to sort".into()
+                };
+            }
+            Command::SortDesc => {
+                self.status = if self.editor.doc_mut().sort_lines(true) {
+                    "Sorted lines descending".into()
+                } else {
+                    "Nothing to sort".into()
+                };
+            }
+            Command::JoinLines => {
+                self.status = if self.editor.doc_mut().join_lines() {
+                    "Joined lines".into()
+                } else {
+                    "Nothing to join".into()
+                };
+            }
+            Command::MoveLinesUp => {
+                if !self.editor.doc_mut().move_lines(false) {
+                    self.status = "Already at the top".into();
+                }
+            }
+            Command::MoveLinesDown => {
+                if !self.editor.doc_mut().move_lines(true) {
+                    self.status = "Already at the bottom".into();
+                }
+            }
+            Command::UpperCase => {
+                self.editor.doc_mut().transform_case(CaseTransform::Upper);
+            }
+            Command::LowerCase => {
+                self.editor.doc_mut().transform_case(CaseTransform::Lower);
+            }
+            Command::TitleCase => {
+                self.editor.doc_mut().transform_case(CaseTransform::Title);
+            }
+            Command::TrimTrailing => {
+                let n = self.editor.doc_mut().trim_trailing_whitespace();
+                self.status = format!(
+                    "Trimmed trailing whitespace on {n} line{}",
+                    if n == 1 { "" } else { "s" }
+                );
+            }
+            Command::FinalNewline => {
+                self.status = if self.editor.doc_mut().ensure_final_newline() {
+                    "Added final newline".into()
+                } else {
+                    "Already ends with a newline".into()
+                };
+            }
+            Command::BracketMatch => {
+                self.status = if self.editor.doc_mut().jump_to_matching_bracket() {
+                    self.reveal_caret();
+                    "Matching bracket".into()
+                } else {
+                    "No matching bracket at the caret".into()
+                };
+            }
+            Command::IndentInfo => {
+                let doc = self.editor.doc();
+                self.status = format!(
+                    "Indentation: {} · {} · {} lines · {} words",
+                    doc.detect_indent().label(),
+                    doc.encoding.label(),
+                    doc.line_count(),
+                    doc.word_count()
+                );
+            }
+            Command::FoldAll => {
+                let folds = compute_folds(self.editor.doc());
+                let n = folds.len();
+                self.editor.doc_mut().folds.fold_all(&folds);
+                self.status = format!("Folded all {n} blocks");
+            }
+            Command::UnfoldAll => {
+                self.editor.doc_mut().folds.unfold_all();
+                self.status = "Unfolded all".into();
+            }
+            Command::DeleteLine => self.editor.doc_mut().delete_line(),
+            Command::DuplicateLine => self.run_action(Action::Duplicate),
+            Command::ToggleComment => self.run_action(Action::Comment),
+            Command::Outline => self.run_action(Action::Outline),
+            Command::Theme => self.run_action(Action::Theme),
+            Command::Find => self.run_action(Action::Find),
+            Command::Replace => self.run_action(Action::Replace),
+            Command::GotoLine => self.run_action(Action::Goto),
+        }
+        // Line commands reseed multi-cursor state from the
+        // primary selection so extra cursors never point at
+        // pre-edit offsets.
+        self.editor.doc_mut().reseed_multi();
+    }
+
     fn run_action(&mut self, action: Action) {
         match action {
             Action::New => {
@@ -1229,6 +1658,17 @@ impl App {
                     "Outline hidden".into()
                 };
             }
+            Action::Wrap => {
+                self.wrap = !self.wrap;
+                if self.wrap {
+                    self.editor.doc_mut().scroll_col = 0;
+                }
+                self.status = if self.wrap {
+                    "Word wrap on".into()
+                } else {
+                    "Word wrap off".into()
+                };
+            }
             Action::FontDown => self.font_size = (self.font_size - 1.0).max(10.0),
             Action::FontUp => self.font_size = (self.font_size + 1.0).min(28.0),
             Action::FindPrev => self.do_find(false),
@@ -1244,7 +1684,18 @@ impl App {
                 // unfold to it first, and unfold to the next match
                 // replace_current advances to.
                 self.reveal_caret();
-                if self.editor.doc_mut().replace_current(&q, &r, cs, ww) {
+                let replaced = if self.regex_find {
+                    match self.editor.doc_mut().replace_current_regex(&q, &r, cs) {
+                        Ok(done) => done,
+                        Err(e) => {
+                            self.status = format!("Regex: {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    self.editor.doc_mut().replace_current(&q, &r, cs, ww)
+                };
+                if replaced {
                     self.reveal_caret();
                     self.status = "Replaced".into();
                 } else {
@@ -1265,14 +1716,25 @@ impl App {
                 let hidden = {
                     let doc = self.editor.doc();
                     let folds = compute_folds(doc);
-                    doc.folds.hidden_match_count(
-                        &folds,
+                    let all = if self.regex_find {
+                        doc.find_all_regex(&q, cs).unwrap_or_default()
+                    } else {
                         doc.find_all(&q, cs, ww)
-                            .iter()
-                            .map(|&(ms, _)| doc.line_col(ms).0),
-                    )
+                    };
+                    doc.folds
+                        .hidden_match_count(&folds, all.iter().map(|&(ms, _)| doc.line_col(ms).0))
                 };
-                let n = self.editor.doc_mut().replace_all(&q, &r, cs, ww);
+                let n = if self.regex_find {
+                    match self.editor.doc_mut().replace_all_regex(&q, &r, cs) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            self.status = format!("Regex: {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    self.editor.doc_mut().replace_all(&q, &r, cs, ww)
+                };
                 {
                     let doc = self.editor.doc_mut();
                     let folds = compute_folds(doc);
@@ -1290,6 +1752,15 @@ impl App {
             }
             Action::ToggleWord => {
                 self.whole_word = !self.whole_word;
+                self.do_find(true);
+            }
+            Action::ToggleRegex => {
+                self.regex_find = !self.regex_find;
+                self.status = if self.regex_find {
+                    "Regex find on (whole-word toggle ignored; $1 in replace)".into()
+                } else {
+                    "Regex find off".into()
+                };
                 self.do_find(true);
             }
             Action::CloseFind => {
@@ -2325,7 +2796,7 @@ fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
 }
 
 fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
-    let items: [(Action, &str, f32); 9] = [
+    let items: [(Action, &str, f32); 10] = [
         (Action::New, "New", 52.0),
         (Action::Open, "Open", 58.0),
         (Action::Save, "Save", 54.0),
@@ -2335,6 +2806,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
         (Action::Duplicate, "Duplicate line", 108.0),
         (Action::Goto, "Go to line", 84.0),
         (Action::Outline, "Outline", 72.0),
+        (Action::Wrap, "Wrap", 58.0),
     ];
     let mut out = Vec::new();
     let mut x = 10.0;
@@ -2364,7 +2836,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
 fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) {
     let cw = 560.0f32.min(w - 24.0);
     let card = Rect::new(w - cw - 12.0, tab_h() + tool_h() + 10.0, cw, 92.0);
-    let field_w = cw - 196.0;
+    let field_w = cw - 238.0;
     let find_f = Rect::new(card.x() + 12.0, card.y() + 10.0, field_w, 30.0);
     let repl_f = Rect::new(card.x() + 12.0, card.y() + 50.0, field_w, 30.0);
     let bx = card.x() + 20.0 + field_w;
@@ -2375,6 +2847,7 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) 
         btn(bx + 42.0, card.y() + 10.0, 38.0, Action::FindNext, ">"),
         btn(bx + 84.0, card.y() + 10.0, 38.0, Action::ToggleCase, "Aa"),
         btn(bx + 126.0, card.y() + 10.0, 38.0, Action::ToggleWord, "W"),
+        btn(bx + 168.0, card.y() + 10.0, 38.0, Action::ToggleRegex, ".*"),
         btn(bx, card.y() + 50.0, 80.0, Action::ReplaceOne, "Replace"),
         btn(bx + 84.0, card.y() + 50.0, 80.0, Action::ReplaceAll, "All"),
     ];
@@ -2499,6 +2972,13 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
                 .checked(app.outline_open)
                 .shortcut("Ctrl+Shift+O"),
         ),
+        Action::Wrap => (
+            "act:wrap",
+            HitMeta::button("Word wrap")
+                .role(ui::Role::ToggleButton)
+                .checked(app.wrap)
+                .shortcut("Alt+Z"),
+        ),
         Action::FontDown => (
             "act:font-down",
             HitMeta::button("Decrease font size").shortcut("Ctrl+-"),
@@ -2530,6 +3010,12 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
                 .role(ui::Role::ToggleButton)
                 .checked(app.whole_word),
         ),
+        Action::ToggleRegex => (
+            "act:toggle-regex",
+            HitMeta::button("Use regular expression")
+                .role(ui::Role::ToggleButton)
+                .checked(app.regex_find),
+        ),
         Action::CloseFind => (
             "act:close-find",
             HitMeta::button("Close find").shortcut("Esc"),
@@ -2551,7 +3037,10 @@ fn draw(
     app.hits.clear();
     // Path/go-to cards are modal: only their field registers,
     // so keyboard/AT cannot reach covered chrome.
-    let modal = app.path_mode.is_some() || app.goto_open || app.rename.is_some();
+    let modal = app.path_mode.is_some()
+        || app.goto_open
+        || app.rename.is_some()
+        || app.focus == Focus::Palette;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.clear(t.background);
@@ -2687,7 +3176,8 @@ fn draw(
             app.hits.push_semantic(rect, id, meta.group("Toolbar"));
         }
         let hovered = rect.contains(app.hover);
-        let toggled = action == Action::Outline && app.outline_open;
+        let toggled =
+            (action == Action::Outline && app.outline_open) || (action == Action::Wrap && app.wrap);
         suite::button_surface(
             &mut p,
             rect,
@@ -2747,7 +3237,20 @@ fn draw(
     let (cur_line, cur_col) = doc.line_col(doc.cursor);
     let (sel_a, sel_b) = doc.selection();
     let matches = app.matches();
-    let spans = highlight(&doc.text, doc.language());
+    let spans = app.highlight_cached();
+    let bracket_pair = app.matching_bracket_cached().map(|other| {
+        // Probe char is at the caret or just before it.
+        let probe = if doc.cursor < doc.text.len()
+            && matches!(
+                doc.text[doc.cursor..].chars().next(),
+                Some('(' | '[' | '{' | ')' | ']' | '}')
+            ) {
+            doc.cursor
+        } else {
+            doc.cursor.saturating_sub(1)
+        };
+        (probe, other)
+    });
 
     p.fill_rect(Rect::new(0.0, area.y(), gutter_w, area.height()), t.surface);
     p.fill_rect(
@@ -2767,11 +3270,38 @@ fn draw(
             )
         })
         .collect();
+    // Display rows: (line, segment start col, segment end col,
+    // is first segment). Without wrap each line is one row;
+    // with wrap a long line occupies several rows and
+    // horizontal scrolling is off (scroll_col ignored).
+    let wrap_cols = wrap_cols_for(app, area.width(), gutter_w, mono);
+    app.wrap_cols = wrap_cols;
+    let mut display_rows: Vec<(usize, usize, usize, bool)> = Vec::new();
+    {
+        let mut idx = first_idx;
+        while display_rows.len() < visible {
+            let Some(&line_idx) = vis_lines.get(idx) else {
+                break;
+            };
+            if app.wrap {
+                for (i, (a, b)) in
+                    crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols)
+                        .into_iter()
+                        .enumerate()
+                {
+                    display_rows.push((line_idx, a, b, i == 0));
+                    if display_rows.len() >= visible {
+                        break;
+                    }
+                }
+            } else {
+                display_rows.push((line_idx, 0, usize::MAX, true));
+            }
+            idx += 1;
+        }
+    }
     p.push_clip(area);
-    for row in 0..visible {
-        let Some(&line_idx) = vis_lines.get(first_idx + row) else {
-            break;
-        };
+    for (row, &(line_idx, seg_start, seg_end, first_seg)) in display_rows.iter().enumerate() {
         let y = area.y() + 6.0 + row as f32 * lh;
         let baseline = y + lh * 0.72;
         if line_idx == cur_line {
@@ -2784,24 +3314,25 @@ fn draw(
                 },
             );
         }
-        // Line number.
-        let num = format!("{}", line_idx + 1);
-        let nw = mono.width(&num, app.font_size - 1.5);
-        mono.draw(
-            &mut p,
-            &num,
-            gutter_w - 12.0 - nw,
-            baseline,
-            app.font_size - 1.5,
-            if line_idx == cur_line {
-                t.text
-            } else {
-                t.text_faint
-            },
-        );
-
+        // Line number (first wrapped segment only).
+        if first_seg {
+            let num = format!("{}", line_idx + 1);
+            let nw = mono.width(&num, app.font_size - 1.5);
+            mono.draw(
+                &mut p,
+                &num,
+                gutter_w - 12.0 - nw,
+                baseline,
+                app.font_size - 1.5,
+                if line_idx == cur_line {
+                    t.text
+                } else {
+                    t.text_faint
+                },
+            );
+        }
         // Fold chevron in the gutter for foldable lines.
-        if folds.iter().any(|f| f.start_line == line_idx) {
+        if first_seg && folds.iter().any(|f| f.start_line == line_idx) {
             // ASCII chevrons: the UI font has no ▸/▾ glyphs
             // (they rendered as tofu boxes in screenshot QA).
             let chevron = if doc.folds.is_collapsed(line_idx) {
@@ -2813,7 +3344,18 @@ fn draw(
         }
         let (ls, le) = doc.line_range(line_idx);
         let line = &doc.text[ls..le];
-        let x0 = gutter_w + 14.0 - doc.scroll_col as f32 * char_w;
+        let seg_vcol = if app.wrap {
+            visual_col(line, seg_start)
+        } else {
+            doc.scroll_col
+        };
+        let x0 = gutter_w + 14.0 - seg_vcol as f32 * char_w;
+        if app.wrap {
+            // Clip this row's text/highlights to its segment so
+            // the rest of the logical line does not paint over
+            // neighbouring rows.
+            p.push_clip(Rect::new(gutter_w, y, area.width() - gutter_w, lh));
+        }
 
         // Find-match highlights.
         for &(ms, me) in &matches {
@@ -2881,7 +3423,21 @@ fn draw(
         };
         let mut plain_from = 0usize; // visual col
         let total_v = expanded.chars().count();
+        let seg_end_vcol = if app.wrap {
+            visual_col(line, seg_end.min(line.chars().count()))
+        } else {
+            usize::MAX
+        };
         let draw_run = |p: &mut Painter, from_v: usize, to_v: usize, color: Color| {
+            // In wrap mode draw only this row's segment slice,
+            // starting exactly at the text margin: drawing the
+            // whole line offset by the segment start drifts
+            // because glyph advances are not exactly char_w.
+            let (from_v, to_v) = if app.wrap {
+                (from_v.max(seg_vcol), to_v.min(seg_end_vcol))
+            } else {
+                (from_v, to_v)
+            };
             if to_v <= from_v {
                 return;
             }
@@ -2909,8 +3465,28 @@ fn draw(
         }
         draw_run(&mut p, plain_from, total_v, t.text);
 
-        // Caret.
-        if line_idx == cur_line && blink_on && app.focus == Focus::Editor {
+        // Matching-bracket boxes.
+        if let Some((probe, other)) = bracket_pair {
+            for off in [probe, other] {
+                let (l, c) = doc.line_col(off);
+                if l == line_idx
+                    && (!app.wrap || (c >= seg_start && c < seg_end.max(seg_start + 1)))
+                {
+                    let bx = x0 + visual_col(line, c) as f32 * char_w;
+                    p.border(
+                        Rect::new(bx - 1.0, y + 1.0, char_w + 2.0, lh - 2.0),
+                        3.0,
+                        1.2,
+                        hex(0xf06423).with_alpha(190),
+                    );
+                }
+            }
+        }
+        // Caret (on the wrapped segment that contains it).
+        let caret_here = !app.wrap
+            || (cur_col >= seg_start
+                && (cur_col < seg_end || (cur_col == seg_end && seg_end >= line.chars().count())));
+        if line_idx == cur_line && caret_here && blink_on && app.focus == Focus::Editor {
             let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
             p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
         }
@@ -2921,7 +3497,10 @@ fn draw(
                     continue;
                 }
                 let (l, c) = doc.line_col(sel.head);
-                if l == line_idx {
+                if l == line_idx
+                    && (!app.wrap
+                        || (c >= seg_start && (c < seg_end || seg_end >= line.chars().count())))
+                {
                     let cx = x0 + visual_col(line, c) as f32 * char_w;
                     p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
                 }
@@ -2954,7 +3533,7 @@ fn draw(
                 up = !up;
             }
         }
-        if let Some(severity) = worst {
+        if let Some(severity) = worst.filter(|_| first_seg) {
             p.circle(
                 Point::new(19.0, baseline - 4.0),
                 3.2,
@@ -2962,12 +3541,24 @@ fn draw(
             );
         }
         // Folded-block placeholder chip.
-        if let Some(hidden) = doc.folds.placeholder(&folds, line_idx) {
+        if let Some(hidden) = doc
+            .folds
+            .placeholder(&folds, line_idx)
+            .filter(|_| first_seg)
+        {
             let label = format!("+{hidden} lines");
-            let lx = x0 + total_v as f32 * char_w + 10.0;
+            let chip_v = if app.wrap {
+                total_v.min(seg_vcol + wrap_cols)
+            } else {
+                total_v
+            };
+            let lx = x0 + chip_v as f32 * char_w + 10.0;
             let lw = ui_text.width(&label, 11.5) + 14.0;
             p.rounded_rect(Rect::new(lx, y + 2.0, lw, lh - 4.0), 5.0, t.control);
             ui_text.draw(&mut p, &label, lx + 7.0, baseline, 11.5, t.text_muted);
+        }
+        if app.wrap {
+            p.pop_clip();
         }
     }
     p.pop_clip();
@@ -3112,7 +3703,8 @@ fn draw(
                     .push_semantic(rect, id, meta.group("Find and replace"));
             }
             let toggled = (action == Action::ToggleCase && app.case_sensitive)
-                || (action == Action::ToggleWord && app.whole_word);
+                || (action == Action::ToggleWord && app.whole_word)
+                || (action == Action::ToggleRegex && app.regex_find);
             let hovered = rect.contains(app.hover);
             let fill = if toggled {
                 t.surface_selected
@@ -3250,6 +3842,113 @@ fn draw(
                 Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
                 t.accent,
             );
+        }
+    }
+
+    // ---- command palette (Ctrl+Shift+P, modal)
+    if app.focus == Focus::Palette {
+        let matches = palette_matches(&app.palette_query);
+        let shown = matches.len().min(10);
+        let cw = 560.0f32.min(w - 24.0);
+        let card = Rect::new(
+            (w - cw) / 2.0,
+            tab_h() + tool_h() + 14.0,
+            cw,
+            54.0 + shown.max(1) as f32 * 30.0 + 10.0,
+        );
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        let field = Rect::new(card.x() + 14.0, card.y() + 12.0, cw - 28.0, 32.0);
+        app.hits.push_semantic(
+            field,
+            "palette-field",
+            HitMeta::button("Command palette").role(ui::Role::TextField),
+        );
+        p.rounded_rect(field, 6.0, t.content);
+        p.border(field, 6.0, 2.0, t.accent);
+        if app.palette_query.is_empty() {
+            ui_text.draw(
+                &mut p,
+                "Type a command name",
+                field.x() + 10.0,
+                field.center().y + 4.5,
+                13.5,
+                t.text_faint,
+            );
+        } else {
+            ui_text.draw(
+                &mut p,
+                &app.palette_query,
+                field.x() + 10.0,
+                field.center().y + 4.5,
+                13.5,
+                t.text,
+            );
+        }
+        if blink_on {
+            let cx = field.x() + 11.0 + ui_text.width(&app.palette_query, 13.5);
+            p.fill_rect(
+                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                t.accent,
+            );
+        }
+        if matches.is_empty() {
+            ui_text.draw(
+                &mut p,
+                "No matching command",
+                card.x() + 14.0,
+                card.y() + 54.0 + 20.0,
+                13.0,
+                t.text_muted,
+            );
+        }
+        // Keep the selected row in the shown window.
+        let start = app
+            .palette_selected
+            .saturating_sub(shown.saturating_sub(1))
+            .min(matches.len().saturating_sub(shown));
+        for (row, &idx) in matches.iter().skip(start).take(shown).enumerate() {
+            let (_, name, hint) = COMMANDS[idx];
+            let rect = Rect::new(
+                card.x() + 8.0,
+                card.y() + 52.0 + row as f32 * 30.0,
+                cw - 16.0,
+                28.0,
+            );
+            app.hits.push_semantic(
+                rect,
+                &format!("palette:{idx}"),
+                HitMeta::button(name).group("Command palette"),
+            );
+            if start + row == app.palette_selected {
+                p.rounded_rect(rect, 6.0, t.surface_selected);
+            }
+            ui_text.draw(
+                &mut p,
+                name,
+                rect.x() + 10.0,
+                rect.center().y + 4.5,
+                13.0,
+                t.text,
+            );
+            if !hint.is_empty() {
+                let hw = ui_text.width(hint, 11.5);
+                ui_text.draw(
+                    &mut p,
+                    hint,
+                    rect.right() - hw - 10.0,
+                    rect.center().y + 4.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
         }
     }
 
@@ -3922,12 +4621,19 @@ fn draw(
         String::new()
     };
     let right = format!(
-        "{lsp_seg}{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
+        "{lsp_seg}{}   ·   {}   ·   {}   ·   {}   ·   {} words   ·   {} symbols{}{}   ·   {}",
         doc.language().name(),
         doc.encoding.label(),
         doc.line_ending.label(),
+        doc.detect_indent().label(),
         doc.word_count(),
-        doc.outline().len(),
+        app.outline_count_cached(),
+        if app.wrap { "   ·   Wrap" } else { "" },
+        if app.regex_find && app.find_open {
+            "   ·   Regex"
+        } else {
+            ""
+        },
         if doc.dirty { "● Unsaved" } else { "Saved" }
     );
     let rw = ui_text.width(&right, 12.0);
@@ -3966,6 +4672,15 @@ fn draw(
     }
 }
 
+/// Wrap width in columns for a text area: average glyph
+/// advance, not 'M' width (discovered mono fonts vary enough
+/// that M-width columns overflow on long segments). One
+/// definition for render, ensure-visible and mouse mapping.
+fn wrap_cols_for(app: &App, area_width: f32, gutter_w: f32, mono: &Text) -> usize {
+    let avg = (mono.width("abcdefghijklmnopqrstuvwxyz0123456789", app.font_size) / 36.0).max(1.0);
+    (((area_width - gutter_w - 28.0) / avg).floor().max(8.0)) as usize
+}
+
 /// Keep the caret on screen (vertical + horizontal).
 fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     let area = editor_rect(app, w, h);
@@ -3998,8 +4713,40 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
             doc.scroll_line = start;
         }
     }
+    let digits = format!("{}", app.editor.doc().line_count()).len().max(3);
+    let gutter_w = digits as f32 * char_w + 26.0;
+    let cols_visible = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
+    app.wrap_cols = wrap_cols_for(app, area.width(), gutter_w, mono);
     let doc = app.editor.doc_mut();
     let (line, col) = doc.line_col(doc.cursor);
+    if app.wrap {
+        // Scroll unit stays the logical line; count display
+        // rows from the first visible line to the caret's row
+        // and advance scroll_line until the caret row fits.
+        doc.scroll_col = 0;
+        let folds = compute_folds(doc);
+        let vis = doc.folds.visible_lines(&folds, doc.line_count());
+        let cur_idx = vis.iter().position(|&l| l == line).unwrap_or(0);
+        let mut first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
+        if cur_idx < first_idx {
+            doc.scroll_line = line;
+            return;
+        }
+        loop {
+            let mut rows = 0usize;
+            for &l in &vis[first_idx..cur_idx] {
+                rows += crabby_text_editor::wrap::wrap_line(doc.line_text(l), app.wrap_cols).len();
+            }
+            let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), app.wrap_cols);
+            rows += crabby_text_editor::wrap::segment_for_col(&segs, col);
+            if rows < visible || first_idx >= cur_idx {
+                break;
+            }
+            first_idx += 1;
+        }
+        doc.scroll_line = vis[first_idx];
+        return;
+    }
     {
         let folds = compute_folds(doc);
         let vis = doc.folds.visible_lines(&folds, doc.line_count());
@@ -4013,9 +4760,6 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     }
     let line_text = doc.line_text(line).to_string();
     let vcol = visual_col(&line_text, col);
-    let digits = format!("{}", doc.line_count()).len().max(3);
-    let gutter_w = digits as f32 * char_w + 26.0;
-    let cols_visible = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
     if vcol < doc.scroll_col {
         doc.scroll_col = vcol;
     } else if vcol >= doc.scroll_col + cols_visible {
@@ -4038,11 +4782,36 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     let folds = compute_folds(doc);
     let vis = doc.folds.visible_lines(&folds, doc.line_count());
     let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
-    let line = vis
-        .get(first_idx + row)
-        .copied()
-        .unwrap_or_else(|| doc.line_count().saturating_sub(1));
-    let vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize + doc.scroll_col;
+    let mouse_vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize;
+    let (line, vcol) = if app.wrap {
+        // Walk display rows to the clicked row; the click
+        // column is relative to that row's segment.
+        let cols = wrap_cols_for(app, area.width(), gutter_w, mono);
+        let mut remaining = row;
+        let mut found = None;
+        for &l in &vis[first_idx..] {
+            let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(l), cols);
+            if remaining < segs.len() {
+                let (seg_start, _) = segs[remaining];
+                found = Some((l, visual_col(doc.line_text(l), seg_start) + mouse_vcol));
+                break;
+            }
+            remaining -= segs.len();
+        }
+        found.unwrap_or_else(|| {
+            let l = doc.line_count().saturating_sub(1);
+            (
+                l,
+                visual_col(doc.line_text(l), usize::MAX / 2).min(usize::MAX / 2),
+            )
+        })
+    } else {
+        let line = vis
+            .get(first_idx + row)
+            .copied()
+            .unwrap_or_else(|| doc.line_count().saturating_sub(1));
+        (line, mouse_vcol + doc.scroll_col)
+    };
     // Visual col -> char col (tabs).
     let text = doc.line_text(line);
     let mut v = 0usize;
@@ -4119,6 +4888,38 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.editor.doc_mut().move_to(off, false);
             app.status = "Markdown \u{b7} README.md \u{b7} outline + minimap".into();
         }
+        Some("wrap") => {
+            // Soft wrap on a long-line document: word-boundary
+            // breaks, caret on a wrapped row, bracket pair lit.
+            app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+                PathBuf::from("wrap_demo.rs"),
+                "// Word wrap: long lines break at word boundaries and the caret, selection, mouse and Up/Down all follow display rows.\nfn describe(editor: &CrabbyEditor) -> String {\n    format!(\"{} tabs open, active tab is {} with {} lines and a very long explanation that keeps going past the edge of the window so wrapping has something to do\", editor.tabs.len(), editor.doc().title(), editor.doc().line_count())\n}\n\nfn main() {\n    let editor = CrabbyEditor::new();\n    println!(\"{}\", describe(&editor));\n}\n".into(),
+            );
+            app.editor.active = 0;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            app.wrap = true;
+            let off = app.editor.doc().text.find("describe(&editor)").unwrap_or(0);
+            app.editor.doc_mut().move_to(off + 8, false);
+            app.status = "Word wrap on (Alt+Z) \u{b7} Up/Down follow display rows".into();
+        }
+        Some("palette") => {
+            app.find_open = false;
+            app.open_palette();
+            app.palette_query = "sort".into();
+            app.palette_selected = 0;
+        }
+        Some("regex") => {
+            app.editor.active = 0;
+            app.editor.doc_mut().move_to(0, false);
+            app.find_query = r"fn (\w+)".into();
+            app.replace_text = "fn $1".into();
+            app.regex_find = true;
+            app.case_sensitive = false;
+            app.whole_word = false;
+            app.run_action(Action::Replace);
+            app.status = "Regex find: fn (\\w+) \u{b7} $1 in replace".into();
+        }
         Some("close-confirm") => {
             // Closing the dirty untitled tab arms the discard
             // confirmation instead of dropping the buffer.
@@ -4143,7 +4944,8 @@ Usage: crabby-text-editor [FILE...]
 Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
 Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
 Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
-Ctrl+=/- font size. Session (tabs, settings, unsaved-buffer
+Ctrl+=/- font size, Ctrl+Shift+P command palette, Alt+Z word wrap,
+Ctrl+Alt+S save all, Ctrl+Shift+Up/Down move lines. Session (tabs, settings, unsaved-buffer
 recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ctrl+Shift+D add occurrence,
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
@@ -4659,6 +5461,7 @@ Outline + minimap: click to jump/scroll."
                                 | "path-field"
                                 | "goto-field"
                                 | "rename-field"
+                                | "palette-field"
                         )
                     )
                 {
@@ -4673,6 +5476,10 @@ Outline + minimap: click to jump/scroll."
                         Focus::Path => app.path_text.push_str(s.trim()),
                         Focus::Goto => app.goto_text.push_str(s.trim()),
                         Focus::Rename => app.rename_text.push_str(s.trim()),
+                        Focus::Palette => {
+                            app.palette_query.push_str(s.trim());
+                            app.palette_selected = 0;
+                        }
                     }
                 }
                 dirty = true;
@@ -4713,6 +5520,10 @@ Outline + minimap: click to jump/scroll."
                         Focus::Path => app.path_text.push_str(&clean),
                         Focus::Goto => app.goto_text.push_str(&clean),
                         Focus::Rename => app.rename_text.push_str(&clean),
+                        Focus::Palette => {
+                            app.palette_query.push_str(&clean);
+                            app.palette_selected = 0;
+                        }
                     }
                     app.pending_quit = false;
                     dirty = true;
@@ -4938,6 +5749,80 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
     }
 }
 
+/// Up/Down in wrap mode move by display row: within the
+/// logical line's segments first, then to the neighbouring
+/// visible line's nearest segment, keeping the column offset
+/// inside the segment.
+fn move_display_row(app: &mut App, delta: isize, extend: bool) {
+    let cols = app.wrap_cols.max(8);
+    let doc = app.editor.doc();
+    let (line, col) = doc.line_col(doc.cursor);
+    let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols);
+    let seg_idx = crabby_text_editor::wrap::segment_for_col(&segs, col);
+    let (seg_start, seg_end) = segs[seg_idx];
+    let offset_in_seg = col - seg_start;
+    let target_seg = seg_idx as isize + delta;
+    let (target_line, target_col) = if target_seg >= 0 && (target_seg as usize) < segs.len() {
+        let (a, b) = segs[target_seg as usize];
+        (line, a + offset_in_seg.min(b - a))
+    } else {
+        let folds = compute_folds(doc);
+        let vis = doc.folds.visible_lines(&folds, doc.line_count());
+        let Some(pos) = vis.iter().position(|&l| l == line) else {
+            return;
+        };
+        let next = pos as isize + delta;
+        if next < 0 || next as usize >= vis.len() {
+            // Document edge: go to line start/end like
+            // move_vertical does at the boundary.
+            let doc = app.editor.doc_mut();
+            if delta < 0 {
+                let off = doc.line_range(line).0;
+                doc.move_to(off, extend);
+            } else {
+                let off = doc.line_range(line).1;
+                doc.move_to(off, extend);
+            }
+            return;
+        }
+        let nl = vis[next as usize];
+        let nsegs = crabby_text_editor::wrap::wrap_line(doc.line_text(nl), cols);
+        let (a, b) = if delta > 0 {
+            nsegs[0]
+        } else {
+            *nsegs.last().unwrap()
+        };
+        (nl, a + offset_in_seg.min(b - a))
+    };
+    let _ = seg_end;
+    let off = app.editor.doc().offset_of(target_line, target_col);
+    app.editor.doc_mut().move_to(off, extend);
+}
+
+/// Home/End in wrap mode go to the display row's start/end
+/// first, then to the logical line's (second press).
+fn wrap_home_end(app: &mut App, home: bool, extend: bool) {
+    let cols = app.wrap_cols.max(8);
+    let doc = app.editor.doc();
+    let (line, col) = doc.line_col(doc.cursor);
+    let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols);
+    let seg_idx = crabby_text_editor::wrap::segment_for_col(&segs, col);
+    let (seg_start, seg_end) = segs[seg_idx];
+    if home {
+        if col > seg_start {
+            let off = doc.offset_of(line, seg_start);
+            app.editor.doc_mut().move_to(off, extend);
+        } else {
+            app.editor.doc_mut().move_home(extend);
+        }
+    } else if col < seg_end {
+        let off = doc.offset_of(line, seg_end);
+        app.editor.doc_mut().move_to(off, extend);
+    } else {
+        app.editor.doc_mut().move_end(extend);
+    }
+}
+
 /// Returns true when the app should quit.
 /// Tab-triggered snippet expansion: the word before the caret
 /// must exactly match a built-in snippet prefix for the language.
@@ -4985,6 +5870,10 @@ fn handle_key(
 ) -> bool {
     let primary = m.primary();
     if app.chrome_key(key, m) {
+        return false;
+    }
+    if m.alt && !primary && matches!(key, Key::Char('z') | Key::Char('Z')) {
+        app.run_action(Action::Wrap);
         return false;
     }
     // Ctrl+K folding chord: the second key may carry Ctrl or not
@@ -5106,6 +5995,33 @@ fn handle_key(
         app.lsp_format();
         return false;
     }
+    // Command palette navigation.
+    if app.focus == Focus::Palette && !primary {
+        match key {
+            Key::Down | Key::Up => {
+                let n = palette_matches(&app.palette_query).len();
+                if n > 0 {
+                    app.palette_selected = if key == Key::Down {
+                        (app.palette_selected + 1).min(n - 1)
+                    } else {
+                        app.palette_selected.saturating_sub(1)
+                    };
+                }
+                return false;
+            }
+            Key::Enter => {
+                let matches = palette_matches(&app.palette_query);
+                if let Some(&idx) = matches.get(app.palette_selected) {
+                    app.run_command(COMMANDS[idx].0);
+                } else {
+                    app.focus = Focus::Editor;
+                    app.status = "No matching command".into();
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
     // Field editing for find/replace/path.
     if app.focus != Focus::Editor && !primary {
         let field = match app.focus {
@@ -5114,6 +6030,7 @@ fn handle_key(
             Focus::Path => &mut app.path_text,
             Focus::Goto => &mut app.goto_text,
             Focus::Rename => &mut app.rename_text,
+            Focus::Palette => &mut app.palette_query,
             Focus::Editor => unreachable!(),
         };
         match key {
@@ -5121,6 +6038,9 @@ fn handle_key(
                 field.pop();
                 if app.focus == Focus::Find {
                     app.do_find(true);
+                }
+                if app.focus == Focus::Palette {
+                    app.palette_selected = 0;
                 }
                 return false;
             }
@@ -5131,6 +6051,7 @@ fn handle_key(
                     Focus::Path => app.submit_path(),
                     Focus::Goto => app.submit_goto(),
                     Focus::Rename => app.submit_rename(),
+                    Focus::Palette => {}
                     Focus::Editor => {}
                 }
                 return false;
@@ -5143,6 +6064,8 @@ fn handle_key(
                 } else if app.focus == Focus::Rename {
                     app.rename = None;
                     app.status = "Rename cancelled".into();
+                } else if app.focus == Focus::Palette {
+                    app.status = "Palette cancelled".into();
                 } else {
                     app.find_open = false;
                 }
@@ -5177,7 +6100,12 @@ fn handle_key(
                     .unwrap_or_default();
                 app.focus = Focus::Path;
             }
+            Key::Char('s') if m.alt => app.save_all(),
             Key::Char('s') => app.save(),
+            Key::Char('p') if m.shift => app.open_palette(),
+            Key::Up if m.shift => app.run_command(Command::MoveLinesUp),
+            Key::Down if m.shift => app.run_command(Command::MoveLinesDown),
+            Key::Char('\\') if m.shift => app.run_command(Command::BracketMatch),
             Key::Char('w') => {
                 let idx = app.editor.active;
                 app.request_close(idx);
@@ -5384,8 +6312,12 @@ fn handle_key(
         Key::Down if app.editor.doc().multi.is_multi() => {
             app.editor.doc_mut().multi_move_vertical(1, m.shift)
         }
+        Key::Up if app.wrap => move_display_row(app, -1, m.shift),
+        Key::Down if app.wrap => move_display_row(app, 1, m.shift),
         Key::Up => app.editor.doc_mut().move_vertical(-1, m.shift),
         Key::Down => app.editor.doc_mut().move_vertical(1, m.shift),
+        Key::Home if app.wrap => wrap_home_end(app, true, m.shift),
+        Key::End if app.wrap => wrap_home_end(app, false, m.shift),
         Key::Home => app.editor.doc_mut().move_home(m.shift),
         Key::End => app.editor.doc_mut().move_end(m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),

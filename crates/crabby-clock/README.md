@@ -25,12 +25,15 @@ cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --theme glass --tab 
 Screenshot QA states render headlessly with
 `CRABBY_CLOCK_RENDER_STATE=<state> --render out.png` (frozen
 demo data, real activation paths), including `alarm-new`,
-`focus-paused` and `24-hour`; unknown names leave the demo
+`focus-paused`, `24-hour`, `spanish`, `world-page2`,
+`timer-custom` and `clock-no-seconds`; unknown names leave the demo
 untouched.
 
 Alarms, timers, focus, stopwatch, pins and preferences
 persist only with `--store PATH` (durable atomic
-write-temp-then-rename, owner-only on Unix; v2/v3 stores
+write-temp-then-rename, owner-only on Unix; the v5 store
+adds timer repeat cycles, focus daily totals and
+locale/seconds preferences, and v2/v3/v4 stores
 and legacy v1 alarm files still load). Every save also
 writes a last-good backup (`PATH.bak`); a primary store
 that is missing, oversized or corrupt recovers from that
@@ -57,16 +60,26 @@ timestamps/durations.
 
 ## Window
 
-Light, Dark and Glass themes. Tabs: Clock (analog face,
-digital time, next-alarm countdown, 22-city world clock with
-day/night icons and DST badges), Stopwatch (laps with
-fastest/slowest highlighting and average), Timer (presets,
-custom durations, progress bars), Alarms (editor with repeat
-days, toggle switches, snooze / dismiss banner when
-ringing), Focus (pomodoro cycles with progress ring, cycle
-dots, configurable durations and totals). The world clock
-filters by city/country search (Enter selects the first
-match); stopwatch laps show the gap to the fastest lap with
+Light, Dark and Glass themes, in English, Spanish, German,
+French or Portuguese (`--lang es`, `CRABBY_CLOCK_LANG`, the
+persisted preference, or `LANG`; chrome, headings, empty
+states and the long date are localised, status sentences
+with embedded labels remain English). Tabs: Clock (analog
+face with optional seconds hand, digital time, next-alarm
+countdown, 85-city world clock paged two columns at a time
+with solar day/night markers, DST badges, and a selected
+city's next DST transition, 9-17 overlap and approximate
+sunrise/sunset), Stopwatch (laps with fastest/slowest
+highlighting, average and CSV/text export in the core),
+Timer (presets, stepper or typed custom durations like
+`1h30m`/`1:30` with an optional label, repeat cycles,
+progress bars), Alarms (editor with repeat days, toggle
+switches, snooze / dismiss banner when ringing), Focus
+(pomodoro cycles with progress ring, cycle dots,
+configurable durations, lifetime and today totals). The
+world clock filters by accent-insensitive city/country/
+alias search (`sao paulo`, `nyc`, `uk`; Enter selects the
+first match); stopwatch laps show the gap to the fastest lap with
 spread and a projected 10-lap total; the alarm editor lists
 the next-up schedule and a ringing alarm snoozes 5, 10 or
 30 minutes. Space
@@ -96,12 +109,18 @@ through instead of truncating or wrapping it.
   EU/UK from 1996, Sydney/Auckland from their 2007
   seasons, Egypt from 2015 incl. the 2015-2022 abolition,
   Mexico 1996-2022 and Brazil 2015-2019 before their
-  abolitions), not a full timezone database: instants
+  abolitions, Israel from 2013, Chile from 2020, Cuba from
+  2024), not a full timezone database: instants
   before a family's modelled era, one-off decree changes
   outside those eras, and historical standard-offset
   changes are not modelled, and the checked DST helpers
   return None there instead of guessing. Future years
-  extrapolate current rules. The world clock labels this.
+  extrapolate current rules. Zones whose rules are
+  decree-driven or in flux (Casablanca, Nuuk, Asuncion,
+  Kyiv) are not listed. The world clock labels this.
+- Sunrise/sunset is a NOAA approximation from city-centre
+  coordinates (a few minutes); it is labelled approximate
+  and is not an almanac.
 - Alarms ring only while Crabby Clock is running; there is
   no system alarm service wired up yet.
 - The agent API is a library facade with permissions,
@@ -121,21 +140,37 @@ through instead of truncating or wrapping it.
   helpers, strict offset and time-of-day parsing, ISO
   date/datetime format and parse, fixed-offset formatting,
   offset discovery, durations.
-- `model` — stopwatch, countdown timers, alarms (next
-  trigger, repeat days, snooze, triggered-between window),
-  focus cycles, world cities. All state machines take `now`
-  as a parameter for deterministic tests.
+- `model` — stopwatch (laps, stats, CSV/text export),
+  countdown timers (incl. repeat cycles without drift),
+  alarms (next trigger, repeat days, snooze,
+  triggered-between window), focus cycles (lifetime and
+  daily totals), 85 world cities with coordinates and
+  search aliases. All state machines take `now` as a
+  parameter for deterministic tests.
+- `solar` — NOAA sunrise/sunset estimate and daylight
+  test for world cities, with polar day/night reported
+  honestly.
+- `strings` — UI chrome strings and long-date formatting
+  for en/es/de/fr/pt, locale detection and hour-format
+  defaults. Self-contained until a shared suite strings
+  module exists.
 - `dst` — era-aware DST rule families, effective offset,
   next transition, local-time gap/repeat resolution, and
   checked variants that refuse pre-era instants.
-- `persist` — strict line-oriented v4 store (alarms, timers,
-  focus incl. running/paused phase, stopwatch, pins, prefs),
-  durable atomic save with last-good `.bak` recovery,
-  v2/v3 stores and legacy v1 alarm files load.
-- `agent` — semantic facade: list/next-alarm/world-clock/
-  focus reads, add/update/enable/snooze/delete alarm, timer
-  add/start/pause/reset/delete and focus start/pause/reset
-  behind permissions + confirmation (gate before id lookup,
+- `persist` — strict line-oriented v5 store (alarms, timers
+  incl. repeat cycles, focus incl. running/paused phase and
+  daily totals, stopwatch, pins, prefs incl. locale and
+  seconds hand), durable atomic save with last-good `.bak`
+  recovery; v2/v3/v4 stores and legacy v1 alarm files load,
+  and older builds refuse v5 as a future version instead of
+  dropping the new fields.
+- `agent` — semantic facade: list/next-alarm/next-timer/
+  world-clock/city-search/city-detail/focus/stopwatch
+  reads, add/update/enable/snooze/delete alarm, timer
+  add/start/pause/reset/delete/extend/set-cycles, focus
+  start/pause/reset/skip/configure and stopwatch
+  start/pause/lap/reset behind permissions + confirmation
+  (gate before id lookup,
   so refused callers cannot probe ids), bounded audit trail
   with a dropped-entry count. Labels are trimmed and blank,
   control-character or overlong labels are refused rather

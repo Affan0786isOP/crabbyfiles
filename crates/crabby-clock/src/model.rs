@@ -96,6 +96,43 @@ impl Stopwatch {
     /// Rebuild from persisted state. Negative values clamp to
     /// zero; laps are taken as stored (the store parser
     /// validates their consistency).
+    /// Laps as CSV (`lap,lap_ms,total_ms`) for export to a
+    /// spreadsheet or notes app. Header always present, even
+    /// with no laps, so the shape is stable.
+    pub fn laps_csv(&self) -> String {
+        let mut out = String::from("lap,lap_ms,total_ms\n");
+        for lap in &self.laps {
+            out.push_str(&format!("{},{},{}\n", lap.index, lap.lap_ms, lap.total_ms));
+        }
+        out
+    }
+
+    /// Laps as plain text lines (`Lap 1: 0:12.340 (total
+    /// 0:12.340)`), fastest/slowest marked when there are at
+    /// least two laps. Empty string when there are no laps.
+    pub fn laps_text(&self) -> String {
+        let fastest = self.fastest_lap().map(|l| l.index);
+        let slowest = self.slowest_lap().map(|l| l.index);
+        let mut lines = Vec::new();
+        for lap in &self.laps {
+            let mark = if self.laps.len() >= 2 && Some(lap.index) == fastest {
+                " (fastest)"
+            } else if self.laps.len() >= 2 && Some(lap.index) == slowest {
+                " (slowest)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Lap {}: {} (total {}){}",
+                lap.index,
+                crate::time::format_duration_ms(lap.lap_ms, true),
+                crate::time::format_duration_ms(lap.total_ms, true),
+                mark
+            ));
+        }
+        lines.join("\n")
+    }
+
     pub fn restore(accumulated_ms: i64, started_at_ms: Option<i64>, laps: Vec<Lap>) -> Self {
         Self {
             accumulated_ms: accumulated_ms.max(0),
@@ -131,6 +168,13 @@ pub struct CountdownTimer {
     pub label: String,
     pub duration_ms: i64,
     pub state: TimerState,
+    /// Total cycles to run (1 = ordinary timer). Interval
+    /// training / repeated reminders set this above 1; each
+    /// finished cycle restarts the countdown and `poll`
+    /// reports it, so the UI can ring per cycle.
+    pub cycles_total: u32,
+    /// Cycles already finished in the current run.
+    pub cycles_done: u32,
     ends_at_ms: Option<i64>,
     remaining_when_paused_ms: i64,
 }
@@ -142,6 +186,8 @@ impl CountdownTimer {
             label: label.into(),
             duration_ms: duration_ms.max(0),
             state: TimerState::Idle,
+            cycles_total: 1,
+            cycles_done: 0,
             ends_at_ms: None,
             remaining_when_paused_ms: duration_ms.max(0),
         }
@@ -165,6 +211,9 @@ impl CountdownTimer {
         1.0 - (self.remaining_ms(now_ms) as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
     }
     pub fn start(&mut self, now_ms: i64) {
+        if self.state == TimerState::Finished || self.state == TimerState::Idle {
+            self.cycles_done = 0;
+        }
         let remaining = match self.state {
             TimerState::Paused => self.remaining_when_paused_ms,
             _ => self.duration_ms,
@@ -183,6 +232,14 @@ impl CountdownTimer {
         self.state = TimerState::Idle;
         self.ends_at_ms = None;
         self.remaining_when_paused_ms = self.duration_ms;
+        self.cycles_done = 0;
+    }
+
+    /// Set total cycles (clamped 1..=999). Lowering it to or
+    /// below the cycles already done finishes the timer on
+    /// the next poll rather than rewinding history.
+    pub fn set_cycles_total(&mut self, cycles: u32) {
+        self.cycles_total = cycles.clamp(1, 999);
     }
     /// Absolute end instant while running (for persistence).
     pub fn ends_at_ms(&self) -> Option<i64> {
@@ -221,14 +278,30 @@ impl CountdownTimer {
         t
     }
 
-    /// Advance; returns true exactly once, on the finishing tick.
+    /// Advance; returns true on each cycle-finishing tick.
+    /// With cycles remaining the countdown restarts from the
+    /// previous cycle's end (no drift from a late poll, and
+    /// a long sleep burns through whole cycles at once,
+    /// reported as one finish with `cycles_done` advanced);
+    /// on the final cycle the state becomes Finished.
     pub fn poll(&mut self, now_ms: i64) -> bool {
-        if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
-            self.state = TimerState::Finished;
-            self.ends_at_ms = None;
-            return true;
+        if self.state != TimerState::Running || self.remaining_ms(now_ms) > 0 {
+            return false;
         }
-        false
+        let mut end = self.ends_at_ms.unwrap_or(now_ms);
+        loop {
+            self.cycles_done = self.cycles_done.saturating_add(1);
+            if self.cycles_done >= self.cycles_total.max(1) || self.duration_ms <= 0 {
+                self.state = TimerState::Finished;
+                self.ends_at_ms = None;
+                return true;
+            }
+            end = end.saturating_add(self.duration_ms);
+            if end > now_ms {
+                self.ends_at_ms = Some(end);
+                return true;
+            }
+        }
     }
 }
 
@@ -414,125 +487,707 @@ pub fn missed_alarms<'a>(
 
 // ---------- world clock ----------
 
+/// One world-clock city. Coordinates are approximate city
+/// centres (degrees, north/east positive) used only for the
+/// sunrise/sunset estimate; `aliases` are extra search terms
+/// (common abbreviations and native spellings).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldCity {
     pub name: &'static str,
     pub country: &'static str,
     /// Fixed standard-time offset, minutes east of UTC.
-    /// Daylight saving is not applied (labelled in the UI).
+    /// Daylight saving is applied by `dst::effective_offset`.
     pub offset_min: i32,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub aliases: &'static str,
 }
 
+/// Curated world-clock catalogue, west to east by standard
+/// offset. DST families live in `dst::rule_for_city`; cities
+/// in no-DST jurisdictions (Phoenix, Regina, Brisbane, ...)
+/// deliberately map to `DstRule::None` even when their
+/// neighbours observe DST.
 pub const WORLD_CITIES: &[WorldCity] = &[
+    WorldCity {
+        name: "Pago Pago",
+        country: "American Samoa",
+        offset_min: -660,
+        lat_deg: -14.28,
+        lon_deg: -170.7,
+        aliases: "",
+    },
     WorldCity {
         name: "Honolulu",
         country: "USA",
         offset_min: -600,
+        lat_deg: 21.31,
+        lon_deg: -157.86,
+        aliases: "hawaii",
     },
     WorldCity {
         name: "Anchorage",
         country: "USA",
         offset_min: -540,
+        lat_deg: 61.22,
+        lon_deg: -149.9,
+        aliases: "alaska",
     },
     WorldCity {
         name: "Los Angeles",
         country: "USA",
         offset_min: -480,
+        lat_deg: 34.05,
+        lon_deg: -118.24,
+        aliases: "la california",
+    },
+    WorldCity {
+        name: "Vancouver",
+        country: "Canada",
+        offset_min: -480,
+        lat_deg: 49.28,
+        lon_deg: -123.12,
+        aliases: "bc british columbia",
     },
     WorldCity {
         name: "Denver",
         country: "USA",
         offset_min: -420,
+        lat_deg: 39.74,
+        lon_deg: -104.99,
+        aliases: "colorado",
+    },
+    WorldCity {
+        name: "Edmonton",
+        country: "Canada",
+        offset_min: -420,
+        lat_deg: 53.55,
+        lon_deg: -113.49,
+        aliases: "alberta",
+    },
+    WorldCity {
+        name: "Phoenix",
+        country: "USA",
+        offset_min: -420,
+        lat_deg: 33.45,
+        lon_deg: -112.07,
+        aliases: "arizona",
     },
     WorldCity {
         name: "Chicago",
         country: "USA",
         offset_min: -360,
+        lat_deg: 41.88,
+        lon_deg: -87.63,
+        aliases: "illinois",
+    },
+    WorldCity {
+        name: "Guatemala City",
+        country: "Guatemala",
+        offset_min: -360,
+        lat_deg: 14.63,
+        lon_deg: -90.55,
+        aliases: "",
     },
     WorldCity {
         name: "Mexico City",
         country: "Mexico",
         offset_min: -360,
+        lat_deg: 19.43,
+        lon_deg: -99.13,
+        aliases: "cdmx",
+    },
+    WorldCity {
+        name: "Regina",
+        country: "Canada",
+        offset_min: -360,
+        lat_deg: 50.45,
+        lon_deg: -104.62,
+        aliases: "saskatchewan",
+    },
+    WorldCity {
+        name: "Winnipeg",
+        country: "Canada",
+        offset_min: -360,
+        lat_deg: 49.9,
+        lon_deg: -97.14,
+        aliases: "manitoba",
+    },
+    WorldCity {
+        name: "Bogota",
+        country: "Colombia",
+        offset_min: -300,
+        lat_deg: 4.71,
+        lon_deg: -74.07,
+        aliases: "bogotá",
+    },
+    WorldCity {
+        name: "Havana",
+        country: "Cuba",
+        offset_min: -300,
+        lat_deg: 23.11,
+        lon_deg: -82.37,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Lima",
+        country: "Peru",
+        offset_min: -300,
+        lat_deg: -12.05,
+        lon_deg: -77.04,
+        aliases: "",
     },
     WorldCity {
         name: "New York",
         country: "USA",
         offset_min: -300,
+        lat_deg: 40.71,
+        lon_deg: -74.01,
+        aliases: "nyc",
     },
     WorldCity {
         name: "Toronto",
         country: "Canada",
         offset_min: -300,
+        lat_deg: 43.65,
+        lon_deg: -79.38,
+        aliases: "ontario",
+    },
+    WorldCity {
+        name: "Caracas",
+        country: "Venezuela",
+        offset_min: -240,
+        lat_deg: 10.48,
+        lon_deg: -66.9,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Halifax",
+        country: "Canada",
+        offset_min: -240,
+        lat_deg: 44.65,
+        lon_deg: -63.57,
+        aliases: "nova scotia",
+    },
+    WorldCity {
+        name: "La Paz",
+        country: "Bolivia",
+        offset_min: -240,
+        lat_deg: -16.49,
+        lon_deg: -68.12,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Santiago",
+        country: "Chile",
+        offset_min: -240,
+        lat_deg: -33.45,
+        lon_deg: -70.67,
+        aliases: "",
+    },
+    WorldCity {
+        name: "St. John's",
+        country: "Canada",
+        offset_min: -210,
+        lat_deg: 47.56,
+        lon_deg: -52.71,
+        aliases: "newfoundland",
+    },
+    WorldCity {
+        name: "Buenos Aires",
+        country: "Argentina",
+        offset_min: -180,
+        lat_deg: -34.6,
+        lon_deg: -58.38,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Montevideo",
+        country: "Uruguay",
+        offset_min: -180,
+        lat_deg: -34.9,
+        lon_deg: -56.16,
+        aliases: "",
     },
     WorldCity {
         name: "Sao Paulo",
         country: "Brazil",
         offset_min: -180,
+        lat_deg: -23.55,
+        lon_deg: -46.63,
+        aliases: "são paulo",
+    },
+    WorldCity {
+        name: "Azores",
+        country: "Portugal",
+        offset_min: -60,
+        lat_deg: 37.74,
+        lon_deg: -25.67,
+        aliases: "ponta delgada",
+    },
+    WorldCity {
+        name: "Accra",
+        country: "Ghana",
+        offset_min: 0,
+        lat_deg: 5.6,
+        lon_deg: -0.19,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Dublin",
+        country: "Ireland",
+        offset_min: 0,
+        lat_deg: 53.35,
+        lon_deg: -6.26,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Lisbon",
+        country: "Portugal",
+        offset_min: 0,
+        lat_deg: 38.72,
+        lon_deg: -9.14,
+        aliases: "lisboa",
     },
     WorldCity {
         name: "London",
         country: "United Kingdom",
         offset_min: 0,
+        lat_deg: 51.51,
+        lon_deg: -0.13,
+        aliases: "uk england",
+    },
+    WorldCity {
+        name: "Reykjavik",
+        country: "Iceland",
+        offset_min: 0,
+        lat_deg: 64.15,
+        lon_deg: -21.94,
+        aliases: "reykjavík",
+    },
+    WorldCity {
+        name: "Amsterdam",
+        country: "Netherlands",
+        offset_min: 60,
+        lat_deg: 52.37,
+        lon_deg: 4.9,
+        aliases: "holland",
     },
     WorldCity {
         name: "Berlin",
         country: "Germany",
         offset_min: 60,
+        lat_deg: 52.52,
+        lon_deg: 13.4,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Lagos",
+        country: "Nigeria",
+        offset_min: 60,
+        lat_deg: 6.52,
+        lon_deg: 3.37,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Madrid",
+        country: "Spain",
+        offset_min: 60,
+        lat_deg: 40.42,
+        lon_deg: -3.7,
+        aliases: "",
     },
     WorldCity {
         name: "Paris",
         country: "France",
         offset_min: 60,
+        lat_deg: 48.86,
+        lon_deg: 2.35,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Rome",
+        country: "Italy",
+        offset_min: 60,
+        lat_deg: 41.9,
+        lon_deg: 12.5,
+        aliases: "roma",
+    },
+    WorldCity {
+        name: "Stockholm",
+        country: "Sweden",
+        offset_min: 60,
+        lat_deg: 59.33,
+        lon_deg: 18.07,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Warsaw",
+        country: "Poland",
+        offset_min: 60,
+        lat_deg: 52.23,
+        lon_deg: 21.01,
+        aliases: "warszawa",
+    },
+    WorldCity {
+        name: "Athens",
+        country: "Greece",
+        offset_min: 120,
+        lat_deg: 37.98,
+        lon_deg: 23.73,
+        aliases: "",
     },
     WorldCity {
         name: "Cairo",
         country: "Egypt",
         offset_min: 120,
+        lat_deg: 30.04,
+        lon_deg: 31.24,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Helsinki",
+        country: "Finland",
+        offset_min: 120,
+        lat_deg: 60.17,
+        lon_deg: 24.94,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Jerusalem",
+        country: "Israel",
+        offset_min: 120,
+        lat_deg: 31.77,
+        lon_deg: 35.21,
+        aliases: "",
     },
     WorldCity {
         name: "Johannesburg",
         country: "South Africa",
         offset_min: 120,
+        lat_deg: -26.2,
+        lon_deg: 28.05,
+        aliases: "joburg",
+    },
+    WorldCity {
+        name: "Baghdad",
+        country: "Iraq",
+        offset_min: 180,
+        lat_deg: 33.31,
+        lon_deg: 44.36,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Istanbul",
+        country: "Turkey",
+        offset_min: 180,
+        lat_deg: 41.01,
+        lon_deg: 28.98,
+        aliases: "türkiye",
+    },
+    WorldCity {
+        name: "Moscow",
+        country: "Russia",
+        offset_min: 180,
+        lat_deg: 55.76,
+        lon_deg: 37.62,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Nairobi",
+        country: "Kenya",
+        offset_min: 180,
+        lat_deg: -1.29,
+        lon_deg: 36.82,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Riyadh",
+        country: "Saudi Arabia",
+        offset_min: 180,
+        lat_deg: 24.71,
+        lon_deg: 46.68,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Tehran",
+        country: "Iran",
+        offset_min: 210,
+        lat_deg: 35.69,
+        lon_deg: 51.42,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Baku",
+        country: "Azerbaijan",
+        offset_min: 240,
+        lat_deg: 40.41,
+        lon_deg: 49.87,
+        aliases: "",
     },
     WorldCity {
         name: "Dubai",
         country: "UAE",
         offset_min: 240,
+        lat_deg: 25.2,
+        lon_deg: 55.27,
+        aliases: "emirates",
+    },
+    WorldCity {
+        name: "Kabul",
+        country: "Afghanistan",
+        offset_min: 270,
+        lat_deg: 34.53,
+        lon_deg: 69.17,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Almaty",
+        country: "Kazakhstan",
+        offset_min: 300,
+        lat_deg: 43.24,
+        lon_deg: 76.89,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Karachi",
+        country: "Pakistan",
+        offset_min: 300,
+        lat_deg: 24.86,
+        lon_deg: 67.0,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Tashkent",
+        country: "Uzbekistan",
+        offset_min: 300,
+        lat_deg: 41.31,
+        lon_deg: 69.24,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Colombo",
+        country: "Sri Lanka",
+        offset_min: 330,
+        lat_deg: 6.93,
+        lon_deg: 79.86,
+        aliases: "",
     },
     WorldCity {
         name: "Mumbai",
         country: "India",
         offset_min: 330,
+        lat_deg: 19.08,
+        lon_deg: 72.88,
+        aliases: "bombay",
     },
     WorldCity {
-        name: "Singapore",
-        country: "Singapore",
+        name: "Kathmandu",
+        country: "Nepal",
+        offset_min: 345,
+        lat_deg: 27.71,
+        lon_deg: 85.32,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Dhaka",
+        country: "Bangladesh",
+        offset_min: 360,
+        lat_deg: 23.81,
+        lon_deg: 90.41,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Yangon",
+        country: "Myanmar",
+        offset_min: 390,
+        lat_deg: 16.84,
+        lon_deg: 96.17,
+        aliases: "rangoon burma",
+    },
+    WorldCity {
+        name: "Bangkok",
+        country: "Thailand",
+        offset_min: 420,
+        lat_deg: 13.76,
+        lon_deg: 100.5,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Hanoi",
+        country: "Vietnam",
+        offset_min: 420,
+        lat_deg: 21.03,
+        lon_deg: 105.85,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Jakarta",
+        country: "Indonesia",
+        offset_min: 420,
+        lat_deg: -6.21,
+        lon_deg: 106.85,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Hong Kong",
+        country: "China",
         offset_min: 480,
+        lat_deg: 22.32,
+        lon_deg: 114.17,
+        aliases: "hk",
+    },
+    WorldCity {
+        name: "Kuala Lumpur",
+        country: "Malaysia",
+        offset_min: 480,
+        lat_deg: 3.14,
+        lon_deg: 101.69,
+        aliases: "kl",
+    },
+    WorldCity {
+        name: "Manila",
+        country: "Philippines",
+        offset_min: 480,
+        lat_deg: 14.6,
+        lon_deg: 120.98,
+        aliases: "",
     },
     WorldCity {
         name: "Perth",
         country: "Australia",
         offset_min: 480,
+        lat_deg: -31.95,
+        lon_deg: 115.86,
+        aliases: "",
     },
     WorldCity {
-        name: "Tokyo",
-        country: "Japan",
-        offset_min: 540,
+        name: "Shanghai",
+        country: "China",
+        offset_min: 480,
+        lat_deg: 31.23,
+        lon_deg: 121.47,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Singapore",
+        country: "Singapore",
+        offset_min: 480,
+        lat_deg: 1.35,
+        lon_deg: 103.82,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Taipei",
+        country: "Taiwan",
+        offset_min: 480,
+        lat_deg: 25.03,
+        lon_deg: 121.57,
+        aliases: "",
     },
     WorldCity {
         name: "Seoul",
         country: "South Korea",
         offset_min: 540,
+        lat_deg: 37.57,
+        lon_deg: 126.98,
+        aliases: "korea",
+    },
+    WorldCity {
+        name: "Tokyo",
+        country: "Japan",
+        offset_min: 540,
+        lat_deg: 35.68,
+        lon_deg: 139.69,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Adelaide",
+        country: "Australia",
+        offset_min: 570,
+        lat_deg: -34.93,
+        lon_deg: 138.6,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Brisbane",
+        country: "Australia",
+        offset_min: 600,
+        lat_deg: -27.47,
+        lon_deg: 153.03,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Hobart",
+        country: "Australia",
+        offset_min: 600,
+        lat_deg: -42.88,
+        lon_deg: 147.33,
+        aliases: "tasmania",
+    },
+    WorldCity {
+        name: "Port Moresby",
+        country: "Papua New Guinea",
+        offset_min: 600,
+        lat_deg: -9.48,
+        lon_deg: 147.15,
+        aliases: "png",
     },
     WorldCity {
         name: "Sydney",
         country: "Australia",
         offset_min: 600,
+        lat_deg: -33.87,
+        lon_deg: 151.21,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Noumea",
+        country: "New Caledonia",
+        offset_min: 660,
+        lat_deg: -22.27,
+        lon_deg: 166.45,
+        aliases: "nouméa",
     },
     WorldCity {
         name: "Auckland",
         country: "New Zealand",
         offset_min: 720,
+        lat_deg: -36.85,
+        lon_deg: 174.76,
+        aliases: "nz",
+    },
+    WorldCity {
+        name: "Suva",
+        country: "Fiji",
+        offset_min: 720,
+        lat_deg: -18.12,
+        lon_deg: 178.45,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Wellington",
+        country: "New Zealand",
+        offset_min: 720,
+        lat_deg: -41.29,
+        lon_deg: 174.78,
+        aliases: "nz",
+    },
+    WorldCity {
+        name: "Apia",
+        country: "Samoa",
+        offset_min: 780,
+        lat_deg: -13.85,
+        lon_deg: -171.75,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Kiritimati",
+        country: "Kiribati",
+        offset_min: 840,
+        lat_deg: 1.87,
+        lon_deg: -157.4,
+        aliases: "christmas island",
     },
 ];
 
@@ -770,16 +1425,53 @@ impl Alarm {
     }
 }
 
-/// Search world cities by name/country substring (for a city
-/// picker); empty query returns all, in list order.
+/// Fold text for city search: lowercase and strip common
+/// Latin diacritics, so "sao paulo", "Sao Paulo" and
+/// "São Paulo" all match, likewise Bogota/Bogotá and
+/// Reykjavik/Reykjavík.
+pub fn fold_search_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        for lower in c.to_lowercase() {
+            out.push(match lower {
+                'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+                'ç' | 'ć' | 'č' => 'c',
+                'ď' | 'đ' => 'd',
+                'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+                'ğ' => 'g',
+                'ì'..='ï' | 'ī' | 'ı' => 'i',
+                'ł' => 'l',
+                'ñ' | 'ń' | 'ň' => 'n',
+                'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+                'ŕ' | 'ř' => 'r',
+                'ś' | 'ş' | 'š' => 's',
+                'ť' => 't',
+                'ù'..='ü' | 'ū' | 'ű' => 'u',
+                'ý' | 'ÿ' => 'y',
+                'ź' | 'ż' | 'ž' => 'z',
+                other => other,
+            });
+        }
+    }
+    out
+}
+
+/// Search world cities by name/country/alias substring (for
+/// a city picker); matching is case- and accent-insensitive
+/// and aliases cover common abbreviations ("nyc", "la",
+/// "uk", "hk") and native spellings. Empty query returns
+/// all, in list order.
 pub fn search_cities(query: &str) -> Vec<&'static WorldCity> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = fold_search_text(query.trim());
     WORLD_CITIES
         .iter()
         .filter(|c| {
             q.is_empty()
-                || c.name.to_ascii_lowercase().contains(&q)
-                || c.country.to_ascii_lowercase().contains(&q)
+                || fold_search_text(c.name).contains(&q)
+                || fold_search_text(c.country).contains(&q)
+                || fold_search_text(c.aliases)
+                    .split_whitespace()
+                    .any(|alias| alias.starts_with(&q) || q == alias)
         })
         .collect()
 }
@@ -861,6 +1553,15 @@ pub struct FocusSession {
     pub completed_total: u32,
     /// Focused time actually elapsed in completed focus phases.
     pub focused_ms_total: i64,
+    /// Daily totals for `today_stamp` (a local day number,
+    /// days since the Unix epoch in the caller's offset).
+    /// They reset when a phase completes on a new day;
+    /// `today_totals` also reports zeroes for a stale stamp
+    /// without mutating, so the UI never shows yesterday's
+    /// count as today's.
+    pub completed_today: u32,
+    pub focused_ms_today: i64,
+    pub today_stamp: i64,
     pub state: TimerState,
     ends_at_ms: Option<i64>,
     remaining_when_paused_ms: i64,
@@ -883,6 +1584,9 @@ impl FocusSession {
             completed_in_set: 0,
             completed_total: 0,
             focused_ms_total: 0,
+            completed_today: 0,
+            focused_ms_today: 0,
+            today_stamp: 0,
             state: TimerState::Idle,
             ends_at_ms: None,
             remaining_when_paused_ms: 0,
@@ -941,22 +1645,49 @@ impl FocusSession {
     /// finished, exactly once; the next phase is armed (Idle)
     /// but not started.
     pub fn poll(&mut self, now_ms: i64) -> Option<FocusPhase> {
+        self.poll_on_day(now_ms, now_ms.div_euclid(86_400_000))
+    }
+
+    /// Poll with the caller's local day number, so daily
+    /// totals roll over at local midnight, not UTC midnight.
+    pub fn poll_on_day(&mut self, now_ms: i64, local_day: i64) -> Option<FocusPhase> {
         if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
             let finished = self.phase;
-            self.advance(finished, true);
+            self.advance(finished, true, local_day);
             return Some(finished);
         }
         None
+    }
+
+    /// (completed, focused_ms) for `local_day`; zeroes when
+    /// the stored stamp is a different day.
+    pub fn today_totals(&self, local_day: i64) -> (u32, i64) {
+        if self.today_stamp == local_day {
+            (self.completed_today, self.focused_ms_today)
+        } else {
+            (0, 0)
+        }
     }
 
     /// Skip the current phase without counting it as focused time
     /// (a skipped focus still advances the set, like most timers).
     pub fn skip(&mut self) {
         let current = self.phase;
-        self.advance(current, false);
+        let day = self.today_stamp;
+        self.advance(current, false, day);
     }
 
-    fn advance(&mut self, finished: FocusPhase, count_focus: bool) {
+    pub fn skip_on_day(&mut self, local_day: i64) {
+        let current = self.phase;
+        self.advance(current, false, local_day);
+    }
+
+    fn advance(&mut self, finished: FocusPhase, count_focus: bool, local_day: i64) {
+        if self.today_stamp != local_day {
+            self.today_stamp = local_day;
+            self.completed_today = 0;
+            self.focused_ms_today = 0;
+        }
         self.state = TimerState::Idle;
         self.ends_at_ms = None;
         self.phase = match finished {
@@ -965,6 +1696,10 @@ impl FocusSession {
                     self.focused_ms_total = self
                         .focused_ms_total
                         .saturating_add(self.focus_minutes * 60_000);
+                    self.focused_ms_today = self
+                        .focused_ms_today
+                        .saturating_add(self.focus_minutes * 60_000);
+                    self.completed_today = self.completed_today.saturating_add(1);
                 }
                 self.completed_total = self.completed_total.saturating_add(1);
                 self.completed_in_set += 1;
@@ -1024,7 +1759,7 @@ impl FocusSession {
                 }
                 _ => {
                     let finished = self.phase;
-                    self.advance(finished, true);
+                    self.advance(finished, true, now_ms.div_euclid(86_400_000));
                     Some(finished)
                 }
             },
@@ -1229,7 +1964,7 @@ mod tests {
         assert_eq!(day_part(3), DayPart::Night);
         assert_eq!(day_part(9), DayPart::Morning);
         assert_eq!(day_part(19), DayPart::Evening);
-        assert_eq!(WORLD_CITIES.len(), 22);
+        assert_eq!(WORLD_CITIES.len(), 85);
     }
     #[test]
     fn focus_cycles_advance_and_count() {
@@ -1395,7 +2130,7 @@ mod tests {
         // then the rest in catalogue order.
         assert_eq!(ordered[0].name, "Tokyo");
         assert_eq!(ordered[1].name, "London");
-        assert_eq!(ordered[2].name, "Honolulu");
+        assert_eq!(ordered[2].name, "Pago Pago");
         assert_eq!(ordered.len(), all.len());
         assert_eq!(pinned_first(all.clone(), &[]), all);
         // Running stopwatch restores and keeps counting.
@@ -1463,5 +2198,146 @@ mod tests {
         sw.start(0);
         assert!(sw.lap(1000).is_some());
         assert!(sw.lap(1000).is_none());
+    }
+    #[test]
+    fn catalogue_is_sorted_unique_and_sane() {
+        assert!(
+            WORLD_CITIES.len() >= 80,
+            "catalogue shrank: {}",
+            WORLD_CITIES.len()
+        );
+        let mut names: Vec<&str> = WORLD_CITIES.iter().map(|c| c.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), WORLD_CITIES.len(), "duplicate city names");
+        let mut prev = i32::MIN;
+        for c in WORLD_CITIES {
+            assert!(
+                c.offset_min >= prev,
+                "catalogue not west-to-east at {}",
+                c.name
+            );
+            prev = c.offset_min;
+            assert!((-720..=840).contains(&c.offset_min), "offset {}", c.name);
+            assert!((-90.0..=90.0).contains(&c.lat_deg), "lat {}", c.name);
+            assert!((-180.0..=180.0).contains(&c.lon_deg), "lon {}", c.name);
+            // Standard offset within ~2h of solar time for the
+            // longitude, catching transposed digits (the
+            // dateline pair Kiritimati +14 / Apia +13 at
+            // negative longitudes are the known exceptions).
+            if c.name != "Kiritimati" && c.name != "Apia" {
+                let solar_min = c.lon_deg * 4.0;
+                assert!(
+                    (c.offset_min as f64 - solar_min).abs() <= 150.0,
+                    "{} offset {} vs solar {solar_min:.0}",
+                    c.name,
+                    c.offset_min
+                );
+            }
+        }
+        // Half/quarter-hour offsets present.
+        for (name, off) in [
+            ("St. John's", -210),
+            ("Tehran", 210),
+            ("Kabul", 270),
+            ("Kathmandu", 345),
+            ("Yangon", 390),
+            ("Adelaide", 570),
+        ] {
+            let c = WORLD_CITIES.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(c.offset_min, off, "{name}");
+        }
+    }
+
+    #[test]
+    fn search_is_accent_and_alias_aware() {
+        for q in ["sao paulo", "São Paulo", "SAO"] {
+            assert!(
+                search_cities(q).iter().any(|c| c.name == "Sao Paulo"),
+                "query {q}"
+            );
+        }
+        assert!(search_cities("bogotá").iter().any(|c| c.name == "Bogota"));
+        assert!(search_cities("nyc").iter().any(|c| c.name == "New York"));
+        assert!(search_cities("uk").iter().any(|c| c.name == "London"));
+        assert!(search_cities("hk").iter().any(|c| c.name == "Hong Kong"));
+        assert!(search_cities("bombay").iter().any(|c| c.name == "Mumbai"));
+        // Short alias prefix must not flood: "la" finds Los
+        // Angeles (and cities containing "la"), not everything.
+        let la = search_cities("la");
+        assert!(la.iter().any(|c| c.name == "Los Angeles"));
+        assert!(
+            la.len() < WORLD_CITIES.len() / 2,
+            "la flooded: {}",
+            la.len()
+        );
+    }
+    #[test]
+    fn repeating_timer_cycles_without_drift() {
+        let mut t = CountdownTimer::new(1, "Intervals", 60_000);
+        t.set_cycles_total(3);
+        t.start(0);
+        assert!(!t.poll(59_999));
+        assert!(t.poll(60_000));
+        assert_eq!((t.cycles_done, t.state), (1, TimerState::Running));
+        assert_eq!(t.remaining_ms(60_000), 60_000);
+        // Late poll at 150s: cycle 2 ended at 120s, cycle 3
+        // has 30s left (no drift from the late poll).
+        assert!(t.poll(150_000));
+        assert_eq!(t.cycles_done, 2);
+        assert_eq!(t.remaining_ms(150_000), 30_000);
+        assert!(t.poll(180_000));
+        assert_eq!((t.cycles_done, t.state), (3, TimerState::Finished));
+        assert!(!t.poll(240_000));
+        // Restarting a finished repeating timer resets cycles.
+        t.start(300_000);
+        assert_eq!(t.cycles_done, 0);
+        // Sleep through everything: one finish, all cycles done.
+        assert!(t.poll(300_000 + 10 * 60_000));
+        assert_eq!((t.cycles_done, t.state), (3, TimerState::Finished));
+        // Ordinary timer unchanged.
+        let mut one = CountdownTimer::new(2, "Tea", 1_000);
+        one.start(0);
+        assert!(one.poll(1_000));
+        assert_eq!(one.state, TimerState::Finished);
+    }
+
+    #[test]
+    fn focus_daily_totals_roll_over() {
+        let mut f = FocusSession::new(25, 5, 15, 4);
+        f.start(0);
+        assert_eq!(f.poll_on_day(25 * 60_000, 20_000), Some(FocusPhase::Focus));
+        assert_eq!(f.today_totals(20_000), (1, 25 * 60_000));
+        assert_eq!(f.today_totals(20_001), (0, 0));
+        // Break, then next focus completes next day: daily
+        // totals reset, lifetime totals keep growing.
+        f.skip_on_day(20_000);
+        f.start(30 * 60_000);
+        assert_eq!(f.poll_on_day(55 * 60_000, 20_001), Some(FocusPhase::Focus));
+        assert_eq!(f.today_totals(20_001), (1, 25 * 60_000));
+        assert_eq!(f.completed_total, 2);
+        assert_eq!(f.focused_ms_total, 50 * 60_000);
+        // Skipped focus does not count toward today.
+        f.skip_on_day(20_001);
+        f.skip_on_day(20_001);
+        assert_eq!(f.today_totals(20_001), (1, 25 * 60_000));
+    }
+
+    #[test]
+    fn stopwatch_lap_export() {
+        let mut sw = Stopwatch::new();
+        assert_eq!(sw.laps_csv(), "lap,lap_ms,total_ms\n");
+        assert_eq!(sw.laps_text(), "");
+        sw.start(0);
+        sw.lap(12_340);
+        sw.lap(22_340);
+        assert_eq!(
+            sw.laps_csv(),
+            "lap,lap_ms,total_ms\n1,12340,12340\n2,10000,22340\n"
+        );
+        let text = sw.laps_text();
+        assert!(text.contains("Lap 1:"), "{text}");
+        assert!(text.contains("(slowest)"), "{text}");
+        assert!(text.contains("(fastest)"), "{text}");
     }
 }
