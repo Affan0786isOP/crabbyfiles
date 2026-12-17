@@ -81,8 +81,16 @@ source was used.
   focus incl. running/paused phase, stopwatch, pins, prefs),
   atomic save, v2/v3 stores and legacy v1 alarm files load.
 - `agent` — semantic facade: list/next-alarm/world-clock/
-  focus reads, add/enable/delete alarm and add timer behind
-  permissions + confirmation, audit trail.
+  focus reads, add/update/enable/snooze/delete alarm, timer
+  add/start/pause/reset/delete and focus start/pause/reset
+  behind permissions + confirmation (gate before id lookup,
+  so refused callers cannot probe ids), bounded audit trail
+  with a dropped-entry count. Labels are trimmed and blank,
+  control-character or overlong labels are refused rather
+  than silently changing across a store roundtrip; timer and
+  focus control takes Unix seconds, so starts/pauses land on
+  a whole-second boundary. Read denials are not audited by
+  the facade itself (host bus audit covers calls).
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests
