@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 14 staging, 2026-12-17)
+- **Chief integration**: round-13 staging
+  (chief/integration-round13b: Calculator
+  tangential-touch graphing intersections; Clipboard
+  shared session loader + agent-host backup recovery;
+  Clock last-good store backup/recovery; Media HE-AAC
+  SBR master/high/low band-table derivation; Paint
+  free-angle selection rotation; Task Manager macOS
+  LaunchAgents Startup backend; Text Editor LSP rename
+  with prepareRename + atomic workspace edits; Image
+  Viewer multi-page TIFF paging + Deflate) plus Store
+  signed staged-rollout wave with local device bucketing
+  and Terminal XTWINOPS size/state/title reports +
+  winsize pixels (round 13), and round-14 Explorer FTP
+  EPSV (RFC 2428) with PASV fallback, Browser CSS
+  custom properties + var() substitution, Mail
+  SPECIAL-USE folder attributes (RFC 6154) in LIST,
+  and Calendar RRULE WKST week-start anchoring, merged
+  onto main 002ddacc. Gallery 1369 to 1399 PNGs (ten
+  new Light/Dark/Glass trios), index recounted
+  refs == disk, sha256 audit finds no new exact
+  duplicates. No new dependencies claimed; no
+  real-Windows/Mac/real-server proof (mock/synthetic
+  fixtures only where the branches used them).
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries

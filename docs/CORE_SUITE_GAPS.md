@@ -1513,6 +1513,26 @@ nothing here claims real-Windows/Mac proof.
   #2). No UI layout/rendering changed (listing detail text
   only), so no new screenshots.
 
+## Closed 2026-12-17 (chief integration round 14 staging)
+
+- Round-13 staging (eight apps: Calculator tangent
+  intersections, Clipboard/Clock backup recovery, Media
+  HE-AAC SBR band tables, Paint free-angle rotation,
+  Task Manager macOS LaunchAgents Startup, Text Editor
+  LSP rename, Image Viewer TIFF paging/Deflate) plus
+  Store staged-rollout + Terminal XTWINOPS (round 13)
+  and Explorer FTP EPSV, Browser CSS var(), Mail
+  SPECIAL-USE, Calendar WKST (round 14) merged onto
+  main 002ddacc, all merges clean. Honest limits
+  unchanged: mock/synthetic fixtures only where the
+  branches used them; no real FTP/IMAP server, Windows,
+  Mac or screen-reader proof; Linux VM + CI only.
+- Gallery 1369 to 1399 PNGs; index recounted against
+  disk, refs == disk (0 missing/stale/duplicate refs),
+  sha256 audit finds no new exact duplicates
+  (pre-existing media-aac-huffman/synth trio remains
+  byte-identical).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1624,19 +1644,24 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1369 PNGs after chief
-   integration round 12 (2026-12-17),
-   index counts recounted against disk, all 1369 PNGs
+6. Screenshot coverage: gallery 1399 PNGs after chief
+   integration round 14 staging (2026-12-17),
+   index counts recounted against disk, all 1399 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
-   duplicate). Per-app counts: Notes 57, Clock 48,
-   Clipboard 45, Terminal 51, Task Manager 42, Paint 42,
-   Text Editor 46, Calculator 18, Image Viewer 27,
-   Store 24, Browser 80, Calendar 51, Archive 40,
-   Backup 33, Office 51, Media 40. New Light/Dark/Glass
-   trios this round: Explorer archive-password/
-   archive-password-error, Terminal find-no-matches/
-   shell-exited/truecolor.
+   duplicate refs; sha256 audit: no new exact
+   duplicates, pre-existing media-aac-huffman/synth
+   trio byte-identical). Per-app counts: Notes 60,
+   Clock 54, Clipboard 51, Terminal 57, Task Manager
+   48, Paint 48, Text Editor 52, Calculator 24, Image
+   Viewer 33, Store 33, Browser 86, Calendar 51,
+   Archive 43, Backup 33, Office 54, Media 40, Mail 28.
+   New Light/Dark/Glass trios this round: Calculator
+   graph-tangent, Clipboard backup-recovered, Clock
+   store-recovered, Image Viewer tiff-pages, Paint
+   rotate, Task Manager startup-macos, Text Editor
+   rename, Store rollout, Terminal xtwinops, Browser
+   cssvars.
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
