@@ -148,10 +148,18 @@ cargo run -p crabby-text-editor -- [FILE...]
 - **Word wrap** (`src/wrap.rs`, Wrap button / Alt+Z, persisted):
   word-boundary breaks (long words hard-break), tab-aware visual
   columns, segments partition the line exactly so caret/mouse
-  mapping is a plain offset. Up/Down follow display rows,
-  Home/End go to the row edge first, horizontal scrolling is
-  off while wrap is on, and the scroll unit stays the logical
-  line (wheel scrolling jumps by lines, not rows).
+  mapping is a plain offset. Up/Down (and PageUp/PageDown)
+  follow display rows with a preserved visual goal column;
+  a short row clamps the landing to its end with upstream
+  caret affinity, so the row's visual end is a real caret
+  position and no wrapped position is skipped. Home/End go
+  to the row edge first (End shows at the row end), clicks
+  clamp to the clicked row, horizontal scrolling is off
+  while wrap is on, and the scroll position tracks the
+  segment within the first line so a line wrapping taller
+  than the viewport scrolls its later rows into view (wheel
+  scrolling still jumps by lines, not rows; multi-cursor
+  Up/Down still moves by logical line).
 - **Command palette** (Ctrl+Shift+P): subsequence-filtered
   command list (Up/Down/Enter/Esc, clickable, a11y-named rows)
   over sort lines asc/desc, join lines, move lines

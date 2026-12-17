@@ -709,6 +709,10 @@ pub struct Document {
     pub folds: FoldState,
     pub scroll_line: usize,
     pub scroll_col: usize,
+    /// Wrap mode: first displayed segment of `scroll_line`, so
+    /// a line wrapping taller than the viewport can scroll its
+    /// later rows into view. Transient (not in the session).
+    pub scroll_seg: usize,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_edit: EditKind,
@@ -733,6 +737,7 @@ impl Document {
             folds: FoldState::new(),
             scroll_line: 0,
             scroll_col: 0,
+            scroll_seg: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: EditKind::Other,
@@ -761,6 +766,7 @@ impl Document {
             folds: FoldState::new(),
             scroll_line: 0,
             scroll_col: 0,
+            scroll_seg: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: EditKind::Other,

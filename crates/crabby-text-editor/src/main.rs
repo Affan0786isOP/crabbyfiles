@@ -456,6 +456,16 @@ struct App {
     /// Last computed wrap width in columns (draw/ensure_visible
     /// refresh it; key movement uses it between frames).
     wrap_cols: usize,
+    /// Wrap caret affinity: byte offset at which the caret has
+    /// upstream affinity (renders at the end of the wrapped
+    /// row it breaks after). Keyed by offset, so any caret
+    /// move/edit makes it inert without clearing sites.
+    wrap_upstream: Option<usize>,
+    /// Wrap Up/Down goal: (caret offset, visual column inside
+    /// its segment) preserved across consecutive display-row
+    /// moves, so a short row clamps the landing without
+    /// forgetting the column. Keyed by offset like affinity.
+    wrap_goal: Option<(usize, usize)>,
     outline_scroll: usize,
     minimap_drag: bool,
     /// Collapsed folds remembered per file path (most recent
@@ -540,6 +550,8 @@ impl App {
             outline_open: true,
             wrap: false,
             wrap_cols: 80,
+            wrap_upstream: None,
+            wrap_goal: None,
             outline_scroll: 0,
             minimap_drag: false,
             file_folds: Vec::new(),
@@ -3379,11 +3391,14 @@ fn draw(
                 break;
             };
             if app.wrap {
-                for (i, (a, b)) in
-                    crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols)
-                        .into_iter()
-                        .enumerate()
-                {
+                let segs =
+                    crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols);
+                let skip = if idx == first_idx {
+                    doc.scroll_seg.min(segs.len().saturating_sub(1))
+                } else {
+                    0
+                };
+                for (i, (a, b)) in segs.into_iter().enumerate().skip(skip) {
                     display_rows.push((line_idx, a, b, i == 0));
                     if display_rows.len() >= visible {
                         break;
@@ -3580,7 +3595,9 @@ fn draw(
         // Caret (on the wrapped segment that contains it).
         let caret_here = !app.wrap
             || (cur_col >= seg_start
-                && (cur_col < seg_end || (cur_col == seg_end && seg_end >= line.chars().count())));
+                && (cur_col < seg_end
+                    || (cur_col == seg_end
+                        && (seg_end >= line.chars().count() || caret_upstream(app)))));
         if line_idx == cur_line && caret_here && blink_on && app.focus == Focus::Editor {
             let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
             p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
@@ -4815,33 +4832,67 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     let doc = app.editor.doc_mut();
     let (line, col) = doc.line_col(doc.cursor);
     if app.wrap {
-        // Scroll unit stays the logical line; count display
-        // rows from the first visible line to the caret's row
-        // and advance scroll_line until the caret row fits.
+        // Scroll position is (scroll_line, scroll_seg): count
+        // display rows from there to the caret's row and
+        // advance row by row until the caret fits, so a line
+        // wrapping taller than the viewport scrolls its later
+        // segments into view instead of stranding the caret
+        // offscreen.
         doc.scroll_col = 0;
         let folds = compute_folds(doc);
         let vis = doc.folds.visible_lines(&folds, doc.line_count());
         let cur_idx = vis.iter().position(|&l| l == line).unwrap_or(0);
         let mut first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
-        if cur_idx < first_idx {
+        let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), app.wrap_cols);
+        let caret_seg = crabby_text_editor::wrap::segment_for_col_affinity(
+            &segs,
+            col,
+            app.wrap_upstream == Some(doc.cursor),
+        );
+        if cur_idx < first_idx || (cur_idx == first_idx && caret_seg < doc.scroll_seg) {
             doc.scroll_line = line;
+            doc.scroll_seg = caret_seg;
             return;
         }
         loop {
             let mut rows = 0usize;
-            for &l in &vis[first_idx..cur_idx] {
-                rows += crabby_text_editor::wrap::wrap_line(doc.line_text(l), app.wrap_cols).len();
+            for (n, &l) in vis[first_idx..=cur_idx].iter().enumerate() {
+                let count =
+                    crabby_text_editor::wrap::wrap_line(doc.line_text(l), app.wrap_cols).len();
+                let skip = if n == 0 {
+                    doc.scroll_seg.min(count.saturating_sub(1))
+                } else {
+                    0
+                };
+                if l == line {
+                    rows += caret_seg - skip;
+                } else {
+                    rows += count - skip;
+                }
             }
-            let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), app.wrap_cols);
-            rows += crabby_text_editor::wrap::segment_for_col(&segs, col);
-            if rows < visible || first_idx >= cur_idx {
+            if rows < visible {
                 break;
             }
-            first_idx += 1;
+            // Advance the window by one display row.
+            let first_line = vis[first_idx];
+            let first_count = crabby_text_editor::wrap::wrap_line(
+                doc.line_text(first_line),
+                app.wrap_cols,
+            )
+            .len();
+            if doc.scroll_seg + 1 < first_count {
+                doc.scroll_seg += 1;
+            } else if first_idx < cur_idx {
+                first_idx += 1;
+                doc.scroll_seg = 0;
+            } else {
+                break;
+            }
         }
         doc.scroll_line = vis[first_idx];
         return;
     }
+    doc.scroll_seg = 0;
     {
         let folds = compute_folds(doc);
         let vis = doc.folds.visible_lines(&folds, doc.line_count());
@@ -4862,8 +4913,18 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     }
 }
 
-/// Map a mouse point in the editor area to a byte offset.
-fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<usize> {
+/// Map a mouse point in the editor area to a byte offset and
+/// wrap affinity (true when the click lands at a wrapped
+/// row's end, so the caret renders there rather than at the
+/// next row's start).
+fn offset_at(
+    app: &App,
+    mono: &Text,
+    w: f32,
+    h: f32,
+    x: f32,
+    y: f32,
+) -> Option<(usize, bool)> {
     let area = editor_rect(app, w, h);
     if !area.contains(Point::new(x, y)) {
         return None;
@@ -4878,20 +4939,36 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     let vis = doc.folds.visible_lines(&folds, doc.line_count());
     let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
     let mouse_vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize;
+    let mut seg_bounds: Option<(usize, usize)> = None;
     let (line, vcol) = if app.wrap {
         // Walk display rows to the clicked row; the click
-        // column is relative to that row's segment.
+        // column is relative to that row's segment and clamps
+        // to the segment's visual width — clicking right of a
+        // short wrapped row lands at that row's end, not in a
+        // later segment.
         let cols = wrap_cols_for(app, area.width(), gutter_w, mono);
         let mut remaining = row;
         let mut found = None;
-        for &l in &vis[first_idx..] {
+        for (n, &l) in vis[first_idx..].iter().enumerate() {
             let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(l), cols);
-            if remaining < segs.len() {
-                let (seg_start, _) = segs[remaining];
-                found = Some((l, visual_col(doc.line_text(l), seg_start) + mouse_vcol));
+            let skip = if n == 0 {
+                doc.scroll_seg.min(segs.len().saturating_sub(1))
+            } else {
+                0
+            };
+            if remaining < segs.len() - skip {
+                let (seg_start, seg_end) = segs[skip + remaining];
+                seg_bounds = Some((seg_start, seg_end));
+                let text = doc.line_text(l);
+                let seg_vwidth =
+                    visual_col(text, seg_end) - visual_col(text, seg_start);
+                found = Some((
+                    l,
+                    visual_col(text, seg_start) + mouse_vcol.min(seg_vwidth),
+                ));
                 break;
             }
-            remaining -= segs.len();
+            remaining -= segs.len() - skip;
         }
         found.unwrap_or_else(|| {
             let l = doc.line_count().saturating_sub(1);
@@ -4924,7 +5001,10 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
         v += adv;
         col = i + 1;
     }
-    Some(doc.offset_of(line, col))
+    let upstream = seg_bounds.is_some_and(|(_, seg_end)| {
+        col == seg_end && seg_end < text.chars().count()
+    });
+    Some((doc.offset_of(line, col), upstream))
 }
 
 fn demo_app(kind: ThemeKind) -> App {
@@ -5484,10 +5564,12 @@ Outline + minimap: click to jump/scroll."
                     }
                 }
                 if app.dragging {
-                    if let Some(off) =
+                    if let Some((off, upstream)) =
                         offset_at(&app, &mono, w as f32, h as f32, x as f32, y as f32)
                     {
                         app.editor.doc_mut().cursor = off;
+                        app.wrap_upstream = upstream.then_some(off);
+                        app.wrap_goal = None;
                     }
                 }
                 dirty = true;
@@ -5537,6 +5619,7 @@ Outline + minimap: click to jump/scroll."
                     let next = (cur as isize + (delta_y * 3.0).round() as isize)
                         .clamp(0, vis.len().saturating_sub(1) as isize);
                     app.editor.doc_mut().scroll_line = vis[next as usize];
+                    app.editor.doc_mut().scroll_seg = 0;
                 }
                 dirty = true;
             }
@@ -5694,6 +5777,7 @@ fn minimap_jump(app: &mut App, strip: Rect, y: f32) {
     let doc = app.editor.doc_mut();
     let target = (frac * doc.line_count() as f32).floor() as usize;
     doc.scroll_line = target.min(doc.line_count().saturating_sub(1));
+    doc.scroll_seg = 0;
     app.focus = Focus::Editor;
 }
 
@@ -5834,7 +5918,7 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
         let digits = format!("{}", doc.line_count()).len().max(3);
         let gutter_w = digits as f32 * char_w + 26.0;
         if area.contains(pt) && pt.x < gutter_w {
-            if let Some(off) = offset_at(app, mono, w, h, gutter_w + 20.0, pt.y) {
+            if let Some((off, _)) = offset_at(app, mono, w, h, gutter_w + 20.0, pt.y) {
                 let (line, _) = doc.line_col(off);
                 let folds = compute_folds(doc);
                 if let Some(f) = folds.iter().find(|f| f.start_line == line) {
@@ -5850,8 +5934,10 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             }
         }
     }
-    if let Some(off) = offset_at(app, mono, w, h, pt.x, pt.y) {
+    if let Some((off, upstream)) = offset_at(app, mono, w, h, pt.x, pt.y) {
         app.focus = Focus::Editor;
+        app.wrap_upstream = upstream.then_some(off);
+        app.wrap_goal = None;
         if modifiers.alt {
             let n = app.editor.doc_mut().add_caret_at(off);
             app.status = format!("{n} cursors (Esc to collapse)");
@@ -5874,66 +5960,102 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
     }
 }
 
+/// True when the caret currently has upstream wrap affinity.
+fn caret_upstream(app: &App) -> bool {
+    app.wrap && app.wrap_upstream == Some(app.editor.doc().cursor)
+}
+
 /// Up/Down in wrap mode move by display row: within the
 /// logical line's segments first, then to the neighbouring
-/// visible line's nearest segment, keeping the column offset
-/// inside the segment.
+/// visible line's nearest segment. The visual column inside
+/// the segment is the goal, preserved across consecutive
+/// moves (a short row clamps the landing to its end with
+/// upstream affinity instead of skipping to the next row's
+/// start, so every wrapped position is reachable and the
+/// column returns on the next long row).
 fn move_display_row(app: &mut App, delta: isize, extend: bool) {
+    let step = delta.signum();
+    for _ in 0..delta.unsigned_abs() {
+        move_display_row_step(app, step, extend);
+    }
+}
+
+fn move_display_row_step(app: &mut App, delta: isize, extend: bool) {
+    use crabby_text_editor::wrap as w;
     let cols = app.wrap_cols.max(8);
     let doc = app.editor.doc();
     let (line, col) = doc.line_col(doc.cursor);
-    let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols);
-    let seg_idx = crabby_text_editor::wrap::segment_for_col(&segs, col);
-    let (seg_start, seg_end) = segs[seg_idx];
-    let offset_in_seg = col - seg_start;
-    let target_seg = seg_idx as isize + delta;
-    let (target_line, target_col) = if target_seg >= 0 && (target_seg as usize) < segs.len() {
-        let (a, b) = segs[target_seg as usize];
-        (line, a + offset_in_seg.min(b - a))
-    } else {
-        let folds = compute_folds(doc);
-        let vis = doc.folds.visible_lines(&folds, doc.line_count());
-        let Some(pos) = vis.iter().position(|&l| l == line) else {
-            return;
-        };
-        let next = pos as isize + delta;
-        if next < 0 || next as usize >= vis.len() {
-            // Document edge: go to line start/end like
-            // move_vertical does at the boundary.
-            let doc = app.editor.doc_mut();
-            if delta < 0 {
-                let off = doc.line_range(line).0;
-                doc.move_to(off, extend);
-            } else {
-                let off = doc.line_range(line).1;
-                doc.move_to(off, extend);
-            }
-            return;
-        }
-        let nl = vis[next as usize];
-        let nsegs = crabby_text_editor::wrap::wrap_line(doc.line_text(nl), cols);
-        let (a, b) = if delta > 0 {
-            nsegs[0]
-        } else {
-            *nsegs.last().unwrap()
-        };
-        (nl, a + offset_in_seg.min(b - a))
+    let text = doc.line_text(line).to_string();
+    let segs = w::wrap_line(&text, cols);
+    let seg_idx = w::segment_for_col_affinity(&segs, col, caret_upstream(app));
+    let (seg_start, _) = segs[seg_idx];
+    let goal = match app.wrap_goal {
+        Some((off, g)) if off == doc.cursor => g,
+        _ => w::visual_width(&text, col) - w::visual_width(&text, seg_start),
     };
-    let _ = seg_end;
+    let target_seg = seg_idx as isize + delta;
+    let (target_line, target_text, target) =
+        if target_seg >= 0 && (target_seg as usize) < segs.len() {
+            (line, text.clone(), segs[target_seg as usize])
+        } else {
+            let folds = compute_folds(doc);
+            let vis = doc.folds.visible_lines(&folds, doc.line_count());
+            let Some(pos) = vis.iter().position(|&l| l == line) else {
+                return;
+            };
+            let next = pos as isize + delta;
+            if next < 0 || next as usize >= vis.len() {
+                // Document edge: go to line start/end like
+                // move_vertical does at the boundary.
+                let doc = app.editor.doc_mut();
+                let off = if delta < 0 {
+                    doc.line_range(line).0
+                } else {
+                    doc.line_range(line).1
+                };
+                doc.move_to(off, extend);
+                app.wrap_upstream = None;
+                app.wrap_goal = None;
+                return;
+            }
+            let nl = vis[next as usize];
+            let ntext = doc.line_text(nl).to_string();
+            let nsegs = w::wrap_line(&ntext, cols);
+            let seg = if delta > 0 {
+                nsegs[0]
+            } else {
+                *nsegs.last().unwrap()
+            };
+            (nl, ntext, seg)
+        };
+    let target_col = w::col_at_goal(&target_text, target, goal);
     let off = app.editor.doc().offset_of(target_line, target_col);
     app.editor.doc_mut().move_to(off, extend);
+    app.wrap_upstream =
+        if target_col == target.1 && target.1 < target_text.chars().count() {
+            Some(off)
+        } else {
+            None
+        };
+    app.wrap_goal = Some((off, goal));
 }
 
 /// Home/End in wrap mode go to the display row's start/end
-/// first, then to the logical line's (second press).
+/// first, then to the logical line's (second press). End
+/// lands with upstream affinity so the caret shows at the
+/// row's visual end, not the next row's start.
 fn wrap_home_end(app: &mut App, home: bool, extend: bool) {
+    use crabby_text_editor::wrap as w;
     let cols = app.wrap_cols.max(8);
     let doc = app.editor.doc();
     let (line, col) = doc.line_col(doc.cursor);
-    let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line), cols);
-    let seg_idx = crabby_text_editor::wrap::segment_for_col(&segs, col);
+    let text = doc.line_text(line).to_string();
+    let segs = w::wrap_line(&text, cols);
+    let seg_idx = w::segment_for_col_affinity(&segs, col, caret_upstream(app));
     let (seg_start, seg_end) = segs[seg_idx];
+    app.wrap_goal = None;
     if home {
+        app.wrap_upstream = None;
         if col > seg_start {
             let off = doc.offset_of(line, seg_start);
             app.editor.doc_mut().move_to(off, extend);
@@ -5943,7 +6065,13 @@ fn wrap_home_end(app: &mut App, home: bool, extend: bool) {
     } else if col < seg_end {
         let off = doc.offset_of(line, seg_end);
         app.editor.doc_mut().move_to(off, extend);
+        app.wrap_upstream = if seg_end < text.chars().count() {
+            Some(off)
+        } else {
+            None
+        };
     } else {
+        app.wrap_upstream = None;
         app.editor.doc_mut().move_end(extend);
     }
 }
@@ -6450,6 +6578,8 @@ fn handle_key(
         Key::End if app.wrap => wrap_home_end(app, false, m.shift),
         Key::Home => app.editor.doc_mut().move_home(m.shift),
         Key::End => app.editor.doc_mut().move_end(m.shift),
+        Key::PageUp if app.wrap => move_display_row(app, -24, m.shift),
+        Key::PageDown if app.wrap => move_display_row(app, 24, m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),
         Key::PageDown => app.editor.doc_mut().move_vertical(24, m.shift),
         Key::F(2) => app.lsp_rename_at_caret(),
@@ -7075,5 +7205,125 @@ mod save_tests {
             app.status
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    // Segments at width 10: (0,10) "aaaaaaaaa ", (10,13)
+    // "bb ", (13,22) "ccccccccc" — a short middle row.
+    fn wrap_app() -> App {
+        let mut app = App::new(ThemeKind::Dark);
+        app.editor.tabs = vec![crabby_text_editor::Document::from_path(
+            PathBuf::from("wrap.txt"),
+            "aaaaaaaaa bb ccccccccc\n".into(),
+        )];
+        app.editor.active = 0;
+        app.wrap = true;
+        app.wrap_cols = 10;
+        app
+    }
+
+    fn col(app: &App) -> usize {
+        app.editor.doc().line_col(app.editor.doc().cursor).1
+    }
+
+    fn set_col(app: &mut App, c: usize) {
+        let off = app.editor.doc().offset_of(0, c);
+        app.editor.doc_mut().move_to(off, false);
+        app.wrap_upstream = None;
+        app.wrap_goal = None;
+    }
+
+    #[test]
+    fn down_up_through_short_row_keeps_goal_and_affinity() {
+        let mut app = wrap_app();
+        set_col(&mut app, 9);
+        move_display_row(&mut app, 1, false);
+        assert_eq!(col(&app), 13, "clamped to short row end");
+        assert!(caret_upstream(&app), "renders at row end");
+        move_display_row(&mut app, 1, false);
+        assert_eq!(col(&app), 22, "goal column restored");
+        move_display_row(&mut app, -1, false);
+        assert_eq!(col(&app), 13);
+        assert!(caret_upstream(&app));
+        move_display_row(&mut app, -1, false);
+        assert_eq!(col(&app), 9, "back to the start, no skip");
+        // Interior of the short row is reachable too.
+        set_col(&mut app, 1);
+        move_display_row(&mut app, 1, false);
+        assert_eq!(col(&app), 11);
+        move_display_row(&mut app, 1, false);
+        assert_eq!(col(&app), 14);
+        // Shift+Down extends the selection by display row.
+        set_col(&mut app, 9);
+        move_display_row(&mut app, 1, true);
+        assert_eq!(col(&app), 13);
+        assert!(app.editor.doc().has_selection());
+    }
+
+    #[test]
+    fn wrap_end_home_two_press() {
+        let mut app = wrap_app();
+        set_col(&mut app, 2);
+        wrap_home_end(&mut app, false, false);
+        assert_eq!(col(&app), 10);
+        assert!(caret_upstream(&app), "End shows at row end");
+        wrap_home_end(&mut app, false, false);
+        assert_eq!(col(&app), 22, "second End = logical end");
+        wrap_home_end(&mut app, true, false);
+        assert_eq!(col(&app), 13, "Home = row start");
+        wrap_home_end(&mut app, true, false);
+        assert_eq!(col(&app), 0, "second Home = logical home");
+    }
+
+    #[test]
+    fn click_right_of_short_row_clamps_to_its_end() {
+        let mut app = wrap_app();
+        let mono = Text::mono();
+        let area = editor_rect(&app, 1280.0, 800.0);
+        let lh = app.line_height();
+        // Row 1 is the short "bb " segment at this width only
+        // if wrap_cols_for agrees; force the geometry by using
+        // a narrow window instead: click far right on row 0 of
+        // a long line and expect the first segment's end.
+        app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+            PathBuf::from("long.txt"),
+            format!("{}\n", "x".repeat(500)),
+        );
+        let y = area.y() + 6.0 + lh * 0.5;
+        let (off, upstream) =
+            offset_at(&app, &mono, 1280.0, 800.0, area.right() - 5.0, y).expect("in area");
+        let (_, c) = app.editor.doc().line_col(off);
+        assert!(c < 500, "clamped inside first segment, col {c}");
+        assert!(upstream, "caret renders at the row end");
+    }
+
+    #[test]
+    fn tall_wrapped_line_scrolls_segments_into_view() {
+        let mut app = App::new(ThemeKind::Dark);
+        app.editor.tabs = vec![crabby_text_editor::Document::from_path(
+            PathBuf::from("tall.txt"),
+            format!("{}\n", "word ".repeat(400)),
+        )];
+        app.editor.active = 0;
+        app.wrap = true;
+        let end = app.editor.doc().text.len() - 1;
+        app.editor.doc_mut().move_to(end, false);
+        let mono = Text::mono();
+        ensure_visible(&mut app, 640.0, 480.0, &mono);
+        let doc = app.editor.doc();
+        assert_eq!(doc.scroll_line, 0);
+        assert!(
+            doc.scroll_seg > 0,
+            "later segments scrolled into view (scroll_seg={})",
+            doc.scroll_seg
+        );
+        // And back to the top.
+        app.editor.doc_mut().move_to(0, false);
+        ensure_visible(&mut app, 640.0, 480.0, &mono);
+        assert_eq!(app.editor.doc().scroll_seg, 0);
     }
 }
