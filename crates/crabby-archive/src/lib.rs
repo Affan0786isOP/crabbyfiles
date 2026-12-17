@@ -10,7 +10,9 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5/RAR4 stored entries (compressed RAR entries list only),
+//!   RAR5/RAR4 stored entries (compressed RAR entries list only;
+//!   RAR5 AES-256 encrypted stored entries and encrypted headers
+//!   decrypt with a password, RAR4 encryption is detection-only),
 //!   including split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
@@ -28,12 +30,6 @@
 //!   TAR/TAR.GZ mtime (pax when out of octal range), and the 7z
 //!   MTime property. RAR writing is not offered: the
 //!   format is proprietary and its compression is unpublished.
-//! - Extraction restores each selected entry's stored
-//!   modification time (files as written, explicit directories
-//!   deepest-first after their children; skipped existing files
-//!   and entries with no stored time are untouched). Stamps the
-//!   platform/filesystem cannot store exactly are reported in
-//!   [`ExtractReport::mtime_warnings`], never silently claimed.
 //! - Compression levels map onto core's single-speed encoders:
 //!   `Store` stores, every other level compresses (ZIP/TAR.GZ via
 //!   deflate, 7z via LZMA; both store when coding would grow the
@@ -45,20 +41,25 @@
 //!   (coder `06F10701`, chained with Copy/Deflate/LZMA/LZMA2/
 //!   bzip2/Delta folders, including AES-encrypted headers) in
 //!   core's `sevenzip`; both are exposed through the same
-//!   `*_with_password` methods. Without a password, encrypted
+//!   `*_with_password` methods, as is RAR5 AES-256 (stored
+//!   entries, tweaked-CRC verification, encrypted headers,
+//!   split volumes). Without a password, encrypted
 //!   entries are flagged and refused for extract/test exactly
 //!   as before, and a wrong password fails honestly (ZIP check
 //!   byte / password-verification + HMAC + size + CRC; 7z has no
 //!   verifier, so downstream coder/CRC failure reported as
 //!   wrong-password-or-corrupt), never returning garbage. A
-//!   header-encrypted 7z cannot even list without the password:
+//!   header-encrypted 7z or RAR5 cannot even list without the
+//!   password:
 //!   [`ArchiveDoc::open_bytes`] refuses it as password-required
 //!   and [`ArchiveDoc::open_bytes_with_password`] opens it (the
 //!   password is not retained in the doc; the read/test/extract
-//!   methods take it again). ZIP strong encryption and
-//!   encrypted RAR entries are still detection-only and refused
-//!   with the reason. No encrypted writer is offered for any
-//!   format: decryption is compatibility for existing archives
+//!   methods take it again; a wrong RAR5 password is caught by
+//!   its password check value). ZIP strong encryption, RAR4
+//!   encryption, and compressed RAR entries are still
+//!   detection-only and refused with the reason. No encrypted
+//!   writer is offered for any format: decryption is
+//!   compatibility for existing archives
 //!   only.
 //!   ZIP detection reads the central
 //!   directory general-purpose flag bit 0 (core's `ZipEntry` drops
@@ -67,7 +68,9 @@
 //!   (UT extra field preferred over DOS date/time), so ZIP
 //!   entries carry `modified_unix` like TAR/7z/RAR entries);
 //!   RAR5 uses
-//!   core's encryption-extra-record flag; 7z listing now carries
+//!   core's encryption-extra-record flag and decryptable-stored
+//!   marking (RAR4/compressed encryption never prompts); 7z
+//!   listing now carries
 //!   the real coder chain (LZMA2, Delta+LZMA, AES-256+...), exact
 //!   packed size for non-solid folders, solid-folder marking and
 //!   per-entry AES detection from core, so encrypted 7z entries
@@ -77,11 +80,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use crabby_core::archive::MtimeWarning;
 use crabby_core::archive::{
-    contained_join, create_contained_dir, detect_format, list_archive, list_zip,
-    mtime_warning_summary, prepare_dest, read_archive_entry, safe_join, write_contained_file,
-    ArchiveError, ExtractionBudget, MtimeRestorer, ZipWriter,
+    contained_join, create_contained_dir, detect_format, list_archive, list_zip, prepare_dest,
+    read_archive_entry, safe_join, write_contained_file, ArchiveError, ExtractionBudget, ZipWriter,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
@@ -152,6 +153,10 @@ pub struct EntryView {
     pub modified_unix: Option<i64>,
     pub method: String,
     pub encryption: Encryption,
+    /// Encrypted entry a password can actually decrypt (RAR5
+    /// AES-256 stored, 7z AES). ZIP decryptability is checked
+    /// dynamically; undecryptable encryption never prompts.
+    pub decryptable: bool,
     /// Link entries are refused at extract time (targets can escape).
     pub is_link: bool,
     /// Stored CRC-32 when the format carries one (ZIP/7z/RAR).
@@ -293,7 +298,8 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::open_path`] with an optional password, for
-    /// header-encrypted 7z archives that cannot list without one.
+    /// header-encrypted 7z/RAR5 archives that cannot list
+    /// without one.
     pub fn open_path_with_password(path: &Path, password: Option<&[u8]>) -> Result<Self> {
         // Bounded read (metadata first, then a `take` cap so a
         // growing file or device node cannot exhaust memory).
@@ -325,7 +331,11 @@ impl ArchiveDoc {
         // the expected file, instead of listing fragments that
         // can never be read.
         if detect_format(&data) == Some(ArchiveFormat::Rar) {
-            let set = crabby_core::rar::load_rar_volume_set_with_limit(path, MAX_ARCHIVE_BYTES)?;
+            let set = crabby_core::rar::load_rar_volume_set_with_limit_and_password(
+                path,
+                MAX_ARCHIVE_BYTES,
+                password,
+            )?;
             let entries = rar_entry_views(set.entries(), true);
             if entries.len() > MAX_LISTED_ENTRIES {
                 return Err(ArchiveError::LimitExceeded(format!(
@@ -366,8 +376,9 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::open_bytes`] with an optional password
-    /// (UTF-8 bytes). Only a header-encrypted 7z needs it at open
-    /// time; it is used to list and then dropped, never stored.
+    /// (UTF-8 bytes). Only a header-encrypted 7z/RAR5 needs it
+    /// at open time; it is used to list and then dropped, never
+    /// stored.
     pub fn open_bytes_with_password(
         display_name: String,
         data: Vec<u8>,
@@ -423,14 +434,15 @@ impl ArchiveDoc {
 
     /// Whether any encrypted entry can actually be decrypted
     /// with a password (ZipCrypto / WinZip AES ZIP, AES-256
-    /// 7z). The GUI prompts only when this is true, so ZIP
-    /// strong-encryption / RAR archives never ask for a
-    /// password that cannot help.
+    /// 7z, RAR5 AES-256 stored). The GUI prompts only when
+    /// this is true, so ZIP strong-encryption / RAR4 /
+    /// compressed-RAR archives never ask for a password that
+    /// cannot help.
     pub fn has_decryptable_encrypted(&self) -> bool {
         self.entries.iter().any(|e| {
             e.encryption.is_encrypted()
                 && match self.format {
-                    ArchiveFormat::SevenZip => true,
+                    ArchiveFormat::SevenZip | ArchiveFormat::Rar => e.decryptable,
                     ArchiveFormat::Zip => matches!(
                         zip_entry_encryption(&self.data, e.index),
                         Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
@@ -521,12 +533,14 @@ impl ArchiveDoc {
     /// [`ArchiveDoc::read_entry`] with an optional password
     /// (raw bytes; for a typed password, its UTF-8 encoding —
     /// 7z passwords are Unicode and are hashed as UTF-16LE, so
-    /// non-UTF-8 bytes are refused for 7z). Traditional-
-    /// ZipCrypto, WinZip AES, and 7z AES-256 entries decrypt
+    /// non-UTF-8 bytes are refused for 7z; RAR5 passwords are
+    /// the raw UTF-8 bytes). Traditional-ZipCrypto, WinZip
+    /// AES, 7z AES-256, and RAR5 AES-256 stored entries decrypt
     /// with the correct password and fail honestly with a wrong
-    /// one; ZIP strong-encryption and encrypted RAR entries are
-    /// refused with the specific reason whether or not a
-    /// password is supplied. Unencrypted entries ignore the
+    /// one; ZIP strong-encryption, RAR4 encryption, and
+    /// compressed RAR entries are refused with the specific
+    /// reason whether or not a password is supplied.
+    /// Unencrypted entries ignore the
     /// password, so one password can be offered for a mixed
     /// archive.
     pub fn read_entry_with_password(
@@ -548,7 +562,23 @@ impl ArchiveDoc {
         // any bytes are decrypted or inflated into memory.
         // (Core's decoders additionally cap while inflating.)
         ExtractionBudget::default().check_single(entry.size, entry.packed_size)?;
-        let bytes = if self.format == ArchiveFormat::SevenZip {
+        let bytes = if self.format == ArchiveFormat::Rar {
+            // Core re-lists with the password (header-encrypted
+            // RAR5 needs it even to reach the entry) or reads
+            // through the loaded volume set; encrypted stored
+            // entries decrypt, compressed/RAR4 refuse honestly.
+            if entry.encryption.is_encrypted() && entry.decryptable && password.is_none() {
+                return Err(ArchiveError::Unsupported(
+                    "password-protected entry (password required)",
+                ));
+            }
+            match &self.rar_set {
+                Some(set) => set.read_entry_with_password(index, password)?,
+                None => crabby_core::rar::read_rar_entry_index_with_password(
+                    &self.data, index, password,
+                )?,
+            }
+        } else if self.format == ArchiveFormat::SevenZip {
             // Always the password-aware core reader: an
             // AES-encrypted header must decrypt even to reach an
             // unencrypted folder, and encrypted folders need the
@@ -590,8 +620,6 @@ impl ArchiveDoc {
                     }
                 }
             }
-        } else if let Some(set) = &self.rar_set {
-            set.read_entry(index)?
         } else {
             read_archive_entry(&self.data, index)?
         };
@@ -613,7 +641,8 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::preview_entry`] with an optional password
-    /// for ZipCrypto / WinZip AES ZIP and AES-256 7z entries.
+    /// for ZipCrypto / WinZip AES ZIP, AES-256 7z, and RAR5
+    /// AES-256 stored entries.
     pub fn preview_entry_with_password(
         &self,
         index: usize,
@@ -671,16 +700,17 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::test_integrity`] with an optional password:
-    /// ZipCrypto / WinZip AES ZIP and AES-256 7z entries are
-    /// decrypted and verified (a wrong password reports
-    /// FAILED, never OK); encrypted entries that cannot be
-    /// decrypted (no password, ZIP strong, RAR) stay
-    /// `EncryptedSkipped`.
+    /// ZipCrypto / WinZip AES ZIP, AES-256 7z, and RAR5
+    /// AES-256 stored entries are decrypted and verified (a
+    /// wrong password reports FAILED, never OK); encrypted
+    /// entries that cannot be decrypted (no password, ZIP
+    /// strong, RAR4/compressed RAR) stay `EncryptedSkipped`.
     pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
                 && password.is_some()
-                && (self.format == ArchiveFormat::SevenZip
+                && ((self.format == ArchiveFormat::SevenZip && entry.decryptable)
+                    || (self.format == ArchiveFormat::Rar && entry.decryptable)
                     || (self.format == ArchiveFormat::Zip
                         && matches!(
                             zip_entry_encryption(&self.data, entry.index),
@@ -751,10 +781,11 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::extract`] with an optional password for
-    /// ZipCrypto / WinZip AES ZIP and AES-256 7z entries. The
-    /// preflight contract is unchanged and stronger for
-    /// passwords: an encrypted entry that cannot be decrypted
-    /// (no password, ZIP strong, RAR) aborts before `dest` is
+    /// ZipCrypto / WinZip AES ZIP, AES-256 7z, and RAR5
+    /// AES-256 stored entries. The preflight contract is
+    /// unchanged and stronger for passwords: an encrypted
+    /// entry that cannot be decrypted (no password, ZIP
+    /// strong, RAR4/compressed RAR) aborts before `dest` is
     /// created, and the verify pass decrypts + CRC-checks
     /// every entry before anything is written, so a wrong
     /// password leaves the destination unwritten.
@@ -786,7 +817,18 @@ impl ArchiveDoc {
                 )));
             }
             if entry.encryption.is_encrypted() {
-                if self.format == ArchiveFormat::SevenZip {
+                if self.format == ArchiveFormat::Rar {
+                    if !entry.decryptable {
+                        return Err(ArchiveError::Unsupported(
+                            "password-protected entry (decryption not supported for this format)",
+                        ));
+                    }
+                    if password.is_none() {
+                        return Err(ArchiveError::Unsupported(
+                            "password-protected entry (password required)",
+                        ));
+                    }
+                } else if self.format == ArchiveFormat::SevenZip {
                     if password.is_none() {
                         return Err(ArchiveError::Unsupported(
                             "password-protected entry (password required)",
@@ -886,16 +928,12 @@ impl ArchiveDoc {
             }
         }
         let mut report = ExtractReport::default();
-        let mut mtimes = MtimeRestorer::new();
         for (entry, path) in plan {
             if entry.is_dir {
-                let dir = create_contained_dir(&dest, &entry.name)?;
-                mtimes.dir(&dir, entry.modified_unix);
+                create_contained_dir(&dest, &entry.name)?;
                 continue;
             }
             if path.exists() && overwrite == Overwrite::Skip {
-                // Not written, so not stamped either: the existing
-                // file keeps its own time.
                 report.skipped.push(path);
                 continue;
             }
@@ -906,15 +944,9 @@ impl ArchiveDoc {
                 ));
             }
             let written = write_contained_file(&dest, &entry.name, &bytes)?;
-            mtimes.file(&written, entry.modified_unix);
             report.bytes_written += bytes.len() as u64;
             report.written.push(written);
         }
-        // Directories stamp last (deepest first) so writing their
-        // children cannot re-dirty them.
-        let (restored, warnings) = mtimes.finish();
-        report.mtimes_restored = restored;
-        report.mtime_warnings = warnings;
         Ok(report)
     }
 
@@ -955,22 +987,6 @@ pub struct ExtractReport {
     pub written: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
     pub bytes_written: u64,
-    /// Entries whose stored modification time was restored
-    /// exactly to disk.
-    pub mtimes_restored: usize,
-    /// Entries whose stored modification time could not be
-    /// restored exactly (clamped/rounded/refused/failed), with
-    /// what the filesystem actually holds. Empty only when every
-    /// stored time landed exactly or none was stored.
-    pub mtime_warnings: Vec<MtimeWarning>,
-}
-
-impl ExtractReport {
-    /// Short user-facing suffix naming inexact/failed stamps, or
-    /// `None` when every stored time landed exactly.
-    pub fn mtime_warning_summary(&self) -> Option<String> {
-        mtime_warning_summary(&self.mtime_warnings)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1080,6 +1096,9 @@ fn rar_entry_views(
             if e.method != 0 {
                 detail.push_str(", compressed entries list only");
             }
+            if e.checksum_tweaked() {
+                detail.push_str(", tweaked CRC-32");
+            }
             if let Some(target) = &e.link_target {
                 detail.push_str(&format!(", link to {target}"));
             }
@@ -1096,6 +1115,7 @@ fn rar_entry_views(
                 } else {
                     Encryption::No
                 },
+                decryptable: e.is_decryptable_stored(),
                 is_link: e.link_target.is_some(),
                 crc32: e.crc32(),
                 solid: e.solid,
@@ -1136,6 +1156,7 @@ fn build_entries(
                         modified_unix: e.modified_unix,
                         method: zip_method_label(e.method),
                         encryption,
+                        decryptable: false,
                         is_link: unix_mode & 0o170000 == 0o120000,
                         crc32: Some(e.crc32),
                         solid: false,
@@ -1145,7 +1166,10 @@ fn build_entries(
                 })
                 .collect())
         }
-        ArchiveFormat::Rar => Ok(rar_entry_views(&crabby_core::rar::list_rar(data)?, false)),
+        ArchiveFormat::Rar => Ok(rar_entry_views(
+            &crabby_core::rar::list_rar_with_password(data, password)?,
+            false,
+        )),
         ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z_with_password(
             data, password,
         )?
@@ -1187,6 +1211,7 @@ fn build_entries(
                 } else {
                     Encryption::No
                 },
+                decryptable: e.encrypted,
                 is_link: e
                     .attrib
                     .map(|a| (a >> 16) & 0o170000 == 0o120000)
@@ -1211,6 +1236,7 @@ fn build_entries(
                 modified_unix: e.modified_unix,
                 method: format_label(format).into(),
                 encryption: Encryption::No,
+                decryptable: false,
                 is_link: e.mode.is_some_and(|m| m & 0o170000 == 0o120000),
                 crc32: None,
                 solid: false,
@@ -2291,6 +2317,95 @@ mod tests {
     }
 
     #[test]
+    fn rar5_aes_password_read_preview_test_extract() {
+        // Core's independently generated RAR5 fixtures (Python
+        // hashlib PBKDF2 + openssl AES-256-CBC; provenance in
+        // core's rar tests). Password is UTF-8 bytes.
+        let password = "p\u{e4}ssw\u{f6}rd-rar5".as_bytes();
+        let bytes = hex_fixture(include_str!("../../core/src/rar5_fixture_entry_crypt.hex"));
+        let doc = ArchiveDoc::open_bytes("secret.rar".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::Rar);
+        assert_eq!(doc.encrypted_count(), 2);
+        assert!(doc.has_decryptable_encrypted());
+        assert!(doc.entries[0].decryptable);
+        assert!(!doc.entries[2].decryptable); // compressed+encrypted
+        let secret = b"stored secret contents, RAR5 AES-256!\n".repeat(3);
+        let err = doc.read_entry(0).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(0, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(password)).unwrap(),
+            secret
+        );
+        match doc
+            .preview_entry_with_password(0, 64, Some(password))
+            .unwrap()
+        {
+            EntryPreview::Text { text, .. } => {
+                assert!(text.starts_with("stored secret"), "{text}")
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+        // Integrity: encrypted skipped without, secret+public OK
+        // with, compressed+encrypted stays skipped, wrong fails.
+        let report = doc.test_integrity();
+        assert_eq!(report.results[0].1, EntryStatus::EncryptedSkipped);
+        let report = doc.test_integrity_with_password(Some(password));
+        assert_eq!(report.results[0].1, EntryStatus::Ok);
+        assert_eq!(report.results[1].1, EntryStatus::Ok);
+        assert_eq!(report.results[2].1, EntryStatus::EncryptedSkipped);
+        let report = doc.test_integrity_with_password(Some(b"wrong"));
+        assert_eq!(report.failed().len(), 1);
+        // Extract selected decryptable entries; wrong/no password
+        // writes nothing. Extract-all refuses the compressed
+        // entry honestly instead of prompting forever.
+        let dir = tempdir("rar5-aes");
+        let dest = dir.join("out");
+        let err = doc.extract(&[0, 1], &dest, Overwrite::Replace).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert!(!dest.exists());
+        let err = doc
+            .extract_with_password(&[0, 1], &dest, Overwrite::Replace, Some(b"wrong"))
+            .unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert!(!dest.join("secret.txt").exists());
+        let report = doc
+            .extract_with_password(&[0, 1], &dest, Overwrite::Replace, Some(password))
+            .unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), secret);
+        let err = doc
+            .extract_all_with_password(&dir.join("all"), Overwrite::Replace, Some(password))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("decryption not supported"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Header-encrypted RAR5: cannot list without the
+        // password, opens with it, password not retained.
+        let bytes = hex_fixture(include_str!("../../core/src/rar5_fixture_header_crypt.hex"));
+        let err = ArchiveDoc::open_bytes("hdr.rar".into(), bytes.clone()).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err =
+            ArchiveDoc::open_bytes_with_password("hdr.rar".into(), bytes.clone(), Some(b"wrong"))
+                .unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        let doc =
+            ArchiveDoc::open_bytes_with_password("hdr.rar".into(), bytes, Some(password)).unwrap();
+        assert_eq!(doc.entries[0].name, "hidden/name.txt");
+        assert!(doc.read_entry(0).is_err());
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(password)).unwrap(),
+            b"header-encrypted archive payload 0123456789"
+        );
+        let report = doc.test_integrity_with_password(Some(password));
+        assert!(report.is_clean(), "{:?}", report.results);
+    }
+
+    #[test]
     fn integrity_test_catches_corruption() {
         let mut bytes = create_archive(
             CreateSpec {
@@ -2488,122 +2603,6 @@ mod tests {
             assert_eq!(time_of("docs/odd.txt"), Some(1_709_251_199), "{format:?}");
             assert_eq!(time_of("old.txt"), Some(-301_233_599), "{format:?}");
             assert_eq!(time_of("unknown.txt"), unknown, "{format:?} unknown");
-        }
-    }
-
-    #[test]
-    fn extract_restores_mtimes_all_formats() {
-        // Create -> extract must land the stored times on disk:
-        // nested dirs (stamped after children), odd second, 1960.
-        // Unknown extracts as the format's stored placeholder
-        // (ZIP DOS epoch, TAR epoch) or stays untouched (7z).
-        fn mtime_of(path: &Path) -> i64 {
-            let modified = fs::metadata(path).unwrap().modified().unwrap();
-            match modified.duration_since(std::time::UNIX_EPOCH) {
-                Ok(d) => d.as_secs() as i64,
-                Err(e) => -(e.duration().as_secs() as i64),
-            }
-        }
-        let items = vec![
-            CreateItem {
-                archive_name: "docs".into(),
-                data: vec![],
-                is_dir: true,
-                modified_unix: Some(1_600_000_000),
-            },
-            CreateItem {
-                archive_name: "docs/sub".into(),
-                data: vec![],
-                is_dir: true,
-                modified_unix: Some(1_650_000_001),
-            },
-            CreateItem {
-                archive_name: "docs/sub/odd.txt".into(),
-                data: b"odd second".to_vec(),
-                is_dir: false,
-                modified_unix: Some(1_709_251_199),
-            },
-            CreateItem {
-                archive_name: "old.txt".into(),
-                data: b"old".to_vec(),
-                is_dir: false,
-                modified_unix: Some(-301_233_599),
-            },
-            CreateItem {
-                archive_name: "unknown.txt".into(),
-                data: b"unknown".to_vec(),
-                is_dir: false,
-                modified_unix: None,
-            },
-        ];
-        for format in [
-            CreateFormat::Zip,
-            CreateFormat::Tar,
-            CreateFormat::TarGz,
-            CreateFormat::SevenZip,
-        ] {
-            let bytes = create_archive(
-                CreateSpec {
-                    format,
-                    level: CompressionLevel::Normal,
-                },
-                &items,
-            )
-            .unwrap();
-            let doc = ArchiveDoc::open_bytes(format!("t.{}", format.extension()), bytes).unwrap();
-            let dir = tempdir(&format!("extract-mtime-{}", format.extension()));
-            // A pre-existing old.txt under Skip is neither written
-            // nor stamped.
-            fs::write(dir.join("old.txt"), b"mine").unwrap();
-            fs::File::options()
-                .write(true)
-                .open(dir.join("old.txt"))
-                .unwrap()
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
-                .unwrap();
-            let report = doc.extract_all(&dir, Overwrite::Skip).unwrap();
-            assert_eq!(report.skipped.len(), 1, "{format:?}");
-            assert!(
-                report.mtime_warnings.is_empty(),
-                "{format:?}: {:?}",
-                report.mtime_warnings
-            );
-            assert_eq!(mtime_of(&dir.join("docs")), 1_600_000_000, "{format:?} dir");
-            assert_eq!(
-                mtime_of(&dir.join("docs/sub")),
-                1_650_000_001,
-                "{format:?} sub"
-            );
-            assert_eq!(
-                mtime_of(&dir.join("docs/sub/odd.txt")),
-                1_709_251_199,
-                "{format:?} odd"
-            );
-            assert_eq!(
-                mtime_of(&dir.join("old.txt")),
-                1_600_000_000,
-                "{format:?} skipped"
-            );
-            match format {
-                CreateFormat::Zip => {
-                    assert_eq!(mtime_of(&dir.join("unknown.txt")), 315_532_800)
-                }
-                CreateFormat::Tar | CreateFormat::TarGz => {
-                    assert_eq!(mtime_of(&dir.join("unknown.txt")), 0)
-                }
-                CreateFormat::SevenZip => {
-                    assert!(mtime_of(&dir.join("unknown.txt")) > 1_700_000_000)
-                }
-            }
-            // 2 dirs + odd (+ unknown placeholder except 7z);
-            // skipped old.txt never counts.
-            let expected = if format == CreateFormat::SevenZip {
-                3
-            } else {
-                4
-            };
-            assert_eq!(report.mtimes_restored, expected, "{format:?}");
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
