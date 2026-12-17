@@ -25,7 +25,9 @@
 //!   in [`mp3_synth`]) synthesize PCM. Ogg Opus is indexed
 //!   (exact duration/tags/seek map) but not exposed for
 //!   playback synthesis yet, and says so; [`opus`] is packet
-//!   framing, and [`celt`] decodes CELT range-coded
+//!   framing, [`silk`] parses the SILK/Hybrid LP layer
+//!   through the first frame's LSF stage-1 index (no PCM),
+//!   and [`celt`] decodes CELT range-coded
 //!   header/energies/allocation plus PVQ/IMDCT synthesis
 //!   producing real PCM (design: `docs/OPUS_CELT_DESIGN.md`),
 //!   but not yet bit-exact at high rates / 20 ms frames.
@@ -103,6 +105,7 @@ pub mod persist;
 pub mod player;
 pub mod playlist;
 pub mod resample;
+pub mod silk;
 pub mod smart;
 pub mod subtitles;
 pub mod track;
@@ -163,6 +166,10 @@ pub use persist::{
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
+pub use silk::{
+    interpolate_lsf_q15, parse_silk_frame, silk_config, silk_lsf_halves, SilkConfig,
+    SilkFirstFrame, SilkFrame, SilkLsfHalves, SilkSignalType,
+};
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
     SmartPlaylist, SmartSort, StatsMap, TrackStats,
