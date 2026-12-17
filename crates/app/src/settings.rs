@@ -1136,12 +1136,9 @@ pub(crate) const SECTIONS: [&str; 11] = [
 ];
 
 pub(crate) fn section_label(i: usize) -> String {
-    // Depth pages use plain English labels until i18n keys land
-    // (i18n tables are owned outside this module); existing pages
-    // keep their localized labels.
-    if i >= 6 {
-        return SECTIONS[i.min(SECTIONS.len() - 1)].to_string();
-    }
+    // All 11 sections localize through the catalog (Leap-1 added
+    // the five depth-page keys); partial languages fall back to
+    // English for keys they do not carry yet.
     i18n::t(
         [
             "settings.appearance",
@@ -1150,7 +1147,12 @@ pub(crate) fn section_label(i: usize) -> String {
             "settings.index",
             "settings.system",
             "settings.about",
-        ][i.min(5)],
+            "settings.display",
+            "settings.power",
+            "settings.privacy",
+            "settings.accessibility",
+            "settings.recovery",
+        ][i.min(SECTIONS.len() - 1)],
     )
 }
 
@@ -3019,7 +3021,7 @@ impl App {
                 let mut lines: Vec<(String, bool)> = vec![(self.update.status.clone(), true)];
                 lines.extend(
                     [
-                        "CrabbyFiles — crabbyfiles.com".to_string(),
+                        "Crabby Files — crabbyfiles.com".to_string(),
                         i18n::t("settings.about_tagline"),
                         i18n::tf(
                             "settings.about_settings_path",

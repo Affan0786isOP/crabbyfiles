@@ -13,8 +13,40 @@ version (currently 0.2.0, pre-release; packaging prep on
   generated (manifest check 19/0). Office agent facade wired
   into the crabby-agent bus: 11 `office.*` verbs over in-process
   models, writes confirmation-gated, no file/network/shell
-  action (catalog 369 to 380 after merging main). `crabby-office --version` added;
+  action (catalog 379 to 390 after merging main). `crabby-office --version` added;
   crate README added.
+
+### Tasks Leap-1 finalization (2026-12-17)
+- **Task Manager i18n depth**: actions, confirmations, column
+  headers, search prompts, startup enable/disable and short
+  status labels now translated En/Fr/De/Es (was tabs/labels
+  only); locale-fr trio recaptured. Longer status sentences,
+  OS errors and the shared suite header remain English.
+- **Manifest**: `apps/tasks/app.toml` finalized — accent
+  confirmed, long copy hand-written in the crate README,
+  honest Windows/macOS/i18n limits recorded.
+
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 362 to 364).
+  Destructive actions remain disabled and never execute.
+### PDF Leap-1 finalization (2026-12-17)
+- Inline embedded-filespec resolution, cross-run
+  glyph-weighted search rectangles, en/fr/de/es chrome
+  i18n (`--locale`), manifest copy/limits finalized.
+
+### Tasks Leap-1 finalization (2026-12-17)
+- **Task Manager i18n depth**: actions, confirmations, column
+  headers, search prompts, startup enable/disable and short
+  status labels now translated En/Fr/De/Es (was tabs/labels
+  only); locale-fr trio recaptured. Longer status sentences,
+  OS errors and the shared suite header remain English.
+- **Manifest**: `apps/tasks/app.toml` finalized — accent
+  confirmed, long copy hand-written in the crate README,
+  honest Windows/macOS/i18n limits recorded.
 
 ### Disk Management bundle (2026-12-17)
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
@@ -30,6 +62,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   agent `post`/`health` verbs, `--summary`/`--dump-a11y`,
   En/Fr/De/Es chrome i18n, locale-fr screenshot trio.
 
+### Event Viewer whole-vertical bundle (2026-12-17)
+- Saved views (Ctrl+S/F6, `--list-views`/`--view`, atomic plain-text
+  persistence), live tail/follow for plain log files with
+  rotation detection (Ctrl+F), en/fr/de/es chrome i18n
+  (`--locale`), accessibility semantics model + agent `describe`,
+  and agent verbs `list_views`/`save_view`/`apply_view`/`describe`.
+  Filtered/empty/views/following/locale-fr screenshot states.
 
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
@@ -143,6 +182,24 @@ version (currently 0.2.0, pre-release; packaging prep on
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+### Security Center bundle (2026-12-17)
+- **Backup signal**: new Backup category aggregated from the
+  Crabby Backup jobs file (none = not verified, empty/disabled/
+  manual-only = needs attention, enabled+scheduled = still not
+  verified — configuration is not proof of a successful run).
+- **ClamAV signature freshness** probed from signature-database
+  mtime (fresh/attention/at-risk bands, none found = not verified).
+- **Agent verbs**: `security.health` and
+  `security.recommendations` dispatched on the bus behind the
+  existing read scopes; health is never true while anything is
+  unverified.
+- **i18n**: En/Es/Fr/De window chrome (`--locale`/`CRABBY_LOCALE`);
+  probe evidence stays English verbatim.
+- **Accessibility**: SuiteA11y semantic hits for nav/theme/
+  refresh/about and page controls, keyboard focus/activation
+  through the pointer click path, modal focus containment,
+  live-region status announcements.
+
 ### Recovery bundle (2026-12-17, Tejaswi lane)
 - **Recovery**: En/Fr/De/Es UI i18n, persisted theme/section/
   locale prefs, SuiteA11y semantic hits with Tab/Enter and
@@ -160,6 +217,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   accessibility_tree. Enable/disable/uninstall privilege
   limits unchanged and honest (sysfs errors surfaced).
 
+### Services whole vertical bundle (2026-12-17)
+- **Services**: offline systemd unit-file enumeration (precedence,
+  masked/enablement links, dependency parsing) with honest Unknown
+  state and unique /proc process matches; dependencies in detail
+  pane, `--detail`, and `services.dependencies`; new agent verbs
+  `services.health`/`services.export` (CSV); preferences
+  persistence; en/fr/de/es labels; Tab focus ring over actions;
+  dependencies/no-matches/failed/offline screenshot states.
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
