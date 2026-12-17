@@ -532,6 +532,10 @@ pub struct Sps {
     pub direct_8x8_inference: bool,
     pub crop: Option<(u32, u32, u32, u32)>, // left, right, top, bottom
     pub vui: Option<VuiParams>,
+    /// seq_scaling_matrix_present_flag. The list values
+    /// are skipped, not retained; reconstruction refuses
+    /// custom scaling lists rather than guessing.
+    pub seq_scaling_matrix_present: bool,
 }
 
 impl Sps {
@@ -723,6 +727,7 @@ pub fn parse_sps(nal: &[u8]) -> DecodeResult<Sps> {
     }
     let (mut chroma_format_idc, mut separate_colour_plane) = (1u32, false);
     let (mut bit_depth_luma, mut bit_depth_chroma) = (8u32, 8u32);
+    let mut seq_scaling_matrix_present = false;
     if matches!(
         profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
@@ -740,8 +745,8 @@ pub fn parse_sps(nal: &[u8]) -> DecodeResult<Sps> {
             return Err(invalid("bit depth above 14"));
         }
         r.flag()?; // qpprime_y_zero_transform_bypass
-        if r.flag()? {
-            // seq_scaling_matrix_present
+        seq_scaling_matrix_present = r.flag()?;
+        if seq_scaling_matrix_present {
             let lists = if chroma_format_idc != 3 { 8 } else { 12 };
             for i in 0..lists {
                 if r.flag()? {
@@ -825,6 +830,7 @@ pub fn parse_sps(nal: &[u8]) -> DecodeResult<Sps> {
         direct_8x8_inference,
         crop,
         vui,
+        seq_scaling_matrix_present,
     })
 }
 
@@ -851,6 +857,9 @@ pub struct Pps {
     /// lists.
     pub transform_8x8_mode: Option<bool>,
     pub second_chroma_qp_index_offset: Option<i32>,
+    /// pic_scaling_matrix_present_flag (values skipped,
+    /// not retained; see `Sps::seq_scaling_matrix_present`).
+    pub pic_scaling_matrix_present: bool,
 }
 
 /// Parse a PPS NAL unit (header included). Pass the SPS it
@@ -922,12 +931,13 @@ pub fn parse_pps(nal: &[u8], sps: Option<&Sps>) -> DecodeResult<Pps> {
     let constrained_intra_pred = r.flag()?;
     let redundant_pic_cnt_present = r.flag()?;
     let (mut transform_8x8_mode, mut second_chroma_qp_index_offset) = (None, None);
+    let mut pic_scaling_matrix_present = false;
     if r.more_rbsp_data() {
         if let Some(sps) = sps {
             let t8 = r.flag()?;
             transform_8x8_mode = Some(t8);
-            if r.flag()? {
-                // pic_scaling_matrix_present
+            pic_scaling_matrix_present = r.flag()?;
+            if pic_scaling_matrix_present {
                 let lists = 6 + if t8 {
                     if sps.chroma_format_idc != 3 {
                         2
@@ -964,6 +974,7 @@ pub fn parse_pps(nal: &[u8], sps: Option<&Sps>) -> DecodeResult<Pps> {
         redundant_pic_cnt_present,
         transform_8x8_mode,
         second_chroma_qp_index_offset,
+        pic_scaling_matrix_present,
     })
 }
 
@@ -1012,6 +1023,13 @@ pub struct SliceHeader {
     /// Absolute slice QP (PPS pic_init_qp + delta).
     pub slice_qp: i32,
     pub disable_deblocking_filter_idc: Option<u32>,
+    /// slice_alpha_c0_offset_div2 (0 when absent: PPS
+    /// deblocking control absent, or idc == 1).
+    /// FilterOffsetA is twice this (§7.4.3).
+    pub slice_alpha_c0_offset_div2: i32,
+    /// slice_beta_offset_div2 (0 when absent).
+    /// FilterOffsetB is twice this (§7.4.3).
+    pub slice_beta_offset_div2: i32,
     /// Bit position in the RBSP where macroblock data begins
     /// (after byte alignment for CABAC).
     pub header_bits: usize,
@@ -1223,12 +1241,21 @@ pub fn parse_slice_header(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResul
         r.se()?; // slice_qs_delta
     }
     let mut disable_deblocking_filter_idc = None;
+    let (mut slice_alpha_c0_offset_div2, mut slice_beta_offset_div2) = (0, 0);
     if pps.deblocking_filter_control_present {
         let idc = r.ue()?;
+        if idc > 2 {
+            return Err(invalid(format!("disable_deblocking_filter_idc {idc}")));
+        }
         disable_deblocking_filter_idc = Some(idc);
         if idc != 1 {
-            r.se()?; // slice_alpha_c0_offset_div2
-            r.se()?; // slice_beta_offset_div2
+            slice_alpha_c0_offset_div2 = r.se()?;
+            slice_beta_offset_div2 = r.se()?;
+            if !(-6..=6).contains(&slice_alpha_c0_offset_div2)
+                || !(-6..=6).contains(&slice_beta_offset_div2)
+            {
+                return Err(invalid("slice deblocking offset out of range"));
+            }
         }
     }
     Ok(SliceHeader {
@@ -1251,6 +1278,8 @@ pub fn parse_slice_header(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResul
         slice_qp_delta,
         slice_qp: pps.pic_init_qp + slice_qp_delta,
         disable_deblocking_filter_idc,
+        slice_alpha_c0_offset_div2,
+        slice_beta_offset_div2,
         header_bits: r.pos,
     })
 }
@@ -2145,6 +2174,9 @@ struct SliceNeighbours<'a> {
     states: &'a [Option<MbNeighbourState>],
     current_addr: u32,
     current: &'a MbNeighbourState,
+    /// PPS constrained_intra_pred_flag; only mode
+    /// derivation reads it (nC sites pass false).
+    constrained_intra_pred: bool,
 }
 
 impl SliceNeighbours<'_> {
@@ -2222,14 +2254,24 @@ impl SliceNeighbours<'_> {
         }
     }
 
-    /// Intra_4x4 mode of a neighbouring block, if that
-    /// block is I_NxN (mode prediction, §8.3.1.1).
+    /// Intra prediction mode of a neighbouring block for
+    /// mode prediction (§8.3.1.1): `None` only when the
+    /// neighbouring macroblock is unavailable (or inter
+    /// under constrained intra prediction, which forces
+    /// dcPredModePredictedFlag); an available macroblock
+    /// that is not I_NxN contributes DC (2), it does not
+    /// make the prediction DC by itself.
     fn intra4x4_mode(&self, bx: i32, by: i32) -> Option<u8> {
         let st = self.mb_state(bx.div_euclid(4), by.div_euclid(4))?;
-        if st.kind != MacroblockKind::Intra(IntraMbKind::NxN) {
-            return None;
+        match st.kind {
+            MacroblockKind::Intra(IntraMbKind::NxN) => {
+                st.intra4x4_modes[luma_block_idx(bx.rem_euclid(4), by.rem_euclid(4))]
+            }
+            MacroblockKind::Inter(_) | MacroblockKind::Skipped if self.constrained_intra_pred => {
+                None
+            }
+            _ => Some(2),
         }
-        st.intra4x4_modes[luma_block_idx(bx.rem_euclid(4), by.rem_euclid(4))]
     }
 
     /// Intra prediction mode of the 8x8 block at global
@@ -2242,7 +2284,17 @@ impl SliceNeighbours<'_> {
     fn intra8x8_mode(&self, ex: i32, ey: i32) -> Option<u8> {
         let st = self.mb_state(ex.div_euclid(2), ey.div_euclid(2))?;
         if st.kind != MacroblockKind::Intra(IntraMbKind::NxN) {
-            return None;
+            // As in intra4x4_mode (§8.3.2.1): available
+            // non-I_NxN contributes DC; inter under
+            // constrained intra forces DC prediction.
+            return match st.kind {
+                MacroblockKind::Inter(_) | MacroblockKind::Skipped
+                    if self.constrained_intra_pred =>
+                {
+                    None
+                }
+                _ => Some(2),
+            };
         }
         let quadrant = (ey.rem_euclid(2) * 2 + ex.rem_euclid(2)) as usize;
         if st.transform_size_8x8 {
@@ -2318,6 +2370,7 @@ fn parse_residual(
             states,
             current_addr: addr,
             current: state,
+            constrained_intra_pred: false,
         }
         .nc_luma(mbx, mby, 0);
         intra16_dc = Some(parse_cavlc_block(r, 16, Some(nc))?);
@@ -2328,6 +2381,7 @@ fn parse_residual(
                     states,
                     current_addr: addr,
                     current: state,
+                    constrained_intra_pred: false,
                 }
                 .nc_luma(mbx, mby, idx);
                 let block = parse_cavlc_block(r, 15, Some(nc))?;
@@ -2347,6 +2401,7 @@ fn parse_residual(
                 states,
                 current_addr: addr,
                 current: state,
+                constrained_intra_pred: false,
             }
             .nc_luma(mbx, mby, idx);
             let block = parse_cavlc_block(r, 16, Some(nc))?;
@@ -2397,6 +2452,7 @@ fn parse_residual(
                         states,
                         current_addr: addr,
                         current: state,
+                        constrained_intra_pred: false,
                     }
                     .nc_chroma(comp, mbx, mby, idx);
                     let block = parse_cavlc_block(r, 15, Some(nc))?;
@@ -2639,6 +2695,7 @@ pub fn parse_cavlc_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult
                         states: &states,
                         current_addr: addr,
                         current: &state,
+                        constrained_intra_pred: pps.constrained_intra_pred,
                     };
                     let predicted = match (
                         neighbours.intra8x8_mode(ex - 1, ey),
@@ -2677,6 +2734,7 @@ pub fn parse_cavlc_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult
                         states: &states,
                         current_addr: addr,
                         current: &state,
+                        constrained_intra_pred: pps.constrained_intra_pred,
                     };
                     let predicted = match (
                         neighbours.intra4x4_mode(bx - 1, by),
@@ -6134,7 +6192,8 @@ fn parse_cabac_slice(
         }
         // mb_pred(): prev_intra*_pred_mode_flag (ctx 68)
         // interleaved with rem_intra*_pred_mode (FL cMax
-        // 7, ctx 69 for all three bins).
+        // 7, ctx 69 for all three bins; FL binIdx 0 is
+        // the least significant bit, §9.3.2.4).
         if kind == MacroblockKind::Intra(IntraMbKind::NxN) && transform_size_8x8 {
             for quadrant in 0..4usize {
                 let (qx, qy) = ((quadrant % 2) as i32, (quadrant / 2) as i32);
@@ -6144,6 +6203,7 @@ fn parse_cabac_slice(
                     states: &states,
                     current_addr: addr,
                     current: &state,
+                    constrained_intra_pred: pps.constrained_intra_pred,
                 };
                 let predicted = match (
                     neighbours.intra8x8_mode(ex - 1, ey),
@@ -6156,7 +6216,7 @@ fn parse_cabac_slice(
                     predicted
                 } else {
                     let rem =
-                        (dec.decision(69)? * 4 + dec.decision(69)? * 2 + dec.decision(69)?) as u8;
+                        (dec.decision(69)? + dec.decision(69)? * 2 + dec.decision(69)? * 4) as u8;
                     if rem < predicted {
                         rem
                     } else {
@@ -6180,6 +6240,7 @@ fn parse_cabac_slice(
                     states: &states,
                     current_addr: addr,
                     current: &state,
+                    constrained_intra_pred: pps.constrained_intra_pred,
                 };
                 let predicted = match (
                     neighbours.intra4x4_mode(bx - 1, by),
@@ -6192,7 +6253,7 @@ fn parse_cabac_slice(
                     predicted
                 } else {
                     let rem =
-                        (dec.decision(69)? * 4 + dec.decision(69)? * 2 + dec.decision(69)?) as u8;
+                        (dec.decision(69)? + dec.decision(69)? * 2 + dec.decision(69)? * 4) as u8;
                     if rem < predicted {
                         rem
                     } else {
