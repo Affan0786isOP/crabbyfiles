@@ -16,15 +16,20 @@
 //! those tools are present), all eleven spectral Huffman
 //! codebooks with sign bits and the codebook-11 escape,
 //! pulse data (parsed and applied), mid/side stereo (parsed
-//! and applied in the dequantized domain), and TNS data
-//! (parsed in full and reported).
+//! and applied in the dequantized domain), and temporal
+//! noise shaping (TNS data parsed in full and its all-pole
+//! filters applied in the dequantized domain, after mid/side
+//! stereo, per ISO/IEC 14496-3 §4.6.9).
 //!
-//! What is not: TNS filtering, perceptual noise substitution
-//! noise generation, and intensity-stereo reconstruction are
-//! parsed and flagged in [`AacRawDataBlock::unapplied_tools`]
-//! but not applied — a spectrum carrying those flags is not
-//! yet the finished spectrum, and callers must not present it
-//! as one. Coupling channel elements, program config
+//! What is not: perceptual noise substitution noise
+//! generation and intensity-stereo reconstruction are parsed
+//! and flagged in [`AacRawDataBlock::unapplied_tools`] but
+//! not applied — a spectrum carrying those flags is not yet
+//! the finished spectrum, and callers must not present it as
+//! one. (TNS still runs on such a spectrum, in its spec
+//! position after where PNS/intensity reconstruction will
+//! insert; the flags, not the TNS stage, mark it
+//! incomplete.) Coupling channel elements, program config
 //! elements, AAC Main prediction, LTP data, SSR gain control
 //! and error-resilient (ER) syntax are rejected with an
 //! honest `Unsupported`, never silently misparsed. The
@@ -47,8 +52,6 @@ pub const SECT_CB_INTENSITY: u8 = 15;
 /// dequantized spectrum is incomplete.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AacUnappliedTools {
-    /// Temporal noise shaping filters present (parsed, not run).
-    pub tns: bool,
     /// Perceptual noise substitution bands present (noise
     /// energies parsed; no noise generated, bands are zero).
     pub pns: bool,
@@ -59,14 +62,11 @@ pub struct AacUnappliedTools {
 
 impl AacUnappliedTools {
     pub fn any(&self) -> bool {
-        self.tns || self.pns || self.intensity
+        self.pns || self.intensity
     }
     /// Human-readable list for status/error text.
     pub fn describe(&self) -> String {
         let mut names = Vec::new();
-        if self.tns {
-            names.push("TNS filtering");
-        }
         if self.pns {
             names.push("PNS noise generation");
         }
@@ -76,7 +76,6 @@ impl AacUnappliedTools {
         names.join(", ")
     }
     fn merge(&mut self, other: AacUnappliedTools) {
-        self.tns |= other.tns;
         self.pns |= other.pns;
         self.intensity |= other.intensity;
     }
@@ -109,13 +108,31 @@ impl AacIcsInfo {
     }
 }
 
-/// One parsed TNS filter (syntax only; see module docs).
+/// One parsed TNS filter (ISO/IEC 14496-3 table 4.48
+/// `tns_data()`), applied to the spectrum by
+/// [`decode_raw_data_block`] (see module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AacTnsFilter {
+    /// Filter region length in scalefactor bands, counted
+    /// down from the top of the band table (see
+    /// [`aac_tns_max_bands`] for the clipping applied).
     pub length: u8,
+    /// Filter order as signalled; application clamps it to
+    /// [`aac_tns_max_order`].
     pub order: u8,
+    /// Filtering direction: false = upward (low to high
+    /// spectral lines), true = downward.
     pub direction: bool,
+    /// The window's `coef_res`: false = 3-bit coefficient
+    /// resolution, true = 4-bit.
+    pub coef_res: bool,
+    /// True when each coefficient was sent with its top bit
+    /// dropped (`coef_res + 2` bits instead of `coef_res + 3`).
     pub coef_compress: bool,
+    /// Raw coefficient codewords, `order` entries, each the
+    /// unsigned bit pattern of a signed value of
+    /// `coef_res + 3 - coef_compress` bits. Decode them with
+    /// [`aac_tns_reflection_coefficients`].
     pub coef: Vec<u8>,
 }
 
@@ -138,10 +155,17 @@ pub struct AacChannel {
     /// band carries no spectral data).
     pub coeff_scalefactor: [i32; 1024],
     /// Dequantized spectrum ready for the filterbank, with
-    /// mid/side stereo already applied where signalled.
+    /// mid/side stereo and TNS filtering already applied
+    /// where signalled (in that spec order).
     pub spectrum: [f32; 1024],
-    /// TNS filters per window (empty when absent).
+    /// TNS filters per window (empty when absent). They have
+    /// been applied to `spectrum`; kept for inspection.
     pub tns_filters: Vec<Vec<AacTnsFilter>>,
+    /// True when at least one TNS filter actually ran over
+    /// at least one spectral line of this channel (a filter
+    /// whose region clips to empty, or with order 0, does
+    /// not count).
+    pub tns_applied: bool,
     pub unapplied_tools: AacUnappliedTools,
 }
 
@@ -152,6 +176,8 @@ pub struct AacRawDataBlock {
     pub channels: Vec<AacChannel>,
     /// True when mid/side stereo was signalled and applied.
     pub ms_applied: bool,
+    /// True when TNS filtering ran on at least one channel.
+    pub tns_applied: bool,
     pub unapplied_tools: AacUnappliedTools,
     /// Bits consumed by elements (excluding final padding).
     pub bits_consumed: usize,
@@ -572,6 +598,7 @@ fn parse_tns_data(bits: &mut Bits, ics: &AacIcsInfo) -> DecodeResult<Vec<Vec<Aac
                     length,
                     order,
                     direction,
+                    coef_res,
                     coef_compress,
                     coef,
                 });
@@ -598,7 +625,7 @@ fn parse_ics(
         None => parse_ics_info(bits, profile, sampling_frequency_index)?,
     };
     let sect_cb = parse_section_data(bits, &ics)?;
-    let (scalefactors, mut tools) = parse_scale_factor_data(bits, &ics, &sect_cb, global_gain)?;
+    let (scalefactors, tools) = parse_scale_factor_data(bits, &ics, &sect_cb, global_gain)?;
 
     let pulse = if bits.flag()? {
         if ics.is_eight_short() {
@@ -611,7 +638,6 @@ fn parse_ics(
         None
     };
     let tns_filters = if bits.flag()? {
-        tools.tns = true;
         parse_tns_data(bits, &ics)?
     } else {
         Vec::new()
@@ -692,6 +718,10 @@ fn parse_ics(
         coeff_scalefactor,
         spectrum,
         tns_filters,
+        // Set by decode_raw_data_block, which applies TNS
+        // after mid/side stereo (the spec tool order); the
+        // spectrum leaving parse_ics is pre-TNS.
+        tns_applied: false,
         unapplied_tools: tools,
     })
 }
@@ -717,6 +747,7 @@ pub fn decode_raw_data_block(
     let mut bits = Bits::new(payload);
     let mut channels: Vec<AacChannel> = Vec::new();
     let mut ms_applied = false;
+    let mut tns_applied = false;
     let mut tools = AacUnappliedTools::default();
 
     loop {
@@ -728,7 +759,9 @@ pub fn decode_raw_data_block(
             0 => {
                 // single_channel_element
                 let _tag = bits.get(4)?;
-                let ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
+                let mut ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
+                ch.tns_applied = apply_tns(&mut ch, profile, sampling_frequency_index);
+                tns_applied |= ch.tns_applied;
                 tools.merge(ch.unapplied_tools);
                 channels.push(ch);
             }
@@ -779,6 +812,13 @@ pub fn decode_raw_data_block(
                     apply_ms_stereo(&mut left, &mut right, ms_used);
                     ms_applied = true;
                 }
+                // Spec tool order (ISO/IEC 14496-3 §4.6):
+                // mid/side, then intensity stereo and PNS
+                // reconstruction (not yet applied; flagged in
+                // unapplied_tools), then TNS filtering.
+                left.tns_applied = apply_tns(&mut left, profile, sampling_frequency_index);
+                right.tns_applied = apply_tns(&mut right, profile, sampling_frequency_index);
+                tns_applied |= left.tns_applied || right.tns_applied;
                 tools.merge(left.unapplied_tools);
                 tools.merge(right.unapplied_tools);
                 channels.push(left);
@@ -787,7 +827,9 @@ pub fn decode_raw_data_block(
             3 => {
                 // lfe_channel_element
                 let _tag = bits.get(4)?;
-                let ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
+                let mut ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
+                ch.tns_applied = apply_tns(&mut ch, profile, sampling_frequency_index);
+                tns_applied |= ch.tns_applied;
                 tools.merge(ch.unapplied_tools);
                 channels.push(ch);
             }
@@ -840,6 +882,7 @@ pub fn decode_raw_data_block(
     Ok(AacRawDataBlock {
         channels,
         ms_applied,
+        tns_applied,
         unapplied_tools: tools,
         bits_consumed: bits.pos,
     })
@@ -879,6 +922,195 @@ fn apply_ms_stereo(left: &mut AacChannel, right: &mut AacChannel, ms_used: &[Vec
             }
         }
     }
+}
+
+// ------------------------------------------------------------------
+// Temporal noise shaping (ISO/IEC 14496-3 §4.6.9)
+// ------------------------------------------------------------------
+
+/// `TNS_MAX_BANDS` (ISO/IEC 14496-3 table 4.139): the
+/// highest scalefactor band a TNS filter region may reach,
+/// by sampling-frequency index (0 = 96 kHz .. 11 = 8 kHz)
+/// and window kind. The table stops at 8 kHz; index 12
+/// (7350 Hz) uses the 8 kHz row, matching its scalefactor
+/// band table. Indices above 12 clamp the same way.
+pub fn aac_tns_max_bands(sampling_frequency_index: u8, eight_short: bool) -> usize {
+    const LONG: [usize; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39];
+    const SHORT: [usize; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14];
+    let index = usize::from(sampling_frequency_index).min(11);
+    if eight_short {
+        SHORT[index]
+    } else {
+        LONG[index]
+    }
+}
+
+/// `TNS_MAX_ORDER` (ISO/IEC 14496-3 §4.6.9.4): 7 for
+/// eight-short windows, 20 for AAC Main long windows, 12
+/// for every other profile's long windows. A signalled
+/// order above this is clamped to it during application
+/// (the spec's `min(order, TNS_MAX_ORDER)`), not an error.
+pub fn aac_tns_max_order(profile: AacProfile, eight_short: bool) -> usize {
+    if eight_short {
+        7
+    } else if profile == AacProfile::Main {
+        20
+    } else {
+        12
+    }
+}
+
+/// Decode a TNS filter's quantized coefficients to
+/// reflection coefficients (ISO/IEC 14496-3 §4.6.9.3).
+/// Each raw codeword is a signed value `c` of
+/// `coef_res + 3 - coef_compress` bits; with resolution
+/// `r = coef_res + 3` the reflection coefficient is
+/// `sin(c / iqfac)` where
+/// `iqfac = (2^(r-1) - 0.5) / (pi/2)` for `c >= 0` and
+/// `(2^(r-1) + 0.5) / (pi/2)` for `c < 0` (the quantizer
+/// has one more step on the negative side). Every result
+/// lies in `(-1, 1)`, so the all-pole filter is stable.
+pub fn aac_tns_reflection_coefficients(filter: &AacTnsFilter) -> Vec<f32> {
+    let resolution = 3 + usize::from(filter.coef_res);
+    let coef_bits = resolution - usize::from(filter.coef_compress);
+    let sign_bit = 1i32 << (coef_bits - 1);
+    let modulus = 1i32 << coef_bits;
+    filter
+        .coef
+        .iter()
+        .map(|&raw| {
+            let raw = i32::from(raw);
+            let c = if raw >= sign_bit { raw - modulus } else { raw };
+            let half_range = f64::from(1i32 << (resolution - 1));
+            let iqfac =
+                (half_range + if c >= 0 { -0.5 } else { 0.5 }) / std::f64::consts::FRAC_PI_2;
+            (f64::from(c) / iqfac).sin() as f32
+        })
+        .collect()
+}
+
+/// Convert a TNS filter's reflection coefficients to the
+/// all-pole (LPC) coefficients the decoder filter runs,
+/// by the Levinson step-up recursion
+/// (ISO/IEC 14496-3 §4.6.9.3): starting from
+/// `lpc = [rc[0]]`, each further reflection coefficient
+/// `rc[m]` extends the filter with `lpc[m] = rc[m]` and
+/// `lpc[i] += rc[m] * lpc[m-1-i]` for `i < m` (using the
+/// previous stage's values). At most `max_order`
+/// coefficients are used (see [`aac_tns_max_order`]); the
+/// result's length is the effective filter order.
+pub fn aac_tns_lpc_coefficients(filter: &AacTnsFilter, max_order: usize) -> Vec<f32> {
+    let rc = aac_tns_reflection_coefficients(filter);
+    let order = usize::from(filter.order).min(max_order).min(rc.len());
+    let mut lpc: Vec<f64> = Vec::with_capacity(order);
+    for m in 0..order {
+        let r = f64::from(rc[m]);
+        let prev = lpc.clone();
+        lpc.push(r);
+        for i in 0..m {
+            lpc[i] = prev[i] + r * prev[m - 1 - i];
+        }
+    }
+    lpc.into_iter().map(|v| v as f32).collect()
+}
+
+/// Corrupt-input bound for the TNS recursion state, in the
+/// normalized spectrum domain. Legitimate spectra stay
+/// orders of magnitude inside this; the bound only keeps a
+/// hostile spectrum (near-`f32::MAX` lines through a
+/// high-gain filter) from overflowing to inf/NaN and
+/// poisoning the rest of the region.
+const TNS_STATE_CLAMP: f64 = 1.0e38;
+
+/// Apply one channel's TNS filters to its dequantized
+/// spectrum in place (ISO/IEC 14496-3 §4.6.9.3). Per
+/// window, filter regions stack downward from the top of
+/// the scalefactor band table: the first filter covers
+/// bands `[num_swb - length, num_swb)`, the next continues
+/// below it, and each region is then clipped to
+/// `min(max_sfb, TNS_MAX_BANDS)` bands before mapping to
+/// spectral lines through the band offsets. Within its
+/// region each filter is the all-pole recursion
+/// `y[n] = x[n] - sum_{j=1..=order} lpc[j-1] * y[n-j]`,
+/// run upward (`direction` false, history from lower
+/// lines) or downward (true, history from higher lines);
+/// history does not cross the region boundary. Returns
+/// true when at least one filter ran over at least one
+/// line. Non-finite input lines are treated as zero, like
+/// the filterbank treats them.
+fn apply_tns(channel: &mut AacChannel, profile: AacProfile, sampling_frequency_index: u8) -> bool {
+    if channel.tns_filters.is_empty() {
+        return false;
+    }
+    let eight_short = channel.ics.is_eight_short();
+    let limit = channel
+        .ics
+        .max_sfb
+        .min(aac_tns_max_bands(sampling_frequency_index, eight_short));
+    let max_order = aac_tns_max_order(profile, eight_short);
+    let mut applied = false;
+    for (w, filters) in channel.tns_filters.iter().enumerate() {
+        let window_base = if eight_short { w * 128 } else { 0 };
+        let mut bottom = channel.ics.num_swb;
+        for filter in filters {
+            let top = bottom;
+            bottom = top.saturating_sub(usize::from(filter.length));
+            let order = usize::from(filter.order).min(max_order);
+            if order == 0 {
+                continue;
+            }
+            let start = channel.ics.swb_offsets[bottom.min(limit)] as usize;
+            let end = channel.ics.swb_offsets[top.min(limit)] as usize;
+            if end <= start || window_base + end > 1024 {
+                continue;
+            }
+            let lpc: Vec<f64> = aac_tns_lpc_coefficients(filter, max_order)
+                .into_iter()
+                .map(f64::from)
+                .collect();
+            if lpc.is_empty() {
+                continue;
+            }
+            let region = &mut channel.spectrum[window_base + start..window_base + end];
+            let input: Vec<f64> = region
+                .iter()
+                .map(|&x| if x.is_finite() { f64::from(x) } else { 0.0 })
+                .collect();
+            let mut output = vec![0.0f64; input.len()];
+            if filter.direction {
+                // Downward: history is the already-filtered
+                // higher lines.
+                for i in (0..input.len()).rev() {
+                    let mut y = input[i];
+                    for (j, &coef) in lpc.iter().enumerate() {
+                        if i + j + 1 >= input.len() {
+                            break;
+                        }
+                        y -= coef * output[i + j + 1];
+                    }
+                    output[i] = y.clamp(-TNS_STATE_CLAMP, TNS_STATE_CLAMP);
+                }
+            } else {
+                // Upward: history is the already-filtered
+                // lower lines.
+                for i in 0..input.len() {
+                    let mut y = input[i];
+                    for (j, &coef) in lpc.iter().enumerate() {
+                        if j >= i {
+                            break;
+                        }
+                        y -= coef * output[i - j - 1];
+                    }
+                    output[i] = y.clamp(-TNS_STATE_CLAMP, TNS_STATE_CLAMP);
+                }
+            }
+            for (slot, y) in region.iter_mut().zip(output) {
+                *slot = y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+            }
+            applied = true;
+        }
+    }
+    applied
 }
 
 #[cfg(test)]
@@ -1180,11 +1412,14 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_noise_intensity_tns_are_parsed_and_flagged() {
+    fn synthetic_noise_intensity_flagged_tns_region_clips_empty() {
         // CPE common long window, max_sfb=3: left cb [5,13,0]
         // (noise band), right cb [5,15,0] (intensity band),
         // TNS present on left. Parsing must stay bit-exact
-        // and flag all three unapplied tools.
+        // and flag the two unapplied tools. The TNS filter
+        // (length 20 from the top of the 49-band table at
+        // 44.1 kHz, clipped to min(max_sfb=3, 42) bands)
+        // covers no lines, so it applies to nothing.
         let mut w = Writer::default();
         w.put(1, 3);
         w.put(0, 4);
@@ -1232,20 +1467,371 @@ mod tests {
         w.tuple(5, &[2, 0]);
         w.put(7, 3);
         let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
-        assert!(block.unapplied_tools.tns);
         assert!(block.unapplied_tools.pns);
         assert!(block.unapplied_tools.intensity);
+        assert_eq!(
+            block.unapplied_tools.describe(),
+            "PNS noise generation, intensity stereo"
+        );
+        assert!(!block.tns_applied, "region clips to empty");
         let (l, r) = (&block.channels[0], &block.channels[1]);
         assert_eq!(l.scalefactors, vec![vec![100, 50, 0]]);
         assert_eq!(r.scalefactors, vec![vec![100, 7, 0]]);
         assert_eq!(l.tns_filters.len(), 1);
         assert_eq!(l.tns_filters[0][0].order, 2);
+        assert!(l.tns_filters[0][0].coef_res);
         assert_eq!(l.tns_filters[0][0].coef, vec![3, 9]);
+        assert!(!l.tns_applied);
+        // Spectrum is the plain dequantized band 0 (sf 100):
+        // the empty TNS region changed nothing.
+        let dq = |q: i32| aac_inverse_quantize(q, 100) / 32768.0;
+        assert!((l.spectrum[0] - dq(3)).abs() < 1e-9);
+        assert!((l.spectrum[3] - dq(-1)).abs() < 1e-9);
         assert_eq!(&l.quantized[..4], &[3, 0, 0, -1]);
         assert_eq!(&r.quantized[..4], &[1, 1, 2, 0]);
         // Noise/intensity bands carry no coefficients yet.
         assert!(l.quantized[4..].iter().all(|&q| q == 0));
         assert!(r.quantized[4..].iter().all(|&q| q == 0));
+    }
+
+    /// Synthetic mono LC block, max_sfb=2 at 44.1 kHz (band
+    /// offsets 0,4,8; 49 bands in the table), cb 5 in both
+    /// bands at scalefactor 100, with the given quantized
+    /// coefficients and TNS filters as (length, direction,
+    /// raw coef codewords) at coef_res 0 / no compression.
+    /// A filter of length 49 covers lines 0..8 (clipped to
+    /// max_sfb=2 bands); length 48 covers lines 4..8.
+    fn synthetic_tns_mono(quantized: [i32; 8], filters: &[(u32, bool, &[u32])]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.put(0, 3); // SCE
+        w.put(0, 4); // tag
+        w.put(100, 8); // global_gain
+        w.flag(false); // ics reserved
+        w.put(0, 2); // only-long
+        w.flag(true); // KBD
+        w.put(2, 6); // max_sfb
+        w.flag(false); // predictor
+        for _ in 0..2 {
+            w.put(5, 4); // cb 5
+            w.put(1, 5); // section length 1
+        }
+        w.sf_delta(0);
+        w.sf_delta(0);
+        w.flag(false); // pulse
+        w.flag(!filters.is_empty()); // TNS present
+        if !filters.is_empty() {
+            w.put(filters.len() as u32, 2); // n_filt
+            w.flag(false); // coef_res: 3-bit
+            for &(length, direction, coefs) in filters {
+                w.put(length, 6);
+                w.put(coefs.len() as u32, 5); // order
+                if !coefs.is_empty() {
+                    w.flag(direction);
+                    w.flag(false); // coef_compress
+                    for &coef in coefs {
+                        w.put(coef, 3);
+                    }
+                }
+            }
+        }
+        w.flag(false); // gain control
+        for pair in quantized.chunks(2) {
+            w.tuple(5, pair);
+        }
+        w.put(7, 3); // END
+        w.bytes()
+    }
+
+    #[test]
+    fn tns_coefficient_decoding_and_step_up() {
+        let filter = |coef_res: bool, coef_compress: bool, coef: Vec<u8>| AacTnsFilter {
+            length: 0,
+            order: coef.len() as u8,
+            direction: false,
+            coef_res,
+            coef_compress,
+            coef,
+        };
+        // 3-bit resolution, uncompressed: raw 0..8 is the
+        // signed range 0,1,2,3,-4,-3,-2,-1 and the
+        // reflection coefficients are sin(c/iqfac) with the
+        // asymmetric iqfac (known values, ISO/IEC 14496-3
+        // §4.6.9.3).
+        let rc = aac_tns_reflection_coefficients(&filter(false, false, (0..8).collect()));
+        let expected = [
+            0.0,
+            0.43388373,
+            0.78183150,
+            0.97492790,
+            -0.98480773,
+            -0.86602539,
+            -0.64278758,
+            -0.34202015,
+        ];
+        for (got, want) in rc.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-7, "rc {got} vs {want}");
+        }
+        // 4-bit resolution: raw 1, 8 (signed -8), 15 (-1).
+        let rc = aac_tns_reflection_coefficients(&filter(true, false, vec![1, 8, 15]));
+        assert!((rc[0] - 0.20791170).abs() < 1e-7, "{rc:?}");
+        assert!((rc[1] + 0.99573416).abs() < 1e-7, "{rc:?}");
+        assert!((rc[2] + 0.18374951).abs() < 1e-7, "{rc:?}");
+        // Compression drops the top bit of the codeword but
+        // not the resolution: 4-bit res, 3-bit codeword 5 is
+        // signed -3 at 4-bit resolution; 3-bit res, 2-bit
+        // codeword 2 is signed -2 at 3-bit resolution.
+        let rc = aac_tns_reflection_coefficients(&filter(true, true, vec![5]));
+        assert!((rc[0] + 0.52643216).abs() < 1e-7, "{rc:?}");
+        let rc = aac_tns_reflection_coefficients(&filter(false, true, vec![2, 1]));
+        assert!((rc[0] + 0.64278758).abs() < 1e-7, "{rc:?}");
+        assert!((rc[1] - 0.43388373).abs() < 1e-7, "{rc:?}");
+
+        // Step-up: rc [a, -b] -> lpc [a(1-b), -b];
+        // rc [a, a, a] -> [a+2a^2, a+a^2+a^3, a].
+        let (a, b) = (0.43388373f32, 0.34202015f32);
+        let lpc = aac_tns_lpc_coefficients(&filter(false, false, vec![1, 7]), 12);
+        assert!((lpc[0] - a * (1.0 - b)).abs() < 1e-6, "{lpc:?}");
+        assert!((lpc[1] + b).abs() < 1e-7, "{lpc:?}");
+        let lpc = aac_tns_lpc_coefficients(&filter(false, false, vec![1, 1, 1]), 12);
+        assert!((lpc[0] - (a + 2.0 * a * a)).abs() < 1e-6, "{lpc:?}");
+        assert!((lpc[1] - (a + a * a + a * a * a)).abs() < 1e-6, "{lpc:?}");
+        assert!((lpc[2] - a).abs() < 1e-7, "{lpc:?}");
+        // Order clamps to the profile maximum; order 0 is
+        // an empty filter.
+        let lpc = aac_tns_lpc_coefficients(&filter(false, false, vec![1; 20]), 12);
+        assert_eq!(lpc.len(), 12);
+        assert!(aac_tns_lpc_coefficients(&filter(false, false, vec![]), 12).is_empty());
+
+        // Normative limits (tables 4.139 / §4.6.9.4).
+        assert_eq!(aac_tns_max_bands(0, false), 31);
+        assert_eq!(aac_tns_max_bands(4, false), 42);
+        assert_eq!(aac_tns_max_bands(5, false), 51);
+        assert_eq!(aac_tns_max_bands(11, false), 39);
+        assert_eq!(
+            aac_tns_max_bands(12, false),
+            39,
+            "7350 Hz uses the 8 kHz row"
+        );
+        assert_eq!(aac_tns_max_bands(0, true), 9);
+        assert_eq!(aac_tns_max_bands(4, true), 14);
+        assert_eq!(aac_tns_max_bands(12, true), 14);
+        assert_eq!(aac_tns_max_order(AacProfile::Main, false), 20);
+        assert_eq!(aac_tns_max_order(AacProfile::Lc, false), 12);
+        assert_eq!(aac_tns_max_order(AacProfile::Ssr, false), 12);
+        assert_eq!(aac_tns_max_order(AacProfile::Ltp, false), 12);
+        assert_eq!(aac_tns_max_order(AacProfile::Main, true), 7);
+        assert_eq!(aac_tns_max_order(AacProfile::Lc, true), 7);
+    }
+
+    #[test]
+    fn synthetic_tns_upward_downward_and_stacked_regions() {
+        // Order-1 filter, coef raw 1 at 3-bit resolution:
+        // rc = lpc = a. Dequantized input at sf 100 is
+        // q/32768, so a unit impulse gives the all-pole
+        // impulse response (-a)^i / 32768 in the filtering
+        // direction.
+        let a = 0.43388373f32;
+        let unit = 1.0 / 32768.0;
+
+        // Upward over lines 0..8, impulse at line 0.
+        let block = decode_raw_data_block(
+            &synthetic_tns_mono([1, 0, 0, 0, 0, 0, 0, 0], &[(49, false, &[1])]),
+            AacProfile::Lc,
+            4,
+        )
+        .unwrap();
+        assert!(block.tns_applied && block.channels[0].tns_applied);
+        assert!(!block.unapplied_tools.any());
+        let ch = &block.channels[0];
+        for i in 0..8 {
+            let want = (-a).powi(i as i32) * unit;
+            assert!(
+                (ch.spectrum[i] - want).abs() < 1e-9,
+                "up {i}: {} vs {want}",
+                ch.spectrum[i]
+            );
+        }
+        assert!(ch.spectrum[8..].iter().all(|&x| x == 0.0));
+        // Quantized coefficients are untouched by TNS.
+        assert_eq!(&ch.quantized[..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Downward over lines 0..8, impulse at line 7: the
+        // response runs toward lower lines.
+        let block = decode_raw_data_block(
+            &synthetic_tns_mono([0, 0, 0, 0, 0, 0, 0, 1], &[(49, true, &[1])]),
+            AacProfile::Lc,
+            4,
+        )
+        .unwrap();
+        let ch = &block.channels[0];
+        for i in 0..8 {
+            let want = (-a).powi(7 - i as i32) * unit;
+            assert!(
+                (ch.spectrum[i] - want).abs() < 1e-9,
+                "down {i}: {} vs {want}",
+                ch.spectrum[i]
+            );
+        }
+
+        // Two filters stack downward from the band-table
+        // top: length 48 covers bands 1..2 (lines 4..8,
+        // coef raw 1, lpc a), then length 1 covers band 0
+        // (lines 0..4, coef raw 7 = signed -1, lpc -b).
+        // Impulses at lines 0 and 4 stay inside their own
+        // regions (no history crosses a region boundary).
+        let b = 0.34202015f32;
+        let block = decode_raw_data_block(
+            &synthetic_tns_mono(
+                [1, 0, 0, 0, 1, 0, 0, 0],
+                &[(48, false, &[1]), (1, false, &[7])],
+            ),
+            AacProfile::Lc,
+            4,
+        )
+        .unwrap();
+        let ch = &block.channels[0];
+        for i in 0..4 {
+            let want = b.powi(i as i32) * unit;
+            assert!((ch.spectrum[i] - want).abs() < 1e-9, "stack lo {i}");
+            let want = (-a).powi(i as i32) * unit;
+            assert!((ch.spectrum[4 + i] - want).abs() < 1e-9, "stack hi {i}");
+        }
+
+        // Order-0 filter and a length-0 region apply to
+        // nothing and do not count as applied.
+        let block = decode_raw_data_block(
+            &synthetic_tns_mono([1, 0, 0, 0, 0, 0, 0, 0], &[(49, false, &[])]),
+            AacProfile::Lc,
+            4,
+        )
+        .unwrap();
+        assert!(!block.tns_applied);
+        assert!((block.channels[0].spectrum[0] - unit).abs() < 1e-9);
+        assert!(block.channels[0].spectrum[1..8].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn synthetic_tns_short_windows_filter_independently() {
+        // SCE eight-short, max_sfb=1, no grouping (8
+        // groups), cb 7 band 0 (short offsets 0..4 at
+        // 44.1 kHz) at sf 100, impulse q=1 at line 0 of
+        // every window. TNS per window: length 14 (the
+        // whole 14-band short table, clipped to max_sfb=1
+        // band = lines 0..4), order 1, coef raw 1 (lpc a),
+        // upward. Each window's response must restart at
+        // its own line 0.
+        let mut w = Writer::default();
+        w.put(0, 3); // SCE
+        w.put(0, 4);
+        w.put(100, 8); // global_gain
+        w.flag(false);
+        w.put(2, 2); // eight-short
+        w.flag(false); // sine
+        w.put(1, 4); // max_sfb
+        w.put(0, 7); // grouping: 8 groups of 1
+        for _g in 0..8 {
+            w.put(7, 4); // cb 7
+            w.put(1, 3); // section length 1
+        }
+        for _g in 0..8 {
+            w.sf_delta(0);
+        }
+        w.flag(false); // pulse
+        w.flag(true); // TNS
+        for _window in 0..8 {
+            w.put(1, 1); // n_filt
+            w.flag(false); // coef_res 3-bit
+            w.put(14, 4); // length
+            w.put(1, 3); // order
+            w.flag(false); // upward
+            w.flag(false); // coef_compress
+            w.put(1, 3); // coef raw 1
+        }
+        w.flag(false); // gain control
+        for _window in 0..8 {
+            w.tuple(7, &[1, 0]);
+            w.tuple(7, &[0, 0]);
+        }
+        w.put(7, 3);
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        assert!(block.tns_applied);
+        let ch = &block.channels[0];
+        assert_eq!(ch.tns_filters.len(), 8);
+        let a = 0.43388373f32;
+        let unit = 1.0 / 32768.0;
+        for window in 0..8 {
+            for i in 0..4 {
+                let want = (-a).powi(i as i32) * unit;
+                let got = ch.spectrum[window * 128 + i];
+                assert!(
+                    (got - want).abs() < 1e-9,
+                    "w{window} line {i}: {got} vs {want}"
+                );
+            }
+            // Line 4 is outside the clipped region.
+            assert_eq!(ch.spectrum[window * 128 + 4], 0.0);
+        }
+    }
+
+    #[test]
+    fn synthetic_tns_runs_after_ms_stereo() {
+        // CPE common long window, max_sfb=1, ms all bands.
+        // Left q=[2,0,0,0], right q=[1,0,0,0] at sf 100;
+        // TNS on the left only (length 49 -> lines 0..4,
+        // order 1, lpc a, upward). Spec order is MS first,
+        // so the filter's input impulse is dq(2)+dq(1) and
+        // line 1 is -a*(dq(2)+dq(1)) -- not -a*dq(2), which
+        // TNS-before-MS would produce.
+        let mut w = Writer::default();
+        w.put(1, 3); // CPE
+        w.put(0, 4);
+        w.flag(true); // common_window
+        w.flag(false);
+        w.put(0, 2); // only-long
+        w.flag(true); // KBD
+        w.put(1, 6); // max_sfb
+        w.flag(false); // predictor
+        w.put(2, 2); // ms all
+                     // Left
+        w.put(100, 8);
+        w.put(5, 4);
+        w.put(1, 5);
+        w.sf_delta(0);
+        w.flag(false); // pulse
+        w.flag(true); // TNS
+        w.put(1, 2); // n_filt
+        w.flag(false); // coef_res
+        w.put(49, 6); // length
+        w.put(1, 5); // order
+        w.flag(false); // upward
+        w.flag(false); // coef_compress
+        w.put(1, 3); // coef raw 1
+        w.flag(false); // gain control
+        w.tuple(5, &[2, 0]);
+        w.tuple(5, &[0, 0]);
+        // Right
+        w.put(100, 8);
+        w.put(5, 4);
+        w.put(1, 5);
+        w.sf_delta(0);
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.tuple(5, &[1, 0]);
+        w.tuple(5, &[0, 0]);
+        w.put(7, 3);
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        assert!(block.ms_applied && block.tns_applied);
+        let (l, r) = (&block.channels[0], &block.channels[1]);
+        assert!(l.tns_applied && !r.tns_applied);
+        let dq = |q: i32| aac_inverse_quantize(q, 100) / 32768.0;
+        let a = 0.43388373f32;
+        let mid = dq(2) + dq(1);
+        assert!((l.spectrum[0] - mid).abs() < 1e-9);
+        assert!((l.spectrum[1] + a * mid).abs() < 1e-9, "{}", l.spectrum[1]);
+        assert!((l.spectrum[2] - a * a * mid).abs() < 1e-9);
+        assert!((r.spectrum[0] - (dq(2) - dq(1))).abs() < 1e-9);
+        assert!(r.spectrum[1..4].iter().all(|&x| x == 0.0));
     }
 
     #[test]
@@ -1283,7 +1869,11 @@ mod tests {
                     (state >> 24) as u8
                 })
                 .collect();
-            let _ = decode_raw_data_block(&data, AacProfile::Lc, 4);
+            if let Ok(block) = decode_raw_data_block(&data, AacProfile::Lc, 4) {
+                for ch in &block.channels {
+                    assert!(ch.spectrum.iter().all(|x| x.is_finite()));
+                }
+            }
         }
         assert!(decode_raw_data_block(&mono, AacProfile::Lc, 13).is_err());
     }
@@ -1296,7 +1886,7 @@ mod tests {
         codebooks: [usize; 16],
         sequences: [usize; 4],
         ms_frames: usize,
-        tns_frames: usize,
+        tns_applied_frames: usize,
         pns_frames: usize,
         intensity_frames: usize,
         nonzero_coeffs: usize,
@@ -1323,7 +1913,7 @@ mod tests {
             assert_eq!(block.channels.len(), channels);
             census.frames += 1;
             census.ms_frames += usize::from(block.ms_applied);
-            census.tns_frames += usize::from(block.unapplied_tools.tns);
+            census.tns_applied_frames += usize::from(block.tns_applied);
             census.pns_frames += usize::from(block.unapplied_tools.pns);
             census.intensity_frames += usize::from(block.unapplied_tools.intensity);
             let mut frame_pcm: Vec<[f32; 1024]> = Vec::new();
@@ -1360,7 +1950,12 @@ mod tests {
         // Mono: 1 s 32 kHz sines at 64 kbit/s. Reference PCM
         // stats below are from ffmpeg's own decode of the
         // same files (f32le), pinned with tolerances that
-        // absorb IMDCT rounding but not syntax errors.
+        // absorb IMDCT rounding but not syntax errors: with
+        // TNS applied the measured RMS error is under 1e-6
+        // per channel (it was 3.2e-5 on stereo ch1 before
+        // TNS filtering landed, which the RMS tolerance
+        // below would now catch); the largest peak error is
+        // 3.7e-5 (mono), from the still-unapplied PNS bands.
         for (name, data, channels, rms, peak) in [
             (
                 "stereo",
@@ -1387,14 +1982,14 @@ mod tests {
                 assert_eq!(census.sequences, [164, 4, 6, 2]); // long/start/short/stop
                 assert!(census.codebooks[1..=11].iter().all(|&n| n > 0));
                 assert_eq!(census.ms_frames, 86);
-                assert_eq!(census.tns_frames, 5);
+                assert_eq!(census.tns_applied_frames, 5);
                 assert_eq!(census.pns_frames, 87);
                 assert_eq!(census.intensity_frames, 19);
                 assert!(census.max_abs_coeff > 16, "escape range exercised");
             } else {
                 assert_eq!(census.frames, 33);
                 assert_eq!(census.sequences, [27, 2, 3, 1]);
-                assert_eq!(census.tns_frames, 0);
+                assert_eq!(census.tns_applied_frames, 0);
                 assert_eq!(census.pns_frames, 20);
                 assert!(census.max_abs_coeff > 16, "escape range exercised");
             }
@@ -1405,12 +2000,12 @@ mod tests {
                     .sqrt();
                 let got_peak = samples.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
                 assert!(
-                    (got_rms - rms[c]).abs() < 0.002,
+                    (got_rms - rms[c]).abs() < 0.00001,
                     "{name} ch{c} rms {got_rms} vs {}",
                     rms[c]
                 );
                 assert!(
-                    (got_peak - peak[c]).abs() < 0.01,
+                    (got_peak - peak[c]).abs() < 0.0002,
                     "{name} ch{c} peak {got_peak} vs {}",
                     peak[c]
                 );
