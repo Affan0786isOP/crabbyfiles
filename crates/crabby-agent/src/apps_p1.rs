@@ -236,32 +236,42 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         (
             "browser",
             "search_history" | "top_sites" | "list_tabs" | "list_bookmarks" | "list_downloads"
-        ) | ("mail", "read_message" | "search_messages" | "list_messages")
-            | (
-                "calendar",
-                "get_event"
-                    | "export_ics"
-                    | "search_events"
-                    | "send_invitation"
-                    | "occurrences_between"
-            )
-            | (
-                "notes",
-                "read_note"
-                    | "search_notes"
-                    | "export_notes"
-                    | "list_notes"
-                    | "list_revisions"
-                    | "read_revision"
-                    | "diff_revision"
-            )
-            | ("pdf", "page_text" | "search" | "info")
-            | ("archive", "read_entry" | "list" | "test_integrity")
-            | (
-                "backup",
-                "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
-            )
-            | ("media", "search" | "player_info")
+        ) | (
+            "mail",
+            "read_message"
+                | "search_messages"
+                | "list_messages"
+                | "list_accounts"
+                | "export_message_eml"
+                | "export_folder_mbox"
+                | "unsubscribe_actions"
+                | "calendar_invite"
+        ) | (
+            "calendar",
+            "get_event"
+                | "export_ics"
+                | "search_events"
+                | "send_invitation"
+                | "occurrences_between"
+        ) | (
+            "notes",
+            "read_note"
+                | "search_notes"
+                | "export_notes"
+                | "list_notes"
+                | "list_revisions"
+                | "read_revision"
+                | "diff_revision"
+        ) | (
+            "pdf",
+            "page_text" | "search" | "info" | "list_attachments" | "extract_attachment"
+        ) | (
+            "archive",
+            "read_entry" | "list" | "test_integrity" | "health"
+        ) | (
+            "backup",
+            "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
+        ) | ("media", "search" | "player_info" | "queue")
     )
 }
 
@@ -1069,6 +1079,34 @@ impl SemanticApp for MailApp {
                     ],
                 ),
                 destructive("queue_draft", &[("draft_id", "string", true)]),
+                verb("list_accounts", false, &[]),
+                verb(
+                    "set_active_account",
+                    true,
+                    &[("account_id", "string", true)],
+                ),
+                verb("export_message_eml", false, &[("id", "string", true)]),
+                verb(
+                    "export_folder_mbox",
+                    false,
+                    &[("folder_id", "string", true)],
+                ),
+                verb(
+                    "import_mail",
+                    true,
+                    &[
+                        ("account_id", "string", true),
+                        ("folder_id", "string", true),
+                        ("text", "string", true),
+                    ],
+                ),
+                verb("unsubscribe_actions", false, &[("id", "string", true)]),
+                verb("calendar_invite", false, &[("id", "string", true)]),
+                verb(
+                    "create_rsvp_draft",
+                    true,
+                    &[("id", "string", true), ("rsvp", "string", true)],
+                ),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -1318,6 +1356,153 @@ impl SemanticApp for MailApp {
                     }
                 }
             }
+            "list_accounts" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_accounts()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("id", Json::s(&a.id)),
+                            ("display_name", Json::s(&a.display_name)),
+                            ("email", Json::s(&a.email)),
+                            ("active", Json::Bool(a.active)),
+                            ("configured", Json::Bool(a.configured)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("accounts", Json::Arr(items))]))
+            }
+            "set_active_account" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let previous = self
+                    .api
+                    .store
+                    .active_account()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default();
+                self.api
+                    .set_active_account(&account_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("account_id", Json::s(&account_id))]),
+                    format!("Switch the active account back to {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_active_account")),
+                        ("id", Json::s(previous)),
+                    ]),
+                )
+            }
+            "export_message_eml" => {
+                let text = self
+                    .api
+                    .export_message_eml(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![("eml", Json::s(text))]))
+            }
+            "export_folder_mbox" => {
+                let text = self
+                    .api
+                    .export_folder_mbox(arg_str(args, "folder_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![("mbox", Json::s(text))]))
+            }
+            "import_mail" => {
+                let report = self
+                    .api
+                    .import_mail(
+                        arg_str(args, "account_id")?,
+                        arg_str(args, "folder_id")?,
+                        arg_str(args, "text")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("imported", Json::Num(report.imported as f64)),
+                        (
+                            "skipped_duplicates",
+                            Json::Num(report.skipped_duplicates as f64),
+                        ),
+                        (
+                            "skipped_unparseable",
+                            Json::Num(report.skipped_unparseable as f64),
+                        ),
+                    ]),
+                    "trash the imported messages to undo",
+                )
+            }
+            "unsubscribe_actions" => {
+                let items: Vec<Json> = self
+                    .api
+                    .unsubscribe_actions(arg_str(args, "id")?)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|a| match a {
+                        crabby_mail::UnsubscribeAction::Mailto { address, subject } => {
+                            Json::obj(vec![
+                                ("kind", Json::s("mailto")),
+                                ("address", Json::s(address)),
+                                ("subject", Json::s(subject)),
+                            ])
+                        }
+                        crabby_mail::UnsubscribeAction::Https { url, one_click } => {
+                            Json::obj(vec![
+                                ("kind", Json::s("https")),
+                                ("url", Json::s(url)),
+                                ("one_click", Json::Bool(*one_click)),
+                            ])
+                        }
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("actions", Json::Arr(items))]))
+            }
+            "calendar_invite" => {
+                let invite = self
+                    .api
+                    .calendar_invite(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                let value = match invite {
+                    Some(inv) => Json::obj(vec![
+                        ("method", Json::s(&inv.method)),
+                        ("uid", Json::s(&inv.uid)),
+                        ("summary", Json::s(&inv.summary)),
+                        ("organizer", Json::s(&inv.organizer)),
+                        ("location", Json::s(&inv.location)),
+                        ("dtstart", Json::s(&inv.dtstart)),
+                        ("dtend", Json::s(&inv.dtend)),
+                        ("sequence", Json::Num(inv.sequence as f64)),
+                        ("description", Json::s(&inv.description)),
+                    ]),
+                    None => Json::Null,
+                };
+                ok_read(Json::obj(vec![("invite", value)]))
+            }
+            "create_rsvp_draft" => {
+                let rsvp = match arg_str(args, "rsvp")? {
+                    "accept" => crabby_mail::Rsvp::Accept,
+                    "tentative" => crabby_mail::Rsvp::Tentative,
+                    "decline" => crabby_mail::Rsvp::Decline,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "rsvp must be accept|tentative|decline (got {other:?})"
+                            ),
+                        })
+                    }
+                };
+                let id = self
+                    .api
+                    .create_rsvp_draft(arg_str(args, "id")?, rsvp, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("draft_id", Json::s(&id))]),
+                    format!("Discard RSVP draft {id} (nothing was sent)"),
+                    Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
+                )
+            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -1403,6 +1588,12 @@ impl SemanticApp for MailApp {
                     ("id", Json::s(id)),
                     ("folder_id", Json::s(folder_id)),
                 ]))
+            }
+            Some("set_active_account") => {
+                self.api
+                    .set_active_account(&id, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("account_id", Json::s(id))]))
             }
             Some("discard_draft") => {
                 let before = self.api.store.drafts.len();
@@ -2783,8 +2974,11 @@ impl SemanticApp for MediaApp {
                     &[("text", "string", false), ("limit", "integer", false)],
                 ),
                 verb("player_info", false, &[]),
+                verb("queue", false, &[("limit", "integer", false)]),
                 verb("play", true, &[("id", "integer", true)]),
                 verb("pause", true, &[]),
+                verb("next", true, &[]),
+                verb("previous", true, &[]),
                 verb(
                     "enqueue",
                     true,
@@ -2844,6 +3038,37 @@ impl SemanticApp for MediaApp {
                     ("volume", Json::Num(p.volume as f64)),
                     ("muted", Json::Bool(p.muted)),
                 ]))
+            }
+            "queue" => {
+                let limit = opt_u64(args, "limit").unwrap_or(50) as usize;
+                let items: Vec<Json> = self
+                    .api
+                    .queue(limit)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|t| {
+                        Json::obj(vec![
+                            ("id", Json::Num(t.id as f64)),
+                            ("title", Json::s(&t.title)),
+                            ("artist", Json::s(&t.artist)),
+                            ("album", Json::s(&t.album)),
+                            ("kind", Json::s(&t.kind)),
+                            (
+                                "duration_secs",
+                                t.duration_secs.map(Json::Num).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("tracks", Json::Arr(items))]))
+            }
+            "next" => {
+                self.api.next(now).map_err(classify)?;
+                ok_mutated(Json::obj(vec![]), "playback moved to the next queued track")
+            }
+            "previous" => {
+                self.api.previous(now).map_err(classify)?;
+                ok_mutated(Json::obj(vec![]), "playback moved to the previous track")
             }
             "play" => {
                 let previous_queue = self.api.player.queue.clone();
@@ -3187,6 +3412,8 @@ impl SemanticApp for PdfApp {
                 ),
                 destructive("remove_annotation", &[("id", "integer", true)]),
                 destructive("clear_annotations", &[]),
+                verb("list_attachments", false, &[]),
+                verb("extract_attachment", false, &[("index", "integer", true)]),
                 destructive("save_annotations", &[]),
             ],
             vec![extra(
@@ -3352,6 +3579,41 @@ impl SemanticApp for PdfApp {
                     ]),
                 )
             }
+            "list_attachments" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_attachments()
+                    .map_err(classify)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, a)| {
+                        Json::obj(vec![
+                            ("index", Json::Num(index as f64)),
+                            ("name", Json::s(&a.name)),
+                            (
+                                "description",
+                                a.description.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                            ("mime", a.mime.as_ref().map(Json::s).unwrap_or(Json::Null)),
+                            ("size", Json::Num(a.size as f64)),
+                            ("error", a.error.as_ref().map(Json::s).unwrap_or(Json::Null)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("attachments", Json::Arr(items))]))
+            }
+            "extract_attachment" => {
+                let bytes = self
+                    .api
+                    .extract_attachment(arg_u64(args, "index")? as usize, now)
+                    .map_err(classify)?;
+                let mut pairs = vec![("bytes", Json::Num(bytes.len() as f64))];
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => pairs.push(("text", Json::s(text))),
+                    Err(_) => pairs.push(("hex", Json::s(hex_encode(&bytes)))),
+                }
+                ok_read(Json::obj(pairs))
+            }
             "save_annotations" => {
                 let path = self
                     .api
@@ -3462,6 +3724,7 @@ impl SemanticApp for ArchiveApp {
             &[
                 verb("list", false, &[("query", "string", false)]),
                 verb("probe", false, &[]),
+                verb("health", false, &[]),
                 verb("test_integrity", false, &[]),
                 verb("read_entry", false, &[("index", "integer", true)]),
                 destructive(
@@ -3540,6 +3803,38 @@ impl SemanticApp for ArchiveApp {
                     (
                         "warnings",
                         Json::Arr(probe.warnings.iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "health" => {
+                let health = self.api.health().map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(health.summary())),
+                    ("clean", Json::Bool(health.is_clean())),
+                    ("files", Json::Num(health.files as f64)),
+                    ("directories", Json::Num(health.directories as f64)),
+                    ("total_unpacked", Json::Num(health.total_unpacked as f64)),
+                    ("empty_files", Json::Num(health.empty_files as f64)),
+                    ("encrypted", Json::Num(health.encrypted as f64)),
+                    ("links", Json::Num(health.links as f64)),
+                    ("split", Json::Num(health.split as f64)),
+                    (
+                        "duplicate_names",
+                        Json::Arr(health.duplicate_names.iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "case_collisions",
+                        Json::Arr(
+                            health
+                                .case_collisions
+                                .iter()
+                                .map(|group| Json::Arr(group.iter().map(Json::s).collect()))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "unsafe_names",
+                        Json::Arr(health.unsafe_names.iter().map(Json::s).collect()),
                     ),
                 ]))
             }

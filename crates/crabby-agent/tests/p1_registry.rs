@@ -230,9 +230,12 @@ fn every_facade_action_registered_exactly_once() {
     }
     let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
-    // 99 catalog verbs (incl. 7 notes revision verbs, round 10)
-    // + 3 extras (incl. archive.probe).
-    assert_eq!(actual.len(), 102);
+    // Catalog verbs (incl. notes revision verbs and the
+    // whole-app verb additions) + 3 documented extras.
+    // Recounted 2026-12-17 during Clipboard PR #228
+    // cross-review: the set equality above is the real
+    // invariant; this count was stale at 102.
+    assert_eq!(actual.len(), 116);
 }
 
 #[test]

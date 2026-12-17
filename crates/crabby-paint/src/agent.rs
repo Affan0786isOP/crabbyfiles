@@ -5,6 +5,11 @@
 //! file export), and an audit entry for every control attempt.
 //!
 //! Library facade only, not a network service; see README.
+//! `can_read` is full disclosure of the canvas (info/pick
+//! are unaudited reads; pick in a loop reconstructs every
+//! pixel) — grant it only where that is intended. Export
+//! path confinement is the host's job (the facade writes
+//! create-new owner-only to the path it is given).
 
 use std::path::Path;
 
@@ -237,6 +242,34 @@ impl AgentApi {
             ActionInfo {
                 name: "redo",
                 description: "Redo the last undone agent canvas change",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "draw_rect",
+                description: "Fill/outline a rectangle (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "draw_line",
+                description: "Draw a line segment (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "flood_fill",
+                description: "Flood-fill a region (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "resize",
+                description: "Resize the canvas, centre or top-left anchored (undoable)",
                 allowed: self.permissions.can_control,
                 requires_confirmation: control_confirmation,
                 reason: control_reason.clone(),
@@ -506,6 +539,159 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Host undo-token path: same gate/audit as `undo`, for
+    /// hosts reversing a change they confirmed earlier. The
+    /// host adapter should call this instead of driving
+    /// `history`/`canvas` fields directly (which bypasses
+    /// confirmation and audit).
+    pub fn host_undo(&mut self, now: i64) -> Result<(), String> {
+        self.undo(true, now)
+    }
+
+    pub fn draw_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u32,
+        filled: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("draw_rect", confirmed, now)?;
+        self.history.push(&self.canvas);
+        self.canvas.rect_shape(x0, y0, x1, y1, 1.0, color, filled);
+        self.log(
+            now,
+            "draw_rect",
+            format!("({x0},{y0})-({x1},{y1}) #{color:08x} filled={filled}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(())
+    }
+
+    pub fn draw_line(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        width: f32,
+        color: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("draw_line", confirmed, now)?;
+        if !width.is_finite() || width <= 0.0 || width > 512.0 {
+            self.log(
+                now,
+                "draw_line",
+                "refused: width out of range".into(),
+                false,
+                "no state changed",
+            );
+            return Err("line width must be finite and within 0..=512".into());
+        }
+        self.history.push(&self.canvas);
+        self.canvas
+            .line_shape(x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, color);
+        self.log(
+            now,
+            "draw_line",
+            format!("({x0},{y0})-({x1},{y1}) w={width} #{color:08x}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(())
+    }
+
+    /// Returns pixels changed.
+    pub fn flood_fill(
+        &mut self,
+        x: i32,
+        y: i32,
+        color: u32,
+        tolerance: u8,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("flood_fill", confirmed, now)?;
+        if self.canvas.get(x, y).is_none() {
+            self.log(
+                now,
+                "flood_fill",
+                format!("refused: ({x},{y}) outside"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("({x}, {y}) is outside the canvas"));
+        }
+        self.history.push(&self.canvas);
+        let changed = self.canvas.flood_fill(x, y, color, tolerance);
+        if changed == 0 {
+            // No-op fill: drop the phantom undo step.
+            self.history.undo(&mut self.canvas);
+        }
+        self.log(
+            now,
+            "flood_fill",
+            format!("({x},{y}) #{color:08x} tol={tolerance} changed={changed}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(changed)
+    }
+
+    pub fn resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        centre: bool,
+        background: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("resize", confirmed, now)?;
+        if width == 0
+            || height == 0
+            || width > MAX_AGENT_CANVAS_DIM
+            || height > MAX_AGENT_CANVAS_DIM
+        {
+            self.log(
+                now,
+                "resize",
+                format!("refused: {width}x{height}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "canvas size {width}x{height} out of range (1..={MAX_AGENT_CANVAS_DIM})"
+            ));
+        }
+        let (ow, oh) = (self.canvas.width, self.canvas.height);
+        let (ox, oy) = if centre {
+            (
+                (width as i32 - ow as i32) / 2,
+                (height as i32 - oh as i32) / 2,
+            )
+        } else {
+            (0, 0)
+        };
+        self.history.push(&self.canvas);
+        self.canvas
+            .resize_anchored(width, height, background, ox, oy);
+        self.log(
+            now,
+            "resize",
+            format!("{ow}x{oh} -> {width}x{height} centre={centre}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(())
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -656,5 +842,41 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn draw_fill_resize_verbs_are_gated_audited_undoable() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Canvas::new(10, 10, 0xffff_ffff), perms);
+        assert!(api
+            .draw_rect(1, 1, 3, 3, 0xffff_0000, true, false, 1)
+            .is_err());
+        api.draw_rect(1, 1, 3, 3, 0xffff_0000, true, true, 2)
+            .unwrap();
+        assert_eq!(api.pick(2, 2).unwrap(), 0xffff_0000);
+        api.draw_line(0, 9, 9, 9, 1.0, 0xff00_00ff, true, 3)
+            .unwrap();
+        assert!(api.draw_line(0, 0, 1, 1, f32::NAN, 0, true, 4).is_err());
+        let changed = api.flood_fill(9, 0, 0xff00_ff00, 0, true, 5).unwrap();
+        assert!(changed > 0);
+        assert_eq!(api.pick(9, 0).unwrap(), 0xff00_ff00);
+        api.resize(20, 6, true, 0xffff_ffff, true, 6).unwrap();
+        assert_eq!(
+            (api.info().unwrap().width, api.info().unwrap().height),
+            (20, 6)
+        );
+        assert!(api.resize(0, 6, true, 0, true, 7).is_err());
+        // Host undo goes through gate + audit.
+        let audit_before = api.audit().len();
+        api.host_undo(8).unwrap();
+        assert_eq!(
+            (api.info().unwrap().width, api.info().unwrap().height),
+            (10, 10)
+        );
+        assert_eq!(api.audit().len(), audit_before + 1);
+        assert!(api.actions().iter().any(|a| a.name == "draw_rect"));
     }
 }

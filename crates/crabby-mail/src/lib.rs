@@ -76,10 +76,19 @@ pub use wiring::{
 };
 
 pub mod agent;
+pub mod i18n;
+pub mod interop;
+
+pub use i18n::{folder_label, tr, Locale};
+pub use interop::{
+    message_invite, message_to_eml, messages_to_mbox, parse_calendar_invite, parse_mbox,
+    rfc2822_date, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport, Rsvp,
+    UnsubscribeAction, MAX_IMPORT_BYTES, MAX_IMPORT_MESSAGES,
+};
 
 pub use agent::{
-    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    FolderView, MessageSummary, MessageView,
+    AccountView, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
+    AuditEntry as AgentAuditEntry, FolderView, MessageSummary, MessageView,
 };
 
 use std::collections::HashMap;
@@ -818,6 +827,22 @@ pub struct Message {
     pub flags: Flags,
     pub attachments: Vec<Attachment>,
     pub labels: Vec<String>,
+    /// CONDSTORE per-message modseq last seen from the server
+    /// (RFC 7162), when known. Drives conditional
+    /// `UID STORE (UNCHANGEDSINCE m)` flag pushes so another
+    /// client's edit is reported as a conflict instead of
+    /// being silently overwritten. `None` for local mail and
+    /// servers/folders without permanent modseqs.
+    pub modseq: Option<u64>,
+    /// Raw `List-Unsubscribe` header value (RFC 2369), kept so
+    /// the reading pane can offer unsubscribe without the
+    /// original headers. Never fetched automatically.
+    pub list_unsubscribe: Option<String>,
+    /// `List-Unsubscribe-Post: List-Unsubscribe=One-Click`
+    /// (RFC 8058) was present.
+    pub list_unsubscribe_post: bool,
+    /// Raw `List-Id` header value (RFC 2919), when present.
+    pub list_id: Option<String>,
 }
 
 impl Message {
@@ -1082,6 +1107,10 @@ pub struct MailStore {
     pub pending_expunges: Vec<PendingExpunge>,
     /// Locally snoozed messages (hidden until their deadline).
     pub snoozed: SnoozeQueue,
+    /// Account shown on launch (multi-account switching).
+    /// `None` in older stores: the GUI falls back to the first
+    /// configured account, then the first account.
+    pub active_account_id: Option<AccountId>,
     next_id: u64,
 }
 
@@ -1107,6 +1136,9 @@ impl MailStore {
             sync_state: SyncState::NotConfigured,
             auth_method: AuthMethod::Password,
         });
+        if self.active_account_id.is_none() {
+            self.active_account_id = Some(id.clone());
+        }
         for kind in FolderKind::SYSTEM {
             self.folders.push(Folder {
                 id: format!("{id}-{}", kind.as_str()),
@@ -1118,6 +1150,23 @@ impl MailStore {
             });
         }
         id
+    }
+
+    /// The account to show first: the persisted active account
+    /// when it still exists.
+    pub fn active_account(&self) -> Option<&Account> {
+        self.active_account_id
+            .as_deref()
+            .and_then(|id| self.account(id))
+    }
+
+    pub fn set_active_account(&mut self, id: &str) -> bool {
+        if self.account(id).is_some() {
+            self.active_account_id = Some(id.to_string());
+            true
+        } else {
+            false
+        }
     }
 
     pub fn account(&self, id: &str) -> Option<&Account> {
@@ -2073,6 +2122,9 @@ pub struct ParsedMessage {
     pub body_html: Option<String>,
     pub attachments: Vec<Attachment>,
     pub headers: Vec<Header>,
+    pub list_unsubscribe: Option<String>,
+    pub list_unsubscribe_post: bool,
+    pub list_id: Option<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -2171,17 +2223,29 @@ fn collect_parts(
     }
 
     let encoding = get_header(headers, "content-transfer-encoding");
-    let is_attachment = disposition
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("attachment")
+    // Calendar invites keep their bytes as an attachment so
+    // the reading pane can parse the VEVENT and build an RSVP
+    // reply; as plain text the invite would be flattened and
+    // the UID/organizer lost.
+    let is_calendar = ctype.starts_with("text/calendar") || ctype.starts_with("application/ics");
+    let is_attachment = is_calendar
+        || disposition
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("attachment")
         || filename.is_some();
     if is_attachment {
         let bytes = decode_transfer(body, encoding);
         let part_section = if section.is_empty() { "TEXT" } else { section };
         attachments.push(
             Attachment::with_data(
-                &filename.unwrap_or_else(|| "attachment".into()),
+                &filename.unwrap_or_else(|| {
+                    if is_calendar {
+                        "invite.ics".into()
+                    } else {
+                        "attachment".into()
+                    }
+                }),
                 &ctype,
                 bytes,
             )
@@ -2252,6 +2316,10 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         body_text: text.unwrap_or_default(),
         body_html: html,
         attachments,
+        list_unsubscribe: get_header(&headers, "list-unsubscribe").map(|v| v.trim().to_string()),
+        list_unsubscribe_post: get_header(&headers, "list-unsubscribe-post")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("one-click")),
+        list_id: get_header(&headers, "list-id").map(|v| v.trim().to_string()),
         headers,
     }
 }
@@ -2284,6 +2352,10 @@ impl ParsedMessage {
             flags: Flags::default(),
             attachments: self.attachments,
             labels: Vec::new(),
+            modseq: None,
+            list_unsubscribe: self.list_unsubscribe,
+            list_unsubscribe_post: self.list_unsubscribe_post,
+            list_id: self.list_id,
         }
     }
 }
@@ -2456,6 +2528,10 @@ impl ComposeDraft {
                 )
                 .collect(),
             labels: Vec::new(),
+            modseq: None,
+            list_unsubscribe: None,
+            list_unsubscribe_post: false,
+            list_id: None,
         }
     }
 
@@ -2711,6 +2787,10 @@ fn demo_msg(
         flags,
         attachments: Vec::new(),
         labels: Vec::new(),
+        modseq: None,
+        list_unsubscribe: None,
+        list_unsubscribe_post: false,
+        list_id: None,
     }
 }
 
@@ -2844,7 +2924,39 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
         Flags { read: true, ..Flags::default() },
     );
     news.labels.push("Newsletter".into());
+    news.list_id = Some("Rust UI Weekly <news.example.com>".into());
+    news.list_unsubscribe = Some(
+        "<mailto:leave@lists.example.com?subject=unsubscribe>, <https://lists.example.com/unsubscribe/demo>"
+            .into(),
+    );
+    news.list_unsubscribe_post = true;
     store.add_message(news);
+
+    // Calendar invite with a real text/calendar part so the
+    // reading pane RSVP card has honest demo data.
+    let mut invite = demo_msg(
+        &acc,
+        &inbox,
+        ("Maya Chen", "maya@example.com"),
+        &[me],
+        "Invitation: Crabby suite design review",
+        now_unix - 2 * hour,
+        "Maya Chen invited you to Crabby suite design review.\n\nAgenda: spacing spec, Glass chrome, screenshot pass. Reply with Accept, Tentative or Decline from the invite card.",
+        Flags::default(),
+    );
+    let invite_start = now_unix + day;
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:demo-design-review@crabby.local\r\nSUMMARY:Crabby suite design review\r\nORGANIZER:mailto:maya@example.com\r\nDTSTART:{}\r\nDTEND:{}\r\nLOCATION:Room 4 / video call\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        crate::interop::ics_stamp_for_demo(invite_start),
+        crate::interop::ics_stamp_for_demo(invite_start + hour),
+    );
+    invite.attachments.push(Attachment::with_data(
+        "invite.ics",
+        "text/calendar; method=REQUEST",
+        ics.into_bytes(),
+    ));
+    invite.labels.push("Invite".into());
+    store.add_message(invite);
 
     store.add_message(demo_msg(
         &acc,
@@ -3480,6 +3592,13 @@ impl MailStore {
             ("version".into(), Json::Num(1.0)),
             ("next_id".into(), Json::Num(self.next_id as f64)),
             (
+                "active_account_id".into(),
+                self.active_account_id
+                    .clone()
+                    .map(Json::Str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
                 "accounts".into(),
                 Json::Arr(
                     self.accounts
@@ -3569,6 +3688,25 @@ impl MailStore {
                                 ),
                                 ("attachments".into(), attachments_json(&m.attachments)),
                                 ("labels".into(), strings_json(&m.labels)),
+                                (
+                                    "modseq".into(),
+                                    m.modseq.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_unsubscribe".into(),
+                                    m.list_unsubscribe
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_unsubscribe_post".into(),
+                                    Json::Bool(m.list_unsubscribe_post),
+                                ),
+                                (
+                                    "list_id".into(),
+                                    m.list_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -3801,6 +3939,12 @@ impl MailStore {
         }
         let mut store = MailStore::new();
         store.next_id = j.get("next_id").and_then(Json::as_u64).unwrap_or(0);
+        // Absent in older stores; active_account() ignores an
+        // id that no longer names an account.
+        store.active_account_id = j
+            .get("active_account_id")
+            .and_then(Json::as_str)
+            .map(str::to_string);
         for a in j.get("accounts").and_then(Json::as_arr).unwrap_or(&[]) {
             store.accounts.push(Account {
                 id: a.str_or("id", ""),
@@ -3883,6 +4027,21 @@ impl MailStore {
                 },
                 attachments: attachments_from_json(m.get("attachments")),
                 labels: strings_from_json(m.get("labels")),
+                // Absent in older stores.
+                modseq: m
+                    .get("modseq")
+                    .and_then(Json::as_i64)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .filter(|v| *v > 0),
+                list_unsubscribe: m
+                    .get("list_unsubscribe")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                list_unsubscribe_post: m
+                    .get("list_unsubscribe_post")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                list_id: m.get("list_id").and_then(Json::as_str).map(str::to_string),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -4182,6 +4341,12 @@ pub enum ViewChoice {
     /// Sidebar badges from server-reported folder counts
     /// (LIST-STATUS; render/demo surface, seeded counts only).
     FolderCounts,
+    /// Account switcher panel (render/demo seeds a second
+    /// demo account; nothing is contacted).
+    Accounts,
+    /// Reading pane on a calendar-invite message with the
+    /// RSVP card (render/demo surface).
+    Invite,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4230,7 +4395,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--view" => {
                 let v = it
                     .next()
-                    .ok_or("--view needs inbox|compose|account|smart|attachment|foldercounts")?;
+                    .ok_or("--view needs inbox|compose|account|smart|attachment|foldercounts|accounts|invite")?;
                 a.view = match v.as_str() {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
@@ -4238,9 +4403,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "smart" => ViewChoice::Smart,
                     "attachment" => ViewChoice::Attachment,
                     "foldercounts" => ViewChoice::FolderCounts,
+                    "accounts" => ViewChoice::Accounts,
+                    "invite" => ViewChoice::Invite,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
                     ))
                     }
                 };
@@ -4261,9 +4428,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "smart" => ViewChoice::Smart,
                     "attachment" => ViewChoice::Attachment,
                     "foldercounts" => ViewChoice::FolderCounts,
+                    "accounts" => ViewChoice::Accounts,
+                    "invite" => ViewChoice::Invite,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
                     ))
                     }
                 };
@@ -4278,7 +4447,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass]
-                   [--view inbox|compose|account|smart|attachment|foldercounts]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite]
                    [--render out.png] [--once]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -4307,10 +4476,21 @@ runs on a persistent connection.
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens
 compose (To/Cc/Bcc/Subject/Body plus attach-by-path; Tab moves
-between fields). Ctrl+K opens smart folders, snooze and reply
-templates; Ctrl+U toggles read/unread; sidebar rules toggle on
-click and apply to newly imported mail. Queueing holds mail
-for a 10-second undo-send window. Attachment cards save to
+between fields). Accounts opens the account switcher (add,
+edit, switch; each account keeps its own mail, queue and
+credential, and the active account is remembered). Ctrl+K
+opens smart folders, snooze, reply templates and local
+.eml/mbox import; Ctrl+U toggles read/unread; Ctrl+E exports
+the selected message as .eml to ~/Downloads (the reading pane
+also exports the folder as mbox). Calendar invites show an
+RSVP card (Accept/Tentative/Decline opens a reply draft);
+List-Unsubscribe opens a prefilled draft for mailto targets
+and shows https links without fetching them. Tab reaches
+every control with a visible focus ring; Enter activates.
+UI chrome follows CRABBY_LOCALE/LANG (en/es/fr/de; sync
+status detail stays English). Sidebar rules toggle on click
+and apply to newly imported mail. Queueing holds mail for a
+10-second undo-send window. Attachment cards save to
 ~/Downloads (CRABBY_MAIL_DOWNLOAD_DIR overrides); bodies over
 10 MiB stay metadata-only locally and are re-fetched from the
 server as a single MIME part (BODY.PEEK) when clicked.
@@ -4582,8 +4762,9 @@ mod tests {
         let acc = &store.accounts[0];
         assert_eq!(acc.sync_state, SyncState::DemoLocal);
         let inbox = store.system_folder(&acc.id, FolderKind::Inbox).unwrap();
-        assert_eq!(store.folder_messages(&inbox.id).len(), 7);
-        assert_eq!(store.unread_count(&inbox.id), 3);
+        // 7 + the calendar invite demo message.
+        assert_eq!(store.folder_messages(&inbox.id).len(), 8);
+        assert_eq!(store.unread_count(&inbox.id), 4);
         // Newest first.
         let msgs = store.folder_messages(&inbox.id);
         assert!(msgs[0].date_unix >= msgs[1].date_unix);
@@ -4695,7 +4876,7 @@ mod tests {
             unread_only: true,
             ..SearchQuery::default()
         });
-        assert_eq!(unread.len(), 3);
+        assert_eq!(unread.len(), 4); // incl. the demo invite
         let flagged = store.search(&SearchQuery {
             flagged_only: true,
             ..SearchQuery::default()
@@ -4706,7 +4887,7 @@ mod tests {
             has_attachment: true,
             ..SearchQuery::default()
         });
-        assert_eq!(attach.len(), 3);
+        assert_eq!(attach.len(), 4); // incl. invite.ics
         let from = store.search(&SearchQuery {
             from_contains: Some("priya".into()),
             ..SearchQuery::default()
@@ -4961,6 +5142,8 @@ mod tests {
         let text = store.serialize();
         let back = MailStore::deserialize(&text).unwrap();
         assert_eq!(back.accounts, store.accounts);
+        assert_eq!(back.active_account_id, store.active_account_id);
+        assert!(back.active_account_id.is_some());
         assert_eq!(back.folders, store.folders);
         assert_eq!(back.messages, store.messages);
         assert_eq!(back.drafts, store.drafts);

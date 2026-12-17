@@ -1123,6 +1123,30 @@ impl SemanticApp for ClipboardApp {
             ),
             desc(
                 "clipboard",
+                "pin",
+                "Pin or unpin an entry by id",
+                true,
+                false,
+                schema(&[("id", "integer", true), ("pinned", "boolean", true)]),
+            ),
+            desc(
+                "clipboard",
+                "clear_sensitive",
+                "Remove every sensitive entry, pinned included; content never retained",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc(
+                "clipboard",
+                "stats",
+                "History counts and byte totals (no content)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "clipboard",
                 "clear_unpinned",
                 "Clear all unpinned entries",
                 true,
@@ -1213,13 +1237,16 @@ impl ClipboardApp {
                 let id = arg_u64(args, "id")?;
                 // Capture for undo — but never retain sensitive
                 // text in an undo token.
+                // Effective sensitivity (flag OR re-detection):
+                // an unflagged secret must not be retained in
+                // the host undo token either.
                 let captured = self
                     .api
                     .history
                     .get(id)
-                    .filter(|e| !e.sensitive)
+                    .filter(|e| !e.is_sensitive())
                     .map(|e| e.text.clone());
-                let sensitive = self.api.history.get(id).is_some_and(|e| e.sensitive);
+                let sensitive = self.api.history.get(id).is_some_and(|e| e.is_sensitive());
                 self.api.delete(id, confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("deleted", Json::Num(id as f64))]),
@@ -1233,13 +1260,59 @@ impl ClipboardApp {
                     sensitive.then(|| "sensitive entry deleted; not retained for undo".to_string()),
                 ))
             }
+            "pin" => {
+                let id = arg_u64(args, "id")?;
+                let pinned = args.get("pinned").and_then(Json::as_bool).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing boolean argument \"pinned\"".into(),
+                    }
+                })?;
+                let state = self.api.pin(id, pinned, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("pinned", Json::Bool(state)),
+                    ]),
+                    Some(UndoToken {
+                        description: format!("Pin clipboard entry {id} to {}", !state),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("pin")),
+                            ("id", Json::Num(id as f64)),
+                            ("pinned", Json::Bool(!state)),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "clear_sensitive" => {
+                // No undo capture: sensitive content is never
+                // retained in a token.
+                let removed = self.api.clear_sensitive(confirmed, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                    None,
+                    Some("sensitive entries removed; not retained for undo".to_string()),
+                ))
+            }
+            "stats" => {
+                let st = self.api.stats().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("total", Json::Num(st.total as f64)),
+                    ("pinned", Json::Num(st.pinned as f64)),
+                    ("sensitive", Json::Num(st.sensitive as f64)),
+                    ("total_bytes", Json::Num(st.total_bytes as f64)),
+                    ("unpinned_bytes", Json::Num(st.unpinned_bytes as f64)),
+                    ("byte_budget", Json::Num(st.byte_budget as f64)),
+                    ("total_copies", Json::Num(st.total_copies as f64)),
+                ])))
+            }
             "clear_unpinned" => {
                 let captured: Vec<Json> = self
                     .api
                     .history
                     .entries
                     .iter()
-                    .filter(|e| !e.pinned && !e.sensitive)
+                    .filter(|e| !e.pinned && !e.is_sensitive())
                     .map(|e| Json::s(&e.text))
                     .collect();
                 let skipped_sensitive = self
@@ -1247,7 +1320,7 @@ impl ClipboardApp {
                     .history
                     .entries
                     .iter()
-                    .any(|e| !e.pinned && e.sensitive);
+                    .any(|e| !e.pinned && e.is_sensitive());
                 let removed = self.api.clear_unpinned(confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("removed", Json::Num(removed as f64))]),
@@ -1276,6 +1349,19 @@ impl ClipboardApp {
                 let id = arg_u64(&token.payload, "id")?;
                 self.api.delete(id, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+            }
+            Some("pin") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let pinned = token
+                    .payload
+                    .get("pinned")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                let state = self.api.pin(id, pinned, now).map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("pinned", Json::Bool(state)),
+                ]))
             }
             Some("restore") => {
                 let mut ids = Vec::new();
