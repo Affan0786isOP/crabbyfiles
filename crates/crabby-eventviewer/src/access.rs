@@ -41,7 +41,12 @@ pub struct Node {
 
 impl Node {
     fn new(role: Role, label: String) -> Self {
-        Node { role, label, selected: false, checked: None }
+        Node {
+            role,
+            label,
+            selected: false,
+            checked: None,
+        }
     }
     pub fn describe(&self) -> String {
         let mut s = format!("{}: {}", self.role.label(), self.label);
@@ -60,8 +65,16 @@ pub fn event_label(e: &Event) -> String {
     format!(
         "{}, {}, {}{}: {}",
         e.level.label(),
-        if e.time.is_empty() { "unknown time" } else { &e.time },
-        if e.provider.is_empty() { "unknown provider" } else { &e.provider },
+        if e.time.is_empty() {
+            "unknown time"
+        } else {
+            &e.time
+        },
+        if e.provider.is_empty() {
+            "unknown provider"
+        } else {
+            &e.provider
+        },
         pid,
         e.message
     )
@@ -79,7 +92,13 @@ pub fn describe_view(
     selected_id: Option<u64>,
 ) -> Vec<Node> {
     let mut nodes = vec![Node::new(Role::Heading, "Event Viewer".into())];
-    nodes.push(Node::new(Role::List, format!("Log sources, {} available", sources.iter().filter(|s| s.available).count())));
+    nodes.push(Node::new(
+        Role::List,
+        format!(
+            "Log sources, {} available",
+            sources.iter().filter(|s| s.available).count()
+        ),
+    ));
     for s in sources {
         let mut n = Node::new(
             Role::ListItem,
@@ -93,17 +112,30 @@ pub fn describe_view(
         nodes.push(n);
     }
     for (level, count) in level_counts {
-        let mut n = Node::new(Role::Checkbox, format!("Show {} events, {} in view", level.label(), count));
+        let mut n = Node::new(
+            Role::Checkbox,
+            format!("Show {} events, {} in view", level.label(), count),
+        );
         n.checked = Some(level_on(*level));
         nodes.push(n);
     }
     nodes.push(Node::new(
         Role::SearchBox,
-        if query.is_empty() { "Search events".into() } else { format!("Search events, current query {query:?}") },
+        if query.is_empty() {
+            "Search events".into()
+        } else {
+            format!("Search events, current query {query:?}")
+        },
     ));
-    nodes.push(Node::new(Role::List, format!("Events, {} shown", visible.len())));
+    nodes.push(Node::new(
+        Role::List,
+        format!("Events, {} shown", visible.len()),
+    ));
     if visible.is_empty() {
-        nodes.push(Node::new(Role::Text, "No events match the current filter.".into()));
+        nodes.push(Node::new(
+            Role::Text,
+            "No events match the current filter.".into(),
+        ));
     }
     for e in visible {
         let mut n = Node::new(Role::ListItem, event_label(e));

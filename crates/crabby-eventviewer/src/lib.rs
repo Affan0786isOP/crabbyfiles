@@ -31,16 +31,16 @@ pub mod saved_views;
 pub mod tail;
 
 pub use access::{describe_view, event_label, Node as AccessNode, Role as AccessRole};
+pub use analytics::{
+    collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
+    provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
+};
 pub use i18n::{tr, Locale, Msg};
 pub use saved_views::{
     default_views_path, delete_view, load_views, parse_views, save_views, serialize_views,
     upsert_view, SavedView,
 };
 pub use tail::{TailBatch, TailWatcher};
-pub use analytics::{
-    collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
-    provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
-};
 
 mod winmac;
 pub use winmac::{
@@ -1396,7 +1396,11 @@ impl AgentApi {
     }
 
     /// Accessibility description of the current loaded view.
-    pub fn describe(&mut self, filter: &Filter, current_source: &str) -> Result<Vec<String>, String> {
+    pub fn describe(
+        &mut self,
+        filter: &Filter,
+        current_source: &str,
+    ) -> Result<Vec<String>, String> {
         self.require(Permission::ReadLogs, "describe")?;
         let visible = query_events(&self.events, filter);
         let counts = level_counts(&self.events);
@@ -1706,7 +1710,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--view" => a.view = Some(value(&mut it, "--view")?),
             "--locale" => {
                 let v = value(&mut it, "--locale")?;
-                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
+                a.locale =
+                    Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
             }
             "--theme" => {
                 let v = value(&mut it, "--theme")?;

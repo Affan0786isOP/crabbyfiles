@@ -232,12 +232,19 @@ impl App {
             limit: args.limit,
             sort: EventSort::Newest,
             locale: args.locale.unwrap_or_else(Locale::from_env),
-            views: default_views_path().and_then(|p| load_views(&p).ok()).unwrap_or_default(),
+            views: default_views_path()
+                .and_then(|p| load_views(&p).ok())
+                .unwrap_or_default(),
             view_idx: None,
             follow: None,
         };
         if let Some(name) = &args.view {
-            if let Some(v) = app.views.iter().find(|v| v.name.eq_ignore_ascii_case(name)).cloned() {
+            if let Some(v) = app
+                .views
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(name))
+                .cloned()
+            {
                 if let Some(src) = &v.source {
                     if app.sources.iter().any(|x| &x.id == src) {
                         app.current = src.clone();
@@ -331,16 +338,29 @@ impl App {
         let base = if self.filter.query.trim().is_empty() {
             format!("View {}", self.views.len() + 1)
         } else {
-            self.filter.query.trim().chars().take(40).collect::<String>()
+            self.filter
+                .query
+                .trim()
+                .chars()
+                .take(40)
+                .collect::<String>()
         };
-        match SavedView::new(&base, Some(self.current.clone()), self.filter.clone(), self.sort) {
+        match SavedView::new(
+            &base,
+            Some(self.current.clone()),
+            self.filter.clone(),
+            self.sort,
+        ) {
             Ok(v) => {
                 let name = v.name.clone();
                 match upsert_view(&mut self.views, v) {
                     Ok(()) => {
                         self.status = match default_views_path() {
                             Some(path) => match save_views(&path, &self.views) {
-                                Ok(()) => format!("Saved view {name:?} ({} views, F6 cycles)", self.views.len()),
+                                Ok(()) => format!(
+                                    "Saved view {name:?} ({} views, F6 cycles)",
+                                    self.views.len()
+                                ),
                                 Err(e) => format!("View kept in memory; save failed: {e}"),
                             },
                             None => format!("Saved view {name:?} in memory (no config dir)"),
@@ -358,7 +378,10 @@ impl App {
             self.status = "No saved views yet - Ctrl+S saves the current filter".into();
             return;
         }
-        let next = self.view_idx.map(|i| (i + 1) % self.views.len()).unwrap_or(0);
+        let next = self
+            .view_idx
+            .map(|i| (i + 1) % self.views.len())
+            .unwrap_or(0);
         self.view_idx = Some(next);
         let v = self.views[next].clone();
         if let Some(src) = &v.source {
@@ -381,24 +404,37 @@ impl App {
             self.status = "Follow stopped".into();
             return;
         }
-        let Some(src) = self.current_source().cloned() else { return };
-        let path = src.id.strip_prefix("file:").or_else(|| src.id.strip_prefix("crabby:"));
+        let Some(src) = self.current_source().cloned() else {
+            return;
+        };
+        let path = src
+            .id
+            .strip_prefix("file:")
+            .or_else(|| src.id.strip_prefix("crabby:"));
         match path {
             Some(path) => match TailWatcher::open(std::path::Path::new(path), &src.id, false) {
                 Ok(w) => {
                     self.follow = Some(w);
-                    self.status = format!("Following {} - new lines append live (Ctrl+F stops)", src.label);
+                    self.status = format!(
+                        "Following {} - new lines append live (Ctrl+F stops)",
+                        src.label
+                    );
                 }
                 Err(e) => self.status = e,
             },
             None => {
-                self.status = format!("Follow is for plain log files; {} refreshes with F5", src.label);
+                self.status = format!(
+                    "Follow is for plain log files; {} refreshes with F5",
+                    src.label
+                );
             }
         }
     }
 
     fn poll_follow(&mut self) -> bool {
-        let Some(w) = self.follow.as_mut() else { return false };
+        let Some(w) = self.follow.as_mut() else {
+            return false;
+        };
         match w.poll() {
             Ok(batch) if !batch.events.is_empty() || batch.rotated => {
                 let n = batch.events.len();
@@ -1684,11 +1720,22 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.status = format!(
                 "{}: {} (Ctrl+S save, F6 cycle)",
                 tr(app.locale, Msg::SavedViews),
-                if app.views.is_empty() { "none yet".into() } else { app.views.iter().map(|v| v.name.clone()).collect::<Vec<_>>().join(", ") }
+                if app.views.is_empty() {
+                    "none yet".into()
+                } else {
+                    app.views
+                        .iter()
+                        .map(|v| v.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
             );
         }
         Ok("following") => {
-            app.status = format!("{}: sample source (live tail appends new lines)", tr(app.locale, Msg::Following));
+            app.status = format!(
+                "{}: sample source (live tail appends new lines)",
+                tr(app.locale, Msg::Following)
+            );
         }
         _ => {}
     }
@@ -1717,7 +1764,9 @@ fn main() {
         return;
     }
     if args.list_views {
-        let views = default_views_path().and_then(|p| load_views(&p).ok()).unwrap_or_default();
+        let views = default_views_path()
+            .and_then(|p| load_views(&p).ok())
+            .unwrap_or_default();
         if views.is_empty() {
             println!("(no saved views; Ctrl+S in the window saves the current filter)");
         }

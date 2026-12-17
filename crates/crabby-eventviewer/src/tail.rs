@@ -77,7 +77,10 @@ impl TailWatcher {
         }
         self.inode = inode;
         if meta.len() == self.offset {
-            return Ok(TailBatch { events: Vec::new(), rotated });
+            return Ok(TailBatch {
+                events: Vec::new(),
+                rotated,
+            });
         }
         let mut f = std::fs::File::open(&self.path)
             .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
@@ -108,7 +111,8 @@ mod tests {
     use std::io::Write;
 
     fn tmp(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("crabby-ev-tail-{}-{name}.log", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-{}-{name}.log", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
     }

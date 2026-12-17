@@ -84,7 +84,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             | ("search", "search")
-            | ("eventviewer", "load" | "query" | "export" | "describe" | "apply_view")
+            | (
+                "eventviewer",
+                "load" | "query" | "export" | "describe" | "apply_view"
+            )
             | (
                 "settings",
                 "get" | "audit" | "list" | "history" | "export" | "search" | "plan_import"
@@ -3411,7 +3414,11 @@ impl SemanticApp for EventViewerApp {
                 "Save current query as a named view (viewer state only)",
                 true,
                 false,
-                schema(&[("name", "string", true), ("query", "string", false), ("source_id", "string", false)]),
+                schema(&[
+                    ("name", "string", true),
+                    ("query", "string", false),
+                    ("source_id", "string", false),
+                ]),
             ),
             desc(
                 "eventviewer",
@@ -3557,12 +3564,18 @@ impl SemanticApp for EventViewerApp {
                 )
                 .map_err(err)?;
                 self.api.save_view(view).map_err(err)?;
-                mutated(Json::obj(vec![("saved", Json::Bool(true))]), "saved view can be overwritten or deleted")
+                mutated(
+                    Json::obj(vec![("saved", Json::Bool(true))]),
+                    "saved view can be overwritten or deleted",
+                )
             }
             "apply_view" => {
                 let (applied, sort) = self
                     .api
-                    .apply_view(arg_str(args, "name")?, opt_u64(args, "limit").unwrap_or(1000) as usize)
+                    .apply_view(
+                        arg_str(args, "name")?,
+                        opt_u64(args, "limit").unwrap_or(1000) as usize,
+                    )
                     .map_err(err)?;
                 read(Json::obj(vec![
                     ("query", Json::s(applied.query)),
@@ -3570,7 +3583,11 @@ impl SemanticApp for EventViewerApp {
                 ]))
             }
             "describe" => {
-                let current = self.loaded.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
+                let current = self
+                    .loaded
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
                 let nodes = self.api.describe(&filter, &current).map_err(err)?;
                 read(Json::obj(vec![(
                     "nodes",
@@ -4298,7 +4315,11 @@ impl SemanticApp for RecoveryApp {
             "health" => read(self.dispatch("recovery.health", "", "")?),
             "export" => read(self.dispatch("recovery.export", "", "")?),
             "plan_retention" => {
-                let keep = args.get("keep_last").and_then(|v| v.as_f64()).map(|n| (n as i64).to_string()).unwrap_or_default();
+                let keep = args
+                    .get("keep_last")
+                    .and_then(|v| v.as_f64())
+                    .map(|n| (n as i64).to_string())
+                    .unwrap_or_default();
                 let result = self.dispatch("recovery.plan_retention", "", &keep)?;
                 mutated(result, "plan only; nothing pruned, nothing to undo")
             }

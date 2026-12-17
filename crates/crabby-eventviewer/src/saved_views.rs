@@ -21,7 +21,12 @@ pub struct SavedView {
 }
 
 impl SavedView {
-    pub fn new(name: &str, source: Option<String>, filter: Filter, sort: EventSort) -> Result<Self, String> {
+    pub fn new(
+        name: &str,
+        source: Option<String>,
+        filter: Filter,
+        sort: EventSort,
+    ) -> Result<Self, String> {
         let name = name.trim().to_string();
         if name.is_empty() || name.chars().count() > MAX_NAME {
             return Err(format!("view name must be 1..={MAX_NAME} characters"));
@@ -29,17 +34,30 @@ impl SavedView {
         if name.chars().any(|c| c.is_control() || c == '[' || c == ']') {
             return Err("view name contains illegal characters".into());
         }
-        Ok(SavedView { name, source, filter, sort })
+        Ok(SavedView {
+            name,
+            source,
+            filter,
+            sort,
+        })
     }
 
     /// One-line summary for lists/agent output.
     pub fn summary(&self) -> String {
-        let levels: Vec<&str> = Level::ALL.iter().filter(|l| self.filter.levels.contains(**l)).map(|l| l.label()).collect();
+        let levels: Vec<&str> = Level::ALL
+            .iter()
+            .filter(|l| self.filter.levels.contains(**l))
+            .map(|l| l.label())
+            .collect();
         format!(
             "{}: source={} levels={} query={:?} provider={} sort={}",
             self.name,
             self.source.as_deref().unwrap_or("any"),
-            if levels.is_empty() { "none".into() } else { levels.join("+") },
+            if levels.is_empty() {
+                "none".into()
+            } else {
+                levels.join("+")
+            },
             self.filter.query,
             self.filter.provider.as_deref().unwrap_or("any"),
             self.sort.label(),
@@ -48,7 +66,9 @@ impl SavedView {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 fn unesc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -100,10 +120,19 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
     let mut views: Vec<SavedView> = Vec::new();
     let mut skipped = 0usize;
     let mut cur: Option<(String, Option<String>, Filter, EventSort)> = None;
-    let flush = |cur: &mut Option<(String, Option<String>, Filter, EventSort)>, views: &mut Vec<SavedView>, skipped: &mut usize| {
+    let flush = |cur: &mut Option<(String, Option<String>, Filter, EventSort)>,
+                 views: &mut Vec<SavedView>,
+                 skipped: &mut usize| {
         if let Some((name, source, filter, sort)) = cur.take() {
             match SavedView::new(&name, source, filter, sort) {
-                Ok(v) if !views.iter().any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name)) && views.len() < MAX_VIEWS => views.push(v),
+                Ok(v)
+                    if !views
+                        .iter()
+                        .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
+                        && views.len() < MAX_VIEWS =>
+                {
+                    views.push(v)
+                }
                 _ => *skipped += 1,
             }
         }
@@ -118,8 +147,12 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             cur = Some((String::new(), None, Filter::default(), EventSort::Newest));
             continue;
         }
-        let Some((k, val)) = line.split_once('=') else { continue };
-        let Some((name, source, filter, sort)) = cur.as_mut() else { continue };
+        let Some((k, val)) = line.split_once('=') else {
+            continue;
+        };
+        let Some((name, source, filter, sort)) = cur.as_mut() else {
+            continue;
+        };
         match k.trim() {
             "name" => *name = unesc(val.trim()),
             "source" => *source = Some(unesc(val.trim())),
@@ -154,7 +187,9 @@ pub fn default_views_path() -> Option<PathBuf> {
             return Some(PathBuf::from(x).join("crabby/eventviewer-views.txt"));
         }
     }
-    std::env::var("HOME").ok().filter(|h| !h.is_empty())
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
         .map(|h| PathBuf::from(h).join(".config/crabby/eventviewer-views.txt"))
 }
 
@@ -170,17 +205,22 @@ pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
 pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
     }
     let tmp = path.with_extension("txt.tmp");
-    std::fs::write(&tmp, serialize_views(views)).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, serialize_views(views))
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
 /// Insert or replace by name (case-insensitive); enforces MAX_VIEWS.
 pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), String> {
-    if let Some(slot) = views.iter_mut().find(|v| v.name.eq_ignore_ascii_case(&view.name)) {
+    if let Some(slot) = views
+        .iter_mut()
+        .find(|v| v.name.eq_ignore_ascii_case(&view.name))
+    {
         *slot = view;
         return Ok(());
     }
