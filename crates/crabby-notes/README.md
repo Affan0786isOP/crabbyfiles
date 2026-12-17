@@ -20,8 +20,9 @@ cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --store ~/notes.crab
 
 With no `--store`, seeded demo notes are shown (labelled
 "DEMO DATA") and nothing is saved. With `--store PATH`, notes
-persist to that local file (atomic write-temp-then-rename) and
-autosave on change.
+persist to that local file (atomic unique-temp create_new 0600
+write, fsync, rename; bounded 128 MiB load) and autosave on
+change.
 
 ## Window
 
@@ -96,10 +97,14 @@ not an image or emoji.
   snippets; trashed notes excluded, archived flagged.
 - `persist` — strict line-oriented store format (v2, with
   revision records and exact per-tag records; v1 files still
-  load) with atomic save/load; markdown export with front
-  matter and import that
+  load) with atomic private save / bounded load, record and
+  field caps, duplicate-record and unsafe-attachment
+  rejection; markdown export with front matter (`create_new`
+  0600, never overwrites or follows planted symlinks,
+  attachment copy symlink-safe and capped) and import that
   also accepts plain markdown (first `# heading` or file name
-  as title), single-note and whole-directory.
+  as title), single-note and whole-directory, with folder
+  entry/file/byte caps and symlinked markdown refused.
 - `transport` — folder sync transport: manifest + content-
   addressed, hash-verified note blobs + best-effort attachment
   copies in any directory (local/USB/replicated folder);
@@ -170,5 +175,8 @@ cargo test --manifest-path crates/crabby-notes/Cargo.toml
 three-way merge with conflict copies, 90-day tombstones). Core logic plus the
 folder transport (`src/transport.rs`) are implemented and
 unit-tested, including a two-store pull/conflict/delete
-round-trip and tampered-blob refusal. No live sync service,
-network protocol, or folder encryption is claimed.
+round-trip and tampered-blob refusal, with hostile-manifest
+caps, sync-id grammar, remote-note validation and idempotent
+conflict apply. No live sync service, network protocol, or
+folder encryption is claimed. Revision snapshots do not carry
+attachment records.
