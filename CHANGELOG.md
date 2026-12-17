@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Task Manager screenshot states, issue #11, PR #60)
+- **Task Manager**: sort-memory, force-kill-confirm (armed
+  only, never signals) and no-selection guard states added
+  in Light/Dark/Glass via `CRABBY_TM_RENDER_STATE`
+  (`task-manager-{sort-memory,force-kill-confirm,no-selection}-*`);
+  render-state selection refactored into tested
+  `apply_render_state`. Live VM process data, so
+  re-renders differ.
+
 ### Added (Text Editor screenshot states, issue #11, PR #59)
 - **Text Editor**: `editor-{replace,markdown,close-confirm}-
   {light,dark,glass}.png` (case/whole-word replace ready with
