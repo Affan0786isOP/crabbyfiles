@@ -908,6 +908,20 @@ impl App {
                     self.hits
                         .push_semantic(btn, "reclaim-library", HitMeta::button(label));
                 }
+                if self.view == View::Library {
+                    if let Some(audit) = &self.library_audit {
+                        self.hits.push_semantic(
+                            Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(self) - 14.0),
+                            "library-audit",
+                            HitMeta::button(format!(
+                                "Library integrity audit: {}",
+                                audit.summary()
+                            ))
+                            .role(ui::Role::Label)
+                            .disabled(true),
+                        );
+                    }
+                }
                 if lay.cards.is_empty() {
                     let empty = match self.view {
                         View::Home => "No suite apps match your search.".to_string(),
@@ -5335,6 +5349,30 @@ mod gui_wiring_tests {
         assert!(app.view == View::Detail);
         assert_eq!(app.selected, "com.crabbyfiles.terminal");
         assert!(!app.poll_a11y_commands(), "queue drained");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_verify_reclaim_registered_and_activate_via_a11y() {
+        // Round 6-10 Library surface must survive the a11y
+        // registry click path: both buttons registered with
+        // names, audit summary labelled, activation routed.
+        let (mut app, dir) = a11y_app("a11y-library");
+        app.view = View::Library;
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"verify-library"), "{ids:?}");
+        assert!(ids.contains(&"reclaim-library"), "{ids:?}");
+        assert!(ids.contains(&"nav:library"), "{ids:?}");
+        app.activate("verify-library");
+        assert!(app.library_audit.is_some());
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"library-audit"), "{ids:?}");
+        // Reclaim with nothing reclaimable is an honest no-op
+        // status, never a deletion.
+        app.activate("reclaim-library");
+        assert!(!app.reclaim_armed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
