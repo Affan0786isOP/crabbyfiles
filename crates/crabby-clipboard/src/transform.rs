@@ -196,7 +196,7 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
         }
         Transform::SortLines => {
             let mut lines: Vec<&str> = text.lines().collect();
-            lines.sort_by_key(|l| l.to_lowercase());
+            lines.sort_by_cached_key(|l| l.to_lowercase());
             lines.join("\n")
         }
         Transform::DedupeLines => {
@@ -230,7 +230,10 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
         Transform::MarkdownLink => {
             let t = text.trim();
             if is_url_token(t) {
-                let label = t.replace('[', "\\[").replace(']', "\\]");
+                let label = t
+                    .replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
                 let dest = t.replace('(', "%28").replace(')', "%29");
                 format!("[{label}]({dest})")
             } else {
@@ -298,9 +301,11 @@ fn words(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
+    // Tracked, not `current.chars().last()`: that rescans the
+    // word per char, quadratic on one very long token.
+    let mut prev: Option<char> = None;
     for (i, &c) in chars.iter().enumerate() {
         if c.is_alphanumeric() {
-            let prev = current.chars().last();
             // camelCase hump, and acronym boundary: "XMLHttp"
             // splits as XML + Http.
             let boundary = match prev {
@@ -314,8 +319,10 @@ fn words(text: &str) -> Vec<String> {
                 out.push(std::mem::take(&mut current));
             }
             current.push(c);
+            prev = Some(c);
         } else if !current.is_empty() {
             out.push(std::mem::take(&mut current));
+            prev = None;
         }
     }
     if !current.is_empty() {
@@ -544,9 +551,14 @@ fn decode_entities(text: &str, strict: bool) -> Result<String, String> {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let Some(semi) = tail.find(';') else {
-            out.push_str(tail);
-            return Ok(out);
+        // A valid body is at most 10 chars, so the ';' must
+        // sit within the first 12 bytes. Searching the whole
+        // tail per '&' is quadratic on "&aaaa...;aaaa...".
+        let window = &tail[..tail.len().min(12)];
+        let Some(semi) = window.find(';') else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
         };
         let body = &tail[1..semi];
         if body.is_empty()
@@ -615,6 +627,15 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         } else {
             // Compare one char each, case-folded. Byte-wise
             // fallback keeps ordering total on UTF-8.
+            if a[i].is_ascii() && b[j].is_ascii() {
+                let ord = a[i].to_ascii_lowercase().cmp(&b[j].to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                i += 1;
+                j += 1;
+                continue;
+            }
             let ca = std::str::from_utf8(&a[i..])
                 .ok()
                 .and_then(|s| s.chars().next());
@@ -667,9 +688,12 @@ fn is_email_token(t: &str) -> bool {
 }
 
 fn extract(text: &str, keep: fn(&str) -> bool) -> Vec<String> {
+    // HashSet dedupe: a linear `contains` scan is quadratic
+    // on a hostile paste of many distinct URLs/emails.
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for tok in tokens(text) {
-        if keep(tok) && !out.iter().any(|o| o == tok) {
+        if keep(tok) && seen.insert(tok) {
             out.push(tok.to_string());
         }
     }
@@ -762,6 +786,16 @@ pub fn json_pretty(text: &str) -> Result<String, String> {
     let mut chars = t.chars().peekable();
     let mut top_done = false;
     while let Some(c) = chars.next() {
+        // Enforce the output cap while generating, not after:
+        // deep nesting plus many elements expands indent
+        // ~100x, so a post-check would allocate far past the
+        // cap before refusing.
+        if out.len() > MAX_TRANSFORM_OUTPUT_BYTES {
+            return Err(format!(
+                "result exceeds {} MiB transform cap",
+                MAX_TRANSFORM_OUTPUT_BYTES / (1024 * 1024)
+            ));
+        }
         if in_string {
             out.push(c);
             if escaped {
@@ -1628,5 +1662,61 @@ mod tests {
             apply(&h.entries[0], Transform::Uppercase).unwrap(),
             "HELLO WORLD"
         );
+    }
+
+    #[test]
+    fn hostile_corpus_never_panics_and_respects_caps() {
+        // Property-style sweep: every transform over hostile
+        // shapes (unicode case-expansion, bidi controls,
+        // unterminated markup/entities/escapes, deep JSON,
+        // long tokens) must return Ok within the output cap
+        // or a clean Err -- never panic, never flood.
+        let corpus: Vec<String> = vec![
+            String::new(),
+            "   \n\t  ".into(),
+            "\u{130}stanbul \u{212a}elvin <SCRIPT>alert(1)</SCRIPT> ok".into(),
+            "<style type=\"text/css\">a{b:c}</style>text<!-- unclosed".into(),
+            "&".repeat(10_000),
+            format!("&{};", "a".repeat(10_000)),
+            "&#x110000; &#0; &unknown; &amp;lt;".into(),
+            "[".repeat(500),
+            "{\"a\":".repeat(200),
+            "%".into(),
+            "%zz %2 %".into(),
+            "\u{202e}evil\u{2066}text\u{1b}[31mred".into(),
+            "a".repeat(100_000),
+            "Word".repeat(25_000),
+            (0..5_000).map(|i| format!("https://example{i}.com/x ")).collect(),
+            "1,000.5 -2.5e-3 1e .5 -.5 999999999999999999999".into(),
+            "\u{1f600} emoji and combining e\u{301} marks".into(),
+            "\u{0}\u{7}\u{1b} controls".into(),
+            "https://example.com/a\\](b)".into(),
+        ];
+        for text in &corpus {
+            for t in Transform::ALL {
+                match apply_text(text, t) {
+                    Ok(out) => assert!(
+                        out.len() <= MAX_TRANSFORM_OUTPUT_BYTES,
+                        "{t:?} exceeded output cap"
+                    ),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_pretty_expansion_refused_during_generation() {
+        // 100-deep nesting with 50k elements: pretty indent
+        // would expand ~100x past the output cap. Refusal
+        // must come from the in-generation guard.
+        let mut text = "[".repeat(100);
+        text.push_str(&"1,".repeat(50_000));
+        text.push('1');
+        text.push_str(&"]".repeat(100));
+        let err = apply_text(&text, Transform::JsonPretty).unwrap_err();
+        assert!(err.contains("transform cap"), "{err}");
+        // Ordinary pretty-printing still works.
+        assert!(apply_text("{\"a\":[1,2]}", Transform::JsonPretty).is_ok());
     }
 }
