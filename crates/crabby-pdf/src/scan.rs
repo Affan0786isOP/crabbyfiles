@@ -1628,8 +1628,25 @@ fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
     let columns = dict_number(parms, "Columns").unwrap_or(1).max(1);
     let colors = dict_number(parms, "Colors").unwrap_or(1).max(1);
     let bpc = dict_number(parms, "BitsPerComponent").unwrap_or(8).max(1);
-    let row_bytes = (columns * colors * bpc).div_ceil(8);
-    let bpp = (colors * bpc).div_ceil(8).max(1);
+    // Hostile /Columns etc. must not overflow the row-size
+    // arithmetic (panic in debug, wrap in release) or make
+    // the PNG branch allocate a `prev` row far larger than
+    // the decoded data itself.
+    let row_bits = columns
+        .checked_mul(colors)
+        .and_then(|n| n.checked_mul(bpc))
+        .ok_or_else(|| "predictor row size overflow".to_string())?;
+    let row_bytes = row_bits.div_ceil(8);
+    if row_bytes > data.len() {
+        return Err(format!(
+            "predictor row of {row_bytes} bytes exceeds {} decoded bytes",
+            data.len()
+        ));
+    }
+    let bpp = colors
+        .checked_mul(bpc)
+        .map(|n| n.div_ceil(8).max(1))
+        .ok_or_else(|| "predictor row size overflow".to_string())?;
     if predictor == 2 {
         // TIFF horizontal differencing.
         if bpc != 8 {
@@ -4053,6 +4070,27 @@ mod tests {
                 .unwrap()
                 .len(),
             10_000
+        );
+    }
+
+    #[test]
+    fn predictor_hostile_row_size_refused_not_overflow() {
+        // /Columns near usize::MAX: checked arithmetic refuses
+        // instead of overflowing (debug panic / release wrap),
+        // and a merely huge row is refused before allocating a
+        // `prev` row larger than the decoded data.
+        let huge = format!(
+            "<< /Predictor 12 /Columns {} /Colors 3 /BitsPerComponent 8 >>",
+            usize::MAX / 2
+        );
+        assert!(apply_predictor(vec![0u8; 16], &huge).is_err());
+        let wide = "<< /Predictor 12 /Columns 1000000 /Colors 1 /BitsPerComponent 8 >>";
+        assert!(apply_predictor(vec![0u8; 16], wide).is_err());
+        // A sane PNG predictor row still decodes.
+        let ok = "<< /Predictor 12 /Columns 2 /Colors 1 /BitsPerComponent 8 >>";
+        assert_eq!(
+            apply_predictor(vec![0, 10, 20, 0, 30, 40], ok).unwrap(),
+            vec![10, 20, 30, 40]
         );
     }
 

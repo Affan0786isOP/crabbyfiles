@@ -785,12 +785,36 @@ pub fn backup_corrupt_sidecar(
 ) -> std::io::Result<Option<PathBuf>> {
     // Streamed copy, not a whole-file read: a sidecar that
     // failed to load for exceeding the size cap must not be
-    // slurped into memory here either.
+    // slurped into memory here either. Non-regular files are
+    // refused from metadata before opening (a planted FIFO
+    // symlink would block the open, a device such as
+    // /dev/zero would stream until the disk fills), and the
+    // copy itself is capped: past the cap the backup fails,
+    // the partial backup is removed and the caller refuses
+    // the save, so the original is still never destroyed.
+    const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+    match std::fs::metadata(sidecar) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "annotations sidecar is not a regular file; refusing to back it up",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
     let mut source = match std::fs::File::open(sidecar) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    if !source.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "annotations sidecar is not a regular file; refusing to back it up",
+        ));
+    }
     for attempt in 0..100u32 {
         let mut name = sidecar.as_os_str().to_os_string();
         if attempt == 0 {
@@ -808,7 +832,20 @@ pub fn backup_corrupt_sidecar(
         }
         match options.open(&backup) {
             Ok(mut file) => {
-                let result = std::io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+                use std::io::Read as _;
+                let result =
+                    std::io::copy(&mut (&mut source).take(MAX_BACKUP_BYTES + 1), &mut file)
+                        .and_then(|copied| {
+                            if copied > MAX_BACKUP_BYTES {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "corrupt sidecar exceeds the backup size cap; \
+                             refusing to overwrite it",
+                                ))
+                            } else {
+                                file.sync_all()
+                            }
+                        });
                 if let Err(e) = result {
                     drop(file);
                     let _ = std::fs::remove_file(&backup);
@@ -1080,6 +1117,10 @@ mod tests {
         // Missing sidecar: nothing to preserve.
         let missing = dir.join("nope.crabby.json");
         assert_eq!(backup_corrupt_sidecar(&missing, 1).unwrap(), None);
+        // Non-regular sidecar (directory; a planted FIFO/device
+        // symlink likewise) is refused before opening, never
+        // streamed into a backup.
+        assert!(backup_corrupt_sidecar(&dir, 1).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
