@@ -33,6 +33,7 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
@@ -313,6 +314,37 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Embedded colour profile summary for one image. Plain
+    /// metadata (profile name/conversion), so `can_read` is
+    /// enough; audited like other reads of file headers.
+    pub fn read_color_profile(
+        &mut self,
+        index: Option<usize>,
+        now: i64,
+    ) -> Result<Option<ColorInfo>, String> {
+        self.read_gate()?;
+        let index = index.unwrap_or(self.gallery.index);
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            return Err(format!("no image with index {index}"));
+        };
+        let mut prefix = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|f| f.take(MAX_EXIF_PREFIX_BYTES).read_to_end(&mut prefix))
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let info = color_info(&prefix);
+        self.log(
+            now,
+            "read_color_profile",
+            format!(
+                "read colour profile of image {index}: {}",
+                info.as_ref().map(|i| i.name.as_str()).unwrap_or("none")
+            ),
+            true,
+            "read-only",
+        );
+        Ok(info)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -356,7 +388,7 @@ impl AgentApi {
                 "Current index, scale, rotation, fit/slideshow",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             info(
                 "read_exif",
@@ -364,6 +396,13 @@ impl AgentApi {
                 p.can_read_exif,
                 false,
                 exif_reason,
+            ),
+            info(
+                "read_color_profile",
+                "Embedded ICC profile name + display conversion",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "next_image",
@@ -1212,6 +1251,7 @@ mod tests {
         let actions = api.actions();
         let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
         assert!(find("list_images").allowed);
+        assert!(find("read_color_profile").allowed);
         assert!(!find("read_exif").allowed);
         assert!(!find("delete_image").allowed);
         assert!(!find("edit_image").allowed && find("edit_image").requires_confirmation);

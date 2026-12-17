@@ -34,6 +34,10 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "BMP"
     } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
         "PPM/PGM"
+    } else if data.starts_with(b"qoif") {
+        "QOI"
+    } else if crate::formats::is_tga(data) {
+        "TGA"
     } else if data.starts_with(b"II*\0")
         || data.starts_with(b"MM\0*")
         || data.starts_with(b"II+\0")

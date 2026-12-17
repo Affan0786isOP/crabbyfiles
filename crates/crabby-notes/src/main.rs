@@ -48,10 +48,10 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown_with_attachments, export_note_markdown,
-    export_notebook_markdown_with_attachments, link_summary, load_store, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
-    restore_revision_rewriting_links, rewrite_inbound_links, save_store, slugify, EditorBuffer, Id,
-    Resolution, SearchIndex, Span, Store, View,
+    export_notebook_markdown_with_attachments, import_markdown_dir_with_attachments, link_summary,
+    load_store, now_unix, orphan_notes, outgoing_links, parse_markdown, related_notes,
+    relative_date, rename_note, restore_revision_rewriting_links, rewrite_inbound_links,
+    save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -1075,6 +1075,21 @@ impl App {
                 self.sync_buffers();
                 self.status = "Ranked search: snippet and score on each card.".into();
             }
+            Some("import") => {
+                self.panel = Some(Panel::Library);
+                self.status =
+                    "Import reads crabby-notes-import/ beside the store, attachments included."
+                        .into();
+            }
+            Some("search-filters") => {
+                self.query = "is:pinned has:attachment".into();
+                self.focus = Focus::Search;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.sync_buffers();
+                self.status =
+                    "Field filters: is:pinned, has:attachment, before:/after: dates.".into();
+            }
             Some("tag") => {
                 self.focus = Focus::Tag;
                 self.tag_input = "release".into();
@@ -1357,6 +1372,54 @@ impl App {
                     None => {
                         self.status =
                             "Open a notebook (or select a filed note) to export it.".into()
+                    }
+                }
+            }
+            "import-dir" => {
+                // Import folder beside the store file (cwd in
+                // demo): drop an export folder's .md files (plus
+                // attachments/) into crabby-notes-import/.
+                let base = self
+                    .store_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let dir = base.join("crabby-notes-import");
+                if !dir.is_dir() {
+                    self.status = format!(
+                        "No import folder yet: create {} and put .md files in it, then Import again.",
+                        dir.display());
+                } else {
+                    match import_markdown_dir_with_attachments(&mut self.store, &dir, &base, now) {
+                        Ok(report) if report.note_ids.is_empty() => {
+                            self.status = format!("No .md files found in {}.", dir.display());
+                        }
+                        Ok(report) => {
+                            let msg = format!(
+                                "Imported {} notes and {} attachment files from {}{}",
+                                report.note_ids.len(),
+                                report.attachments_copied.len(),
+                                dir.display(),
+                                if report.attachments_missing.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " ({} attachment files missing)",
+                                        report.attachments_missing.len()
+                                    )
+                                }
+                            );
+                            self.view = View::All;
+                            self.query.clear();
+                            self.selected = report.note_ids.first().copied();
+                            self.buf_note = None;
+                            self.after_change(msg);
+                            self.selected = report.note_ids.first().copied();
+                            self.buf_note = None;
+                            self.sync_buffers();
+                            self.panel = Some(Panel::Library);
+                        }
+                        Err(e) => self.status = format!("Import failed: {e}"),
                     }
                 }
             }
@@ -1786,6 +1849,7 @@ impl App {
                             || id.starts_with("goto:")
                             || id == "export-all"
                             || id == "export-notebook"
+                            || id == "import-dir"
                     })
                     .unwrap_or(false);
                 if bg.contains(pt) && !on_panel_control {
@@ -1973,6 +2037,7 @@ fn panel_label(app: &App, id: &str) -> String {
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
         "export-notebook" => "Export notebook live notes as markdown".into(),
+        "import-dir" => "Import markdown notes from crabby-notes-import folder".into(),
         _ => {
             if let Some(rest) = id.strip_prefix("rev-") {
                 if let Some((action, n)) = rest.split_once(':') {
@@ -2699,7 +2764,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
     if app.query.is_empty() {
         text.draw(
             p,
-            "Search notes, #tags…",
+            "Search notes, #tags, is:pinned…",
             sr.x() + 38.0,
             sr.center().y + 4.5,
             13.0,
@@ -3682,10 +3747,21 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 false,
             );
             y += 50.0;
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 38.0),
+                "Import notes (.md)",
+                "import-dir".into(),
+                pal,
+                false,
+            );
+            y += 50.0;
             text.draw(
                 p,
                 &text.fit(
-                    "Notebook export: live notes only; single-note export is in the toolbar.",
+                    "Import reads crabby-notes-import/ beside the store; notebook export is live notes only.",
                     11.5,
                     inner_w,
                 ),
@@ -4094,7 +4170,7 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo]
   --help           This text
 
 In the window: click views/notebooks/tags and notes, tick
-checkboxes, type in search for full-text search (#tag filters,\n\"quoted phrases\", -exclusions),
+checkboxes, type in search for full-text search (#tag, is:pinned,\nhas:attachment, before:/after: dates, \"phrases\", -exclusions),
 Ctrl+N new note, Ctrl+D duplicate, Ctrl+F search, Ctrl+S save,
 Up/Down move in the list, Delete trashes the selected note
 (permanent delete needs a confirming second click). Click the
@@ -4105,7 +4181,7 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
- library|export|export-notebook|search|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
+ library|export|export-notebook|import|search|search-filters|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
 tag-view|unfiled|new-note
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
@@ -4891,6 +4967,44 @@ mod gui_wiring_tests {
         app.selected = None;
         app.panel_action("export-notebook");
         assert!(app.status.contains("Open a notebook"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_action_reads_import_folder_with_attachments() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-gui-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = demo_app();
+        app.store_path = Some(dir.join("store.txt"));
+        // No folder yet: honest instructions, nothing imported.
+        let before = app.store.notes.len();
+        app.panel_action("import-dir");
+        assert!(
+            app.status.contains("No import folder yet"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.store.notes.len(), before);
+        let imp = dir.join("crabby-notes-import");
+        std::fs::create_dir_all(imp.join("attachments")).unwrap();
+        std::fs::write(imp.join("attachments/chart.png"), b"png-bytes").unwrap();
+        std::fs::write(imp.join("imported.md"),
+            "---\ntitle: \"Imported note\"\nattachment: \"attachments/chart.png\" (9 bytes, image/png)\n---\n\nhello\n").unwrap();
+        app.panel_action("import-dir");
+        assert!(
+            app.status
+                .starts_with("Imported 1 notes and 1 attachment files"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.store.notes.len(), before + 1);
+        assert!(dir.join("attachments/chart.png").is_file());
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert_eq!(selected.title, "Imported note");
+        assert_eq!(selected.attachments.len(), 1);
+        assert!(selected.attachments[0].sha256_hex.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

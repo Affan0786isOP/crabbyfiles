@@ -38,7 +38,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
-    crc32, create_contained_dir, deflate, inflate_consumed_capped, open_contained_file,
+    crc32, create_contained_dir, deflate_level, inflate_consumed_capped, open_contained_file,
     prepare_dest, safe_join, ArchiveError, ExtractionBudget, ExtractionLimits, ExtractionReport,
     MtimeRestorer, Result,
 };
@@ -1056,11 +1056,22 @@ pub fn gunzip_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
 }
 
 pub fn gzip(data: &[u8], mtime: u32, filename: Option<&str>) -> Vec<u8> {
+    gzip_level(data, mtime, filename, 6)
+}
+
+/// [`gzip`] at a DEFLATE effort level (see
+/// [`crate::archive::deflate_level`]); XFL marks level 9 / 1
+/// the way zlib does.
+pub fn gzip_level(data: &[u8], mtime: u32, filename: Option<&str>, level: u8) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0x1F, 0x8B, 8]);
     out.push(if filename.is_some() { 0x08 } else { 0 });
     out.extend_from_slice(&mtime.to_le_bytes());
-    out.push(0); // XFL
+    out.push(match level {
+        9.. => 2,
+        0..=1 => 4,
+        _ => 0,
+    }); // XFL
     out.push(255); // OS = unknown
     if let Some(name) = filename {
         // Header strings are Latin-1; replace anything outside it.
@@ -1073,7 +1084,7 @@ pub fn gzip(data: &[u8], mtime: u32, filename: Option<&str>) -> Vec<u8> {
         }
         out.push(0);
     }
-    out.extend_from_slice(&deflate(data));
+    out.extend_from_slice(&deflate_level(data, level));
     out.extend_from_slice(&crc32(data).to_le_bytes());
     out.extend_from_slice(&((data.len() as u64 % (1u64 << 32)) as u32).to_le_bytes());
     out

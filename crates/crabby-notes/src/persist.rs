@@ -595,6 +595,74 @@ pub struct ImportedNote {
     /// is used, as before.
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
+    /// Attachment records from `attachment:` front-matter lines
+    /// (the form [`export_note_markdown`] writes). Files are
+    /// copied/registered by
+    /// [`import_markdown_dir_with_attachments`]; a plain
+    /// [`import_into`] registers the metadata only.
+    pub attachments: Vec<ImportedAttachment>,
+}
+
+/// One `attachment:` front-matter record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedAttachment {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub mime: String,
+}
+
+/// Parse `"path" (123 bytes, image/png)` (exporter form).
+/// Anything else is `None` — a malformed line never invents an
+/// attachment.
+fn parse_attachment_line(value: &str) -> Option<ImportedAttachment> {
+    let value = value.trim();
+    if !value.starts_with('"') {
+        return None;
+    }
+    let mut end = None;
+    let mut chars = value.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => {
+                end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    let relative_path = yaml_unquote(&value[..=end]);
+    if relative_path.is_empty() {
+        return None;
+    }
+    let rest = value[end + 1..]
+        .trim()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let (size, mime) = rest.split_once(',')?;
+    let size_bytes: u64 = size.trim().strip_suffix(" bytes")?.trim().parse().ok()?;
+    let mime = mime.trim();
+    // Strict token/token: the exporter writes mime back into
+    // front matter unquoted, so anything else is malformed.
+    let mime_ok = mime.split_once('/').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && !b.contains('/')
+            && mime
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-/".contains(c))
+    });
+    if !mime_ok {
+        return None;
+    }
+    Some(ImportedAttachment {
+        relative_path,
+        size_bytes,
+        mime: mime.to_string(),
+    })
 }
 
 /// Parse an RFC 3339 UTC timestamp (`2023-11-14T22:13:20Z`,
@@ -647,6 +715,7 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
     let mut archived = false;
     let mut created_at = None;
     let mut updated_at = None;
+    let mut attachments: Vec<ImportedAttachment> = Vec::new();
     let mut body = text;
 
     if let Some(rest) = text
@@ -680,6 +749,16 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                     "updated_at" => updated_at = parse_epoch(value).or(updated_at),
                     "created" => created_at = created_at.or_else(|| parse_rfc3339_utc(value)),
                     "updated" => updated_at = updated_at.or_else(|| parse_rfc3339_utc(value)),
+                    "attachment" => {
+                        if let Some(att) = parse_attachment_line(value) {
+                            if !attachments
+                                .iter()
+                                .any(|a| a.relative_path == att.relative_path)
+                            {
+                                attachments.push(att);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -718,6 +797,7 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
         archived,
         created_at,
         updated_at,
+        attachments,
     }
 }
 
@@ -738,6 +818,25 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     store.set_pinned(id, imported.pinned);
     if imported.archived {
         store.set_archived(id, true, now);
+    }
+    // Register attachment metadata (files themselves are copied
+    // by import_markdown_dir_with_attachments; hash is filled
+    // there from the copied bytes).
+    for att in &imported.attachments {
+        let file_name = att
+            .relative_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&att.relative_path);
+        if let Some(att_id) =
+            store.add_attachment(id, file_name, att.size_bytes, None, &att.relative_path, now)
+        {
+            if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
+                if let Some(rec) = note.attachments.iter_mut().find(|a| a.id == att_id) {
+                    rec.mime = att.mime.clone();
+                }
+            }
+        }
     }
     // Restore the exported timestamps last, after the mutations
     // above bumped `updated_at` to the import time. A lone
@@ -981,6 +1080,165 @@ pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Ve
         ));
     }
     Ok(ids)
+}
+
+/// What an import-with-attachments run did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub note_ids: Vec<Id>,
+    pub attachments_copied: Vec<PathBuf>,
+    /// Recorded paths not copied: missing in the import folder,
+    /// unsafe (absolute/`..`), size mismatch vs front matter, or
+    /// a different file already at the destination (never
+    /// overwritten). The note still imports; its attachment
+    /// record stays, hashless, so the audit can flag it.
+    pub attachments_missing: Vec<String>,
+}
+
+/// Read `root/rel` only if every component below `root` is a
+/// real directory (never a symlink) and the final file is a
+/// regular file of exactly `size` bytes. A planted symlink in
+/// an import folder must not pull bytes from outside it, and
+/// the size check runs on metadata before any bytes are read.
+fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Option<Vec<u8>> {
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        cur.push(comp.as_os_str());
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if comps.peek().is_some() {
+            if !meta.is_dir() {
+                return None;
+            }
+        } else if !meta.is_file() || meta.len() != size {
+            return None;
+        }
+    }
+    std::fs::read(&cur).ok().filter(|b| b.len() as u64 == size)
+}
+
+/// Place `bytes` at `root/rel` without ever following a symlink
+/// below `root` or overwriting: an existing regular file is
+/// kept only if byte-identical; a new file is created with
+/// `create_new` under real (non-symlink) parent directories.
+fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    // The root itself is the caller's chosen store folder;
+    // only components below it are symlink-checked.
+    if std::fs::create_dir_all(root).is_err() {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        cur.push(comp.as_os_str());
+        let last = comps.peek().is_none();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                if last {
+                    return meta.is_file()
+                        && meta.len() == bytes.len() as u64
+                        && std::fs::read(&cur).map(|b| b == bytes).unwrap_or(false);
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(_) if !last => {
+                if std::fs::create_dir(&cur).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => {
+                let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cur)
+                else {
+                    return false;
+                };
+                return f.write_all(bytes).is_ok();
+            }
+        }
+    }
+    false
+}
+
+/// Like [`import_markdown_dir`], and copy each imported note's
+/// recorded attachment files from `dir` to the same relative
+/// path under `dest_root` (the folder the store file lives in),
+/// filling in SHA-256 from the copied bytes. Shared files copy
+/// once; an identical destination is kept and hashed, a
+/// differing one is never overwritten.
+pub fn import_markdown_dir_with_attachments(
+    store: &mut Store,
+    dir: &Path,
+    dest_root: &Path,
+    now: i64,
+) -> Result<ImportReport> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+            .unwrap_or(false);
+        if is_md && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut report = ImportReport::default();
+    let mut done: HashSet<PathBuf> = HashSet::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path)?;
+        let fallback = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled note")
+            .replace(['-', '_'], " ");
+        let imported = parse_imported_markdown(&text, &fallback);
+        let recorded = imported.attachments.clone();
+        let id = import_into(store, imported, now);
+        report.note_ids.push(id);
+        for att in &recorded {
+            let Some(rel) = safe_attachment_rel(&att.relative_path) else {
+                report.attachments_missing.push(att.relative_path.clone());
+                continue;
+            };
+            let dest = dest_root.join(&rel);
+            let Some(bytes) = read_attachment_source(dir, &rel, att.size_bytes) else {
+                report.attachments_missing.push(att.relative_path.clone());
+                continue;
+            };
+            let hash = crate::attachments::sha256_hex(&bytes);
+            let dest_ok = place_attachment_dest(dest_root, &rel, &bytes);
+            if !dest_ok {
+                report.attachments_missing.push(att.relative_path.clone());
+                continue;
+            }
+            if done.insert(rel) {
+                report.attachments_copied.push(dest);
+            }
+            if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
+                if let Some(rec) = note
+                    .attachments
+                    .iter_mut()
+                    .find(|a| a.relative_path == att.relative_path)
+                {
+                    rec.sha256_hex = Some(hash);
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1356,6 +1614,91 @@ mod tests {
         .unwrap();
         assert_eq!(report, ExportReport::default());
         assert!(!missing_dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_copies_attachments_and_reports_gaps() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-imp-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("export");
+        let dest = root.join("store");
+        std::fs::create_dir_all(src.join("attachments")).unwrap();
+        std::fs::write(src.join("attachments/chart.png"), b"png-bytes").unwrap();
+        // Exporter-form front matter: one good, one missing, one unsafe, one malformed.
+        std::fs::write(src.join("with-chart.md"),
+            "---\ntitle: \"With chart\"\nattachment: \"attachments/chart.png\" (9 bytes, image/png)\nattachment: \"attachments/gone.pdf\" (3 bytes, application/pdf)\nattachment: \"../evil.txt\" (3 bytes, text/plain)\nattachment: not-a-record\n---\n\n![c](attachments/chart.png)\n").unwrap();
+        let mut store = Store::new();
+        let report = import_markdown_dir_with_attachments(&mut store, &src, &dest, 100).unwrap();
+        assert_eq!(report.note_ids.len(), 1);
+        assert_eq!(
+            report.attachments_copied,
+            vec![dest.join("attachments/chart.png")]
+        );
+        assert_eq!(
+            report.attachments_missing,
+            vec![
+                "attachments/gone.pdf".to_string(),
+                "../evil.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            std::fs::read(dest.join("attachments/chart.png")).unwrap(),
+            b"png-bytes"
+        );
+        assert!(!root.join("evil.txt").exists());
+        let note = store.note(report.note_ids[0]).unwrap();
+        assert_eq!(note.attachments.len(), 3);
+        let chart = &note.attachments[0];
+        assert_eq!(chart.mime, "image/png");
+        assert_eq!(
+            chart.sha256_hex.as_deref(),
+            Some(crate::attachments::sha256_hex(b"png-bytes").as_str())
+        );
+        assert!(note.attachments[1].sha256_hex.is_none());
+        // Differing destination is never overwritten; size mismatch is missing.
+        std::fs::write(dest.join("attachments/chart.png"), b"different!").unwrap();
+        let mut store2 = Store::new();
+        let again = import_markdown_dir_with_attachments(&mut store2, &src, &dest, 200).unwrap();
+        assert!(again.attachments_copied.is_empty());
+        assert!(again
+            .attachments_missing
+            .contains(&"attachments/chart.png".to_string()));
+        assert_eq!(
+            std::fs::read(dest.join("attachments/chart.png")).unwrap(),
+            b"different!"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_symlinked_attachment_paths() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-imp-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("export");
+        let dest = root.join("store");
+        std::fs::create_dir_all(src.join("attachments")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        // Source symlink pointing outside the import folder.
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), src.join("attachments/leak.txt"))
+            .unwrap();
+        // Destination symlink pointing outside the store root.
+        std::fs::create_dir_all(dest.join("attachments")).unwrap();
+        std::os::unix::fs::symlink(root.join("victim.txt"), dest.join("attachments/plant.txt"))
+            .unwrap();
+        std::fs::write(src.join("attachments/plant.txt"), b"planted").unwrap();
+        std::fs::write(src.join("n.md"),
+            "---\ntitle: \"N\"\nattachment: \"attachments/leak.txt\" (6 bytes, text/plain)\nattachment: \"attachments/plant.txt\" (7 bytes, text/plain)\n---\n\nbody\n").unwrap();
+        let mut store = Store::new();
+        let report = import_markdown_dir_with_attachments(&mut store, &src, &dest, 100).unwrap();
+        assert!(report.attachments_copied.is_empty(), "{report:?}");
+        assert_eq!(report.attachments_missing.len(), 2);
+        assert!(!dest.join("attachments/leak.txt").exists());
+        assert!(!root.join("victim.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
