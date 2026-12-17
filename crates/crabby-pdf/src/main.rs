@@ -6051,7 +6051,13 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
         return;
     }
 
-    if app.tab == SidebarTab::Outline && !app.search_open {
+    // Outline keyboard nav only when focus is not on a
+    // toolbar/tab control (Enter there must activate it).
+    let outline_keys = app
+        .a11y
+        .focused_id()
+        .is_none_or(|id| id.starts_with("outline:"));
+    if app.tab == SidebarTab::Outline && !app.search_open && outline_keys {
         let rows = outline_visible_rows(app);
         if !rows.is_empty() {
             app.outline_focus = app.outline_focus.min(rows.len() - 1);
@@ -6266,13 +6272,13 @@ mod gui_wiring_tests {
         let id = app.annotations.items[1].id;
         assert_eq!(app.dialog, Dialog::Note(id));
         app.note_draft = "Margin thought".into();
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(matches!(
             &app.annotations.items[1].kind,
             AnnotationKind::FreeText { text, .. } if text == "Margin thought"
         ));
         // Strikeout via Ctrl+K.
-        handle_key(&mut app, Key::Char('k'), true, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Char('k'), true, false, false, 1280.0, 800.0);
         assert_eq!(app.tool, Tool::Strikeout);
         app.drag_start = Some(start);
         mouse_up(&mut app, end.x, end.y, 1280.0, 800.0);
@@ -6303,15 +6309,15 @@ mod gui_wiring_tests {
         assert_eq!(sem.len(), 5);
         assert_eq!(sem[0].1, "outline-0");
         // Keyboard: Down to child, Up back, Left collapses.
-        handle_key(&mut app, Key::Down, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
         assert_eq!(app.outline_focus, 1);
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert_eq!(app.view.page, 0);
-        handle_key(&mut app, Key::Up, false, false, 1280.0, 800.0);
-        handle_key(&mut app, Key::Left, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Left, false, false, false, 1280.0, 800.0);
         assert_eq!(outline_visible_rows(&app).len(), 3);
         // Right re-expands; chevron click collapses again.
-        handle_key(&mut app, Key::Right, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
         assert_eq!(outline_visible_rows(&app).len(), 5);
         let rect = outline_row_rect(0, app.sidebar_scroll);
         sidebar_click(
