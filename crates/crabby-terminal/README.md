@@ -28,7 +28,19 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 
 - `+ PowerShell` / `+ bash` buttons, `+` for the default profile
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
-  Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
+  Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close.
+  At most 64 tabs (each is a live PTY): opening another at the
+  cap is refused before spawning, with a status-bar notice, and
+  session restore likewise respawns at most 64. When tabs no
+  longer fit, they shrink to a 104px minimum and then the tab
+  bar windows between earlier/later overflow buttons (hidden
+  counts in their accessible names); the `+` button always
+  stays reachable and Ctrl+Tab still cycles every tab. OSC
+  titles are sanitized at the display boundary (controls, bidi
+  overrides/isolates, zero-width marks stripped, whitespace
+  collapsed, 128-char cap) for the tab label, accessible
+  names, pane headers and the OS window title, which follows
+  the focused pane.
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
 - Ctrl+Shift+F find in scrollback + live screen: smart-case by
   default (lowercase query = case-insensitive), Aa toggle /
@@ -47,8 +59,14 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   tabular output; short lines extract as empty rows so the
   rectangle's line count and alignment survive, and the status
   bar reports the block's lines × columns on release and on
-  copy. Double-click selects a word/path/flag, Ctrl+Shift+C
-  copies to the OS clipboard, Ctrl+Shift+V pastes.
+  copy. Double-click selects a word/path/flag (POSIX and
+  Windows paths, `user@host:path`, `--flag=value`, `$HOME/bin`;
+  trailing sentence `.`/`:` trimmed), Ctrl+Shift+C copies to
+  the OS clipboard, Ctrl+Shift+V pastes. Copy extraction is
+  bounded (lines/columns/bytes caps far above grid size) so
+  hostile coordinates cannot allocate without limit, and a
+  paste warning fires for any newline that would submit a
+  non-blank line, including a single trailing one.
   **Bracketed paste** (DECSET/DECRST 2004, tracked per pane by
   the VT grid): when the foreground program enabled it, the
   paste is wrapped in `ESC[200~` … `ESC[201~` so it is inserted
@@ -123,7 +141,8 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
-  regions, alternate screen, OSC title (tab label follows it).
+  regions, alternate screen, OSC title (sanitized tab label /
+  window title follow it; see above).
 - **Sixel graphics** (`DCS ... q`, in the shared VT grid so the
   embedded CrabbyFiles pane renders them too): palette
   definitions in RGB and HLS, raster attributes (declared size;
@@ -205,7 +224,25 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   while this crate stays isolated from the app crate. Follow-up:
   extract it to `crates/terminal-core` shared by both.
 - The PTY layer (`src/session.rs`) is profile-aware (program+args),
-  adapted from the embedded pane's fixed-shell spawn.
+  adapted from the embedded pane's fixed-shell spawn. Session
+  hardening: geometry clamps to 1024x512 cells; PTY output is a
+  bounded channel drained at most 1 MiB per poll, so a flooding
+  program (`yes`) backpressures instead of growing memory or
+  freezing a frame; input queues (4 MiB cap, paste truncated at
+  1 MiB) behind a non-blocking Unix master, so typing/pasting
+  into a child that stopped reading never stalls the UI
+  (Windows ConPTY writes are still blocking — overlapped writer
+  is future work). A scrolled-up viewport stays anchored to the
+  same lines as output arrives and snaps to the live screen when
+  scrollback is cleared; shell-integration marks re-anchor when
+  scrollback trims. OSC scanning is linear-time under hostile
+  output, carries sequences split across read chunks, and only
+  adopts absolute, control-free OSC 7 cwds; OSC titles are
+  control-stripped and capped before reaching tab labels.
+  Modified keys encode xterm-style (Ctrl+Right = `CSI 1;5C`,
+  Alt = ESC prefix); Meta combos stay with the app. A restored
+  cwd that no longer exists falls back to its nearest existing
+  ancestor instead of silently spawning elsewhere.
 - Verified: unit tests (profiles incl. Windows candidate order,
   tab close/cycle semantics, missing-profile tab), a real bash PTY
   round-trip test, `x86_64-pc-windows-gnu` check, headless
@@ -230,11 +267,16 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 explicit permissions, confirmation, audit; library only, no
 MCP/network transport). Default grant is read-only tab
 metadata. Screen text/titles/cwd need the separate
-`can_read_output` grant (audited, counts only in the audit).
-Opening a shell tab or running a program needs the separate
-`can_execute` grant plus explicit confirmation on every
-call; `run_argv` spawns one program directly with an argv
-array — there is no shell-string or keystroke-input verb,
-and shells/interpreters/exec-wrappers are refused as the
-program. See `actions()` for the full catalog, including
-honestly unavailable verbs.
+`can_read_output` grant on top of `can_read` (audited, counts
+only in the audit; control characters are stripped from
+returned titles/cwd/screen text). Opening a shell tab or
+running a program needs the separate `can_execute` grant
+plus explicit confirmation on every call, and spawning
+refuses past 64 tabs; `run_argv` spawns one program directly
+with an argv array (on Unix a bare name is pinned to the
+executable PATH entry checked) — there is no shell-string or
+keystroke-input verb, and shells/interpreters/exec-wrappers
+(including `.com`/script-extension and versioned spellings)
+are refused as the program. The audit trail is bounded at
+1024 entries with a dropped count. See `actions()` for the
+full catalog, including honestly unavailable verbs.

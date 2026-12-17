@@ -48,8 +48,12 @@
 //!   total-size-capped so a self-referencing or fan-out form
 //!   cannot hang or blow up extraction; a form past a cap is
 //!   skipped, never half-faked. Optional-content (layer)
-//!   visibility is not evaluated: text in a hidden layer
-//!   extracts like visible text (same for page content).
+//!   visibility is evaluated under the catalog default
+//!   configuration (see [`crate::optional_content`]): text in
+//!   a hidden `/OC … BDC … EMC` sequence, or in a Form
+//!   XObject whose `/OC` entry is hidden, is excluded from
+//!   both flat and layout extraction, exactly as rendering
+//!   excludes it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -106,6 +110,13 @@ pub struct Scan {
     /// fully readable document, it just breaks fast-web-view
     /// byte-range readers. See [`crate::linearized`].
     pub linearization: Option<crate::linearized::Linearization>,
+    /// Optional-content (layer) model from the catalog
+    /// `/OCProperties`: registered groups with their
+    /// default-configuration visibility, and warnings for
+    /// unsupported/malformed visibility expressions. Hidden
+    /// layer text is already excluded from `page_texts` and
+    /// `page_runs`. See [`crate::optional_content`].
+    pub optional_content: crate::optional_content::OptionalContent,
 }
 
 struct Object {
@@ -114,6 +125,15 @@ struct Object {
 }
 
 pub fn scan(data: &[u8]) -> Scan {
+    scan_with_overrides(data, &[])
+}
+
+/// [`scan`] with Layers-panel session overrides applied to
+/// the optional-content model before page text extraction,
+/// so extracted text/runs reflect the toggled visibility.
+/// Overrides for unregistered/locked/intent-exempt groups
+/// are refused by the model and simply have no effect.
+pub fn scan_with_overrides(data: &[u8], overrides: &[(u32, bool)]) -> Scan {
     let mut parsed = parse_document(data);
     let objects = &parsed.objects;
     let mut out = Scan {
@@ -142,6 +162,13 @@ pub fn scan(data: &[u8]) -> Scan {
     let Some((_, catalog)) = catalog else {
         return out;
     };
+    out.optional_content =
+        crate::optional_content::OptionalContent::from_catalog(&catalog.dict, &|num| {
+            objects.get(&num).map(|o| o.dict.clone())
+        });
+    for (object, on) in overrides {
+        out.optional_content.set_override(*object, Some(*on));
+    }
     if out.title.is_none() {
         // Some producers put Title on the catalog-adjacent Info
         // only; nothing else sensible to fall back to here.
@@ -172,14 +199,18 @@ pub fn scan(data: &[u8]) -> Scan {
         }
     }
 
+    // Take the model out while pages accumulate evaluation
+    // warnings into it, then put it back.
+    let optional_content = std::mem::take(&mut out.optional_content);
     for page_obj in &out.page_objects {
         let (text, runs) = objects
             .get(page_obj)
-            .map(|o| page_text_and_runs(*page_obj, o, objects))
+            .map(|o| page_text_and_runs(*page_obj, o, objects, &optional_content))
             .unwrap_or_default();
         out.page_texts.push(text);
         out.page_runs.push(runs);
     }
+    out.optional_content = optional_content;
     out
 }
 
@@ -1562,6 +1593,7 @@ fn page_text_and_runs(
     page_num: u32,
     page: &Object,
     objects: &HashMap<u32, Object>,
+    optional_content: &crate::optional_content::OptionalContent,
 ) -> (String, Vec<crate::extract::TextRun>) {
     let mut refs = dict_ref_list(&page.dict, "Contents");
     if refs.is_empty() {
@@ -1580,7 +1612,7 @@ fn page_text_and_runs(
             }
         }
     }
-    let resources = page_resources(page_num, page, objects);
+    let resources = page_resources(page_num, page, objects, optional_content);
     let mut out = String::new();
     let mut budget = MAX_FORM_EXPANSION_BYTES;
     extract_content(
@@ -1588,6 +1620,7 @@ fn page_text_and_runs(
         &resources,
         &resources,
         objects,
+        optional_content,
         0,
         &mut Vec::new(),
         &mut budget,
@@ -1603,18 +1636,32 @@ fn page_text_and_runs(
     let mut resolve = |enclosing: Option<u32>, name: &str| {
         let scope = match enclosing {
             None => page_res.clone(),
-            Some(id) => page_res.for_form(&objects.get(&id)?.dict, objects),
+            Some(id) => page_res.for_form(&objects.get(&id)?.dict, objects, optional_content),
         };
         let (num, dict, decoded) = resolve_form(name, &scope, objects)?;
-        let form_resources = page_res.for_form(&dict, objects);
+        let form_resources = page_res.for_form(&dict, objects, optional_content);
+        let hidden = !optional_content
+            .visibility_of_dict_oc_entry(&dict, &|n| objects.get(&n).map(|o| o.dict.clone()));
         Some(crate::extract::ResolvedForm {
             id: num,
             content: decoded,
             fonts: form_resources.fonts,
             matrix: form_matrix(&dict, objects),
+            properties: form_resources.properties,
+            hidden,
         })
     };
-    let runs = crate::extract::extract_runs_with_forms(&content, &resources.fonts, &mut resolve);
+    let runs = crate::extract::extract_runs_with_optional_content(
+        &content,
+        &resources.fonts,
+        &resources.properties,
+        &mut resolve,
+        &mut |dict| {
+            optional_content.visibility_of_property_dict_text(dict, &|n| {
+                objects.get(&n).map(|o| o.dict.clone())
+            })
+        },
+    );
     (out.trim().to_string(), runs)
 }
 
@@ -1679,13 +1726,24 @@ struct TextResources {
     fonts: HashMap<String, crate::cmap::ToUnicode>,
     font_names: HashSet<String>,
     xobjects: HashMap<String, u32>,
+    /// `/Properties` marked-content visibility verdicts
+    /// (optional-content groups/memberships evaluated under
+    /// the default configuration). `property_names` tracks
+    /// every defined name for shadowing, like `font_names`.
+    properties: HashMap<String, bool>,
+    property_names: HashSet<String>,
 }
 
 impl TextResources {
     /// Merge one dict's `/Resources` (page, page-tree node or
     /// form dict) into `self`; names already present win, so
     /// callers merge closest-first.
-    fn merge_resources(&mut self, dict: &str, objects: &HashMap<u32, Object>) {
+    fn merge_resources(
+        &mut self,
+        dict: &str,
+        objects: &HashMap<u32, Object>,
+        optional_content: &crate::optional_content::OptionalContent,
+    ) {
         if let Some(font_dict) = resources_category_dict(dict, objects, "Font") {
             for (name, font_dict_text) in font_entries(&font_dict, objects) {
                 if !self.font_names.insert(name.clone()) {
@@ -1701,6 +1759,20 @@ impl TextResources {
                 self.xobjects.entry(name).or_insert(num);
             }
         }
+        if let Some(prop_dict) = resources_category_dict(dict, objects, "Properties") {
+            if let Some(crate::optional_content::Value::Dict(entries)) =
+                crate::optional_content::parse_value(&prop_dict)
+            {
+                for (name, value) in entries {
+                    if !self.property_names.insert(name.clone()) {
+                        continue;
+                    }
+                    let visible = optional_content
+                        .visibility_of_value(&value, &|n| objects.get(&n).map(|o| o.dict.clone()));
+                    self.properties.insert(name, visible);
+                }
+            }
+        }
     }
 
     /// Resources for entering a Form XObject, called on the
@@ -1709,9 +1781,14 @@ impl TextResources {
     /// `/Resources` at all uses the page's, per ISO 32000
     /// \u{00a7}8.10.1 — notably not an enclosing form's, whose
     /// same-named fonts must not leak into a nested form).
-    fn for_form(&self, form_dict: &str, objects: &HashMap<u32, Object>) -> TextResources {
+    fn for_form(
+        &self,
+        form_dict: &str,
+        objects: &HashMap<u32, Object>,
+        optional_content: &crate::optional_content::OptionalContent,
+    ) -> TextResources {
         let mut out = TextResources::default();
-        out.merge_resources(form_dict, objects);
+        out.merge_resources(form_dict, objects, optional_content);
         for (name, cmap) in &self.fonts {
             if !out.font_names.contains(name) {
                 out.fonts.insert(name.clone(), cmap.clone());
@@ -1721,6 +1798,13 @@ impl TextResources {
         for (name, num) in &self.xobjects {
             out.xobjects.entry(name.clone()).or_insert(*num);
         }
+        for (name, visible) in &self.properties {
+            if !out.property_names.contains(name) {
+                out.properties.insert(name.clone(), *visible);
+            }
+        }
+        out.property_names
+            .extend(self.property_names.iter().cloned());
         out
     }
 }
@@ -1777,13 +1861,18 @@ fn xobject_entries(xobj_dict: &str) -> Vec<(String, u32)> {
 /// inline dict, and a font entry may itself be inline. Font
 /// dictionaries inside object streams resolve through the same
 /// object map as everything else.
-fn page_resources(page_num: u32, page: &Object, objects: &HashMap<u32, Object>) -> TextResources {
+fn page_resources(
+    page_num: u32,
+    page: &Object,
+    objects: &HashMap<u32, Object>,
+    optional_content: &crate::optional_content::OptionalContent,
+) -> TextResources {
     let mut resources = TextResources::default();
     let mut visited: HashSet<u32> = HashSet::new();
     visited.insert(page_num);
     let mut dict = page.dict.clone();
     for _ in 0..32 {
-        resources.merge_resources(&dict, objects);
+        resources.merge_resources(&dict, objects, optional_content);
         match dict_ref(&dict, "Parent") {
             Some(parent) if visited.insert(parent) => match objects.get(&parent) {
                 Some(obj) => dict = obj.dict.clone(),
@@ -1984,7 +2073,7 @@ pub fn extract_text_with_fonts(
     let resources = TextResources {
         fonts: fonts.clone(),
         font_names: fonts.keys().cloned().collect(),
-        xobjects: HashMap::new(),
+        ..TextResources::default()
     };
     let mut out = String::new();
     let mut budget = 0;
@@ -1993,6 +2082,7 @@ pub fn extract_text_with_fonts(
         &resources,
         &resources,
         &HashMap::new(),
+        &crate::optional_content::OptionalContent::default(),
         0,
         &mut Vec::new(),
         &mut budget,
@@ -2026,6 +2116,7 @@ fn extract_content(
     resources: &TextResources,
     page_resources: &TextResources,
     objects: &HashMap<u32, Object>,
+    optional_content: &crate::optional_content::OptionalContent,
     depth: usize,
     stack: &mut Vec<u32>,
     budget: &mut usize,
@@ -2042,6 +2133,9 @@ fn extract_content(
         Word(String),
         Open,
         Close,
+        /// Inline dictionary operand (marked-content
+        /// property list), latin-1 text.
+        Dict(String),
     }
     let mut toks: Vec<Tok> = Vec::new();
     let mut i = 0;
@@ -2052,6 +2146,11 @@ fn extract_content(
                 let (bytes, used) = read_literal(content, i + 1);
                 toks.push(Tok::Str(bytes));
                 i += 1 + used;
+            }
+            b'<' if content.get(i + 1) == Some(&b'<') => {
+                let (text, used) = crate::extract::read_balanced_dict(content, i);
+                toks.push(Tok::Dict(text));
+                i += used;
             }
             b'<' if content.get(i + 1) != Some(&b'<') => {
                 let end = content[i..]
@@ -2108,10 +2207,15 @@ fn extract_content(
     };
 
     let mut last_str: Option<Vec<u8>> = None;
-    let mut last_name: Option<String> = None;
+    let mut names: Vec<String> = Vec::new();
+    let mut last_dict: Option<String> = None;
     let mut current_font: Option<String> = inherited_font;
     let mut array: Vec<Tok> = Vec::new();
     let mut in_array = false;
+    // Marked-content visibility stack (cumulative AND). A
+    // form's stack starts visible: a hidden `Do` never enters.
+    let mut marked: Vec<bool> = Vec::new();
+    let visible = |marked: &[bool]| marked.last().copied().unwrap_or(true);
     for tok in toks {
         match tok {
             Tok::Open => {
@@ -2122,53 +2226,113 @@ fn extract_content(
             Tok::Str(s) if in_array => array.push(Tok::Str(s)),
             Tok::Num(n) if in_array => array.push(Tok::Num(n)),
             Tok::Str(s) => last_str = Some(s),
-            Tok::Name(n) => last_name = Some(n),
+            Tok::Name(n) if !in_array => names.push(n),
+            Tok::Name(_) => {}
+            Tok::Dict(d) if !in_array => last_dict = Some(d),
+            Tok::Dict(_) => {}
             Tok::Num(_) => {}
-            Tok::Word(w) => match w.as_str() {
-                "Tf" => current_font = last_name.take(),
-                "Tj" => {
-                    if let Some(s) = last_str.take() {
-                        out.push_str(&decode(&s, &current_font));
-                    }
-                }
-                "TJ" => {
-                    for item in array.drain(..) {
-                        match item {
-                            Tok::Str(s) => out.push_str(&decode(&s, &current_font)),
-                            // Large negative kern = word gap.
-                            Tok::Num(n) if n < -250.0 => out.push(' '),
-                            _ => {}
+            Tok::Word(w) => {
+                match w.as_str() {
+                    "Tf" => current_font = names.last().cloned(),
+                    "BDC" => {
+                        let parent = visible(&marked);
+                        let own = if names.first().map(String::as_str) == Some("OC") {
+                            match (names.get(1), &last_dict) {
+                                (Some(name), _) => match resources.properties.get(name) {
+                                    Some(visible) => *visible,
+                                    None => {
+                                        optional_content.warn(format!(
+                                            "marked content /OC /{name} has no /Properties entry; treated as visible"
+                                        ));
+                                        true
+                                    }
+                                },
+                                (None, Some(dict)) => optional_content
+                                    .visibility_of_property_dict_text(dict, &|n| {
+                                        objects.get(&n).map(|o| o.dict.clone())
+                                    }),
+                                (None, None) => true,
+                            }
+                        } else if let Some(dict) = &last_dict {
+                            optional_content.visibility_of_property_dict_text(dict, &|n| {
+                                objects.get(&n).map(|o| o.dict.clone())
+                            })
+                        } else {
+                            true
+                        };
+                        if marked.len() < 1024 {
+                            marked.push(parent && own);
                         }
                     }
-                }
-                "'" | "\"" => {
-                    out.push('\n');
-                    if let Some(s) = last_str.take() {
-                        out.push_str(&decode(&s, &current_font));
+                    "BMC" => {
+                        let parent = visible(&marked);
+                        if marked.len() < 1024 {
+                            marked.push(parent);
+                        }
                     }
-                }
-                "Td" | "TD" | "T*" | "ET" => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
+                    "EMC" => {
+                        if marked.pop().is_none() {
+                            optional_content.warn("unmatched EMC in content stream".to_string());
+                        }
                     }
-                }
-                "Do" => {
-                    if let Some(name) = last_name.take() {
-                        enter_form(
-                            &name,
-                            resources,
-                            page_resources,
-                            objects,
-                            depth,
-                            stack,
-                            budget,
-                            &current_font,
-                            out,
-                        );
+                    "Tj" => {
+                        if let Some(s) = last_str.take() {
+                            if visible(&marked) {
+                                out.push_str(&decode(&s, &current_font));
+                            }
+                        }
                     }
+                    "TJ" => {
+                        for item in array.drain(..) {
+                            if !visible(&marked) {
+                                continue;
+                            }
+                            match item {
+                                Tok::Str(s) => out.push_str(&decode(&s, &current_font)),
+                                // Large negative kern = word gap.
+                                Tok::Num(n) if n < -250.0 => out.push(' '),
+                                _ => {}
+                            }
+                        }
+                    }
+                    "'" | "\"" => {
+                        if visible(&marked) {
+                            out.push('\n');
+                        }
+                        if let Some(s) = last_str.take() {
+                            if visible(&marked) {
+                                out.push_str(&decode(&s, &current_font));
+                            }
+                        }
+                    }
+                    "Td" | "TD" | "T*" | "ET" => {
+                        if visible(&marked) && !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    "Do" => {
+                        if visible(&marked) {
+                            if let Some(name) = names.last().cloned() {
+                                enter_form(
+                                    &name,
+                                    resources,
+                                    page_resources,
+                                    objects,
+                                    optional_content,
+                                    depth,
+                                    stack,
+                                    budget,
+                                    &current_font,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                names.clear();
+                last_dict = None;
+            }
         }
     }
 }
@@ -2240,6 +2404,7 @@ fn enter_form(
     resources: &TextResources,
     page_resources: &TextResources,
     objects: &HashMap<u32, Object>,
+    optional_content: &crate::optional_content::OptionalContent,
     depth: usize,
     stack: &mut Vec<u32>,
     budget: &mut usize,
@@ -2255,8 +2420,15 @@ fn enter_form(
     if stack.contains(&num) || decoded.len() > *budget {
         return;
     }
+    // A form whose own /OC entry is hidden contributes no
+    // text, exactly as it paints nothing.
+    if !optional_content
+        .visibility_of_dict_oc_entry(&dict, &|n| objects.get(&n).map(|o| o.dict.clone()))
+    {
+        return;
+    }
     *budget -= decoded.len();
-    let form_resources = page_resources.for_form(&dict, objects);
+    let form_resources = page_resources.for_form(&dict, objects, optional_content);
     let before = out.len();
     if !out.is_empty() && !out.ends_with(|c: char| c.is_whitespace()) {
         out.push('\n');
@@ -2267,6 +2439,7 @@ fn enter_form(
         &form_resources,
         page_resources,
         objects,
+        optional_content,
         depth + 1,
         stack,
         budget,
@@ -3181,5 +3354,128 @@ mod tests {
         assert_eq!(crate::extract::layout_text(runs), "page header\nbody line");
         // Flat text is unchanged: drawing order, form included.
         assert!(s.page_texts[0].find("body line") < s.page_texts[0].find("page header"));
+    }
+    #[test]
+    fn optional_content_visibility_in_flat_and_layout_text() {
+        // Synthetic spec-built fixture (ISO 32000 \u{00a7}8.11),
+        // cross-checked with Poppler 24.02 pdftotext/pdftoppm:
+        // BaseState/ON/OFF, OCMD AnyOn/AllOn, /VE And/Not and
+        // nesting agree. Two deliberate divergences, both
+        // Acrobat/PDFium behaviour Poppler ignores: the
+        // /Design-intent group listed in /OFF still shows, and
+        // the /AS View application applies the group's
+        // /Usage /ViewState /OFF. An unsupported /VE operator
+        // hides its content and warns.
+        let content = b"BT /F1 12 Tf 72 720 Td (Always) Tj ET \
+            /OC /On BDC BT /F1 12 Tf 72 700 Td (OnGroup) Tj ET EMC \
+            /OC /Off BDC BT /F1 12 Tf 72 680 Td (OffGroup) Tj ET EMC \
+            /OC /Design BDC BT /F1 12 Tf 72 660 Td (DesignGroup) Tj ET EMC \
+            /OC /Usage BDC BT /F1 12 Tf 72 640 Td (UsageGroup) Tj ET EMC \
+            /OC /AnyOn BDC BT /F1 12 Tf 72 620 Td (AnyOnMember) Tj ET EMC \
+            /OC /AllOn BDC BT /F1 12 Tf 72 600 Td (AllOnMember) Tj ET EMC \
+            /OC /VE BDC BT /F1 12 Tf 72 580 Td (VEExpression) Tj ET EMC \
+            /OC /BadVE BDC BT /F1 12 Tf 72 560 Td (BadExpression) Tj ET EMC \
+            /OC /On BDC /OC /Off BDC BT /F1 12 Tf 72 540 Td (NestedHidden) Tj ET EMC \
+            BT /F1 12 Tf 72 520 Td (NestedVisible) Tj ET EMC \
+            /OC << /Type /OCMD /OCGs [6 0 R 7 0 R] /P /AllOn >> BDC \
+            BT /F1 12 Tf 72 500 Td (InlineHidden) Tj ET EMC \
+            /HiddenForm Do /VisibleForm Do";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R] \
+               /D << /BaseState /ON /ON [6 0 R 9 0 R] /OFF [7 0 R 8 0 R] \
+                     /AS [<< /Event /View /Category [/View] /OCGs [9 0 R] >>] >> >> >>"
+                .to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 5 0 R >> \
+                             /Properties << /On 6 0 R /Off 7 0 R /Design 8 0 R /Usage 9 0 R \
+                                            /AnyOn 10 0 R /AllOn 11 0 R /VE 12 0 R /BadVE 13 0 R >> \
+                             /XObject << /HiddenForm 14 0 R /VisibleForm 15 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /OCG /Name (On layer) >>".to_vec(),
+            b"<< /Type /OCG /Name (Off layer) >>".to_vec(),
+            b"<< /Type /OCG /Name (Design layer) /Intent /Design >>".to_vec(),
+            b"<< /Type /OCG /Name (Usage layer) \
+               /Usage << /View << /ViewState /OFF >> >> >>"
+                .to_vec(),
+            b"<< /Type /OCMD /OCGs [6 0 R 7 0 R] /P /AnyOn >>".to_vec(),
+            b"<< /Type /OCMD /OCGs [6 0 R 7 0 R] /P /AllOn >>".to_vec(),
+            b"<< /Type /OCMD /VE [/And 6 0 R [/Not 7 0 R]] >>".to_vec(),
+            b"<< /Type /OCMD /VE [/Xor 6 0 R 7 0 R] >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /OC 7 0 R",
+                b"BT /F1 12 Tf 72 480 Td (FormSecret) Tj ET",
+            ),
+            // Visible form (own /OC is the ON group) whose
+            // /Properties shadow the page's: its /Off names the
+            // ON group and its /On names the OFF group.
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /OC 6 0 R \
+                 /Resources << /Properties << /Off 6 0 R /On 7 0 R >> >>",
+                b"/OC /Off BDC BT /F1 12 Tf 72 460 Td (FormShown) Tj ET EMC \
+                  /OC /On BDC BT /F1 12 Tf 72 440 Td (FormHidden) Tj ET EMC",
+            ),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert!(s.complete, "{:?}", s.error);
+        let shown = [
+            "Always",
+            "OnGroup",
+            "DesignGroup",
+            "AnyOnMember",
+            "VEExpression",
+            "NestedVisible",
+            "FormShown",
+        ];
+        let hidden = [
+            "OffGroup",
+            "UsageGroup",
+            "AllOnMember",
+            "BadExpression",
+            "NestedHidden",
+            "InlineHidden",
+            "FormSecret",
+            "FormHidden",
+        ];
+        for needle in shown {
+            assert!(
+                s.page_texts[0].contains(needle),
+                "flat missing {needle}: {:?}",
+                s.page_texts[0]
+            );
+        }
+        for needle in hidden {
+            assert!(
+                !s.page_texts[0].contains(needle),
+                "flat leaked {needle}: {:?}",
+                s.page_texts[0]
+            );
+        }
+        let layout = crate::extract::layout_text(&s.page_runs[0]);
+        for needle in shown {
+            assert!(
+                layout.contains(needle),
+                "layout missing {needle}: {layout:?}"
+            );
+        }
+        for needle in hidden {
+            assert!(
+                !layout.contains(needle),
+                "layout leaked {needle}: {layout:?}"
+            );
+        }
+        let oc = &s.optional_content;
+        assert!(oc.is_present());
+        let visible: Vec<bool> = oc.groups().iter().map(|g| g.visible).collect();
+        assert_eq!(visible, [true, false, true, false]);
+        assert_eq!(oc.groups()[1].name, "Off layer");
+        assert!(
+            oc.warnings().iter().any(|w| w.contains("/Xor")),
+            "{:?}",
+            oc.warnings()
+        );
     }
 }

@@ -956,6 +956,92 @@ pub fn descendant_count(rows: &[ProcRow], pid: u32) -> usize {
     count
 }
 
+/// One row of the flattened process tree: the process plus its
+/// depth (0 = root), whether it has children in this snapshot,
+/// and whether those children are currently shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeRow<'a> {
+    pub row: &'a ProcRow,
+    pub depth: usize,
+    pub child_count: usize,
+    pub expanded: bool,
+}
+
+/// Flatten `rows` into parent/child (ppid) tree order.
+///
+/// Sibling order is the input order, so the caller's sort key
+/// orders siblings (and roots) while children always follow
+/// their parent. A process is a root when its ppid is 0, equals
+/// its own pid, or names a pid absent from `rows` (orphan, or a
+/// search-filtered set whose parent did not match). Pids in
+/// `collapsed` keep their row but hide their descendants.
+/// Cycle-safe: members of a ppid loop unreachable from any root
+/// are appended as extra roots in input order, and every pid is
+/// emitted at most once, so corrupt data cannot hang or
+/// duplicate rows.
+pub fn tree_rows<'a>(
+    rows: &'a [ProcRow],
+    collapsed: &std::collections::HashSet<u32>,
+) -> Vec<TreeRow<'a>> {
+    tree_rows_refs(&rows.iter().collect::<Vec<_>>(), collapsed)
+}
+
+/// `tree_rows` over borrowed rows (e.g. a search-filtered set).
+pub fn tree_rows_refs<'a>(
+    rows: &[&'a ProcRow],
+    collapsed: &std::collections::HashSet<u32>,
+) -> Vec<TreeRow<'a>> {
+    use std::collections::{HashMap, HashSet};
+    let present: HashSet<u32> = rows.iter().map(|r| r.proc.pid).collect();
+    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
+    let mut roots: Vec<&ProcRow> = Vec::new();
+    for &r in rows {
+        if r.proc.ppid == 0 || r.proc.ppid == r.proc.pid || !present.contains(&r.proc.ppid) {
+            roots.push(r);
+        } else {
+            children.entry(r.proc.ppid).or_default().push(r);
+        }
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen: HashSet<u32> = HashSet::new();
+    // Iterative DFS; stack entries are (row, depth). Children
+    // are pushed in reverse so they pop in input order.
+    let mut visit = |start: &'a ProcRow, out: &mut Vec<TreeRow<'a>>, seen: &mut HashSet<u32>| {
+        // (row, depth, emit): descendants of a collapsed node
+        // are walked with emit=false so they count as seen and
+        // are not mistaken for cycle leftovers below.
+        let mut stack = vec![(start, 0usize, true)];
+        while let Some((r, depth, emit)) = stack.pop() {
+            if !seen.insert(r.proc.pid) {
+                continue;
+            }
+            let kids: &[&ProcRow] = children.get(&r.proc.pid).map(Vec::as_slice).unwrap_or(&[]);
+            let expanded = !collapsed.contains(&r.proc.pid);
+            if emit {
+                out.push(TreeRow {
+                    row: r,
+                    depth,
+                    child_count: kids.len(),
+                    expanded,
+                });
+            }
+            for kid in kids.iter().rev() {
+                stack.push((kid, depth + 1, emit && expanded));
+            }
+        }
+    };
+    for root in roots {
+        visit(root, &mut out, &mut seen);
+    }
+    // Anything left is in (or hangs below) a ppid cycle.
+    for &r in rows {
+        if !seen.contains(&r.proc.pid) {
+            visit(r, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
 /// Windows-style priority class for a nice value, for display
 /// next to the raw number (nice -20..=19, lower is higher).
 pub fn priority_label(nice: i32) -> &'static str {
@@ -1075,6 +1161,201 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
         }
         Err(e) => Err(format!("Could not run kill for pid {pid}: {e}")),
     }
+}
+
+/// Ancestors of `pid` in this snapshot (parent, grandparent,
+/// ...), nearest first. Cycle-safe; stops at a missing parent.
+pub fn ancestors_of(rows: &[ProcRow], pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = [pid].into_iter().collect();
+    let mut cur = pid;
+    while let Some(row) = rows.iter().find(|r| r.proc.pid == cur) {
+        let ppid = row.proc.ppid;
+        if ppid == 0 || !seen.insert(ppid) {
+            break;
+        }
+        out.push(ppid);
+        cur = ppid;
+    }
+    out
+}
+
+/// A validated end-process-tree plan: every target in
+/// children-first (post-order) sequence, root last, so a
+/// parent is never signalled before its descendants (which
+/// would orphan them to init and lose track of them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndTreePlan {
+    pub root_pid: u32,
+    pub root_name: String,
+    /// (pid, name) in signalling order; root is last.
+    pub targets: Vec<(u32, String)>,
+}
+
+impl EndTreePlan {
+    pub fn descendant_count(&self) -> usize {
+        self.targets.len().saturating_sub(1)
+    }
+
+    /// Descendant names for the confirmation prompt, capped
+    /// with a "+N more" tail so the status line stays readable.
+    pub fn descendant_names(&self, cap: usize) -> String {
+        let names: Vec<&str> = self.targets[..self.targets.len() - 1]
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect();
+        if names.len() <= cap {
+            names.join(", ")
+        } else {
+            format!("{}, +{} more", names[..cap].join(", "), names.len() - cap)
+        }
+    }
+}
+
+/// Build (and safety-check) an end-tree plan for `root_pid`.
+///
+/// Refuses: pid 0/1, ourselves, any ancestor of ourselves
+/// (ending it would end us mid-operation), a root absent
+/// from the snapshot, and — defensively, for corrupt/cyclic
+/// snapshots — any plan whose targets would include pid 0/1
+/// or ourselves. Cycle-safe; each pid appears at most once.
+pub fn end_tree_plan(
+    rows: &[ProcRow],
+    root_pid: u32,
+    self_pid: u32,
+) -> Result<EndTreePlan, String> {
+    kill_guard(root_pid, self_pid)?;
+    let root = rows
+        .iter()
+        .find(|r| r.proc.pid == root_pid)
+        .ok_or_else(|| format!("pid {root_pid} is no longer in the process list"))?;
+    if ancestors_of(rows, self_pid).contains(&root_pid) {
+        return Err(format!(
+            "Refusing to end the tree of {} (pid {root_pid}): it is an ancestor of Crabby Task Manager",
+            root.proc.name
+        ));
+    }
+    // Iterative post-order DFS; children in snapshot order.
+    let mut targets: Vec<(u32, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stack: Vec<(&ProcRow, bool)> = vec![(root, false)];
+    while let Some((row, expanded)) = stack.pop() {
+        if expanded {
+            targets.push((row.proc.pid, row.proc.name.clone()));
+            continue;
+        }
+        if !seen.insert(row.proc.pid) {
+            continue;
+        }
+        stack.push((row, true));
+        for kid in children_of(rows, row.proc.pid).into_iter().rev() {
+            stack.push((kid, false));
+        }
+    }
+    if let Some((pid, _)) = targets
+        .iter()
+        .find(|(pid, _)| *pid <= 1 || *pid == self_pid)
+    {
+        return Err(format!(
+            "Refusing to end tree of pid {root_pid}: it contains protected pid {pid}"
+        ));
+    }
+    Ok(EndTreePlan {
+        root_pid,
+        root_name: root.proc.name.clone(),
+        targets,
+    })
+}
+
+/// Outcome of an end-tree execution. Failures do not stop the
+/// walk: every target is attempted (children first) and the
+/// report names exactly which pids failed and why, so a
+/// partial end is never reported as a clean one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndTreeReport {
+    pub root_pid: u32,
+    pub root_name: String,
+    pub signal: KillSignal,
+    /// Pids signalled successfully, in signalling order.
+    pub ended: Vec<u32>,
+    /// (pid, name, error) for each failure, in signalling order.
+    pub failed: Vec<(u32, String, String)>,
+}
+
+impl EndTreeReport {
+    pub fn summary(&self) -> String {
+        let total = self.ended.len() + self.failed.len();
+        if self.failed.is_empty() {
+            format!(
+                "Ended tree of {} (pid {}): {} process{} with {}.",
+                self.root_name,
+                self.root_pid,
+                total,
+                if total == 1 { "" } else { "es" },
+                self.signal.platform_label()
+            )
+        } else {
+            let fails: Vec<String> = self
+                .failed
+                .iter()
+                .map(|(pid, name, err)| format!("{name} (pid {pid}): {err}"))
+                .collect();
+            format!(
+                "End tree of {} (pid {}) partial: {}/{} ended with {}; failed: {}.",
+                self.root_name,
+                self.root_pid,
+                self.ended.len(),
+                total,
+                self.signal.platform_label(),
+                fails.join("; ")
+            )
+        }
+    }
+}
+
+/// Execute an end-tree plan through `kill` (the real
+/// [`kill_process`] in the app, a mock in tests — tests must
+/// never signal real processes). The plan is rebuilt from
+/// `rows` so the safety checks always run on the same
+/// snapshot the targets come from.
+pub fn end_process_tree_with(
+    rows: &[ProcRow],
+    root_pid: u32,
+    self_pid: u32,
+    signal: KillSignal,
+    kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
+) -> Result<EndTreeReport, String> {
+    let plan = end_tree_plan(rows, root_pid, self_pid)?;
+    let mut report = EndTreeReport {
+        root_pid: plan.root_pid,
+        root_name: plan.root_name.clone(),
+        signal,
+        ended: Vec::new(),
+        failed: Vec::new(),
+    };
+    for (pid, name) in &plan.targets {
+        match kill(*pid, signal) {
+            Ok(_) => report.ended.push(*pid),
+            Err(e) => report.failed.push((*pid, name.clone(), e)),
+        }
+    }
+    Ok(report)
+}
+
+/// End `root_pid` and all its descendants, children first,
+/// through the existing guarded kill path.
+pub fn end_process_tree(
+    rows: &[ProcRow],
+    root_pid: u32,
+    signal: KillSignal,
+) -> Result<EndTreeReport, String> {
+    end_process_tree_with(
+        rows,
+        root_pid,
+        std::process::id(),
+        signal,
+        &mut kill_process,
+    )
 }
 
 /// Current nice value of `pid`. Linux: `/proc/<pid>/stat` field
@@ -1441,6 +1722,122 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
+// ---------- persisted tree-view preferences ----------
+
+/// Tree-view state persisted between runs: whether tree mode
+/// was on, and which subtrees were collapsed. Collapsed
+/// subtrees are keyed by process *name*, not pid: pids are
+/// reused across restarts, so a stored pid could collapse an
+/// unrelated process, while a name at worst collapses every
+/// same-named parent (documented, and consistent: expanding
+/// one same-named parent expands them all). Names whose
+/// process is not currently running are retained, so a
+/// collapsed daemon stays collapsed when it next starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreePrefs {
+    pub tree_mode: bool,
+    pub collapsed_names: std::collections::BTreeSet<String>,
+}
+
+/// Cap so a corrupt or hand-edited file cannot grow state
+/// without bound.
+pub const MAX_COLLAPSED_NAMES: usize = 256;
+
+/// Lenient `key=value` parse: unknown keys, malformed lines
+/// and comments are ignored, never an error, so a hand-edited
+/// or future-version file still loads what it can.
+pub fn parse_tree_prefs(text: &str) -> TreePrefs {
+    let mut prefs = TreePrefs::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match (key.trim(), value.trim()) {
+            ("tree_mode", v) => prefs.tree_mode = matches!(v, "true" | "1" | "yes" | "on"),
+            ("collapsed", name)
+                if !name.is_empty()
+                    && name.chars().count() <= 128
+                    && prefs.collapsed_names.len() < MAX_COLLAPSED_NAMES =>
+            {
+                prefs.collapsed_names.insert(name.to_string());
+            }
+            _ => {}
+        }
+    }
+    prefs
+}
+
+pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
+    let mut out = String::from("# Crabby Task Manager tree-view preferences\n");
+    out.push_str(if prefs.tree_mode {
+        "tree_mode=true\n"
+    } else {
+        "tree_mode=false\n"
+    });
+    for name in &prefs.collapsed_names {
+        // Names come from the process table; a newline in one
+        // would corrupt the line format, so skip such names
+        // rather than writing an unparseable file.
+        if !name.contains(['\n', '\r']) {
+            out.push_str(&format!("collapsed={name}\n"));
+        }
+    }
+    out
+}
+
+/// Where tree preferences live: `$CRABBY_TM_PREFS` override
+/// (empty disables persistence), else
+/// `$XDG_CONFIG_HOME/crabby/task-manager.conf`, else
+/// `~/.config/crabby/task-manager.conf`. `None` when no usable
+/// home/config directory is known; persistence is then off
+/// rather than writing into the working directory.
+pub fn tree_prefs_path_from_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<std::path::PathBuf> {
+    if let Some(v) = get("CRABBY_TM_PREFS") {
+        return if v.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(v))
+        };
+    }
+    let config = get("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            get("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(config.join("crabby").join("task-manager.conf"))
+}
+
+/// Load preferences; a missing or unreadable file is simply
+/// the defaults (first run), never an error dialog.
+pub fn load_tree_prefs(path: &std::path::Path) -> TreePrefs {
+    std::fs::read_to_string(path)
+        .map(|text| parse_tree_prefs(&text))
+        .unwrap_or_default()
+}
+
+/// Save preferences, creating the config directory. Errors
+/// are returned for the status line; saving is best-effort
+/// and must never block the toggle that triggered it.
+pub fn save_tree_prefs(path: &std::path::Path, prefs: &TreePrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, serialize_tree_prefs(prefs))
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
@@ -1451,23 +1848,34 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too;
                    CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|
-                   end-confirm|force-kill-confirm renders the armed
+                   end-confirm|force-kill-confirm|end-tree-confirm|force-tree-confirm
+                   renders the armed
                    confirmation state, arming only; =search renders the
-                   filtered process table; =sort-memory|no-selection
+                   filtered process table; =search-no-matches renders
+                   its empty result; =sort-memory|sort-name|no-selection
                    render those process-table states;
                    =io-unsupported|io-unreadable|io-sampling renders
                    the Resource Monitor counter states;
                    a11y-focus renders keyboard focus on End task;
                    =startup renders the Startup tab with sample
-                   entries, labelled as sample data in the status line)
+                   entries and =startup-empty a supported scan with
+                   no entries, labelled as sample data in the status line)
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance, Resource Monitor or Startup\n                   (F6 cycles tabs in the window)
   --help           This text
+
+Tree view (on/off and collapsed subtrees, by process name) is
+remembered in ~/.config/crabby/task-manager.conf
+($XDG_CONFIG_HOME honoured; CRABBY_TM_PREFS=<path> overrides,
+empty disables).
 
 In the window: Tab/Shift+Tab move through controls, arrows move
 within tab/sort/process groups, Enter/Space activates; type to
 search while search is focused, click a column to sort, Up/Down
-selects from search, Delete ends the selected task, F5 refreshes. Suspend/Resume,
-Priority +/- and End/Force kill all ask first: click once to arm,
+selects from search, Delete ends the selected task, Shift+Delete
+ends its whole process tree with SIGTERM and Ctrl+Shift+Delete
+force-kills it with SIGKILL (children first; PID 1, this app and
+its ancestors are refused for both), F5 refreshes. Suspend/Resume,
+Priority +/-, End/Force kill and End/Force tree all ask first: click once to arm,
 again on the same button to confirm (Escape disarms).
 CPU % is per-core: 100% is one fully busy core.
 ";
@@ -1716,6 +2124,73 @@ mod tests {
     }
 
     #[test]
+    fn tree_prefs_parse_serialize_and_path() {
+        // Round-trip, including a name containing '='.
+        let prefs = TreePrefs {
+            tree_mode: true,
+            collapsed_names: ["bash".to_string(), "weird=name".to_string()]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(parse_tree_prefs(&serialize_tree_prefs(&prefs)), prefs);
+        // Lenient: comments, junk, unknown keys, bad values
+        // are ignored; what parses still loads.
+        let parsed = parse_tree_prefs(
+            "# hi\ntree_mode=yes\ncollapsed=bash\ncollapsed=\nunknown=x\nno-equals\ncollapsed=bash\n",
+        );
+        assert!(parsed.tree_mode);
+        assert_eq!(parsed.collapsed_names.len(), 1);
+        assert_eq!(parse_tree_prefs("tree_mode=banana"), TreePrefs::default());
+        assert_eq!(parse_tree_prefs(""), TreePrefs::default());
+        // Cap: a corrupt file cannot grow state without bound.
+        let big: String = (0..1000).map(|i| format!("collapsed=p{i}\n")).collect();
+        assert_eq!(
+            parse_tree_prefs(&big).collapsed_names.len(),
+            MAX_COLLAPSED_NAMES
+        );
+        // Path resolution: override wins, empty disables,
+        // XDG must be absolute, HOME fallback, else None.
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| name == k)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("CRABBY_TM_PREFS", "/tmp/x.conf")])),
+            Some(std::path::PathBuf::from("/tmp/x.conf"))
+        );
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("CRABBY_TM_PREFS", "")])),
+            None
+        );
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "/home/u/.cfg")])),
+            Some(std::path::PathBuf::from(
+                "/home/u/.cfg/crabby/task-manager.conf"
+            ))
+        );
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/home/u")])),
+            Some(std::path::PathBuf::from(
+                "/home/u/.config/crabby/task-manager.conf"
+            ))
+        );
+        assert_eq!(tree_prefs_path_from_env(env(&[])), None);
+        // Missing file is defaults, not an error.
+        assert_eq!(
+            load_tree_prefs(std::path::Path::new("/nonexistent-dir-xyz/tm.conf")),
+            TreePrefs::default()
+        );
+    }
+
+    #[test]
     fn stat_parse_spaces_parens_and_fields() {
         // pid (comm) state ppid pgrp session tty tpgid flags minflt
         // cminflt majflt cmajflt utime stime cutime cstime priority
@@ -1891,6 +2366,50 @@ mod tests {
         // ppid cycle cannot hang.
         let cyclic = vec![row(1, 2), row(2, 1)];
         assert_eq!(descendant_count(&cyclic, 1), 1);
+        // Flattened tree: depth, sibling input order, collapse.
+        let flat = tree_rows(&rows, &std::collections::HashSet::new());
+        assert_eq!(
+            flat.iter()
+                .map(|t| (t.row.proc.pid, t.depth))
+                .collect::<Vec<_>>(),
+            vec![(1, 0), (10, 1), (11, 2), (13, 3), (12, 2), (20, 1)]
+        );
+        assert_eq!(flat[1].child_count, 2);
+        assert!(flat[1].expanded);
+        let collapsed: std::collections::HashSet<u32> = [10].into_iter().collect();
+        let flat = tree_rows(&rows, &collapsed);
+        assert_eq!(
+            flat.iter().map(|t| t.row.proc.pid).collect::<Vec<_>>(),
+            vec![1, 10, 20]
+        );
+        assert!(!flat[1].expanded);
+        // Orphans (absent parent), self-parent and ppid=0 are roots;
+        // cycle members are emitted once, as extra roots.
+        let odd = vec![
+            row(5, 99),
+            row(6, 5),
+            row(7, 7),
+            row(8, 0),
+            row(9, 10),
+            row(10, 9),
+            row(11, 9),
+        ];
+        let flat = tree_rows(&odd, &std::collections::HashSet::new());
+        assert_eq!(
+            flat.iter()
+                .map(|t| (t.row.proc.pid, t.depth))
+                .collect::<Vec<_>>(),
+            vec![(5, 0), (6, 1), (7, 0), (8, 0), (9, 0), (10, 1), (11, 1)]
+        );
+        // Sibling order follows the input sort, children stay
+        // under their parent even when the parent sorts last.
+        let mut sorted = rows.clone();
+        sort_rows(&mut sorted, SortKey::Pid, true);
+        let flat = tree_rows(&sorted, &std::collections::HashSet::new());
+        assert_eq!(
+            flat.iter().map(|t| t.row.proc.pid).collect::<Vec<_>>(),
+            vec![1, 20, 10, 12, 11, 13]
+        );
         assert_eq!(priority_label(-20), "Realtime-ish");
         assert_eq!(priority_label(-5), "High");
         assert_eq!(priority_label(0), "Normal");
@@ -1917,6 +2436,97 @@ mod tests {
             let status = child.wait().expect("wait");
             assert!(!status.success());
         }
+    }
+
+    #[test]
+    fn end_tree_plan_order_safety_and_partial_failure() {
+        let row = |pid: u32, ppid: u32, name: &str| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                name: name.into(),
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        // 1 -> 10 -> {11 -> 13, 12}; 20 sibling; self=99 under 20.
+        let rows = vec![
+            row(1, 0, "init"),
+            row(10, 1, "shell"),
+            row(11, 10, "editor"),
+            row(13, 11, "lsp"),
+            row(12, 10, "compiler"),
+            row(20, 1, "daemon"),
+            row(99, 20, "crabby-task-manager"),
+        ];
+        assert_eq!(ancestors_of(&rows, 99), vec![20, 1]);
+        // Children-first post-order, root last.
+        let plan = end_tree_plan(&rows, 10, 99).unwrap();
+        assert_eq!(
+            plan.targets.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            vec![13, 11, 12, 10]
+        );
+        assert_eq!(plan.descendant_count(), 3);
+        assert_eq!(plan.descendant_names(6), "lsp, editor, compiler");
+        assert_eq!(plan.descendant_names(2), "lsp, editor, +1 more");
+        // Safety refusals: PID 1, self, ancestor of self, absent.
+        assert!(end_tree_plan(&rows, 1, 99).is_err());
+        assert!(end_tree_plan(&rows, 0, 99).is_err());
+        assert!(end_tree_plan(&rows, 99, 99).is_err());
+        let err = end_tree_plan(&rows, 20, 99).unwrap_err();
+        assert!(err.contains("ancestor"), "{err}");
+        assert!(end_tree_plan(&rows, 777, 99).is_err());
+        // Corrupt cycle containing self is refused, never hangs.
+        let cyclic = vec![row(30, 31, "a"), row(31, 30, "b"), row(99, 30, "self")];
+        assert!(end_tree_plan(&cyclic, 30, 99).is_err());
+        let cyclic = vec![row(30, 31, "a"), row(31, 30, "b")];
+        let plan = end_tree_plan(&cyclic, 30, 99).unwrap();
+        assert_eq!(plan.targets.len(), 2);
+        // Mocked kill: order recorded, one failure does not stop
+        // the walk, report is honestly partial. No real process
+        // is signalled.
+        let mut calls: Vec<(u32, KillSignal)> = Vec::new();
+        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |pid, sig| {
+            calls.push((pid, sig));
+            if pid == 11 {
+                Err("permission denied".into())
+            } else {
+                Ok(format!("Sent SIGTERM to pid {pid}"))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                (13, KillSignal::Term),
+                (11, KillSignal::Term),
+                (12, KillSignal::Term),
+                (10, KillSignal::Term)
+            ]
+        );
+        assert_eq!(report.ended, vec![13, 12, 10]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, 11);
+        let summary = report.summary();
+        assert!(summary.contains("partial: 3/4"), "{summary}");
+        assert!(summary.contains("editor (pid 11)"), "{summary}");
+        // All-success summary; leaf root is a 1-process tree.
+        let report = end_process_tree_with(&rows, 13, 99, KillSignal::Term, &mut |pid, _| {
+            Ok(format!("ok {pid}"))
+        })
+        .unwrap();
+        assert_eq!(report.ended, vec![13]);
+        assert!(report.summary().contains("1 process with SIGTERM"));
+        // Refused plan never calls kill.
+        let mut called = false;
+        assert!(
+            end_process_tree_with(&rows, 20, 99, KillSignal::Term, &mut |_, _| {
+                called = true;
+                Ok(String::new())
+            })
+            .is_err()
+        );
+        assert!(!called);
     }
 
     #[test]

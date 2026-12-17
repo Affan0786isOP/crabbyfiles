@@ -85,9 +85,29 @@ right; click an entry to reuse its result.
 - Function keys wrap the current expression after an operand
   (`2+3` then `sqrt` gives `sqrt(2+3)`), or insert an open
   call at an operand start. Equals auto-closes parentheses.
-- Units: Length, Mass, Temperature (affine), Area, Volume,
-  Speed, Data, Time, Energy, Pressure, Power, Force, Angle,
-  Frequency (Hz, kHz, MHz, GHz, THz, rpm), Fuel economy.
+  Expressions are capped (436 characters, 64-deep nesting;
+  deeper pasted input is kept for editing but not evaluated)
+  so history entries always fit the store file. A minus
+  after `*`/`/`/`^`/`,` starts a negative operand (`2*-3`,
+  `min(2,-3)`). Memory recall replaces the number being
+  typed (never merges digits into it), and the memory
+  register only ever holds a finite value: an overflowing
+  M+/M- reports out-of-range and keeps the old register.
+  Paste translates calculator glyphs (`× ÷ − π √`, fullwidth
+  digits/operators) instead of dropping them.
+- Units: Length, Mass, Temperature (affine, incl. Rankine),
+  Area, Volume, Speed, Data, Time, Energy, Pressure, Power,
+  Force, Angle, Frequency (Hz, kHz, MHz, GHz, THz, rpm),
+  Fuel economy (reciprocal). The library
+  converter also parses typed quantities (`1.5 km`, `72°F`,
+  `.5 km`, `1,500 m`, `5 feet`, `5'10"`) with US spellings,
+  plurals and aliases (`kph`, `lbs`, `sq ft`, `cc`); case
+  distinguishes `kn` (knot) from `kN` (kilonewton), while
+  other symbols match case-insensitively (`mb` is megabyte,
+  megabit is `Mbit`). Temperatures below absolute zero,
+  non-positive fuel economy, and results that overflow the
+  finite range are refused rather than shown as negative
+  Kelvin or infinity.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
   two's-complement DEC display, AND/OR/XOR/NOT/shifts, and a
   64-bit grid you can click to toggle bits in the word.
@@ -100,11 +120,33 @@ right; click an entry to reuse its result.
   pairs get numerically computed intersections (markers plus
   a list), including tangential touches where curves kiss
   without crossing; asymptotes break curves instead of
-  drawing through them. Graph functions, visibility, selection and range
+  drawing through them, steep continuous stretches are
+  adaptively subdivided rather than broken, and sampling /
+  table sizes are capped. Roots reject jump discontinuities
+  (a function zero across the range reports none), extrema
+  reject poles, the derivative readout refuses kinks and
+  jumps instead of inventing a slope, and integrals use a
+  magnitude-scaled tolerance with an evaluation budget. Graph functions, visibility, selection and range
   persist in the store file alongside history/memory.
 - Date & Stats: Gregorian date difference/breakdown, add-days,
   fixed-rate loan payment, and dataset statistics (mean,
-  median, mode, quartiles, population/sample stdev).
+  median, mode, quartiles, population/sample stdev,
+  P10/P90/P99 percentiles, 10% trimmed mean, median absolute
+  deviation, standard error of the mean, Spearman rank
+  correlation vs index; the analysis library also has
+  weighted mean, skewness/kurtosis, covariance, histogram,
+  outliers, normal/binomial helpers).
+- Input honesty: paste and assistive-tech text setting are
+  bounded (500-char expression, 120-char graph, 400-char
+  dataset, 18-char unit value) and refused whole when over
+  the cap or invalid — never silently truncated or
+  character-stripped into a different number (exponent
+  notation such as `1e3` is parsed as written). Dropped
+  unsupported expression characters are announced in the
+  status line, as are evaluate/copy/memory outcomes and
+  save failures. A store file that exists but cannot be
+  loaded disables saving for the run instead of being
+  overwritten.
 
 ## Honest limits
 
@@ -146,7 +188,10 @@ right; click an entry to reuse its result.
   formatting with ~12 significant digits.
 - `calc` — keypad state machine: token-wise editing, live
   preview, history tape (capped), memory register.
-- `convert` — unit categories and programmer integer math.
+- `convert` — unit categories (linear, affine temperature,
+  reciprocal fuel economy), typed-quantity parsing with
+  aliases/plurals/compound feet-inches, readable-unit
+  selection, and programmer integer math.
 - `analysis` — dataset statistics, linear regression, date
   arithmetic, loan/compound-growth maths.
 - `graph` — discontinuity-aware sampling, roots/extrema,
@@ -167,7 +212,12 @@ right; click an entry to reuse its result.
   future store version is refused by name.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `history` / `memory` reads, `clear_history` / `set_memory`
-  control behind permissions + confirmation, audit trail.
+  control behind permissions + confirmation, bounded audit
+  trail (1024 entries, dropped count, caller text sanitised
+  and capped). Agent expressions are capped at 4 KiB and a
+  recursion depth of 64 counting parenthesis nesting plus
+  unary/power/bare-function chains; conversions and the
+  memory register refuse non-finite values/results.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

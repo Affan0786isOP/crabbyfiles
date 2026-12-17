@@ -109,7 +109,17 @@ cargo run -p crabby-text-editor -- [FILE...]
   a crash or accidental quit recovers unsaved buffers, clearly
   labelled "not yet saved to disk" (recovery is not autosave;
   the file on disk changes only when you save). Recovery copies
-  cap at 2 MiB per tab. Tabs restore only when no files are
+  cap at 2 MiB per tab and 16 MiB in total, tabs at 128, and
+  the session file itself at 40 MiB in both directions, so a
+  crafted or runaway file cannot make restore allocate or
+  reopen files without bound. Control characters are escaped
+  in the file, non-UTF-8 Unix paths round-trip losslessly, and
+  only absolute config/home roots are honoured for the default
+  location. `SessionState::save_to`/`load_from` provide an
+  atomic owner-only (0600 on Unix) write and a capped read;
+  the GUI still writes via its own tmp+rename, so wiring it to
+  `save_to` is the follow-up for end-to-end 0600. Tabs restore
+  only when no files are
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
   `CRABBY_EDIT_SESSION=off` disables persistence. Collapsed folds
@@ -157,8 +167,18 @@ MCP/network transport). Default grant is read-only tab
 metadata; document bodies and in-document search need the
 separate `can_read_body` grant (audited with counts only —
 audit details never carry body text, queries or
-replacements). Editing is in-memory and undoable under
-`can_control`; writing to disk needs the separate `can_save`
-grant plus explicit confirmation on every call, and save-as
-never overwrites another existing file. No delete/rename/
-run/format verbs — see `actions()` for the full catalog.
+replacements, and the trail is capped with a dropped-entry
+count). Editing is in-memory and undoable under
+`can_control`; `replace_all` additionally needs
+`can_read_body`, since its match count would otherwise be a
+content oracle. Writing to disk needs the separate
+`can_save` grant plus explicit confirmation on every call:
+saves are atomic (temp file + rename, previous file intact
+on failure), save-as never overwrites another existing file
+(including through a dangling symlink), a save that would
+write unrepresentable characters as `?` is refused, and
+`rename_file` renames within the file's own directory only.
+`format_document` is a conservative whitespace formatter.
+Tabs, queries, inserts and document growth are capped.
+There is no delete/run/settings verb — see `actions()` for
+the full catalog.

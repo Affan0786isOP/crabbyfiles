@@ -176,37 +176,76 @@ impl CssColor {
                 _ => None,
             };
         }
-        if let Some(inner) = s
-            .strip_prefix("rgb(")
-            .or_else(|| s.strip_prefix("rgba("))
-            .and_then(|x| x.strip_suffix(')'))
-        {
-            let parts: Vec<&str> = inner.split([',', '/']).map(|p| p.trim()).collect();
-            if parts.len() < 3 {
+        // Functional notations (CSS Color 4): rgb()/rgba(),
+        // hsl()/hsla() and hwb(), each in the legacy comma form
+        // (`hsl(120, 100%, 25%)`) and the modern space form with
+        // an optional slash alpha (`hsl(120 100% 25% / 50%)`).
+        // `none` components read as zero, as the spec's missing-
+        // component rule requires for these sRGB notations.
+        for name in ["rgb", "rgba", "hsl", "hsla", "hwb"] {
+            let Some(inner) = s
+                .strip_prefix(name)
+                .and_then(|x| x.strip_prefix('('))
+                .and_then(|x| x.strip_suffix(')'))
+            else {
+                continue;
+            };
+            // hwb() has no legacy comma syntax (CSS Color 4
+            // section 8); rgb()/hsl() accept both forms.
+            if name == "hwb" && inner.contains(',') {
                 return None;
             }
-            let chan = |p: &str| -> Option<u8> {
-                if let Some(pct) = p.strip_suffix('%') {
-                    Some((pct.parse::<f32>().ok()? * 2.55).round().clamp(0.0, 255.0) as u8)
-                } else {
-                    Some(p.parse::<f32>().ok()?.round().clamp(0.0, 255.0) as u8)
-                }
+            let (parts, alpha) = split_color_args(inner)?;
+            if parts.len() != 3 {
+                return None;
+            }
+            let a = match alpha {
+                Some(text) => parse_alpha(text)?,
+                None => 255,
             };
-            let a = if parts.len() > 3 {
-                let p = parts[3];
-                if let Some(pct) = p.strip_suffix('%') {
-                    (pct.parse::<f32>().ok()? * 2.55).round().clamp(0.0, 255.0) as u8
-                } else {
-                    (p.parse::<f32>().ok()? * 255.0).round().clamp(0.0, 255.0) as u8
+            let to_u8 = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            return Some(match name {
+                "rgb" | "rgba" => CssColor {
+                    r: parse_rgb_channel(parts[0])?,
+                    g: parse_rgb_channel(parts[1])?,
+                    b: parse_rgb_channel(parts[2])?,
+                    a,
+                },
+                "hsl" | "hsla" => {
+                    let (r, g, b) = hsl_to_rgb(
+                        parse_hue(parts[0])?,
+                        parse_percent(parts[1])?.clamp(0.0, 1.0),
+                        parse_percent(parts[2])?.clamp(0.0, 1.0),
+                    );
+                    CssColor {
+                        r: to_u8(r),
+                        g: to_u8(g),
+                        b: to_u8(b),
+                        a,
+                    }
                 }
-            } else {
-                255
-            };
-            return Some(CssColor {
-                r: chan(parts[0])?,
-                g: chan(parts[1])?,
-                b: chan(parts[2])?,
-                a,
+                _ => {
+                    // hwb(): whiteness/blackness mix over the pure
+                    // hue; at w + b >= 100% the result is the gray
+                    // w / (w + b) (CSS Color 4 section 8).
+                    let hue = parse_hue(parts[0])?;
+                    let w = parse_percent(parts[1])?.clamp(0.0, 1.0);
+                    let bl = parse_percent(parts[2])?.clamp(0.0, 1.0);
+                    let (r, g, b) = if w + bl >= 1.0 {
+                        let gray = w / (w + bl);
+                        (gray, gray, gray)
+                    } else {
+                        let (r, g, b) = hsl_to_rgb(hue, 1.0, 0.5);
+                        let mix = |c: f32| c * (1.0 - w - bl) + w;
+                        (mix(r), mix(g), mix(b))
+                    };
+                    CssColor {
+                        r: to_u8(r),
+                        g: to_u8(g),
+                        b: to_u8(b),
+                        a,
+                    }
+                }
             });
         }
         Some(match s.as_str() {
@@ -249,6 +288,125 @@ impl CssColor {
             _ => return None,
         })
     }
+}
+
+/// Split a color function's arguments into its three components
+/// and optional alpha. Legacy comma syntax (`10, 20, 30, 0.5`)
+/// and modern space syntax (`10 20 30 / 50%`) are both accepted;
+/// mixing them (commas with a slash, or a fourth space-separated
+/// component) is invalid, as in browsers.
+fn split_color_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    if inner.contains(',') {
+        if inner.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+        {
+            return None;
+        }
+        match parts.len() {
+            3 => Some((parts, None)),
+            4 => Some((parts[..3].to_vec(), Some(parts[3]))),
+            _ => None,
+        }
+    } else {
+        let (main, alpha) = match inner.split_once('/') {
+            Some((main, alpha)) => {
+                let alpha = alpha.trim();
+                if alpha.is_empty() || alpha.contains(char::is_whitespace) {
+                    return None;
+                }
+                (main, Some(alpha))
+            }
+            None => (inner, None),
+        };
+        let parts: Vec<&str> = main.split_whitespace().collect();
+        (parts.len() == 3).then_some((parts, alpha))
+    }
+}
+
+/// One rgb() channel: a 0-255 number, a percentage, or `none`.
+fn parse_rgb_channel(text: &str) -> Option<u8> {
+    if text == "none" {
+        return Some(0);
+    }
+    let value = if let Some(pct) = text.strip_suffix('%') {
+        pct.parse::<f32>().ok()? * 2.55
+    } else {
+        text.parse::<f32>().ok()?
+    };
+    value
+        .is_finite()
+        .then(|| value.round().clamp(0.0, 255.0) as u8)
+}
+
+/// Alpha: a 0-1 number, a percentage, or `none` (fully
+/// transparent, per the missing-component rule).
+fn parse_alpha(text: &str) -> Option<u8> {
+    if text == "none" {
+        return Some(0);
+    }
+    let value = if let Some(pct) = text.strip_suffix('%') {
+        pct.parse::<f32>().ok()? * 2.55
+    } else {
+        text.parse::<f32>().ok()? * 255.0
+    };
+    value
+        .is_finite()
+        .then(|| value.round().clamp(0.0, 255.0) as u8)
+}
+
+/// A percentage component as a fraction (`50%` -> 0.5), or `none`
+/// as zero. Bare numbers are invalid here: hsl()/hwb() require
+/// percentages for saturation/lightness/whiteness/blackness.
+fn parse_percent(text: &str) -> Option<f32> {
+    if text == "none" {
+        return Some(0.0);
+    }
+    let value: f32 = text.strip_suffix('%')?.parse().ok()?;
+    value.is_finite().then_some(value / 100.0)
+}
+
+/// A hue angle in degrees, wrapped into [0, 360): a bare number
+/// (degrees) or an angle with a deg/grad/rad/turn unit, or `none`.
+fn parse_hue(text: &str) -> Option<f32> {
+    if text == "none" {
+        return Some(0.0);
+    }
+    let (number, factor) = if let Some(n) = text.strip_suffix("deg") {
+        (n, 1.0)
+    } else if let Some(n) = text.strip_suffix("grad") {
+        (n, 0.9)
+    } else if let Some(n) = text.strip_suffix("rad") {
+        (n, 180.0 / std::f32::consts::PI)
+    } else if let Some(n) = text.strip_suffix("turn") {
+        (n, 360.0)
+    } else {
+        (text, 1.0)
+    };
+    let degrees: f32 = number.parse::<f32>().ok()? * factor;
+    degrees.is_finite().then(|| degrees.rem_euclid(360.0))
+}
+
+/// HSL to sRGB components in [0, 1] (CSS Color 4 section 7):
+/// hue in degrees [0, 360), saturation/lightness in [0, 1].
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> (f32, f32, f32) {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let segment = hue / 60.0;
+    let x = chroma * (1.0 - (segment % 2.0 - 1.0).abs());
+    let (r, g, b) = match segment {
+        s if s < 1.0 => (chroma, x, 0.0),
+        s if s < 2.0 => (x, chroma, 0.0),
+        s if s < 3.0 => (0.0, chroma, x),
+        s if s < 4.0 => (0.0, x, chroma),
+        s if s < 5.0 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = lightness - chroma / 2.0;
+    (r + m, g + m, b + m)
 }
 
 // ------------------------------------------------------------------ DOM
@@ -13154,6 +13312,80 @@ mod tests {
         );
         assert_eq!(CssColor::parse("navy"), Some(CssColor::rgb(0, 0, 128)));
         assert_eq!(CssColor::parse("not-a-color"), None);
+        // Modern space syntax, with and without slash alpha.
+        assert_eq!(
+            CssColor::parse("rgb(46 158 91)"),
+            Some(CssColor::rgb(46, 158, 91))
+        );
+        assert_eq!(
+            CssColor::parse("rgb(120 60 180 / 70%)"),
+            Some(CssColor {
+                r: 120,
+                g: 60,
+                b: 180,
+                a: 179
+            })
+        );
+        assert_eq!(
+            CssColor::parse("rgb(100% 0% 50%)"),
+            Some(CssColor::rgb(255, 0, 128))
+        );
+        // hsl()/hsla(), comma and space forms, hue units and wrap.
+        assert_eq!(
+            CssColor::parse("hsl(0, 100%, 50%)"),
+            Some(CssColor::rgb(255, 0, 0))
+        );
+        assert_eq!(
+            CssColor::parse("hsl(120 100% 25%)"),
+            Some(CssColor::rgb(0, 128, 0))
+        );
+        assert_eq!(
+            CssColor::parse("hsla(240, 100%, 50%, 0.5)"),
+            Some(CssColor {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 128
+            })
+        );
+        assert_eq!(
+            CssColor::parse("hsl(0.5turn 100% 50%)"),
+            Some(CssColor::rgb(0, 255, 255))
+        );
+        assert_eq!(
+            CssColor::parse("hsl(-120 100% 50%)"),
+            CssColor::parse("hsl(240 100% 50%)")
+        );
+        assert_eq!(
+            CssColor::parse("hsl(480 100% 50%)"),
+            CssColor::parse("hsl(120 100% 50%)")
+        );
+        // hwb(): pure hue, whiteness/blackness mix, and the gray
+        // rule when w + b >= 100% (60/120 = 50% gray -> 128).
+        assert_eq!(
+            CssColor::parse("hwb(30 0% 0%)"),
+            Some(CssColor::rgb(255, 128, 0))
+        );
+        assert_eq!(
+            CssColor::parse("hwb(0 50% 0%)"),
+            Some(CssColor::rgb(255, 128, 128))
+        );
+        assert_eq!(
+            CssColor::parse("hwb(200 60% 60%)"),
+            Some(CssColor::rgb(128, 128, 128))
+        );
+        // `none` components read as zero.
+        assert_eq!(
+            CssColor::parse("hsl(none none none)"),
+            Some(CssColor::rgb(0, 0, 0))
+        );
+        // Invalid forms stay invalid: bare-number saturation,
+        // mixed comma/slash syntax, wrong component counts.
+        assert_eq!(CssColor::parse("hsl(0, 100, 50)"), None);
+        assert_eq!(CssColor::parse("rgb(10, 20, 30 / 0.5)"), None);
+        assert_eq!(CssColor::parse("rgb(10 20)"), None);
+        assert_eq!(CssColor::parse("rgb(10 20 30 40)"), None);
+        assert_eq!(CssColor::parse("hwb(30, 0%, 0%)"), None);
         let (_d, layout) = laid_out(
             r#"<body><p style="color: #123456; font-size: 20px; text-align: center">Centered</p></body>"#,
             "https://example.com/",
