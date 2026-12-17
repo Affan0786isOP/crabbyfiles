@@ -52,8 +52,14 @@ Real today:
   implied end tags, malformed-markup recovery), CSS
   (`<style>` + inline + external + `@import`; descendant/child/
   adjacent/general-sibling combinators, attribute operators,
-  structural pseudo-classes incl. `:nth-child` and
-  `:not`/`:is`/`:where`, specificity cascade, inherited text
+  structural pseudo-classes incl. `:nth-child`,
+  `:not`/`:is`/`:where`, and `:has` with relative selectors
+  (descendant/`>`/`+`/`~` anchors, complex arguments, selector
+  lists, max-argument specificity; nested `:has`, pseudo-elements
+  and `:scope` inside `:has` are invalid and drop the selector,
+  and one evaluation scans at most 20,000 candidate elements so
+  it may under-match on huge subtrees), specificity cascade,
+  inherited text
   styles, box model; `@media`/`@supports`/`@layer` evaluated
   against the canvas size and shell theme, `@container`
   approximated against the viewport),

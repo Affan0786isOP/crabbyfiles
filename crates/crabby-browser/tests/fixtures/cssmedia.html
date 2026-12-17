@@ -14,6 +14,9 @@ nav.toc > a:first-child { background:#f06423; color:white; }
 [data-kind="live"] { border-top:4px solid #2e9e5b; }
 [data-kind="lab"] { border-top:4px solid #f06423; }
 [data-kind="next"] { border-top:4px solid #3a6ea5; }
+.card:has(> .badge) { background:#fff4e8; border-color:#f06423; }
+.badge { color:#c24e12; font-size:12px; font-weight:bold; }
+tr:has(td.live) td { color:#1d6b40; }
 table { width:100%; background:white; border:1px solid #d8d2c4; margin:0 0 14px 0; }
 td { padding:8px 12px; }
 tr:nth-child(even) td { background:#f1ead9; }
@@ -28,6 +31,8 @@ tr:first-child td { font-weight:bold; color:#122238; }
   .card, table { background:#1a2638; border-color:#2c3d57; }
   .card h2, tr:first-child td { color:#f2f6fc; }
   .card p { color:#b8c6da; }
+  .card:has(> .badge) { background:#2a2118; border-color:#f06423; }
+  tr:has(td.live) td { color:#7fd6a4; }
   tr:nth-child(even) td { background:#22334d; }
   #status { background:#14301f; border-color:#245c3a; color:#bfe6cf; }
   #status b { color:#f2f6fc; }
@@ -38,7 +43,7 @@ tr:first-child td { font-weight:bold; color:#122238; }
   h1 { font-size:22px; }
 }
 </style></head><body><div class="wrap">
-<h1 id="top">Selectors, media queries, destructuring</h1>
+<h1 id="top">Selectors incl. :has(), media queries, destructuring</h1>
 <p class="lede">Child/adjacent/sibling combinators, attribute selectors,
 :nth-child striping and @media color-scheme, rendered by the own engine.
 Color scheme: <span class="scheme" id="scheme">detecting</span></p>
@@ -48,6 +53,8 @@ Color scheme: <span class="scheme" id="scheme">detecting</span></p>
 <div class="cards" id="cards">
   <div class="card" data-kind="live"><h2>Combinators</h2>
     <p>div &gt; p, h2 + p and h2 ~ span now match with real sibling context.</p></div>
+  <div class="card" data-kind="lab"><span class="badge">:has()</span><h2>Relational selectors</h2>
+    <p>This card is tinted by .card:has(&gt; .badge) - the parent reacts to its child.</p></div>
   <div class="card" data-kind="lab"><h2>Media queries</h2>
     <p>@media, @supports, @layer and @import evaluate against the canvas and theme.</p></div>
   <div class="card" data-kind="next"><h2>Anchors</h2>
@@ -59,6 +66,7 @@ Color scheme: <span class="scheme" id="scheme">detecting</span></p>
   <tr><td>Attribute badges</td><td>[data-kind="live"]</td><td>live</td></tr>
   <tr><td>First toc link</td><td>a:first-child</td><td>live</td></tr>
   <tr><td>Dark scheme cards</td><td>@media (prefers-color-scheme: dark)</td><td>live</td></tr>
+  <tr><td>Parent styling</td><td>.card:has(&gt; .badge), tr:has(td.live)</td><td class="live">live</td></tr>
 </table>
 <p id="status">Script has not run yet.</p>
 <script>
