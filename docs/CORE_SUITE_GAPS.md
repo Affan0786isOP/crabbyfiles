@@ -1169,15 +1169,18 @@ nothing here claims real-Windows/Mac proof.
    linearized validation and hint-stream
    decoding/validation landed; Ghostscript encrypted
    fixtures and a LibreOffice 24.2 producer fixture are
-   committed — producer corpus partial — and round 7
+   committed — producer corpus partial — round 7
    checked Crabby-written bake/sign updates against
    poppler, Ghostscript and LibreOffice, fixing the bake
    `/Info`/`/ID` drop, missing annotation `/AP` streams
    and the malformed signature `/M` date, with committed
    Crabby-baked/Crabby-signed and LibreOffice encrypted-R3
-   fixtures — but an Acrobat/qpdf producer corpus —
-   AES-256 R6, linearized, hybrid — is still owed: no
-   producer for those exists on the QA VM).
+   fixtures, and PR #41 pinned a qpdf 12.4 producer corpus
+   (pikepdf rewrites of the LibreOffice fixture: linearized,
+   AES-256 R6 user/owner, object-stream, linearized+R6)
+   that opens/decrypts/validates clean — but an
+   Acrobat-produced corpus and a true hybrid /XRefStm
+   producer file are still owed).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
