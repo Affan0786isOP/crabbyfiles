@@ -45,8 +45,11 @@ the plain one.
   stream entries winning inside the revision) and linearized
   files merge their sections — the linearization dictionary
   (`/L`/`/H`/`/O`/`/E`/`/N`/`/T`) is validated with honest
-  warnings for stale dictionaries, and a section the xref
-  chain never reaches is recovered through it;
+  warnings for stale dictionaries, the hint stream is decoded
+  (page offset + shared object tables, overflow stream
+  appended) and cross-validated against the xref with named
+  warnings for placeholder/corrupt tables, and a section the
+  xref chain never reaches is recovered through it;
   corrupt files surface honest errors.
 - Navigation: prev/next/first/last, typed page numbers, outline
   jumps, thumbnail sidebar, recent files reopen at last page.
