@@ -49,7 +49,7 @@ use crabby_calculator::graph::{
     analysis_summary, find_intersections, intersection_summary, sample_visible, trace_selected,
     GraphFunction, GraphState, Intersection, MAX_GRAPH_FUNCTIONS,
 };
-use crabby_calculator::persist::{load_with_graph_into, save_with_graph};
+use crabby_calculator::persist::{load_full_into, resolve_store, save_full, UiState};
 use crabby_calculator::{encode_png_argb, Calculator, Key, Lang};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -216,14 +216,17 @@ impl App {
     }
 
     fn with_store(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
-        Self::with_store_lang(kind, demo, store_path, Lang::En)
+        Self::with_store_lang(kind, demo, store_path, Lang::En, true, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_store_lang(
         kind: ThemeKind,
         demo: bool,
         store_path: Option<PathBuf>,
         lang: Lang,
+        lang_explicit: bool,
+        theme_explicit: bool,
     ) -> Self {
         let mut app = Self {
             kind,
@@ -274,8 +277,10 @@ impl App {
         };
         if !demo {
             if let Some(path) = &app.store_path {
-                match load_with_graph_into(&mut app.calc, &mut app.graph, path) {
+                let mut ui = UiState::default();
+                match load_full_into(&mut app.calc, &mut app.graph, &mut ui, path) {
                     Ok(()) => {
+                        app.apply_ui_state(&ui, lang_explicit, theme_explicit);
                         app.status = format!(
                             "History, memory and graph loaded from {}. Enter evaluates.",
                             path.display()
@@ -303,12 +308,125 @@ impl App {
         app
     }
 
+    /// Restore persisted GUI session state. Explicit
+    /// `--lang`/`--theme`/env choices win over the store;
+    /// out-of-range unit indices fall back to defaults rather
+    /// than pointing outside the category table.
+    fn apply_ui_state(&mut self, ui: &UiState, lang_explicit: bool, theme_explicit: bool) {
+        if let Some(tab) = ui.tab {
+            self.tab = tab;
+        }
+        if !theme_explicit {
+            if let Some(theme) = &ui.theme {
+                if let Some(kind) = chrome::theme_from_str(theme) {
+                    self.kind = kind;
+                }
+            }
+        }
+        if !lang_explicit {
+            if let Some(lang) = &ui.lang {
+                self.lang = Lang::from_tag(lang);
+            }
+        }
+        if let Some((cat, from, to, value)) = &ui.unit {
+            if let Some(category) = CATEGORIES.get(*cat) {
+                if *from < category.units.len() && *to < category.units.len() {
+                    self.unit_cat = *cat;
+                    self.unit_from = *from;
+                    self.unit_to = *to;
+                    self.unit_value = value.clone();
+                }
+            }
+        }
+        if let Some((base, bits, value)) = &ui.prog {
+            self.prog_base = match base.as_str() {
+                "bin" => Base::Bin,
+                "oct" => Base::Oct,
+                "dec" => Base::Dec,
+                _ => Base::Hex,
+            };
+            self.prog_word = match bits {
+                8 => WordSize::Bits8,
+                16 => WordSize::Bits16,
+                64 => WordSize::Bits64,
+                _ => WordSize::Bits32,
+            };
+            self.prog_value = *value & self.prog_word.mask();
+        }
+        if let Some(stats) = &ui.stats {
+            self.stats_text = stats.clone();
+        }
+        if let Some(((ay, am, ad), (by, bm, bd), add)) = &ui.date {
+            if let (Some(a), Some(b)) = (
+                Date::new(*ay as i64, *am, *ad),
+                Date::new(*by as i64, *bm, *bd),
+            ) {
+                self.date_a = a;
+                self.date_b = b;
+                self.add_days = *add;
+            }
+        }
+        if let Some((principal, rate, years)) = &ui.loan {
+            self.loan_principal = *principal;
+            self.loan_rate = *rate;
+            self.loan_years = *years;
+        }
+    }
+
+    fn ui_state(&self) -> UiState {
+        UiState {
+            tab: Some(self.tab),
+            theme: Some(
+                match self.kind {
+                    ThemeKind::Light => "light",
+                    ThemeKind::Dark => "dark",
+                    ThemeKind::Glass => "glass",
+                }
+                .to_string(),
+            ),
+            lang: Some(self.lang.code().to_string()),
+            unit: Some((
+                self.unit_cat,
+                self.unit_from,
+                self.unit_to,
+                self.unit_value.clone(),
+            )),
+            prog: Some((
+                match self.prog_base {
+                    Base::Bin => "bin",
+                    Base::Oct => "oct",
+                    Base::Dec => "dec",
+                    Base::Hex => "hex",
+                }
+                .to_string(),
+                self.prog_word.bits(),
+                self.prog_value,
+            )),
+            stats: Some(self.stats_text.clone()),
+            date: Some((
+                (
+                    self.date_a.year as i32,
+                    self.date_a.month,
+                    self.date_a.day,
+                ),
+                (
+                    self.date_b.year as i32,
+                    self.date_b.month,
+                    self.date_b.day,
+                ),
+                self.add_days,
+            )),
+            loan: Some((self.loan_principal, self.loan_rate, self.loan_years)),
+        }
+    }
+
     fn persist(&mut self) {
         if self.demo {
             return;
         }
         if let Some(path) = &self.store_path {
-            if let Err(e) = save_with_graph(&self.calc, Some(&self.graph), path) {
+            let ui = self.ui_state();
+            if let Err(e) = save_full(&self.calc, Some(&self.graph), Some(&ui), path) {
                 self.status = format!("Could not save history: {}", bounded_error(&e));
             }
         }
@@ -3323,9 +3441,10 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CALCULATOR_THEME works too)
   --demo           Seeded history/memory, labelled DEMO DATA
-  --store <path>   Persist history, memory, angle and graph
-                   (env CRABBY_CALCULATOR_STORE too; demo and
-                   render modes never write the store)
+  --store <path>   Persist history, memory, angle, graph and
+                   GUI state (default: per-OS config dir;
+                   env CRABBY_CALCULATOR_STORE relocates,
+                   =off disables; demo/render never write)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
   --lang <tag>     UI language en|es|fr|de (region tags ok;
                    env CRABBY_CALCULATOR_LANG / CRABBY_LANG /
@@ -3476,19 +3595,30 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_CALCULATOR_RENDER").ok())
         .filter(|v| !v.is_empty());
     let demo = args.demo || render.is_some();
+    // Persistence is on by default (per-OS config dir);
+    // --store relocates, CRABBY_CALCULATOR_STORE=off disables,
+    // demo/render never touch the real file.
     let store = if demo {
         None
     } else {
-        args.store.clone().or_else(|| {
-            std::env::var_os("CRABBY_CALCULATOR_STORE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        resolve_store(
+            args.store.clone(),
+            std::env::var("CRABBY_CALCULATOR_STORE").ok(),
+            |name| std::env::var(name).ok(),
+        )
     };
+    let lang_explicit = args.lang.is_some()
+        || ["CRABBY_CALCULATOR_LANG", "CRABBY_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .any(|v| std::env::var(v).map(|s| !s.trim().is_empty()).unwrap_or(false));
     let lang = args
         .lang
         .unwrap_or_else(|| Lang::from_env(|name| std::env::var(name).ok()));
-    let mut app = App::with_store_lang(kind, demo, store, lang);
+    let theme_explicit = args.theme.is_some()
+        || std::env::var("CRABBY_CALCULATOR_THEME")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+    let mut app = App::with_store_lang(kind, demo, store, lang, lang_explicit, theme_explicit);
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
@@ -3558,7 +3688,10 @@ fn main() {
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(120)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                app.persist();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
