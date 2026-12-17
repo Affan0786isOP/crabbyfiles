@@ -77,7 +77,7 @@ pub fn weekday_from_days(days: i64) -> u32 {
 
 /// Civil time at a fixed offset (minutes east of UTC).
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
-    let local = unix_secs + offset_min as i64 * 60;
+    let local = unix_secs.saturating_add(offset_min as i64 * 60);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -94,11 +94,12 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
 
 /// Inverse of [`civil_from_unix`].
 pub fn unix_from_civil(c: &Civil, offset_min: i32) -> i64 {
-    days_from_civil(c.year, c.month, c.day) * 86_400
-        + c.hour as i64 * 3600
-        + c.minute as i64 * 60
-        + c.second as i64
-        - offset_min as i64 * 60
+    days_from_civil(c.year, c.month, c.day)
+        .saturating_mul(86_400)
+        .saturating_add(c.hour as i64 * 3600)
+        .saturating_add(c.minute as i64 * 60)
+        .saturating_add(c.second as i64)
+        .saturating_sub(offset_min as i64 * 60)
 }
 
 pub fn is_leap_year(y: i64) -> bool {
@@ -145,20 +146,33 @@ pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
 pub fn format_date_long(c: &Civil) -> String {
     format!(
         "{}, {} {} {}",
-        WEEKDAYS[c.weekday as usize],
+        WEEKDAYS.get(c.weekday as usize).copied().unwrap_or("?"),
         c.day,
-        MONTHS[(c.month - 1) as usize],
+        c.month
+            .checked_sub(1)
+            .and_then(|m| MONTHS.get(m as usize))
+            .copied()
+            .unwrap_or("?"),
         c.year
     )
 }
 
 /// `Tue 15 Dec 2026`.
 pub fn format_date_short(c: &Civil) -> String {
+    let month = c
+        .month
+        .checked_sub(1)
+        .and_then(|m| MONTHS.get(m as usize))
+        .copied()
+        .unwrap_or("?");
     format!(
         "{} {} {} {}",
-        WEEKDAYS_SHORT[c.weekday as usize],
+        WEEKDAYS_SHORT
+            .get(c.weekday as usize)
+            .copied()
+            .unwrap_or("?"),
         c.day,
-        &MONTHS[(c.month - 1) as usize][..3],
+        &month[..month.len().min(3)],
         c.year
     )
 }
@@ -169,7 +183,7 @@ pub fn format_offset(offset_min: i32) -> String {
         return "UTC".into();
     }
     let sign = if offset_min < 0 { '-' } else { '+' };
-    let a = offset_min.abs();
+    let a = (offset_min as i64).abs();
     format!("UTC{sign}{:02}:{:02}", a / 60, a % 60)
 }
 
@@ -178,7 +192,7 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     let s = s.trim();
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -188,12 +202,22 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     if hh > 14 || mm > 59 {
         return None;
     }
-    Some(sign * (hh * 60 + mm))
+    let total = sign * (hh * 60 + mm);
+    // Real civil offsets run UTC-12:00..UTC+14:00.
+    (-720..=840).contains(&total).then_some(total)
 }
 
 /// Parse `HH:MM` (24-hour) for alarm entry.
 pub fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
     let (h, m) = s.trim().split_once(':')?;
+    if h.is_empty()
+        || h.len() > 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let h: u32 = h.parse().ok()?;
     let m: u32 = m.parse().ok()?;
     (h < 24 && m < 60).then_some((h, m))
@@ -227,7 +251,11 @@ impl OffsetSource {
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
         if let Ok(secs) = v.trim().parse::<i64>() {
-            return ((secs / 60) as i32, OffsetSource::Env);
+            // Ignore implausible/sub-minute env values rather
+            // than wrapping them into a bogus offset.
+            if secs % 60 == 0 && (-720 * 60..=840 * 60).contains(&secs) {
+                return ((secs / 60) as i32, OffsetSource::Env);
+            }
         }
     }
     #[cfg(unix)]
@@ -339,5 +367,32 @@ mod tests {
         assert_eq!(format_remaining(7_500), "2 h 5 min");
         assert_eq!(format_remaining(45), "45 s");
         assert_eq!(format_remaining(0), "now");
+    }
+
+    #[test]
+    fn extreme_and_malformed_inputs_do_not_panic_or_wrap() {
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+1401"), None);
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("0530"), None);
+        assert_eq!(parse_hhmm("7:05"), Some((7, 5)));
+        assert_eq!(parse_hhmm("+7:05"), None);
+        assert_eq!(parse_hhmm("07:5"), None);
+        assert_eq!(parse_hhmm("07:60"), None);
+        assert!(format_offset(i32::MIN).starts_with("UTC-"));
+        let bad = Civil {
+            year: 2026,
+            month: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 99,
+        };
+        assert!(format_date_long(&bad).contains('?'));
+        assert!(format_date_short(&bad).contains('?'));
+        let _ = civil_from_unix(i64::MAX, 840);
+        let _ = unix_from_civil(&bad, i32::MIN);
     }
 }
