@@ -54,14 +54,16 @@ use crabby_image_viewer::edit::{
 };
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+use crabby_image_viewer::recents::{default_recents_path, Recents};
 use crabby_image_viewer::slideshow::{
     default_settings_path, ShuffleBag, SlideshowSettings, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS,
 };
 use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
-    apply_orientation, blit_fit, blit_transformed, decode_still, decode_still_page,
-    decode_tiff_page, fit_scale, format_name, human_bytes, parse_exif_fields, parse_orientation,
-    scan_gallery, synthetic_photo, tiff_info, tiff_page_info, Rotation, ViewTransform,
+    apply_color_profile, apply_orientation, blit_fit, blit_transformed, color_info, decode_still,
+    decode_still_page, decode_tiff_page, fit_scale, format_name, human_bytes, parse_exif_fields,
+    parse_orientation, scan_gallery, synthetic_photo, tiff_info, tiff_page_info, Rotation,
+    ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -289,6 +291,10 @@ struct App {
     /// loads it, so unit tests never touch the real config.
     settings: SlideshowSettings,
     settings_path: Option<PathBuf>,
+    /// Recent photos for the empty state; `recents_path` is
+    /// None in tests/demo until main loads it.
+    recents: Recents,
+    recents_path: Option<PathBuf>,
     hover: Point,
     drag: Option<(Point, Point)>, // start point, start pan
     dragged: bool,
@@ -373,6 +379,8 @@ impl App {
             shuffle_bag: ShuffleBag::new(0xC0FF_EE11_2233_4455),
             settings: SlideshowSettings::default(),
             settings_path: None,
+            recents: Recents::default(),
+            recents_path: None,
             hover: Point::new(-100.0, -100.0),
             drag: None,
             dragged: false,
@@ -428,7 +436,31 @@ impl App {
                 }
             }
         }
+        if let Some(path) = self.items.get(self.index).and_then(|i| i.path.clone()) {
+            self.recents.record(path);
+            if let Some(rp) = &self.recents_path {
+                let _ = self.recents.save(rp);
+            }
+        }
         self.load_current();
+    }
+
+    /// Reopen a recent photo (empty-state list / AT activation):
+    /// the whole folder becomes the gallery again, as at launch.
+    fn open_recent(&mut self, i: usize) {
+        let Some(path) = self.recents.paths.get(i).cloned() else {
+            return;
+        };
+        let (paths, index) = scan_gallery(&path);
+        if paths.is_empty() {
+            self.recents.paths.retain(|p| p != &path);
+            if let Some(rp) = &self.recents_path {
+                let _ = self.recents.save(rp);
+            }
+            self.status = format!("Recent photo is gone: {}", path.display());
+            return;
+        }
+        self.open_paths(paths, index);
     }
 
     fn open_demo(&mut self) {
@@ -554,6 +586,9 @@ impl App {
             ("Format".to_string(), format_name(&data).to_string()),
             ("File size".to_string(), human_bytes(data.len() as u64)),
         ];
+        if let Some(ci) = color_info(&data) {
+            head.push(("Colour".to_string(), ci.summary()));
+        }
         if let Ok(info) = tiff_page_info(&data, self.tiff_page) {
             self.tiff_pages = info.pages;
             head.push(("TIFF".to_string(), info.summary()));
@@ -576,8 +611,13 @@ impl App {
         // Still or undecodable files fall through to decode_still,
         // which surfaces the real error.
         if self.tiff_page == 0 {
-            if let Some(anim) = decode_animation(&data) {
+            if let Some(mut anim) = decode_animation(&data) {
                 self.status = anim.summary();
+                // Animated frames get the same ICC->sRGB
+                // conversion stills get in decode_still.
+                for frame in &mut anim.frames {
+                    frame.image = apply_color_profile(&data, frame.image.clone()).0;
+                }
                 self.image = Some(anim.frames[0].image.clone());
                 self.anim = Some(Player::new(anim));
                 self.anim_last_tick = Instant::now();
@@ -1659,6 +1699,17 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             "demo",
             HitMeta::button("Open demo gallery"),
         );
+        for (i, r) in recent_rects(app, vp).into_iter().enumerate() {
+            let name = app.recents.paths[i]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            app.hits.push_semantic(
+                r,
+                format!("recent:{i}"),
+                HitMeta::button(format!("Open recent photo {name}")),
+            );
+        }
     } else if app.albums_open {
         let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
         for (r, ctl, label, _active) in album_controls(app, area) {
@@ -2018,6 +2069,11 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
     }
     match id {
         "demo" => app.open_demo(),
+        _ if id.starts_with("recent:") => {
+            if let Ok(i) = id[7..].parse::<usize>() {
+                app.open_recent(i);
+            }
+        }
         "photo-canvas" => {
             if !app.chrome {
                 app.chrome = true;
@@ -2562,6 +2618,40 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
         },
     );
     text.centered(p, "Open demo gallery", btn, 15.0, Color::WHITE);
+    let rects = recent_rects(app, vp);
+    if !rects.is_empty() {
+        let head = Rect::new(vp.x(), vp.center().y + 140.0, vp.width(), 22.0);
+        text.centered(p, "Recent photos", head, 13.0, Color::WHITE.with_alpha(170));
+        for (i, r) in rects.into_iter().enumerate() {
+            if r.contains(app.hover) {
+                p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(28));
+            }
+            let name = app.recents.paths[i]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            text.centered(p, &name, r, 14.0, Color::WHITE.with_alpha(220));
+        }
+    }
+}
+
+/// Empty-state recent-photo rows (up to 5 shown; the full list
+/// persists). Shared by drawing, hits and pointer clicks.
+fn recent_rects(app: &App, vp: Rect) -> Vec<Rect> {
+    app.recents
+        .paths
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(i, _)| {
+            Rect::new(
+                vp.center().x - 190.0,
+                vp.center().y + 166.0 + i as f32 * 30.0,
+                380.0,
+                28.0,
+            )
+        })
+        .collect()
 }
 
 fn demo_button(vp: Rect) -> Rect {
@@ -3927,6 +4017,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if app.items.is_empty() {
         if demo_button(vp).contains(pt) {
             app.open_demo();
+            return;
+        }
+        for (i, r) in recent_rects(app, vp).into_iter().enumerate() {
+            if r.contains(pt) {
+                app.open_recent(i);
+                return;
+            }
         }
         return;
     }
@@ -4714,6 +4811,7 @@ struct Args {
     size: (u32, u32),
     info: Option<PathBuf>,
     list: Option<PathBuf>,
+    recent: bool,
     paths: Vec<PathBuf>,
 }
 
@@ -4730,6 +4828,7 @@ fn parse_args() -> Args {
         size: (1280, 800),
         info: None,
         list: None,
+        recent: false,
         paths: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -4754,6 +4853,7 @@ fn parse_args() -> Args {
             }
             "--info" => args.info = it.next().map(PathBuf::from),
             "--list" => args.list = it.next().map(PathBuf::from),
+            "--recent" => args.recent = true,
             "--help" | "-h" => {
                 println!(
                     "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\n,/. slideshow interval, L loop, S shuffle, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
@@ -4963,6 +5063,21 @@ fn apply_render_state(app: &mut App, state: &str) {
             }
         }
         "exif" | "info" => app.info = true,
+        "color" => {
+            // Colour-managed demo: labelled synthetic photo with
+            // a Display P3 profile row, as a real P3 file shows.
+            app.fields.insert(
+                0,
+                (
+                    "Colour".into(),
+                    "Display P3 (JPEG APP2) \u{b7} converted to sRGB for display".into(),
+                ),
+            );
+            app.status =
+                "Colour managed \u{b7} embedded ICC converted to sRGB \u{b7} original untouched"
+                    .into();
+            app.info = true;
+        }
         "a11y-focus" => {
             app.status =
                 "Keyboard focus on the filmstrip. Tab moves, arrows choose a photo, Enter opens."
@@ -4981,11 +5096,26 @@ fn apply_render_state(app: &mut App, state: &str) {
             // layout below via a marker status.
             app.status = "__zoom_pan__".into();
         }
+        "recents" => {
+            // Empty state with labelled demo recents (paths are
+            // illustrative; real recents load from config).
+            apply_render_state(app, "empty");
+            app.recents.paths = [
+                "/home/demo/Pictures/dusk-coast.jpg",
+                "/home/demo/Pictures/alpine-noon.qoi",
+                "/home/demo/Pictures/scan-pages.tiff",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+            app.status = "Recent photos \u{b7} click to reopen".into();
+        }
         "empty" => {
             // Launch state with nothing open: the real
             // draw_empty surface (drop/paste hint + demo
             // button), status reads "No image open".
             app.items.clear();
+            app.recents.paths.clear();
             app.index = 0;
             app.image = None;
             app.anim = None;
@@ -5124,6 +5254,9 @@ fn main() {
                         println!("TIFF: {}", info.summary());
                     }
                 }
+                if let Some(ci) = color_info(&data) {
+                    println!("Colour: {}", ci.summary());
+                }
                 match decode_still(&data) {
                     Ok(img) => println!("Dimensions: {} x {} px", img.width, img.height),
                     Err(e) => println!("Decode: {e}"),
@@ -5142,6 +5275,14 @@ fn main() {
             Err(e) => {
                 eprintln!("crabby-image-viewer: {e}");
                 std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.recent {
+        if let Some(path) = default_recents_path() {
+            for p in Recents::load(&path).paths {
+                println!("{}", p.display());
             }
         }
         return;
@@ -5190,6 +5331,10 @@ fn main() {
     }
     if let Some(path) = default_settings_path() {
         app.load_slideshow_settings(path);
+    }
+    if let Some(path) = default_recents_path() {
+        app.recents = Recents::load(&path);
+        app.recents_path = Some(path);
     }
     apply_render_state(&mut app, &args.view);
     let text = Text::load();
