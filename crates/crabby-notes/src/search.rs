@@ -495,7 +495,7 @@ mod tests {
     fn phrase_requires_adjacent_tokens() {
         let mut s = Store::new();
         let adjacent = s.create_note("Guide", "markdown is plain text here", None, 100);
-        let scattered = s.create_note("Other", "plain words then text later", None, 200);
+        let _scattered = s.create_note("Other", "plain words then text later", None, 200);
         let titled = s.create_note("Plain text notes", "nothing", None, 300);
         let index = SearchIndex::build(&s);
         let hits = index.search(r#""plain text""#);

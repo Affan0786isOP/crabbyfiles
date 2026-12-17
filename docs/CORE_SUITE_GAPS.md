@@ -1418,6 +1418,28 @@ nothing here claims real-Windows/Mac proof.
   excitation/LPC/PCM still missing, no real Windows/Mac/
   screen-reader proof; Linux VM + CI only.
 
+## Closed 2026-12-17 (chief integration round 12)
+
+- Round-11 staging plus eight finished round-12 depth
+  branches merged onto main fe20fa1; Archive round 12
+  still running and excluded (pending). Explorer FTP
+  FEAT/MLSD listings (mock-server only); Browser Media
+  Queries 4 conditions; Mail pending flag-edit/expunge
+  push on sync (mock IMAP only, UIDPLUS-gated expunge);
+  Calendar RRULE BYYEARDAY (no GUI editor for creating
+  it yet); Notes phrase/exclusion search (exact tokens
+  in quotes, no OR/field operators); PDF layout
+  extraction enters Form XObjects at page position
+  (baseline-y grouping, optional-content unevaluated);
+  Backup directory mode+mtime record/restore
+  (ownership/xattrs unrecorded, directory mtimes not
+  applied on Windows, no real-Windows proof); Office
+  Sheets copy/paste + fill with reference translation.
+- Gallery 1354 to 1366 PNGs; index recounted against
+  disk, refs == PNGs. Honest limits unchanged: no real
+  FTP/IMAP server, Windows, Mac or screen-reader proof;
+  Linux VM + CI only.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1511,9 +1533,9 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1324 PNGs after chief
-   integration round 10 + worker PR #63 (2026-12-17),
-   index counts recounted against disk, all 1324 PNGs
+6. Screenshot coverage: gallery 1366 PNGs after chief
+   integration round 12 (2026-12-17),
+   index counts recounted against disk, all 1366 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
    duplicate). Per-app counts: Notes 57, Clock 48,

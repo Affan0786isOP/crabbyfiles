@@ -7,6 +7,39 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 12, 2026-12-17)
+- **Chief integration**: round-11 staging (ten depth
+  branches + worker PRs #64/#66 union-merged, #65
+  superseded, #67 RAR refusals) plus eight finished
+  round-12 depth branches merged onto main fe20fa1
+  (Archive round 12 still running, excluded/pending).
+  Explorer FTP FEAT + MLSD machine-readable listings
+  (RFC 2389/3659, OPTS MLST, LIST fallback, real dates
+  in the network listing); Browser Media Queries 4
+  conditions (viewport/absolute units, calc, exact
+  ranges, or/not, resolution); Mail pushes pending
+  local flag edits and permanent deletions on sync
+  (coalesced UID STORE deltas, UID EXPUNGE only with
+  UIDPLUS, UIDVALIDITY guard); Calendar RRULE
+  BYYEARDAY yearly recurrence (RFC 5545 intersection
+  with BYMONTH/BYMONTHDAY/BYDAY/BYSETPOS, ICS +
+  persist round-trip); Notes phrase and exclusion
+  search (quoted phrases, -term/-phrase/-#tag, agent
+  metadata search same language without body access);
+  PDF layout extraction enters Form XObjects at page
+  position (CTM tracking, form /Matrix, reading-order
+  text export); Backup records and restores directory
+  mode + mtime (plan-first dir-meta actions, legacy
+  manifests byte-identical, main's flaky-Windows-test
+  fix preserved in the merge); Office Sheets
+  copy/paste and fill down/right with reference
+  translation. Gallery 1354 to 1366 PNGs (Explorer
+  FTP-MLSD, Browser media-queries, Notes phrase-search
+  and Office copy/fill trios; Backup trios recaptured
+  in place), index recounted refs == disk. No new
+  dependencies, no telemetry, no real-Windows/Mac/
+  real-server claim (mock FTP/IMAP only).
+
 ### Integrated (chief round 11 + worker PRs #64-#67, 2026-12-17)
 - **Chief integration**: ten round-11 depth branches plus
   worker PRs #64 Store a11y, #66 Media SILK LSF
