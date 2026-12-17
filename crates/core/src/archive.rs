@@ -50,6 +50,11 @@ pub enum ArchiveError {
         expected: u32,
         actual: u32,
     },
+    /// A multi-volume archive needs another volume file that is
+    /// not present (or was not supplied). Carries the expected
+    /// volume file name when naming determines it, so the user
+    /// knows exactly which file to provide.
+    MissingVolume(String),
 }
 impl fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,6 +66,9 @@ impl fmt::Display for ArchiveError {
             Self::LimitExceeded(m) => write!(f, "archive extraction limit exceeded: {m}"),
             Self::CrcMismatch { expected, actual } => {
                 write!(f, "crc mismatch: expected {expected:08x}, got {actual:08x}")
+            }
+            Self::MissingVolume(name) => {
+                write!(f, "missing archive volume: {name}")
             }
         }
     }
