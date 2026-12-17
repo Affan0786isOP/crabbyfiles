@@ -7,6 +7,44 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive RAR honest refusals, 2026-12-17)
+- **Archive**: RAR solid/PPMd/VM-filter honest-refusal depth.
+  Unsupported compression features refuse by name, consistently
+  in list, read, integrity-test and extract paths, with no
+  partial output written. Header-detectable classes refuse up
+  front via the new `RarEntry::unsupported_reason` (surfaced in
+  the Archive app listing detail): solid compressed entries
+  (per-file flag, plus archive-level solid flags marking later
+  entries), RAR5 methods 6/7, RAR 7.0 and unknown algorithm
+  versions, reserved compression-information flags, RAR4
+  unpack versions 15/20/26 compressed, unknown unpack
+  versions, and unknown RAR4 method bytes (which now list with
+  the byte preserved instead of failing the whole archive).
+  RAR4 PPMd blocks (including later-block and empty-entry
+  cases) and VM-filter commands, and RAR5 unknown output
+  filter types and reserved block header sizes, refuse by name
+  when reached in the stream. Fixtures are synthetic
+  hand-built headers/streams; no WinRAR-produced archive is
+  claimed. Honest limits: PPMd/VM decoding, solid-archive
+  extraction and encrypted RAR remain unimplemented; no RAR
+  writing. No UI layout/rendering change, no new dependencies.
+
+### Added / Fixed (Archive RAR4 compressed stage 1, 2026-12-17)
+- **Archive**: RAR4 unpack-version-29 (RAR 2.9 / 3.x-4.x)
+  non-solid LZSS/Huffman compressed entries now decode in core
+  and extract through the Archive app and Explorer browsing,
+  including split-volume reassembly, with CRC-32 verification:
+  byte-aligned blocks, keep-old-table delta-coded Huffman
+  tables (299 literal/length, 60 distance, 17 low-distance,
+  28 repeat-length), short/repeat-last/repeat-distance matches
+  and the low-offset repeat marker. Fixtures were produced by
+  an independent Python encoder and cross-checked byte-exact
+  through libarchive 3.7.2; no WinRAR-produced archive is
+  pinned yet. Honest limits: PPMd blocks, VM filters, solid
+  archives, unpack versions 15/20/26 and encrypted RAR entries
+  remain named Unsupported; no RAR writing. No UI surface
+  changed, no new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
