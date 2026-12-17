@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Archive keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Archive**: adopted `SuiteA11y` over a semantic hit
+  registry rebuilt each frame in Tab order — command bar,
+  create-queue remove controls, filter entry,
+  Sort/Preview/overwrite, visible entry rows as a roving
+  list with selected state, status bar, honest disabled
+  states. Tab/Shift+Tab traversal with visible focus ring,
+  arrows/Home/End/PageUp/PageDown with selection following
+  focus (paging/edge arrows scroll so every entry is
+  reachable), Alt+E/T/I/P/F mnemonics, Enter/Space and AT
+  Action/EditableText/Selection commands through the same
+  activate path as pointer clicks, semantics tree published
+  to the AT-SPI bridge on Unix, high-contrast palette
+  honoured; legacy E/T/I/P, Ctrl+F and Ctrl+click
+  multi-select preserved. Inspect/preview/password dialogs
+  are modal in the registry (focus lands inside, returns on
+  close; inspect/preview gained visible Close buttons); the
+  password field's accessible name carries only a character
+  count — the password never reaches the tree, status, or
+  logs (test-asserted), and AT SetText lands in the masked
+  prompt buffer only. Honest limits: no real Orca/AT-SPI
+  desktop verification (issue #9 stays open for that), only
+  visible rows in the tree, no caret/selection interface,
+  multi-select pointer-only. Light/Dark/Glass
+  `apps/archive/archive-a11y-focus-*.png` (gallery 1090 to
+  1093). No new dependencies.
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
