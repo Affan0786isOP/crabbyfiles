@@ -122,7 +122,10 @@ pub fn locale_from_env() -> Locale {
 }
 
 const EN: &[(&str, &str)] = &[
-    ("app.subtitle", "Local snapshots - incremental, verified, restorable, encrypted exports"),
+    (
+        "app.subtitle",
+        "Local snapshots - incremental, verified, restorable, encrypted exports",
+    ),
     ("action.backup_now", "Back up now"),
     ("action.backup_demo", "Back up now (demo)"),
     ("action.run_demo", "Run demo backup"),
@@ -149,19 +152,31 @@ const EN: &[(&str, &str)] = &[
     ("editor.excludes", "Excludes"),
     ("editor.excludes_hint", "Patterns separated by commas"),
     ("editor.schedule", "Schedule (UTC)"),
-    ("editor.schedule_hint", "manual, hourly, daily HH:MM, weekly 0-6 HH:MM"),
+    (
+        "editor.schedule_hint",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+    ),
     ("editor.retention", "Rétention"),
     ("editor.retention_hint", "keep-last or keep-last/keep-days"),
     ("editor.enabled", "Enabled"),
     ("editor.delete", "Delete job..."),
     ("editor.confirm_delete", "Confirm delete"),
-    ("editor.delete_note", "Deleting removes the job only. Snapshots stay on disk."),
+    (
+        "editor.delete_note",
+        "Deleting removes the job only. Snapshots stay on disk.",
+    ),
     ("status.job_saved", "Saved job {name}."),
-    ("status.job_deleted", "Deleted job {name}. Its snapshots stay on disk."),
+    (
+        "status.job_deleted",
+        "Deleted job {name}. Its snapshots stay on disk.",
+    ),
     ("status.job_enabled", "Enabled job {name}."),
     ("status.job_disabled", "Disabled job {name}."),
     ("status.backing_up", "Backing up {name}..."),
-    ("status.backup_cancelled", "Backup of {name} cancelled; no snapshot was kept."),
+    (
+        "status.backup_cancelled",
+        "Backup of {name} cancelled; no snapshot was kept.",
+    ),
     ("jobs.count.one", "{count} job"),
     ("jobs.count.other", "{count} jobs"),
     ("files.count.one", "{count} file"),
@@ -169,7 +184,10 @@ const EN: &[(&str, &str)] = &[
 ];
 
 const ES: &[(&str, &str)] = &[
-    ("app.subtitle", "Instantáneas locales: incrementales, verificadas, restaurables, exportaciones cifradas"),
+    (
+        "app.subtitle",
+        "Instantáneas locales: incrementales, verificadas, restaurables, exportaciones cifradas",
+    ),
     ("action.backup_now", "Copiar ahora"),
     ("action.backup_demo", "Copiar ahora (demo)"),
     ("action.run_demo", "Ejecutar copia demo"),
@@ -196,19 +214,31 @@ const ES: &[(&str, &str)] = &[
     ("editor.excludes", "Exclusiones"),
     ("editor.excludes_hint", "Patrones separados por comas"),
     ("editor.schedule", "Horario (UTC)"),
-    ("editor.schedule_hint", "manual, hourly, daily HH:MM, weekly 0-6 HH:MM"),
+    (
+        "editor.schedule_hint",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+    ),
     ("editor.retention", "Retención"),
     ("editor.retention_hint", "últimas o últimas/días"),
     ("editor.enabled", "Activado"),
     ("editor.delete", "Eliminar trabajo..."),
     ("editor.confirm_delete", "Confirmar eliminación"),
-    ("editor.delete_note", "Eliminar quita solo el trabajo. Las instantáneas quedan en disco."),
+    (
+        "editor.delete_note",
+        "Eliminar quita solo el trabajo. Las instantáneas quedan en disco.",
+    ),
     ("status.job_saved", "Trabajo {name} guardado."),
-    ("status.job_deleted", "Trabajo {name} eliminado. Sus instantáneas quedan en disco."),
+    (
+        "status.job_deleted",
+        "Trabajo {name} eliminado. Sus instantáneas quedan en disco.",
+    ),
     ("status.job_enabled", "Trabajo {name} activado."),
     ("status.job_disabled", "Trabajo {name} desactivado."),
     ("status.backing_up", "Copiando {name}..."),
-    ("status.backup_cancelled", "Copia de {name} cancelada; no se guardó instantánea."),
+    (
+        "status.backup_cancelled",
+        "Copia de {name} cancelada; no se guardó instantánea.",
+    ),
     ("jobs.count.one", "{count} trabajo"),
     ("jobs.count.other", "{count} trabajos"),
     ("files.count.one", "{count} archivo"),
@@ -216,7 +246,10 @@ const ES: &[(&str, &str)] = &[
 ];
 
 const DE: &[(&str, &str)] = &[
-    ("app.subtitle", "Lokale Snapshots - inkrementell, geprüft, wiederherstellbar, verschlüsselte Exporte"),
+    (
+        "app.subtitle",
+        "Lokale Snapshots - inkrementell, geprüft, wiederherstellbar, verschlüsselte Exporte",
+    ),
     ("action.backup_now", "Jetzt sichern"),
     ("action.backup_demo", "Jetzt sichern (Demo)"),
     ("action.run_demo", "Demo-Sicherung starten"),
@@ -243,19 +276,31 @@ const DE: &[(&str, &str)] = &[
     ("editor.excludes", "Ausschlüsse"),
     ("editor.excludes_hint", "Muster durch Kommas getrennt"),
     ("editor.schedule", "Zeitplan (UTC)"),
-    ("editor.schedule_hint", "manual, hourly, daily HH:MM, weekly 0-6 HH:MM"),
+    (
+        "editor.schedule_hint",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+    ),
     ("editor.retention", "Aufbewahrung"),
     ("editor.retention_hint", "letzte oder letzte/Tage"),
     ("editor.enabled", "Aktiviert"),
     ("editor.delete", "Job löschen..."),
     ("editor.confirm_delete", "Löschen bestätigen"),
-    ("editor.delete_note", "Löschen entfernt nur den Job. Snapshots bleiben auf der Platte."),
+    (
+        "editor.delete_note",
+        "Löschen entfernt nur den Job. Snapshots bleiben auf der Platte.",
+    ),
     ("status.job_saved", "Job {name} gespeichert."),
-    ("status.job_deleted", "Job {name} gelöscht. Seine Snapshots bleiben auf der Platte."),
+    (
+        "status.job_deleted",
+        "Job {name} gelöscht. Seine Snapshots bleiben auf der Platte.",
+    ),
     ("status.job_enabled", "Job {name} aktiviert."),
     ("status.job_disabled", "Job {name} deaktiviert."),
     ("status.backing_up", "Sichere {name}..."),
-    ("status.backup_cancelled", "Sicherung von {name} abgebrochen; kein Snapshot behalten."),
+    (
+        "status.backup_cancelled",
+        "Sicherung von {name} abgebrochen; kein Snapshot behalten.",
+    ),
     ("jobs.count.one", "{count} Job"),
     ("jobs.count.other", "{count} Jobs"),
     ("files.count.one", "{count} Datei"),
@@ -263,7 +308,10 @@ const DE: &[(&str, &str)] = &[
 ];
 
 const FR: &[(&str, &str)] = &[
-    ("app.subtitle", "Instantanés locaux - incrémentaux, vérifiés, restaurables, exports chiffrés"),
+    (
+        "app.subtitle",
+        "Instantanés locaux - incrémentaux, vérifiés, restaurables, exports chiffrés",
+    ),
     ("action.backup_now", "Sauvegarder"),
     ("action.backup_demo", "Sauvegarder (demo)"),
     ("action.run_demo", "Lancer la demo"),
@@ -290,19 +338,31 @@ const FR: &[(&str, &str)] = &[
     ("editor.excludes", "Exclusions"),
     ("editor.excludes_hint", "Motifs séparés par des virgules"),
     ("editor.schedule", "Horaire (UTC)"),
-    ("editor.schedule_hint", "manual, hourly, daily HH:MM, weekly 0-6 HH:MM"),
+    (
+        "editor.schedule_hint",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+    ),
     ("editor.retention", "Rétention"),
     ("editor.retention_hint", "dernières ou dernières/jours"),
     ("editor.enabled", "Activée"),
     ("editor.delete", "Supprimer la tâche..."),
     ("editor.confirm_delete", "Confirmer la suppression"),
-    ("editor.delete_note", "La suppression retire la tâche seulement. Les instantanés restent sur le disque."),
+    (
+        "editor.delete_note",
+        "La suppression retire la tâche seulement. Les instantanés restent sur le disque.",
+    ),
     ("status.job_saved", "Tâche {name} enregistrée."),
-    ("status.job_deleted", "Tâche {name} supprimée. Ses instantanés restent sur le disque."),
+    (
+        "status.job_deleted",
+        "Tâche {name} supprimée. Ses instantanés restent sur le disque.",
+    ),
     ("status.job_enabled", "Tâche {name} activée."),
     ("status.job_disabled", "Tâche {name} désactivée."),
     ("status.backing_up", "Sauvegarde de {name}..."),
-    ("status.backup_cancelled", "Sauvegarde de {name} annulée; aucun instantané conservé."),
+    (
+        "status.backup_cancelled",
+        "Sauvegarde de {name} annulée; aucun instantané conservé.",
+    ),
     ("jobs.count.one", "{count} tâche"),
     ("jobs.count.other", "{count} tâches"),
     ("files.count.one", "{count} fichier"),
@@ -317,10 +377,7 @@ mod tests {
     fn every_shipped_locale_covers_every_key() {
         for language in ["en", "es", "de", "fr"] {
             for key in KEYS {
-                assert!(
-                    catalog(language, key).is_some(),
-                    "{language} missing {key}"
-                );
+                assert!(catalog(language, key).is_some(), "{language} missing {key}");
             }
         }
         // No stray keys in any table.

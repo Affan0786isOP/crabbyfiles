@@ -326,7 +326,7 @@ impl EditorState {
             _ => None,
         }
     }
-    fn to_draft(&self) -> Result<JobDraft, String> {
+    fn to_draft(&self) -> std::result::Result<JobDraft, String> {
         Ok(JobDraft {
             editing_id: self.editing_id.clone(),
             name: self.name.trim().to_string(),
@@ -342,7 +342,7 @@ impl EditorState {
 
 enum BackupMsg {
     Progress(BackupProgress),
-    Done(Result<RunReport, String>),
+    Done(std::result::Result<RunReport, String>),
 }
 
 /// A backup running on a worker thread (window mode only;
@@ -619,7 +619,9 @@ impl App {
     /// confirmation (note + Confirm label), second executes the
     /// plan-first delete. Snapshot data is never removed.
     fn delete_editor_job(&mut self) {
-        let Some(editor) = &mut self.editor else { return };
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
         let Some(id) = editor.editing_id.clone() else {
             return;
         };
@@ -733,7 +735,7 @@ impl App {
             return false;
         };
         let mut changed = false;
-        let mut done: Option<Result<RunReport, String>> = None;
+        let mut done: Option<std::result::Result<RunReport, String>> = None;
         loop {
             match task.rx.try_recv() {
                 Ok(BackupMsg::Progress(p)) => {
@@ -868,12 +870,8 @@ impl App {
                 self.hits.push_semantic(
                     rect,
                     id,
-                    HitMeta::button(format!(
-                        "{}: {}",
-                        tr(&self.locale, label_key, &[]),
-                        value
-                    ))
-                    .role(ui::Role::TextField),
+                    HitMeta::button(format!("{}: {}", tr(&self.locale, label_key, &[]), value))
+                        .role(ui::Role::TextField),
                 );
             }
             self.hits.push_semantic(
@@ -1211,8 +1209,7 @@ impl App {
             }
             "editor-schedule-cycle" => {
                 if let Some(editor) = &mut self.editor {
-                    let current = parse_schedule_text(&editor.schedule)
-                        .unwrap_or(Schedule::Manual);
+                    let current = parse_schedule_text(&editor.schedule).unwrap_or(Schedule::Manual);
                     editor.schedule = schedule_text(cycle_schedule(current));
                     editor.error = None;
                 }
@@ -1315,7 +1312,9 @@ impl App {
                     });
                     return true;
                 }
-                Key::Char(c) if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
                     if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
                         if let Some(field) = editor.field_mut(id) {
                             field.push(c);
@@ -1460,7 +1459,9 @@ impl App {
                 self.after_focus_move(outcome);
                 true
             }
-            Key::Home | Key::End if !self.dialog && !self.health_dialog && self.editor.is_none() => {
+            Key::Home | Key::End
+                if !self.dialog && !self.health_dialog && self.editor.is_none() =>
+            {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.select_job(if key == Key::Home {
                         0
@@ -1480,7 +1481,9 @@ impl App {
                 }
                 true
             }
-            Key::PageDown | Key::PageUp if !self.dialog && !self.health_dialog && self.editor.is_none() => {
+            Key::PageDown | Key::PageUp
+                if !self.dialog && !self.health_dialog && self.editor.is_none() =>
+            {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.page_selection(if key == Key::PageDown { 1 } else { -1 });
                     if self.focused_job().is_some() {
@@ -1982,9 +1985,24 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
     let row = |i: usize| Rect::new(x, d.y() + 92.0 + i as f32 * 64.0, fw, 36.0);
     vec![
         ("editor-field:name", "editor.name", None, row(0)),
-        ("editor-field:sources", "editor.sources", Some("editor.sources_hint"), row(1)),
-        ("editor-field:destination", "editor.destination", None, row(2)),
-        ("editor-field:excludes", "editor.excludes", Some("editor.excludes_hint"), row(3)),
+        (
+            "editor-field:sources",
+            "editor.sources",
+            Some("editor.sources_hint"),
+            row(1),
+        ),
+        (
+            "editor-field:destination",
+            "editor.destination",
+            None,
+            row(2),
+        ),
+        (
+            "editor-field:excludes",
+            "editor.excludes",
+            Some("editor.excludes_hint"),
+            row(3),
+        ),
         (
             "editor-field:schedule",
             "editor.schedule",
@@ -2002,7 +2020,12 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
 
 fn editor_cycle_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
-    Rect::new(d.right() - 24.0 - 138.0, d.y() + 92.0 + 4.0 * 64.0, 138.0, 36.0)
+    Rect::new(
+        d.right() - 24.0 - 138.0,
+        d.y() + 92.0 + 4.0 * 64.0,
+        138.0,
+        36.0,
+    )
 }
 fn editor_enabled_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
@@ -2145,7 +2168,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         42.0,
         &tr(
             &app.locale,
-            if app.real { "badge.real_jobs" } else { "badge.demo_data" },
+            if app.real {
+                "badge.real_jobs"
+            } else {
+                "badge.demo_data"
+            },
             &[],
         ),
         CRAB.with_alpha(72),
@@ -2265,7 +2292,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         let label = format!(
             "{} {}% - {}/{} files{}",
-            tr(&app.locale, "status.backing_up", &[("name", &task.job_name)]),
+            tr(
+                &app.locale,
+                "status.backing_up",
+                &[("name", &task.job_name)]
+            ),
             (task.progress.fraction() * 100.0).round() as i64,
             task.progress.files_done,
             task.progress.files_total,
@@ -2922,7 +2953,12 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let enabled_rect = editor_enabled_rect(w, h);
     p.rounded_rect(enabled_rect, 8.0, pal.panel_alt);
     p.border(enabled_rect, 8.0, 1.0, pal.border);
-    let check = Rect::new(enabled_rect.x() + 12.0, enabled_rect.center().y - 8.0, 16.0, 16.0);
+    let check = Rect::new(
+        enabled_rect.x() + 12.0,
+        enabled_rect.center().y - 8.0,
+        16.0,
+        16.0,
+    );
     p.border(check, 4.0, 1.5, pal.muted);
     if editor.enabled {
         p.rounded_rect(
@@ -3781,11 +3817,7 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                if key == Key::Escape
-                    && !app.dialog
-                    && !app.health_dialog
-                    && app.editor.is_none()
-                {
+                if key == Key::Escape && !app.dialog && !app.health_dialog && app.editor.is_none() {
                     break;
                 }
                 if !app.handle_key(key, modifiers) {
@@ -4275,13 +4307,11 @@ mod gui_wiring_tests {
         // and keeps the editor open.
         app.activate("edit-job");
         drawn(&mut app);
-        app.editor.as_mut().unwrap().destination =
-            src.join("inside").display().to_string();
+        app.editor.as_mut().unwrap().destination = src.join("inside").display().to_string();
         app.activate("editor-save");
         assert!(app.editor.is_some());
         assert!(app.editor.as_ref().unwrap().error.is_some());
-        app.editor.as_mut().unwrap().destination =
-            dir.join("backups").display().to_string();
+        app.editor.as_mut().unwrap().destination = dir.join("backups").display().to_string();
         app.editor.as_mut().unwrap().name = "Documents".into();
         app.activate("editor-save");
         assert!(app.editor.is_none());

@@ -4933,34 +4933,33 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 );
             }
             "--enable-job" => {
-                a.enable_job = Some(
-                    it.next()
-                        .ok_or_else(|| BackupError::Invalid("--enable-job needs a job id".into()))?,
-                );
+                a.enable_job =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--enable-job needs a job id".into())
+                    })?);
             }
             "--disable-job" => {
-                a.disable_job = Some(
-                    it.next()
-                        .ok_or_else(|| BackupError::Invalid("--disable-job needs a job id".into()))?,
-                );
+                a.disable_job =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--disable-job needs a job id".into())
+                    })?);
             }
             "--delete-job-plan" => {
-                a.delete_job_plan = Some(
-                    it.next()
-                        .ok_or_else(|| BackupError::Invalid("--delete-job-plan needs a job id".into()))?,
-                );
+                a.delete_job_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--delete-job-plan needs a job id".into())
+                })?);
             }
             "--delete-job" => {
-                a.delete_job = Some(
-                    it.next()
-                        .ok_or_else(|| BackupError::Invalid("--delete-job needs a job id".into()))?,
-                );
+                a.delete_job =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--delete-job needs a job id".into())
+                    })?);
             }
             "--verify-job" => {
-                a.verify_job = Some(
-                    it.next()
-                        .ok_or_else(|| BackupError::Invalid("--verify-job needs a job id".into()))?,
-                );
+                a.verify_job =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--verify-job needs a job id".into())
+                    })?);
             }
             "--run-job" => {
                 a.run_job = Some(
@@ -5248,8 +5247,7 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert!(load_history(&job.job_dir())
             .iter()
-            .any(|e| e.event == HistoryEvent::BackupFailed
-                && e.message.contains("cancelled")));
+            .any(|e| e.event == HistoryEvent::BackupFailed && e.message.contains("cancelled")));
         // Cancel before scan: also no snapshot.
         assert!(run_backup_with_progress(&job, 1_700_007_200, &mut |_| false).is_err());
         assert_eq!(list_snapshots(&job).len(), 1);
