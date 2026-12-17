@@ -176,6 +176,7 @@ dependencies = [
  "crabby-media",
  "crabby-notes",
  "crabby-notifications",
+ "crabby-office",
  "crabby-paint",
  "crabby-pdf",
  "crabby-quicksettings",

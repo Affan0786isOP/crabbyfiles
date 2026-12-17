@@ -40,6 +40,7 @@ crabby-pdf = { path = "../crabby-pdf" }
 crabby-archive = { path = "../crabby-archive" }
 crabby-backup = { path = "../crabby-backup" }
 crabby-store = { path = "../crabby-store" }
+crabby-office = { path = "../crabby-office" }
 crabby-shell = { path = "../crabby-shell" }
 crabby-devmgr = { path = "../crabby-devmgr" }
 crabby-diskmgr = { path = "../crabby-diskmgr" }
