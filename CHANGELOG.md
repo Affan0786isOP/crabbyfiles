@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (AAC hardening: ADTS CRC verification, 2026-12-17)
+- **Media**: ADTS CRC-16 is now verified
+  (`verify_adts_frame_crc`) over the spec's protected bits
+  (header, first 192 bits of each SCE/CPE/LFE, first 128
+  bits of a CPE's second ICS, all of any DSE; multi-block
+  frames: header CRC over the position table plus per-block
+  CRCs), with element spans recorded by the spectral parser
+  to locate those regions. `AdtsHeader::header_length` now
+  accounts for the multi-block position table instead of
+  assuming 9 bytes for every protected frame, the index
+  counts CRC-protected frames, and `cues_every` no longer
+  steps arithmetically by tiny intervals. Derived CRC
+  fixtures (mono/stereo/multi-block, CRCs from an
+  independent Python implementation; no VM encoder writes
+  ADTS CRCs) and truncation/mutation no-panic sweeps over
+  the ADTS index, CRC verifier, spectral decoder and
+  AudioSpecificConfig. Honest limits: coupling/program-
+  config blocks report Unsupported (no verdict), syntax-
+  breaking corruption reports Malformed rather than
+  Mismatch, AAC playback remains indexed-only. No UI
+  change, no new dependencies.
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
