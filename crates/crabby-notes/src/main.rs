@@ -48,8 +48,9 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown, export_note_markdown, link_summary, load_store, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, related_notes, relative_date, save_store, slugify,
-    EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
+    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
+    rewrite_inbound_links, save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span,
+    Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -654,6 +655,13 @@ struct App {
     title_buf: EditorBuffer,
     body_buf: EditorBuffer,
     buf_note: Option<Id>,
+    /// Title of `buf_note` when its buffers were loaded (or when
+    /// the last rename was finished). Title keystrokes commit
+    /// plainly for autosave; when title editing finishes, inbound
+    /// `[[wiki links]]` are rewritten from this baseline to the
+    /// final title in one step, so intermediate titles (including
+    /// a momentarily empty one) never touch other notes.
+    title_baseline: Option<(Id, String)>,
     /// When the last unsaved edit happened (autosave debounce).
     dirty_since: Option<Instant>,
     /// Permanent-delete confirmation armed for this note id.
@@ -707,6 +715,7 @@ impl App {
             title_buf: EditorBuffer::new(""),
             body_buf: EditorBuffer::new(""),
             buf_note: None,
+            title_baseline: None,
             dirty_since: None,
             confirm_purge: None,
             tag_input: String::new(),
@@ -733,19 +742,55 @@ impl App {
         if self.buf_note == self.selected {
             return;
         }
+        // Leaving a note finishes any title rename in progress.
+        self.finish_title_rename();
         self.buf_note = self.selected;
         self.confirm_purge = None;
         match self.selected.and_then(|id| self.store.note(id)) {
             Some(note) => {
-                let (title, body) = (note.title.clone(), note.body.clone());
+                let (id, title, body) = (note.id, note.title.clone(), note.body.clone());
+                self.title_baseline = Some((id, title.clone()));
                 self.title_buf.reset(title, true);
                 self.body_buf.reset(body, true);
             }
             None => {
+                self.title_baseline = None;
                 self.title_buf.reset("", true);
                 self.body_buf.reset("", true);
             }
         }
+    }
+
+    /// Finish a title rename: rewrite inbound `[[wiki links]]`
+    /// from the baseline title to the note's current title and
+    /// report what happened in the status line. No-op when the
+    /// title is unchanged, the note is gone, or it is in Trash
+    /// (its links do not resolve there). Called when title focus
+    /// leaves, the selection changes, or the user saves.
+    fn finish_title_rename(&mut self) {
+        let Some((id, old_title)) = self.title_baseline.clone() else {
+            return;
+        };
+        let Some(note) = self.store.note(id) else {
+            self.title_baseline = None;
+            return;
+        };
+        let new_title = note.title.clone();
+        if note.trashed || new_title == old_title {
+            self.title_baseline = Some((id, new_title));
+            return;
+        }
+        let Some(report) =
+            rewrite_inbound_links(&mut self.store, id, &old_title, &new_title, now_unix())
+        else {
+            return;
+        };
+        self.title_baseline = Some((id, new_title));
+        self.index = SearchIndex::build(&self.store);
+        if report.links_rewritten > 0 && !self.demo {
+            self.dirty_since = Some(Instant::now());
+        }
+        self.status = report.summary();
     }
 
     /// Write buffers back to the store + search index and arm the
@@ -767,12 +812,25 @@ impl App {
 
     /// Autosave when the debounce elapsed; called from the loop.
     fn autosave_tick(&mut self) {
+        // Title focus leaving finishes a rename (link rewrite).
+        if self.focus != Focus::Title {
+            self.finish_title_rename();
+        }
         if let Some(since) = self.dirty_since {
             if since.elapsed() >= Duration::from_millis(700) {
                 self.dirty_since = None;
                 if let Some(path) = &self.store_path {
                     match save_store(&self.store, path) {
-                        Ok(()) => self.status = format!("Autosaved to {}", path.display()),
+                        Ok(()) => {
+                            // Do not clobber a substantive status
+                            // (rename report, export, ...) with the
+                            // routine autosave note.
+                            if self.status.starts_with("Editing")
+                                || self.status.starts_with("Autosaved")
+                            {
+                                self.status = format!("Autosaved to {}", path.display());
+                            }
+                        }
                         Err(e) => self.status = format!("Autosave failed: {e}"),
                     }
                 }
@@ -1426,7 +1484,7 @@ impl App {
             }
             Focus::Title => {
                 // Titles are single-line.
-                let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\n').collect();
+                let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
                 if !clean.is_empty() {
                     self.title_buf.insert(&clean);
                     self.commit_buffers();
@@ -1496,9 +1554,15 @@ impl App {
         }
     }
 
-    /// Enter in the tag / notebook-name fields.
+    /// Enter in the title / tag / notebook-name fields.
     fn confirm_field(&mut self) {
         match self.focus {
+            Focus::Title => {
+                // Enter finishes the rename: inbound wiki links
+                // are rewritten and reported in the status line.
+                self.focus = Focus::None;
+                self.finish_title_rename();
+            }
             Focus::Tag => {
                 if let Some(id) = self.selected {
                     let tag = self.tag_input.trim().trim_start_matches('#').to_string();
@@ -1531,6 +1595,9 @@ impl App {
     }
 
     fn save_now(&mut self) {
+        // Saving finishes a title rename first, so the saved
+        // store already carries the rewritten inbound links.
+        self.finish_title_rename();
         match &self.store_path {
             Some(path) => match save_store(&self.store, path) {
                 Ok(()) => {
@@ -3679,7 +3746,9 @@ title or body to edit with a cursor (arrows/Home/End, Ctrl+Z /
 Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
 markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
-\"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|
+\"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
+clicking away) rewrites inbound [[wiki links]] to the new title.
+Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|
 library|search|a11y-focus|pinned|trash renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
@@ -3766,6 +3835,29 @@ fn main() {
             Ok("links") => {
                 app.panel = Some(Panel::Links);
                 app.status = "Outgoing, backlinks, related notes and link health.".into();
+            }
+            Ok("rename") => {
+                // Real rename on the demo store: the Welcome note
+                // links to the groceries note, so the rewrite and
+                // its status report are genuine, and the Links
+                // panel shows the backlink resolving under the
+                // new title.
+                let groceries = app
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.title == "Weekend groceries (demo)")
+                    .map(|n| n.id);
+                if let Some(id) = groceries {
+                    if let Some(report) =
+                        rename_note(&mut app.store, id, "Weekend market list (demo)", now_unix())
+                    {
+                        app.status = report.summary();
+                    }
+                    app.selected = Some(id);
+                    app.sync_buffers();
+                    app.panel = Some(Panel::Links);
+                }
             }
             Ok("library") => {
                 app.panel = Some(Panel::Library);
@@ -4076,6 +4168,56 @@ mod gui_wiring_tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn title_rename_rewrites_inbound_links_on_finish_not_per_keystroke() {
+        let mut app = demo_app();
+        let groceries = app
+            .store
+            .notes
+            .iter()
+            .find(|n| n.title == "Weekend groceries (demo)")
+            .map(|n| n.id)
+            .unwrap();
+        app.selected = Some(groceries);
+        app.sync_buffers();
+        // Type the new title keystroke by keystroke (through an
+        // empty intermediate): other notes stay untouched while
+        // title editing is in progress.
+        app.focus = Focus::Title;
+        app.title_buf.reset("", false);
+        app.commit_buffers();
+        app.title_buf.reset("Weekend market list (demo)", false);
+        app.commit_buffers();
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        // Enter finishes the rename: the Welcome note's link is
+        // rewritten once, from the pre-edit title, and reported.
+        app.confirm_field();
+        assert_eq!(app.focus, Focus::None);
+        assert!(app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+        assert!(!app
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        assert!(
+            app.status.contains("updated 1 link in 1 note"),
+            "status: {}",
+            app.status
+        );
+        // A second finish with no further rename is a no-op and
+        // does not clobber the report.
+        app.autosave_tick();
+        assert!(app.status.contains("updated 1 link in 1 note"));
     }
 
     #[test]

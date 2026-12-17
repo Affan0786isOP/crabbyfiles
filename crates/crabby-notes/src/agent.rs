@@ -530,17 +530,30 @@ impl AgentApi {
             );
             return Err("note is in Trash; restore it before editing".into());
         }
-        if let Some(t) = title {
-            self.store.set_title(id, t, now);
-        }
+        // A title change is a rename: inbound [[wiki links]] are
+        // rewritten to the new title (or the skip is reported),
+        // exactly as in the GUI.
+        let rename = title.and_then(|t| crate::links::rename_note(&mut self.store, id, t, now));
         if let Some(b) = body {
             self.store.set_body(id, b, now);
         }
+        let link_note = match &rename {
+            Some(report) if report.links_rewritten > 0 => format!(
+                "; {} inbound link(s) in {} note(s) rewritten",
+                report.links_rewritten,
+                report.notes_touched.len()
+            ),
+            Some(report) => match report.skipped {
+                Some(skip) => format!("; inbound links not rewritten ({})", skip.describe()),
+                None => String::new(),
+            },
+            None => String::new(),
+        };
         self.log(
             now,
             "update_note",
             format!(
-                "note {id} {:?} ({} words) -> {:?} ({} words)",
+                "note {id} {:?} ({} words) -> {:?} ({} words){link_note}",
                 before.display_title(),
                 before.word_count(),
                 title.unwrap_or_else(|| before.display_title()),
@@ -548,7 +561,7 @@ impl AgentApi {
                     .unwrap_or_else(|| before.word_count())
             ),
             true,
-            "the previous body is not kept; restore from your own copy to undo",
+            "rename back to undo the title and link rewrite; the previous body is in revision history",
         );
         Ok(())
     }
@@ -901,6 +914,58 @@ mod tests {
             .unwrap();
         assert!(api.create_note("X", "y", Some(999_999), true, now).is_err());
         assert!(api.audit().len() >= 10);
+    }
+
+    #[test]
+    fn update_note_rename_rewrites_inbound_links_and_audits_it() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_sensitive: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = demo_api(perms);
+        let now = 1_700_000_100;
+        // Demo seed: Welcome links to [[Weekend groceries (demo)]].
+        let groceries = api
+            .store
+            .notes
+            .iter()
+            .find(|n| n.title == "Weekend groceries (demo)")
+            .map(|n| n.id)
+            .unwrap();
+        api.update_note(
+            groceries,
+            Some("Weekend market list (demo)"),
+            None,
+            true,
+            now,
+        )
+        .unwrap();
+        assert!(api
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend market list (demo)]]")));
+        assert!(!api
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Weekend groceries (demo)]]")));
+        let entry = api
+            .audit()
+            .iter()
+            .rev()
+            .find(|e| e.action == "update_note")
+            .unwrap();
+        assert!(entry.ok);
+        assert!(
+            entry
+                .detail
+                .contains("1 inbound link(s) in 1 note(s) rewritten"),
+            "audit detail: {}",
+            entry.detail
+        );
     }
 
     #[test]
