@@ -435,12 +435,97 @@ pub fn autostart_dirs_from_env(get: impl Fn(&str) -> Option<String>) -> (PathBuf
     (user_dir, system_dirs)
 }
 
-fn read_dir_entries(dir: &Path, source: StartupSource) -> Vec<StartupEntry> {
+/// Scan bounds: a hostile or corrupted autostart directory
+/// (planted files, a bind-mount loop, a sync folder gone wrong)
+/// must not make the Startup tab materialise unbounded entries
+/// or file contents. Real autostart folders hold tens of files;
+/// these caps are generous headroom, and hitting one is
+/// reported in the scan note, never silent.
+pub const MAX_STARTUP_ENTRIES_PER_DIR: usize = 1024;
+/// Directory items examined per folder before giving up, so a
+/// folder with millions of non-entry files cannot stall a scan.
+pub const MAX_STARTUP_DIR_ITEMS: usize = 8192;
+/// Largest `.desktop` file read (real ones are a few KiB).
+pub const MAX_DESKTOP_BYTES: u64 = 256 * 1024;
+/// Largest LaunchAgent plist read (real ones are a few KiB).
+pub const MAX_PLIST_BYTES: u64 = 1024 * 1024;
+
+/// Read at most `cap` bytes of a regular file. Non-regular
+/// files (FIFOs, devices, sockets — opening one could block
+/// forever) are refused before opening; the `take(cap + 1)`
+/// bound holds even if the file grows after the metadata
+/// check, and oversize is an error, never a silent truncation
+/// that a later rewrite would bake in.
+fn read_bounded_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "{} is {} bytes, over the {cap}-byte limit for a startup entry",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "{} grew past the {cap}-byte limit for a startup entry",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_text(path: &Path, cap: u64) -> Result<String, String> {
+    let bytes = read_bounded_bytes(path, cap)?;
+    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8 text", path.display()))
+}
+
+/// Canonical parent of `path` must be one of `expected`
+/// (canonicalised the same way, so symlinked config/home
+/// directories still match). Used before toggle writes: an
+/// entry whose path was tampered with to point outside the
+/// scanned startup folders is refused, not edited/moved.
+fn canonical_parent_in(path: &Path, expected: &[&Path]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("no parent directory for {}", path.display()))?;
+    let parent = parent
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?;
+    for dir in expected {
+        if let Ok(dir) = dir.canonicalize() {
+            if parent == dir {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "{} is not in an expected startup folder; refusing to modify it",
+        path.display()
+    ))
+}
+
+fn read_dir_entries(dir: &Path, source: StartupSource) -> (Vec<StartupEntry>, bool) {
     let mut entries = Vec::new();
+    let mut truncated = false;
     let Ok(read) = std::fs::read_dir(dir) else {
-        return entries;
+        return (entries, truncated);
     };
-    for item in read.flatten() {
+    for (examined, item) in read.flatten().enumerate() {
+        if examined >= MAX_STARTUP_DIR_ITEMS || entries.len() >= MAX_STARTUP_ENTRIES_PER_DIR {
+            truncated = true;
+            break;
+        }
         let path = item.path();
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
             continue;
@@ -452,7 +537,9 @@ fn read_dir_entries(dir: &Path, source: StartupSource) -> Vec<StartupEntry> {
         else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        // Bounded: an oversized/non-regular .desktop file is
+        // skipped, never materialised whole.
+        let Ok(text) = read_bounded_text(&path, MAX_DESKTOP_BYTES) else {
             continue;
         };
         let Some(parsed) = parse_desktop_entry(&text) else {
@@ -482,7 +569,7 @@ fn read_dir_entries(dir: &Path, source: StartupSource) -> Vec<StartupEntry> {
             not_show_in: parsed.not_show_in,
         });
     }
-    entries
+    (entries, truncated)
 }
 
 /// Scan explicit directories (the testable core): system dirs in
@@ -494,12 +581,17 @@ pub fn scan_startup_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan 
         std::collections::HashMap::new();
     // Later system dirs have lower precedence: insert in reverse
     // so the first-listed directory's entry is the one kept.
+    let mut truncated = false;
     for dir in system_dirs.iter().rev() {
-        for entry in read_dir_entries(dir, StartupSource::System) {
+        let (found, cut) = read_dir_entries(dir, StartupSource::System);
+        truncated |= cut;
+        for entry in found {
             by_id.insert(entry.id.clone(), entry);
         }
     }
-    for mut entry in read_dir_entries(user_dir, StartupSource::User) {
+    let (user_entries, cut) = read_dir_entries(user_dir, StartupSource::User);
+    truncated |= cut;
+    for mut entry in user_entries {
         entry.overrides_system = by_id.contains_key(&entry.id);
         by_id.insert(entry.id.clone(), entry);
     }
@@ -516,7 +608,11 @@ pub fn scan_startup_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan 
         user_dir: user_dir.to_path_buf(),
         system_dirs: system_dirs.to_vec(),
         supported: true,
-        note: None,
+        note: truncated.then(|| {
+            format!(
+                "scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder                  (oversized .desktop files are skipped)"
+            )
+        }),
     }
 }
 
@@ -1011,25 +1107,33 @@ pub fn launch_agent_dirs_from_env(home: Option<&str>) -> Option<(PathBuf, Vec<Pa
 pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan {
     let mut entries: Vec<StartupEntry> = Vec::new();
     let mut skipped = 0usize;
+    let mut truncated = false;
     let mut read_dir = |dir: &Path, source: StartupSource, entries: &mut Vec<StartupEntry>| {
         let Ok(read) = std::fs::read_dir(dir) else {
             return;
         };
-        for item in read.flatten() {
+        let mut in_dir = 0usize;
+        for (examined, item) in read.flatten().enumerate() {
+            if examined >= MAX_STARTUP_DIR_ITEMS || in_dir >= MAX_STARTUP_ENTRIES_PER_DIR {
+                truncated = true;
+                break;
+            }
             let path = item.path();
             if path.extension().and_then(|e| e.to_str()) != Some("plist") {
                 continue;
             }
-            // Cap the read: a LaunchAgent plist is small; a huge
-            // file is not one, whatever its name says.
-            let Ok(bytes) = std::fs::read(&path) else {
+            // Bounded read: a LaunchAgent plist is small; a huge
+            // (or non-regular) file is not one, whatever its name
+            // says, and is never materialised whole.
+            let Ok(bytes) = read_bounded_bytes(&path, MAX_PLIST_BYTES) else {
                 skipped += 1;
                 continue;
             };
-            if bytes.len() > 1_048_576 || bytes.starts_with(b"bplist00") {
+            if bytes.starts_with(b"bplist00") {
                 skipped += 1;
                 continue;
             }
+            in_dir += 1;
             let Some(parsed) = std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(parse_launch_agent)
@@ -1081,12 +1185,21 @@ pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Startu
         user_dir: user_dir.to_path_buf(),
         system_dirs: system_dirs.to_vec(),
         supported: true,
-        note: (skipped > 0).then(|| {
-            format!(
-                "{skipped} plist{} skipped (binary, oversized or unreadable)",
-                if skipped == 1 { "" } else { "s" }
-            )
-        }),
+        note: {
+            let mut parts: Vec<String> = Vec::new();
+            if skipped > 0 {
+                parts.push(format!(
+                    "{skipped} plist{} skipped (binary, oversized or unreadable)",
+                    if skipped == 1 { "" } else { "s" }
+                ));
+            }
+            if truncated {
+                parts.push(format!(
+                    "scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
+                ));
+            }
+            (!parts.is_empty()).then(|| parts.join("; "))
+        },
     }
 }
 
@@ -1138,7 +1251,8 @@ fn read_windows_startup_dir(
     source: StartupSource,
     scope: &str,
     entries: &mut Vec<StartupEntry>,
-) {
+) -> bool {
+    let mut truncated = false;
     // Enabled files sit directly in the folder; disabled ones
     // are parked in its `Disabled` subfolder (this tab's
     // convention — see the module docs). Only that one
@@ -1151,11 +1265,17 @@ fn read_windows_startup_dir(
         let Ok(read) = std::fs::read_dir(&folder) else {
             continue;
         };
-        for item in read.flatten() {
+        let mut in_folder = 0usize;
+        for (examined, item) in read.flatten().enumerate() {
+            if examined >= MAX_STARTUP_DIR_ITEMS || in_folder >= MAX_STARTUP_ENTRIES_PER_DIR {
+                truncated = true;
+                break;
+            }
             let path = item.path();
             if !path.is_file() {
                 continue;
             }
+            in_folder += 1;
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
@@ -1208,6 +1328,7 @@ fn read_windows_startup_dir(
             });
         }
     }
+    truncated
 }
 
 /// Scan explicit Windows Startup folders (the testable core):
@@ -1218,8 +1339,8 @@ fn read_windows_startup_dir(
 /// summary states them instead of implying full coverage.
 pub fn scan_windows_startup_dirs(user_dir: &Path, common_dir: &Path) -> StartupScan {
     let mut entries = Vec::new();
-    read_windows_startup_dir(user_dir, StartupSource::User, "user", &mut entries);
-    read_windows_startup_dir(common_dir, StartupSource::Common, "common", &mut entries);
+    let truncated = read_windows_startup_dir(user_dir, StartupSource::User, "user", &mut entries)
+        | read_windows_startup_dir(common_dir, StartupSource::Common, "common", &mut entries);
     entries.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
@@ -1236,11 +1357,17 @@ pub fn scan_windows_startup_dirs(user_dir: &Path, common_dir: &Path) -> StartupS
             vec![common_dir.to_path_buf()]
         },
         supported: true,
-        note: Some(
+        note: Some(if truncated {
+            format!(
+                "Startup folders only — registry Run keys and StartupApproved \
+                 are not read, and .lnk targets are not resolved; \
+                 scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
+            )
+        } else {
             "Startup folders only — registry Run keys and StartupApproved \
              are not read, and .lnk targets are not resolved"
-                .into(),
-        ),
+                .into()
+        }),
     }
 }
 
@@ -1299,7 +1426,18 @@ fn set_windows_startup_enabled(
     } else {
         parent
     };
-    if !user_dir.as_os_str().is_empty() && root != user_dir {
+    // Canonical compare (when both resolve) so a symlinked
+    // Startup folder still matches, while a root elsewhere —
+    // however it is spelled — is refused.
+    let root_matches = if user_dir.as_os_str().is_empty() {
+        true
+    } else {
+        match (root.canonicalize(), user_dir.canonicalize()) {
+            (Ok(r), Ok(u)) => r == u,
+            _ => root == user_dir,
+        }
+    };
+    if !root_matches {
         return Err(format!(
             "{} is not in the user Startup folder ({}); refusing to move it.",
             entry.path.display(),
@@ -1469,24 +1607,112 @@ pub fn filter_startup<'a>(entries: &'a [StartupEntry], query: &str) -> Vec<&'a S
         .collect()
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| format!("no parent directory for {}", path.display()))?;
+/// Atomically replace `path` with `text`: unique temp file in
+/// the same directory created with `create_new` (a planted
+/// symlink at a predictable temp name is never followed — the
+/// name is unguessable and creation fails rather than opening
+/// an existing file), fsync, rename over the destination
+/// (rename replaces a destination symlink itself, never its
+/// target), fsync the directory. Permissions: an existing
+/// regular file's mode is preserved; a new file (or a replaced
+/// symlink) is owner-only `0600` on Unix, since autostart
+/// overrides/plists can carry sensitive Exec/environment data.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        // Bare file name: the temp file lives beside it in cwd.
+        Some(_) => Path::new("."),
+        None => return Err(format!("no parent directory for {}", path.display())),
+    };
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.crabby-tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("entry"),
-        std::process::id()
-    ));
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot replace {}: {e}", path.display())
-    })
+    // Preserve an existing regular file's Unix mode; anything
+    // else (new file, symlink, dangling link) gets 0600.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_file() => meta.permissions().mode() & 0o777,
+            _ => 0o600,
+        }
+    };
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last_err = String::new();
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            ".{}.crabby-tmp-{}-{nanos}-{n}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("entry"),
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(format!("cannot create {}: {e}", tmp.display())),
+        };
+        // OpenOptions mode is masked by umask; set the exact
+        // mode on the temp file so preserved permissions and
+        // the 0600 default are what actually lands.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("cannot set permissions on {}: {e}", tmp.display()));
+            }
+        }
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", tmp.display()));
+        }
+        return std::fs::rename(&tmp, path)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("cannot replace {}: {e}", path.display())
+            })
+            .and_then(|()| {
+                // Durability of the rename itself (Unix; a
+                // directory handle cannot be synced this way on
+                // Windows, where rename is still atomic).
+                #[cfg(unix)]
+                {
+                    if let Ok(dir_file) = std::fs::File::open(dir) {
+                        let _ = dir_file.sync_all();
+                    }
+                }
+                Ok(())
+            });
+    }
+    Err(format!(
+        "could not create a unique temp file in {}: {last_err}",
+        dir.display()
+    ))
 }
 
-fn set_launch_agent_enabled(entry: &StartupEntry, enabled: bool) -> Result<String, String> {
+fn set_launch_agent_enabled(
+    entry: &StartupEntry,
+    enabled: bool,
+    user_dir: &Path,
+) -> Result<String, String> {
     if entry.source != StartupSource::User {
         return Err(format!(
             "{} is a system LaunchAgent ({}); editing it needs administrator \
@@ -1496,8 +1722,29 @@ fn set_launch_agent_enabled(entry: &StartupEntry, enabled: bool) -> Result<Strin
             entry.path.display()
         ));
     }
-    let bytes = std::fs::read(&entry.path)
-        .map_err(|e| format!("cannot read {}: {e}", entry.path.display()))?;
+    // The entry must still live directly in the user's
+    // LaunchAgents folder (canonicalised, so a symlinked home
+    // still matches) and be a plain .plist file — a tampered
+    // path outside the scanned folders is never edited.
+    canonical_parent_in(&entry.path, &[user_dir])?;
+    if entry.path.extension().and_then(|e| e.to_str()) != Some("plist") {
+        return Err(format!(
+            "refusing non-plist LaunchAgent path {}",
+            entry.path.display()
+        ));
+    }
+    if entry
+        .path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{} is a symlink; refusing to rewrite it in place",
+            entry.path.display()
+        ));
+    }
+    let bytes = read_bounded_bytes(&entry.path, MAX_PLIST_BYTES)?;
     if bytes.starts_with(b"bplist00") {
         return Err(format!(
             "{} is a binary plist; it cannot be rewritten safely here.",
@@ -1544,7 +1791,7 @@ pub fn set_startup_enabled(
         ));
     }
     if entry.kind == StartupKind::LaunchAgent {
-        return set_launch_agent_enabled(entry, enabled);
+        return set_launch_agent_enabled(entry, enabled, user_dir);
     }
     if entry.kind == StartupKind::WindowsStartupFolder {
         return set_windows_startup_enabled(entry, enabled, user_dir);
@@ -1559,8 +1806,23 @@ pub fn set_startup_enabled(
     {
         return Err(format!("refusing suspicious startup id {:?}", entry.id));
     }
-    let text = std::fs::read_to_string(&entry.path)
-        .map_err(|e| format!("cannot read {}: {e}", entry.path.display()))?;
+    // The winning file's name must be the id being toggled,
+    // and a user entry must still live directly in the user
+    // autostart folder (canonicalised). A system entry's
+    // directory is not known here, so for those the basename
+    // match plus the bounded read are the guard; the write
+    // itself only ever lands in `user_dir` under the plain id.
+    if entry.path.file_name().and_then(|n| n.to_str()) != Some(entry.id.as_str()) {
+        return Err(format!(
+            "startup entry path {} does not match its id {:?}; refusing",
+            entry.path.display(),
+            entry.id
+        ));
+    }
+    if entry.source == StartupSource::User {
+        canonical_parent_in(&entry.path, &[user_dir])?;
+    }
+    let text = read_bounded_text(&entry.path, MAX_DESKTOP_BYTES)?;
     let mut next = set_desktop_key(&text, "Hidden", if enabled { "false" } else { "true" });
     if text.contains("X-GNOME-Autostart-enabled") {
         next = set_desktop_key(
@@ -2199,6 +2461,148 @@ mod tests {
         assert!(err.contains("read-only"), "{err}");
         assert!(err.contains("every user"), "{err}");
         assert!(common.join("Company Agent.exe").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_skips_oversized_entries_and_caps_count() {
+        let base = temp_dir("bounds");
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        write(&user, "ok.desktop", APP);
+        // Oversized .desktop: skipped, not materialised/parsed.
+        let big = format!(
+            "[Desktop Entry]\nType=Application\nName=Big\nExec=big\n#{}",
+            "x".repeat((MAX_DESKTOP_BYTES + 1) as usize)
+        );
+        write(&user, "big.desktop", &big);
+        let scan = scan_startup_in(&user, std::slice::from_ref(&sys));
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].id, "ok.desktop");
+        // Oversized plist: skipped and counted in the note.
+        let agents = base.join("agents");
+        write(
+            &agents,
+            "com.example.Big.plist",
+            &"x".repeat((MAX_PLIST_BYTES + 1) as usize),
+        );
+        let scan = scan_launch_agents_in(&agents, &[]);
+        assert!(scan.entries.is_empty());
+        assert!(
+            scan.note
+                .as_deref()
+                .unwrap_or("")
+                .contains("1 plist skipped"),
+            "{:?}",
+            scan.note
+        );
+        // Entry-count cap: truncated, and the note says so.
+        let many = base.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for i in 0..(MAX_STARTUP_ENTRIES_PER_DIR + 5) {
+            std::fs::write(
+                many.join(format!("app{i:04}.desktop")),
+                "[Desktop Entry]\nType=Application\nName=App\nExec=app\n",
+            )
+            .unwrap();
+        }
+        let scan = scan_startup_in(&many, &[]);
+        assert_eq!(scan.entries.len(), MAX_STARTUP_ENTRIES_PER_DIR);
+        assert!(
+            scan.note.as_deref().unwrap_or("").contains("truncated"),
+            "{:?}",
+            scan.note
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toggle_never_follows_planted_temp_or_dest_symlinks() {
+        let base = temp_dir("symlinks");
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        write(&sys, "sync.desktop", APP);
+        std::fs::create_dir_all(&user).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        // Old predictable temp name, planted as a symlink.
+        let planted = user.join(format!(".sync.desktop.crabby-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        // Destination override itself is a symlink to the victim.
+        std::os::unix::fs::symlink(&victim, user.join("sync.desktop")).unwrap();
+        let scan = scan_startup_in(&user, std::slice::from_ref(&sys));
+        // The symlinked override shadows in the scan (its target
+        // is not a desktop file, so the system entry wins the
+        // listing only if the override does not parse).
+        let entry = scan
+            .entries
+            .iter()
+            .find(|e| e.id == "sync.desktop")
+            .unwrap()
+            .clone();
+        set_startup_enabled(&entry, false, &user).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+        let over = user.join("sync.desktop");
+        assert!(!over.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&over)
+            .unwrap()
+            .contains("Hidden=true"));
+        // New override file is owner-only.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&over).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn toggle_refuses_entries_outside_expected_dirs() {
+        let base = temp_dir("outside");
+        let (user, elsewhere) = (base.join("user"), base.join("elsewhere"));
+        std::fs::create_dir_all(&user).unwrap();
+        // XDG user entry whose path is outside the user dir.
+        write(&elsewhere, "sync.desktop", APP);
+        let entry = StartupEntry {
+            id: "sync.desktop".into(),
+            name: "Sync Thing".into(),
+            comment: String::new(),
+            exec: "sync-thing".into(),
+            icon: String::new(),
+            path: elsewhere.join("sync.desktop"),
+            source: StartupSource::User,
+            kind: StartupKind::XdgDesktop,
+            status: StartupStatus::Enabled,
+            overrides_system: false,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        };
+        let err = set_startup_enabled(&entry, false, &user).unwrap_err();
+        assert!(err.contains("expected startup folder"), "{err}");
+        assert!(!user.join("sync.desktop").exists());
+        // LaunchAgent outside the user LaunchAgents dir.
+        let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.example.Sync</string>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n";
+        write(&elsewhere, "com.example.Sync.plist", plist);
+        let entry = StartupEntry {
+            id: elsewhere
+                .join("com.example.Sync.plist")
+                .display()
+                .to_string(),
+            name: "com.example.Sync".into(),
+            comment: String::new(),
+            exec: String::new(),
+            icon: String::new(),
+            path: elsewhere.join("com.example.Sync.plist"),
+            source: StartupSource::User,
+            kind: StartupKind::LaunchAgent,
+            status: StartupStatus::Enabled,
+            overrides_system: false,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        };
+        let err = set_startup_enabled(&entry, false, &user).unwrap_err();
+        assert!(err.contains("expected startup folder"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("com.example.Sync.plist")).unwrap(),
+            plist
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

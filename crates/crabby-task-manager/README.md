@@ -33,6 +33,11 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 - **Startup** — login autostart apps with enabled/disabled state,
   source and command. No startup-impact figure: boot impact is
   not measured, and an invented Low/Medium/High would be a guess.
+  Scans are bounded (1024 entries/folder, bounded entry-file
+  reads, truncation reported); enable/disable writes are atomic
+  (unique temp, fsync, rename, preserved-or-owner-only
+  permissions) and entries outside the expected startup
+  folders are refused.
 - **Resource Monitor** — network down/up and disk read/write rates
   with 60-sample history graphs, per-interface and per-disk rows
   (rate, busy %, cumulative kernel totals, error/drop counts).
@@ -59,6 +64,8 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   absent launches), sort key/direction and the active tab
   persist in `~/.config/crabby/task-manager.conf`
   (`CRABBY_TM_PREFS` overrides; an explicit `--tab` wins).
+  Saves are atomic; an oversized/corrupt prefs file loads as
+  defaults but is never overwritten by them.
 - **Details** panel for the selected process (ppid, user, state,
   threads, CPU/memory/time, per-process I/O when the sampler
   reports it — unavailable is shown as unavailable, never 0).
