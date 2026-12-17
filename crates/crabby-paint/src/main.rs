@@ -1989,6 +1989,14 @@ impl App {
             "sel-scale-double" => {
                 self.selection_transform(SelectionTransform::Scale(2.0), "Selection scaled to 200%")
             }
+            "sel-rot-cw15" => self.selection_transform(
+                SelectionTransform::Rotate(15.0),
+                "Selection rotated 15 degrees clockwise",
+            ),
+            "sel-rot-ccw15" => self.selection_transform(
+                SelectionTransform::Rotate(-15.0),
+                "Selection rotated 15 degrees counter-clockwise",
+            ),
             "sel-none" => {
                 self.selection = None;
                 self.status = "Selection cleared.".into();
@@ -3846,11 +3854,13 @@ fn draw_tools(
     if app.tool == Tool::Select && cy + 96.0 < y + h {
         chrome::heading(text, p, "Transform", x + 14.0, cy + 14.0, pal);
         cy += 24.0;
-        let actions: [(&str, &str); 6] = [
+        let actions: [(&str, &str); 8] = [
             ("Flip H", "sel-flip-h"),
             ("Flip V", "sel-flip-v"),
             ("CW 90", "sel-rot-cw"),
             ("CCW 90", "sel-rot-ccw"),
+            ("CW 15", "sel-rot-cw15"),
+            ("CCW 15", "sel-rot-ccw15"),
             ("50%", "sel-scale-half"),
             ("200%", "sel-scale-double"),
         ];
@@ -3878,7 +3888,7 @@ fn draw_tools(
                 app.hits.push(r, *id);
             }
         }
-        cy += 76.0;
+        cy += 114.0;
         if cy + 14.0 < y + h {
             text.draw(
                 p,
@@ -5084,7 +5094,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|a11y-focus]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|gradient|shapes|selection|rotate|a11y-focus]
                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
                     [--render out.png]
 
@@ -5113,10 +5123,11 @@ Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop
 plus transforms of the selection's contents on the active
 layer (Select tool panel: flip H/V, rotate 90 CW/CCW,
-scale 50%/200% about the centre, arrow keys nudge 1px,
-Shift 10px, Ctrl+A selects all; a transform whose result
-would leave the canvas is refused, never clipped; text
-objects and layer masks are not transformed).
+free-angle rotate 15 CW/CCW, scale 50%/200% about the
+centre, arrow keys nudge 1px, Shift 10px, Ctrl+A selects
+all; a transform whose result would leave the canvas is
+refused, never clipped; the layer mask and text objects
+fully inside the selection transform with the pixels).
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
@@ -5173,6 +5184,15 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.tool = Tool::Select;
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.selection_action("copy");
+            true
+        }
+        "rotate" => {
+            // Free-angle rotation through the same path the
+            // CW 15 button uses, on the house/path region.
+            app.tool = Tool::Select;
+            app.doc.active = 0;
+            app.selection = Some(Selection::from_corners(120, 330, 340, 560));
+            app.activate("sel-rot-cw15");
             true
         }
         "picker" => {
@@ -6408,6 +6428,21 @@ mod gui_wiring_tests {
         assert!(matches!(app.tool, Tool::Picker));
         assert_eq!(app.recent.first(), Some(&0xfff7_c948));
         assert!(!apply_screenshot_view(&mut app, "nope"));
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "rotate"));
+        assert!(matches!(app.tool, Tool::Select));
+        assert!(
+            app.status.contains("rotated 15 degrees clockwise"),
+            "{}",
+            app.status
+        );
+        // The rotated selection is the grown bounding box,
+        // and CCW 15 through the panel path succeeds too.
+        let sel = app.selection.unwrap();
+        assert!(sel.width > 221 && sel.height > 231, "{sel:?}");
+        app.activate("sel-rot-ccw15");
+        assert!(app.status.contains("counter-clockwise"), "{}", app.status);
 
         let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "adjustment"));

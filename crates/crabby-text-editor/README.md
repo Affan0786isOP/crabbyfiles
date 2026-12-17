@@ -86,10 +86,18 @@ cargo run -p crabby-text-editor -- [FILE...]
   panel, Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 go to
   definition, Shift+F12 find all references (bottom panel with
   file:line + source preview per row, sorted/de-duplicated,
-  Up/Down + Enter or click to jump, Esc closes), Shift+Alt+F
-  format selection/document as one undo step. Only capabilities
-  the server actually offers are used; rename/code actions/
-  semantic tokens are not implemented and not advertised.
+  Up/Down + Enter or click to jump, Esc closes), F2 rename
+  symbol (prepareRename when the server offers it, modal prompt
+  seeded with the placeholder; the returned WorkspaceEdit —
+  `changes` or `documentChanges` — is validated against every
+  affected file before any tab changes, closed files open as
+  tabs, and every touched tab is left dirty/unsaved, one undo
+  step each: rename never writes to disk by itself, and file
+  create/rename/delete operations in an edit are refused by
+  name), Shift+Alt+F format selection/document as one undo
+  step. Only capabilities the server actually offers are used;
+  code actions/semantic tokens are not implemented and not
+  advertised.
 
 ## Agent API
 
