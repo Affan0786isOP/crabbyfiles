@@ -7,26 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
-### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
-- **PDF**: Annex F hint-stream contents are now decoded and
-  cross-validated, closing the linearized placeholder limit.
-  The primary hint stream (plain or FlateDecode) plus any
-  overflow hint stream named by `/H`'s second pair are
-  combined; the page offset hint table and the shared object
-  hint table at `/S` are bit-decoded (byte-aligned columns,
-  signature groups skipped), stored logical offsets are
-  adjusted for the hint stream object, and page/group
-  offsets and lengths are checked against the actual xref
-  entries, object headers, and section bounds. All-zero
-  placeholder tables, truncated/corrupt tables, a zeroed
-  overflow pair, and mismatches are named warnings that never
-  block opening; counts/widths are capped before allocation.
-  The linearized sample now carries real hint tables
-  (poppler `pdfinfo`/`pdftotext` clean, Optimized: yes)
-  instead of zero-filled placeholder bytes. Generic
-  outline/thumbnail hint tables are bounds-checked by offset
-  only; encrypted hint contents are skipped. No UI change, no
-  new dependencies.
+### Added / Fixed (PDF hint-stream decoding, 2026-12-16)
+- **PDF**: linearized hint streams are decoded and
+  validated, not just bounds-checked. The page-offset and
+  shared-object hint tables (Annex F.3.1/F.3.2 bit-packed
+  columns, FlateDecode via the strict stream decoder,
+  logical-offset adjustment for the absent hint stream)
+  land in `Linearization::hints` and are cross-checked
+  against the file (first-page offset on /O, page lengths
+  in-file, no first-page shared references, shared
+  identifiers in range, shared section on its first
+  object). Failures warn without blocking opening; hostile
+  counts are capped before allocation; mutation/truncation
+  sweeps never panic. Overflow hint streams are accepted
+  and bounds-checked but not decoded; outline/other hint
+  tables remain undecoded and shared MD5 signatures are
+  skipped, not verified. The linearized sample now carries
+  real hint tables with /H counting the whole hint object
+  (poppler requires it) and validates clean in poppler
+  (`Optimized: yes`, no hint warnings). No UI change, no
+  screenshots. No new dependencies.
 
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
