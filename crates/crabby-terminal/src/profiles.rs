@@ -20,9 +20,11 @@ impl ProfileKind {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "powershell" | "pwsh" | "ps" => Some(ProfileKind::PowerShell),
-            "bash" | "sh" => Some(ProfileKind::Bash),
+        match s.trim().to_ascii_lowercase().as_str() {
+            "powershell" | "pwsh" | "ps" | "powershell.exe" | "pwsh.exe" => {
+                Some(ProfileKind::PowerShell)
+            }
+            "bash" | "sh" | "bash.exe" => Some(ProfileKind::Bash),
             _ => None,
         }
     }
@@ -135,12 +137,33 @@ pub fn resolve_current(kind: ProfileKind) -> Option<ResolvedProfile> {
 /// Windows `CreateProcessW` command line: quote program/args that
 /// contain spaces, NUL-terminated. Pure; tested on every OS.
 pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
+    // MSVC/CreateProcessW quoting: quote when empty or containing
+    // whitespace/quote; backslashes before a quote (or at the end
+    // of a quoted token) are doubled, quotes are backslash-escaped.
     fn quoted(s: &str) -> String {
-        if s.contains([' ', '\t']) && !(s.starts_with('"') && s.ends_with('"')) {
-            format!("\"{s}\"")
-        } else {
-            s.to_string()
+        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+            return s.to_string();
         }
+        let mut out = String::from("\"");
+        let mut backslashes = 0usize;
+        for c in s.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                c => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                    out.push(c);
+                }
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+        out
     }
     let mut line = quoted(program);
     for arg in args {
@@ -203,5 +226,24 @@ mod tests {
         let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
         assert_eq!(text, r#""C:\Program Files\Git\bin\bash.exe" --login -i"#);
         assert_eq!(*wide.last().unwrap(), 0);
+    }
+    #[test]
+    fn parse_aliases_and_windows_quoting_edges() {
+        assert_eq!(
+            ProfileKind::parse(" pwsh.exe "),
+            Some(ProfileKind::PowerShell)
+        );
+        assert_eq!(ProfileKind::parse("BASH.EXE"), Some(ProfileKind::Bash));
+        let wide = command_line_wide(
+            "prog",
+            &[
+                "".into(),
+                "a b\\".into(),
+                "say \"hi\"".into(),
+                "plain".into(),
+            ],
+        );
+        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(text, r#"prog "" "a b\\" "say \"hi\"" plain"#);
     }
 }

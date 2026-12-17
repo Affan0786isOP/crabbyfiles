@@ -5172,6 +5172,12 @@ fn handle_key(
         }
         Key::Left => app.editor.doc_mut().move_left(m.shift),
         Key::Right => app.editor.doc_mut().move_right(m.shift),
+        Key::Up if app.editor.doc().multi.is_multi() => {
+            app.editor.doc_mut().multi_move_vertical(-1, m.shift)
+        }
+        Key::Down if app.editor.doc().multi.is_multi() => {
+            app.editor.doc_mut().multi_move_vertical(1, m.shift)
+        }
         Key::Up => app.editor.doc_mut().move_vertical(-1, m.shift),
         Key::Down => app.editor.doc_mut().move_vertical(1, m.shift),
         Key::Home => app.editor.doc_mut().move_home(m.shift),

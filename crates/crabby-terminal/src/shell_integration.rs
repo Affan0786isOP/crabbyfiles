@@ -1,9 +1,16 @@
 //! Shell integration marks (OSC 133, FinalTerm/WezTerm/Windows
-//! Terminal protocol) + OSC 7 working-directory reporting.
+//! Terminal protocol; OSC 633, the VS Code variant) + working
+//! directory reporting (OSC 7, OSC 9;9 ConEmu/Windows Terminal,
+//! OSC 1337;CurrentDir iTerm2, OSC 633;P;Cwd VS Code).
 //!
 //! A shell with integration emits:
-//! - `OSC 133 ; A ST` prompt start
+//! - `OSC 133 ; A ST` prompt start (`;k=s|r|c` for secondary /
+//!   right / continuation prompts in kitty-style integrations,
+//!   or a preceding `OSC 133 ; P ; k=…` /
+//!   `OSC 633 ; P ; PromptType=…` property)
 //! - `OSC 133 ; B ST` prompt end / command input start
+//! - `OSC 133 ; E ; <commandline> ; <nonce> ST` the command line
+//!   about to run (VS Code; `;` and `\` are escaped in it)
 //! - `OSC 133 ; C ST` command output start (command executed)
 //! - `OSC 133 ; D ; <exit-code> ST` command finished
 //! - `OSC 7 ; file://host/path ST` current working directory
@@ -11,40 +18,133 @@
 //! This module is the pure state machine: feed it OSC payloads
 //! (after `ESC ]`, terminator stripped) tagged with the absolute
 //! scrollback line the cursor was on, and it tracks command
-//! blocks — prompt line, output range, exit code, duration — for
-//! jump-to-prompt navigation, gutter success/failure dots and
-//! "copy command output". Honest scope: marks are line-granular
-//! (the grid is line based); a shell without integration simply
-//! produces no marks and every query degrades to empty.
+//! blocks — prompt line, command line/text, output range, exit
+//! code, duration — for jump-to-prompt navigation, gutter
+//! success/failure dots and "copy command output". Honest scope:
+//! marks are line-granular (the grid is line based); a shell
+//! without integration simply produces no marks and every query
+//! degrades to empty. Payloads are treated as hostile (any
+//! program in the pane can emit them): sizes are capped, cwd
+//! reports must be absolute and control-character free, and a
+//! cwd reported for a different host is exposed as such so the
+//! caller does not adopt a remote (SSH) directory locally.
+
+/// Longest OSC payload considered; longer ones are not shell
+/// integration as far as this module is concerned.
+pub const MAX_PAYLOAD_BYTES: usize = 8192;
+/// Longest accepted cwd report, in bytes.
+pub const MAX_CWD_BYTES: usize = 4096;
+/// Longest retained command line, in chars (truncated, not
+/// refused, so a huge paste still identifies its block).
+pub const MAX_COMMAND_CHARS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkKind {
     PromptStart,
     CommandStart,
+    /// OSC 133/633;E — the command line about to run.
+    CommandLine,
     OutputStart,
     CommandEnd,
+    /// OSC 133/633;P — properties for the next prompt / cwd.
+    Property,
+}
+
+/// Which prompt a PromptStart belongs to. Only `Primary`
+/// prompts open command blocks; secondary (continuation) and
+/// right prompts are part of the surrounding command's input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    Primary,
+    Secondary,
+    Right,
+    Continuation,
+}
+
+impl PromptKind {
+    fn parse(value: &str) -> Option<PromptKind> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            // kitty/FinalTerm `k=` values, plus VS Code
+            // `PromptType=` values.
+            "i" | "p" | "primary" | "prompt" => Some(PromptKind::Primary),
+            "s" | "secondary" => Some(PromptKind::Secondary),
+            "r" | "right" => Some(PromptKind::Right),
+            "c" | "continuation" => Some(PromptKind::Continuation),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle of a command block, derived from the marks seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockState {
+    /// Prompt shown, command input not started (no B yet).
+    Prompt,
+    /// Typing the command (B or E seen, no C yet).
+    Input,
+    /// Command executing (C seen, no D yet).
+    Running,
+    /// D seen, or closed by the next prompt.
+    Finished,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandBlock {
     /// Absolute line of the prompt (OSC 133;A).
     pub prompt_line: usize,
+    /// True when scrollback trimming removed the prompt line
+    /// itself; `prompt_line` is then clamped to 0 and must not
+    /// be used as a jump/gutter target.
+    pub prompt_trimmed: bool,
+    /// Absolute line where command input started (OSC 133;B).
+    pub command_line: Option<usize>,
+    /// Command text from OSC 133/633;E, when the shell reports
+    /// it (capped at [`MAX_COMMAND_CHARS`] chars).
+    pub command: Option<String>,
     /// Absolute line where output began (OSC 133;C), if seen.
     pub output_line: Option<usize>,
     /// Absolute line where the command finished (OSC 133;D).
     pub end_line: Option<usize>,
     /// Exit code from OSC 133;D;<code>; None while running or
-    /// when the shell did not report one.
+    /// when the shell did not report one. Unsigned 32-bit codes
+    /// (Windows NTSTATUS-style, e.g. 0xC0000005) are wrapped to
+    /// their signed i32 form.
     pub exit_code: Option<i32>,
-    /// Wall-clock milliseconds between C and D, when the caller
-    /// supplied timestamps.
+    /// Wall-clock milliseconds between C (or B, when the shell
+    /// emits no C) and D, when the caller supplied timestamps.
     pub duration_ms: Option<u64>,
     started_ms: Option<u64>,
 }
 
 impl CommandBlock {
+    fn new(prompt_line: usize) -> CommandBlock {
+        CommandBlock {
+            prompt_line,
+            prompt_trimmed: false,
+            command_line: None,
+            command: None,
+            output_line: None,
+            end_line: None,
+            exit_code: None,
+            duration_ms: None,
+            started_ms: None,
+        }
+    }
+
+    pub fn state(&self) -> BlockState {
+        if self.end_line.is_some() {
+            BlockState::Finished
+        } else if self.output_line.is_some() {
+            BlockState::Running
+        } else if self.command_line.is_some() || self.command.is_some() {
+            BlockState::Input
+        } else {
+            BlockState::Prompt
+        }
+    }
+
     pub fn is_running(&self) -> bool {
-        self.output_line.is_some() && self.end_line.is_none()
+        self.state() == BlockState::Running
     }
     pub fn succeeded(&self) -> Option<bool> {
         self.exit_code.map(|c| c == 0)
@@ -59,57 +159,258 @@ impl CommandBlock {
     }
 }
 
-/// Parsed OSC 133 payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Parsed OSC 133/633 payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellMark {
     pub kind: MarkKind,
     pub exit_code: Option<i32>,
+    /// Prompt kind from `A;k=…` / `P;k=…` / `P;PromptType=…`,
+    /// when stated.
+    pub prompt_kind: Option<PromptKind>,
+    /// Command text from `E;…`, unescaped and capped.
+    pub command: Option<String>,
+    /// Cwd from `P;Cwd=…`, validated like other cwd reports.
+    pub cwd: Option<String>,
 }
 
-/// Parse `133;A` / `133;B` / `133;C` / `133;D[;<code>]` payloads.
-/// Extra `;key=value` parameters (WezTerm sends some) are ignored.
-pub fn parse_osc133(payload: &str) -> Option<ShellMark> {
-    let rest = payload.strip_prefix("133;")?;
-    let mut parts = rest.split(';');
-    let kind = match parts.next()? {
+impl ShellMark {
+    fn bare(kind: MarkKind) -> ShellMark {
+        ShellMark {
+            kind,
+            exit_code: None,
+            prompt_kind: None,
+            command: None,
+            cwd: None,
+        }
+    }
+}
+
+/// Parse an exit-code parameter. Shells report small signed
+/// codes; Windows integrations may report the raw unsigned
+/// 32-bit process code, which wraps to i32.
+fn parse_exit_code(param: &str) -> Option<i32> {
+    let value: i64 = param.trim().parse().ok()?;
+    if let Ok(code) = i32::try_from(value) {
+        Some(code)
+    } else if (0..=u32::MAX as i64).contains(&value) {
+        Some(value as u32 as i32)
+    } else {
+        None
+    }
+}
+
+/// Unescape a VS Code `E` command line: `\\` is a literal
+/// backslash and `\x3b` a literal semicolon (the separator).
+/// Other backslashes are left as typed. Control characters
+/// (other than tab) refuse the whole command text — it is
+/// stored for display/copy, never executed, but there is no
+/// legitimate reason for escapes inside it.
+fn unescape_command(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some('x') => {
+                    let mut look = chars.clone();
+                    look.next();
+                    let hex: String = look.by_ref().take(2).collect();
+                    if hex.eq_ignore_ascii_case("3b") {
+                        chars = look;
+                        out.push(';');
+                    } else {
+                        out.push('\\');
+                    }
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_COMMAND_CHARS).collect())
+}
+
+fn parse_mark(payload: &str, prefix: &str) -> Option<ShellMark> {
+    let rest = payload.strip_prefix(prefix)?;
+    let (letter, params) = match rest.split_once(';') {
+        Some((letter, params)) => (letter, Some(params)),
+        None => (rest, None),
+    };
+    let kind = match letter {
         "A" => MarkKind::PromptStart,
         "B" => MarkKind::CommandStart,
         "C" => MarkKind::OutputStart,
         "D" => MarkKind::CommandEnd,
+        "E" => MarkKind::CommandLine,
+        "P" => MarkKind::Property,
         _ => return None,
     };
-    let exit_code = if kind == MarkKind::CommandEnd {
-        parts.next().and_then(|p| p.trim().parse::<i32>().ok())
-    } else {
-        None
+    let mut mark = ShellMark::bare(kind);
+    let Some(params) = params else {
+        return Some(mark);
     };
-    Some(ShellMark { kind, exit_code })
+    match kind {
+        MarkKind::CommandEnd => {
+            // D;<code>[;aid=…] — extra parameters are ignored.
+            mark.exit_code = params.split(';').next().and_then(parse_exit_code);
+        }
+        MarkKind::CommandLine => {
+            // E;<commandline>;<nonce>. The command line escapes
+            // its own semicolons, so the last separator starts
+            // the nonce when what follows looks like one.
+            let raw = match params.rsplit_once(';') {
+                Some((command, nonce))
+                    if !command.is_empty()
+                        && !nonce.is_empty()
+                        && nonce.len() <= 64
+                        && nonce
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+                {
+                    command
+                }
+                _ => params,
+            };
+            mark.command = unescape_command(raw);
+        }
+        MarkKind::PromptStart | MarkKind::Property => {
+            // A;k=s / P;k=r / P;PromptType=continuation /
+            // P;Cwd=/path. Cwd is taken as the raw remainder
+            // (paths may contain ';' and '='); other properties
+            // are single key=value parameters.
+            if let Some(idx) = params.find("Cwd=") {
+                if idx == 0 || params.as_bytes()[idx - 1] == b';' {
+                    let cwd = &params[idx + 4..];
+                    if validate_cwd(cwd) {
+                        mark.cwd = Some(cwd.to_string());
+                    }
+                }
+            }
+            for param in params.split(';') {
+                if let Some((key, value)) = param.split_once('=') {
+                    if key == "k" || key.eq_ignore_ascii_case("PromptType") {
+                        mark.prompt_kind = PromptKind::parse(value);
+                    }
+                }
+            }
+        }
+        // B/C parameters (aid=…, cl=…) carry nothing we track.
+        MarkKind::CommandStart | MarkKind::OutputStart => {}
+    }
+    Some(mark)
 }
 
-/// Parse `7;file://host/path` into a local path. Percent-decoding
-/// is applied; a non-local host is still returned as the path
-/// (the caller decides whether to trust it — for display and for
-/// new-tab cwd on the same machine it is what shells emit).
-/// Windows drive paths (`file:///C:/Users/…`) lose the leading
-/// slash before the drive letter.
-pub fn parse_osc7(payload: &str) -> Option<String> {
+/// Parse `133;A` / `133;B` / `133;C` / `133;D[;<code>]` /
+/// `133;E;<command>;<nonce>` / `133;P;<properties>` payloads.
+/// Extra `;key=value` parameters (WezTerm sends some) are
+/// ignored beyond the ones documented on [`ShellMark`].
+pub fn parse_osc133(payload: &str) -> Option<ShellMark> {
+    parse_mark(payload, "133;")
+}
+
+/// Parse the VS Code `633;…` variant of the same protocol.
+pub fn parse_osc633(payload: &str) -> Option<ShellMark> {
+    parse_mark(payload, "633;")
+}
+
+/// A validated cwd report is absolute (POSIX, UNC, or Windows
+/// drive form), bounded, and free of control characters — it
+/// ends up in the status bar, session restore, and new-tab
+/// spawn directories, so escapes/newlines must not ride along.
+fn validate_cwd(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_CWD_BYTES {
+        return false;
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// Parsed OSC 7 report: the path plus the host that reported
+/// it, when the URI named one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Osc7 {
+    pub host: Option<String>,
+    pub path: String,
+}
+
+/// Parse `7;file://host/path` keeping the host. Percent-decoding
+/// is applied strictly (invalid UTF-8 after decoding refuses
+/// the report instead of inventing replacement characters).
+/// Windows drive paths (`file:///C:/Users/…`, legacy
+/// `file:///C|/Users/…`) lose the leading slash before the
+/// drive letter.
+pub fn parse_osc7_full(payload: &str) -> Option<Osc7> {
     let uri = payload.strip_prefix("7;")?;
     let rest = uri.strip_prefix("file://")?;
     // rest = host/path or /path
-    let path = match rest.find('/') {
-        Some(idx) => &rest[idx..],
-        None => return None,
-    };
-    let decoded = percent_decode(path);
-    let b = decoded.as_bytes();
-    if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        Some(decoded[1..].to_string())
+    let idx = rest.find('/')?;
+    let (host_raw, path_raw) = rest.split_at(idx);
+    let host = if host_raw.is_empty() {
+        None
     } else {
-        Some(decoded)
+        let host = percent_decode(host_raw)?;
+        if host.len() > 255
+            || !host.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
+            })
+        {
+            return None;
+        }
+        Some(host)
+    };
+    let decoded = percent_decode(path_raw)?;
+    let b = decoded.as_bytes();
+    let path = if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        decoded[1..].to_string()
+    } else if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'|' {
+        format!("{}:{}", &decoded[1..2], &decoded[3..])
+    } else {
+        decoded
+    };
+    if !validate_cwd(&path) {
+        return None;
     }
+    Some(Osc7 { host, path })
 }
 
-fn percent_decode(s: &str) -> String {
+/// Parse `7;file://host/path` into a local path. Prefer
+/// [`parse_osc7_full`] when the reporting host matters (it
+/// does before adopting the cwd locally).
+pub fn parse_osc7(payload: &str) -> Option<String> {
+    parse_osc7_full(payload).map(|o| o.path)
+}
+
+/// Parse `9;9;<path>` (ConEmu / Windows Terminal cwd report;
+/// the path is usually double-quoted). Other OSC 9 payloads
+/// (notifications, progress) are not cwd reports.
+pub fn parse_osc9_cwd(payload: &str) -> Option<String> {
+    let raw = payload.strip_prefix("9;9;")?.trim();
+    let path = raw
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(raw);
+    validate_cwd(path).then(|| path.to_string())
+}
+
+/// Percent-decode strictly: the result must be valid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -119,25 +420,67 @@ fn percent_decode(s: &str) -> String {
             && (bytes[i + 1] as char).is_ascii_hexdigit()
             && (bytes[i + 2] as char).is_ascii_hexdigit()
         {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
-            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
+}
+
+/// Whether a cwd reported by `host` may be adopted as a local
+/// directory. No host, `localhost`, and loopback always may.
+/// When the local hostname is unknown we cannot prove the
+/// report remote, so it may (shells commonly emit their own
+/// hostname). Otherwise the first DNS label must match,
+/// case-insensitively, so `myhost` matches `myhost.local`.
+pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
+    let Some(host) = host.map(|h| h.trim().trim_end_matches('.')) else {
+        return true;
+    };
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "[::1]"
+        || host == "127.0.0.1"
+    {
+        return true;
+    }
+    let Some(local) = local_hostname.map(|h| h.trim().trim_end_matches('.')) else {
+        return true;
+    };
+    if local.is_empty() {
+        return true;
+    }
+    let first_label = |h: &str| h.split('.').next().unwrap_or(h).to_ascii_lowercase();
+    first_label(host) == first_label(local)
 }
 
 /// Tracks command blocks for one pane.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ShellIntegration {
     blocks: Vec<CommandBlock>,
-    /// Latest OSC 7 cwd reported by the shell.
+    /// Latest cwd reported by the shell.
     pub cwd: Option<String>,
+    /// Host that reported `cwd`, when it named one (OSC 7 host
+    /// or iTerm2 RemoteHost). Check [`Self::cwd_is_local`]
+    /// before adopting `cwd` as a local directory.
+    pub cwd_host: Option<String>,
     /// Cap on retained blocks (oldest dropped, like scrollback).
+    /// Zero disables block tracking (cwd still tracked).
     pub max_blocks: usize,
+    /// Prompt kind announced by a `P` property, consumed by
+    /// the next prompt start.
+    pending_prompt_kind: Option<PromptKind>,
+}
+
+impl Default for ShellIntegration {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShellIntegration {
@@ -145,7 +488,9 @@ impl ShellIntegration {
         ShellIntegration {
             blocks: Vec::new(),
             cwd: None,
+            cwd_host: None,
             max_blocks: 500,
+            pending_prompt_kind: None,
         }
     }
 
@@ -157,70 +502,186 @@ impl ShellIntegration {
         !self.blocks.is_empty()
     }
 
+    /// Whether the reported cwd may be adopted locally, given
+    /// the local hostname when the caller knows it.
+    pub fn cwd_is_local(&self, local_hostname: Option<&str>) -> bool {
+        host_is_local(self.cwd_host.as_deref(), local_hostname)
+    }
+
+    /// Push a block, enforcing the retention cap on every
+    /// creation path. Returns false when tracking is disabled
+    /// (`max_blocks == 0`).
+    fn push_block(&mut self, block: CommandBlock) -> bool {
+        if self.max_blocks == 0 {
+            return false;
+        }
+        self.blocks.push(block);
+        if self.blocks.len() > self.max_blocks {
+            let excess = self.blocks.len() - self.max_blocks;
+            self.blocks.drain(..excess);
+        }
+        true
+    }
+
+    /// The still-open block marks apply to, if any.
+    fn open_block(&mut self) -> Option<&mut CommandBlock> {
+        self.blocks.last_mut().filter(|b| b.end_line.is_none())
+    }
+
     /// Feed one OSC payload observed at absolute `line`, at
     /// `now_ms` (monotonic; only used for durations). Returns true
     /// when the payload was a shell-integration sequence.
     pub fn on_osc(&mut self, payload: &str, line: usize, now_ms: u64) -> bool {
-        if let Some(cwd) = parse_osc7(payload) {
-            self.cwd = Some(cwd);
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return false;
+        }
+        if let Some(report) = parse_osc7_full(payload) {
+            self.cwd = Some(report.path);
+            self.cwd_host = report.host;
             return true;
         }
-        let Some(mark) = parse_osc133(payload) else {
+        if let Some(cwd) = parse_osc9_cwd(payload) {
+            self.cwd = Some(cwd);
+            self.cwd_host = None;
+            return true;
+        }
+        if let Some(rest) = payload.strip_prefix("1337;") {
+            // iTerm2: CurrentDir=<path>, RemoteHost=<user@host>.
+            // (1337;File=… images are the grid's business.)
+            if let Some(path) = rest.strip_prefix("CurrentDir=") {
+                if validate_cwd(path) {
+                    self.cwd = Some(path.to_string());
+                    return true;
+                }
+                return false;
+            }
+            if let Some(remote) = rest.strip_prefix("RemoteHost=") {
+                let host = remote.rsplit('@').next().unwrap_or(remote).trim();
+                if !host.is_empty()
+                    && host.len() <= 255
+                    && host.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
+                    })
+                {
+                    self.cwd_host = Some(host.to_string());
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        let Some(mark) = parse_osc133(payload).or_else(|| parse_osc633(payload)) else {
             return false;
         };
         match mark.kind {
             MarkKind::PromptStart => {
+                let kind = mark
+                    .prompt_kind
+                    .or_else(|| self.pending_prompt_kind.take())
+                    .unwrap_or(PromptKind::Primary);
+                if kind != PromptKind::Primary {
+                    // Continuation/right prompt: part of the
+                    // current command's input, not a new block,
+                    // and it must not close a running command.
+                    return true;
+                }
                 // A fresh prompt closes any block left dangling
                 // (shell killed mid-command, missing D).
                 if let Some(last) = self.blocks.last_mut() {
-                    if last.end_line.is_none() && last.output_line.is_some() {
-                        last.end_line = Some(line.saturating_sub(1).max(last.prompt_line));
+                    if last.end_line.is_none() {
+                        if let Some(output) = last.output_line {
+                            last.end_line = Some(line.saturating_sub(1).max(output));
+                            last.duration_ms = last.started_ms.map(|s| now_ms.saturating_sub(s));
+                        } else if last.command_line.is_none() && last.command.is_none() {
+                            // Pure prompt redraw (resize, Ctrl+L):
+                            // move the pending prompt instead of
+                            // stacking duplicate blocks.
+                            last.prompt_line = line;
+                            last.prompt_trimmed = false;
+                            return true;
+                        }
                     }
                 }
-                self.blocks.push(CommandBlock {
-                    prompt_line: line,
-                    output_line: None,
-                    end_line: None,
-                    exit_code: None,
-                    duration_ms: None,
-                    started_ms: None,
-                });
-                if self.blocks.len() > self.max_blocks.max(1) {
-                    let excess = self.blocks.len() - self.max_blocks.max(1);
-                    self.blocks.drain(..excess);
-                }
+                self.push_block(CommandBlock::new(line));
             }
             MarkKind::CommandStart => {
-                // Prompt rendered; nothing to record beyond the
-                // block existing. If B arrives without A (some
-                // shells), start the block here.
-                if self.blocks.last().is_none_or(|b| b.end_line.is_some()) {
-                    self.blocks.push(CommandBlock {
-                        prompt_line: line,
-                        output_line: None,
-                        end_line: None,
-                        exit_code: None,
-                        duration_ms: None,
-                        started_ms: None,
-                    });
+                // Prompt rendered; command input starts here. If
+                // B arrives without A (some shells), start the
+                // block here.
+                match self.open_block() {
+                    Some(block) => {
+                        if block.command_line.is_none() {
+                            block.command_line = Some(line.max(block.prompt_line));
+                        }
+                        if block.started_ms.is_none() {
+                            block.started_ms = Some(now_ms);
+                        }
+                    }
+                    None => {
+                        let mut block = CommandBlock::new(line);
+                        block.command_line = Some(line);
+                        block.started_ms = Some(now_ms);
+                        self.push_block(block);
+                    }
+                }
+            }
+            MarkKind::CommandLine => {
+                match self.open_block() {
+                    Some(block) => {
+                        // E is emitted just before execution; a
+                        // late E must not rewrite a running
+                        // block's identity.
+                        if block.output_line.is_none() && mark.command.is_some() {
+                            block.command = mark.command;
+                        }
+                        if block.command_line.is_none() {
+                            block.command_line = Some(line.max(block.prompt_line));
+                        }
+                    }
+                    None => {
+                        let mut block = CommandBlock::new(line);
+                        block.command_line = Some(line);
+                        block.command = mark.command;
+                        self.push_block(block);
+                    }
                 }
             }
             MarkKind::OutputStart => {
-                if let Some(last) = self.blocks.last_mut() {
-                    if last.output_line.is_none() {
-                        last.output_line = Some(line);
-                        last.started_ms = Some(now_ms);
+                match self.open_block() {
+                    Some(block) => {
+                        if block.output_line.is_none() {
+                            block.output_line = Some(line.max(block.prompt_line));
+                            // Duration measures execution, so C
+                            // replaces the B fallback timestamp.
+                            block.started_ms = Some(now_ms);
+                        }
+                    }
+                    None => {
+                        // C/D-only integration: still track the
+                        // command so exit/duration are recorded.
+                        let mut block = CommandBlock::new(line);
+                        block.output_line = Some(line);
+                        block.started_ms = Some(now_ms);
+                        self.push_block(block);
                     }
                 }
             }
             MarkKind::CommandEnd => {
-                if let Some(last) = self.blocks.last_mut() {
-                    if last.end_line.is_none() {
-                        last.end_line = Some(line);
-                        last.exit_code = mark.exit_code;
-                        last.duration_ms =
-                            last.started_ms.map(|start| now_ms.saturating_sub(start));
-                    }
+                if let Some(block) = self.open_block() {
+                    let floor = block.output_line.unwrap_or(block.prompt_line);
+                    block.end_line = Some(line.max(floor));
+                    block.exit_code = mark.exit_code;
+                    block.duration_ms = block.started_ms.map(|start| now_ms.saturating_sub(start));
+                }
+                // A stray D (the precmd before the first prompt,
+                // or a duplicate) has no block to finish.
+            }
+            MarkKind::Property => {
+                if mark.prompt_kind.is_some() {
+                    self.pending_prompt_kind = mark.prompt_kind;
+                }
+                if let Some(cwd) = mark.cwd {
+                    self.cwd = Some(cwd);
                 }
             }
         }
@@ -231,6 +692,7 @@ impl ShellIntegration {
     pub fn prev_prompt(&self, line: usize) -> Option<usize> {
         self.blocks
             .iter()
+            .filter(|b| !b.prompt_trimmed)
             .map(|b| b.prompt_line)
             .filter(|&p| p < line)
             .max()
@@ -240,14 +702,55 @@ impl ShellIntegration {
     pub fn next_prompt(&self, line: usize) -> Option<usize> {
         self.blocks
             .iter()
+            .filter(|b| !b.prompt_trimmed)
             .map(|b| b.prompt_line)
             .filter(|&p| p > line)
             .min()
     }
 
-    /// Block governing `line` (last prompt at or above it).
+    /// Nearest failed command's prompt strictly above `line`
+    /// (jump-to-previous-failure).
+    pub fn prev_failed_prompt(&self, line: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .filter(|b| !b.prompt_trimmed && b.succeeded() == Some(false))
+            .map(|b| b.prompt_line)
+            .filter(|&p| p < line)
+            .max()
+    }
+
+    /// Nearest failed command's prompt strictly below `line`.
+    pub fn next_failed_prompt(&self, line: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .filter(|b| !b.prompt_trimmed && b.succeeded() == Some(false))
+            .map(|b| b.prompt_line)
+            .filter(|&p| p > line)
+            .min()
+    }
+
+    /// Block governing `line` (latest prompt at or above it;
+    /// robust to marks arriving slightly out of line order).
     pub fn block_at(&self, line: usize) -> Option<&CommandBlock> {
-        self.blocks.iter().rev().find(|b| b.prompt_line <= line)
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.prompt_line <= line)
+            .max_by_key(|(i, b)| (b.prompt_line, *i))
+            .map(|(_, b)| b)
+    }
+
+    /// The currently executing block, if any.
+    pub fn running_block(&self) -> Option<&CommandBlock> {
+        self.blocks.iter().rev().find(|b| b.is_running())
+    }
+
+    /// Most recent finished block, if any.
+    pub fn last_finished(&self) -> Option<&CommandBlock> {
+        self.blocks
+            .iter()
+            .rev()
+            .find(|b| b.state() == BlockState::Finished)
     }
 
     /// Most recent finished command's exit code, for the status bar.
@@ -256,14 +759,27 @@ impl ShellIntegration {
     }
 
     /// Shift all recorded lines after scrollback trimming removed
-    /// `dropped` lines from the top; blocks entirely above the cut
-    /// are discarded.
+    /// `dropped` lines from the top. Finished blocks entirely
+    /// above the cut and pending prompts above the cut are
+    /// discarded; a running (or partly visible finished) block
+    /// is kept with its prompt flagged trimmed so navigation
+    /// does not jump to a line that no longer holds it.
     pub fn on_scrollback_trim(&mut self, dropped: usize) {
+        if dropped == 0 {
+            return;
+        }
         self.blocks.retain_mut(|b| {
             if b.end_line.is_some_and(|e| e < dropped) {
                 return false;
             }
+            if b.end_line.is_none() && b.output_line.is_none() && b.prompt_line < dropped {
+                return false;
+            }
+            if b.prompt_line < dropped {
+                b.prompt_trimmed = true;
+            }
             b.prompt_line = b.prompt_line.saturating_sub(dropped);
+            b.command_line = b.command_line.map(|l| l.saturating_sub(dropped));
             b.output_line = b.output_line.map(|l| l.saturating_sub(dropped));
             b.end_line = b.end_line.map(|l| l.saturating_sub(dropped));
             true
@@ -281,6 +797,7 @@ mod tests {
         assert_eq!(parse_osc133("133;D;0").unwrap().exit_code, Some(0));
         assert_eq!(parse_osc133("133;D;127").unwrap().exit_code, Some(127));
         assert_eq!(parse_osc133("133;D").unwrap().exit_code, None);
+        assert_eq!(parse_osc133("133;D;0;aid=42").unwrap().exit_code, Some(0));
         assert!(parse_osc133("133;Z").is_none());
         assert!(parse_osc133("0;title").is_none());
 
@@ -334,11 +851,15 @@ mod tests {
         assert_eq!(si.blocks()[0].exit_code, None);
 
         si.on_scrollback_trim(15);
-        // First block ended at 19 (>= 15) so it survives, shifted.
+        // First block ended at 19 (>= 15) so it survives, shifted,
+        // with its prompt flagged as trimmed away.
         assert_eq!(si.blocks()[0].prompt_line, 0);
+        assert!(si.blocks()[0].prompt_trimmed);
         assert_eq!(si.blocks()[1].prompt_line, 5);
+        // Trimmed prompts are not navigation targets.
+        assert_eq!(si.prev_prompt(5), None);
         si.on_scrollback_trim(100);
-        assert!(si.blocks().is_empty() || si.blocks()[0].prompt_line == 0);
+        assert!(si.blocks().is_empty());
     }
 
     #[test]
@@ -351,5 +872,233 @@ mod tests {
         }
         assert_eq!(si.blocks().len(), 3);
         assert_eq!(si.blocks()[0].prompt_line, 14);
+    }
+
+    #[test]
+    fn cap_enforced_on_every_creation_path_and_zero_disables() {
+        // B/D alternation used to bypass the cap entirely.
+        let mut si = ShellIntegration::new();
+        si.max_blocks = 3;
+        for i in 0..10 {
+            si.on_osc("133;B", i * 2, 0);
+            si.on_osc("133;D;0", i * 2 + 1, 0);
+        }
+        assert_eq!(si.blocks().len(), 3);
+
+        let mut off = ShellIntegration::new();
+        off.max_blocks = 0;
+        assert!(off.on_osc("133;A", 0, 0));
+        assert!(off.on_osc("133;C", 1, 0));
+        assert!(off.blocks().is_empty());
+        assert!(off.on_osc("7;file:///tmp", 1, 0));
+        assert_eq!(off.cwd.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn vscode_633_command_line_and_properties() {
+        let mut si = ShellIntegration::new();
+        si.on_osc("633;A", 0, 0);
+        si.on_osc("633;B", 0, 0);
+        // Escaped semicolon and backslash, then the nonce.
+        si.on_osc(r"633;E;echo a\x3b b \\ done;nonce-1", 0, 10);
+        assert_eq!(si.blocks()[0].command.as_deref(), Some(r"echo a; b \ done"));
+        assert_eq!(si.blocks()[0].state(), BlockState::Input);
+        si.on_osc("633;C", 1, 20);
+        // A late E cannot rewrite a running block.
+        si.on_osc("633;E;rm -rf /;nonce-2", 1, 30);
+        assert_eq!(si.blocks()[0].command.as_deref(), Some(r"echo a; b \ done"));
+        si.on_osc("633;D;2", 3, 120);
+        assert_eq!(si.blocks()[0].duration_ms, Some(100));
+
+        // P;Cwd= carries a path containing ';' and '=' intact.
+        assert!(si.on_osc("633;P;Cwd=/home/roshan/a;b=c", 4, 200));
+        assert_eq!(si.cwd.as_deref(), Some("/home/roshan/a;b=c"));
+
+        // Command text is capped and control characters refuse it.
+        let long = format!("633;E;{};n", "x".repeat(5000));
+        si.on_osc("633;A", 5, 300);
+        si.on_osc(&long, 5, 300);
+        assert_eq!(
+            si.blocks()
+                .last()
+                .unwrap()
+                .command
+                .as_ref()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_COMMAND_CHARS
+        );
+        assert_eq!(
+            parse_osc633("633;E;echo \u{1b}[31m;n").unwrap().command,
+            None
+        );
+    }
+
+    #[test]
+    fn secondary_and_right_prompts_open_no_block() {
+        let mut si = ShellIntegration::new();
+        si.on_osc("133;A", 0, 0);
+        si.on_osc("133;B", 0, 0);
+        // Continuation prompt while typing a multi-line command.
+        si.on_osc("133;A;k=s", 1, 0);
+        si.on_osc("633;P;PromptType=continuation", 2, 0);
+        si.on_osc("633;A", 2, 0);
+        assert_eq!(si.blocks().len(), 1);
+        si.on_osc("133;C", 3, 0);
+        // A right prompt must not close the running command.
+        si.on_osc("133;P;k=r", 3, 0);
+        si.on_osc("133;A", 3, 0);
+        assert!(si.blocks()[0].is_running());
+        si.on_osc("133;D;0", 4, 0);
+        // The pending kind was consumed; the next A is primary.
+        si.on_osc("133;A", 5, 0);
+        assert_eq!(si.blocks().len(), 2);
+        assert_eq!(si.blocks()[1].prompt_line, 5);
+    }
+
+    #[test]
+    fn prompt_redraw_coalesces_but_typed_prompt_does_not() {
+        let mut si = ShellIntegration::new();
+        si.on_osc("133;A", 0, 0);
+        si.on_osc("133;A", 0, 0); // redraw at same line
+        si.on_osc("133;A", 4, 0); // Ctrl+L redraw lower down
+        assert_eq!(si.blocks().len(), 1);
+        assert_eq!(si.blocks()[0].prompt_line, 4);
+        // Once input started, a new prompt is a new (cancelled)
+        // command, not a redraw.
+        si.on_osc("133;B", 4, 0);
+        si.on_osc("133;A", 5, 0);
+        assert_eq!(si.blocks().len(), 2);
+    }
+
+    #[test]
+    fn stray_and_partial_mark_sequences() {
+        let mut si = ShellIntegration::new();
+        // Precmd D before the first prompt: nothing to finish.
+        si.on_osc("133;D;0", 0, 0);
+        assert!(si.blocks().is_empty());
+        // C/D-only integration still records exit and duration.
+        si.on_osc("133;C", 1, 100);
+        si.on_osc("133;D;3", 2, 400);
+        assert_eq!(si.last_exit_code(), Some(3));
+        assert_eq!(si.blocks()[0].duration_ms, Some(300));
+        // Duplicate D is ignored; the next C is a new command,
+        // not output appended to the finished block.
+        si.on_osc("133;D;0", 2, 500);
+        assert_eq!(si.last_exit_code(), Some(3));
+        si.on_osc("133;C", 3, 600);
+        assert_eq!(si.blocks().len(), 2);
+        assert_eq!(si.blocks()[0].output_range(), Some((1, 2)));
+        assert!(si.running_block().is_some());
+        // No C: duration falls back to B..D, end clamps to prompt.
+        let mut si2 = ShellIntegration::new();
+        si2.on_osc("133;A", 10, 0);
+        si2.on_osc("133;B", 10, 1000);
+        si2.on_osc("133;D;0", 9, 1600);
+        assert_eq!(si2.blocks()[0].duration_ms, Some(600));
+        assert_eq!(si2.blocks()[0].end_line, Some(10));
+        assert_eq!(si2.last_finished().unwrap().exit_code, Some(0));
+    }
+
+    #[test]
+    fn exit_code_wraps_unsigned_windows_codes() {
+        // 0xC0000005 as an unsigned 32-bit process code.
+        assert_eq!(
+            parse_osc133("133;D;3221225477").unwrap().exit_code,
+            Some(-1073741819)
+        );
+        assert_eq!(parse_osc133("133;D;-1").unwrap().exit_code, Some(-1));
+        assert_eq!(
+            parse_osc133("133;D;99999999999999999").unwrap().exit_code,
+            None
+        );
+        assert_eq!(parse_osc133("133;D;").unwrap().exit_code, None);
+        assert_eq!(parse_osc133("133;D; 42 ").unwrap().exit_code, Some(42));
+    }
+
+    #[test]
+    fn cwd_reports_validated_and_host_tracked() {
+        let mut si = ShellIntegration::new();
+        si.on_osc("7;file://remote-box/home/roshan", 0, 0);
+        assert_eq!(si.cwd.as_deref(), Some("/home/roshan"));
+        assert_eq!(si.cwd_host.as_deref(), Some("remote-box"));
+        assert!(!si.cwd_is_local(Some("myhost")));
+        assert!(si.cwd_is_local(Some("remote-box.local")));
+        assert!(si.cwd_is_local(None)); // unknown local: cannot prove remote
+
+        // Hostile cwd payloads are refused, previous cwd kept.
+        for payload in [
+            "7;file:///tmp/%1b%5b31mred", // decoded ESC
+            "7;file:///tmp/a%0ab",        // decoded newline
+            "7;file:///tmp/%ff%fe",       // invalid UTF-8 after decode
+            "7;file://ho st/tmp",         // invalid host
+            "9;9;relative\\path",         // not absolute
+            "1337;CurrentDir=relative/path",
+            "633;P;Cwd=/tmp/\u{7}bell",
+        ] {
+            assert!(
+                !si.on_osc(payload, 0, 0) || si.cwd.as_deref() == Some("/home/roshan"),
+                "{payload}"
+            );
+            assert_eq!(si.cwd.as_deref(), Some("/home/roshan"), "{payload}");
+        }
+
+        // Legacy drive form and the other cwd protocols.
+        assert_eq!(
+            parse_osc7("7;file:///C|/Users/roshan").as_deref(),
+            Some("C:/Users/roshan")
+        );
+        assert!(si.on_osc("9;9;\"C:\\Users\\roshan\\dev\"", 0, 0));
+        assert_eq!(si.cwd.as_deref(), Some("C:\\Users\\roshan\\dev"));
+        assert_eq!(si.cwd_host, None);
+        assert!(!si.on_osc("9;4;1;50", 0, 0)); // progress, not cwd
+        assert!(!si.on_osc("9;Build finished", 0, 0)); // notification
+        assert!(si.on_osc("1337;RemoteHost=roshan@ssh-box", 0, 0));
+        assert!(si.on_osc("1337;CurrentDir=/srv/app", 0, 0));
+        assert_eq!(si.cwd.as_deref(), Some("/srv/app"));
+        assert!(!si.cwd_is_local(Some("myhost")));
+        assert!(!si.on_osc("1337;File=inline=1:AAAA", 0, 0)); // grid's business
+
+        assert!(host_is_local(Some("LOCALHOST"), Some("myhost")));
+        assert!(host_is_local(Some("[::1]"), Some("myhost")));
+        assert!(host_is_local(None, Some("myhost")));
+        assert!(!host_is_local(Some("other"), Some("myhost")));
+    }
+
+    #[test]
+    fn failed_navigation_and_payload_cap() {
+        let mut si = ShellIntegration::new();
+        for (i, code) in [(0usize, 0), (10, 1), (20, 0), (30, 2)] {
+            si.on_osc("133;A", i, 0);
+            si.on_osc("133;C", i + 1, 0);
+            si.on_osc(&format!("133;D;{code}"), i + 2, 0);
+        }
+        assert_eq!(si.prev_failed_prompt(30), Some(10));
+        assert_eq!(si.next_failed_prompt(10), Some(30));
+        assert_eq!(si.next_failed_prompt(30), None);
+
+        let huge = format!("133;E;{};n", "x".repeat(MAX_PAYLOAD_BYTES));
+        assert!(!si.on_osc(&huge, 40, 0));
+    }
+
+    #[test]
+    fn trim_discards_pending_keeps_running() {
+        let mut si = ShellIntegration::new();
+        si.on_osc("133;A", 0, 0);
+        si.on_osc("133;C", 1, 0);
+        si.on_scrollback_trim(5);
+        // Running block survives its prompt/output scrolling off,
+        // so its D still lands on the right block.
+        assert_eq!(si.blocks().len(), 1);
+        assert!(si.blocks()[0].prompt_trimmed);
+        si.on_osc("133;D;7", 2, 0);
+        assert_eq!(si.last_exit_code(), Some(7));
+
+        let mut si2 = ShellIntegration::new();
+        si2.on_osc("133;A", 0, 0);
+        si2.on_osc("133;B", 0, 0);
+        si2.on_scrollback_trim(5);
+        assert!(si2.blocks().is_empty());
     }
 }

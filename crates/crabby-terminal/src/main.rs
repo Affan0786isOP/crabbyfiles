@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
-use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
+use crabby_terminal::panes::{PaneDirection, PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
     clamp_font_size, default_session_path, SessionState, SplitState, TabState, MAX_FONT_SIZE,
     MIN_FONT_SIZE,
@@ -2349,14 +2349,7 @@ fn import_profiles_cli(path: &str) -> i32 {
         eprintln!("cannot read {path}");
         return 1;
     };
-    let lower = path.to_ascii_lowercase();
-    let report = if lower.ends_with(".json") {
-        crabby_terminal::profile_import::import_windows_terminal(&content)
-    } else if lower.ends_with(".toml") {
-        crabby_terminal::profile_import::import_alacritty(&content)
-    } else {
-        crabby_terminal::profile_import::import_kitty(&content)
-    };
+    let report = crabby_terminal::profile_import::import_any(path, &content);
     for p in &report.profiles {
         println!(
             "{} [{}]: {}{}",
@@ -3333,8 +3326,16 @@ fn main() {
                             }
                         }
                         Key::Left | Key::Right | Key::Up | Key::Down if modifiers.alt => {
+                            // Directional: only moves along the split
+                            // axis, never wraps past the edge pane.
+                            let direction = match key {
+                                Key::Left => PaneDirection::Left,
+                                Key::Right => PaneDirection::Right,
+                                Key::Up => PaneDirection::Up,
+                                _ => PaneDirection::Down,
+                            };
                             if let Some((layout, _)) = &mut app.split {
-                                layout.focus = layout.focus.toggled();
+                                layout.focus_direction(direction);
                             }
                         }
                         Key::Char(c) if modifiers.alt && c.is_ascii_digit() && c != '0' => {
