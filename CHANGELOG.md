@@ -175,6 +175,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   clipping, and list heading/count overlap. Other surfaces
   are not yet scale-refreshed; evidence is headless VM
   renders only, no real high-DPI hardware claim.
+### Added / Fixed (Archive RAR5 AES-256 decryption, 2026-12-16)
+- **Archive**: RAR5 AES-256 decryption for stored entries and
+  encrypted headers, including split-volume stored entries:
+  PBKDF2-HMAC-SHA256 key/hash-key/password-check derivation
+  (check value verified against the hashcat example), AES-256-CBC
+  over the audited foundation cipher, tweaked-CRC verification,
+  wrong-password refusal via the check value, and Archive app
+  password prompting only for decryptable entries. Fixtures
+  generated independently with Python hashlib + openssl and
+  pinned in core; no WinRAR-produced archive was available on
+  the VM. Compressed+encrypted RAR5 entries and RAR4
+  encryption remain honest list-only Unsupported
+  (unencrypted RAR5 compressed entries decode, round 5). No UI surface changed, so no new
+  screenshots; no new dependencies.
 
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
