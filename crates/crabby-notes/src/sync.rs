@@ -618,11 +618,15 @@ pub fn apply_merge_plan(
     now: i64,
 ) -> ApplyReport {
     let mut report = ApplyReport::default();
-    let local_of = |known: &BTreeMap<u64, String>, sync_id: &str| {
+    // A stale mapping (note purged locally, or superseded by a
+    // re-insert) must not shadow a live note with the same
+    // sync id, or every Pull would insert another duplicate.
+    let local_of = |known: &BTreeMap<u64, String>, sync_id: &str, store: &Store| {
         known
             .iter()
-            .find(|(_, v)| v.as_str() == sync_id)
+            .filter(|(_, v)| v.as_str() == sync_id)
             .map(|(k, _)| *k)
+            .find(|id| store.note(*id).is_some())
     };
     for action in plan {
         match action {
@@ -633,7 +637,7 @@ pub fn apply_merge_plan(
                         .push((sync_id.clone(), "remote blob not supplied".into()));
                     continue;
                 };
-                match local_of(known_ids, sync_id).filter(|id| store.note(*id).is_some()) {
+                match local_of(known_ids, sync_id, store) {
                     Some(local_id) => {
                         store.snapshot_revision(local_id, now);
                         let notebook_id = notebook_by_name(store, remote_notebooks.get(sync_id));
@@ -662,17 +666,15 @@ pub fn apply_merge_plan(
                 }
                 report.pulled.push(sync_id.clone());
             }
-            MergeAction::PullDelete(sync_id) => {
-                match local_of(known_ids, sync_id).filter(|id| store.note(*id).is_some()) {
-                    Some(local_id) => {
-                        store.trash(local_id, now);
-                        report.pull_deleted.push(sync_id.clone());
-                    }
-                    None => report
-                        .skipped
-                        .push((sync_id.clone(), "delete for unknown note".into())),
+            MergeAction::PullDelete(sync_id) => match local_of(known_ids, sync_id, store) {
+                Some(local_id) => {
+                    store.trash(local_id, now);
+                    report.pull_deleted.push(sync_id.clone());
                 }
-            }
+                None => report
+                    .skipped
+                    .push((sync_id.clone(), "delete for unknown note".into())),
+            },
             MergeAction::Conflict {
                 sync_id,
                 conflict_copy_name,

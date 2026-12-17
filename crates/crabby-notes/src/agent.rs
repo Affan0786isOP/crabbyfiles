@@ -200,6 +200,23 @@ impl AgentApi {
         if parsed.is_empty() {
             return Ok(Vec::new());
         }
+        // Body-derived field filters (checklist/link contents,
+        // attachment presence) are not metadata: without the
+        // sensitive grant they must not become a body oracle,
+        // in either polarity.
+        let body_filter = |f: &crate::search::FieldFilter| {
+            matches!(
+                f,
+                crate::search::FieldFilter::HasAttachment
+                    | crate::search::FieldFilter::HasChecklist
+                    | crate::search::FieldFilter::HasLink
+            )
+        };
+        if parsed.field_filters.iter().any(body_filter)
+            || parsed.excluded_field_filters.iter().any(body_filter)
+        {
+            return Ok(Vec::new());
+        }
         let hits: Vec<SearchHit> = self
             .store
             .list(&View::All)
@@ -213,7 +230,7 @@ impl AgentApi {
                         n.notebook_id,
                         !n.attachments.is_empty(),
                         n.checklist_progress().1 > 0,
-                        n.body.contains("[["),
+                        !crate::links::parse_wiki_links(&n.body).is_empty(),
                         n.updated_at,
                     )
                 };
@@ -1290,7 +1307,7 @@ mod tests {
         let mut store = Store::new();
         store.create_note(
             "Shopping",
-            "the zebraunicorn is hidden",
+            "the zebraunicorn is hidden\n- [ ] task [[Other]]",
             None,
             1_700_000_000,
         );
@@ -1298,6 +1315,12 @@ mod tests {
         let now = 1_700_000_100;
         assert!(api.search_notes("zebraunicorn", now).unwrap().is_empty());
         assert_eq!(api.search_notes("shopping", now).unwrap().len(), 1);
+        // Body-derived field filters cannot probe bodies either.
+        assert!(api.search_notes("has:checklist", now).unwrap().is_empty());
+        assert!(api
+            .search_notes("shopping -has:link", now)
+            .unwrap()
+            .is_empty());
         api.permissions.can_read_sensitive = true;
         let hits = api.search_notes("zebraunicorn", now).unwrap();
         assert_eq!(hits.len(), 1);

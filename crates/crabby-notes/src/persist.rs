@@ -645,7 +645,17 @@ fn parse_attachment_line(value: &str) -> Option<ImportedAttachment> {
     let (size, mime) = rest.split_once(',')?;
     let size_bytes: u64 = size.trim().strip_suffix(" bytes")?.trim().parse().ok()?;
     let mime = mime.trim();
-    if mime.is_empty() || !mime.contains('/') {
+    // Strict token/token: the exporter writes mime back into
+    // front matter unquoted, so anything else is malformed.
+    let mime_ok = mime.split_once('/').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && !b.contains('/')
+            && mime
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-/".contains(c))
+    });
+    if !mime_ok {
         return None;
     }
     Some(ImportedAttachment {
@@ -1085,6 +1095,81 @@ pub struct ImportReport {
     pub attachments_missing: Vec<String>,
 }
 
+/// Read `root/rel` only if every component below `root` is a
+/// real directory (never a symlink) and the final file is a
+/// regular file of exactly `size` bytes. A planted symlink in
+/// an import folder must not pull bytes from outside it, and
+/// the size check runs on metadata before any bytes are read.
+fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Option<Vec<u8>> {
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        cur.push(comp.as_os_str());
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if comps.peek().is_some() {
+            if !meta.is_dir() {
+                return None;
+            }
+        } else if !meta.is_file() || meta.len() != size {
+            return None;
+        }
+    }
+    std::fs::read(&cur).ok().filter(|b| b.len() as u64 == size)
+}
+
+/// Place `bytes` at `root/rel` without ever following a symlink
+/// below `root` or overwriting: an existing regular file is
+/// kept only if byte-identical; a new file is created with
+/// `create_new` under real (non-symlink) parent directories.
+fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    // The root itself is the caller's chosen store folder;
+    // only components below it are symlink-checked.
+    if std::fs::create_dir_all(root).is_err() {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        cur.push(comp.as_os_str());
+        let last = comps.peek().is_none();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                if last {
+                    return meta.is_file()
+                        && meta.len() == bytes.len() as u64
+                        && std::fs::read(&cur).map(|b| b == bytes).unwrap_or(false);
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(_) if !last => {
+                if std::fs::create_dir(&cur).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => {
+                let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cur)
+                else {
+                    return false;
+                };
+                return f.write_all(bytes).is_ok();
+            }
+        }
+    }
+    false
+}
+
 /// Like [`import_markdown_dir`], and copy each imported note's
 /// recorded attachment files from `dir` to the same relative
 /// path under `dest_root` (the folder the store file lives in),
@@ -1128,24 +1213,13 @@ pub fn import_markdown_dir_with_attachments(
                 report.attachments_missing.push(att.relative_path.clone());
                 continue;
             };
-            let src = dir.join(&rel);
             let dest = dest_root.join(&rel);
-            let bytes = std::fs::read(&src)
-                .ok()
-                .filter(|b| b.len() as u64 == att.size_bytes);
-            let Some(bytes) = bytes else {
+            let Some(bytes) = read_attachment_source(dir, &rel, att.size_bytes) else {
                 report.attachments_missing.push(att.relative_path.clone());
                 continue;
             };
             let hash = crate::attachments::sha256_hex(&bytes);
-            let dest_ok = if dest.exists() {
-                std::fs::read(&dest).map(|b| b == bytes).unwrap_or(false)
-            } else {
-                dest.parent()
-                    .map(|p| std::fs::create_dir_all(p).is_ok())
-                    .unwrap_or(true)
-                    && std::fs::write(&dest, &bytes).is_ok()
-            };
+            let dest_ok = place_attachment_dest(dest_root, &rel, &bytes);
             if !dest_ok {
                 report.attachments_missing.push(att.relative_path.clone());
                 continue;
@@ -1595,6 +1669,36 @@ mod tests {
             std::fs::read(dest.join("attachments/chart.png")).unwrap(),
             b"different!"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_symlinked_attachment_paths() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-imp-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("export");
+        let dest = root.join("store");
+        std::fs::create_dir_all(src.join("attachments")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        // Source symlink pointing outside the import folder.
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), src.join("attachments/leak.txt"))
+            .unwrap();
+        // Destination symlink pointing outside the store root.
+        std::fs::create_dir_all(dest.join("attachments")).unwrap();
+        std::os::unix::fs::symlink(root.join("victim.txt"), dest.join("attachments/plant.txt"))
+            .unwrap();
+        std::fs::write(src.join("attachments/plant.txt"), b"planted").unwrap();
+        std::fs::write(src.join("n.md"),
+            "---\ntitle: \"N\"\nattachment: \"attachments/leak.txt\" (6 bytes, text/plain)\nattachment: \"attachments/plant.txt\" (7 bytes, text/plain)\n---\n\nbody\n").unwrap();
+        let mut store = Store::new();
+        let report = import_markdown_dir_with_attachments(&mut store, &src, &dest, 100).unwrap();
+        assert!(report.attachments_copied.is_empty(), "{report:?}");
+        assert_eq!(report.attachments_missing.len(), 2);
+        assert!(!dest.join("attachments/leak.txt").exists());
+        assert!(!root.join("victim.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
