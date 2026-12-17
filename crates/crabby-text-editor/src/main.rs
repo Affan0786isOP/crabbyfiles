@@ -25,6 +25,8 @@
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
 //!   CRABBY_EDIT_THEME=light|dark|glass  initial theme (default dark)
 //!   CRABBY_EDIT_RECOVERED=1  demo: recovered unsaved tab (QA)
+//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm
+//!     demo screenshot states (issue #11)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2020,6 +2022,48 @@ fn demo_app(kind: ThemeKind) -> App {
     app
 }
 
+/// Headless screenshot states (issue #11), distinct from the
+/// find/snippet/open set: each drives the same fields/actions
+/// the window controls set; unknown/absent names leave the
+/// demo state untouched.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
+        Some("replace") => {
+            // Whole-word, case-sensitive replace ready to run:
+            // first match selected, focus in the Replace field.
+            app.editor.active = 0;
+            app.editor.doc_mut().move_to(0, false);
+            app.find_query = "CrabbyEditor".into();
+            app.replace_text = "ShellEditor".into();
+            app.case_sensitive = true;
+            app.whole_word = true;
+            app.run_action(Action::Replace);
+        }
+        Some("markdown") => {
+            app.editor.tabs[1] = crabby_text_editor::Document::from_path(
+                PathBuf::from("README.md"),
+                "# Crabby Text Editor\n\nTabs, **syntax highlighting** and `find/replace`\non the Crabby UI engine \u{2014} pure Rust,\nno frameworks, no webview.\n\n## Features\n\n- Outline sidebar + minimap\n- Multi-cursor and folding\n- Snippets with tab stops\n- Session restore and recovery\n\n## Build\n\n```sh\ncargo run -p crabby-text-editor -- --demo\n```\n\nSee [crabbyfiles.com](https://crabbyfiles.com)\nfor the full suite.\n"
+                    .into(),
+            );
+            app.editor.active = 1;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            let off = app.editor.doc().offset_of(9, 2);
+            app.editor.doc_mut().move_to(off, false);
+            app.status = "Markdown \u{b7} README.md \u{b7} outline + minimap".into();
+        }
+        Some("close-confirm") => {
+            // Closing the dirty untitled tab arms the discard
+            // confirmation instead of dropping the buffer.
+            app.editor.active = 2;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            app.request_close(2);
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2132,6 +2176,12 @@ Outline + minimap: click to jump/scroll."
         app.status =
             "Session restored \u{b7} 3 tabs \u{b7} 1 unsaved buffer recovered (not yet saved to disk)"
                 .into();
+    }
+    if demo {
+        apply_render_state(
+            &mut app,
+            std::env::var("CRABBY_EDIT_RENDER_STATE").ok().as_deref(),
+        );
     }
     for arg in &args {
         if !arg.starts_with('-') {
@@ -2876,4 +2926,44 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod render_state_tests {
+    use super::*;
+
+    #[test]
+    fn render_states_drive_real_fields() {
+        // Replace: toggles on, focus in Replace, match selected.
+        let mut app = demo_app(ThemeKind::Dark);
+        apply_render_state(&mut app, Some("replace"));
+        assert!(app.find_open && app.case_sensitive && app.whole_word);
+        assert!(app.focus == Focus::Replace);
+        assert_eq!(app.editor.doc().selected_text(), "CrabbyEditor");
+        assert!(app.status.starts_with("Match 1 of "), "{}", app.status);
+
+        // Markdown: README tab active, find bar closed.
+        let mut app = demo_app(ThemeKind::Dark);
+        apply_render_state(&mut app, Some("markdown"));
+        assert_eq!(app.editor.active, 1);
+        assert_eq!(app.editor.doc().title(), "README.md");
+        assert!(app.editor.doc().language() == Language::Markdown);
+        assert!(!app.find_open && app.focus == Focus::Editor);
+
+        // Close-confirm: dirty tab kept, discard armed.
+        let mut app = demo_app(ThemeKind::Dark);
+        let tabs = app.editor.tabs.len();
+        apply_render_state(&mut app, Some("close-confirm"));
+        assert_eq!(app.editor.tabs.len(), tabs);
+        assert_eq!(app.pending_close, Some(2));
+        assert!(app.status.contains("unsaved changes"), "{}", app.status);
+
+        // Unknown/absent names are inert.
+        let mut app = demo_app(ThemeKind::Dark);
+        let status = app.status.clone();
+        apply_render_state(&mut app, Some("atlantis"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.status, status);
+        assert_eq!(app.editor.active, 0);
+    }
 }
