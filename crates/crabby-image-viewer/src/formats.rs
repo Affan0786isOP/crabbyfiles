@@ -52,6 +52,9 @@ pub fn decode_qoi(data: &[u8]) -> Result<Image, String> {
     if channels != 3 && channels != 4 {
         return Err(format!("QOI: unsupported channel count {channels}"));
     }
+    if data[13] > 1 {
+        return Err(format!("QOI: unsupported colorspace {}", data[13]));
+    }
     let n = check_dims(w, h, "QOI")?;
     // End marker: seven 0x00 then 0x01.
     if data[data.len() - 8..] != [0, 0, 0, 0, 0, 0, 0, 1] {
@@ -154,13 +157,17 @@ pub fn encode_qoi(img: &Image) -> Vec<u8> {
                 let dr_dg = dr.wrapping_sub(dg);
                 let db_dg = db.wrapping_sub(dg);
                 if dr.wrapping_add(2) < 4 && dg.wrapping_add(2) < 4 && db.wrapping_add(2) < 4 {
-                    out.push(0x40 | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2));
+                    out.push(
+                        0x40 | (dr.wrapping_add(2) << 4)
+                            | (dg.wrapping_add(2) << 2)
+                            | db.wrapping_add(2),
+                    );
                 } else if dg.wrapping_add(32) < 64
                     && dr_dg.wrapping_add(8) < 16
                     && db_dg.wrapping_add(8) < 16
                 {
-                    out.push(0x80 | (dg + 32));
-                    out.push(((dr_dg + 8) << 4) | (db_dg + 8));
+                    out.push(0x80 | dg.wrapping_add(32));
+                    out.push((dr_dg.wrapping_add(8) << 4) | db_dg.wrapping_add(8));
                 } else {
                     out.push(0xFE);
                     out.extend_from_slice(&cur[0..3]);
@@ -218,6 +225,9 @@ pub fn is_tga(data: &[u8]) -> bool {
         return false;
     };
     if !matches!(hd.img_type, 1 | 2 | 3 | 9 | 10 | 11) || hd.w == 0 || hd.h == 0 {
+        return false;
+    }
+    if hd.cmap_type > 1 {
         return false;
     }
     if hd.descriptor & 0xC0 != 0 {
@@ -375,6 +385,17 @@ mod tests {
         assert!(is_qoi(&enc));
         let dec = decode_qoi(&enc).unwrap();
         assert_eq!(dec.pixels, img.pixels);
+        // Decreasing ramp: negative DIFF/LUMA deltas must encode
+        // with wrapping bias arithmetic (regression: plain `dr + 2`
+        // overflowed for dr = -1/-2).
+        let ramp: Vec<u32> = (0..256u32)
+            .map(|i| {
+                let v = (255 - i) as u8;
+                argb(255, v, v.saturating_sub(1), v.saturating_sub(2))
+            })
+            .collect();
+        let img = Image::new(256, 1, ramp);
+        assert_eq!(decode_qoi(&encode_qoi(&img)).unwrap().pixels, img.pixels);
         // Hand-built: 1x1 red via RGB op.
         let mut one = b"qoif".to_vec();
         one.extend(1u32.to_be_bytes());

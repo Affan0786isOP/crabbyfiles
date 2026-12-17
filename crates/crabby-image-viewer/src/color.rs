@@ -292,7 +292,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         .unwrap_or_else(|| "ICC profile".into());
     let xyz = |sig: &[u8; 4]| -> Option<[f64; 3]> {
         let t = tag(sig)?;
-        if &t[0..4] != b"XYZ " {
+        if t.len() < 20 || t.get(..4) != Some(b"XYZ ".as_slice()) {
             return None;
         }
         Some([s15(&t[8..])?, s15(&t[12..])?, s15(&t[16..])?])
@@ -317,7 +317,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
 }
 
 fn parse_desc(t: &[u8]) -> Option<String> {
-    match &t[0..4] {
+    match t.get(..4)? {
         b"desc" => {
             // textDescriptionType: ASCII count at 8, then string.
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
@@ -350,7 +350,7 @@ fn parse_desc(t: &[u8]) -> Option<String> {
 }
 
 fn parse_trc(t: &[u8]) -> Option<Trc> {
-    match &t[0..4] {
+    match t.get(..4)? {
         b"curv" => {
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
             if n == 0 {
@@ -640,6 +640,10 @@ mod tests {
         let mut bad = jpeg_with_icc(&profile);
         bad.truncate(bad.len() / 2);
         assert!(color_info(&bad).is_none());
+        // Hostile short tags: named None, never a slicing panic.
+        assert!(parse_desc(&[1, 2]).is_none());
+        assert!(parse_trc(&[1]).is_none());
+        assert!(parse_trc(b"curv").is_none());
         // QOI linear reported + converted (mid linear -> brighter sRGB).
         let mut qoi = b"qoif".to_vec();
         qoi.extend([0, 0, 0, 1, 0, 0, 0, 1, 3, 1]);

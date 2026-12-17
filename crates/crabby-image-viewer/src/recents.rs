@@ -69,10 +69,15 @@ impl Recents {
         r
     }
 
-    /// Load + prune entries whose file is gone.
+    /// Load + prune entries whose file is gone. Bounded read:
+    /// a hostile or corrupted recents file must not force an
+    /// unbounded allocation (12 short paths never need 64 KiB).
     pub fn load(path: &std::path::Path) -> Self {
-        let mut r = std::fs::read_to_string(path)
-            .map(|t| Self::from_text(&t))
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut r = std::fs::File::open(path)
+            .and_then(|f| f.take(64 * 1024).read_to_end(&mut buf))
+            .map(|_| Self::from_text(&String::from_utf8_lossy(&buf)))
             .unwrap_or_default();
         r.paths.retain(|p| p.is_file());
         r
