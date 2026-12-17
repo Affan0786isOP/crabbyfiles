@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Notes GUI restore rewrites inbound wiki links, 2026-12-17)
+- **Notes**: restoring a revision from the GUI History panel now
+  rewrites inbound `[[wiki links]]` to the restored title when
+  it differs from the current title, the way agent restore and
+  rename already did (the gap named in the Notes README "Not
+  yet" list). GUI and agent share one path,
+  `links::restore_revision_rewriting_links`: pre-restore state
+  snapshotted (restore stays undoable), each rewritten note
+  snapshotted, alias/heading/whitespace preserved, code spans
+  untouched, `updated_at` not bumped, and the status line /
+  agent audit report the rewritten count or the skip reason
+  (ambiguous old title, empty or link-unsafe restored title).
+  Restoring a trashed note in the GUI restores its content but
+  leaves inbound links as written and says so; the agent still
+  refuses trashed notes. New `restore-links` render state with
+  Light/Dark/Glass screenshots
+  (`apps/notes/notes-restore-links-{light,dark,glass}.png`,
+  gallery 1369 to 1372, Notes 60 to 63). No new dependencies.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
