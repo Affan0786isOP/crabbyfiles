@@ -46,6 +46,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Micrometre", "µm", 0.000_001),
             u("Astronomical unit", "au", 149_597_870_700.0),
             u("Light-year", "ly", 9_460_730_472_580_800.0),
+            u("Nanometre", "nm", 0.000_000_001),
+            u("Parsec", "pc", 3.085_677_581_491_367_3e16),
         ],
     },
     Category {
@@ -62,6 +64,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Carat", "ct", 0.000_2),
             u("Troy ounce", "ozt", 0.031_103_476_8),
             u("Short ton (US)", "ton", 907.184_74),
+            u("Long ton (UK)", "long ton", 1016.046_908_8),
+            u("Grain", "gr", 0.000_064_798_91),
         ],
     },
     Category {
@@ -102,6 +106,9 @@ pub const CATEGORIES: &[Category] = &[
             u("US pint", "pt", 0.473_176_473),
             u("Tablespoon (US)", "tbsp", 0.014_786_764_781_25),
             u("Teaspoon (US)", "tsp", 0.004_928_921_593_75),
+            u("US quart", "qt", 0.946_352_946),
+            u("Imperial pint", "imp pt", 0.568_261_25),
+            u("Imperial fluid ounce", "imp fl oz", 0.028_413_062_5),
         ],
     },
     Category {
@@ -112,6 +119,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Mile / hour", "mph", 0.447_04),
             u("Knot", "kn", 1852.0 / 3600.0),
             u("Foot / second", "ft/s", 0.3048),
+            u("Mach (sea level)", "Mach", 340.29),
         ],
     },
     Category {
@@ -130,6 +138,10 @@ pub const CATEGORIES: &[Category] = &[
             u("Tebibyte", "TiB", 1_099_511_627_776.0),
             u("Megabit", "Mbit", 125_000.0),
             u("Gigabit", "Gbit", 125_000_000.0),
+            u("Kilobit", "kbit", 125.0),
+            u("Terabit", "Tbit", 125_000_000_000.0),
+            u("Exabyte", "EB", 1_000_000_000_000_000_000.0),
+            u("Pebibyte", "PiB", 1_125_899_906_842_624.0),
         ],
     },
     Category {
@@ -172,6 +184,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Torr", "Torr", 133.322_368_421_052_63),
             u("Inch of mercury", "inHg", 3386.389),
             u("Megapascal", "MPa", 1_000_000.0),
+            u("Hectopascal", "hPa", 100.0),
+            u("Millibar", "mbar", 100.0),
         ],
     },
     Category {
@@ -233,6 +247,89 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilometres / litre", "km/l", 1.0),
         ],
     },
+    // Categories appended after the original fifteen so
+    // existing category indices (persisted UI state) keep
+    // their meaning.
+    Category {
+        name: "Torque",
+        units: &[
+            u("Newton metre", "N·m", 1.0),
+            u("Pound-foot", "lbf·ft", 1.355_817_948_331_400_4),
+            u("Kilogram-force metre", "kgf·m", 9.806_65),
+            u("Dyne centimetre", "dyn·cm", 0.000_000_1),
+            u("Ounce-force inch", "ozf·in", 0.007_061_551_814_226_043),
+        ],
+    },
+    Category {
+        name: "Acceleration",
+        units: &[
+            u("Metre / second²", "m/s²", 1.0),
+            u("Standard gravity", "g0", 9.806_65),
+            u("Foot / second²", "ft/s²", 0.3048),
+            u("Kilometre / hour / second", "km/h/s", 1.0 / 3.6),
+            u("Gal", "Gal", 0.01),
+        ],
+    },
+    Category {
+        name: "Density",
+        units: &[
+            u("Kilogram / cubic metre", "kg/m³", 1.0),
+            u("Gram / cubic centimetre", "g/cm³", 1000.0),
+            u("Gram / millilitre", "g/ml", 1000.0),
+            u("Pound / cubic foot", "lb/ft³", 16.018_463_373_960_14),
+            u("Pound / US gallon", "lb/gal", 119.826_427_316_896_63),
+        ],
+    },
+    Category {
+        name: "Data rate",
+        units: &[
+            u("Bit / second", "bit/s", 1.0),
+            u("Kilobit / second", "kbit/s", 1_000.0),
+            u("Megabit / second", "Mbit/s", 1_000_000.0),
+            u("Gigabit / second", "Gbit/s", 1_000_000_000.0),
+            u("Byte / second", "B/s", 8.0),
+            u("Kilobyte / second", "KB/s", 8_000.0),
+            u("Megabyte / second", "MB/s", 8_000_000.0),
+            u("Gibibyte / second", "GiB/s", 8_589_934_592.0),
+        ],
+    },
+    Category {
+        name: "Voltage",
+        units: &[
+            u("Volt", "V", 1.0),
+            u("Millivolt", "mV", 0.001),
+            u("Kilovolt", "kV", 1000.0),
+            u("Microvolt", "µV", 0.000_001),
+        ],
+    },
+    Category {
+        name: "Current",
+        units: &[
+            u("Ampere", "A", 1.0),
+            u("Milliampere", "mA", 0.001),
+            u("Microampere", "µA", 0.000_001),
+            u("Kiloampere", "kA", 1000.0),
+        ],
+    },
+    Category {
+        name: "Resistance",
+        units: &[
+            u("Ohm", "Ω", 1.0),
+            u("Milliohm", "mΩ", 0.001),
+            u("Kiloohm", "kΩ", 1000.0),
+            u("Megaohm", "MΩ", 1_000_000.0),
+        ],
+    },
+    Category {
+        name: "Capacitance",
+        units: &[
+            u("Farad", "F", 1.0),
+            u("Millifarad", "mF", 0.001),
+            u("Microfarad", "µF", 0.000_001),
+            u("Nanofarad", "nF", 0.000_000_001),
+            u("Picofarad", "pF", 0.000_000_000_001),
+        ],
+    },
 ];
 
 pub fn category(name: &str) -> Option<&'static Category> {
@@ -269,6 +366,23 @@ const ABSOLUTE_ZERO_C: f64 = -273.15;
 
 fn temperature_ok(celsius: f64) -> bool {
     celsius >= ABSOLUTE_ZERO_C - 1e-9
+}
+
+/// Convert a temperature *difference* (a 10 °C rise is an
+/// 18 °F rise, not 50 °F): scale only, no offset, no
+/// absolute-zero refusal (a difference may be negative).
+/// Symbols are the Temperature category's.
+pub fn convert_temperature_difference(value: f64, from: &str, to: &str) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let scale = |symbol: &str| match symbol {
+        "°C" | "K" => Some(1.0),
+        "°F" | "°R" => Some(5.0 / 9.0),
+        _ => None,
+    };
+    let result = value * scale(from)? / scale(to)?;
+    result.is_finite().then_some(result)
 }
 
 /// Convert within a category by unit indices. Returns `None`
@@ -892,10 +1006,27 @@ fn group_digits(digits: &str, group: usize, negative: bool) -> String {
 /// Parse an integer literal in a base (spaces/underscores ignored,
 /// optional leading `-` for decimal).
 pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> {
-    let cleaned: String = text
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '_' | ','))
-        .collect();
+    // Separators are grouping only: single spaces/underscores
+    // between digits (as format_int emits), never leading,
+    // trailing, doubled, or commas (`F,F` is not FF, `1,2,3`
+    // is not 123).
+    let trimmed = text.trim();
+    let mut cleaned = String::with_capacity(trimmed.len());
+    let mut prev_sep = true; // leading separator is invalid
+    for c in trimmed.chars() {
+        if matches!(c, ' ' | '_') {
+            if prev_sep {
+                return Err(format!("invalid {} value {text:?}", base.label()));
+            }
+            prev_sep = true;
+        } else {
+            prev_sep = false;
+            cleaned.push(c);
+        }
+    }
+    if prev_sep && !cleaned.is_empty() {
+        return Err(format!("invalid {} value {text:?}", base.label()));
+    }
     if cleaned.is_empty() {
         return Err("empty value".into());
     }
@@ -920,6 +1051,15 @@ pub enum BitOp {
     Not,
     Shl,
     Shr,
+    /// Arithmetic (sign-extending) shift right.
+    Sar,
+    Rol,
+    Ror,
+    Nand,
+    Nor,
+    Xnor,
+    /// Reverse byte order within the word.
+    ByteSwap,
 }
 
 impl BitOp {
@@ -931,33 +1071,83 @@ impl BitOp {
             BitOp::Not => "NOT",
             BitOp::Shl => "<<",
             BitOp::Shr => ">>",
+            BitOp::Sar => ">>>",
+            BitOp::Rol => "ROL",
+            BitOp::Ror => "ROR",
+            BitOp::Nand => "NAND",
+            BitOp::Nor => "NOR",
+            BitOp::Xnor => "XNOR",
+            BitOp::ByteSwap => "BSWAP",
         }
     }
     pub fn is_unary(self) -> bool {
-        matches!(self, BitOp::Not)
+        matches!(self, BitOp::Not | BitOp::ByteSwap)
     }
-    /// Apply within the word size. Shifts are logical and masked.
+    /// Apply within the word size. The shift/rotate count `b`
+    /// is NOT masked to the word: shifting by at least the word
+    /// width shifts everything out (logical) or sign-fills
+    /// (arithmetic), it never wraps the count (`1 << 256` in
+    /// 8-bit mode is 0, not `1 << 0`). Rotates take the count
+    /// modulo the width, as rotation is periodic.
     pub fn apply(self, a: u64, b: u64, word: WordSize) -> u64 {
-        let (a, b) = (word.apply(a), word.apply(b));
+        let a = word.apply(a);
+        let bits = word.bits() as u64;
         let v = match self {
-            BitOp::And => a & b,
-            BitOp::Or => a | b,
-            BitOp::Xor => a ^ b,
+            BitOp::And => a & word.apply(b),
+            BitOp::Or => a | word.apply(b),
+            BitOp::Xor => a ^ word.apply(b),
             BitOp::Not => !a,
+            BitOp::Nand => !(a & word.apply(b)),
+            BitOp::Nor => !(a | word.apply(b)),
+            BitOp::Xnor => !(a ^ word.apply(b)),
             BitOp::Shl => {
-                if b >= 64 {
+                if b >= bits {
                     0
                 } else {
                     a << b
                 }
             }
             BitOp::Shr => {
-                if b >= 64 {
+                if b >= bits {
                     0
                 } else {
                     a >> b
                 }
             }
+            BitOp::Sar => {
+                let signed = word.signed(a);
+                if b >= bits {
+                    if signed < 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                } else {
+                    (signed >> b) as u64
+                }
+            }
+            BitOp::Rol => {
+                let n = (b % bits) as u32;
+                if n == 0 {
+                    a
+                } else {
+                    (a << n) | (a >> (bits as u32 - n))
+                }
+            }
+            BitOp::Ror => {
+                let n = (b % bits) as u32;
+                if n == 0 {
+                    a
+                } else {
+                    (a >> n) | (a << (bits as u32 - n))
+                }
+            }
+            BitOp::ByteSwap => match word {
+                WordSize::Bits8 => a,
+                WordSize::Bits16 => (a as u16).swap_bytes() as u64,
+                WordSize::Bits32 => (a as u32).swap_bytes() as u64,
+                WordSize::Bits64 => a.swap_bytes(),
+            },
         };
         word.apply(v)
     }
@@ -986,7 +1176,7 @@ mod tests {
         );
         close(convert_named("Time", 2.0, "h", "min").unwrap(), 120.0);
         assert!(convert_named("Currency", 1.0, "USD", "EUR").is_err());
-        assert!(convert_named("Length", 1.0, "parsec", "m").is_err());
+        close(convert_named("Length", 1.0, "pc", "ly").unwrap(), 3.261563777);
     }
 
     #[test]
@@ -1406,6 +1596,62 @@ mod tests {
                 Some(*symbol),
                 "alias {alias}"
             );
+        }
+    }
+    #[test]
+    fn new_categories_and_units() {
+        close(convert_named("Torque", 1.0, "lbf·ft", "N·m").unwrap(), 1.3558179483314004);
+        close(convert_named("Acceleration", 1.0, "g0", "m/s²").unwrap(), 9.80665);
+        close(convert_named("Density", 1.0, "g/cm³", "kg/m³").unwrap(), 1000.0);
+        close(convert_named("Data rate", 1.0, "Gbit/s", "MB/s").unwrap(), 125.0);
+        close(convert_named("Voltage", 1.0, "kV", "mV").unwrap(), 1_000_000.0);
+        close(convert_named("Resistance", 1.0, "kΩ", "Ω").unwrap(), 1000.0);
+        close(convert_named("Capacitance", 1.0, "µF", "nF").unwrap(), 1000.0);
+        close(convert_named("Pressure", 1013.25, "hPa", "atm").unwrap(), 1.0);
+        close(convert_named("Data", 1.0, "EB", "PB").unwrap(), 1000.0);
+        // Category/unit indices of the original table are stable.
+        assert_eq!(CATEGORIES[0].name, "Length");
+        assert_eq!(CATEGORIES[14].name, "Fuel economy");
+        assert_eq!(CATEGORIES[0].units[7].symbol, "mi");
+    }
+
+    #[test]
+    fn temperature_difference_is_scale_only() {
+        close(convert_temperature_difference(10.0, "°C", "°F").unwrap(), 18.0);
+        close(convert_temperature_difference(-18.0, "°F", "°C").unwrap(), -10.0);
+        close(convert_temperature_difference(5.0, "K", "°R").unwrap(), 9.0);
+        assert!(convert_temperature_difference(1.0, "°C", "m").is_none());
+        assert!(convert_temperature_difference(f64::NAN, "°C", "°F").is_none());
+    }
+
+    #[test]
+    fn programmer_shift_count_never_wraps() {
+        // Regression: count was masked to the word first.
+        assert_eq!(BitOp::Shl.apply(1, 256, WordSize::Bits8), 0);
+        assert_eq!(BitOp::Shl.apply(1, 8, WordSize::Bits8), 0);
+        assert_eq!(BitOp::Shl.apply(1, 7, WordSize::Bits8), 128);
+        assert_eq!(BitOp::Shr.apply(0x80, 8, WordSize::Bits8), 0);
+        assert_eq!(BitOp::Sar.apply(0x80, 100, WordSize::Bits8), 0xFF);
+        assert_eq!(BitOp::Sar.apply(0x80, 1, WordSize::Bits8), 0xC0);
+        assert_eq!(BitOp::Sar.apply(0x40, 100, WordSize::Bits8), 0);
+        assert_eq!(BitOp::Rol.apply(0x81, 1, WordSize::Bits8), 0x03);
+        assert_eq!(BitOp::Rol.apply(0x81, 9, WordSize::Bits8), 0x03);
+        assert_eq!(BitOp::Ror.apply(0x81, 1, WordSize::Bits8), 0xC0);
+        assert_eq!(BitOp::Nand.apply(0xF0, 0xFF, WordSize::Bits8), 0x0F);
+        assert_eq!(BitOp::Nor.apply(0xF0, 0x0F, WordSize::Bits8), 0x00);
+        assert_eq!(BitOp::Xnor.apply(0xF0, 0xFF, WordSize::Bits8), 0x0F);
+        assert_eq!(BitOp::ByteSwap.apply(0x1234, 0, WordSize::Bits16), 0x3412);
+        assert_eq!(BitOp::ByteSwap.apply(0x12, 0, WordSize::Bits8), 0x12);
+        assert!(BitOp::ByteSwap.is_unary());
+    }
+
+    #[test]
+    fn parse_int_separator_strictness() {
+        assert_eq!(parse_int("FF", Base::Hex, WordSize::Bits8).unwrap(), 0xFF);
+        assert_eq!(parse_int("1111 1111", Base::Bin, WordSize::Bits8).unwrap(), 0xFF);
+        assert_eq!(parse_int("1_000", Base::Dec, WordSize::Bits32).unwrap(), 1000);
+        for bad in ["F,F", "1,2,3", "F  F", "_FF", "FF_", ""] {
+            assert!(parse_int(bad, Base::Hex, WordSize::Bits32).is_err(), "{bad:?}");
         }
     }
 }

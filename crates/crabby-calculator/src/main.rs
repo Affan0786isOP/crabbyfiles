@@ -1083,6 +1083,13 @@ impl App {
                 "NOT" => BitOp::Not,
                 "<<" => BitOp::Shl,
                 ">>" => BitOp::Shr,
+                ">>>" => BitOp::Sar,
+                "ROL" => BitOp::Rol,
+                "ROR" => BitOp::Ror,
+                "NAND" => BitOp::Nand,
+                "NOR" => BitOp::Nor,
+                "XNOR" => BitOp::Xnor,
+                "BSWAP" => BitOp::ByteSwap,
                 _ => return,
             };
             self.prog_op(op);
@@ -1988,17 +1995,23 @@ fn draw_units_tab(
         chrome::heading(
             text,
             p,
-            if which == "from" { "From" } else { "To" },
+            if which == "from" {
+                app.lang.tr("units.from")
+            } else {
+                app.lang.tr("units.to")
+            },
             lx,
             cy + 14.0,
             pal,
         );
+        // Shrink rows so every unit stays visible as lists grow.
+        let unit_row_h = ((list_h - 24.0) / cat.units.len() as f32).min(36.0);
         for (i, unit) in cat.units.iter().enumerate() {
-            let ry = cy + 24.0 + i as f32 * 36.0;
-            if ry + 32.0 > y + h {
+            let ry = cy + 24.0 + i as f32 * unit_row_h;
+            if ry + unit_row_h - 4.0 > y + h {
                 break;
             }
-            let r = Rect::new(lx, ry, list_w, 32.0);
+            let r = Rect::new(lx, ry, list_w, unit_row_h - 4.0);
             let style = if i == sel { Btn::Selected } else { Btn::Ghost };
             let label = format!("{}  {}", unit.name, unit.symbol);
             chrome::button(text, p, r, &label, style, pal, r.contains(app.hover), 13.0);
@@ -2019,7 +2032,7 @@ fn draw_units_tab(
     }
     // Digit pad.
     let pad_x = x + w - pad_w;
-    chrome::heading(text, p, "Value", pad_x, cy + 14.0, pal);
+    chrome::heading(text, p, app.lang.tr("units.value"), pad_x, cy + 14.0, pal);
     let keys: [[&str; 3]; 5] = [
         ["7", "8", "9"],
         ["4", "5", "6"],
@@ -2177,14 +2190,30 @@ fn draw_prog_tab(
         cx += 82.0;
     }
     cx += 10.0;
-    for op in [
+    let ops_x = cx;
+    for (i, op) in [
         BitOp::And,
         BitOp::Or,
         BitOp::Xor,
         BitOp::Not,
         BitOp::Shl,
         BitOp::Shr,
-    ] {
+        BitOp::Sar,
+        BitOp::Rol,
+        BitOp::Ror,
+        BitOp::Nand,
+        BitOp::Nor,
+        BitOp::Xnor,
+        BitOp::ByteSwap,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let op = *op;
+        if i == 7 {
+            cx = ops_x;
+            cy += 40.0;
+        }
         let r = Rect::new(cx, cy, 58.0, 32.0);
         let pending = app.prog_pending.map(|(_, o)| o) == Some(op);
         chrome::button(
@@ -2208,6 +2237,13 @@ fn draw_prog_tab(
                     BitOp::Not => "Bitwise NOT",
                     BitOp::Shl => "Shift left",
                     BitOp::Shr => "Shift right",
+                    BitOp::Sar => "Arithmetic shift right",
+                    BitOp::Rol => "Rotate left",
+                    BitOp::Ror => "Rotate right",
+                    BitOp::Nand => "Bitwise NAND",
+                    BitOp::Nor => "Bitwise NOR",
+                    BitOp::Xnor => "Bitwise XNOR",
+                    BitOp::ByteSwap => "Swap byte order",
                 }
                 .to_string(),
             )
