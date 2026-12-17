@@ -55,12 +55,18 @@ cargo run -p crabby-text-editor -- [FILE...]
   type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and press
   Tab, then Tab through placeholders.
 - **Encoding + line endings** (`src/encoding.rs`): BOM detection
-  for UTF-8/UTF-16LE/BE/UTF-32LE/BE, BOM-less UTF-16 heuristic,
-  Windows-1252 fallback for legacy files (CJK encodings are not
-  guessed). The detected encoding and LF/CRLF/CR ending are shown
-  in the status bar and preserved on save — a UTF-16LE PowerShell
-  script stays UTF-16LE. Repaired bytes and unrepresentable
-  characters are reported, never silent.
+  for UTF-8/UTF-16LE/BE/UTF-32LE/BE, BOM-less UTF-32/UTF-16
+  NUL-pattern heuristics (short and truncated files included),
+  mostly-valid UTF-8 with a few damaged bytes decoded as UTF-8
+  with the damage flagged rather than whole-file Windows-1252
+  mojibake, Windows-1252 fallback for legacy files (CJK
+  encodings are not guessed). The detected encoding — including
+  BOM *absence* — and LF/CRLF/CR ending are shown in the status
+  bar and preserved on save: a UTF-16LE PowerShell script stays
+  UTF-16LE+BOM and a BOM-less UTF-16 file does not gain a BOM.
+  Repaired bytes (invalid sequences, unpaired surrogates,
+  truncated final units) and unrepresentable characters are
+  reported, never silent.
 
 - **Session + recovery** (`src/session.rs`): theme, font size,
   outline visibility, open tabs (path, caret, scroll), recent
