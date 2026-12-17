@@ -13,8 +13,9 @@
 //!   this client actually does: full-document sync, `didSave`,
 //!   publish-diagnostics, hover (plaintext/markdown), completion
 //!   (no snippet support claimed), definition with link support,
-//!   `workspace/configuration` (answered with nulls: we have no
-//!   settings to give), UTF-16 positions.
+//!   document + range formatting, `workspace/configuration`
+//!   (answered with nulls: we have no settings to give), UTF-16
+//!   positions.
 //! - `textDocument/didOpen|didChange|didClose|didSave` with
 //!   per-document version tracking; unchanged text is not resent.
 //! - `textDocument/publishDiagnostics` stored per URI.
@@ -23,6 +24,18 @@
 //!   (`$/cancelRequest` on expiry) and tolerant result parsing
 //!   (MarkupContent/MarkedString/array hovers, CompletionList or
 //!   bare arrays, Location/LocationLink/array definitions).
+//! - `textDocument/formatting` / `textDocument/rangeFormatting`
+//!   (Shift+Alt+F in the binary: selection formats the range, no
+//!   selection the document). Returned `TextEdit[]` is applied
+//!   atomically by [`apply_text_edits`]: every range is validated
+//!   strictly against the current text (in-bounds, not inside a
+//!   surrogate pair, non-overlapping) before anything changes, so
+//!   a malformed edit set mutates nothing; CRLF/CR in `newText`
+//!   normalises to the document's LF model. Whether the server
+//!   offers formatting is read from its static capabilities or a
+//!   dynamic `client/registerCapability` registration (tracked,
+//!   and dropped on unregister) — the request is not sent to a
+//!   server that never offered it.
 //! - Server-to-client requests: `workspace/configuration`,
 //!   `window/workDoneProgress/create` and capability
 //!   register/unregister are acknowledged; `workspace/applyEdit`
@@ -32,13 +45,15 @@
 //!   `file://` URI percent-encoding/decoding.
 //!
 //! Not implemented (not advertised): incremental sync, rename,
-//! references, formatting, code actions, semantic tokens,
-//! workspace edits, watched-files, snippet completion items.
+//! references, code actions, semantic tokens, workspace edits
+//! (`workspace/applyEdit` is still refused; formatting edits are
+//! applied only for the document the user asked to format),
+//! watched-files, snippet completion items, on-type formatting.
 //! Requests are synchronous-with-timeout from the caller's point
 //! of view; diagnostics/notifications are drained non-blockingly
 //! via [`LspClient::poll`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -429,7 +444,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 // ------------------------------------------------------------------ types
 
 /// LSP position: zero-based line, zero-based UTF-16 code-unit column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
@@ -457,6 +472,12 @@ impl Position {
 }
 
 impl Range {
+    fn to_json(self) -> Json {
+        Json::obj(vec![
+            ("start", self.start.to_json()),
+            ("end", self.end.to_json()),
+        ])
+    }
     fn from_json(value: &Json) -> Option<Range> {
         Some(Range {
             start: Position::from_json(value.get("start")?)?,
@@ -650,6 +671,214 @@ pub fn parse_locations(result: &Json) -> Vec<Location> {
     }
 }
 
+/// One LSP `TextEdit`: replace `range` with `new_text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextEdit {
+    pub range: Range,
+    pub new_text: String,
+}
+
+/// Most edits accepted from one formatting response; a server
+/// returning more than this is treated as broken, not obeyed.
+pub const MAX_TEXT_EDITS: usize = 100_000;
+
+/// Parse a formatting result: `null` (no changes) or `TextEdit[]`.
+/// Unlike the read-only result parsers above this is strict — one
+/// malformed entry fails the whole set, because applying a subset
+/// of a formatter's edits would corrupt the document.
+pub fn parse_text_edits(result: &Json) -> Result<Vec<TextEdit>, String> {
+    if result.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = result
+        .as_array()
+        .ok_or("formatting result is not an array of text edits")?;
+    if items.len() > MAX_TEXT_EDITS {
+        return Err(format!(
+            "formatting returned {} edits, over the {MAX_TEXT_EDITS} cap",
+            items.len()
+        ));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let range = item
+                .get("range")
+                .and_then(Range::from_json)
+                .ok_or_else(|| format!("text edit {i} has no valid range"))?;
+            if range.end < range.start {
+                return Err(format!("text edit {i} ends before it starts"));
+            }
+            let new_text = item
+                .get("newText")
+                .and_then(Json::as_str)
+                .ok_or_else(|| format!("text edit {i} has no newText"))?;
+            Ok(TextEdit {
+                range,
+                new_text: new_text.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Strict LSP position -> byte offset for edit application.
+/// Unlike [`position_to_offset`] (navigation: clamp and snap),
+/// an out-of-document line/column or a column inside a surrogate
+/// pair is an error: the edit set was computed against some other
+/// text and must not be applied to this one. The position just
+/// past a trailing newline (start of the empty final line) and
+/// the end of the last line are valid, per spec.
+fn strict_position_to_offset(text: &str, position: Position) -> Result<usize, String> {
+    let mut line_start = 0usize;
+    for _ in 0..position.line {
+        match text[line_start..].find('\n') {
+            Some(nl) => line_start += nl + 1,
+            None => {
+                return Err(format!(
+                    "edit line {} is past the end of the document",
+                    position.line + 1
+                ))
+            }
+        }
+    }
+    let line_end = text[line_start..]
+        .find('\n')
+        .map(|nl| line_start + nl)
+        .unwrap_or(text.len());
+    let mut units = 0u32;
+    for (i, ch) in text[line_start..line_end].char_indices() {
+        if units == position.character {
+            return Ok(line_start + i);
+        }
+        let width = ch.len_utf16() as u32;
+        if units + width > position.character {
+            return Err(format!(
+                "edit column {} on line {} lands inside a surrogate pair",
+                position.character + 1,
+                position.line + 1
+            ));
+        }
+        units += width;
+    }
+    if units == position.character {
+        return Ok(line_end);
+    }
+    Err(format!(
+        "edit column {} on line {} is past the end of the line",
+        position.character + 1,
+        position.line + 1
+    ))
+}
+
+/// Apply a formatter's edits to `text` atomically: validate the
+/// whole set first (strict positions, no overlaps — adjacent
+/// edits and same-offset inserts are allowed and keep server
+/// order), then build the result. On any error the caller keeps
+/// the original text untouched. `newText` line endings normalise
+/// to LF, matching the document model (the file's detected
+/// ending is restored on save).
+/// Validate `edits` against `text` and resolve them to sorted
+/// byte ranges: (start, end, server index, normalised
+/// replacement). Shared by [`apply_text_edits`] and
+/// [`map_offset_through_edits`] so both see the same edit set.
+fn resolve_text_edits(
+    text: &str,
+    edits: &[TextEdit],
+) -> Result<Vec<(usize, usize, usize, String)>, String> {
+    let mut resolved: Vec<(usize, usize, usize, String)> = Vec::with_capacity(edits.len());
+    for (i, edit) in edits.iter().enumerate() {
+        let start = strict_position_to_offset(text, edit.range.start)
+            .map_err(|e| format!("text edit {i}: {e}"))?;
+        let end = strict_position_to_offset(text, edit.range.end)
+            .map_err(|e| format!("text edit {i}: {e}"))?;
+        if end < start {
+            return Err(format!("text edit {i} ends before it starts"));
+        }
+        let replacement = edit.new_text.replace("\r\n", "\n").replace('\r', "\n");
+        resolved.push((start, end, i, replacement));
+    }
+    resolved.sort_by_key(|&(start, end, i, _)| (start, end, i));
+    for pair in resolved.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(format!(
+                "text edits {} and {} overlap",
+                pair[0].2, pair[1].2
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+pub fn apply_text_edits(text: &str, edits: &[TextEdit]) -> Result<String, String> {
+    let resolved = resolve_text_edits(text, edits)?;
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, _, replacement) in &resolved {
+        out.push_str(&text[cursor..*start]);
+        out.push_str(replacement);
+        cursor = *end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
+/// Map a byte offset in `text` to the corresponding offset in
+/// `apply_text_edits(text, edits)`, so the caret/selection stay
+/// on the same text across formatting. Offsets before an edit
+/// shift by the accumulated size delta; an offset exactly at a
+/// replacement's start stays before it, but a pure insert at the
+/// offset (e.g. formatter indent before the caret's line) shifts
+/// the offset with the following text; an offset inside (or at
+/// the end of) a replaced range lands at the end of the
+/// replacement. Same validation as [`apply_text_edits`].
+pub fn map_offset_through_edits(
+    text: &str,
+    edits: &[TextEdit],
+    offset: usize,
+) -> Result<usize, String> {
+    let resolved = resolve_text_edits(text, edits)?;
+    let offset = offset.min(text.len());
+    let mut delta: isize = 0;
+    for (start, end, _, replacement) in &resolved {
+        if offset < *start {
+            break;
+        }
+        if offset == *start && start == end {
+            // Pure insert at the offset: stay with the text that
+            // followed it (right gravity).
+            delta += replacement.len() as isize;
+            continue;
+        }
+        if offset == *start {
+            return Ok((*start as isize + delta) as usize);
+        }
+        if offset <= *end {
+            return Ok((*start as isize + delta) as usize + replacement.len());
+        }
+        delta += replacement.len() as isize - (end - start) as isize;
+    }
+    Ok((offset as isize + delta) as usize)
+}
+
+/// LSP `FormattingOptions`. The editor's indent model is fixed
+/// (4 spaces), so the binary sends exactly that; `properties`
+/// (server-specific extras) are not invented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormattingOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+}
+
+impl FormattingOptions {
+    fn to_json(self) -> Json {
+        Json::obj(vec![
+            ("tabSize", Json::Num(self.tab_size as f64)),
+            ("insertSpaces", Json::Bool(self.insert_spaces)),
+        ])
+    }
+}
+
 // ------------------------------------------------------- position mapping
 
 /// Byte offset in `text` -> LSP position (UTF-16 code units).
@@ -808,6 +1037,9 @@ pub struct LspClient {
     pub server_name: Option<String>,
     pub server_version: Option<String>,
     capabilities: Json,
+    /// Methods the server registered dynamically
+    /// (`client/registerCapability`), by method name.
+    registered: HashSet<String>,
     initialized: bool,
     dead: Option<String>,
     child: Option<Child>,
@@ -832,6 +1064,7 @@ impl LspClient {
             server_name: None,
             server_version: None,
             capabilities: Json::Null,
+            registered: HashSet::new(),
             initialized: false,
             dead: None,
             child: None,
@@ -1046,9 +1279,31 @@ impl LspClient {
                     Json::obj(vec![("result", Json::Array(vec![Json::Null; count]))]),
                 );
             }
-            "window/workDoneProgress/create"
-            | "client/registerCapability"
-            | "client/unregisterCapability" => {
+            "window/workDoneProgress/create" => {
+                reply(self, Json::obj(vec![("result", Json::Null)]));
+            }
+            "client/registerCapability" | "client/unregisterCapability" => {
+                // Track dynamic registrations by method so feature
+                // checks (formatting) see providers that were not
+                // in the static capabilities. Registration options
+                // (document selectors etc.) are not modelled: a
+                // registered method counts as offered.
+                let key = if method == "client/registerCapability" {
+                    "registrations"
+                } else {
+                    "unregistrations"
+                };
+                if let Some(items) = params.get(key).and_then(Json::as_array) {
+                    for item in items {
+                        if let Some(name) = item.get("method").and_then(Json::as_str) {
+                            if key == "registrations" {
+                                self.registered.insert(name.to_string());
+                            } else {
+                                self.registered.remove(name);
+                            }
+                        }
+                    }
+                }
                 reply(self, Json::obj(vec![("result", Json::Null)]));
             }
             "workspace/applyEdit" => {
@@ -1196,6 +1451,14 @@ impl LspClient {
             (
                 "definition",
                 Json::obj(vec![("linkSupport", Json::Bool(true))]),
+            ),
+            (
+                "formatting",
+                Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
+            ),
+            (
+                "rangeFormatting",
+                Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
             ),
         ]);
         let params = Json::obj(vec![
@@ -1401,6 +1664,71 @@ impl LspClient {
             timeout,
         )?;
         Ok(parse_locations(&result))
+    }
+
+    /// Does the server offer `method`, via its static
+    /// `capability_key` provider entry (bool or options object)
+    /// or a dynamic registration?
+    fn server_offers(&self, capability_key: &str, method: &str) -> bool {
+        if self.registered.contains(method) {
+            return true;
+        }
+        match self.capabilities.get(capability_key) {
+            Some(Json::Bool(offered)) => *offered,
+            Some(Json::Object(_)) => true,
+            _ => false,
+        }
+    }
+
+    pub fn supports_formatting(&self) -> bool {
+        self.server_offers("documentFormattingProvider", "textDocument/formatting")
+    }
+
+    pub fn supports_range_formatting(&self) -> bool {
+        self.server_offers(
+            "documentRangeFormattingProvider",
+            "textDocument/rangeFormatting",
+        )
+    }
+
+    /// `textDocument/formatting`: edits for the whole document
+    /// (empty = already formatted / no changes).
+    pub fn formatting(
+        &mut self,
+        uri: &str,
+        options: FormattingOptions,
+        timeout: Duration,
+    ) -> Result<Vec<TextEdit>, String> {
+        let params = Json::obj(vec![
+            (
+                "textDocument",
+                Json::obj(vec![("uri", Json::Str(uri.into()))]),
+            ),
+            ("options", options.to_json()),
+        ]);
+        let result = self.call("textDocument/formatting", params, timeout)?;
+        parse_text_edits(&result)
+    }
+
+    /// `textDocument/rangeFormatting`: edits for `range` only
+    /// (servers typically expand it to whole lines).
+    pub fn range_formatting(
+        &mut self,
+        uri: &str,
+        range: Range,
+        options: FormattingOptions,
+        timeout: Duration,
+    ) -> Result<Vec<TextEdit>, String> {
+        let params = Json::obj(vec![
+            (
+                "textDocument",
+                Json::obj(vec![("uri", Json::Str(uri.into()))]),
+            ),
+            ("range", range.to_json()),
+            ("options", options.to_json()),
+        ]);
+        let result = self.call("textDocument/rangeFormatting", params, timeout)?;
+        parse_text_edits(&result)
     }
 }
 
@@ -1833,6 +2161,226 @@ mod tests {
             sent.last().unwrap().get("method").and_then(Json::as_str),
             Some("$/cancelRequest")
         );
+    }
+
+    fn edit(sl: u32, sc: u32, el: u32, ec: u32, new_text: &str) -> TextEdit {
+        TextEdit {
+            range: Range {
+                start: Position {
+                    line: sl,
+                    character: sc,
+                },
+                end: Position {
+                    line: el,
+                    character: ec,
+                },
+            },
+            new_text: new_text.to_string(),
+        }
+    }
+
+    #[test]
+    fn text_edits_parse_strictly() {
+        assert_eq!(parse_text_edits(&Json::Null).unwrap(), vec![]);
+        let ok = Json::parse(
+            r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"newText":"fn"}]"#,
+        )
+        .unwrap();
+        assert_eq!(parse_text_edits(&ok).unwrap(), vec![edit(0, 0, 0, 2, "fn")]);
+        for bad in [
+            r#"{}"#,
+            r#"[{"newText":"x"}]"#,
+            r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]"#,
+            // Ends before it starts.
+            r#"[{"range":{"start":{"line":1,"character":0},"end":{"line":0,"character":0}},"newText":"x"}]"#,
+        ] {
+            assert!(
+                parse_text_edits(&Json::parse(bad).unwrap()).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_text_edits_atomic_and_validated() {
+        let text = "fn  main( ) {\nprintln!(\"é🦀\");\n}\n";
+        // Unsorted, multi-line, CRLF in newText, insert at EOF
+        // (start of the empty final line).
+        let edits = vec![
+            edit(1, 0, 1, 0, "    "),
+            edit(0, 2, 0, 11, " main()"),
+            edit(3, 0, 3, 0, "// done\r\n"),
+        ];
+        assert_eq!(
+            apply_text_edits(text, &edits).unwrap(),
+            "fn main() {\n    println!(\"é🦀\");\n}\n// done\n"
+        );
+        // Adjacent edits and same-offset inserts keep server order.
+        assert_eq!(
+            apply_text_edits("ab", &[edit(0, 0, 0, 1, "x"), edit(0, 1, 0, 2, "y")]).unwrap(),
+            "xy"
+        );
+        assert_eq!(
+            apply_text_edits("ab", &[edit(0, 1, 0, 1, "X"), edit(0, 1, 0, 1, "Y")]).unwrap(),
+            "aXYb"
+        );
+        // UTF-16 columns: the crab occupies units 11..13 on line 1
+        // (println!(" = 10 units, é = 1, then the crab).
+        assert_eq!(
+            apply_text_edits(text, &[edit(1, 11, 1, 13, "crab")]).unwrap(),
+            "fn  main( ) {\nprintln!(\"écrab\");\n}\n"
+        );
+        // Every invalid set errors (caller keeps the original).
+        for (why, edits) in [
+            (
+                "overlap",
+                vec![edit(0, 0, 0, 5, "x"), edit(0, 3, 0, 6, "y")],
+            ),
+            ("line past end", vec![edit(9, 0, 9, 0, "x")]),
+            ("column past line end", vec![edit(0, 99, 0, 99, "x")]),
+            ("inside surrogate pair", vec![edit(1, 12, 1, 12, "x")]),
+            ("reversed", vec![edit(0, 5, 0, 2, "x")]),
+        ] {
+            assert!(apply_text_edits(text, &edits).is_err(), "{why}");
+        }
+        // No edits = identical text.
+        assert_eq!(apply_text_edits(text, &[]).unwrap(), text);
+
+        // Caret mapping through the same edits: before an edit
+        // shifts by earlier deltas only, at an edit start stays
+        // before the replacement, inside lands at its end.
+        let edits = vec![edit(0, 2, 0, 4, " "), edit(1, 0, 1, 0, "    ")];
+        let formatted = apply_text_edits(text, &edits).unwrap();
+        assert_eq!(formatted, "fn main( ) {\n    println!(\"é🦀\");\n}\n");
+        // Offset 0 (before everything) and 2 (edit start) stay.
+        assert_eq!(map_offset_through_edits(text, &edits, 0).unwrap(), 0);
+        assert_eq!(map_offset_through_edits(text, &edits, 2).unwrap(), 2);
+        // Inside the collapsed spaces: end of the replacement.
+        assert_eq!(map_offset_through_edits(text, &edits, 3).unwrap(), 3);
+        // On `println` (line 1 start in the old text): after the
+        // inserted indent in the new text.
+        let old_caret = text.find("println").unwrap();
+        let mapped = map_offset_through_edits(text, &edits, old_caret).unwrap();
+        assert_eq!(&formatted[mapped..mapped + 7], "println");
+        // EOF maps to EOF; invalid edit sets error like apply.
+        assert_eq!(
+            map_offset_through_edits(text, &edits, text.len()).unwrap(),
+            formatted.len()
+        );
+        assert!(map_offset_through_edits(text, &[edit(9, 0, 9, 0, "x")], 0).is_err());
+    }
+
+    #[test]
+    fn formatting_requests_and_capability_gating() {
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| {
+            match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"documentFormattingProvider":true,"documentRangeFormattingProvider":{"workDoneProgress":true}},"serverInfo":{"name":"fake-fmt"}}"#,
+            )
+            .unwrap(),
+            "textDocument/formatting" => Json::parse(
+                r#"[{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":4}},"newText":" "}]"#,
+            )
+            .unwrap(),
+            "textDocument/rangeFormatting" => Json::Null,
+            _ => Json::Null,
+        }
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert!(client.supports_formatting());
+        assert!(client.supports_range_formatting());
+        // Client advertises formatting (dynamic registration ok).
+        let init = seen.lock().unwrap()[0].clone();
+        let td = init
+            .get("params")
+            .unwrap()
+            .get("capabilities")
+            .unwrap()
+            .get("textDocument")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            td.get("formatting").unwrap().get("dynamicRegistration"),
+            Some(&Json::Bool(true))
+        );
+        assert!(td.get("rangeFormatting").is_some());
+
+        let options = FormattingOptions {
+            tab_size: 4,
+            insert_spaces: true,
+        };
+        let edits = client
+            .formatting("file:///a.rs", options, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(edits, vec![edit(0, 2, 0, 4, " ")]);
+        let none = client
+            .range_formatting(
+                "file:///a.rs",
+                Range {
+                    start: Position {
+                        line: 1,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 2,
+                        character: 3,
+                    },
+                },
+                options,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(none.is_empty(), "null result = no edits");
+        // Request params carry uri, range and options verbatim.
+        std::thread::sleep(Duration::from_millis(30));
+        let sent = seen.lock().unwrap().clone();
+        let range_req = sent
+            .iter()
+            .find(|m| {
+                m.get("method").and_then(Json::as_str) == Some("textDocument/rangeFormatting")
+            })
+            .unwrap();
+        let params = range_req.get("params").unwrap();
+        assert_eq!(
+            params
+                .get("range")
+                .unwrap()
+                .get("end")
+                .unwrap()
+                .get("character"),
+            Some(&Json::Num(3.0))
+        );
+        assert_eq!(
+            params.get("options").unwrap().get("tabSize"),
+            Some(&Json::Num(4.0))
+        );
+        assert_eq!(
+            params.get("options").unwrap().get("insertSpaces"),
+            Some(&Json::Bool(true))
+        );
+
+        // No static provider: dynamic registration offers it,
+        // unregister withdraws it again.
+        let (mut dyn_client, _written, dyn_tx) = test_client();
+        assert!(!dyn_client.supports_formatting());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":7,"method":"client/registerCapability","params":{"registrations":[{"id":"fmt","method":"textDocument/formatting"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(dyn_client.supports_formatting());
+        assert!(!dyn_client.supports_range_formatting());
+        dyn_tx
+            .send(Ok(Json::parse(
+                r#"{"jsonrpc":"2.0","id":8,"method":"client/unregisterCapability","params":{"unregistrations":[{"id":"fmt","method":"textDocument/formatting"}]}}"#,
+            )
+            .unwrap()))
+            .unwrap();
+        dyn_client.poll();
+        assert!(!dyn_client.supports_formatting());
     }
 
     #[test]

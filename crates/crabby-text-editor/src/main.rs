@@ -38,13 +38,15 @@
 //!   CRABBY_EDIT_SNIPPET=1    demo: expanded snippet tab-stops (QA)
 //!   CRABBY_EDIT_OPEN=1       demo: open-file path card (QA)
 //!   CRABBY_EDIT_LSP=1        demo: sample LSP diagnostics (QA)
+//!   CRABBY_EDIT_FORMAT=1     demo: sample formatted doc (QA)
 //!
 //! Language server (opt-in, nothing spawned by default):
 //!   CRABBY_EDIT_LSP_CMD="rust-analyzer"   server command + args
 //!   (split on whitespace, no shell quoting). Diagnostics show as
 //!   squiggles + a Problems panel; Ctrl+Space completion,
-//!   Ctrl+K Ctrl+I hover, F12 go to definition. See lsp.rs for
-//!   the exact protocol subset; no server is bundled.
+//!   Ctrl+K Ctrl+I hover, F12 go to definition, Shift+Alt+F
+//!   format selection/document. See lsp.rs for the exact
+//!   protocol subset; no server is bundled.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -56,7 +58,9 @@ use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use crabby_text_editor::lsp::{
-    offset_to_position, path_for_uri, position_to_offset, uri_for_path, LspClient, LspEvent,
+    apply_text_edits, map_offset_through_edits, offset_to_position, path_for_uri,
+    position_to_offset, uri_for_path, FormattingOptions, LspClient, LspEvent,
+    Range as LspTextRange,
 };
 use crabby_text_editor::session::{
     default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
@@ -1153,7 +1157,7 @@ impl App {
                             .clone()
                             .unwrap_or_else(|| program.clone());
                         self.status = format!(
-                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition"
+                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+Alt+F format"
                         );
                         self.lsp_label = Some(name);
                         self.lsp = Some(client);
@@ -1347,6 +1351,111 @@ impl App {
             } else {
                 String::new()
             }
+        );
+        self.lsp_sync_active();
+    }
+}
+
+impl App {
+    /// Shift+Alt+F: format the selection (range formatting) or,
+    /// with no selection, the whole document via the language
+    /// server. Edits apply atomically as one undo step; a server
+    /// that never offered formatting is not asked, and a
+    /// malformed/overlapping edit set changes nothing.
+    fn lsp_format(&mut self) {
+        let Some(uri) = self.lsp_active_uri() else {
+            self.status = "LSP formatting needs a file-backed tab".into();
+            return;
+        };
+        if self.lsp.is_none() {
+            self.lsp_no_server();
+            return;
+        }
+        // The server must format the text we actually have.
+        self.lsp_sync_active();
+        let (selection, text) = {
+            let doc = self.editor.doc();
+            (doc.selection(), doc.text.clone())
+        };
+        let has_selection = selection.0 != selection.1;
+        // The editor's indent model is 4 spaces (Tab/indent()).
+        let options = FormattingOptions {
+            tab_size: 4,
+            insert_spaces: true,
+        };
+        let timeout = Duration::from_secs(10);
+        let client = self.lsp.as_mut().expect("checked above");
+        let (scope, result) = if has_selection {
+            if !client.supports_range_formatting() {
+                self.status =
+                    "Language server does not offer range formatting — clear the selection to format the document"
+                        .into();
+                return;
+            }
+            let range = LspTextRange {
+                start: offset_to_position(&text, selection.0),
+                end: offset_to_position(&text, selection.1),
+            };
+            (
+                "selection",
+                client.range_formatting(&uri, range, options, timeout),
+            )
+        } else if client.supports_formatting() {
+            ("document", client.formatting(&uri, options, timeout))
+        } else if client.supports_range_formatting() {
+            // Range-only server: the whole document is the range.
+            let range = LspTextRange {
+                start: offset_to_position(&text, 0),
+                end: offset_to_position(&text, text.len()),
+            };
+            (
+                "document",
+                client.range_formatting(&uri, range, options, timeout),
+            )
+        } else {
+            self.status = "Language server does not offer formatting".into();
+            return;
+        };
+        let edits = match result {
+            Ok(edits) => edits,
+            Err(e) => {
+                self.status = format!("LSP formatting failed: {e}");
+                return;
+            }
+        };
+        let formatted = match apply_text_edits(&text, &edits) {
+            Ok(formatted) => formatted,
+            Err(e) => {
+                self.status =
+                    format!("Refused malformed formatting edits ({e}); document unchanged");
+                return;
+            }
+        };
+        if formatted == text {
+            self.status = format!("Already formatted ({scope})");
+            return;
+        }
+        let count = edits.len();
+        // Keep caret/selection on the same text across the edits
+        // (validated already, so mapping cannot fail; fall back
+        // to the current offsets if it somehow does).
+        let (cursor, anchor) = {
+            let doc = self.editor.doc();
+            (
+                map_offset_through_edits(&text, &edits, doc.cursor).unwrap_or(doc.cursor),
+                map_offset_through_edits(&text, &edits, doc.anchor).unwrap_or(doc.anchor),
+            )
+        };
+        self.editor
+            .doc_mut()
+            .apply_formatted_text(formatted, cursor, anchor);
+        self.editor.doc_mut().reseed_multi();
+        // Tab-stop offsets no longer describe this text.
+        self.snippet = None;
+        self.reveal_caret();
+        self.status = format!(
+            "Formatted {scope} \u{b7} {count} edit{} \u{b7} Ctrl+Z to undo",
+            if count == 1 { "" } else { "s" }
         );
         self.lsp_sync_active();
     }
@@ -3030,7 +3139,8 @@ Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
 LSP (opt-in): CRABBY_EDIT_LSP_CMD=\"rust-analyzer\" enables diagnostics,
-Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition.
+Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition,
+Shift+Alt+F format selection/document (one undo step).
 Accessibility: F6 chrome-focus (Tab/arrows/Enter), AT-SPI on Unix.
 Outline + minimap: click to jump/scroll."
         );
@@ -3221,6 +3331,24 @@ Outline + minimap: click to jump/scroll."
         );
         app.status =
             "LSP demo \u{b7} sample diagnostics \u{b7} Ctrl+Space completion \u{b7} F12 definition"
+                .into();
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_FORMAT").is_some() {
+        // Screenshot QA: a document just formatted via LSP
+        // (sample result, no server), caret kept in place.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let sample = "// Crabby Text Editor \u{2014} LSP formatting\nuse std::path::PathBuf;\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n";
+        app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+            PathBuf::from("crabby_editor.rs"),
+            sample.into(),
+        );
+        app.editor.active = 0;
+        let off = app.editor.doc().offset_of(12, 12);
+        app.editor.doc_mut().move_to(off, false);
+        app.lsp_label = Some("sample formatting (demo, no server)".into());
+        app.status =
+            "Formatted document \u{b7} 6 edits \u{b7} Ctrl+Z to undo \u{b7} Shift+Alt+F formats selection or document"
                 .into();
     }
     for arg in &args {
@@ -3778,6 +3906,13 @@ fn handle_key(
             }
             _ => app.lsp_completion = None,
         }
+    }
+    // Shift+Alt+F formats via LSP (selection or document), even
+    // while a find/path field is focused, like VS Code. Char case
+    // varies by platform backend, so accept both.
+    if m.alt && m.shift && matches!(key, Key::Char('f') | Key::Char('F')) {
+        app.lsp_format();
+        return false;
     }
     // Field editing for find/replace/path.
     if app.focus != Focus::Editor && !primary {
