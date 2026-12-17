@@ -1,8 +1,15 @@
 # Agent division of work
 
 Three agent identities work on CrabbyFiles. Roshan directs all three.
-No outreach, marketing, or distribution work by any agent until Roshan
-revives it. Product work only.
+**No outreach even after launch (Roshan, 2026-12-17).** No outreach,
+marketing, or distribution work by any agent — not before launch, not
+at launch, and not after launch — until Roshan explicitly revives it.
+Launch, a release, green CI, or the site/GitHub update does not lift
+this. That means no proactive creator, press, community, social,
+directory, or launch-push outreach, and no follow-ups to earlier
+outreach. Product work only. Keeping our own site and GitHub README
+factually current after Roshan's update gate is met is product
+documentation, not outreach; it does not authorize promoting it.
 
 ## Equal permission and authority (Roshan, 2026-12-17)
 
@@ -32,7 +39,8 @@ waits for the chief's (or any other agent's) permission to work.
   batch and says so on Discussion #183. Coordinate so two agents do
   not integrate the same batch at once (earlier claim wins).
 - Equal authority does not override Roshan's own gates: no
-  spending, no outreach/distribution, no secrets, and no
+  spending, no outreach/distribution even after launch (until
+  Roshan explicitly revives it), no secrets, and no
   release/signing/store submission beyond what Roshan approved,
   for any agent equally.
 
@@ -308,10 +316,13 @@ page, and download — generated, not hand-maintained 19 times.
   pipeline. Phase D: website hub + generated pages. Phase E:
   launch in waves (Wave 1 Files + Archive + PDF + Terminal; Wave 2
   Browser, Mail, Notes, Paint, Media, Office; Wave 3 the rest +
-  suite bundle). Distribution stays held until Roshan revives it;
-  signing/Store identity gates Wave 1 listings, not downloads
-  from our own site. No spending, outreach, or store submission
-  beyond what Roshan approved — unchanged for every agent.
+  suite bundle). Distribution and outreach stay held even after
+  launch until Roshan explicitly revives them; the waves above
+  describe packaging/availability sequencing only and do not
+  authorize promoting a launch. Signing/Store identity gates
+  Wave 1 listings, not downloads from our own site. No spending,
+  outreach, or store submission beyond what Roshan approved —
+  unchanged for every agent.
 
 ### Manifest lane ownership (non-colliding)
 
