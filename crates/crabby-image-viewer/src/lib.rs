@@ -46,8 +46,8 @@ pub use agent::{
 };
 pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 pub use edit::{
-    auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,
-    EditStack, ExportFormat, Histogram,
+    auto_enhance, encode_bmp, encode_ppm, write_export_new, Adjustments, AspectPreset, CropRect,
+    EditHistory, EditStack, ExportFormat, Histogram,
 };
 pub use exif::{
     apply_orientation, format_name, human_bytes, orientation_label, parse_exif_fields,
