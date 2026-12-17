@@ -140,6 +140,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   focus ring, agent `health`/`export` (CSV inventory) and
   plan-only `plan_retention` verbs, `--locale`/`--export-csv`
   CLI, crate README. Destructive paths remain disabled.
+
 ### Device Manager whole vertical bundle (2026-12-17)
 - Bluetooth adapter enumeration and driver module-version
   properties; problems-only filter (Ctrl+P, `--problems`);
