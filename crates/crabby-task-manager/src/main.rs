@@ -2532,7 +2532,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         Ok("a11y-focus") => {
             app.tab = TabChoice::Processes;
             app.status = "Keyboard focus on End task. Tab moves, Enter or Space activates.".into();
-
+        }
         Ok("search") => {
             // Filter to this app's own row through the real query
             // path (same field typing writes to).
