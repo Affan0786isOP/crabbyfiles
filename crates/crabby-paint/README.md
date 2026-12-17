@@ -78,8 +78,12 @@ Zooming past fit clips the canvas, checkerboard, selection
 outline/handles and text overlays to the canvas viewport
 (the card area above the zoom controls); pointer mapping
 uses the same viewport, so clicks on the tools/palette/
-toolbar never land on the canvas underneath. There is no
-pan/scroll yet — the zoomed view stays centred.
+toolbar never land on the canvas underneath. While the
+zoomed canvas overflows, pan with Space+drag (canvas
+focused), middle-drag, the mouse wheel over the canvas, or
+the edge scrollbars (draggable, and Left/Right adjustable
+when focused); the pan is clamped so the canvas always
+covers the viewport, and Fit/New/Open recentre it.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
