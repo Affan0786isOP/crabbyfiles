@@ -734,6 +734,36 @@ impl App {
         if matches!(name, "mc" | "mr") && self.calc.memory().is_none() {
             return;
         }
+        if let Some(fname) = name.strip_prefix("mfn-") {
+            let fname: &'static str = match fname {
+                "min" => "min",
+                "max" => "max",
+                "gcd" => "gcd",
+                "lcm" => "lcm",
+                "hypot" => "hypot",
+                "ncr" => "ncr",
+                "npr" => "npr",
+                "atan2" => "atan2",
+                "logb" => "logb",
+                "nthroot" => "nthroot",
+                "pow" => "pow",
+                _ => return,
+            };
+            self.calc.press(Key::MultiFunc(fname));
+            self.status =
+                format!("{fname}( open: separate arguments with the comma key, = evaluates.");
+            return;
+        }
+        if name == "comma" {
+            if self.calc.comma_available() {
+                self.calc.press(Key::Comma);
+            } else {
+                self.status =
+                    "Comma separates arguments inside a multi-argument call (min, gcd, ...)."
+                        .into();
+            }
+            return;
+        }
         let key = match name {
             "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                 Key::Digit(name.as_bytes()[0] - b'0')
@@ -1049,6 +1079,18 @@ fn key_label(id: &str, angle_label: &str) -> String {
         "ceil" => "Ceiling".into(),
         "round" => "Round".into(),
         "gamma" => "Gamma function".into(),
+        "mfn-min" => "Minimum of arguments".into(),
+        "mfn-max" => "Maximum of arguments".into(),
+        "mfn-gcd" => "Greatest common divisor of arguments".into(),
+        "mfn-lcm" => "Least common multiple of arguments".into(),
+        "mfn-hypot" => "Hypotenuse of arguments".into(),
+        "mfn-ncr" => "Combinations, n choose r".into(),
+        "mfn-npr" => "Permutations of n taken r at a time".into(),
+        "mfn-atan2" => "Arctangent of y over x, two arguments".into(),
+        "mfn-logb" => "Logarithm with chosen base, two arguments".into(),
+        "mfn-nthroot" => "Nth root, two arguments".into(),
+        "mfn-pow" => "Power, base and exponent arguments".into(),
+        "comma" => "Argument separator".into(),
         other => other.to_string(),
     }
 }
@@ -1209,6 +1251,25 @@ const SCI_KEYS: [[KeyDef; 4]; 6] = [
     ],
 ];
 
+/// Multi-argument function strip on the Scientific tab: the
+/// round-9 functions were keyboard/paste only because the
+/// scientific grid is full, so they get their own row plus the
+/// argument-separator comma (disabled outside such a call).
+const MULTI_KEYS: [(&str, &str); 12] = [
+    ("min", "mfn-min"),
+    ("max", "mfn-max"),
+    ("gcd", "mfn-gcd"),
+    ("lcm", "mfn-lcm"),
+    ("hypot", "mfn-hypot"),
+    ("ncr", "mfn-ncr"),
+    ("npr", "mfn-npr"),
+    ("atan2", "mfn-atan2"),
+    ("logb", "mfn-logb"),
+    ("nthroot", "mfn-nthroot"),
+    ("pow", "mfn-pow"),
+    (",", "comma"),
+];
+
 #[allow(clippy::too_many_arguments)]
 fn draw_keypad_tab(
     app: &mut App,
@@ -1254,12 +1315,40 @@ fn draw_keypad_tab(
         );
     }
     let note = if scientific {
-        "Factorial uses gamma: 0.5! works"
+        "Multi-arg row: current value becomes the first argument"
     } else {
         "Scientific tab adds trig, logs and constants"
     };
     text.draw_right(p, note, x + w, cy + 20.0, 12.0, pal.faint, false);
     cy += 40.0;
+
+    if scientific {
+        let gap = 6.0;
+        let strip_w = (w - gap * (MULTI_KEYS.len() as f32 - 1.0)) / MULTI_KEYS.len() as f32;
+        for (i, (label, id)) in MULTI_KEYS.iter().enumerate() {
+            let r = Rect::new(x + i as f32 * (strip_w + gap), cy, strip_w, 34.0);
+            let disabled = *id == "comma" && !app.calc.comma_available();
+            chrome::button(
+                text,
+                p,
+                r,
+                label,
+                if disabled { Btn::Disabled } else { Btn::Op },
+                pal,
+                r.contains(app.hover),
+                // "nthroot" must not ellipsize in a 1/12 strip cell.
+                if label.len() > 5 { 11.0 } else { 13.0 },
+            );
+            app.hits.push_semantic(
+                r,
+                format!("key:{id}"),
+                HitMeta::button(key_label(id, app.calc.angle.label()))
+                    .group("Multi-argument functions")
+                    .disabled(disabled),
+            );
+        }
+        cy += 42.0;
+    }
 
     let pad_h = (y + h - cy).max(180.0);
     let cols = if scientific { 8 } else { 4 };
@@ -2854,6 +2943,10 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
   --help           This text
 
+The Scientific tab's multi-argument row (min/max/gcd/lcm/hypot/
+ncr/npr/atan2/logb/nthroot/pow) wraps the current value as the
+first argument; the comma key separates further arguments and
+is disabled outside such a call.
 Keyboard: digits/operators type the expression, Enter evaluates,
 Backspace deletes a token, Esc clears, Ctrl+C copies the result,
 Ctrl+V pastes an expression. Tab/Shift+Tab move keyboard focus
@@ -2911,6 +3004,12 @@ fn main() {
         app.status =
             "Keyboard focus on the keypad. Tab moves, arrows move in groups, Enter activates."
                 .into();
+    }
+    if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("multi-arg") {
+        app.tab = 1;
+        app.calc.set_expression("hypot(3,4)+min(9,4,7)");
+        app.status =
+            "Multi-argument keys: value becomes first argument, comma separates the rest.".into();
     }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
@@ -3254,7 +3353,7 @@ mod gui_wiring_tests {
     fn keyboard_tab_reaches_keypad_and_enter_activates() {
         let mut app = drawn_app(1);
         let mut seen = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..40 {
             assert!(app.handle_key(PKey::Tab, Modifiers::NONE));
             redraw(&mut app);
             assert_eq!(app.tab, 1, "Tab traversal must not switch tabs");
@@ -3461,6 +3560,50 @@ mod gui_wiring_tests {
         assert!(app.poll_a11y_commands());
         assert_eq!(app.tab, 2);
         assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn multi_arg_strip_activates_and_comma_gates() {
+        let mut app = drawn_app(1);
+        // Every strip key is registered with a spoken name; the
+        // comma starts disabled (demo expression is closed).
+        for (_, id) in MULTI_KEYS {
+            let meta = app
+                .hits
+                .entries()
+                .find(|(_, hit, _)| *hit == format!("key:{id}"))
+                .map(|(_, _, meta)| meta)
+                .unwrap_or_else(|| panic!("missing key:{id}"));
+            assert_ne!(meta.label, id);
+            assert_eq!(meta.disabled, id == "comma", "key:{id}");
+        }
+        // Standard tab has no strip.
+        let std_app = drawn_app(0);
+        assert!(
+            !std_app
+                .hits
+                .entries()
+                .any(|(_, hit, _)| hit.starts_with("key:mfn-")),
+            "strip is Scientific-only"
+        );
+        // Clicking through activation: value wraps as first
+        // argument, comma separates, equals evaluates.
+        app.calc.set_expression("48");
+        app.activate("key:mfn-gcd");
+        assert_eq!(app.calc.expression(), "gcd(48,");
+        app.calc.type_char('3');
+        app.calc.type_char('6');
+        app.activate("key:comma");
+        assert_eq!(app.calc.expression(), "gcd(48,36,");
+        app.calc.type_char('1');
+        app.calc.type_char('2');
+        app.activate("key:eq");
+        assert_eq!(app.calc.display(), "12");
+        // Comma outside a call is inert and explains itself.
+        app.calc.set_expression("1234");
+        app.activate("key:comma");
+        assert_eq!(app.calc.expression(), "1234");
+        assert!(app.status.contains("Comma separates"));
     }
 
     #[test]
