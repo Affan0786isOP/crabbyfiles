@@ -38,10 +38,12 @@
 
 use std::path::Path;
 
+use crate::channels::Channel;
 use crate::{
     apply_update_offers, assess_manifest_freshness, builtin_catalog, check_updates,
-    generated_at_epoch, load_signed_manifest_file, rollout_bucket, verify_artifact, Catalog,
-    InstallState, Manifest, ManifestFreshness, Store, StoreEvent, UpdateOffer,
+    generated_at_epoch, load_signed_manifest_file, merge_remote_catalog, rollout_bucket,
+    verify_artifact, Catalog, InstallState, Manifest, ManifestFreshness, Store, StoreEvent,
+    UpdateOffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,7 +144,14 @@ impl AgentApi {
     /// rollout waves bucket this device the same way the GUI
     /// does. The id is used only for local bucket math.
     pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
-        self.device_id = device_id.into();
+        let device_id = device_id.into();
+        // A malformed id must not silently re-bucket the device;
+        // treat it as unconfigured (partial waves fail closed).
+        self.device_id = if crate::state::valid_device_id(&device_id) {
+            device_id
+        } else {
+            String::new()
+        };
         self
     }
 
@@ -178,6 +187,10 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Bounded audit: keep the newest 512 entries.
+        if self.audit.len() >= 512 {
+            self.audit.drain(..self.audit.len() - 511);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -190,6 +203,9 @@ impl AgentApi {
     pub fn search(&self, query: &str) -> Result<Vec<AppView>, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if query.chars().count() > 256 {
+            return Err("search query too long (max 256 chars)".into());
         }
         Ok(self
             .catalog
@@ -304,7 +320,14 @@ impl AgentApi {
                 "Offers from last verified manifest",
                 self.permissions.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
+            ),
+            mk(
+                "revoked_installed",
+                "Installed builds yanked by the verified manifest",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
             ),
             mk(
                 "load_manifest",
@@ -325,10 +348,14 @@ impl AgentApi {
                 "Uninstall an app (state machine)",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
-                if self.permissions.can_control {
-                    control_reason
-                } else {
+                // Uninstall needs no signing key: it removes, it
+                // never trusts new bytes.
+                if !self.permissions.can_control {
                     "permission denied: agent has read-only access".into()
+                } else if self.permissions.require_confirmation {
+                    "allowed with explicit confirmation".into()
+                } else {
+                    "allowed".into()
                 },
             ),
         ]
@@ -377,6 +404,9 @@ impl AgentApi {
 
     /// Summary of the currently accepted manifest, if any.
     pub fn verified_manifest_summary(&self) -> Option<ManifestSummary> {
+        if !self.permissions.can_read {
+            return None;
+        }
         self.verified_manifest.as_ref().map(Self::manifest_summary)
     }
 
@@ -384,6 +414,9 @@ impl AgentApi {
     /// (approver display for `install`, whose arguments carry
     /// only the app id and artifact bytes).
     pub fn verified_entry(&self, app_id: &str) -> Option<crate::ManifestEntry> {
+        if !self.permissions.can_read {
+            return None;
+        }
         self.verified_manifest
             .as_ref()
             .and_then(|m| m.entry(app_id).cloned())
@@ -398,6 +431,9 @@ impl AgentApi {
     /// could be swapped after approval) and the host's
     /// execute-time re-plan detects such a swap.
     pub fn preview_manifest(&self, path: &Path, now: i64) -> Result<ManifestSummary, String> {
+        if !self.permissions.can_read && !self.permissions.can_control {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
         let Some(key) = self.pinned_key else {
             return Err("permission denied: no pinned signing key configured by host".into());
         };
@@ -414,9 +450,13 @@ impl AgentApi {
     /// refused so one cannot poison the anti-rollback clock
     /// and block every legitimate later manifest.
     fn check_manifest_acceptable(&self, manifest: &Manifest, now: i64) -> Result<(), String> {
-        if manifest.channel != self.expected_channel {
+        // Same acceptance as the GUI: a beta/nightly device also
+        // accepts more-stable manifests, never the reverse.
+        let device = Channel::parse(&self.expected_channel);
+        let manifest_channel = Channel::parse(&manifest.channel);
+        if !device.accepts(&manifest_channel) {
             return Err(format!(
-                "manifest channel {:?} is not the expected {:?}",
+                "manifest channel {:?} is not accepted on the {:?} channel",
                 manifest.channel, self.expected_channel
             ));
         }
@@ -513,6 +553,10 @@ impl AgentApi {
                     .is_none()
             })
             .collect();
+        // Merge like the GUI: apps the local catalog did not know
+        // become searchable/installable from the verified
+        // manifest, honestly labeled.
+        self.catalog = merge_remote_catalog(&self.catalog, &manifest, "Remote store catalog");
         let known: Vec<String> = self.catalog.apps.iter().map(|a| a.id.clone()).collect();
         apply_update_offers(&mut self.store, &offers, &known);
         self.log(
@@ -575,6 +619,18 @@ impl AgentApi {
                     entry.version, r.reason
                 ),
             ));
+        }
+        // The accepted manifest may have expired since it was
+        // loaded; expiry refuses installs, not just loads.
+        if let Some(manifest) = &self.verified_manifest {
+            if let ManifestFreshness::Expired { .. } =
+                assess_manifest_freshness(manifest, now, None, i64::MAX / 2)
+            {
+                return Err(refuse(
+                    self,
+                    "refused: accepted manifest is past its publisher-signed expiry; load a fresh manifest".into(),
+                ));
+            }
         }
         if let Some(installed) = self.store.state(app_id).installed_version().cloned() {
             if entry.version <= installed {

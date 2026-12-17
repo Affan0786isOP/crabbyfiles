@@ -26,8 +26,70 @@ version (currently 0.2.0, pre-release; packaging prep on
   byte budget. GUI: cap-drop load status itemised, 30 s
   reveal auto-hide, Insights storage line + two-step-confirm
   Clear-all, Ctrl+Shift+T previous transform. Insights
-  Light/Dark/Glass recaptured; gallery exact at 1752.
+  Light/Dark/Glass recaptured; gallery exact at 1775 after merge with current main.
+### Store whole-app run (chief, 2026-12-17)
+- **Store**: local catalog completed to all 19 core suite apps
+  plus Shell/Widgets (no stale Planned labels), scrolling
+  Home/Updates/Library with category filter and multi-token
+  search; strict semver/manifest-envelope parsing (duplicate
+  fields, content after signature, non-canonical spellings,
+  exact-loopback artifact URLs, real calendar dates, empty
+  manifests refused); queued-cancel restores the installed
+  offer and failure-retry cannot downgrade; bounded state/
+  history/library-audit inputs; plans block downgrades,
+  mismatched entries and busy apps; downloads capped at the
+  signed size with streaming re-hash, strict markers, symlink
+  component refusal, and expired/tampered cache recovery;
+  agent preview permission gating, GUI channel acceptance,
+  catalog merge on load, install-time expiry re-check, and
+  `store.revoked_installed` on the bus (320 actions); GUI
+  single-operation gate with truthful cancel; CLI expiry/
+  channel gates and bounded release tooling. No production
+  signing key/server exists yet; nothing here invents one.
+### Backup whole-app run (chief, 2026-12-17)
+- **Crabby Backup**: in-window job editor (create/edit/
+  enable-disable, two-step delete removing config only,
+  inline validation, keyboard/AT text fields), editor
+  backend with atomic jobs-file CRUD + delete confirmation
+  token, worker-thread backups with progress bar + cancel
+  (`run_backup_with_progress`, cancel keeps no snapshot),
+  i18n catalog en/es/de/fr for chrome/editor/status, agent
+  job management behind `can_manage_jobs`, CLI
+  `--list-jobs`/`--enable-job`/`--disable-job`/
+  `--delete-job-plan`/`--delete-job`/`--verify-job`.
+  Honest limits: no folder picker, end-of-field caret only,
+  cancel between files, RTL not mirrored, no compression/
+  network/signed manifests. End gate: 107 lib + 14 bin tests
+  passed, crabby-agent check passed, editor/progress
+  Light/Dark/Glass trios added (gallery 1675 to 1687).
 
+
+
+
+### Calendar whole-app run (chief, 2026-12-17)
+- **Calendar**: RECURRENCE-ID override components now link to
+  their series (shared UID, distinct internal id, overridden
+  occurrence excluded on the master) instead of replacing the
+  series on import; detach creates a proper override and
+  restore removes it. ORGANIZER / CATEGORIES / URL / TRANSP /
+  SEQUENCE import, export and persist; attendee addresses are
+  preserved (no bogus `mailto:` for display names). CalDAV
+  sync groups components by UID (one resource = master +
+  overrides) for hashing, upload, download and delete.
+  Local free/busy computation + agent `free_busy` action.
+  Year view (12 mini months, density dots, named day cells),
+  locale month/weekday/view names (en/es/fr/de via
+  `CRABBY_LOCALE`/`LANG`), a two-page event editor
+  (location/notes/attendees/all-day/timezone/recurrence
+  freq+interval+end/status-busy, custom BYxxx rules preserved
+  unless replaced; reminders on their own page), and calendar
+  management (add/rename/colour/default reminder/delete with
+  confirm) from the sidebar. Honest remaining limits: no
+  VTODO/VJOURNAL, no drag-to-move/resize, recurrence editor
+  covers plain freq/interval/count (complex rules preserved,
+  not edited), real CalDAV/Google/Apple/Outlook interop and
+  real Windows/Mac proof still owed (see
+  docs/TESTING_BACKLOG.md).
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on

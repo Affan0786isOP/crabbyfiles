@@ -1741,6 +1741,14 @@ impl SemanticApp for CalendarApp {
                     ],
                 ),
                 verb(
+                    "free_busy",
+                    false,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
+                verb(
                     "search_events",
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
@@ -1843,6 +1851,18 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("occurrences", Json::Arr(items))]))
+            }
+            "free_busy" => {
+                let items: Vec<Json> = self
+                    .api
+                    .free_busy(dt_arg(args, "start_unix")?, dt_arg(args, "end_unix")?)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|(start, end)| {
+                        Json::obj(vec![("start", dt_json(*start)), ("end", dt_json(*end))])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("busy", Json::Arr(items))]))
             }
             "search_events" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -4081,6 +4101,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
+                    // Job management is not wired on the bus yet:
+                    // deny by default until a verb maps onto it.
+                    can_manage_jobs: false,
                     require_confirmation: true,
                 },
             ),
@@ -4100,6 +4123,50 @@ impl BackupApp {
                 )
             })
             .collect()
+    }
+    /// Build a validated draft from bus arguments. Schedule
+    /// and retention use the editor's text grammars; omitted
+    /// fields keep the draft defaults. The facade still
+    /// refuses unless the host opted into job management
+    /// (`can_manage_jobs`, deny by default).
+    fn draft_from_args(args: &Json) -> Result<crabby_backup::JobDraft, BusError> {
+        let mut draft = crabby_backup::JobDraft {
+            name: arg_str(args, "name")?.to_string(),
+            sources: str_arr(args, "sources")?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            destination: PathBuf::from(arg_str(args, "destination")?),
+            ..Default::default()
+        };
+        if let Some(text) = opt_str(args, "schedule") {
+            draft.schedule =
+                crabby_backup::parse_schedule_text(text).map_err(|e| BusError::InvalidInput {
+                    reason: format!("schedule: {e}"),
+                })?;
+        }
+        if let Some(text) = opt_str(args, "retention") {
+            draft.retention =
+                crabby_backup::parse_retention_text(text).map_err(|e| BusError::InvalidInput {
+                    reason: format!("retention: {e}"),
+                })?;
+        }
+        if let Some(enabled) = args.get("enabled").and_then(Json::as_bool) {
+            draft.enabled = enabled;
+        }
+        if args.get("excludes").is_some() {
+            draft.excludes = str_arr(args, "excludes")?;
+        }
+        Ok(draft)
+    }
+    fn job_json(job: &crabby_backup::BackupJob) -> Json {
+        Json::obj(vec![
+            ("id", Json::s(&job.id)),
+            ("name", Json::s(&job.name)),
+            ("sources", paths_json(&job.sources)),
+            ("destination", Json::s(job.destination.to_string_lossy())),
+            ("enabled", Json::Bool(job.enabled)),
+        ])
     }
 }
 
@@ -4131,6 +4198,36 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                destructive(
+                    "create_job",
+                    &[
+                        ("name", "string", true),
+                        ("sources", "array", true),
+                        ("destination", "string", true),
+                        ("schedule", "string", false),
+                        ("retention", "string", false),
+                        ("enabled", "boolean", false),
+                        ("excludes", "array", false),
+                    ],
+                ),
+                destructive(
+                    "update_job",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("sources", "array", true),
+                        ("destination", "string", true),
+                        ("schedule", "string", false),
+                        ("retention", "string", false),
+                        ("enabled", "boolean", false),
+                        ("excludes", "array", false),
+                    ],
+                ),
+                destructive(
+                    "set_job_enabled",
+                    &[("job_id", "string", true), ("enabled", "boolean", true)],
+                ),
+                destructive("delete_job", &[("job_id", "string", true)]),
             ],
             vec![
                 extra(
@@ -4373,6 +4470,50 @@ impl SemanticApp for BackupApp {
                     "restored files are not undoable via the bus",
                 )
             }
+            "create_job" => {
+                let draft = Self::draft_from_args(args)?;
+                let job = self
+                    .api
+                    .create_job(&draft, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Self::job_json(&job),
+                    "delete_job removes the job; no snapshot data exists yet",
+                )
+            }
+            "update_job" => {
+                let draft = Self::draft_from_args(args)?;
+                let job = self
+                    .api
+                    .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Self::job_json(&job),
+                    "edit again to revert; snapshot data was not moved",
+                )
+            }
+            "set_job_enabled" => {
+                let enabled = args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing boolean argument \"enabled\"".into(),
+                    }
+                })?;
+                let job = self
+                    .api
+                    .set_job_enabled(arg_str(args, "job_id")?, enabled, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(Self::job_json(&job), "toggle back to revert")
+            }
+            "delete_job" => {
+                let job = self
+                    .api
+                    .delete_job(arg_str(args, "job_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Self::job_json(&job),
+                    "snapshots stay on disk; re-create the job to reattach them",
+                )
+            }
             "apply_retention" => {
                 let pruned = self
                     .api
@@ -4481,6 +4622,7 @@ impl SemanticApp for StoreApp {
                 verb("search", false, &[("query", "string", false)]),
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
+                verb("revoked_installed", false, &[]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -4597,6 +4739,29 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("offers", Json::Arr(items))]))
+            }
+            "revoked_installed" => {
+                let items: Vec<Json> = self
+                    .api
+                    .revoked_installed()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("app_id", Json::s(&r.app_id)),
+                            ("installed", Json::s(r.installed.to_string())),
+                            ("reason", Json::s(&r.reason)),
+                            (
+                                "replacement",
+                                r.replacement
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("revoked", Json::Arr(items))]))
             }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);

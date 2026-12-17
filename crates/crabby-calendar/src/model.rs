@@ -704,7 +704,20 @@ fn ordinal_word(n: i8) -> &'static str {
 /// start Dec 15 00:00, end Dec 16 00:00.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
+    /// Internal unique id. For a plain series this equals the ICS
+    /// `UID`; a `RECURRENCE-ID` override component shares the
+    /// series `uid` but carries a distinct internal id, so the
+    /// store (keyed by id) can hold series + overrides together.
     pub id: String,
+    /// ICS `UID`: the series identity shared by the master
+    /// component and every override. Empty means "same as id"
+    /// (legacy/programmatic events); use [`Event::uid`].
+    pub uid: String,
+    /// `RECURRENCE-ID`: the original occurrence start this
+    /// component overrides, in `recurrence_id_timezone`.
+    /// `None` for a master / standalone event.
+    pub recurrence_id: Option<DateTime>,
+    pub recurrence_id_timezone: TimeZone,
     pub calendar_id: String,
     pub title: String,
     pub description: String,
@@ -721,6 +734,17 @@ pub struct Event {
     pub reminders: Vec<Reminder>,
     pub status: EventStatus,
     pub attendees: Vec<String>,
+    /// `ORGANIZER` (display name or mailto address, as imported).
+    pub organizer: String,
+    /// `CATEGORIES` tags.
+    pub categories: Vec<String>,
+    /// `URL` associated with the event.
+    pub url: String,
+    /// `TRANSP`: true = OPAQUE (busy, the RFC default),
+    /// false = TRANSPARENT (free; excluded from free/busy).
+    pub busy: bool,
+    /// `SEQUENCE` revision counter.
+    pub sequence: u32,
 }
 
 impl Event {
@@ -731,8 +755,12 @@ impl Event {
         start: DateTime,
         end: DateTime,
     ) -> Event {
+        let id = id.into();
         Event {
-            id: id.into(),
+            uid: id.clone(),
+            id,
+            recurrence_id: None,
+            recurrence_id_timezone: TimeZone::floating(),
             calendar_id: calendar_id.into(),
             title: title.into(),
             description: String::new(),
@@ -747,7 +775,26 @@ impl Event {
             reminders: Vec::new(),
             status: EventStatus::Confirmed,
             attendees: Vec::new(),
+            organizer: String::new(),
+            categories: Vec::new(),
+            url: String::new(),
+            busy: true,
+            sequence: 0,
         }
+    }
+
+    /// The ICS UID (series identity); falls back to the internal
+    /// id for events built before the uid field existed.
+    pub fn uid(&self) -> &str {
+        if self.uid.is_empty() {
+            &self.id
+        } else {
+            &self.uid
+        }
+    }
+
+    pub fn is_override(&self) -> bool {
+        self.recurrence_id.is_some()
     }
 
     pub fn all_day(
@@ -777,6 +824,15 @@ impl Event {
         let mut problems = Vec::new();
         if self.title.trim().is_empty() {
             problems.push("title is empty".into());
+        }
+        if self.is_override() && self.recurrence.is_some() {
+            problems.push("override component must not carry its own RRULE".into());
+        }
+        if !self.url.is_empty()
+            && !self.url.starts_with("https://")
+            && !self.url.starts_with("http://")
+        {
+            problems.push("event URL must start with http:// or https://".into());
         }
         if self.end < self.start {
             problems.push("end is before start".into());
@@ -1671,6 +1727,56 @@ impl CalendarStore {
         self.events.len() != before
     }
 
+    /// Remove a whole series: the master component plus every
+    /// override sharing its UID. Returns how many components
+    /// were removed.
+    pub fn remove_series(&mut self, uid: &str) -> usize {
+        let before = self.events.len();
+        self.events.retain(|e| e.uid() != uid);
+        before - self.events.len()
+    }
+
+    /// All components (master + overrides) of one series.
+    pub fn series_components(&self, uid: &str) -> Vec<&Event> {
+        self.events.iter().filter(|e| e.uid() == uid).collect()
+    }
+
+    /// Busy intervals in `[range_start, range_end)`: merged,
+    /// sorted `(start, end)` wall-time pairs from visible
+    /// calendars, excluding TRANSPARENT (free) and cancelled
+    /// events. This is the local free/busy computation behind
+    /// VFREEBUSY-style queries; no server is contacted.
+    pub fn free_busy(
+        &self,
+        range_start: DateTime,
+        range_end: DateTime,
+    ) -> Vec<(DateTime, DateTime)> {
+        let mut spans: Vec<(DateTime, DateTime)> = self
+            .occurrences_between(range_start, range_end)
+            .into_iter()
+            .filter(|o| {
+                self.event(&o.event_id)
+                    .map(|e| e.busy && e.status != EventStatus::Cancelled)
+                    .unwrap_or(false)
+            })
+            .map(|o| (o.start.max(range_start), o.end.min(range_end)))
+            .filter(|(s, e)| e > s)
+            .collect();
+        spans.sort();
+        let mut merged: Vec<(DateTime, DateTime)> = Vec::new();
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.0 <= last.1 => {
+                    if span.1 > last.1 {
+                        last.1 = span.1;
+                    }
+                }
+                _ => merged.push(span),
+            }
+        }
+        merged
+    }
+
     /// Occurrences from visible calendars overlapping the range,
     /// sorted by start, then all-day first, then title.
     pub fn occurrences_between(
@@ -1708,6 +1814,9 @@ impl CalendarStore {
                 e.title.to_lowercase().contains(&q)
                     || e.description.to_lowercase().contains(&q)
                     || e.location.to_lowercase().contains(&q)
+                    || e.organizer.to_lowercase().contains(&q)
+                    || e.categories.iter().any(|c| c.to_lowercase().contains(&q))
+                    || e.attendees.iter().any(|a| a.to_lowercase().contains(&q))
                     || self
                         .calendar(&e.calendar_id)
                         .map(|c| c.name.to_lowercase().contains(&q))
@@ -1717,7 +1826,9 @@ impl CalendarStore {
         hits.sort_by(|a, b| {
             let ka = a.next_occurrence(from).map(|o| o.start);
             let kb = b.next_occurrence(from).map(|o| o.start);
-            ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+            (ka.is_none(), ka)
+                .cmp(&(kb.is_none(), kb))
+                .then_with(|| a.title.cmp(&b.title))
         });
         hits
     }

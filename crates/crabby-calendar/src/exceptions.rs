@@ -3,15 +3,14 @@
 //! rest of the series.
 //!
 //! Model: detaching adds an EXDATE for the original occurrence
-//! start to the series and inserts a standalone (non-recurring)
-//! copy carrying the edited fields, reminders, attendees, and
-//! timezone. There is deliberately no hidden linkage field in the
-//! persisted schema yet, so the returned [`DetachedOccurrence`]
-//! records the provenance for the caller/audit log; the standalone
-//! event itself is a normal event that persists and exports as ICS
-//! exactly like any other. Cancelling is EXDATE-only. Restoring
-//! removes that EXDATE. Every operation validates fully before
-//! mutating, so a rejected edit leaves the store untouched.
+//! start to the series and inserts a `RECURRENCE-ID` override
+//! component (shared series UID, distinct internal id) carrying
+//! the edited fields, reminders, attendees, and timezone, so ICS
+//! export and CalDAV sync carry it as one series resource exactly
+//! like Google/Outlook exceptions. Cancelling is EXDATE-only.
+//! Restoring removes that EXDATE and the override component for
+//! that occurrence, if any. Every operation validates fully
+//! before mutating, so a rejected edit leaves the store untouched.
 
 use crate::datetime::DateTime;
 use crate::model::{CalendarStore, Event};
@@ -153,6 +152,9 @@ pub fn detach_occurrence(
     let duration = original.duration_seconds();
     let mut detached = original.clone();
     detached.id = new_id.to_string();
+    detached.uid = original.uid().to_string();
+    detached.recurrence_id = Some(occurrence_start);
+    detached.recurrence_id_timezone = original.timezone.clone();
     detached.recurrence = None;
     detached.exdates.clear();
     detached.rdates.clear();
@@ -223,8 +225,8 @@ pub fn cancel_occurrence(
 }
 
 /// Undo a cancellation/detach exclusion: the series occurrence
-/// comes back. (A detached copy, if one was made, is a separate
-/// event the caller may delete; this never deletes anything.)
+/// comes back and any override component for that occurrence is
+/// removed, so the occurrence never shows twice.
 pub fn restore_occurrence(
     store: &mut CalendarStore,
     series_id: &str,
@@ -234,12 +236,16 @@ pub fn restore_occurrence(
     if !original.exdates.contains(&occurrence_start) {
         return Err(ExceptionError::NotExcluded(occurrence_start));
     }
+    let uid = original.uid().to_string();
     let series_mut = store
         .events
         .iter_mut()
         .find(|e| e.id == series_id)
         .expect("series checked above");
     series_mut.exdates.retain(|d| *d != occurrence_start);
+    store
+        .events
+        .retain(|e| !(e.uid() == uid && e.recurrence_id == Some(occurrence_start)));
     Ok(())
 }
 
