@@ -40,6 +40,7 @@ pub struct Profile {
     pub privacy: PrivacySettings,
     pub session: Option<Session>,
     pub theme: Option<String>,
+    pub language: Option<String>,
     pub reader_prefs: ReaderPrefs,
     pub site_zoom: SiteZoom,
     /// Lines skipped as corrupt/unknown during load.
@@ -139,6 +140,9 @@ impl Profile {
         if let Some(theme) = &self.theme {
             out.push_str(&format!("theme\t{}\n", escape(theme)));
         }
+        if let Some(language) = &self.language {
+            out.push_str(&format!("language\t{}\n", escape(language)));
+        }
         out.push_str(&format!(
             "privacy\t{}\n",
             escape(&self.privacy.to_config_string())
@@ -163,14 +167,15 @@ impl Profile {
         }
         for d in self.downloads.items() {
             out.push_str(&format!(
-                "download\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "download\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&d.source_url),
                 escape(&d.filename),
                 d.total_bytes.map(|n| n.to_string()).unwrap_or_default(),
                 d.received_bytes,
                 state_name(d.state),
                 d.started,
-                escape(d.error.as_deref().unwrap_or(""))
+                escape(d.error.as_deref().unwrap_or("")),
+                escape(d.saved_path.as_deref().unwrap_or(""))
             ));
         }
         out.push_str(&format!(
@@ -219,6 +224,15 @@ impl Profile {
                         false
                     }
                 }
+                "language" if fields.len() == 2 => {
+                    let language = unescape(fields[1]);
+                    if !language.is_empty() && language.len() <= 35 {
+                        profile.language = Some(language);
+                        true
+                    } else {
+                        false
+                    }
+                }
                 "privacy" if fields.len() == 2 => {
                     profile.privacy = PrivacySettings::from_config_string(&unescape(fields[1]));
                     true
@@ -258,7 +272,7 @@ impl Profile {
                         true
                     }
                 }
-                "download" if fields.len() == 7 || fields.len() == 8 => {
+                "download" if (7..=9).contains(&fields.len()) => {
                     let Some(state) = state_from_name(fields[5]) else {
                         profile.skipped_lines += 1;
                         continue;
@@ -272,6 +286,7 @@ impl Profile {
                         state,
                         started: fields[6].parse::<u64>().unwrap_or(0),
                         error: fields.get(7).map(|e| unescape(e)).filter(|e| !e.is_empty()),
+                        saved_path: fields.get(8).map(|e| unescape(e)).filter(|e| !e.is_empty()),
                     });
                     true
                 }
@@ -368,6 +383,7 @@ mod tests {
             privacy: PrivacySettings::default(),
             session: Some(session),
             theme: Some("dark".into()),
+            language: Some("es".into()),
             reader_prefs: ReaderPrefs::from_config_string("font=18;width=760;theme=sepia"),
             site_zoom: {
                 let mut z = SiteZoom::new();
@@ -391,6 +407,7 @@ mod tests {
         assert_eq!(restored.downloads.items()[0].state, DownloadState::Paused);
         assert_eq!(restored.downloads.items()[0].received_bytes, 400);
         assert_eq!(restored.theme.as_deref(), Some("dark"));
+        assert_eq!(restored.language.as_deref(), Some("es"));
         let session = restored.session.expect("session restored");
         assert_eq!(session.tabs().len(), 2);
         assert_eq!(session.active().current.url, "https://example.com/");

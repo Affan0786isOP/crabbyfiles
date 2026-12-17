@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser whole-app run (chief, 2026-12-17)
+- **Browser**: downloads now actually save files
+  (Content-Disposition/filename*, `download` attribute,
+  unrenderable types, atomic write, collision naming,
+  saved path shown + persisted, executable warning);
+  top-level images render as image pages and HTTP error
+  bodies render instead of being discarded. The JS
+  interpreter is retained after load: shell clicks/keys/
+  changes/submits dispatch to page listeners and inline
+  handlers with capture/bubble and preventDefault, script
+  navigation is followed with a loop guard, and `alert()`
+  shows a modal queue (confirm/prompt remain labeled
+  cancel answers). `localStorage` is per-origin and
+  persistent, separate from `sessionStorage`, with a 5 MiB
+  quota and a clear-data row. CSS gains `::before`/`::after`
+  generated content (string/attr), `opacity`, and
+  `text-transform`. Chrome controls register with SuiteA11y
+  (Tab/Enter keyboard path, focus ring) and main chrome
+  strings localize to en/es/fr/de/ar with plural rules and a
+  persisted language setting. Agent `browser.start_download`
+  is real, always confirmation-gated and audited. Gate:
+  crabby-browser 269 tests, crabby-agent 89 tests, 18 new
+  Light/Dark/Glass screenshots (gallery 1693). Limits:
+  synchronous fetch, JS/CSS subsets, no service-worker
+  wiring or WOFF2, partial i18n, no screen-reader or
+  real-hardware proof yet.
 ### Task Manager whole-app run (2026-12-17)
 - **Task Manager**: Windows Startup-folder backend (user
   entries toggle via a `Disabled` subfolder, common entries
