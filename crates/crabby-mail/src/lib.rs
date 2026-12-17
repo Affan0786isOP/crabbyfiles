@@ -4459,10 +4459,21 @@ runs on a persistent connection.
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens
 compose (To/Cc/Bcc/Subject/Body plus attach-by-path; Tab moves
-between fields). Ctrl+K opens smart folders, snooze and reply
-templates; Ctrl+U toggles read/unread; sidebar rules toggle on
-click and apply to newly imported mail. Queueing holds mail
-for a 10-second undo-send window. Attachment cards save to
+between fields). Accounts opens the account switcher (add,
+edit, switch; each account keeps its own mail, queue and
+credential, and the active account is remembered). Ctrl+K
+opens smart folders, snooze, reply templates and local
+.eml/mbox import; Ctrl+U toggles read/unread; Ctrl+E exports
+the selected message as .eml to ~/Downloads (the reading pane
+also exports the folder as mbox). Calendar invites show an
+RSVP card (Accept/Tentative/Decline opens a reply draft);
+List-Unsubscribe opens a prefilled draft for mailto targets
+and shows https links without fetching them. Tab reaches
+every control with a visible focus ring; Enter activates.
+UI chrome follows CRABBY_LOCALE/LANG (en/es/fr/de; sync
+status detail stays English). Sidebar rules toggle on click
+and apply to newly imported mail. Queueing holds mail for a
+10-second undo-send window. Attachment cards save to
 ~/Downloads (CRABBY_MAIL_DOWNLOAD_DIR overrides); bodies over
 10 MiB stay metadata-only locally and are re-fetched from the
 server as a single MIME part (BODY.PEEK) when clicked.
