@@ -903,6 +903,22 @@ nothing here claims real-Windows/Mac proof.
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
 
+## Closed 2026-12-17 (worker slice)
+
+- Archive: RAR4 compressed stage 1 — unpack-version-29
+  (RAR 2.9 / 3.x-4.x) non-solid LZSS/Huffman entry decoding in
+  core (byte-aligned blocks, delta-coded 299/60/17/28 tables
+  with keep-old-table, literal/short/repeat-last/repeat-distance/
+  match commands, low-offset repeat marker, large-distance
+  length increments), wired through read/extract, split-volume
+  reassembly and the Archive app. Fixtures are spec-crafted by
+  an independent Python encoder and cross-checked byte-exact
+  through libarchive 3.7.2 on the VM; no WinRAR-produced
+  archive is pinned yet. PPMd blocks, VM filters, solid
+  archives, unpack versions 15/20/26 and encrypted entries
+  remain honest Unsupported (see Remaining #2). No UI surface
+  changed, so no new screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
@@ -913,11 +929,12 @@ nothing here claims real-Windows/Mac proof.
    video frame decoding, WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
-2. Archive: RAR4 compressed, solid-archive and encrypted
-   RAR extraction, including compressed/encrypted
-   split-volume entries (stored RAR4/RAR5 landed,
-   split-volume stored landed round 3, compressed RAR5
-   landed round 5).
+2. Archive: RAR4 PPMd/VM-filter, solid-archive and encrypted
+   RAR extraction, including encrypted split-volume entries
+   (stored RAR4/RAR5 landed, split-volume stored landed
+   round 3, compressed RAR5 landed round 5, RAR4
+   version-29 LZSS landed 2026-12-17; a WinRAR-produced
+   RAR4 archive is still untested).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
