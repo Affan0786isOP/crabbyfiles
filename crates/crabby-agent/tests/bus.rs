@@ -700,10 +700,7 @@ fn files_health_reports_counts_without_root_paths() {
         Some(1)
     );
     assert_eq!(reply.get("allow_trash"), Some(&Json::Bool(true)));
-    assert_eq!(
-        reply.get("audit_sink_healthy"),
-        Some(&Json::Bool(true))
-    );
+    assert_eq!(reply.get("audit_sink_healthy"), Some(&Json::Bool(true)));
     // No granted root path (or any absolute path) leaks.
     let text = format!("{reply:?}");
     assert!(
