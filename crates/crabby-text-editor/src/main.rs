@@ -779,7 +779,7 @@ impl App {
         let mut missing = 0usize;
         for (i, tab) in state.tabs.iter().enumerate() {
             let mut doc = match (&tab.path, &tab.recovery) {
-                (Some(path), recovery) => match std::fs::read(path) {
+                (Some(path), recovery) => match crabby_text_editor::read_file_capped(path) {
                     Ok(bytes) => match Document::from_bytes(path.clone(), &bytes) {
                         Ok(mut doc) => {
                             if let Some(text) = recovery {
@@ -911,7 +911,7 @@ impl App {
                             );
                             changed_ui = true;
                         }
-                    } else if let Ok(bytes) = std::fs::read(&path) {
+                    } else if let Ok(bytes) = crabby_text_editor::read_file_capped(&path) {
                         if let Ok(mut doc) = Document::from_bytes(path.clone(), &bytes) {
                             let old = &self.editor.tabs[idx];
                             doc.cursor = old.cursor.min(doc.text.len());
@@ -5292,16 +5292,23 @@ Outline + minimap: click to jump/scroll."
             Ok(path) => Some(PathBuf::from(path)),
             Err(_) => default_session_path(),
         };
-        if let Some(path) = &app.session_path {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                match SessionState::parse(&text) {
-                    Ok(state) => {
-                        let has_files = args.iter().any(|a| !a.starts_with('-'));
-                        app.status = app.restore_session(state, !has_files);
-                    }
-                    Err(e) => {
-                        app.status = format!("Session not restored: {e}");
-                    }
+        if let Some(path) = app.session_path.clone() {
+            match SessionState::load_from(&path) {
+                Ok(state) => {
+                    let has_files = args.iter().any(|a| !a.starts_with('-'));
+                    app.status = app.restore_session(state, !has_files);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    // Corrupt/oversized session: preserve the
+                    // file (it may hold the only copy of
+                    // unsaved buffers) instead of letting the
+                    // periodic save clobber it. Persistence is
+                    // off for this run; the file is untouched.
+                    app.session_path = None;
+                    app.status = format!(
+                        "Session not restored: {e} (file preserved; persistence off this run)"
+                    );
                 }
             }
         }

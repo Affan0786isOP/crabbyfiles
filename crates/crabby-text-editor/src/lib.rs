@@ -52,6 +52,37 @@ pub use snippets::{Snippet, TabStop, TabStopSession};
 
 use std::path::{Path, PathBuf};
 
+/// Cap on file size the editor will open/restore/reload.
+/// The document model is one `String` with snapshot undo, so
+/// an unbounded read of a hostile or accidental multi-GB
+/// file would allocate (and then clone) without limit; over
+/// the cap the open is refused whole, never truncated. The
+/// agent facade keeps its own stricter cap.
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read a file with the [`MAX_FILE_BYTES`] cap enforced
+/// *during* the read (`take(cap + 1)`), so a file that grows
+/// between a metadata check and the read still cannot force
+/// an unbounded allocation.
+pub fn read_file_capped(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!(
+            "{} is larger than the {} MiB editor limit; not opened",
+            path.display(),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
 // ------------------------------------------------------------------
 // Language
 // ------------------------------------------------------------------
@@ -2347,8 +2378,7 @@ impl Editor {
                 }
             }
         }
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let bytes = read_file_capped(&path)?;
         // Encoding-aware decode: UTF-16 files contain NUL bytes
         // legitimately, so the binary check runs on decoded text.
         let doc = Document::from_bytes(path.clone(), &bytes)?;
@@ -2751,6 +2781,18 @@ mod tests {
         assert_eq!(e.doc().encoding, Encoding::Utf16Le);
         assert_eq!(e.doc().line_ending, LineEnding::CrLf);
         assert_eq!(e.doc().to_bytes().0, bytes);
+        // Oversized file (sparse, so no real 32 MiB write):
+        // refused whole by the capped read, never truncated
+        // into a tab.
+        let big = dir.join("big.txt");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = read_file_capped(&big).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        let tabs_before = e.tabs.len();
+        assert!(e.open_path(big).is_err());
+        assert_eq!(e.tabs.len(), tabs_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
