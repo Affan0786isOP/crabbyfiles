@@ -536,6 +536,8 @@ pub fn is_multi_arg_function(name: &str) -> bool {
             | "product"
             | "median"
             | "clamp"
+            | "mod"
+            | "rem"
     )
 }
 
@@ -584,6 +586,10 @@ pub fn is_function(name: &str) -> bool {
                 | "log1p"
                 | "deg"
                 | "rad"
+                | "erf"
+                | "erfc"
+                | "sinc"
+                | "lgamma"
         )
 }
 
@@ -735,6 +741,18 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             }
             x.ln_1p()
         }
+        "erf" => erf(x),
+        "erfc" => 1.0 - erf(x),
+        // Normalised sinc: sin(pi x)/(pi x), sinc(0) = 1.
+        "sinc" => {
+            if x == 0.0 {
+                1.0
+            } else {
+                let px = std::f64::consts::PI * x;
+                px.sin() / px
+            }
+        }
+        "lgamma" => return lgamma(x),
         "deg" => x * 180.0 / std::f64::consts::PI,
         "rad" => x * std::f64::consts::PI / 180.0,
         _ => return Err(CalcError::UnknownName(name.to_string())),
@@ -947,6 +965,19 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                 )))
             }
         },
+        "mod" | "rem" => {
+            let (a, b) = two(name)?;
+            if b == 0.0 {
+                return Err(CalcError::DivideByZero);
+            }
+            // mod: Euclidean (sign of divisor); rem: truncated
+            // (sign of dividend), matching Rust f64 semantics.
+            if name == "mod" {
+                a.rem_euclid(b)
+            } else {
+                a % b
+            }
+        }
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
@@ -957,6 +988,54 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
         Err(CalcError::Overflow)
     } else {
         Ok(v)
+    }
+}
+
+/// Error function, Abramowitz-Stegun 7.1.26
+/// (|error| <= 1.5e-7), odd extension for negatives.
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let y = 1.0
+        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736)
+            * t
+            + 0.254_829_592)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
+/// Log-gamma for x > 0 (Lanczos, same coefficients as
+/// [`gamma`]); non-positive is a domain error rather than the
+/// complex branch. Lets factorials past f64 range stay
+/// representable in log space.
+pub fn lgamma(x: f64) -> Result<f64, CalcError> {
+    if x <= 0.0 {
+        return Err(CalcError::Domain("lgamma needs a positive value".into()));
+    }
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = x - 1.0;
+    let mut acc = C[0];
+    for (i, c) in C.iter().enumerate().skip(1) {
+        acc += c / (z + i as f64);
+    }
+    let t = z + 7.5;
+    let v = 0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + acc.ln();
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(CalcError::Overflow)
     }
 }
 
@@ -1557,5 +1636,19 @@ mod tests {
         assert!(evaluate_with_x("1/x", AngleMode::Rad, 0.0).is_err());
         // Without a variable, x stays multiplication / unknown.
         close(ev("2x3"), 6.0);
+    }
+    #[test]
+    fn erf_sinc_lgamma_mod_rem() {
+        let ev = |e: &str| evaluate(e, AngleMode::Rad).unwrap();
+        assert!((ev("erf(1)") - 0.8427007929497149).abs() < 2e-7);
+        assert!((ev("erfc(0)") - 1.0).abs() < 2e-7);
+        assert!((ev("erf(-1)") + ev("erf(1)")).abs() < 1e-12);
+        assert_eq!(ev("sinc(0)"), 1.0);
+        assert!(ev("sinc(1)").abs() < 1e-15);
+        assert!((ev("lgamma(5)") - 24.0f64.ln()).abs() < 1e-12);
+        assert!(evaluate("lgamma(0)", AngleMode::Rad).is_err());
+        assert_eq!(ev("mod(-7, 3)"), 2.0);
+        assert_eq!(ev("rem(-7, 3)"), -1.0);
+        assert!(evaluate("mod(7, 0)", AngleMode::Rad).is_err());
     }
 }
