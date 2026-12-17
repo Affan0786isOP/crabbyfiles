@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::model::{Center, NewNotification, PostOutcome};
+use crate::model::{sanitize_text, Center, NewNotification, PostOutcome, MAX_TITLE_CHARS};
 use crate::persist;
 
 pub const COALESCE_WINDOW_SECS: i64 = 60;
@@ -47,10 +47,13 @@ pub fn post_coalescing(
 ) -> Result<PostOutcome, String> {
     if new.replaces_id.is_none() {
         if let Some(group) = &new.group_key {
+            let app_id = sanitize_text(&new.app_id, 128, false);
+            let group = sanitize_text(group, 128, false);
+            let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
             let hit = center.items().iter().find(|n| {
-                n.app_id == new.app_id.trim()
+                n.app_id == app_id
                     && n.group_key.as_deref() == Some(group.as_str())
-                    && n.title == new.title.trim()
+                    && n.title == title
                     && now_unix - n.created_unix <= COALESCE_WINDOW_SECS
                     && now_unix >= n.created_unix
             });
@@ -100,10 +103,12 @@ pub fn post_to_store(
     new: NewNotification,
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
-    let mut center = if store.exists() {
-        persist::load(store)?
-    } else {
-        Center::default()
+    // Corrupt/oversized store errors out (never clobbered);
+    // only a genuinely absent store starts empty.
+    let mut center = match persist::load(store) {
+        Ok(center) => center,
+        Err(e) if store.exists() => return Err(e),
+        Err(_) => Center::default(),
     };
     center.set_clock_from_unix(now_unix, 0);
     let outcome = post_coalescing(&mut center, new, now_unix)?;
@@ -120,10 +125,10 @@ pub fn post_to_store(
 /// One-line machine-readable summary of a store, for `--summary`
 /// and other lanes' health checks. Counts only, no bodies.
 pub fn store_summary_line(store: &Path, now_unix: i64) -> Result<String, String> {
-    let center = if store.exists() {
-        persist::load(store)?
-    } else {
-        Center::default()
+    let center = match persist::load(store) {
+        Ok(center) => center,
+        Err(e) if store.exists() => return Err(e),
+        Err(_) => Center::default(),
     };
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",

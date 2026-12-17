@@ -149,6 +149,54 @@ impl FilesApp {
     }
 }
 
+impl FilesApp {
+    /// Read-only health summary. Deliberately exposes counts and
+    /// caps only, never granted root paths: a caller granted
+    /// `readonly` should not learn the host's directory layout
+    /// beyond what it can already list.
+    fn health_json(&self) -> Json {
+        let policy = self.agent.policy();
+        let count = |want: Access| {
+            self.agent
+                .roots()
+                .iter()
+                .filter(|r| r.access == want)
+                .count()
+        };
+        Json::obj(vec![
+            ("roots_total", Json::Num(self.agent.roots().len() as f64)),
+            ("roots_read_only", Json::Num(count(Access::ReadOnly) as f64)),
+            (
+                "roots_read_write",
+                Json::Num(count(Access::ReadWrite) as f64),
+            ),
+            ("allow_trash", Json::Bool(policy.allow_trash)),
+            (
+                "allow_content_search",
+                Json::Bool(policy.allow_content_search),
+            ),
+            (
+                "allow_sensitive_read",
+                Json::Bool(policy.allow_sensitive_read),
+            ),
+            ("max_entries", Json::Num(policy.max_entries as f64)),
+            (
+                "max_search_visited",
+                Json::Num(policy.max_search_visited as f64),
+            ),
+            ("max_copy_bytes", Json::Num(policy.max_copy_bytes as f64)),
+            ("max_copy_files", Json::Num(policy.max_copy_files as f64)),
+            ("max_read_bytes", Json::Num(policy.max_read_bytes as f64)),
+            (
+                "audit_sink_healthy",
+                Json::Bool(self.agent.audit_sink_error().is_none()),
+            ),
+            ("can_undo", Json::Bool(self.agent.can_undo())),
+            ("can_redo", Json::Bool(self.agent.can_redo())),
+        ])
+    }
+}
+
 fn entry_json(e: &AgentEntry) -> Json {
     Json::obj(vec![
         ("name", Json::s(&e.name)),
@@ -352,6 +400,14 @@ impl SemanticApp for FilesApp {
             ),
             desc(
                 "files",
+                "health",
+                "Grant counts/caps, trash/content/sensitive flags, audit and undo state (no root paths exposed)",
+                false,
+                false,
+                p(&[]),
+            ),
+            desc(
+                "files",
                 "copy",
                 "Copy a file/folder; never overwrites (conflict: fail|skip|rename)",
                 true,
@@ -402,6 +458,9 @@ impl SemanticApp for FilesApp {
     }
 
     fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        if action == "health" {
+            return Ok("report files grant counts/caps and audit/undo state (read-only)".into());
+        }
         let request = self.request(action, args)?;
         let plan = self.agent.plan(&request).map_err(agent_error)?;
         Ok(plan.description)
@@ -414,6 +473,9 @@ impl SemanticApp for FilesApp {
         _confirmed: bool,
         _now_unix: i64,
     ) -> Result<CallOutcome, BusError> {
+        if action == "health" {
+            return Ok(CallOutcome::read(self.health_json()));
+        }
         let request = self.request(action, args)?;
         let mutates = request.is_mutation();
         let response = self.agent.execute(request).map_err(agent_error)?;
