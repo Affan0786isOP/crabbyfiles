@@ -26,6 +26,11 @@
 use std::collections::HashMap;
 
 pub mod analytics;
+pub mod table;
+pub use table::{
+    parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs, FstabEntry,
+    PartitionTable, TablePartition,
+};
 
 pub use analytics::{
     capacity_summary, filesystem_mix, filter_volumes, human_rate, parse_diskstats, parse_mountinfo,
@@ -1657,6 +1662,19 @@ impl DiskManager {
         self.audit
             .record("system", "refresh", "", "ok", "snapshot refreshed");
     }
+    /// One-line health/pressure summary for agents and CLI.
+    pub fn health_summary(&self) -> String {
+        let disks = self.snapshot.disks.len();
+        let parts = self.snapshot.partition_count();
+        let vols = self.snapshot.mounted_volume_count();
+        let attention = self
+            .snapshot
+            .disks
+            .iter()
+            .filter(|d| d.health.needs_attention())
+            .count();
+        format!("{disks} disks, {parts} partitions, {vols} mounted volumes, {attention} needing attention")
+    }
     pub fn list_disks(&self) -> &[Disk] {
         &self.snapshot.disks
     }
@@ -2067,6 +2085,9 @@ pub struct Args {
     pub once: bool,
     pub json: bool,
     pub actions_for: Option<String>,
+    pub locale: Option<String>,
+    pub table_for: Option<String>,
+    pub fstab: bool,
     pub help: bool,
 }
 
@@ -2084,6 +2105,17 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--render" => {
                 a.render = Some(it.next().ok_or("--render needs a .png path")?);
             }
+            "--fstab" => a.fstab = true,
+            "--locale" => {
+                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                if !["en", "fr", "de", "es"].contains(&v.as_str()) {
+                    return Err(format!("--locale needs en|fr|de|es, got {v}"));
+                }
+                a.locale = Some(v);
+            }
+            "--table" => {
+                a.table_for = Some(it.next().ok_or("--table needs a device/image path")?);
+            }
             "--actions" => {
                 a.actions_for = Some(
                     it.next()
@@ -2096,6 +2128,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             }
             other if other.starts_with("--render=") => {
                 a.render = Some(other["--render=".len()..].to_string());
+            }
+            other if other.starts_with("--locale=") => {
+                let v = &other["--locale=".len()..];
+                if !["en", "fr", "de", "es"].contains(&v) {
+                    return Err(format!("--locale needs en|fr|de|es, got {v}"));
+                }
+                a.locale = Some(v.to_string());
+            }
+            other if other.starts_with("--table=") => {
+                a.table_for = Some(other["--table=".len()..].to_string());
             }
             other if other.starts_with("--actions=") => {
                 a.actions_for = Some(other["--actions=".len()..].to_string());
@@ -2119,7 +2161,8 @@ pub const HELP: &str = "\
 Crabby Disk Management - disks, partitions and volumes on the Crabby UI engine
 
 Usage: crabby-diskmgr [--theme light|dark|glass] [--render out.png]
-                      [--once] [--json] [--actions <id>]
+                      [--once] [--json] [--actions <id>] [--locale en|fr|de|es]
+                      [--table <device-or-image>] [--fstab]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_DISKMGR_THEME works too)
@@ -2129,6 +2172,9 @@ Usage: crabby-diskmgr [--theme light|dark|glass] [--render out.png]
   --json           Print the semantic snapshot as JSON and exit
   --actions <id>   Print actions + permissions for a disk, partition
                    or mount point as JSON and exit
+  --locale <code>  en/fr/de/es label locale (persisted; GUI chrome wiring owed)
+  --table <path>   Read-only GPT/MBR partition-table probe, exit
+  --fstab          Print parsed /etc/fstab entries, exit
   --help           This text
 
 Safety: format / create / delete / resize partition are described

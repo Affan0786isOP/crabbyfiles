@@ -12,7 +12,7 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::model::{Center, FocusMode, HistoryEntry, Notification};
+use crate::model::{Center, FocusMode, HistoryEntry, NewNotification, Notification, PostOutcome};
 use crate::schedule::FocusSchedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct AgentPermissions {
     pub can_invoke_actions: bool,
     pub can_manage_focus: bool,
     pub can_manage_permissions: bool,
+    pub can_post: bool,
     /// Destructive calls (clear all, invoke action, permission
     /// changes) need `confirmed: true` from the caller.
     pub require_confirmation: bool,
@@ -38,6 +39,7 @@ impl Default for AgentPermissions {
             can_invoke_actions: false,
             can_manage_focus: false,
             can_manage_permissions: false,
+            can_post: false,
             require_confirmation: true,
         }
     }
@@ -184,6 +186,29 @@ impl AgentApi {
             history: self.center.history().len(),
             focus: self.center.effective_focus(),
         })
+    }
+
+    /// Post a notification as an agent (deny-by-default;
+    /// delivery still obeys per-app prefs and focus/DND).
+    pub fn post(&mut self, new: NewNotification, now: i64) -> Result<PostOutcome, String> {
+        self.gate("post", self.permissions.can_post, "post", false, false, now)?;
+        let title = new.title.clone();
+        let outcome = crate::post::post_coalescing(&mut self.center, new, now)?;
+        self.log(now, "post", title, true, "dismiss the posted id");
+        Ok(outcome)
+    }
+
+    /// Health probe: counts + focus only, no bodies. Still
+    /// read-gated (counts leak activity).
+    pub fn health(&mut self, now: i64) -> Result<String, String> {
+        let s = self.summary(now)?;
+        Ok(format!(
+            "ok live={} unread={} critical={} focus={}",
+            s.live,
+            s.unread,
+            s.critical,
+            s.focus.tag()
+        ))
     }
 
     pub fn dismiss(&mut self, id: u64, now: i64) -> Result<bool, String> {
@@ -450,6 +475,20 @@ impl AgentApi {
             ActionInfo {
                 name: "history",
                 description: "Closed notifications with close reasons",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "post",
+                description: "Post a notification (delivery obeys per-app prefs and focus/DND)",
+                allowed: p.can_post,
+                requires_confirmation: false,
+                reason: reason(p.can_post, "post"),
+            },
+            ActionInfo {
+                name: "health",
+                description: "Health probe: live/unread/critical counts and focus mode",
                 allowed: p.can_read,
                 requires_confirmation: false,
                 reason: reason(p.can_read, "read notifications"),

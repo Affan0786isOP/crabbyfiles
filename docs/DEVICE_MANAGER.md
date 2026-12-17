@@ -34,6 +34,15 @@ frameworks, no webview, no new dependencies).
   - `crabby-devmgr --once` — grouped text table
   - `crabby-devmgr --once --json [--search q] [--category network]`
   - `crabby-devmgr --render out.png --theme light|dark|glass`
+  - `crabby-devmgr --once --problems` / `--export csv|text`
+  - `--locale en|fr|de|es` (chrome labels; device names untranslated)
+- Preferences persist to `$XDG_CONFIG_HOME/crabby/devmgr.conf`
+  (theme/locale/category/problems-only; `CRABBY_DEVMGR_PREFS` overrides).
+- Ctrl+P problems-only filter, Ctrl+E CSV inventory export to
+  `~/devmgr-inventory.csv`. Bluetooth adapters (`/sys/class/bluetooth`)
+  and bound-driver module versions are enumerated where sysfs exposes
+  them. Agent verbs add health/categories/diagnose/export/
+  accessibility_tree. i18n is chrome-labels only.
 
 ## Platform backends (honest status)
 
