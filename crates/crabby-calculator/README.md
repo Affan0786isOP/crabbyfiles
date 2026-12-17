@@ -73,6 +73,16 @@ right; click an entry to reuse its result.
 - Function keys wrap the current expression after an operand
   (`2+3` then `sqrt` gives `sqrt(2+3)`), or insert an open
   call at an operand start. Equals auto-closes parentheses.
+  Expressions are capped (436 characters, 64-deep nesting;
+  deeper pasted input is kept for editing but not evaluated)
+  so history entries always fit the store file. A minus
+  after `*`/`/`/`^`/`,` starts a negative operand (`2*-3`,
+  `min(2,-3)`). Memory recall replaces the number being
+  typed (never merges digits into it), and the memory
+  register only ever holds a finite value: an overflowing
+  M+/M- reports out-of-range and keeps the old register.
+  Paste translates calculator glyphs (`× ÷ − π √`, fullwidth
+  digits/operators) instead of dropping them.
 - Units: Length, Mass, Temperature (affine), Area, Volume,
   Speed, Data, Time, Energy.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
