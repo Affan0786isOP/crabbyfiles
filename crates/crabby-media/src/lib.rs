@@ -141,16 +141,19 @@ pub use aac_sbr::{
     apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,
     dequantize_sbr_coupled_envelope, dequantize_sbr_coupled_noise, dequantize_sbr_envelope,
     dequantize_sbr_noise, derive_sbr_band_tables, derive_sbr_limiter_bands, derive_sbr_patches,
-    derive_sbr_time_grid, parse_sbr_extension_data, sbr_chirp_factor, sbr_qmf_prototype,
-    SbrBandTables, SbrChannelData, SbrChannelGrid, SbrDecoded, SbrEnvelopeGains, SbrExtension,
-    SbrFrameClass, SbrHeader, SbrHfFrame, SbrHfGenerator, SbrPatch, SbrPrevChannel, SbrQmfAnalysis,
-    SbrQmfSample, SbrQmfSynthesis, SbrTimeGrid, EXT_SBR_DATA, EXT_SBR_DATA_CRC, SBR_SAMPLE_RATES,
+    derive_sbr_time_grid, parse_sbr_extension_data, sbr_chirp_factor,
+    sbr_envelope_borders, sbr_extension_id_label, sbr_frame_data, sbr_qmf_prototype,
+    SbrBandTables, SbrChannelData, SbrChannelGrid, SbrDecoded, SbrEnvelopeGains,
+    SbrExtension, SbrFrameClass, SbrFrameData, SbrHeader, SbrHfAdjuster, SbrHfFrame,
+    SbrHfGenerator, SbrPatch, SbrPrevChannel, SbrQmfAnalysis, SbrQmfSample,
+    SbrQmfSynthesis, SbrSynthesizer, SbrTimeGrid, EXT_SBR_DATA, EXT_SBR_DATA_CRC,
+    SBR_SAMPLE_RATES,
 };
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
     aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
     decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan, AacIcsInfo, AacRawDataBlock,
-    AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools,
+    AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools, SbrPayloadSpan,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,

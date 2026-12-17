@@ -197,8 +197,9 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         }
         // Audio-only ALAC and AAC open as real decoders
         // (exact frame index/seek plus PCM synthesis for
-        // ALAC and AAC-LC mono/stereo; HE-AAC/multichannel/
-        // other AAC profiles open indexed-only with the gap
+        // ALAC, AAC-LC mono/stereo and explicit HE-AAC SBR;
+        // HE-AAC v2 (PS)/multichannel/other AAC profiles
+        // open indexed-only with the gap
         // named, like ADTS). A corrupt sample table keeps
         // the probe error below rather than failing the
         // open with table detail.
@@ -234,7 +235,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS and MP4/M4A AAC-LC decode; Ogg Opus, HE-AAC and other AAC profiles/layouts and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS and MP4/M4A AAC-LC/explicit HE-AAC SBR decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
         path.display()
     )))
 }
